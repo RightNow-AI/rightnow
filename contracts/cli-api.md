@@ -59,7 +59,7 @@ GET /me -> 200 {"workspace": {"id": "...", "name": "..."}, "scope": "optimizatio
 ```
 GET /optimizations
 200 {"items": [{"id": "...", "model": "org/name", "gpu_name": "NVIDIA B200", "gpu_count": 1, "engine": "vllm",
-                "engine_version": "0.11.0", "state": "waiting|measuring|provisional|confirmed|no_gain|failed",
+                "engine_version": "0.11.0", "state": "waiting|measuring|provisional|confirmed|verified|no_gain|failed",
                 "kit_state": "locked|payment_pending|ready", "created_utc": "..."}]}
 
 GET /optimizations/{id}
@@ -80,9 +80,38 @@ A private model's name is shown only to its own workspace.
 - `headline`, and `rows` (at most 64), each row as `metric` (`tokens_per_second_per_user` or `first_token_ms`), `percentile`, `concurrency`, `stock` and `ours` (numbers or null) and `state` (`provisional` or `confirmed`). A row of any other metric is dropped.
 - `end.result` as `end`: `gain_confirmed`, `no_kernel_gain`, `failed_ours` or `cancelled`.
 
-A member that is absent or null reads as null, and a word not listed here reads as `unknown`. A run whose `kit_state` reads `ready` names `rightnow kit pull <id> --dir ~/rightnow/<id>` as its next step.
+A member that is absent or null reads as null, and a word not listed here reads as `unknown`. A run whose `kit_state` reads `ready` or `payment_pending` names `rightnow kit pull <id> --dir ~/rightnow/<id>` as its next step (0.1.4): the pull itself delivers a paid kit once its payment clears, and answers 402 `payment_not_cleared` until then, with `error.data.opens_utc` (`YYYY-MM-DDTHH:MM[:SS]Z`) when the API knows when it clears. `verified` (0.1.4) is a run whose kit passed its own verify on the customer's machine; the API sends it only once 0.1.4 is the oldest release it answers.
 
 `kit` is the run's newest kit, the one `GET /optimizations/{id}/kit` would send (its `kit_id` is that manifest's). `rightnow update` reads it to decide whether there is anything to take. `reason` says why it was built (`kernels`: faster kernels for the same model and engine; `model_revision`, `engine_version`, `gpu`: made for a new model revision, engine version or GPU type; `first`: the run's first kit). `gain` is its measured gain over stock at the run's headline load, as a ratio, or absent. A run with no kit yet answers `null`. An unknown `state` or `reason` reads as unknown and is never taken.
+
+## Ordering an optimization (a proposal, not built)
+
+A customer starts from the console and can connect their own coding agent to start the optimization. The agent asks; a person pays. Nothing here pays, accepts terms or connects Hugging Face: each of those is a console page a person opens.
+
+```
+GET /catalog
+200 {"gpus": [{"kind": "b200", "name": "NVIDIA B200", "vendor": "nvidia", "counts": [1, 2, 4, 8]}, ...],
+     "engines": [{"engine": "vllm", "versions": ["0.11.0", ...]}, {"engine": "sglang", "versions": [...]}],
+     "preferences": ["<the closed list of OPTIMIZATION_PREFERENCES>"]}
+
+POST /optimizations     (scope optimizations:request)
+  {"hf_repo": "org/name", "gpu_kind": "b200", "gpu_count": 1, "engine": "vllm", "engine_version": "0.11.0",
+   "preference": "<one of preferences>"}
+  -- exactly the console's own order fields and strict schema; engine_version only with engine.
+201 {"id": "...", "state": "waiting", "quote": {"amount_cents": 123400, "currency": "usd", "covers": "run|kit|run_and_kit"} | null,
+     "pay_url": "https://www.rightnowai.co/dashboard/<workspace>/optimizations/<id>"}
+409 {"error": {"code": "hf_not_connected"}}       -- a private or gated model the workspace has not connected; data.connect_url
+422 {"error": {"code": "gpu_not_offered" | "engine_not_offered" | "model_not_supported" | "request_invalid"}}
+429 {"error": {"code": "requests_open_limit"}}     -- the workspace already holds the most open, unpaid orders (proposal: 5)
+```
+
+- **The same rules as the console's act:** the intake verdict, the model checks and the rate limits. The person who approved the device must still hold a role that allows `optimization.request` on the workspace; a token whose approver lost it answers 403 `insufficient_scope`.
+- **A second scope, `optimizations:request`**, asked for only by `rightnow login --request` and named on the console's approval page ("this machine may ask for optimizations"). A machine that only deploys never holds it.
+- **`quote` is the API's own figure;** the CLI never computes a price. It prints `pay_url` and the amount, and its `next` is `rightnow run <id> --wait`.
+- **`pay_url`** must be an `https://*.rightnowai.co` page, or the CLI refuses to show it, as with the device page.
+- **Abuse:** at most 5 open unpaid orders a workspace, and the console's own request limit. An order nobody pays is withdrawn by the console's existing sweep.
+
+On the CLI (0.1.5, once the API route exists): `rightnow optimize <org/name> --gpu <kind|here> [--count N] [--engine vllm|sglang] [--engine-version V] [--preference P]`, and the same as an MCP tool that is not read-only (the agent's host asks the person first). `--gpu here` maps this machine's GPU (`doctor`) to a `gpu_kind` from `/catalog`. `rightnow run <id> --wait` follows the order to a kit, printing states only.
 
 ## Trace
 

@@ -276,6 +276,18 @@ describe("runs and kits", () => {
     expect((await run("run", "run_abc123", "--json")).doc.next).toBeUndefined();
   });
 
+  test("a paid kit whose payment is clearing still names the pull: the pull delivers it once it clears", async () => {
+    api.runAnswers.set("run_clear1", { state: "confirmed", kit_state: "payment_pending" });
+    const r = await run("run", "run_clear1", "--json");
+    expect(r.doc.data?.kit_state).toBe("payment_pending");
+    expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "kit", "pull", "run_clear1", "--dir", "~/rightnow/run_clear1", "--json"]);
+  });
+
+  test("a run the customer's own verify passed reads verified, not unknown", async () => {
+    api.runAnswers.set("run_verif1", { state: "verified", kit_state: "ready" });
+    expect((await run("run", "run_verif1", "--json")).doc.data?.state).toBe("verified");
+  });
+
   test("a run that made no kit says so, apart from a kit not ready yet", async () => {
     api.kitRefusals.set("run_nokit1", { status: 409, code: "no_kit" });
     api.kitRefusals.set("run_later1", { status: 409, code: "kit_not_ready" });

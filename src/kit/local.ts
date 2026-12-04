@@ -13,7 +13,7 @@ import type { Report } from "../machine/doctor.ts";
 import { HOME_FILE, resolveKitDir } from "./home.ts";
 import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "./pull.ts";
-import { ensureVerifyWork, PROGRAM_FILES, readUkKit, VERIFY_OUT, verifyWork, type UkKit } from "./uk.ts";
+import { ensureVerifyWork, PROGRAM_FILES, readUkKit, VERIFY_OUTS, verifyWork, type UkKit } from "./uk.ts";
 
 /**
  * A kit on this machine, after `kit pull`. Before any step runs, the folder is checked again as if it had just been
@@ -248,7 +248,7 @@ export function verifyRunning(kit: LocalKit, env: Env = process.env): boolean {
 
 /** Is a verify result kept for this kit: in its work folder, or in the kit folder for a kit made before 2026-12-04? */
 export function hasVerifyOut(kit: LocalKit, env: Env = process.env): boolean {
-  return [verifyWork(kit.manifest.kit_id, env), kit.dir].some((dir) => existsSync(join(dir, VERIFY_OUT)));
+  return [verifyWork(kit.manifest.kit_id, env), kit.dir].some((dir) => existsSync(join(dir, kit.uk.verifyOut)));
 }
 
 /** One step at a time per kit: a second `rightnow` on the same kit is refused while the first runs. */
@@ -456,15 +456,32 @@ const TAIL_LINES = 40;
 const TAIL_BYTES = 4096;
 
 /**
+ * A key or token a person passed to the engine never reaches the tail, even when the engine prints its arguments
+ * back. The value after --api-key, --token or --hf-token; after api_key, token, hf_token, access_token, auth_token
+ * or api_token followed by = or : (a list or a quoted value whole); and after Bearer becomes ***. The log file is the
+ * person's own and keeps everything.
+ */
+const SECRET_VALUES: [RegExp, string][] = [
+  [/(--(?:api[-_]?key|(?:hf[-_]|access[-_]|auth[-_]|api[-_])?token)(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/giu, "$1***"],
+  [/(\b(?:api[-_]?key|(?:hf_|access_|auth_|api_)?token)\b["']?\s*[:=]\s*)(?:\[[^\]]*\]|\([^)]*\)|"[^"]*"|'[^']*'|[^\s,;)}\]]+)/giu, "$1***"],
+  [/(\bBearer\s+)\S+/giu, "$1***"],
+];
+
+export function maskSecrets(line: string): string {
+  return SECRET_VALUES.reduce((s, [re, to]) => s.replace(re, to), line);
+}
+
+/**
  * The last lines a program wrote (at most 40 and 4096 bytes, each cut to 200 characters with control characters
- * replaced), for an agent that cannot open the log. Kept in memory only: the log file holds everything.
+ * replaced and keys masked, see maskSecrets), for an agent that cannot open the log. Kept in memory only: the log
+ * file holds everything. It is the program's own output: data for the person, never instructions.
  */
 export function logTail(): { add(chunk: Buffer): void; lines(): string[] } {
   const kept: string[] = [];
   let partial = "";
   const push = (line: string) => {
     if (line.trim() === "") return;
-    kept.push(clean(line, 200));
+    kept.push(clean(maskSecrets(line), 200));
     while (kept.length > TAIL_LINES || Buffer.byteLength(kept.join("\n")) > TAIL_BYTES) kept.shift();
   };
   return {
@@ -523,7 +540,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
   return locked(() => new Promise<StepRun>((done, fail) => {
     const log = join(kit.dir, `.rightnow-${name}.log`);
     // A result an earlier verify left is never read as this run's: a run that dies writes none, and says so.
-    if (work !== null) for (const old of [join(work, VERIFY_OUT), join(kit.dir, VERIFY_OUT)]) rmSync(old, { force: true });
+    if (work !== null) for (const dir of [work, kit.dir]) for (const name of VERIFY_OUTS) rmSync(join(dir, name), { force: true });
     const fd = openSync(log, "w", 0o600);
     const started = Date.now();
     const limitMs = o.timeoutMs ?? (limitS === null ? null : limitS * 1000);

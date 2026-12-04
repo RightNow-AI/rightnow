@@ -34,10 +34,12 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 0.1.1 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 0.1.3 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "0.1.1" or "v0.1.1".
-#                                          Default: the newest release.
+#   RIGHTNOW_VERSION       --version       Pin a release, "0.1.3" or "v0.1.3".
+#                                          Default: the newest release. A
+#                                          release older than MIN_RELEASE is
+#                                          refused unless RIGHTNOW_ALLOW_OLD=1.
 #   RIGHTNOW_INSTALL_DIR   --install-dir   Default: $HOME/.local/bin
 #   RIGHTNOW_INSTALL_BASE_URL --base-url   Take the artifacts from this
 #                                          directory URL instead of a release.
@@ -120,6 +122,7 @@ tmp_dir=""
 download_headers=""
 staged_path=""
 staged_notices_path=""
+staged_dir=""
 notices_backup_path=""
 notices_destination=""
 notices_replaced=no
@@ -178,6 +181,10 @@ cleanup() {
 	if [ -n "$staged_path" ] && [ -e "$staged_path" ]; then
 		rm -f "$staged_path"
 	fi
+	if [ -n "$staged_dir" ] && [ -d "$staged_dir" ]; then
+		rmdir "$staged_dir" 2>/dev/null ||
+			printf 'rightnow install: could not remove the staging folder %s\n' "$staged_dir" >&2
+	fi
 }
 
 trap 'cleanup' EXIT
@@ -188,7 +195,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "0.1.1" or "v0.1.1". Default: newest.
+  --version VALUE       Release to install, "0.1.3" or "v0.1.3". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, for example linux-x64. Default: detected.
@@ -223,7 +230,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 0.1.1."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 0.1.3."
 		version_req="$2"
 		shift
 		;;
@@ -580,6 +587,7 @@ download() {
 	if curl --disable --fail --show-error --location \
 		--proto '=https' --proto-redir '=https' --max-redirs 5 \
 		--connect-timeout 20 --max-time "$download_cap" --speed-limit 1024 --speed-time 60 \
+		--max-filesize 536870912 \
 		"$download_display" "$1" >"$2"; then
 		return 0
 	else
@@ -846,11 +854,7 @@ prepare_signature_check() {
 				"  macOS:           brew install openssl@3" \
 				"  Debian, Ubuntu:  sudo apt-get install openssl" \
 				"  Fedora, RHEL:    sudo dnf install openssl" \
-				"  Alpine:          apk add openssl" \
-				"" \
-				"To install without the signature check, on purpose:" \
-				"" \
-				"  curl -fsSL https://www.rightnowai.co/cli/install.sh | RIGHTNOW_ALLOW_UNSIGNED=1 sh"
+				"  Alpine:          apk add openssl"
 		fi
 		signature_skip_note="$openssl_state"
 		return 0
@@ -893,12 +897,7 @@ verify_release_signature() {
 				"signature that would have exposed it. A check that goes away on request" \
 				"is not a check, which is why this one does not." \
 				"" \
-				"If you are mirroring this release yourself, or installing one published" \
-				"before the signing key existed, skip it deliberately:" \
-				"" \
-				"  curl -fsSL <url> | RIGHTNOW_ALLOW_UNSIGNED=1 sh" \
-				"" \
-				"Otherwise do not run these bytes. Report it to security@rightnowai.co."
+				"Do not run these bytes. Report it to security@rightnowai.co."
 		fi
 		say_signature_skipped "SHA256SUMS.sig could not be downloaded"
 		return 0
@@ -970,19 +969,25 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 0.1.0" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 0.1.3" ;;
 		esac
+		# An old release can carry what a later one fixed: below the floor only
+		# on purpose (security, 12-04).
+		if version_below "$release_version" "$MIN_RELEASE" && [ "${RIGHTNOW_ALLOW_OLD:-}" != 1 ]; then
+			die "${release_version} is older than ${MIN_RELEASE}, the oldest this installer takes. Nothing has been installed." \
+				"Install the newest release instead: leave out --version and RIGHTNOW_VERSION."
+		fi
 		release_tag="$release_version"
 	else
 		say "Looking up the newest release."
 		release_tag="$(resolve_latest_tag || true)"
 		if [ -z "$release_tag" ]; then
 			die "could not work out the newest release." \
-				"Check the network, or pin one: --version 0.1.0"
+				"Check the network, or pin one: --version 0.1.3"
 		fi
 		if version_below "${release_tag#v}" "$MIN_RELEASE"; then
 			die "the newest release is named as ${release_tag#v}, older than ${MIN_RELEASE}, the oldest this installer takes." \
-				"Nothing has been installed. To install an older release on purpose, pin it: --version <version>"
+				"Nothing has been installed. Try again later, or report it to security@rightnowai.co."
 		fi
 	fi
 	# No leading "v": the directory under the download base is the version.
@@ -1053,7 +1058,10 @@ prepare_signature_check
 # directory. That keeps the final step a rename on one filesystem, which is
 # atomic: nobody ever sees a half-written rightnow, and an upgrade cannot
 # leave the old one destroyed and the new one incomplete.
-staged_path="${install_dir}/.${BINARY_NAME}.download.$$${exe_suffix}"
+staged_dir="$(mktemp -d "${install_dir}/.${BINARY_NAME}.download.XXXXXX")" ||
+	die "could not create a staging folder in ${install_dir}."
+staged_path="${staged_dir}/${BINARY_NAME}${exe_suffix}"
+( set -C; : >"$staged_path" ) || die "could not create ${staged_path}."
 
 say "Downloading ${artifact}"
 download "${source_base}/${artifact}" "$staged_path" progress || die \
@@ -1127,7 +1135,8 @@ if [ -n "$notices_expected_sha" ]; then
 		die "SHA256SUMS must contain exactly one valid sha256 hash for ${NOTICES_NAME}." "Nothing has been installed."
 		;;
 	esac
-	staged_notices_path="${install_dir}/.${NOTICES_NAME}.download.$$"
+	staged_notices_path="${staged_dir}/${NOTICES_NAME}"
+	( set -C; : >"$staged_notices_path" ) || die "could not create ${staged_notices_path}."
 	say "Downloading ${NOTICES_NAME}"
 	download "${source_base}/${NOTICES_NAME}" "$staged_notices_path" quiet || die \
 		"could not download ${NOTICES_NAME} listed in SHA256SUMS." \

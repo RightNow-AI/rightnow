@@ -9,7 +9,9 @@ import { HOME_FILE, writeHome } from "../src/kit/home.ts";
 import { LOCK, lockHeld, openKit, processStart, stepEnv, withLock } from "../src/kit/local.ts";
 import type { Entry, Owner } from "../src/kit/owner.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "../src/kit/pull.ts";
-import { ensureVerifyWork, VERIFY_OUT, verifyWork, verifyWorkPrivate } from "../src/kit/uk.ts";
+import { ensureVerifyWork, verifyWork, verifyWorkPrivate } from "../src/kit/uk.ts";
+/** The test kits name the ids a kit made before 0.1.4 names (tests/fake-api.ts ukManifest). */
+const VERIFY_OUT = "uk-verify-out.v1";
 import { fits, stepCommand, verifyCommand, verifyText, warmKit } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { buildVerify, readVerifyOut } from "../src/verify/report.ts";
@@ -276,6 +278,39 @@ describe("kit check: the folder against its signed list and its own manifest.jso
     expect(await code(openKit(home, keys))).toBe("ok");
     chmodSync(join(home, HOME_FILE), 0o666);
     expect(await code(openKit(home, keys))).toBe("kit_folder_unsafe");
+  });
+
+  test("the program's why is shown masked and cleaned, 200 characters at most (security, 12-04)", async () => {
+    const k = await openKit(kitDir("run_why001"), keys);
+    const work = ensureVerifyWork(k.manifest.kit_id);
+    const raw = `failed with --api-key sk-live-1234 and Authorization: Bearer abc.def\u001b[31m red‮ ${"x".repeat(400)}`;
+    writeFileSync(join(work, k.uk.verifyOut), JSON.stringify({ schema: k.uk.verifyOut, verdict: "failed", why: raw }));
+    const why = readVerifyOut(k).why!;
+    expect(why.length).toBeLessThanOrEqual(200);
+    expect(why).toContain("--api-key ***");
+    expect(why).toContain("Bearer ***");
+    for (const leak of ["sk-live-1234", "abc.def", "\u001b"]) expect(why).not.toContain(leak);
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  test("a kit that names the public ids (rightnow-kit.v1, rightnow-verify-out.v1) opens, and verify reads the file it names", async () => {
+    const renamed = { ...JSON.parse(ukManifest("run_name01").toString()), schema: "rightnow-kit.v1", verify: { contract: "rightnow-verify-out.v1", runner: "verify/verify.py", writes: "rightnow-verify-out.v1" } };
+    const k = await openKit(kitDir("run_name01", { uk: Buffer.from(JSON.stringify(renamed)) }), keys);
+    expect(k.uk.verifyOut).toBe("rightnow-verify-out.v1");
+    const work = ensureVerifyWork(k.manifest.kit_id);
+    // A result under the other name is never read for this kit: only the file its manifest names.
+    writeFileSync(join(work, "uk-verify-out.v1"), JSON.stringify(measured(k.uk.sha256)));
+    expect(() => readVerifyOut(k)).toThrow();
+    writeFileSync(join(work, "rightnow-verify-out.v1"), JSON.stringify({ ...measured(k.uk.sha256), schema: "rightnow-verify-out.v1" }));
+    expect(readVerifyOut(k).verdict).toBe("verified");
+    // The file's schema must be the name the manifest gave it.
+    writeFileSync(join(work, "rightnow-verify-out.v1"), JSON.stringify(measured(k.uk.sha256)));
+    expect(() => readVerifyOut(k)).toThrow();
+    rmSync(work, { recursive: true, force: true });
+    // Old and new names mix only as the manifest says: a verify that writes another file than its contract is refused.
+    const split = { ...renamed, verify: { ...renamed.verify, writes: "uk-verify-out.v1" } };
+    expect(await code(openKit(kitDir("run_name02", { uk: Buffer.from(JSON.stringify(split)) }), keys))).toBe("kit_manifest_invalid");
+    expect(await code(openKit(kitDir("run_name03", { uk: Buffer.from(JSON.stringify({ ...renamed, schema: "rightnow-kit.v2" })) }), keys))).toBe("kit_manifest_invalid");
   });
 
   test("a manifest.json this CLI cannot run is refused: another schema, another run, another verify, a missing program", async () => {

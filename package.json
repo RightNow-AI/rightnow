@@ -1,5 +1,5 @@
 {
-  "name": "rightnow-optimize-cli",
+  "name": "rightnow",
   "version": "0.1.3",
   "private": true,
   "description": "The rightnow command: trace, kit, serve, verify for RightNow optimizations.",

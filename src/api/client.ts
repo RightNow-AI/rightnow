@@ -115,7 +115,14 @@ export function toError(status: number, body: unknown, path = ""): CliError {
   const raw = typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
   const id = runOf(path);
   if (status === 401) return new CliError(raw === "token_expired" ? "token_expired" : "signed_out", "You are not signed in, or the sign-in ended.", "auth", SIGN_IN_HINT);
-  if (status === 402) return new CliError("payment_not_cleared", "The kit opens once its payment has fully cleared.", "payment", `Nothing was downloaded. Tell the person to check the payment on ${id ? runPage(id) : "the run's page in the console"}.`);
+  if (status === 402) {
+    // When the kit opens, if the API says it: a UTC time in one fixed form, never a sentence (anything else is dropped).
+    const opens = (e as { data?: { opens_utc?: unknown } } | undefined)?.data?.opens_utc;
+    const opensUtc = typeof opens === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z$/.test(opens) ? opens : null;
+    return new CliError("payment_not_cleared", `The kit opens once its payment has fully cleared${opensUtc ? `, by ${opensUtc}` : ""}.`, "payment",
+      `Nothing was downloaded. Run the same kit pull again ${opensUtc ? `after ${opensUtc}` : "once it has cleared"}. Tell the person to check the payment on ${id ? runPage(id) : "the run's page in the console"}.`,
+      opensUtc ? { data: { opens_utc: opensUtc } } : {});
+  }
   if (status === 403) return new CliError("forbidden", "This sign-in cannot do that.", "auth", "Run `rightnow whoami --json`. If the workspace is wrong or the scope is not optimizations, run `rightnow login --new --json`.");
   if (status === 404) return new CliError("not_found", "Not found, or not in your workspace.", "not_found", id ? "Check the run id: `rightnow runs --json` lists yours (data.items[].id)." : tellPerson(null, "If it repeats"));
   if (status === 409 || status === 422) {

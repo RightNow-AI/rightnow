@@ -288,4 +288,21 @@ itPosix("the last lines are full-path commands with doctor before login, and onl
 	}
 });
 
+describe("the release floor (security, 12-04)", () => {
+	itPosix("a pinned release older than the floor is refused before anything is downloaded", () => {
+		const f = fixture();
+		const run = spawnSync(shell, [shippedScript, "--version", "0.1.2", "--install-dir", shellPath(f.install)], { cwd: f.root, env: cleanedEnv(f.root), encoding: "utf8", timeout: 60_000 });
+		expect(run.status).toBe(1);
+		expect(run.stderr).toContain("0.1.2 is older than");
+		expect(run.stderr).not.toContain("Downloading");
+		expect(readdirSync(f.install)).toEqual([]);
+	});
+
+	it("no error text tells a person how to skip the signature check", () => {
+		const text = readFileSync(shippedScript, "utf8");
+		const shown = text.split("\n").filter((line) => /^\s*"/.test(line) || /\bdie\b/.test(line));
+		expect(shown.filter((line) => line.includes("RIGHTNOW_ALLOW_UNSIGNED=1"))).toEqual([]);
+	});
+});
+
 if (!existsSync(shippedScript)) throw new Error("run bun test from the repository root");

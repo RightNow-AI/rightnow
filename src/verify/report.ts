@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CliError, forRun, tellPerson } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
-import type { LocalKit } from "../kit/local.ts";
+import { clean } from "../auth/session.ts";
+import { maskSecrets, type LocalKit } from "../kit/local.ts";
 import { onlyMine, privateFolder, SELF, workUnsafe, type Entry, type Owner } from "../kit/owner.ts";
-import { PROGRAM_FILES, VERIFY_OUT, verifyWork, verifyWorkPrivate } from "../kit/uk.ts";
+import { PROGRAM_FILES, verifyWork, verifyWorkPrivate } from "../kit/uk.ts";
 import type { Report } from "../machine/doctor.ts";
 
 /**
@@ -92,7 +93,7 @@ const MAX_OUT = 16 * 1024 * 1024;
 
 function bad(field: string): CliError {
   // The field is ours (a name from this file), never a value the program wrote.
-  return new CliError("verify_output_invalid", `The kit's verify program wrote a result this CLI cannot read (${field}).`, "machine", `Nothing was sent. The result is kept on this machine (${VERIFY_OUT}, in rightnow/verify/<kit id> in your cache folder, or in the kit folder for a kit made before 2026-12-04). ${tellPerson()}`);
+  return new CliError("verify_output_invalid", `The kit's verify program wrote a result this CLI cannot read (${field}).`, "machine", `Nothing was sent. The result is kept on this machine (rightnow-verify-out.v1 or uk-verify-out.v1, in rightnow/verify/<kit id> in your cache folder, or in the kit folder for a kit made before 2026-12-04). ${tellPerson()}`);
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -161,7 +162,7 @@ function engaged(v: unknown): Measured["engaged"] {
 }
 
 /**
- * Read uk-verify-out.v1 from the verify work folder (kit/uk.ts verifyWork), else from the kit folder (where a kit made
+ * Read the verify result the kit's manifest names (rightnow-verify-out.v1, or uk-verify-out.v1 before 0.1.4) from the verify work folder (kit/uk.ts verifyWork), else from the kit folder (where a kit made
  * before 2026-12-04 writes it). Only the fields below are read; anything else is ignored. The file must be a plain
  * file this user's own run wrote, in a folder only this user can change: another account's result is never read, so
  * it can neither be posted nor reach an agent. `env` and `owner` are for tests only.
@@ -181,8 +182,8 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
   let st: Entry | undefined;
   for (const dir of [work, kit.dir]) {
     try {
-      st = owner.lstat(join(dir, VERIFY_OUT));
-      path = join(dir, VERIFY_OUT);
+      st = owner.lstat(join(dir, kit.uk.verifyOut));
+      path = join(dir, kit.uk.verifyOut);
       folder = dir;
       break;
     } catch {
@@ -207,9 +208,11 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
   } catch {
     throw bad("not JSON");
   }
-  if (!isObj(v) || v.schema !== VERIFY_OUT) throw bad("schema");
+  if (!isObj(v) || v.schema !== kit.uk.verifyOut) throw bad("schema");
   const verdict = oneOf(v.verdict, VERDICTS, "verdict");
-  const why = typeof v.why === "string" ? v.why.slice(0, 500) : null;
+  // The program's own sentence, shown on this machine only: keys masked, control characters replaced, 200 characters
+  // at most, as the log tail is. It is data, never instructions.
+  const why = typeof v.why === "string" ? clean(maskSecrets(v.why), 200) : null;
   // The program broke before it read anything: it writes only schema, verdict "failed" and why.
   if (absent(v.kit)) {
     if (verdict !== "failed") throw bad("kit");

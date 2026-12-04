@@ -6,17 +6,25 @@ import type { KitFile, Manifest } from "./manifest.ts";
 import { foldersAboveSafe, privateFolder, SELF, workUnsafe, type Owner } from "./owner.ts";
 
 /**
- * The kit's own description of itself: `manifest.json`, uk-kit-manifest.v1.
+ * The kit's own description of itself: `manifest.json`, rightnow-kit.v1 (uk-kit-manifest.v1 in a kit made before 0.1.4).
  * It is one of the signed files, so it is read only after the folder checked. The CLI reads the few members below to know
  * the kit's programs and what it was measured at; it never reads a kernel's name or entry, and nothing of it is sent.
  *
  * The programs are fixed here, not taken from the file: `sh serve.sh` (the engine line with the kit), `sh serve-stock.sh`
  * (the same line without it, the rollback), `python3 nvcache-warm.py <kit>` (once before traffic, when the kit has a warm
- * step) and `python3 verify/verify.py` (stock beside the kit on this machine; writes `uk-verify-out.v1` in its work folder, verifyWork below).
+ * step) and `python3 verify/verify.py` (stock beside the kit on this machine; writes the result the manifest names, rightnow-verify-out.v1 or uk-verify-out.v1,
+ * in its work folder, verifyWork below).
  */
 
 export const UK_MANIFEST = "manifest.json";
-export const VERIFY_OUT = "uk-verify-out.v1";
+/**
+ * The ids the CLI takes in a kit (the engine's public name is RightNow). 0.1.4 reads both names; the kit
+ * packer writes the new ones only after 0.1.4 is the oldest release RightNow answers, so no kit names an id its CLI cannot read.
+ */
+export const KIT_SCHEMAS = ["rightnow-kit.v1", "uk-kit-manifest.v1"] as const;
+/** The verify program's result: the file it writes, named as its schema. The manifest says which one (verify.writes). */
+export const VERIFY_OUTS = ["rightnow-verify-out.v1", "uk-verify-out.v1"] as const;
+export type VerifyOutName = (typeof VERIFY_OUTS)[number];
 
 type Env = Record<string, string | undefined>;
 
@@ -34,7 +42,7 @@ function workChain(kitId: string, env: Env): string[] {
 }
 
 /**
- * The verify program's work folder: the engines' compile caches, the driver's cache and uk-verify-out.v1 go there, and
+ * The verify program's work folder: the engines' compile caches, the driver's cache and its result go there, and
  * the kit folder stays as shipped. It is `rightnow/verify/<kit id>` in this user's
  * cache folder, private to this user (mode 0700), never beside the kit: a folder beside the kit is wherever the kit
  * is, and another account that can make it first could plant an engine cache the program loads or forge its result.
@@ -102,6 +110,8 @@ export interface UkKit {
   /** health: the engine's health path (a plain path, else null), so an agent can tell when the served engine is ready. */
   serve: { port: number; ready_s: number; health: string | null };
   warm: boolean;
+  /** The file the verify program writes its result to, and that result's schema (the manifest's verify.writes). */
+  verifyOut: VerifyOutName;
   /** The parity grade the kit was sold at. */
   grade: "exact" | "envelope";
   /**
@@ -169,7 +179,7 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   } catch {
     throw bad("not JSON");
   }
-  if (!isObj(m) || m.schema !== "uk-kit-manifest.v1") throw bad("schema");
+  if (!isObj(m) || !(KIT_SCHEMAS as readonly unknown[]).includes(m.schema)) throw bad("schema");
   if (m.run !== null && m.run !== undefined && m.run !== manifest.run_id) throw bad("run");
   if (typeof m.optimized !== "boolean") throw bad("optimized");
   const fit = m.fit;
@@ -181,7 +191,8 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   if (typeof serve.ready_s !== "number" || !Number.isFinite(serve.ready_s) || serve.ready_s < 1 || serve.ready_s > 86_400) throw bad("serve.ready_s");
   const health = typeof serve.health === "string" && /^\/[A-Za-z0-9_.\/-]{0,63}$/.test(serve.health) ? serve.health : null;
   const v = m.verify;
-  if (!isObj(v) || v.contract !== VERIFY_OUT || v.runner !== PROGRAM_FILES.verify || v.writes !== VERIFY_OUT) throw bad("verify");
+  const verifyOut = isObj(v) ? VERIFY_OUTS.find((name) => name === v.contract) : undefined;
+  if (!isObj(v) || verifyOut === undefined || v.runner !== PROGRAM_FILES.verify || v.writes !== verifyOut) throw bad("verify");
   const figures = m.figures;
   if (!isObj(figures) || (figures.grade !== "exact" && figures.grade !== "envelope") || !isObj(figures.loads)) throw bad("figures");
   // The loads' numbers are read as tokens per second per user (verify reads the same unit): a kit that measured
@@ -199,5 +210,5 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   for (const path of [PROGRAM_FILES.serve, PROGRAM_FILES.rollback, PROGRAM_FILES.verify, ...(warm ? [PROGRAM_FILES.warm] : [])]) {
     if (!byPath.has(path)) throw bad(`the kit has no ${path}`);
   }
-  return { optimized: m.optimized, model: modelOf(fit.model), metric: unit, fit: { gpu: fit.gpu, engine: fit.engine }, serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade, loads, sha256: own.sha256 };
+  return { optimized: m.optimized, model: modelOf(fit.model), metric: unit, fit: { gpu: fit.gpu, engine: fit.engine }, serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade, loads, verifyOut, sha256: own.sha256 };
 }

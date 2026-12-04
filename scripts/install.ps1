@@ -39,7 +39,9 @@
 #   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 0.1.3
 #
 #   RIGHTNOW_VERSION          -Version      Pin a release, "0.1.3" or "v0.1.3".
-#                                           Default: the newest release.
+#                                           Default: the newest release. A
+#                                           release older than MIN_RELEASE is
+#                                           refused unless RIGHTNOW_ALLOW_OLD=1.
 #   RIGHTNOW_INSTALL_DIR      -InstallDir   Default: %USERPROFILE%\.local\bin
 #                                           (where install.sh puts it under Git
 #                                           Bash, so both installers agree).
@@ -558,16 +560,22 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '0.1.2'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '0.1.3'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 0.1.2.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 0.1.3.')
 			}
-			if (-not $Version -and ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE) {
+			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
+			if ($belowFloor -and -not $Version) {
 				Fail "the newest release is named as $releaseVersion, older than $MIN_RELEASE, the oldest this installer takes." @(
-					'Nothing has been installed. To install an older release on purpose, pin it: $env:RIGHTNOW_VERSION = ''<version>''')
+					'Nothing has been installed. Try again later, or report it to security@rightnowai.co.')
+			}
+			# An old release can carry what a later one fixed: below the floor only on purpose (security, 12-04).
+			if ($belowFloor -and $env:RIGHTNOW_ALLOW_OLD -ne '1') {
+				Fail "$releaseVersion is older than $MIN_RELEASE, the oldest this installer takes. Nothing has been installed." @(
+					'Install the newest release instead: leave out -Version and RIGHTNOW_VERSION.')
 			}
 			$sourceBase = "$DOWNLOAD_BASE_DEFAULT/$releaseVersion"
 			$sourceIsRelease = $true

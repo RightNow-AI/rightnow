@@ -7,14 +7,16 @@ import { toCredentials, type Session } from "../src/auth/session.ts";
 import { CliError, EXIT, forRun, SUPPORT_URL, tellPerson } from "../src/core/errors.ts";
 import { homeFolder, pathArg } from "../src/core/files.ts";
 import { emit, emitError, event, nextStep, selfBin, shellQuote, type AgentEvent, type Io } from "../src/core/output.ts";
-import { gpuGuard, LOCK, logTail, modelFolder, openKit, processStart } from "../src/kit/local.ts";
+import { gpuGuard, LOCK, logTail, maskSecrets, modelFolder, openKit, processStart } from "../src/kit/local.ts";
 import { doctor, runLocal } from "../src/machine/doctor.ts";
 import { parse } from "../src/core/args.ts";
 import { RECORD_COMMAND } from "../src/trace/record.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { writeHome } from "../src/kit/home.ts";
 import { checkKit, serverKit, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
-import { ensureVerifyWork, VERIFY_OUT } from "../src/kit/uk.ts";
+import { ensureVerifyWork } from "../src/kit/uk.ts";
+/** The test kits name the ids a kit made before 0.1.4 names (tests/fake-api.ts ukManifest). */
+const VERIFY_OUT = "uk-verify-out.v1";
 import { updateKit, updateText } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
@@ -623,6 +625,23 @@ describe("a long step says it runs, can be stopped from outside, and a failure c
     const kept = wide.lines();
     expect(kept.every((l) => l.length === 200)).toBe(true);
     expect(Buffer.byteLength(kept.join("\n"))).toBeLessThanOrEqual(4096);
+  });
+
+  test("a key the person passed to the engine never reaches the tail, and the engine's other words stay", () => {
+    const cases: [string, string][] = [
+      ["vllm serve /m --api-key sk-live-123 --port 8000", "vllm serve /m --api-key *** --port 8000"],
+      ["vllm serve /m --api-key=sk-a,sk-b", "vllm serve /m --api-key=***"],
+      ["--hf-token hf_abc --token 'two words'", "--hf-token *** --token ***"],
+      ["non-default args: {'model': '/m', 'api_key': ['k1', 'k2'], 'port': 8000}", "non-default args: {'model': '/m', 'api_key': ***, 'port': 8000}"],
+      ['{"token": "abc", "n": 1}', '{"token": ***, "n": 1}'],
+      ["HF_TOKEN=hf_abc ACCESS_TOKEN: xyz", "HF_TOKEN=*** ACCESS_TOKEN: ***"],
+      ["Authorization: Bearer abc.def", "Authorization: Bearer ***"],
+      ["max_num_batched_tokens=8192 bos_token_id=1 Avg generation throughput: 50.0 tokens/s", "max_num_batched_tokens=8192 bos_token_id=1 Avg generation throughput: 50.0 tokens/s"],
+    ];
+    for (const [line, want] of cases) expect(maskSecrets(line)).toBe(want);
+    const t = logTail();
+    t.add(Buffer.from("starting --api-key sk-live-123\n"));
+    expect(t.lines()).toEqual(["starting --api-key ***"]);
   });
 
   test("a kit pull stopped from outside ends at once and keeps what it downloaded", async () => {

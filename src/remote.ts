@@ -30,7 +30,8 @@ const s = (v: unknown, max = 80) => (typeof v === "string" ? clean(v, max) : nul
 const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 // "waiting": the run has not started measuring yet (requested, quoted, in review or queued for its GPU).
-const STATES = ["waiting", "measuring", "provisional", "confirmed", "no_gain", "failed"] as const;
+// verified: the kit passed its own verify on the customer's machine (once 0.1.4 is the oldest release answered).
+const STATES = ["waiting", "measuring", "provisional", "confirmed", "verified", "no_gain", "failed"] as const;
 const KIT_STATES = ["locked", "payment_pending", "ready"] as const;
 const word = <T extends string>(v: unknown, list: readonly T[]): T | "unknown" => (list.includes(v as T) ? (v as T) : "unknown");
 
@@ -74,7 +75,7 @@ function runRow(x: Record<string, unknown>): RunRow | null {
 
 const obj = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
-// The closed words of uk-run-event.v1 (the run's events) that `rightnow run` hands on.
+// The closed words of rightnow-run-event.v1 (uk-run-event.v1 before 0.1.4) that `rightnow run` hands on.
 const GRADES = ["exact", "tiny"] as const;
 const METRICS = ["tokens_per_second_per_user", "first_token_ms"] as const;
 const ROW_STATES = ["provisional", "confirmed"] as const;
@@ -120,7 +121,7 @@ function resultRow(v: unknown): ResultRow | null {
 }
 
 /**
- * A run's result as the CLI hands it on, read member by member from the run's newest uk-run-event.v1 event (the one
+ * A run's result as the CLI hands it on, read member by member from the run's newest run event (rightnow-run-event.v1, or uk-run-event.v1) (the one
  * GET /optimizations/{id} answers as `result`): the grade's word, the headline and rows as closed words and numbers,
  * and how the run ended. Nothing else of the server's object passes (no sentence, no other member), so no text the
  * server wrote reaches an agent.
@@ -358,8 +359,11 @@ export const REMOTE_COMMANDS: Command[] = [
         trace: trace ? { accepted: trace.accepted === true, rows: n(trace.rows) } : null,
         result: runResult(b.result),
       };
-      const next = data.kit_state === "ready" ? [nextStep(["kit", "pull"], { name: "id", value: id }, { dir: runFolder(id) })] : [];
-      const kit = data.kit_state === "ready" ? `ready: ${nextLine(next[0]!)}` : data.kit_state === "payment_pending" ? "waiting for the payment to clear" : data.kit_state === "locked" ? "not ready yet" : "unknown";
+      // A paid kit is delivered by the pull itself: while its payment clears, the pull is still the next
+      // step, and it answers payment_not_cleared until then.
+      const pullable = data.kit_state === "ready" || data.kit_state === "payment_pending";
+      const next = pullable ? [nextStep(["kit", "pull"], { name: "id", value: id }, { dir: runFolder(id) })] : [];
+      const kit = data.kit_state === "ready" ? `ready: ${nextLine(next[0]!)}` : data.kit_state === "payment_pending" ? `paid, the payment is clearing: ${nextLine(next[0]!)} downloads it once it clears` : data.kit_state === "locked" ? "not ready yet" : "unknown";
       const text = [
         `Run ${id}: ${data.state}`,
         `  ${data.order.gpu_count ?? "?"}x ${data.order.gpu_name ?? "?"}, ${data.order.engine ?? "?"} ${data.order.engine_version ?? ""}`.trimEnd(),

@@ -17,13 +17,18 @@ curl -fsSL https://www.rightnowai.co/cli/install.sh | sh
 # Windows PowerShell 5.1 or PowerShell 7, no Git Bash
 irm https://www.rightnowai.co/cli/install.ps1 | iex
 
-# Or with npm (Node 18 or later): the same signed binary, in a package per platform
+# Or with npm (Node 18 or later): the same binaries, in a package per platform
 npm i -g @rightnowai/cli
 ```
 
-Both check SHA256SUMS against the same pinned Ed25519 release key before anything is written (`scripts/install.sh`,
-`scripts/install.ps1`; the PowerShell one carries its own RFC 8032 check, since Windows has none built in). The
-website serves the same files at `https://www.rightnowai.co/cli/`.
+Both installers check SHA256SUMS against the same pinned Ed25519 release key before anything is written
+(`scripts/install.sh`, `scripts/install.ps1`; the PowerShell one carries its own RFC 8032 check, since Windows has none
+built in). The website serves the same files at `https://www.rightnowai.co/cli/`.
+
+From 0.1.4 the npm launcher makes the same check before every start (`scripts/npm/launcher.cjs`): the platform package
+carries the release's SHA256SUMS and its signature, the launcher's package carries the pinned key, and a binary whose
+sha256 is not the signed one never runs. npm releases before 0.1.4 run the binary unchecked: use the installers above
+for a checked install until 0.1.4 is on npm.
 
 ## Commands
 

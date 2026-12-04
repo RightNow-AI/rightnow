@@ -274,8 +274,9 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	});
 
 	// `latest` is not signed and every older release still verifies: a default install refuses a `latest` below the
-	// floor the installer carries (review of 2026-12-04). A pinned version is the caller's own choice.
-	itWin("refuses a latest that names a release older than its floor; a pinned version is not held to it", () => {
+	// floor the installer carries (review of 2026-12-04). A pinned version below it is refused too, unless
+	// RIGHTNOW_ALLOW_OLD=1 says so on purpose (security, 12-04).
+	itWin("refuses a latest, or a pinned version, older than its floor; RIGHTNOW_ALLOW_OLD=1 lets a pinned one through", () => {
 		const root = scratch();
 		writeFileSync(path.join(root, "latest"), "0.1.1\n");
 		const base = `file:///${root.replaceAll("\\", "/")}`;
@@ -289,8 +290,12 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(existsSync(bin)).toBe(false);
 		const pinnedOld = run(powershell!, ["-File", floored, "-InstallDir", bin, "-Version", "0.1.1"], { RIGHTNOW_INSTALL_BASE_URL: "" });
 		expect(pinnedOld.status).toBe(1);
-		expect(pinnedOld.stdout).not.toContain("older than");
-		expect(pinnedOld.stdout).toContain("has no SHA256SUMS");
+		expect(pinnedOld.stdout).toContain(`0.1.1 is older than ${floor}, the oldest this installer takes. Nothing has been installed.`);
+		expect(pinnedOld.stdout).not.toContain("has no SHA256SUMS");
+		const allowedOld = run(powershell!, ["-File", floored, "-InstallDir", bin, "-Version", "0.1.1"], { RIGHTNOW_INSTALL_BASE_URL: "", RIGHTNOW_ALLOW_OLD: "1" });
+		expect(allowedOld.status).toBe(1);
+		expect(allowedOld.stdout).not.toContain("older than");
+		expect(allowedOld.stdout).toContain("has no SHA256SUMS");
 	});
 
 	itWin("in Constrained Language Mode it says why, installs nothing and leaves nothing in the window", () => {
