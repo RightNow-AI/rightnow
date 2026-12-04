@@ -1,0 +1,813 @@
+#
+# RightNow CLI installer for Windows, in plain PowerShell: Windows PowerShell 5.1
+# (built into Windows 10 and 11) or PowerShell 7. No Git Bash, no openssl, no
+# admin rights.
+#
+#   irm https://www.rightnowai.co/cli/install.ps1 | iex
+#
+# Installs the standalone `rightnow` binary (rightnow-windows-x64.exe, renamed
+# rightnow.exe), which needs no Node and no Python on the machine. The binary
+# is verified against the release's SHA256SUMS file, and SHA256SUMS is itself
+# checked against an Ed25519 signature made by a key pinned inside this script,
+# before anything is written into place. Windows has no Ed25519 check built in,
+# so this script carries one (RFC 8032, verification only, about 150 lines in
+# the ed25519 region below). Before it trusts that check it proves it here: a
+# known good signature must pass and the same signature with one bit changed
+# must fail, or nothing is installed.
+#
+# This is the same installer as https://www.rightnowai.co/cli/install.sh (the
+# one for Linux, macOS and Git Bash): the same files, the same pinned key, the
+# same order of checks, the same refusals.
+#
+# The check fails closed. It goes on unchecked in exactly two cases: the files
+# come from an explicit file:/// mirror that serves no SHA256SUMS.sig, or
+# RIGHTNOW_ALLOW_UNSIGNED=1 says to skip a missing signature on purpose. Both
+# say on their own line that the signature was not checked, and the checksum
+# comparison still runs and still refuses a bad file. What is never skipped: a
+# signature that fails. It ends the install.
+#
+# The installer does not change your PATH unless you ask it to (-AddToPath, or
+# RIGHTNOW_ADD_TO_PATH=1). Without that it prints the one line that adds the
+# folder to your user PATH. Run through `irm | iex`, it also adds the folder to
+# the PATH of the window you ran it in, so `rightnow` works there at once; that
+# change ends with the window.
+#
+# OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
+# take parameters, so set the variable first, or run the script as a block:
+#
+#   $env:RIGHTNOW_VERSION = '0.1.3'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 0.1.3
+#
+#   RIGHTNOW_VERSION          -Version      Pin a release, "0.1.3" or "v0.1.3".
+#                                           Default: the newest release.
+#   RIGHTNOW_INSTALL_DIR      -InstallDir   Default: %USERPROFILE%\.local\bin
+#                                           (where install.sh puts it under Git
+#                                           Bash, so both installers agree).
+#   RIGHTNOW_INSTALL_BASE_URL -BaseUrl      Take the files from this directory
+#                                           URL instead of a release: HTTPS, or
+#                                           an explicit file:/// mirror. Skips
+#                                           the version lookup.
+#   RIGHTNOW_ADD_TO_PATH=1    -AddToPath    Add the folder to your user PATH.
+#
+# RIGHTNOW_ALLOW_UNSIGNED=1 is the one escape hatch, and it has no parameter on
+# purpose: it lets an install go on when the source serves no SHA256SUMS.sig.
+# An ordinary install never needs it, and it never overrides a signature that
+# is served and fails.
+#
+# WHAT THE SIGNATURE PROVES. SHA256SUMS.sig is an Ed25519 signature over
+# SHA256SUMS. The public half of the key is pinned below as a literal and is
+# never downloaded, so a good signature proves: this script trusts one key,
+# that key signed this SHA256SUMS, and this SHA256SUMS names the hash of the
+# binary now on disk. It proves the file came out of the RightNow release
+# pipeline; it does not prove the pipeline was not subverted. It closes a
+# release file changed after publication, and a mirror or a network path that
+# serves something other than what was published.
+#
+# Report anything that fails a signature to security@rightnowai.co.
+
+param(
+	[string]$Version = '',
+	[string]$InstallDir = '',
+	[string]$BaseUrl = '',
+	[switch]$AddToPath
+)
+
+# Everything runs inside one script block, so `irm | iex` leaves no variable or
+# function behind in your window. A failure ends the block with a message; only
+# a script run as a file ends its process with an exit code, because `exit`
+# under `iex` would close your window.
+$rightnowInstallAsFile = [bool]$PSCommandPath
+$rightnowInstallFailed = $false
+# Run as a file, an option this script does not know lands in $args. Refuse it
+# rather than install the newest release into the default folder. (Under
+# `irm | iex` there are no options, and $args is your window's own.)
+if ($rightnowInstallAsFile -and $args.Count -gt 0) {
+	Write-Host ('rightnow install: unknown option ' + ($args -join ' ') + '. The options are -Version, -InstallDir, -BaseUrl and -AddToPath. Nothing has been installed.') -ForegroundColor Red
+	exit 2
+}
+& {
+	param([string]$Version, [string]$InstallDir, [string]$BaseUrl, [bool]$AddToPath)
+
+	Set-StrictMode -Version 2.0
+	$ErrorActionPreference = 'Stop'
+	$ProgressPreference = 'SilentlyContinue'
+
+	# A device policy (AppLocker or WDAC) can run PowerShell in Constrained
+	# Language Mode, where the signature check below cannot run. Say so before
+	# anything else, and install nothing.
+	if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+		Write-Host ('rightnow install: PowerShell here runs in ' + $ExecutionContext.SessionState.LanguageMode + ' mode (a device policy), so it cannot check the release signature. Nothing has been installed.') -ForegroundColor Red
+		Write-Host '  Install from Git Bash instead: curl -fsSL https://www.rightnowai.co/cli/install.sh | sh' -ForegroundColor Red
+		Set-Variable -Name rightnowInstallFailed -Value $true -Scope 1
+		return
+	}
+	# An alias in this window beats a function of the same name, even this
+	# block's own: an alias named Fail would turn every refusal (the signature
+	# check included) into a printed line. Refuse to run under one.
+	$shadowed = @(Get-Alias -ErrorAction SilentlyContinue | Where-Object { $_.Name -in @(
+		'Say', 'Fail', 'Get-Sha256Hex', 'Get-BytesSha256Hex', 'EdMod', 'EdInv', 'EdInt', 'EdAdd', 'EdMul', 'EdEqual', 'EdDecode',
+		'Test-Ed25519', 'ConvertFrom-Hex', 'Test-Ed25519Works', 'Get-ReleaseKey', 'Assert-HttpsUri', 'Get-MirrorFolder',
+		'Get-HttpClient', 'Save-RnFile', 'Get-ManifestHash', 'Read-Signature', 'Invoke-Version') } | ForEach-Object { $_.Name })
+	if ($shadowed.Count -gt 0) {
+		Write-Host ('rightnow install: this window has an alias named like a step of this installer (' + ($shadowed -join ', ') + '), so it would not run as written. Nothing has been installed.') -ForegroundColor Red
+		Write-Host '  Run it in a new PowerShell window.' -ForegroundColor Red
+		Set-Variable -Name rightnowInstallFailed -Value $true -Scope 1
+		return
+	}
+
+	$DOWNLOAD_BASE_DEFAULT = 'https://releases.rightnowai.co/rightnow-cli'
+	$ARTIFACT = 'rightnow-windows-x64.exe'
+	$BINARY = 'rightnow.exe'
+	$NOTICES = 'THIRD-PARTY-NOTICES.txt'
+	$MAX_SMALL = 1MB
+	$MAX_BINARY = 512MB
+
+	# The oldest release a default install takes from `latest`. That file is
+	# not signed, and every older release still verifies, so without this floor
+	# whoever can rewrite it could hand out an old release. This file is served
+	# by the website, not the release bucket, and publish.ts refuses a release
+	# whose installers name another floor. A pinned -Version is the caller's
+	# own choice and is not held to it.
+	$MIN_RELEASE = '0.1.3'
+
+	# The public half of the RightNow CLI release key (Ed25519), the same key
+	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
+	# the raw 32 byte key (the last 32 bytes of the DER); it is published with
+	# the release so it can be compared against a copy that did not arrive with
+	# this file.
+	$RELEASE_KEY_SPKI = 'MCowBQYDK2VwAyEAoeoLzC8fs/bb5EjXzee7Dgc/nC+Ygxc0nnapscwgfyg='
+	$RELEASE_KEY_FINGERPRINT = '234718cf3920ba73985a1f747e8929f08e88a95aa0af581843d3ef93009eb41f'
+
+	function Say([string]$Line) { Write-Host $Line }
+
+	# The failure, then each indented line of context under it. The message
+	# travels in the exception; the outer handler prints it once.
+	function Fail([string]$Message, [string[]]$Context = @()) {
+		$text = 'rightnow install: ' + $Message
+		foreach ($line in $Context) { $text += [Environment]::NewLine + '  ' + $line }
+		throw (New-Object System.Exception $text)
+	}
+
+	function Get-Sha256Hex([string]$Path) {
+		$sha = [System.Security.Cryptography.SHA256]::Create()
+		$stream = [System.IO.File]::OpenRead($Path)
+		try { $hash = $sha.ComputeHash($stream) } finally { $stream.Dispose(); $sha.Dispose() }
+		return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+	}
+
+	function Get-BytesSha256Hex([byte[]]$Bytes) {
+		$sha = [System.Security.Cryptography.SHA256]::Create()
+		try { $hash = $sha.ComputeHash($Bytes) } finally { $sha.Dispose() }
+		return (($hash | ForEach-Object { $_.ToString('x2') }) -join '')
+	}
+
+	#region ed25519
+	# Ed25519 signature verification, RFC 8032 section 5.1.7, in PowerShell over
+	# System.Numerics.BigInteger. Verification only: no secret ever exists here,
+	# so the timing of this arithmetic reveals nothing. Points are extended
+	# coordinates (X, Y, Z, T); the addition law of RFC 8032 section 5.1.4 is
+	# complete on this curve, so it also doubles. The check is the cofactorless
+	# one RFC 8032 and OpenSSL make: [S]B == R + [k]A, with S < L enforced.
+	try { Add-Type -AssemblyName System.Numerics } catch { }
+	$BI = [System.Numerics.BigInteger]
+	$EdP = $BI::Subtract($BI::Pow(2, 255), 19)
+	$EdL = $BI::Add($BI::Pow(2, 252), $BI::Parse('27742317777372353535851937790883648493'))
+	function EdMod($a) { $r = [System.Numerics.BigInteger]::Remainder($a, $EdP); if ($r.Sign -lt 0) { $r = [System.Numerics.BigInteger]::Add($r, $EdP) }; return $r }
+	function EdInv($a) { return [System.Numerics.BigInteger]::ModPow((EdMod $a), [System.Numerics.BigInteger]::Subtract($EdP, 2), $EdP) }
+	$EdD = EdMod ($BI::Multiply((New-Object System.Numerics.BigInteger -121665), (EdInv (New-Object System.Numerics.BigInteger 121666))))
+	$EdD2 = EdMod ($BI::Multiply($EdD, 2))
+	$EdSqrtM1 = $BI::ModPow(2, $BI::Divide($BI::Subtract($EdP, 1), 4), $EdP)
+
+	# A little-endian byte string as a non-negative integer.
+	function EdInt([byte[]]$Bytes) {
+		$wide = New-Object byte[] ($Bytes.Length + 1)
+		[Array]::Copy($Bytes, $wide, $Bytes.Length)
+		return (New-Object System.Numerics.BigInteger (, $wide))
+	}
+
+	function EdAdd($p1, $p2) {
+		$M = [System.Numerics.BigInteger]
+		$a = $M::Remainder($M::Multiply($M::Subtract($p1[1], $p1[0]), $M::Subtract($p2[1], $p2[0])), $EdP)
+		$b = $M::Remainder($M::Multiply($M::Add($p1[1], $p1[0]), $M::Add($p2[1], $p2[0])), $EdP)
+		$c = $M::Remainder($M::Multiply($M::Multiply($p1[3], $EdD2), $p2[3]), $EdP)
+		$d = $M::Remainder($M::Multiply($M::Multiply($p1[2], 2), $p2[2]), $EdP)
+		$e = $M::Subtract($b, $a); $f = $M::Subtract($d, $c); $g = $M::Add($d, $c); $h = $M::Add($b, $a)
+		return @(
+			$M::Remainder($M::Multiply($e, $f), $EdP),
+			$M::Remainder($M::Multiply($g, $h), $EdP),
+			$M::Remainder($M::Multiply($f, $g), $EdP),
+			$M::Remainder($M::Multiply($e, $h), $EdP))
+	}
+
+	# [s]P by double and add over the bits of s, lowest first.
+	function EdMul($s, $pt) {
+		$M = [System.Numerics.BigInteger]
+		$q = @($M::Zero, $M::One, $M::One, $M::Zero)
+		$bytes = $s.ToByteArray()
+		foreach ($byte in $bytes) {
+			for ($bit = 0; $bit -lt 8; $bit++) {
+				if (($byte -shr $bit) -band 1) { $q = EdAdd $q $pt }
+				$pt = EdAdd $pt $pt
+			}
+		}
+		return $q
+	}
+
+	function EdEqual($p1, $p2) {
+		$M = [System.Numerics.BigInteger]
+		$x = $M::Remainder($M::Subtract($M::Multiply($p1[0], $p2[2]), $M::Multiply($p2[0], $p1[2])), $EdP)
+		$y = $M::Remainder($M::Subtract($M::Multiply($p1[1], $p2[2]), $M::Multiply($p2[1], $p1[2])), $EdP)
+		return ($x.IsZero -and $y.IsZero)
+	}
+
+	# A 32 byte encoding as a point, or $null when it is not one.
+	function EdDecode([byte[]]$Encoded) {
+		$M = [System.Numerics.BigInteger]
+		if ($Encoded.Length -ne 32) { return $null }
+		$bytes = New-Object byte[] 32
+		[Array]::Copy($Encoded, $bytes, 32)
+		$sign = ($bytes[31] -shr 7) -band 1
+		$bytes[31] = $bytes[31] -band 0x7f
+		$y = EdInt $bytes
+		if ($M::Compare($y, $EdP) -ge 0) { return $null }
+		$y2 = EdMod ($M::Multiply($y, $y))
+		$x2 = EdMod ($M::Multiply($M::Subtract($y2, 1), (EdInv ($M::Add($M::Multiply($EdD, $y2), 1)))))
+		if ($x2.IsZero) {
+			if ($sign -eq 1) { return $null }
+			$x = $M::Zero
+		} else {
+			$x = $M::ModPow($x2, $M::Divide($M::Add($EdP, 3), 8), $EdP)
+			if (-not (EdMod ($M::Subtract($M::Multiply($x, $x), $x2))).IsZero) { $x = EdMod ($M::Multiply($x, $EdSqrtM1)) }
+			if (-not (EdMod ($M::Subtract($M::Multiply($x, $x), $x2))).IsZero) { return $null }
+			if ([int]($M::Remainder($x, 2)) -ne $sign) { $x = $M::Subtract($EdP, $x) }
+		}
+		return @($x, $y, $M::One, (EdMod ($M::Multiply($x, $y))))
+	}
+
+	# The base point B: y = 4/5, x even.
+	$EdBase = EdDecode ([byte[]](@(0x58) + @(,0x66 * 31)))
+
+	# True only when $Signature (64 bytes) is $PublicKey's (32 bytes) Ed25519
+	# signature over $Message.
+	function Test-Ed25519([byte[]]$PublicKey, [byte[]]$Message, [byte[]]$Signature) {
+		if ($PublicKey.Length -ne 32 -or $Signature.Length -ne 64) { return $false }
+		$a = EdDecode $PublicKey
+		if ($null -eq $a) { return $false }
+		$rBytes = New-Object byte[] 32
+		$sBytes = New-Object byte[] 32
+		[Array]::Copy($Signature, 0, $rBytes, 0, 32)
+		[Array]::Copy($Signature, 32, $sBytes, 0, 32)
+		$r = EdDecode $rBytes
+		if ($null -eq $r) { return $false }
+		$s = EdInt $sBytes
+		if ([System.Numerics.BigInteger]::Compare($s, $EdL) -ge 0) { return $false }
+		$sha = [System.Security.Cryptography.SHA512]::Create()
+		try {
+			$hashInput = New-Object byte[] (64 + $Message.Length)
+			[Array]::Copy($rBytes, 0, $hashInput, 0, 32)
+			[Array]::Copy($PublicKey, 0, $hashInput, 32, 32)
+			[Array]::Copy($Message, 0, $hashInput, 64, $Message.Length)
+			$digest = $sha.ComputeHash($hashInput)
+		} finally { $sha.Dispose() }
+		$k = [System.Numerics.BigInteger]::Remainder((EdInt $digest), $EdL)
+		$left = EdMul $s $EdBase
+		$right = EdAdd $r (EdMul $k $a)
+		return [bool](EdEqual $left $right)
+	}
+
+	function ConvertFrom-Hex([string]$Hex) {
+		$out = New-Object byte[] ($Hex.Length / 2)
+		for ($i = 0; $i -lt $out.Length; $i++) { $out[$i] = [Convert]::ToByte($Hex.Substring($i * 2, 2), 16) }
+		return , $out
+	}
+
+	# Proof that the check works in this PowerShell before it is trusted: RFC
+	# 8032 section 7.1, test 2 (one byte message) must pass, and the same
+	# signature with one bit changed must fail. A failure here is a PowerShell
+	# that cannot do the check, not evidence about the download.
+	function Test-Ed25519Works {
+		$key = ConvertFrom-Hex '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c'
+		$msg = ConvertFrom-Hex '72'
+		$sig = ConvertFrom-Hex ('92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da' + '085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00')
+		if (-not (Test-Ed25519 $key $msg $sig)) { return $false }
+		$sig[5] = $sig[5] -bxor 0x01
+		return (-not (Test-Ed25519 $key $msg $sig))
+	}
+	#endregion ed25519
+
+	function Get-ReleaseKey {
+		$der = [Convert]::FromBase64String($RELEASE_KEY_SPKI)
+		$prefix = ConvertFrom-Hex '302a300506032b6570032100'
+		if ($der.Length -ne 44) { Fail 'the pinned release key is not an Ed25519 key.' @('This installer is damaged. Download it again from https://www.rightnowai.co/cli/install.ps1') }
+		for ($i = 0; $i -lt 12; $i++) {
+			if ($der[$i] -ne $prefix[$i]) { Fail 'the pinned release key is not an Ed25519 key.' @('This installer is damaged. Download it again from https://www.rightnowai.co/cli/install.ps1') }
+		}
+		$raw = New-Object byte[] 32
+		[Array]::Copy($der, 12, $raw, 0, 32)
+		if ((Get-BytesSha256Hex $raw) -ne $RELEASE_KEY_FINGERPRINT) {
+			Fail 'the pinned release key does not match its fingerprint.' @('This installer is damaged. Download it again from https://www.rightnowai.co/cli/install.ps1')
+		}
+		return , $raw
+	}
+
+	# --------------------------------------------------------------- transfers
+
+	function Assert-HttpsUri([Uri]$Uri) {
+		if (-not $Uri.IsAbsoluteUri -or $Uri.Scheme -ne 'https') { Fail 'downloads require an HTTPS URL.' @([string]$Uri) }
+		if ($Uri.UserInfo) { Fail 'downloads require an HTTPS URL without user information.' }
+		if ($Uri.OriginalString -match '[\s\x00-\x1f\x7f]') { Fail 'download URLs must not contain whitespace or control characters.' }
+	}
+
+	# A file:/// mirror's folder, or $null when $Base is not one.
+	function Get-MirrorFolder([string]$Base) {
+		if (-not $Base.StartsWith('file:///')) { return $null }
+		$uri = New-Object Uri $Base
+		if (-not $uri.IsFile -or $uri.IsUnc -or $uri.Query -or $uri.Fragment) { Fail 'a file mirror must be a local folder: file:///C:/path/to/release' }
+		return $uri.LocalPath
+	}
+
+	# Held in a table so the functions below share one client without a
+	# script-scope variable, which `irm | iex` would leave in your window.
+	$state = @{ Client = $null }
+	function Get-HttpClient {
+		if ($null -eq $state.Client) {
+			Add-Type -AssemblyName System.Net.Http
+			$handler = New-Object System.Net.Http.HttpClientHandler
+			# Redirects are followed by hand below, so every hop is held to HTTPS.
+			$handler.AllowAutoRedirect = $false
+			# A company proxy that asks for a sign-in gets this window's Windows
+			# sign-in, as a browser on this machine would. It goes to the proxy
+			# only: the release server is never sent a credential. If this runtime
+			# will not take it, the client keeps its default proxy handling.
+			try {
+				if ($handler.PSObject.Properties['DefaultProxyCredentials']) {
+					$handler.DefaultProxyCredentials = [System.Net.CredentialCache]::DefaultCredentials
+				} else {
+					$proxy = [System.Net.WebRequest]::GetSystemWebProxy()
+					$proxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
+					$handler.Proxy = $proxy
+					$handler.UseProxy = $true
+				}
+			} catch { }
+			$client = New-Object System.Net.Http.HttpClient $handler
+			$client.Timeout = [TimeSpan]::FromMinutes(15)
+			$client.DefaultRequestHeaders.UserAgent.ParseAdd('rightnow-install-ps1/1')
+			$state.Client = $client
+		}
+		return $state.Client
+	}
+
+	# Saves $Url to $Destination (a new file). Returns $true, or $false when the
+	# file is not there (404 or a missing mirror file); any other failure ends
+	# the install.
+	function Save-RnFile([string]$Url, [string]$Destination, [long]$MaxBytes) {
+		$mirror = Get-MirrorFolder $Url
+		if ($null -ne $mirror) {
+			if (-not (Test-Path -LiteralPath $mirror -PathType Leaf)) { return $false }
+			if ((Get-Item -LiteralPath $mirror).Length -gt $MaxBytes) { Fail "$Url is larger than this installer accepts." }
+			Copy-Item -LiteralPath $mirror -Destination $Destination
+			return $true
+		}
+		$current = New-Object Uri $Url
+		$client = Get-HttpClient
+		for ($hop = 0; $hop -le 5; $hop++) {
+			Assert-HttpsUri $current
+			try {
+				$response = $client.GetAsync($current, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+			} catch {
+				Fail "could not reach $($current.Host)." @($_.Exception.GetBaseException().Message, 'Check the network or proxy, then run this again.')
+			}
+			try {
+				$code = [int]$response.StatusCode
+				if ($code -eq 301 -or $code -eq 302 -or $code -eq 303 -or $code -eq 307 -or $code -eq 308) {
+					$next = $response.Headers.Location
+					if ($null -eq $next) { Fail "$current answered a redirect with no address." }
+					if (-not $next.IsAbsoluteUri) { $next = New-Object Uri ($current, $next) }
+					$current = $next
+					continue
+				}
+				if ($code -eq 404) { return $false }
+				if ($code -eq 407) {
+					Fail "the proxy between this machine and $($current.Host) asked for a sign-in that this window's Windows account does not pass." @(
+						'Nothing has been installed. Ask your IT team to allow releases.rightnowai.co and www.rightnowai.co, or run this from a network without that proxy.')
+				}
+				if ($code -lt 200 -or $code -ge 300) { Fail "downloading $current failed: HTTP $code." }
+				$length = $response.Content.Headers.ContentLength
+				if ($null -ne $length -and $length -gt $MaxBytes) { Fail "$current is larger than this installer accepts." }
+				$in = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+				$out = New-Object System.IO.FileStream ($Destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+				try {
+					$buffer = New-Object byte[] 1048576
+					[long]$total = 0
+					# The client's timeout covers only the headers: a server that
+					# stops sending ends the install after a minute of silence, and a
+					# small file gets two minutes in all (install.sh: curl's
+					# --speed-time 60 and --max-time 120).
+					$watch = [System.Diagnostics.Stopwatch]::StartNew()
+					while ($true) {
+						$task = $in.ReadAsync($buffer, 0, $buffer.Length)
+						try { $arrived = $task.Wait([TimeSpan]::FromSeconds(60)) }
+						catch { Fail "downloading $current failed." @($_.Exception.GetBaseException().Message, 'Check the network or proxy, then run this again.') }
+						if (-not $arrived) { Fail "$current stopped sending for a minute." @('Nothing has been installed. Check the network or proxy, then run this again.') }
+						$read = $task.Result
+						if ($read -le 0) { break }
+						$total += $read
+						if ($total -gt $MaxBytes) { Fail "$current is larger than this installer accepts." }
+						if ($MaxBytes -le 8MB -and $watch.Elapsed.TotalSeconds -gt 120) { Fail "$current took more than two minutes for a small file." @('Nothing has been installed. Check the network or proxy, then run this again.') }
+						$out.Write($buffer, 0, $read)
+					}
+				} finally { $out.Dispose(); $in.Dispose() }
+				return $true
+			} finally { $response.Dispose() }
+		}
+		Fail "too many redirects downloading $Url."
+	}
+
+	# ------------------------------------------------------------------ checks
+
+	# The one line of SHA256SUMS for $Name: its lowercase hash, '' when it is not
+	# listed, or 'duplicate' / 'invalid' (the rules of install.sh's
+	# manifest_checksum: one "<hash>  <name>" line, "*<name>" accepted).
+	function Get-ManifestHash([string]$Name, [string]$SumsPath) {
+		$count = 0; $hash = ''; $malformed = $false
+		foreach ($raw in [System.IO.File]::ReadAllLines($SumsPath)) {
+			$fields = @($raw.TrimEnd("`r") -split '\s+' | Where-Object { $_ -ne '' })
+			$listed = $false
+			foreach ($field in $fields) { if ($field -ceq $Name -or $field -ceq ('*' + $Name)) { $listed = $true } }
+			if ($listed) {
+				$count++
+				$hash = $fields[0]
+				if ($fields.Count -ne 2 -or ($fields[1] -cne $Name -and $fields[1] -cne ('*' + $Name))) { $malformed = $true }
+			}
+		}
+		if ($count -eq 0) { return '' }
+		if ($count -gt 1) { return 'duplicate' }
+		if ($malformed -or $hash -notmatch '^[0-9a-fA-F]{64}$') { return 'invalid' }
+		return $hash.ToLowerInvariant()
+	}
+
+	# 64 raw bytes, or the base64 of them with any line wrapping; else $null.
+	function Read-Signature([string]$Path) {
+		$bytes = [System.IO.File]::ReadAllBytes($Path)
+		if ($bytes.Length -eq 64) { return , $bytes }
+		$text = -join ($bytes | Where-Object { $_ -gt 0x20 } | ForEach-Object { [char]$_ })
+		try { $decoded = [Convert]::FromBase64String($text) } catch { return $null }
+		if ($decoded.Length -ne 64) { return $null }
+		return , $decoded
+	}
+
+	# Runs $Exe --version with no stdin and returns @(exitCode, output).
+	function Invoke-Version([string]$Exe) {
+		$info = New-Object System.Diagnostics.ProcessStartInfo
+		$info.FileName = $Exe
+		$info.Arguments = '--version'
+		$info.UseShellExecute = $false
+		$info.RedirectStandardOutput = $true
+		$info.RedirectStandardError = $true
+		$info.RedirectStandardInput = $true
+		$info.CreateNoWindow = $true
+		$process = [System.Diagnostics.Process]::Start($info)
+		try {
+			$process.StandardInput.Close()
+			$errTask = $process.StandardError.ReadToEndAsync()
+			$outTask = $process.StandardOutput.ReadToEndAsync()
+			if (-not $process.WaitForExit(60000)) { try { $process.Kill() } catch { }; return @(124, 'it did not answer --version within 60 seconds') }
+			$text = ($outTask.GetAwaiter().GetResult() + $errTask.GetAwaiter().GetResult()).Trim()
+			return @($process.ExitCode, $text)
+		} finally { $process.Dispose() }
+	}
+
+	# --------------------------------------------------------------- the run
+
+	$staged = ''
+	$stagedNotices = ''
+	$noticesBackup = ''
+	$noticesDestination = ''
+	$noticesReplaced = $false
+	$tempDir = ''
+	$oldProtocols = $null
+	$oldCertCallback = $null
+	$oldCertPolicy = $null
+	$certHooksCleared = $false
+	try {
+		if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+			Fail 'this installer is for Windows.' @('On Linux and macOS: curl -fsSL https://www.rightnowai.co/cli/install.sh | sh')
+		}
+		if ($PSVersionTable.PSVersion.Major -lt 5) {
+			Fail "PowerShell $($PSVersionTable.PSVersion) is too old; this needs Windows PowerShell 5.1 or PowerShell 7."
+		}
+		$arch = $env:PROCESSOR_ARCHITEW6432
+		if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+		switch ($arch) {
+			'AMD64' { }
+			'ARM64' {
+				if ([Environment]::OSVersion.Version.Build -lt 22000) {
+					Fail 'this is Windows 10 on ARM, which cannot run x64 programs.' @('The RightNow CLI ships for x64 Windows; Windows 11 on ARM runs it.')
+				}
+				Say 'Windows on ARM: installing the x64 build, which Windows 11 runs through its x64 emulation.'
+			}
+			default { Fail "this machine is $arch; the RightNow CLI ships for 64-bit Windows (x64) only." }
+		}
+
+		# Windows PowerShell 5.1 may start with TLS 1.2 off; turn it on for this
+		# run and put the setting back after.
+		try {
+			$oldProtocols = [Net.ServicePointManager]::SecurityProtocol
+			[Net.ServicePointManager]::SecurityProtocol = $oldProtocols -bor [Net.SecurityProtocolType]::Tls12
+		} catch { $oldProtocols = $null }
+		# Windows PowerShell 5.1's HttpClient obeys two session-wide certificate
+		# hooks. One pasted earlier in this window to trust every certificate
+		# would turn off the TLS check for every download here, so both are
+		# cleared for this run and put back after.
+		try {
+			$oldCertCallback = [Net.ServicePointManager]::ServerCertificateValidationCallback
+			$oldCertPolicy = [Net.ServicePointManager]::CertificatePolicy
+			$certHooksCleared = $true
+			[Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+			[Net.ServicePointManager]::CertificatePolicy = $null
+		} catch { }
+
+		if (-not $Version) { $Version = [string]$env:RIGHTNOW_VERSION }
+		if (-not $InstallDir) { $InstallDir = [string]$env:RIGHTNOW_INSTALL_DIR }
+		if (-not $BaseUrl) { $BaseUrl = [string]$env:RIGHTNOW_INSTALL_BASE_URL }
+		if (-not $AddToPath) { $AddToPath = ($env:RIGHTNOW_ADD_TO_PATH -eq '1') }
+		$allowUnsigned = ($env:RIGHTNOW_ALLOW_UNSIGNED -eq '1')
+		if (-not $InstallDir) { $InstallDir = Join-Path $HOME '.local\bin' }
+		$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+		# A folder (or a junction) under the program's name would be moved aside
+		# and deleted with everything in it: refuse before anything is fetched.
+		if (Test-Path -LiteralPath (Join-Path $InstallDir $BINARY) -PathType Container) {
+			Fail "$(Join-Path $InstallDir $BINARY) is a folder, not the rightnow program." @('Nothing has been installed. Move it aside or pick another install folder.')
+		}
+
+		$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ('rightnow-install-' + [Guid]::NewGuid().ToString('n'))
+		New-Item -ItemType Directory -Path $tempDir | Out-Null
+
+		# ------------------------------------------------------- where from
+		$releaseVersion = ''
+		if ($BaseUrl) {
+			$BaseUrl = $BaseUrl.TrimEnd('/')
+			if ($null -eq (Get-MirrorFolder $BaseUrl)) { Assert-HttpsUri (New-Object Uri $BaseUrl) }
+			$sourceBase = $BaseUrl
+			$sourceIsRelease = $false
+			$sourceLabel = $BaseUrl
+		} else {
+			if ($Version) {
+				$releaseVersion = $Version.Trim()
+				if ($releaseVersion.StartsWith('v')) { $releaseVersion = $releaseVersion.Substring(1) }
+			} else {
+				$latestFile = Join-Path $tempDir 'latest'
+				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '0.1.2'")
+				}
+				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
+			}
+			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 0.1.2.')
+			}
+			if (-not $Version -and ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE) {
+				Fail "the newest release is named as $releaseVersion, older than $MIN_RELEASE, the oldest this installer takes." @(
+					'Nothing has been installed. To install an older release on purpose, pin it: $env:RIGHTNOW_VERSION = ''<version>''')
+			}
+			$sourceBase = "$DOWNLOAD_BASE_DEFAULT/$releaseVersion"
+			$sourceIsRelease = $true
+			$sourceLabel = "release $releaseVersion"
+		}
+		$isMirror = ($null -ne (Get-MirrorFolder $sourceBase))
+
+		# ------------------------------------------------- the signature check
+		$releaseKey = Get-ReleaseKey
+		if (-not (Test-Ed25519Works)) {
+			Fail 'this PowerShell cannot check Ed25519 signatures, so nothing has been installed.' @(
+				'Its own known-answer test failed. Try PowerShell 7 (winget install Microsoft.PowerShell),',
+				'or install from Git Bash: curl -fsSL https://www.rightnowai.co/cli/install.sh | sh')
+		}
+
+		Say "Installing rightnow from $sourceLabel"
+		$sums = Join-Path $tempDir 'SHA256SUMS'
+		if (-not (Save-RnFile "$sourceBase/SHA256SUMS" $sums $MAX_SMALL)) {
+			Fail "$sourceLabel has no SHA256SUMS." @('Nothing has been installed. This release is incomplete.')
+		}
+		$sigFile = Join-Path $tempDir 'SHA256SUMS.sig'
+		if (-not (Save-RnFile "$sourceBase/SHA256SUMS.sig" $sigFile $MAX_SMALL)) {
+			if (-not $isMirror -and -not $allowUnsigned) {
+				Fail "$sourceLabel serves no SHA256SUMS.sig, so its files cannot be authenticated. Nothing has been installed." @(
+					'Every RightNow release is signed. A release without its signature is one',
+					'that was changed, or a mirror that is not serving what was published.',
+					'Do not run these bytes. Report it to security@rightnowai.co.')
+			}
+			$why = 'SHA256SUMS.sig is not there'
+			if ($allowUnsigned) { $why += ' and RIGHTNOW_ALLOW_UNSIGNED=1' } else { $why += ' on this file mirror' }
+			Say "SIGNATURE NOT CHECKED: $why. The checksums below are not authenticated."
+		} else {
+			Say 'Verifying signature'
+			$signature = Read-Signature $sigFile
+			if ($null -eq $signature) {
+				Fail 'SHA256SUMS.sig is not an Ed25519 signature. Nothing has been installed.' @(
+					'It is neither 64 raw bytes nor the base64 form of them.',
+					'A signature file that is not a signature means the published file was replaced.',
+					'Do not use this download.')
+			}
+			if (-not (Test-Ed25519 $releaseKey ([System.IO.File]::ReadAllBytes($sums)) $signature)) {
+				Fail 'SIGNATURE VERIFICATION FAILED on SHA256SUMS. Nothing has been installed.' @(
+					'SHA256SUMS was not signed by the RightNow release key',
+					$RELEASE_KEY_FINGERPRINT,
+					'which is pinned inside this installer.',
+					'',
+					'This is not a damaged download. A damaged file fails the checksum,',
+					'it does not carry a signature that verifies against the wrong key.',
+					"Someone has changed what $sourceLabel is serving, or something",
+					'between you and it is rewriting the response.',
+					'Do not run these bytes. Report it to security@rightnowai.co.')
+			}
+			Say "Signature verified. SHA256SUMS was signed by release key $RELEASE_KEY_FINGERPRINT"
+		}
+
+		# --------------------------------------------------------- the binary
+		$expected = Get-ManifestHash $ARTIFACT $sums
+		if ($expected -eq '') { Fail "$sourceLabel has no $ARTIFACT." @('Nothing has been installed.') }
+		if ($expected -eq 'duplicate') { Fail "SHA256SUMS contains a duplicate entry for $ARTIFACT." @('Nothing has been installed.') }
+		if ($expected -eq 'invalid') { Fail "SHA256SUMS must contain exactly one valid sha256 hash for $ARTIFACT." @('Nothing has been installed.') }
+
+		$writeHint = 'Choose a folder you can write with -InstallDir, or set $env:RIGHTNOW_INSTALL_DIR first. Nothing has been installed.'
+		if (-not (Test-Path -LiteralPath $InstallDir)) {
+			try { New-Item -ItemType Directory -Path $InstallDir | Out-Null }
+			catch { Fail "could not create $InstallDir." @($_.Exception.GetBaseException().Message, $writeHint) }
+		}
+		if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) { Fail "$InstallDir is not a folder." }
+		$probe = Join-Path $InstallDir (".rightnow-write-check.$PID")
+		try { [System.IO.File]::WriteAllBytes($probe, [byte[]]@()); Remove-Item -LiteralPath $probe -Force }
+		catch { Fail "cannot write to $InstallDir." @($_.Exception.GetBaseException().Message, $writeHint) }
+		$staged = Join-Path $InstallDir (".$ARTIFACT.download.$PID")
+		Say "Downloading $ARTIFACT"
+		if (-not (Save-RnFile "$sourceBase/$ARTIFACT" $staged $MAX_BINARY)) {
+			Fail "$sourceLabel lists $ARTIFACT but does not serve it." @('Nothing has been installed. This release is incomplete.')
+		}
+		$actual = Get-Sha256Hex $staged
+		if ($actual -ne $expected) {
+			Fail "checksum mismatch on $ARTIFACT. Nothing has been installed." @(
+				"expected  $expected",
+				"got       $actual",
+				'The download is damaged or it is not the file the release published.',
+				'Try again, and if it happens twice do not use the file.')
+		}
+
+		# Older releases did not list notices. Once listed, they are downloaded
+		# and verified before the binary runs or either installed file changes.
+		$noticesExpected = Get-ManifestHash $NOTICES $sums
+		if ($noticesExpected -eq 'duplicate') { Fail "SHA256SUMS contains a duplicate entry for $NOTICES." @('Nothing has been installed.') }
+		if ($noticesExpected -eq 'invalid') { Fail "SHA256SUMS must contain exactly one valid sha256 hash for $NOTICES." @('Nothing has been installed.') }
+		if ($noticesExpected) {
+			$stagedNotices = Join-Path $InstallDir (".$NOTICES.download.$PID")
+			Say "Downloading $NOTICES"
+			if (-not (Save-RnFile "$sourceBase/$NOTICES" $stagedNotices ($MAX_SMALL * 8))) {
+				Fail "could not download $NOTICES listed in SHA256SUMS." @('Nothing has been installed. This release is incomplete.')
+			}
+			$noticesActual = Get-Sha256Hex $stagedNotices
+			if ($noticesActual -ne $noticesExpected) {
+				Fail "checksum mismatch on $NOTICES. Nothing has been installed." @("expected  $noticesExpected", "got       $noticesActual", 'Try again, and if it happens twice do not use the file.')
+			}
+		}
+
+		# Run the staged copy before it takes the real name: a binary that
+		# cannot run here must not replace one that can.
+		$run = Invoke-Version $staged
+		if ($run[0] -ne 0) {
+			Fail 'the downloaded binary passed its checksum but will not run here.' @([string]$run[1], 'Nothing has been replaced. It needs 64-bit Windows 10 or 11.')
+		}
+		$installedVersion = [string]$run[1]
+		# An older signed release served in place of the one asked for passes
+		# the signature check; the binary's own version line does not.
+		if ($sourceIsRelease -and $installedVersion -ne "rightnow $releaseVersion") {
+			Fail "this release serves $installedVersion, not rightnow $releaseVersion." @('Nothing has been replaced.')
+		}
+
+		# ------------------------------------------------------ into place
+		if ($stagedNotices) {
+			$noticesDestination = Join-Path $InstallDir $NOTICES
+			if (Test-Path -LiteralPath $noticesDestination) {
+				if (-not (Test-Path -LiteralPath $noticesDestination -PathType Leaf)) { Fail "$noticesDestination is not a file." @('Nothing has been replaced. Move it aside and try again.') }
+				$noticesBackup = Join-Path $InstallDir (".$NOTICES.previous.$PID")
+				Copy-Item -LiteralPath $noticesDestination -Destination $noticesBackup
+			}
+			$noticesReplaced = $true
+			Move-Item -LiteralPath $stagedNotices -Destination $noticesDestination -Force
+			$stagedNotices = ''
+		}
+
+		# Windows will not overwrite a program that is running (a coding
+		# agent's `rightnow mcp`), but it lets one be renamed: the old one steps
+		# aside first, and comes back if the new one cannot take its name.
+		$destination = Join-Path $InstallDir $BINARY
+		$previous = ''
+		if (Test-Path -LiteralPath $destination) {
+			$previous = Join-Path $InstallDir (".rightnow.previous.$PID.exe")
+			try { Move-Item -LiteralPath $destination -Destination $previous }
+			catch { Fail "could not move $destination aside." @('Nothing has been replaced. Stop any rightnow that is running (an agent''s MCP server), then run this again.') }
+		}
+		try { Move-Item -LiteralPath $staged -Destination $destination }
+		catch {
+			if ($previous) { try { Move-Item -LiteralPath $previous -Destination $destination } catch { } }
+			Fail "could not move the new binary into $destination." @('Nothing has been replaced.')
+		}
+		$staged = ''
+		$noticesReplaced = $false
+		if ($noticesBackup) { Remove-Item -LiteralPath $noticesBackup -Force -ErrorAction SilentlyContinue; $noticesBackup = '' }
+		if ($previous) {
+			try { Remove-Item -LiteralPath $previous -Force }
+			catch { Say "The previous rightnow.exe is still running. It stays at $previous; delete it once it stops." }
+		}
+
+		# ----------------------------------------------------------- report
+		Say ''
+		Say "Installed $installedVersion to $destination"
+		$userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
+		$machinePath = [string][Environment]::GetEnvironmentVariable('Path', 'Machine')
+		# On the machine PATH already, new terminals find it too: nothing to add.
+		$onUserPath = @(($userPath + ';' + $machinePath) -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) }).Count -gt 0
+		if (-not $onUserPath -and $AddToPath) {
+			# The stored value, %VARS% unexpanded, written back as the same
+			# expandable kind; then the change is announced so new terminals
+			# see it.
+			$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+			try {
+				$raw = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+				$joined = if ($raw) { $raw.TrimEnd(';') + ';' + $InstallDir } else { $InstallDir }
+				$envKey.SetValue('Path', $joined, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+			} finally { $envKey.Dispose() }
+			[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', $null, 'User')
+			$onUserPath = $true
+			Say "Added $InstallDir to your user PATH. New terminals will find rightnow."
+		}
+		$onSessionPath = @($env:Path -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) }).Count -gt 0
+		# `powershell -c "irm ... | iex"` from cmd, Git Bash or CI ends with this
+		# command, so its PATH dies with it: claim this window only when one stays open.
+		$hostArgs = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
+		$oneShot = (@($hostArgs | Where-Object { $_ -match '^[-/](c|co|com|comm|comma|comman|command|e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand|f|fi|fil|file)$' }).Count -gt 0) -and
+			(@($hostArgs | Where-Object { $_ -match '^[-/]noe(x(it?)?)?$' }).Count -eq 0)
+		if (-not $onSessionPath -and -not $rightnowInstallAsFile) {
+			$env:Path = $env:Path.TrimEnd(';') + ';' + $InstallDir
+			if (-not $oneShot) { Say 'rightnow works in this window now.' }
+		}
+		if (-not $onUserPath) {
+			Say ''
+			Say "$InstallDir is not on your user PATH, so new terminals will not find rightnow."
+			Say 'To add it, run the installer again with -AddToPath, or with this set first:'
+			Say ''
+			Say "  `$env:RIGHTNOW_ADD_TO_PATH = '1'"
+			Say ''
+			Say 'Until then the full paths below work.'
+		}
+		# Exact lines with the full path, doctor first: they run before PATH is set and in a new terminal.
+		# PowerShell runs a quoted path only after &. cmd takes no single quotes, so its line (which Git Bash
+		# runs too) has double quotes, which a Windows path never holds.
+		$psPath = $destination.Replace("'", "''")
+		Say ''
+		Say 'Next, check this machine, then sign in. In PowerShell:'
+		Say ''
+		Say "  & '$psPath' doctor --json"
+		Say "  & '$psPath' login --json"
+		Say ''
+		Say 'In cmd or Git Bash:'
+		Say ''
+		Say "  `"$destination`" doctor --json"
+		Say "  `"$destination`" login --json"
+		Say ''
+		Say "A coding agent can run it as an MCP server: & '$psPath' mcp"
+		Say "Every command: & '$psPath' --help"
+		Say ''
+		Say 'This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.'
+	} catch {
+		Write-Host $_.Exception.Message -ForegroundColor Red
+		# The block's caller reads this; nothing is returned through the
+		# pipeline, so stray output can never turn a success into a failure.
+		Set-Variable -Name rightnowInstallFailed -Value $true -Scope 1
+	} finally {
+		if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+		if ($stagedNotices) { Remove-Item -LiteralPath $stagedNotices -Force -ErrorAction SilentlyContinue }
+		if ($noticesReplaced -and $noticesBackup -and $noticesDestination) {
+			try { Move-Item -LiteralPath $noticesBackup -Destination $noticesDestination -Force }
+			catch { Write-Host "rightnow install: could not restore the previous notices. They remain at $noticesBackup" -ForegroundColor Red }
+		} elseif ($noticesReplaced -and -not $noticesBackup -and $noticesDestination) {
+			Remove-Item -LiteralPath $noticesDestination -Force -ErrorAction SilentlyContinue
+		}
+		if ($tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
+		if ($null -ne $state.Client) { $state.Client.Dispose() }
+		if ($null -ne $oldProtocols) { try { [Net.ServicePointManager]::SecurityProtocol = $oldProtocols } catch { } }
+		if ($certHooksCleared) {
+			try { [Net.ServicePointManager]::ServerCertificateValidationCallback = $oldCertCallback } catch { }
+			try { [Net.ServicePointManager]::CertificatePolicy = $oldCertPolicy } catch { }
+		}
+	}
+} $Version $InstallDir $BaseUrl ([bool]$AddToPath)
+
+$rightnowInstallFailedNow = $rightnowInstallFailed
+# Under `irm | iex` the parameters above land in your window; take them back out.
+Remove-Variable rightnowInstallFailed, rightnowInstallAsFile -ErrorAction SilentlyContinue
+if (-not $PSCommandPath) { Remove-Variable Version, InstallDir, BaseUrl, AddToPath -ErrorAction SilentlyContinue }
+if ($rightnowInstallFailedNow) {
+	Remove-Variable rightnowInstallFailedNow -ErrorAction SilentlyContinue
+	if ($PSCommandPath) { exit 1 }
+	throw 'rightnow install did not finish (the reason is above).'
+}
+Remove-Variable rightnowInstallFailedNow -ErrorAction SilentlyContinue

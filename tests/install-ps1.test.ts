@@ -1,0 +1,357 @@
+// Windows PowerShell installer tests (scripts/install.ps1). The installer checks Ed25519 itself, in PowerShell, so
+// these prove that check on RFC 8032's vectors, then run the whole chain over a file:/// mirror with a test-local copy
+// pinned to a test key, and a fake rightnow.exe that Windows PowerShell 5.1 compiles. The key pin itself is checked
+// on every platform: both installers must trust the same release key.
+import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+
+// Every test here starts Windows PowerShell, and some compile a fake rightnow.exe first: on a busy machine that alone
+// passes bun's 5 second default. Each spawn has its own 120 second limit (run, below), so the test limit matches it.
+setDefaultTimeout(120_000);
+
+const shipped = readFileSync(path.resolve("scripts/install.ps1"), "utf8");
+const shippedSh = readFileSync(path.resolve("scripts/install.sh"), "utf8");
+
+// powershell.exe is Windows PowerShell 5.1, the one every Windows 10 and 11 has; pwsh is PowerShell 7 where installed.
+const powershell = process.platform === "win32" ? "powershell.exe" : null;
+const anyPowerShell = powershell ?? (Bun.which("pwsh") ? "pwsh" : null);
+const itPs = it.skipIf(anyPowerShell === null);
+const itWin = it.skipIf(powershell === null);
+
+const run = (exe: string, args: string[], env: Record<string, string> = {}) =>
+	spawnSync(exe, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args], {
+		encoding: "utf8",
+		timeout: 120_000,
+		env: { ...process.env, ...env },
+	});
+
+const roots: string[] = [];
+const scratch = (): string => {
+	const root = mkdtempSync(path.join(tmpdir(), "rightnow-ps1-"));
+	roots.push(root);
+	return root;
+};
+afterAll(() => {
+	for (const root of roots) rmSync(root, { recursive: true, force: true });
+});
+
+describe("the pinned release key", () => {
+	it("is the key install.sh pins, and its fingerprint is sha256 of the raw key", () => {
+		const spki = /\$RELEASE_KEY_SPKI = '([A-Za-z0-9+/=]+)'/u.exec(shipped)?.[1];
+		const fingerprint = /\$RELEASE_KEY_FINGERPRINT = '([0-9a-f]{64})'/u.exec(shipped)?.[1];
+		const shPem = /-----BEGIN PUBLIC KEY-----\n([A-Za-z0-9+/=]+)\n-----END PUBLIC KEY-----/u.exec(shippedSh)?.[1];
+		const shFingerprint = /RELEASE_KEY_FINGERPRINT="([0-9a-f]{64})"/u.exec(shippedSh)?.[1];
+		expect(spki).toBe(shPem);
+		expect(fingerprint).toBe(shFingerprint);
+		const raw = Buffer.from(spki!, "base64").subarray(12);
+		expect(createHash("sha256").update(raw).digest("hex")).toBe(fingerprint!);
+	});
+
+	it("is plain ASCII, so Invoke-RestMethod and Invoke-Expression read it the same under every code page", () => {
+		expect(/[^\x09\x0a\x0d\x20-\x7e]/u.test(shipped)).toBe(false);
+	});
+});
+
+// Each check starts PowerShell and does the curve math in it, about 1.7 s on the CI runner: bun's 5 s default stopped
+// the third start on a busy runner, so these take a minute.
+describe("the Ed25519 check, in PowerShell", () => {
+	// The verifier is the script's #region ed25519, run alone, so a test never touches the network.
+	const region = shipped.slice(shipped.indexOf("\t#region ed25519"), shipped.indexOf("\t#endregion ed25519"));
+	const verify = (key: Buffer, message: Buffer, signature: Buffer): string => {
+		const dir = scratch();
+		const harness = path.join(dir, "verify.ps1");
+		writeFileSync(path.join(dir, "msg"), message);
+		writeFileSync(
+			harness,
+			[
+				"$ErrorActionPreference = 'Stop'",
+				"Set-StrictMode -Version 2.0",
+				region,
+				`$key = ConvertFrom-Hex '${key.toString("hex")}'`,
+				`$sig = ConvertFrom-Hex '${signature.toString("hex")}'`,
+				"$msg = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'msg'))",
+				"Write-Output ('works=' + (Test-Ed25519Works) + ' valid=' + (Test-Ed25519 $key $msg $sig))",
+			].join("\n"),
+		);
+		const out = run(anyPowerShell!, ["-File", harness]);
+		expect(out.stderr).toBe("");
+		return out.stdout.trim();
+	};
+
+	itPs("passes RFC 8032 test 1 and refuses it with one bit changed", () => {
+		const key = Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex");
+		const sig = Buffer.from(
+			"e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+			"hex",
+		);
+		expect(verify(key, Buffer.alloc(0), sig)).toBe("works=True valid=True");
+		const flipped = Buffer.from(sig);
+		flipped[63] = flipped[63]! ^ 0x01;
+		expect(verify(key, Buffer.alloc(0), flipped)).toBe("works=True valid=False");
+	}, 60_000);
+
+	itPs("agrees with node:crypto on a fresh key, and refuses another key's signature and S + L", () => {
+		const message = Buffer.from("50a5662a  rightnow-windows-x64.exe\n");
+		const mine = generateKeyPairSync("ed25519");
+		const other = generateKeyPairSync("ed25519");
+		const raw = mine.publicKey.export({ format: "der", type: "spki" }).subarray(12);
+		const sig = cryptoSign(null, message, mine.privateKey);
+		expect(verify(raw, message, sig)).toBe("works=True valid=True");
+		expect(verify(raw, message, cryptoSign(null, message, other.privateKey))).toBe("works=True valid=False");
+		// S + L is the same point but not the canonical scalar: RFC 8032 refuses it, and so must this.
+		const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+		let s = 0n;
+		for (let i = 63; i >= 32; i--) s = (s << 8n) | BigInt(sig[i]!);
+		s += L;
+		const bumped = Buffer.from(sig);
+		for (let i = 32; i < 64; i++) {
+			bumped[i] = Number(s & 0xffn);
+			s >>= 8n;
+		}
+		expect(verify(raw, message, bumped)).toBe("works=True valid=False");
+	}, 60_000);
+});
+
+describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)", () => {
+	const keys = generateKeyPairSync("ed25519");
+	const spki = keys.publicKey.export({ format: "der", type: "spki" });
+	const fingerprint = createHash("sha256").update(spki.subarray(12)).digest("hex");
+	let fakeExe = "";
+	let pinned = "";
+	const notices = Buffer.from("third party notices fixture\n");
+
+	beforeAll(() => {
+		if (powershell === null) return;
+		const dir = scratch();
+		fakeExe = path.join(dir, "fake.exe");
+		const source =
+			'public static class P { public static int Main(string[] a) { System.Console.WriteLine("rightnow 0.1.0 fixture"); return 0; } }';
+		const built = run(powershell, [
+			"-Command",
+			`Add-Type -TypeDefinition '${source}' -OutputAssembly '${fakeExe}' -OutputType ConsoleApplication`,
+		]);
+		expect(built.status).toBe(0);
+		pinned = path.join(dir, "install.ps1");
+		const swapped = shipped
+			.replace(/\$RELEASE_KEY_SPKI = '[^']+'/u, `$RELEASE_KEY_SPKI = '${spki.toString("base64")}'`)
+			.replace(/\$RELEASE_KEY_FINGERPRINT = '[0-9a-f]+'/u, `$RELEASE_KEY_FINGERPRINT = '${fingerprint}'`);
+		expect(swapped).not.toBe(shipped);
+		writeFileSync(pinned, swapped);
+	});
+
+	const mirror = (opts: { sign?: "good" | "other" | "none"; tamperSums?: boolean; tamperExe?: boolean } = {}) => {
+		const root = scratch();
+		const dir = path.join(root, "mirror");
+		mkdirSync(dir);
+		const exe = readFileSync(fakeExe);
+		const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+		const sums = Buffer.from(
+			`${sha(exe)}  rightnow-windows-x64.exe\n${sha(notices)}  THIRD-PARTY-NOTICES.txt\n`,
+		);
+		writeFileSync(path.join(dir, "rightnow-windows-x64.exe"), opts.tamperExe ? Buffer.concat([exe, Buffer.from("x")]) : exe);
+		writeFileSync(path.join(dir, "THIRD-PARTY-NOTICES.txt"), notices);
+		const signer = opts.sign === "other" ? generateKeyPairSync("ed25519").privateKey : keys.privateKey;
+		if (opts.sign !== "none") writeFileSync(path.join(dir, "SHA256SUMS.sig"), cryptoSign(null, sums, signer));
+		const served = Buffer.from(sums);
+		if (opts.tamperSums) served[0] = served[0] === 0x30 ? 0x31 : 0x30;
+		writeFileSync(path.join(dir, "SHA256SUMS"), served);
+		return { url: `file:///${dir.replaceAll("\\", "/")}`, install: path.join(root, "bin") };
+	};
+
+	const install = (m: { url: string; install: string }) =>
+		run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install]);
+
+	itWin("installs a signed mirror: signature, checksums, notices, then the binary under its name", () => {
+		const m = mirror();
+		const out = install(m);
+		expect(out.status).toBe(0);
+		expect(out.stdout).toContain(`Signature verified. SHA256SUMS was signed by release key ${fingerprint}`);
+		expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		// Again over the first: the old binary steps aside and is gone, the notices are replaced, nothing staged is left.
+		const again = install(m);
+		expect(again.status).toBe(0);
+		expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+	});
+
+	itWin("refuses a SHA256SUMS the pinned key did not sign, and installs nothing", () => {
+		for (const opts of [{ tamperSums: true }, { sign: "other" as const }]) {
+			const m = mirror(opts);
+			const out = install(m);
+			expect(out.status).toBe(1);
+			expect(out.stdout).toContain("SIGNATURE VERIFICATION FAILED on SHA256SUMS. Nothing has been installed.");
+			expect(existsSync(path.join(m.install, "rightnow.exe"))).toBe(false);
+		}
+	});
+
+	itWin("refuses a binary that does not match the signed checksum, and leaves no staged file", () => {
+		const m = mirror({ tamperExe: true });
+		const out = install(m);
+		expect(out.status).toBe(1);
+		expect(out.stdout).toContain("checksum mismatch on rightnow-windows-x64.exe. Nothing has been installed.");
+		expect(existsSync(m.install) ? readdirSync(m.install) : []).toEqual([]);
+	});
+
+	itWin("stops a binary that never answers --version at the limit, and installs nothing", () => {
+		const dir = scratch();
+		const hangExe = path.join(dir, "hang.exe");
+		const source =
+			'public static class P { public static int Main(string[] a) { System.Console.WriteLine("rightnow 0.1.0 fixture"); System.Threading.Thread.Sleep(60000); return 0; } }';
+		const built = run(powershell!, ["-Command", `Add-Type -TypeDefinition '${source}' -OutputAssembly '${hangExe}' -OutputType ConsoleApplication`]);
+		expect(built.status).toBe(0);
+		// The same installer with a 3 second limit in place of 60, so the test does not wait a minute.
+		const quick = path.join(dir, "install.ps1");
+		const limited = readFileSync(pinned, "utf8").replace("$process.WaitForExit(60000)", "$process.WaitForExit(3000)");
+		expect(limited).not.toBe(readFileSync(pinned, "utf8"));
+		writeFileSync(quick, limited);
+		const m = mirror();
+		const exe = readFileSync(hangExe);
+		const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+		const mirrorDir = m.url.replace(/^file:\/\/\//u, "");
+		const sums = Buffer.from(`${sha(exe)}  rightnow-windows-x64.exe\n${sha(notices)}  THIRD-PARTY-NOTICES.txt\n`);
+		writeFileSync(path.join(mirrorDir, "rightnow-windows-x64.exe"), exe);
+		writeFileSync(path.join(mirrorDir, "SHA256SUMS"), sums);
+		writeFileSync(path.join(mirrorDir, "SHA256SUMS.sig"), cryptoSign(null, sums, keys.privateKey));
+		const started = Date.now();
+		const out = run(powershell!, ["-File", quick, "-BaseUrl", m.url, "-InstallDir", m.install]);
+		expect(Date.now() - started).toBeLessThan(45_000);
+		expect(out.status).toBe(1);
+		expect(out.stdout).toContain("it did not answer --version within 60 seconds");
+		expect(existsSync(path.join(m.install, "rightnow.exe"))).toBe(false);
+	});
+
+	itWin("a file mirror with no signature installs, and says on its own line that nothing was authenticated", () => {
+		const m = mirror({ sign: "none" });
+		const out = install(m);
+		expect(out.status).toBe(0);
+		expect(out.stdout).toContain("SIGNATURE NOT CHECKED: SHA256SUMS.sig is not there on this file mirror.");
+	});
+
+	itWin("the last lines are full-path commands with doctor before login, and say this build cannot run kit steps", () => {
+		const m = mirror();
+		const out = install(m);
+		expect(out.status).toBe(0);
+		const exe = path.join(m.install, "rightnow.exe");
+		const lines = out.stdout.split(/\r?\n/u).map((line) => line.trim());
+		const at = (line: string): number => lines.indexOf(line);
+		expect(at(`& '${exe}' doctor --json`), out.stdout).toBeGreaterThan(-1);
+		expect(at(`& '${exe}' login --json`)).toBeGreaterThan(at(`& '${exe}' doctor --json`));
+		expect(at(`"${exe}" doctor --json`)).toBeGreaterThan(-1);
+		expect(at(`"${exe}" login --json`)).toBeGreaterThan(at(`"${exe}" doctor --json`));
+		expect(out.stdout).toContain("This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.");
+		// The doctor line runs as printed, in PowerShell, and the binary answers.
+		const ran = run(powershell!, ["-Command", lines[at(`& '${exe}' doctor --json`)]!]);
+		expect(ran.status).toBe(0);
+		expect(ran.stdout).toContain("rightnow 0.1.0 fixture");
+	});
+
+	itWin("run through Invoke-Expression it leaves nothing in the window, and a failure ends the command non-zero", () => {
+		const m = mirror();
+		const script = [
+			"$before = (Get-Variable).Name",
+			`$env:RIGHTNOW_INSTALL_BASE_URL = '${m.url}'`,
+			`$env:RIGHTNOW_INSTALL_DIR = '${m.install}'`,
+			`Get-Content -Raw '${pinned}' | Invoke-Expression`,
+			"$left = Compare-Object $before (Get-Variable).Name | Where-Object SideIndicator -eq '=>' | ForEach-Object InputObject",
+			"Write-Output ('left=' + (($left | Where-Object { $_ -ne 'before' }) -join ','))",
+		].join("; ");
+		const out = run(powershell!, ["-Command", script]);
+		expect(out.status).toBe(0);
+		expect(out.stdout).toMatch(/left=\r?\n/u);
+		// `powershell -Command` ends with the install, so its PATH dies with it: no claim about this window.
+		expect(out.stdout).toContain("Installed rightnow 0.1.0 fixture");
+		expect(out.stdout).not.toContain("works in this window");
+		const bad = mirror({ tamperSums: true });
+		const failed = run(powershell!, [
+			"-Command",
+			`$env:RIGHTNOW_INSTALL_BASE_URL = '${bad.url}'; $env:RIGHTNOW_INSTALL_DIR = '${bad.install}'; Get-Content -Raw '${pinned}' | Invoke-Expression`,
+		]);
+		expect(failed.status).not.toBe(0);
+		expect(failed.stdout).toContain("SIGNATURE VERIFICATION FAILED");
+	});
+
+	// `latest` is not signed and every older release still verifies: a default install refuses a `latest` below the
+	// floor the installer carries (review of 2026-12-04). A pinned version is the caller's own choice.
+	itWin("refuses a latest that names a release older than its floor; a pinned version is not held to it", () => {
+		const root = scratch();
+		writeFileSync(path.join(root, "latest"), "0.1.1\n");
+		const base = `file:///${root.replaceAll("\\", "/")}`;
+		const floored = path.join(root, "install.ps1");
+		writeFileSync(floored, readFileSync(pinned, "utf8").replace(/\$DOWNLOAD_BASE_DEFAULT = '[^']+'/u, `$DOWNLOAD_BASE_DEFAULT = '${base}'`));
+		const bin = path.join(root, "bin");
+		const out = run(powershell!, ["-File", floored, "-InstallDir", bin], { RIGHTNOW_VERSION: "", RIGHTNOW_INSTALL_BASE_URL: "" });
+		expect(out.status).toBe(1);
+		const floor = /^\s*\$MIN_RELEASE = '([0-9.]+)'$/mu.exec(shipped)?.[1];
+		expect(out.stdout).toContain(`the newest release is named as 0.1.1, older than ${floor}, the oldest this installer takes.`);
+		expect(existsSync(bin)).toBe(false);
+		const pinnedOld = run(powershell!, ["-File", floored, "-InstallDir", bin, "-Version", "0.1.1"], { RIGHTNOW_INSTALL_BASE_URL: "" });
+		expect(pinnedOld.status).toBe(1);
+		expect(pinnedOld.stdout).not.toContain("older than");
+		expect(pinnedOld.stdout).toContain("has no SHA256SUMS");
+	});
+
+	itWin("in Constrained Language Mode it says why, installs nothing and leaves nothing in the window", () => {
+		const m = mirror();
+		const script = [
+			"$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'",
+			`$env:RIGHTNOW_INSTALL_BASE_URL = '${m.url}'`,
+			`$env:RIGHTNOW_INSTALL_DIR = '${m.install}'`,
+			`try { Get-Content -Raw '${pinned}' | Invoke-Expression } catch { Write-Output ('caught=' + $_.Exception.Message) }`,
+			"Write-Output ('left=' + ((Get-Variable rightnowInstall* -ErrorAction SilentlyContinue).Name -join ','))",
+		].join("; ");
+		const out = run(powershell!, ["-Command", script]);
+		expect(out.stdout).toContain("PowerShell here runs in ConstrainedLanguage mode (a device policy)");
+		expect(out.stdout).toContain("caught=rightnow install did not finish");
+		expect(out.stdout).toMatch(/left=\r?\n/u);
+		expect(existsSync(path.join(m.install, "rightnow.exe"))).toBe(false);
+	});
+});
+
+describe("test-pinned installer, refusals before any download (Windows PowerShell 5.1)", () => {
+	itWin("refuses a folder named rightnow.exe in the install folder and leaves it and its files alone", () => {
+		const root = scratch();
+		const bin = path.join(root, "bin");
+		mkdirSync(path.join(bin, "rightnow.exe"), { recursive: true });
+		writeFileSync(path.join(bin, "rightnow.exe", "mine.txt"), "mine\n");
+		const out = run(powershell!, ["-File", path.resolve("scripts/install.ps1"), "-BaseUrl", `file:///${root.replaceAll("\\", "/")}/none`, "-InstallDir", bin]);
+		expect(out.status).toBe(1);
+		expect(out.stdout).toContain("is a folder, not the rightnow program.");
+		expect(readdirSync(bin)).toEqual(["rightnow.exe"]);
+		expect(readFileSync(path.join(bin, "rightnow.exe", "mine.txt"), "utf8")).toBe("mine\n");
+	});
+
+	itWin("refuses an option it does not know instead of installing the newest release into the default folder", () => {
+		const root = scratch();
+		const bin = path.join(root, "bin");
+		const out = run(powershell!, ["-File", path.resolve("scripts/install.ps1"), "-Verison", "0.1.1", "-InstallDir", bin]);
+		expect(out.status).toBe(2);
+		expect(out.stdout).toContain("unknown option -Verison 0.1.1. The options are -Version, -InstallDir, -BaseUrl and -AddToPath.");
+		expect(existsSync(bin)).toBe(false);
+	});
+
+	itWin("refuses to run under an alias named like one of its steps, so a refusal can never become a printed line", () => {
+		const root = scratch();
+		const script = [
+			"Set-Alias Fail Write-Host -Scope Global",
+			`$env:RIGHTNOW_INSTALL_BASE_URL = 'file:///${root.replaceAll("\\", "/")}/none'`,
+			`$env:RIGHTNOW_INSTALL_DIR = '${path.join(root, "bin")}'`,
+			`try { Get-Content -Raw '${path.resolve("scripts/install.ps1")}' | Invoke-Expression } catch { Write-Output ('caught=' + $_.Exception.Message) }`,
+		].join("; ");
+		const out = run(powershell!, ["-Command", script]);
+		expect(out.stdout).toContain("this window has an alias named like a step of this installer (Fail)");
+		expect(out.stdout).toContain("caught=rightnow install did not finish");
+		expect(existsSync(path.join(root, "bin"))).toBe(false);
+	});
+});
+
+describe("the release floor", () => {
+	it("both installers carry the same floor for a default install from latest", () => {
+		const ps1 = /^\s*\$MIN_RELEASE = '([0-9]+\.[0-9]+\.[0-9]+)'$/mu.exec(shipped)?.[1];
+		const sh = /^MIN_RELEASE="([0-9]+\.[0-9]+\.[0-9]+)"$/mu.exec(shippedSh)?.[1];
+		expect(ps1).toBeDefined();
+		expect(ps1).toBe(sh);
+	});
+});

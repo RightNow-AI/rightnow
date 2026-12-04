@@ -1,0 +1,203 @@
+import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { CliError, forRun, tellPerson } from "../core/errors.ts";
+import type { KitFile, Manifest } from "./manifest.ts";
+import { foldersAboveSafe, privateFolder, SELF, workUnsafe, type Owner } from "./owner.ts";
+
+/**
+ * The kit's own description of itself: `manifest.json`, uk-kit-manifest.v1.
+ * It is one of the signed files, so it is read only after the folder checked. The CLI reads the few members below to know
+ * the kit's programs and what it was measured at; it never reads a kernel's name or entry, and nothing of it is sent.
+ *
+ * The programs are fixed here, not taken from the file: `sh serve.sh` (the engine line with the kit), `sh serve-stock.sh`
+ * (the same line without it, the rollback), `python3 nvcache-warm.py <kit>` (once before traffic, when the kit has a warm
+ * step) and `python3 verify/verify.py` (stock beside the kit on this machine; writes `uk-verify-out.v1` in its work folder, verifyWork below).
+ */
+
+export const UK_MANIFEST = "manifest.json";
+export const VERIFY_OUT = "uk-verify-out.v1";
+
+type Env = Record<string, string | undefined>;
+
+/** This user's own cache folder: XDG_CACHE_HOME when it is an absolute path, else ~/.cache; on Windows, LOCALAPPDATA. */
+function cacheRoot(env: Env): string {
+  if (process.platform === "win32") return resolve(env.LOCALAPPDATA || join(homedir(), "AppData", "Local"));
+  const xdg = env.XDG_CACHE_HOME;
+  return resolve(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"));
+}
+
+/** The folders the CLI makes for the verify program, from its own one in the cache folder down to the kit's. */
+function workChain(kitId: string, env: Env): string[] {
+  const rightnow = join(cacheRoot(env), "rightnow");
+  return [rightnow, join(rightnow, "verify"), join(rightnow, "verify", kitId)];
+}
+
+/**
+ * The verify program's work folder: the engines' compile caches, the driver's cache and uk-verify-out.v1 go there, and
+ * the kit folder stays as shipped. It is `rightnow/verify/<kit id>` in this user's
+ * cache folder, private to this user (mode 0700), never beside the kit: a folder beside the kit is wherever the kit
+ * is, and another account that can make it first could plant an engine cache the program loads or forge its result.
+ * The CLI makes it (ensureVerifyWork) and passes it as VERIFY_WORK, so `--last` and `rightnow update` read the same
+ * place. The kit id is the signed manifest's (an ID, never a path). A kit made before 2026-12-04 ignores VERIFY_WORK
+ * and writes its result in the kit folder, which readVerifyOut reads second. The caches stay after the run and after
+ * the kit is removed, on the home disk unless XDG_CACHE_HOME names another folder (contracts/cli-api.md).
+ */
+export const verifyWork = (kitId: string, env: Env = process.env): string => workChain(kitId, env)[2]!;
+
+/** The cache folder and every folder above it: another account that can rename one could swap rightnow/ for its own. */
+function cacheAboveSafe(env: Env, owner: Owner): boolean {
+  let real: string;
+  try {
+    real = realpathSync(cacheRoot(env));
+  } catch {
+    return false;
+  }
+  return foldersAboveSafe(real, owner);
+}
+
+/**
+ * Make the verify work folder before the program starts, and refuse any other. Each folder from rightnow/ down to the
+ * kit's own is made here with mode 0700; one already there is used only when it is a real folder (not a link) that
+ * this user owns and neither the group nor other users can write. The cache folder and the folders above it must be
+ * this user's or root's, and writable by no other account unless sticky (kit/owner.ts foldersAboveSafe). Otherwise
+ * nothing runs (kit_work_unsafe).
+ */
+export function ensureVerifyWork(kitId: string, env: Env = process.env, owner: Owner = SELF): string {
+  const chain = workChain(kitId, env);
+  const work = chain[2]!;
+  try {
+    mkdirSync(cacheRoot(env), { recursive: true, mode: 0o700 });
+  } catch {
+    throw workUnsafe(work);
+  }
+  if (!cacheAboveSafe(env, owner)) throw workUnsafe(work);
+  for (const p of chain) {
+    try {
+      mkdirSync(p, { mode: 0o700 });
+    } catch (e) {
+      if ((e as { code?: string }).code !== "EEXIST") throw workUnsafe(work);
+    }
+    if (!privateFolder(p, owner)) throw workUnsafe(work);
+  }
+  return work;
+}
+
+/** The same checks on a work folder already made, for reading its result (nothing is made). */
+export function verifyWorkPrivate(kitId: string, env: Env = process.env, owner: Owner = SELF): boolean {
+  return cacheAboveSafe(env, owner) && workChain(kitId, env).every((p) => privateFolder(p, owner));
+}
+
+export interface UkKit {
+  optimized: boolean;
+  /**
+   * The model the kit was made for, when the kit names it: its Hugging Face repo, and its pinned revision (a 40-hex
+   * commit) or null. Read so `kit check` can name it and find its local snapshot; nothing of it is sent.
+   */
+  model: { repo: string; revision: string | null } | null;
+  /** What the loads' numbers measure. The CLI reads one unit: tokens per second per user. null when the kit does not say. */
+  metric: "tok_s_per_user" | null;
+  /** The GPU type (sm_NN) and the engine build the kit was made on: shown, and the verify program judges by them. */
+  fit: { gpu: string; engine: string };
+  /** health: the engine's health path (a plain path, else null), so an agent can tell when the served engine is ready. */
+  serve: { port: number; ready_s: number; health: string | null };
+  warm: boolean;
+  /** The parity grade the kit was sold at. */
+  grade: "exact" | "envelope";
+  /**
+   * The loads the kit was measured at, each with its measured tokens per second per user. `in_flight` (requests at
+   * once) is verify's name for the load; `n` is the same number, kept for the 0.1 releases.
+   */
+  loads: { n: number; in_flight: number; stock: number | null; ours: number | null; gain: number | null }[];
+  /** sha256 of manifest.json, as signed: the verify program reports it, so a result from another kit is refused. */
+  sha256: string;
+}
+
+export const PROGRAM_FILES = { serve: "serve.sh", rollback: "serve-stock.sh", verify: "verify/verify.py", warm: "nvcache-warm.py" } as const;
+
+function bad(field: string): CliError {
+  return new CliError("kit_manifest_invalid", `The kit's own manifest.json is not one this CLI can run (${field}).`, "refused", `Nothing was run. ${tellPerson()}`);
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+const REVISION = /^[0-9a-f]{40}$/;
+
+/** fit.model, read only when it is well formed: a kit that names no model, or names one oddly, still opens. */
+function modelOf(v: unknown): UkKit["model"] {
+  if (!isObj(v) || typeof v.repo !== "string" || !REPO.test(v.repo)) return null;
+  return { repo: v.repo, revision: typeof v.revision === "string" && REVISION.test(v.revision) ? v.revision : null };
+}
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+
+/**
+ * The loads' unit: figures.metric_id when the kit names one, else figures.metric when it is a unit's id (a kit made
+ * before metric_id). A phrase in figures.metric says nothing the CLI reads. Both stay optional: a kit that names no
+ * unit reads as null. A unit other than tokens per second per user is refused.
+ */
+function metricOf(figures: Record<string, unknown>): UkKit["metric"] {
+  const id = figures.metric_id;
+  if (id !== undefined && id !== null) {
+    if (id !== "tok_s_per_user") throw bad("figures.metric_id");
+    return "tok_s_per_user";
+  }
+  const m = figures.metric;
+  if (m === undefined || m === null) return null;
+  if (typeof m !== "string") throw bad("figures.metric");
+  if (m === "tok_s_per_user") return "tok_s_per_user";
+  if (/^[a-z][a-z0-9_]{0,63}$/.test(m)) throw bad("figures.metric");
+  return null;
+}
+
+/** Read the kit's manifest.json; `files` is the signed list, already checked against the folder. */
+export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKit {
+  try {
+    return readUk(dir, manifest);
+  } catch (e) {
+    // The signed list was checked before this: its run id goes into the report.
+    throw forRun(e, manifest.run_id);
+  }
+}
+
+function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKit {
+  const byPath = new Map<string, KitFile>(manifest.files.map((f) => [f.path, f]));
+  const own = byPath.get(UK_MANIFEST);
+  if (!own) throw bad("the kit has no manifest.json");
+  let m: unknown;
+  try {
+    m = JSON.parse(readFileSync(join(dir, UK_MANIFEST), "utf8"));
+  } catch {
+    throw bad("not JSON");
+  }
+  if (!isObj(m) || m.schema !== "uk-kit-manifest.v1") throw bad("schema");
+  if (m.run !== null && m.run !== undefined && m.run !== manifest.run_id) throw bad("run");
+  if (typeof m.optimized !== "boolean") throw bad("optimized");
+  const fit = m.fit;
+  if (!isObj(fit) || typeof fit.gpu !== "string" || !/^sm_[0-9]{2,3}[a-z]?$/.test(fit.gpu) || typeof fit.engine !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/.test(fit.engine)) throw bad("fit");
+  const serve = m.serve;
+  if (!isObj(serve)) throw bad("serve");
+  const port = typeof serve.port === "string" && /^[0-9]{1,5}$/.test(serve.port) ? Number(serve.port) : serve.port;
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) throw bad("serve.port");
+  if (typeof serve.ready_s !== "number" || !Number.isFinite(serve.ready_s) || serve.ready_s < 1 || serve.ready_s > 86_400) throw bad("serve.ready_s");
+  const health = typeof serve.health === "string" && /^\/[A-Za-z0-9_.\/-]{0,63}$/.test(serve.health) ? serve.health : null;
+  const v = m.verify;
+  if (!isObj(v) || v.contract !== VERIFY_OUT || v.runner !== PROGRAM_FILES.verify || v.writes !== VERIFY_OUT) throw bad("verify");
+  const figures = m.figures;
+  if (!isObj(figures) || (figures.grade !== "exact" && figures.grade !== "envelope") || !isObj(figures.loads)) throw bad("figures");
+  // The loads' numbers are read as tokens per second per user (verify reads the same unit): a kit that measured
+  // something else is not one this CLI can show or verify. figures.metric_id names the unit, and
+  // figures.metric is then a phrase for people, never read. A kit made before metric_id names the unit in figures.metric.
+  const unit = metricOf(figures);
+  const loads: UkKit["loads"] = [];
+  for (const [k, row] of Object.entries(figures.loads)) {
+    if (!/^[0-9]{1,4}$/.test(k) || !isObj(row)) throw bad("figures.loads");
+    loads.push({ n: Number(k), in_flight: Number(k), stock: num(row.stock), ours: num(row.ours), gain: num(row.gain) });
+  }
+  if (loads.length > 64) throw bad("figures.loads");
+  loads.sort((a, b) => a.n - b.n);
+  const warm = m.warm !== null && m.warm !== undefined;
+  for (const path of [PROGRAM_FILES.serve, PROGRAM_FILES.rollback, PROGRAM_FILES.verify, ...(warm ? [PROGRAM_FILES.warm] : [])]) {
+    if (!byPath.has(path)) throw bad(`the kit has no ${path}`);
+  }
+  return { optimized: m.optimized, model: modelOf(fit.model), metric: unit, fit: { gpu: fit.gpu, engine: fit.engine }, serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade, loads, sha256: own.sha256 };
+}

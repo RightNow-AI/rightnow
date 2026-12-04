@@ -1,0 +1,48 @@
+/**
+ * Standalone binaries: no Node, Python or Bun needed on the customer's box. Writes, in dist/, rightnow-<target> for each
+ * target, THIRD-PARTY-NOTICES.txt (the Bun runtime the binaries carry: scripts/BUN-RUNTIME-NOTICES.txt) and SHA256SUMS
+ * over all of them, the layout scripts/install.sh reads. Signing SHA256SUMS (Ed25519, key held in
+ * RightNow's secrets vault) is the release step's, not this script's; nothing here reads a key.
+ *
+ *   bun run scripts/build.ts                  every target
+ *   bun run scripts/build.ts linux-x64        one target
+ */
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { VERSION } from "../src/core/version.ts";
+import { binaryName, TARGETS } from "./targets.ts";
+
+const root = join(import.meta.dir, "..");
+const dist = join(root, "dist");
+const asked = process.argv.slice(2);
+const names = [...new Set(asked.length ? asked : Object.keys(TARGETS))];
+for (const n of names) if (!TARGETS[n]) throw new Error(`unknown target ${n}; one of ${Object.keys(TARGETS).join(", ")}`);
+
+// The notices name the Bun the binaries are built with; another Bun would ship notices that are not its own.
+const bunNotices = readFileSync(join(import.meta.dir, "BUN-RUNTIME-NOTICES.txt"), "utf8");
+const noticed = /^Bun runtime notices, Bun ([0-9.]+)$/m.exec(bunNotices)?.[1];
+if (noticed !== Bun.version) throw new Error(`scripts/BUN-RUNTIME-NOTICES.txt is for Bun ${noticed}, this is Bun ${Bun.version}: fetch the notices for this version first`);
+
+if (!asked.length) rmSync(dist, { recursive: true, force: true });
+mkdirSync(dist, { recursive: true });
+const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+const sums: string[] = [];
+for (const n of names) {
+  const file = binaryName(n);
+  const out = join(dist, file);
+  // A compiled Bun binary loads .env and bunfig.toml from the folder it runs in unless told not to: a customer's project
+  // folder could then set RIGHTNOW_* names (the API address among them). The release binary reads no file it was not
+  // asked to read.
+  const p = Bun.spawnSync(
+    ["bun", "build", "--compile", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json", "--minify", "--sourcemap=none", `--target=${TARGETS[n]}`, "--outfile", out, join(root, "src/main.ts")],
+    { stdout: "inherit", stderr: "inherit" },
+  );
+  if (p.exitCode !== 0) throw new Error(`build failed for ${n}`);
+  sums.push(`${sha(out)}  ${file}`);
+}
+const notices = "THIRD-PARTY-NOTICES.txt";
+writeFileSync(join(dist, notices), `rightnow ${VERSION}: third-party notices\n\nThe rightnow binary has no runtime dependencies of its own. It is compiled with Bun ${Bun.version}, and it carries the Bun\nruntime, which is under the licenses below.\n\n${bunNotices}`);
+sums.push(`${sha(join(dist, notices))}  ${notices}`);
+writeFileSync(join(dist, "SHA256SUMS"), sums.join("\n") + "\n");
+console.log(`rightnow ${VERSION}: ${names.length} binaries, ${notices} and SHA256SUMS in dist/`);

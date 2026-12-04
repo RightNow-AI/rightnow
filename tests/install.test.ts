@@ -1,0 +1,291 @@
+// POSIX sh installer tests. The installer refuses every install while it
+// carries no pinned release key; a test-local copy pinned to a test key
+// proves the rest of the chain still works end to end.
+import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "bun:test";
+
+const shell = process.platform === "win32" ? "C:/Program Files/Git/bin/sh.exe" : "sh";
+
+// The whole file runs POSIX sh; on Windows there is no sh on PATH by default.
+const itPosix = it.skipIf(process.platform === "win32");
+
+// openssl must be able to do Ed25519 the same way the script probes it:
+// a self-contained round trip. The signature cases are skipped when it cannot.
+const opensslRoundTrip = (): boolean => {
+	if (process.platform === "win32") return false;
+	const dir = mkdtempSync(path.join(tmpdir(), "rightnow-openssl-probe-"));
+	try {
+		const run = (args: string[]): boolean =>
+			spawnSync("openssl", args, { encoding: "utf8", timeout: 15_000 }).status === 0;
+		const msg = path.join(dir, "msg");
+		writeFileSync(msg, "probe");
+		if (!run(["genpkey", "-algorithm", "ed25519", "-out", `${dir}/probe.pem`])) return false;
+		if (!run(["pkey", "-in", `${dir}/probe.pem`, "-pubout", "-out", `${dir}/probe.pub`])) return false;
+		if (!run(["pkeyutl", "-sign", "-inkey", `${dir}/probe.pem`, "-rawin", "-in", msg, "-out", `${dir}/msg.sig`])) return false;
+		return run(["pkeyutl", "-verify", "-pubin", "-inkey", `${dir}/probe.pub`, "-rawin", "-in", msg, "-sigfile", `${dir}/msg.sig`]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+};
+const hasEd25519 = process.platform === "win32" ? false : opensslRoundTrip();
+const itSigns = it.skipIf(!hasEd25519);
+
+const roots: string[] = [];
+// The wrapper runs with the fixture as its cwd, so the shipped script is
+// named by the absolute path captured at load time (bun test runs from the
+// repository root).
+const shippedScript = path.resolve("scripts/install.sh");
+const shellPath = (value: string): string =>
+	value.replaceAll("\\", "/").replace(/^([A-Za-z]):/u, (_, drive: string) => `/${drive.toLowerCase()}`);
+const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+interface Fixture {
+	root: string;
+	mirror: string;
+	install: string;
+	bytes: string;
+}
+
+const fixture = (): Fixture => {
+	const root = mkdtempSync(path.join(tmpdir(), "rightnow-installer-"));
+	roots.push(root);
+	const mirror = path.join(root, "mirror");
+	const install = path.join(root, "installed");
+	for (const directory of [mirror, install, path.join(root, "home"), path.join(root, "temp")]) mkdirSync(directory);
+	const bytes = "#!/bin/sh\nprintf 'rightnow 0.1.0 fixture\\n'\n";
+	return { root, mirror, install, bytes };
+};
+
+const cleanedEnv = (root: string): NodeJS.ProcessEnv => {
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	for (const key of Object.keys(env)) if (/^RIGHTNOW_/iu.test(key)) delete env[key];
+	env.HOME = shellPath(path.join(root, "home"));
+	env.TEMP = env.TMP = path.join(root, "temp");
+	env.TMPDIR = shellPath(path.join(root, "temp"));
+	return env;
+};
+
+// A copy of the script pinned to a test-generated Ed25519 key: the PEM body and
+// the fingerprint constant are replaced. The fingerprint is sha256 over the raw
+// 32 byte public key, the last 32 bytes of the SPKI DER.
+const pinnedScript = (dir: string, pem: string, fingerprint: string): string => {
+	const source = readFileSync(shippedScript, "utf8").replaceAll("\r\n", "\n");
+	const pinned = source
+		.replace(/^RELEASE_KEY_FINGERPRINT="[0-9a-f]*"$/mu, `RELEASE_KEY_FINGERPRINT="${fingerprint}"`)
+		.replace(/write_release_key\(\) \{\n[\s\S]*?\n\}/u, `write_release_key() {\n\tcat >"$1" <<'RIGHTNOW_RELEASE_KEY'\n${pem.trimEnd()}\nRIGHTNOW_RELEASE_KEY\n}`);
+	if (!pinned.includes(fingerprint) || !pinned.includes("BEGIN PUBLIC KEY")) {
+		throw new Error("pinnedScript could not rewrite the release key state");
+	}
+	const target = path.join(dir, "install-pinned.sh");
+	writeFileSync(target, pinned);
+	return target;
+};
+
+const writeMirror = (f: Fixture, artifact: string, bytes: string, sums?: string): void => {
+	writeFileSync(path.join(f.mirror, artifact), bytes);
+	writeFileSync(path.join(f.mirror, "SHA256SUMS"), sums ?? `${createHash("sha256").update(bytes).digest("hex")}  ${artifact}\n`);
+};
+
+// Runs the script with the artifact, SHA256SUMS and SHA256SUMS.sig it needs,
+// against a file:/// mirror, forced to linux-x64 so no uname is involved.
+const runInstall = (script: string, f: Fixture, extra: string[] = [], envExtra: Record<string, string> = {}): ReturnType<typeof spawnSync> => {
+	const localUrl = "file://" + encodeURI(shellPath(f.mirror));
+	const wrapper = path.join(f.root, "run.sh");
+	writeFileSync(
+		wrapper,
+		[`set -- --target linux-x64 --base-url ${quote(localUrl)} --install-dir installed ${extra.map(quote).join(" ")}`, `. ${quote(shellPath(script))}`].join("\n"),
+	);
+	return spawnSync(shell, [shellPath(wrapper)], { cwd: f.root, env: { ...cleanedEnv(f.root), ...envExtra }, encoding: "utf8", windowsHide: true, timeout: 30_000 });
+};
+
+const output = (result: ReturnType<typeof spawnSync>): string => String(result.stdout ?? "") + String(result.stderr ?? "");
+
+afterEach(() => {
+	for (const root of roots.splice(0)) {
+		expect(path.dirname(root)).toBe(path.resolve(tmpdir()));
+		expect(path.basename(root)).toMatch(/^rightnow-installer-/u);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+itPosix("as shipped, the installer pins a release key and says so when a chosen mirror serves no signature", () => {
+	expect(readFileSync(shippedScript, "utf8")).toMatch(/^RELEASE_KEY_FINGERPRINT="[0-9a-f]{64}"$/mu);
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	const result = runInstall(shippedScript, f);
+	expect(result.status, output(result)).toBe(0);
+	expect(output(result)).toContain("the release signature was NOT checked");
+	expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+});
+
+// Windows (Git Bash, MSYS2, Cygwin): the release file and the installed one carry .exe, an upgrade steps the old one
+// aside before the new one takes its name (Windows will not overwrite a running program), and the PATH advice adds the
+// PowerShell line. Run here with --target windows-x64, so the fixture's shell script stands in for the .exe.
+itPosix("the Windows build installs as rightnow.exe, and an upgrade swaps it in and leaves nothing behind", () => {
+	const f = fixture();
+	writeMirror(f, "rightnow-windows-x64.exe", f.bytes);
+	const first = runInstall(shippedScript, f, ["--target", "windows-x64"]);
+	expect(first.status, output(first)).toBe(0);
+	expect(output(first)).toContain("Downloading rightnow-windows-x64.exe");
+	expect(output(first)).toContain("[Environment]::SetEnvironmentVariable('Path'");
+	expect(readFileSync(path.join(f.install, "rightnow.exe"), "utf8")).toBe(f.bytes);
+	expect(existsSync(path.join(f.install, "rightnow"))).toBe(false);
+
+	const newer = f.bytes.replace("fixture", "fixture newer");
+	writeMirror(f, "rightnow-windows-x64.exe", newer);
+	const second = runInstall(shippedScript, f, ["--target", "windows-x64"]);
+	expect(second.status, output(second)).toBe(0);
+	expect(output(second)).toContain("Upgrading the rightnow CLI");
+	expect(readFileSync(path.join(f.install, "rightnow.exe"), "utf8")).toBe(newer);
+	expect(readdirSync(f.install).filter((name) => name.startsWith("."))).toEqual([]);
+});
+
+itSigns("as shipped, the installer refuses a release signed by any other key", () => {
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	const other = generateKeyPairSync("ed25519");
+	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), cryptoSign(null, readFileSync(path.join(f.mirror, "SHA256SUMS")), other.privateKey));
+	const result = runInstall(shippedScript, f);
+	expect(result.status).toBe(1);
+	expect(output(result)).toContain("SIGNATURE VERIFICATION FAILED");
+	expect(readdirSync(path.join(f.install))).toEqual([]);
+});
+
+// The default path on a stock Mac: an HTTPS source and an openssl that cannot
+// do Ed25519 (macOS ships LibreSSL as /usr/bin/openssl). A fake curl serves the
+// mirror's files by name, so nothing touches the network, and a fake openssl
+// answers like LibreSSL. Skipped where Homebrew's openssl@3 sits at a path the
+// installer also tries, because that one would verify for real.
+const homebrewOpenssl = ["/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"].some((p) => existsSync(p));
+const itNoVerifier = it.skipIf(process.platform === "win32" || homebrewOpenssl);
+
+const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, libressl = true): ReturnType<typeof spawnSync> => {
+	const bin = path.join(f.root, "fakebin");
+	mkdirSync(bin);
+	writeFileSync(path.join(bin, "curl"), '#!/bin/sh\nfor a; do url="$a"; done\nprintf "%s\\n" "$url" >>"$FAKE_MIRROR/../fetched"\nf="$FAKE_MIRROR/${url##*/}"\n[ -f "$f" ] || exit 22\ncat "$f"\n');
+	chmodSync(path.join(bin, "curl"), 0o755);
+	if (libressl) {
+		writeFileSync(path.join(bin, "openssl"), '#!/bin/sh\ncase "$1" in version) echo "LibreSSL 3.3.6" ;; *) exit 1 ;; esac\n');
+		chmodSync(path.join(bin, "openssl"), 0o755);
+	}
+	const wrapper = path.join(f.root, "run.sh");
+	writeFileSync(wrapper, [`set -- --target linux-x64 --base-url https://mirror.example.test/rightnow-cli/0.1.0 --install-dir installed`, `. ${quote(shellPath(shippedScript))}`].join("\n"));
+	const env = { ...cleanedEnv(f.root), PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_MIRROR: f.mirror, ...envExtra };
+	return spawnSync(shell, [wrapper], { cwd: f.root, env, encoding: "utf8", timeout: 30_000 });
+};
+
+itNoVerifier("over HTTPS, an openssl that cannot verify Ed25519 stops the install (fails closed)", () => {
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
+	const result = runHttpsInstall(f);
+	expect(result.status, output(result)).toBe(1);
+	expect(output(result)).toContain("The release signature cannot be checked here: no openssl here can verify Ed25519");
+	expect(output(result)).toContain("LibreSSL 3.3.6");
+	expect(output(result)).toContain("brew install openssl@3");
+	expect(readdirSync(f.install)).toEqual([]);
+	// Refused before any download: a stock Mac does not pull the binary first.
+	expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+});
+
+itNoVerifier("over HTTPS, RIGHTNOW_ALLOW_UNSIGNED=1 installs without the signature check and says so", () => {
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
+	const result = runHttpsInstall(f, { RIGHTNOW_ALLOW_UNSIGNED: "1" });
+	expect(result.status, output(result)).toBe(0);
+	expect(output(result)).toContain("RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked");
+	expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+});
+
+// With an openssl that can verify, an HTTPS mirror is held to the release rule.
+itSigns("an HTTPS mirror that serves no signature is refused like a release", () => {
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	const result = runHttpsInstall(f, {}, false);
+	expect(result.status, output(result)).toBe(1);
+	expect(output(result)).toContain("SHA256SUMS.sig could not be downloaded");
+	expect(readdirSync(f.install)).toEqual([]);
+});
+
+describe("test-pinned installer over a file:/// mirror", () => {
+	const testKey = hasEd25519
+		? (() => {
+				const pair = generateKeyPairSync("ed25519");
+				const pem = pair.publicKey.export({ type: "spki", format: "pem" }).toString();
+				const der = pair.publicKey.export({ type: "spki", format: "der" }) as Buffer;
+				const fingerprint = createHash("sha256").update(der.subarray(der.length - 32)).digest("hex");
+				return { pem, fingerprint, privateKey: pair.privateKey };
+			})()
+		: null;
+
+	const signSums = (f: Fixture, sumsBytes: string): string => {
+		if (!testKey) throw new Error("no test key");
+		const sig = cryptoSign(null, Buffer.from(sumsBytes, "utf8"), testKey.privateKey);
+		writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), sig);
+		return pinnedScript(f.root, testKey.pem, testKey.fingerprint);
+	};
+
+	itSigns("installs a signed artifact and replaces nothing on a checksum mismatch", () => {
+		if (!testKey) return;
+		// install
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		const sums = readFileSync(path.join(f.mirror, "SHA256SUMS"), "utf8");
+		const script = signSums(f, sums);
+		const result = runInstall(script, f);
+		expect(result.status, output(result)).toBe(0);
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+		expect(output(result)).toContain(`Signature verified. SHA256SUMS was signed by release key ${testKey.fingerprint}`);
+		expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
+
+		// tamper: SHA256SUMS changed after signing
+		const f2 = fixture();
+		writeMirror(f2, "rightnow-linux-x64", f2.bytes);
+		signSums(f2, readFileSync(path.join(f2.mirror, "SHA256SUMS"), "utf8"));
+		writeFileSync(path.join(f2.mirror, "SHA256SUMS"), `deadbeef  rightnow-linux-x64\n`);
+		writeFileSync(path.join(f2.install, "rightnow"), "previous binary");
+		const result2 = runInstall(path.join(f2.root, "install-pinned.sh"), f2);
+		expect(result2.status).toBe(1);
+		expect(output(result2)).toContain("SIGNATURE VERIFICATION FAILED");
+		expect(readFileSync(path.join(f2.install, "rightnow"), "utf8")).toBe("previous binary");
+	});
+});
+
+// The report ends with lines a person or an agent pastes as they are: the full path, doctor before login. They run
+// before PATH is set. A Windows or macOS build says it cannot run kit steps, so nobody serves a kit from it.
+itPosix("the last lines are full-path commands with doctor before login, and only a Linux build runs kit steps", () => {
+	const commandLine = (text: string, words: string): { index: number; file: string } => {
+		const match = new RegExp(`^ {2}'([^']+)' ${words}$`, "mu").exec(text);
+		return { index: match?.index ?? -1, file: match?.[1] ?? "" };
+	};
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	const linux = runInstall(shippedScript, f);
+	expect(linux.status, output(linux)).toBe(0);
+	const text = output(linux);
+	const doctor = commandLine(text, "doctor --json");
+	const login = commandLine(text, "login --json");
+	expect(doctor.index, text).toBeGreaterThan(-1);
+	expect(login.index, text).toBeGreaterThan(doctor.index);
+	expect(doctor.file).toBe(login.file);
+	expect(doctor.file.endsWith("/installed/rightnow")).toBe(true);
+	expect(readFileSync(doctor.file, "utf8")).toBe(f.bytes);
+	expect(text).not.toContain("cannot run kit steps");
+	expect(text.slice(text.indexOf("Installed "))).not.toMatch(/[;–—]/u);
+
+	for (const [target, artifact] of [["windows-x64", "rightnow-windows-x64.exe"], ["darwin-arm64", "rightnow-darwin-arm64"]]) {
+		const g = fixture();
+		writeMirror(g, artifact!, g.bytes);
+		const other = runInstall(shippedScript, g, ["--target", target!]);
+		expect(other.status, output(other)).toBe(0);
+		expect(output(other)).toContain("This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.");
+		expect(commandLine(output(other), "doctor --json").index).toBeGreaterThan(-1);
+	}
+});
+
+if (!existsSync(shippedScript)) throw new Error("run bun test from the repository root");

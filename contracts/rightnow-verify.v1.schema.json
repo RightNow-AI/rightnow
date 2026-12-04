@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rightnowai.co/contracts/rightnow-verify.v1.schema.json",
+  "title": "rightnow-verify.v1",
+  "description": "What `rightnow kit verify --post` sends after the kit's own verify program (verify/verify.py, uk-verify-out.v1) ran the engine without the kit and with it on the customer's GPU. Numbers, counts, versions and closed words only: no sentence the program wrote, no path, no check-prompt id, no op id or entry, no hostname, address, GPU serial, environment value, prompt or answer. The figures are the customer's own and are shown as reported by them; they never set a price. The server judges again from these and from what it delivered (src/verify/verdict.ts).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "kit", "machine", "engine", "verify_program_sha256", "started_utc", "seconds", "verdict", "kit_files_differ", "weights", "stock", "ours", "engaged", "sold_grade", "loads", "cli_version"],
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "version": { "type": "string", "pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$" },
+    "count": { "type": ["integer", "null"], "minimum": 0 },
+    "tok": { "description": "Output tokens per second per user.", "type": ["number", "null"], "minimum": 0 },
+    "reading": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tok_s_per_user", "requests", "errors"],
+      "properties": {
+        "tok_s_per_user": { "$ref": "#/$defs/tok" },
+        "requests": { "type": "integer", "minimum": 0 },
+        "errors": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "side": {
+      "description": "One engine on this machine: without the kit (stock) or with it (ours). null when it was not started.",
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["up", "parity"],
+          "properties": {
+            "up": { "type": "boolean" },
+            "parity": {
+              "description": "Its answers to the kit's check prompts against stock's where we measured.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["grade", "prompts", "same"],
+              "properties": {
+                "grade": { "enum": ["exact", "envelope", "differs", null] },
+                "prompts": { "$ref": "#/$defs/count" },
+                "same": { "$ref": "#/$defs/count" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "load": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["in_flight", "stock", "ours", "gain", "measured"],
+      "properties": {
+        "in_flight": { "description": "Requests at once.", "type": "integer", "minimum": 1, "maximum": 4096 },
+        "stock": { "anyOf": [{ "$ref": "#/$defs/reading" }, { "type": "null" }] },
+        "ours": { "anyOf": [{ "$ref": "#/$defs/reading" }, { "type": "null" }] },
+        "gain": { "description": "ours / stock in tokens per second per user, on this machine.", "type": ["number", "null"], "minimum": 0 },
+        "measured": {
+          "description": "The kit's own figures at this load: what we measured on our rented GPU.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stock", "ours", "gain"],
+          "properties": {
+            "stock": { "$ref": "#/$defs/tok" },
+            "ours": { "$ref": "#/$defs/tok" },
+            "gain": { "type": ["number", "null"], "minimum": 0 }
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema": { "const": "rightnow-verify.v1" },
+    "run_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$" },
+    "kit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "manifest_sha256", "kit_manifest_sha256"],
+      "properties": {
+        "sha256": { "description": "The kit archive's sha256, as signed.", "$ref": "#/$defs/sha256" },
+        "manifest_sha256": { "description": "sha256 of the signed .rightnow-manifest.json.", "$ref": "#/$defs/sha256" },
+        "kit_manifest_sha256": { "description": "sha256 of the kit's own manifest.json, as the verify program reported it (checked equal to the signed one).", "$ref": "#/$defs/sha256" }
+      }
+    },
+    "machine": {
+      "description": "Read by `rightnow doctor`, except gpu_type (the verify program's sm_NN).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gpu_vendor", "gpu_name", "gpu_count", "gpu_memory_gb", "driver", "runtime", "gpu_type"],
+      "properties": {
+        "gpu_vendor": { "enum": ["nvidia", "amd"] },
+        "gpu_name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$" },
+        "gpu_count": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "gpu_memory_gb": { "type": "number", "minimum": 0, "maximum": 4096 },
+        "driver": { "$ref": "#/$defs/version" },
+        "runtime": { "description": "CUDA or ROCm version, null when not read.", "anyOf": [{ "$ref": "#/$defs/version" }, { "type": "null" }] },
+        "gpu_type": { "anyOf": [{ "type": "string", "pattern": "^sm_[0-9]{2,3}[a-z]?$" }, { "type": "null" }] }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "enum": ["vllm", "sglang"] },
+        "version": { "description": "The engine's own /version without the kit, as the verify program read it.", "$ref": "#/$defs/version" }
+      }
+    },
+    "verify_program_sha256": { "$ref": "#/$defs/sha256" },
+    "started_utc": { "description": "null when the program broke before it read anything.", "anyOf": [{ "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" }, { "type": "null" }] },
+    "seconds": { "type": ["number", "null"], "minimum": 0 },
+    "verdict": { "description": "The verify program's own verdict on this machine. The server judges again; it never trusts this word.", "enum": ["verified", "below_our_measure", "not_comparable", "failed"] },
+    "kit_files_differ": { "description": "How many of the kit's files differ from the manifest (the paths stay on the machine).", "type": "integer", "minimum": 0 },
+    "weights": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "files", "differ"],
+          "properties": {
+            "state": { "enum": ["same", "differs", "not_read"] },
+            "files": { "$ref": "#/$defs/count" },
+            "differ": { "type": "integer", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "stock": { "$ref": "#/$defs/side" },
+    "ours": { "$ref": "#/$defs/side" },
+    "driver_cache": {
+      "description": "Whether the two engine runs started from one CUDA driver cache state. differs: their speeds are not compared. gain_comparable false: the shared state was only partly warm. null from a verify program made before this field. Optional: a body from a CLI before 0.1.2 has no such field.",
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "gain_comparable"],
+          "properties": {
+            "state": { "enum": ["same", "differs", "one_line"] },
+            "gain_comparable": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "engaged": {
+      "description": "Whether the engine with the kit used the kit's ops: counts only. null for a stock kit or when it did not run.",
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "ops", "ops_called", "fit_holds"],
+          "properties": {
+            "state": { "enum": ["on", "off"] },
+            "ops": { "type": "integer", "minimum": 0 },
+            "ops_called": { "type": "integer", "minimum": 0 },
+            "fit_holds": { "description": "false when the kit's loader said this machine is not the one it was made for.", "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "sold_grade": { "enum": ["exact", "envelope", null] },
+    "loads": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/load" } },
+    "cli_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]{1,20})?$" }
+  }
+}

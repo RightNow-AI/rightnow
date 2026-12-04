@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rightnowai.co/contracts/rightnow-trace.v1.schema.json",
+  "title": "rightnow-trace.v1",
+  "description": "The shape of a customer's traffic: when each request arrived and how many tokens it carried. Data only: numbers, booleans and closed words. No prompt, answer, name, address or free text can be written in it. Prefix reuse is carried as small group numbers made on the customer's machine with a fresh random salt; no hash leaves the machine.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "source", "arrivals", "counts", "engine", "created_utc", "cli_version", "duration_s", "columns", "rows"],
+  "properties": {
+    "schema": { "const": "rightnow-trace.v1" },
+    "source": {
+      "description": "import: read from the customer's own logs. metrics: sampled from the engine's /metrics. record: the loopback recorder.",
+      "enum": ["import", "metrics", "record"]
+    },
+    "arrivals": {
+      "description": "measured: each row's t_ms is when that request arrived. synthetic: arrival times were drawn to match a measured rate (source metrics).",
+      "enum": ["measured", "synthetic"]
+    },
+    "counts": {
+      "description": "engine: token counts are the engine's own usage numbers. estimated: counted on the customer's machine without the model's tokenizer.",
+      "enum": ["engine", "estimated"]
+    },
+    "engine": { "enum": ["vllm", "sglang", "other", "unknown"] },
+    "created_utc": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "cli_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]{1,20})?$" },
+    "duration_s": { "type": "number", "minimum": 0, "maximum": 2678400 },
+    "columns": {
+      "description": "The fixed meaning of each row's numbers, in this order.",
+      "const": ["t_ms", "input_tokens", "cached_tokens", "output_tokens", "stream", "session", "prefix_group", "prefix_tokens"]
+    },
+    "rows": {
+      "description": "One row a request, sorted by t_ms. t_ms: milliseconds from the trace's start. cached_tokens: input tokens the engine reported as cached (0 when unknown). stream: 1 streamed, 0 not. session: a small number shared by the turns of one conversation (0 none). prefix_group: a small number shared by requests that start with the same prefix (0 none); prefix_tokens: how many tokens that shared prefix holds.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000000,
+      "items": {
+        "type": "array",
+        "minItems": 8,
+        "maxItems": 8,
+        "prefixItems": [
+          { "type": "integer", "minimum": 0, "maximum": 2678400000 },
+          { "type": "integer", "minimum": 0, "maximum": 10000000 },
+          { "type": "integer", "minimum": 0, "maximum": 10000000 },
+          { "type": "integer", "minimum": 0, "maximum": 1000000 },
+          { "type": "integer", "minimum": 0, "maximum": 1 },
+          { "type": "integer", "minimum": 0, "maximum": 100000000 },
+          { "type": "integer", "minimum": 0, "maximum": 100000000 },
+          { "type": "integer", "minimum": 0, "maximum": 10000000 }
+        ],
+        "items": false
+      }
+    }
+  }
+}

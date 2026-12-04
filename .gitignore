@@ -1,0 +1,8 @@
+node_modules/
+dist/
+tmp/
+*.log
+.env*
+!.env.tpl
+coverage/
+tmp-test-*/

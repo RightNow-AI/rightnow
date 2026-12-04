@@ -1,0 +1,131 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { toCredentials, type Session } from "../src/auth/session.ts";
+import type { Io } from "../src/core/output.ts";
+import { readHome } from "../src/kit/home.ts";
+import { openKit } from "../src/kit/local.ts";
+import { pullKit } from "../src/kit/pull.ts";
+import { serverKit, stepCommand, verifyCommand } from "../src/kit/run.ts";
+import { updateKit, type UpdateOptions } from "../src/kit/update.ts";
+import type { Report } from "../src/machine/doctor.ts";
+import { fakeApi, makeKit, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+
+/**
+ * The whole customer road after the run, chained in one test against the fake API: pull the paid kit, check it, serve
+ * it, verify it and post the numbers, roll it back, then take the run's next kit with `rightnow update` (verified here
+ * and posted before it is switched to), serve it through the kit home, and go back with `--back`. tests/road.test.ts
+ * runs the road before the kit (sign-in, runs, trace) through the CLI's own entry. Each piece has its own tests; this
+ * one proves the pieces fit
+ * (the folder pull leaves is the folder the programs accept, the posted body is what the server stores). The kit is in
+ * The customer kit's shape. A kit's programs run only on Linux, so the chain
+ * past `check` runs there.
+ */
+
+const linux = process.platform === "linux";
+const io: Io = { out: () => {}, err: () => {}, json: true };
+const terminal: Io = { ...io, json: false };
+const keys = testKeys.keys;
+const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [] };
+const UK = ukManifest("run_flow01");
+const OUT = {
+  schema: "uk-verify-out.v1",
+  kit: { run: "run_flow01", manifest_sha256: sha(UK) },
+  started_epoch: 1796338800,
+  seconds: 1200,
+  machine: { gpu: "NVIDIA B200", gpu_type: "sm_100", driver: "580.65.06", engine: "0.11.0" },
+  files: [],
+  weights: { state: "same", files: 3, differs: [] },
+  stock: { up: true, engine: "0.11.0", parity: { grade: "exact", prompts: 8, same: 8, same_ids: 8 }, loads: { "32": { tok_s_per_user: 80, requests: 640, errors: 0 } } },
+  ours: { up: true, engine: "0.11.0", parity: { grade: "exact", prompts: 8, same: 8, same_ids: 8 }, loads: { "32": { tok_s_per_user: 98, requests: 640, errors: 0 } } },
+  engaged: { state: "on", why: "", ops: [{ id: "op_a", entry: "e", calls_in_compiled_code: 4 }] },
+  loads: [{ load: 32, stock: 80, ours: 98, gain: 1.225, measured: { stock: 80, ours: 86, gain: 1.075 } }],
+  parity: { stock: { grade: "exact" }, ours: { grade: "exact" }, sold: "exact" },
+  verdict: "verified",
+  why: "the answers are exact",
+};
+
+const sh = (s: string) => Buffer.from(`#!/bin/sh\n${s}\n`);
+const FILES: KitFile[] = [
+  { path: "manifest.json", data: UK },
+  { path: "serve.sh", data: sh('echo serving "$RIGHTNOW_KIT_ID" > "$RIGHTNOW_KIT_DIR/../state"; exec sleep 30') },
+  { path: "serve-stock.sh", data: sh('echo stock > "$RIGHTNOW_KIT_DIR/../state"; exec sleep 30') },
+  { path: "verify/verify.py", data: Buffer.from('import shutil; shutil.copy("verify/out.json", "uk-verify-out.v1")\n') },
+  { path: "verify/out.json", data: Buffer.from(JSON.stringify(OUT)) },
+];
+
+let dir = "";
+let api: Fake;
+let session: Session;
+
+// verify's work folder is in this user's cache folder (kit/uk.ts): the tests keep theirs in their own temp folder.
+const cacheWas = process.env.XDG_CACHE_HOME;
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  api = fakeApi();
+  const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off" };
+  await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+  api.approve();
+  const t = await (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: { "content-type": "application/json" } })).json();
+  session = { base: api.url, creds: toCredentials(api.url, t), env, fixed: false };
+  api.kits.set("run_flow01", makeKit("run_flow01", FILES));
+});
+afterAll(() => {
+  api.stop();
+  if (cacheWas === undefined) delete process.env.XDG_CACHE_HOME;
+  else process.env.XDG_CACHE_HOME = cacheWas;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("pull, check, serve, verify --post, rollback, update, serve the new kit, --back", async () => {
+  const pulled = await pullKit({ session, id: "run_flow01", dir: join(dir, "kits"), keys });
+  const kit = await openKit(pulled.kit_dir, keys);
+  expect(kit.manifest.run_id).toBe("run_flow01");
+  expect(kit.uk.optimized).toBe(true);
+  if (!linux) return;
+  const model = join(dir, "model");
+  mkdirSync(model);
+  const deps = { keys, machine: () => B200, session: async () => session, stopAfterMs: 700 };
+  const served = await stepCommand(pulled.kit_dir, "serve", { io: terminal, model }, deps);
+  expect(served.run?.stopped).toBe(true);
+  const state = () => readFileSync(join(pulled.kit_dir, "../state"), "utf8").trim();
+  expect(state()).toBe("serving kit_run_flow01");
+  const v = await verifyCommand(pulled.kit_dir, { model, post: true, last: false }, io, deps);
+  expect(v.verdict).toBe("verified");
+  const stored = api.verifies.get("run_flow01") as { kit: { sha256: string; kit_manifest_sha256: string }; loads: { ours: { tok_s_per_user: number } }[] };
+  expect(stored.kit.sha256).toBe(kit.manifest.archive.sha256);
+  expect(stored.kit.kit_manifest_sha256).toBe(sha(UK));
+  expect(stored.loads[0]!.ours.tok_s_per_user).toBe(98);
+  await stepCommand(pulled.kit_dir, "rollback", { io: terminal, model }, deps);
+  expect(state()).toBe("stock");
+
+  // The run's next kit. `rightnow update` sets up the kit home on the kit in use, then takes the newer one beside it,
+  // verifies it on this machine and posts the numbers before it names it; serving the home serves the new kit.
+  const home = join(dir, "kits");
+  const upd = (o: Partial<UpdateOptions>): UpdateOptions => ({ check: false, back: false, verify: false, post: false, model, ...o });
+  api.runKits.set("run_flow01", { kit_id: "kit_run_flow01", state: "ready", reason: "first", created_utc: "2026-12-03T22:00:00Z", gain: 1.225 });
+  expect((await updateKit(pulled.kit_dir, upd({}), io, deps)).state).toBe("up_to_date");
+  api.verifies.delete("run_flow01");
+  api.kits.set("run_flow01", makeKit("run_flow01", FILES, { kitId: "kit_run_flow01_b" }));
+  api.runKits.set("run_flow01", { kit_id: "kit_run_flow01_b", state: "ready", reason: "kernels", created_utc: "2026-12-04T01:00:00Z", gain: 1.3 });
+  expect((await updateKit(home, upd({ check: true }), io, deps)).state).toBe("available");
+  const up = await updateKit(home, upd({ verify: true, post: true }), io, deps);
+  expect(up).toMatchObject({ state: "switched", current: { kit_id: "kit_run_flow01_b" }, previous: { kit_id: "kit_run_flow01" }, verify: { verdict: "verified", posted: true, server: "verified" } });
+  expect(readHome(home)).toMatchObject({ current: "kit-kit_run_flow01_b", previous: "kit-kit_run_flow01" });
+  expect(api.verifies.has("run_flow01")).toBe(true);
+  // The line kit serve --json gives names the home: the process manager's next start serves the new kit.
+  const line = ((await serverKit("serve", home, { model, io }, deps)).data as { line: string }).line.split(" ");
+  expect(line.slice(0, 4)).toEqual(["rightnow", "kit", "serve", home]);
+  await stepCommand(line[3]!, "serve", { io: terminal, model: line[5] }, deps);
+  expect(state()).toBe("serving kit_run_flow01_b");
+
+  // --back names the kit before again, without asking the server; serving the home serves it.
+  const calls = api.seen.length;
+  expect((await updateKit(home, upd({ back: true }), io, deps)).state).toBe("switched_back");
+  expect(api.seen.length).toBe(calls);
+  expect(readHome(home)).toMatchObject({ current: "kit-kit_run_flow01", previous: "kit-kit_run_flow01_b" });
+  await stepCommand(home, "serve", { io: terminal, model }, deps);
+  expect(state()).toBe("serving kit_run_flow01");
+});

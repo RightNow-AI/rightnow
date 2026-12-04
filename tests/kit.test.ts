@@ -1,0 +1,251 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { toCredentials, type Session } from "../src/auth/session.ts";
+import { KIT_KEYS, verifyManifest } from "../src/kit/keys.ts";
+import { openKit } from "../src/kit/local.ts";
+import { archiveUrl, pullKit, MANIFEST_FILE } from "../src/kit/pull.ts";
+import { fakeApi, makeKit, paxEntry, stdFiles, tarEntry, testKeys, type Fake } from "./fake-api.ts";
+
+/** kit pull in process, with a test key passed as a parameter (there is no other way to add one). */
+
+let dir = "";
+let api: Fake;
+let session: Session;
+const keys = testKeys.keys;
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  api = fakeApi();
+  const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off" };
+  // sign in through the fake's own device flow
+  await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+  api.approve();
+  const t = await (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: { "content-type": "application/json" } })).json();
+  session = { base: api.url, creds: toCredentials(api.url, t), env, fixed: false };
+});
+afterAll(() => {
+  api.stop();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** A real python3 (on Windows the name can be a store stub that only prints a hint and exits 49). */
+const hasPython3 = (() => {
+  try {
+    return Bun.spawnSync(["python3", "-c", "print(1)"]).exitCode === 0;
+  } catch {
+    return false;
+  }
+})();
+const out = (name: string) => join(dir, name);
+async function refused(id: string, where: string) {
+  try {
+    await pullKit({ session, id, dir: out(where), keys });
+  } catch (e) {
+    return (e as { code: string }).code;
+  }
+  return "pulled";
+}
+
+describe("kit pull", () => {
+  test("checks the signature, every file and unpacks into kit-<id>", async () => {
+    api.kits.set("run_good01", makeKit("run_good01", stdFiles()));
+    const k = await pullKit({ session, id: "run_good01", dir: out("good"), keys });
+    expect(k.files).toBe(5);
+    expect(k.already).toBe(false);
+    expect(readFileSync(join(k.kit_dir, "serve.sh"), "utf8")).toContain("echo serve");
+    expect(readFileSync(join(k.kit_dir, MANIFEST_FILE), "utf8")).toBe((api.kits.get("run_good01") as { manifest: string }).manifest);
+    if (process.platform !== "win32") {
+      expect(statSync(join(k.kit_dir, "serve.sh")).mode & 0o777).toBe(0o755);
+      expect(statSync(join(k.kit_dir, "ops/op_0001.cubin")).mode & 0o777).toBe(0o644);
+    }
+    expect(readdirSync(out("good")).sort()).toEqual(["kit-kit_run_good01"]);
+    const again = await pullKit({ session, id: "run_good01", dir: out("good"), keys });
+    expect(again.already).toBe(true);
+  });
+
+  test("a dropped download resumes with Range", async () => {
+    api.kits.set("run_drop01", { ...makeKit("run_drop01", stdFiles()), dropAfter: 100_000 });
+    const before = api.archiveHits;
+    const k = await pullKit({ session, id: "run_drop01", dir: out("drop"), keys, idleMs: 300 });
+    expect(k.files).toBe(5);
+    expect(api.archiveHits - before).toBe(2);
+    expect(api.seen.filter((x) => x.path === "/archive/run_drop01").map((x) => x.range)).toEqual([null, "bytes=100000-"]);
+  });
+
+  test("a changed manifest fails the signature and nothing is downloaded", async () => {
+    const k = makeKit("run_tamp01", stdFiles());
+    api.kits.set("run_tamp01", { ...k, manifest: k.manifest.replace('"gpu_count":1', '"gpu_count":2') });
+    const hits = api.archiveHits;
+    expect(await refused("run_tamp01", "tamp")).toBe("kit_signature_bad");
+    expect(api.archiveHits).toBe(hits);
+  });
+
+  test("a signed purchase id is carried; a malformed one is refused before any download", async () => {
+    api.kits.set("run_buy001", makeKit("run_buy001", stdFiles(), { purchaseId: "pur_2026_12_03_a" }));
+    const k = await pullKit({ session, id: "run_buy001", dir: out("buy"), keys });
+    expect(JSON.parse(readFileSync(join(k.kit_dir, MANIFEST_FILE), "utf8")).purchase_id).toBe("pur_2026_12_03_a");
+    api.kits.set("run_buy002", makeKit("run_buy002", stdFiles(), { purchaseId: "../x" }));
+    const hits = api.archiveHits;
+    expect(await refused("run_buy002", "buy2")).toBe("kit_manifest_invalid");
+    expect(api.archiveHits).toBe(hits);
+  });
+
+  test("the pinned keys are Ed25519 keys, and a pinned id signed by another key is refused", async () => {
+    expect(Object.keys(KIT_KEYS).sort()).toEqual(["kit-2026-12-a", "kit-2026-12-b"]);
+    for (const b64 of Object.values(KIT_KEYS)) expect(Buffer.from(b64, "base64").length).toBe(32);
+    const k = makeKit("run_pin001", stdFiles(), { keyId: "kit-2026-12-a" });
+    expect(() => verifyManifest(Buffer.from(k.manifest, "utf8"), k.signature, k.key_id)).toThrow("does not verify");
+  });
+
+  test("an unknown key id is refused", async () => {
+    api.kits.set("run_key001", makeKit("run_key001", stdFiles(), { keyId: "rn-kit-9" }));
+    expect(await refused("run_key001", "key")).toBe("kit_key_unknown");
+  });
+
+  test("a kit for another run is refused", async () => {
+    api.kits.set("run_other1", makeKit("run_other1", stdFiles(), { manifestRunId: "run_someone" }));
+    expect(await refused("run_other1", "other")).toBe("kit_manifest_invalid");
+  });
+
+  test("an archive whose sha256 differs is refused and deleted", async () => {
+    api.kits.set("run_sha001", makeKit("run_sha001", stdFiles(), { archiveSha: "0".repeat(64) }));
+    expect(await refused("run_sha001", "sha")).toBe("kit_archive_invalid");
+    expect(readdirSync(out("sha"))).toEqual([]);
+  });
+
+  test("a plain-http archive address off this machine is refused", async () => {
+    api.kits.set("run_http01", { ...makeKit("run_http01", stdFiles()), url: "http://example.com/kit.tar" });
+    expect(await refused("run_http01", "http")).toBe("kit_url_refused");
+  });
+
+  test("the archive comes only from RightNow's kit storage over HTTPS, or this machine for a self-test", async () => {
+    const prod = "https://www.rightnowai.co/api/cli/v1";
+    const code = (raw: string, base = prod) => {
+      try {
+        archiveUrl(raw, base, "run_url001");
+        return "ok";
+      } catch (e) {
+        return (e as { code: string }).code;
+      }
+    };
+    expect(code("https://storage.googleapis.com/rn-kits/kit.tar?X-Goog-Signature=ab")).toBe("ok");
+    for (const raw of ["https://example.com/kit.tar", "https://storage.googleapis.com.evil.com/kit.tar", "https://evil.storage.googleapis.com/kit.tar", "http://storage.googleapis.com/kit.tar", "https://u:p@storage.googleapis.com/kit.tar", "https://storage.googleapis.com:8443/kit.tar", "not a link", "http://127.0.0.1:9/kit.tar"]) {
+      expect(code(raw)).toBe("kit_url_refused");
+    }
+    expect(code("http://127.0.0.1:9/kit.tar", "http://127.0.0.1:8/api")).toBe("ok");
+    api.kits.set("run_url002", { ...makeKit("run_url002", stdFiles()), url: "https://example.com/kit.tar" });
+    const hits = api.archiveHits;
+    expect(await refused("run_url002", "url2")).toBe("kit_url_refused");
+    expect(api.archiveHits).toBe(hits);
+  });
+
+  test("an expired signed link (Cloud Storage answers 400) reads as expired, and a pull again resumes", async () => {
+    api.kits.set("run_exp001", { ...makeKit("run_exp001", stdFiles()), status: 400 });
+    expect(await refused("run_exp001", "exp")).toBe("kit_url_expired");
+    api.kits.set("run_exp001", makeKit("run_exp001", stdFiles()));
+    expect((await pullKit({ session, id: "run_exp001", dir: out("exp"), keys })).files).toBe(5);
+  });
+
+  test("a kit that changed since it was pulled: its hint is the pull that mends it, and that pull ends the loop", async () => {
+    api.kits.set("run_chg001", makeKit("run_chg001", stdFiles()));
+    const first = await pullKit({ session, id: "run_chg001", dir: out("chg"), keys });
+    appendFileSync(join(first.kit_dir, "serve.sh"), "x");
+    let hint = "";
+    try {
+      await openKit(first.kit_dir, keys);
+    } catch (e) {
+      expect((e as { code: string }).code).toBe("kit_changed");
+      hint = (e as { hint: string }).hint;
+    }
+    expect(hint).toContain("rightnow kit pull run_chg001 --dir");
+    expect(hint).toContain("--json");
+    const again = await pullKit({ session, id: "run_chg001", dir: out("chg"), keys });
+    expect(again.already).toBe(false);
+    expect(again.moved_aside).not.toBeNull();
+    expect(existsSync(again.moved_aside!)).toBe(true);
+    expect((await openKit(again.kit_dir, keys)).manifest.run_id).toBe("run_chg001");
+    // A kit that still matches its list is left as it is.
+    expect((await pullKit({ session, id: "run_chg001", dir: out("chg"), keys })).already).toBe(true);
+  });
+
+  const files = stdFiles();
+  const good = files.map((x) => tarEntry(x.path, x.data));
+  const cases: [string, Buffer[]][] = [
+    ["a path with ..", [...good, tarEntry("../evil.sh", Buffer.from("x"))]],
+    ["an absolute path", [...good, tarEntry("/etc/evil", Buffer.from("x"))]],
+    ["a symbolic link", [tarEntry("serve.sh", Buffer.alloc(0), "2", "/etc/passwd"), ...good.slice(1)]],
+    ["a hard link", [...good, tarEntry("x", Buffer.alloc(0), "1", "serve.sh")]],
+    ["a device", [...good, tarEntry("dev", Buffer.alloc(0), "3")]],
+    ["a file the list does not name", [...good, tarEntry("extra.sh", Buffer.from("x"))]],
+    ["a file twice", [...good, good[0]!]],
+    ["a missing file", good.slice(0, 3)],
+    ["a pax path that escapes", [paxEntry({ path: "../../escape" }), tarEntry("serve.sh", files[0]!.data), ...good.slice(1)]],
+    ["a file whose bytes differ", [tarEntry("serve.sh", Buffer.from("#!/bin/sh\necho evil\n")), ...good.slice(1)]],
+    // The packer's form (kit/manifest.json first): every member must sit under kit/.
+    ["a file outside its kit/ folder", [tarEntry("kit/manifest.json", files[0]!.data), tarEntry("serve.sh", files[1]!.data), ...files.slice(2).map((x) => tarEntry(`kit/${x.path}`, x.data))]],
+    ["a kit/ path that escapes", [tarEntry("kit/manifest.json", files[0]!.data), ...files.slice(1).map((x) => tarEntry(`kit/${x.path}`, x.data)), tarEntry("kit/../evil.sh", Buffer.from("x"))]],
+  ];
+  for (const [i, [what, entries]] of cases.entries()) {
+    test(`an archive with ${what} is refused and leaves nothing`, async () => {
+      const id = `run_bad${String(i).padStart(3, "0")}`;
+      api.kits.set(id, makeKit(id, files, { entries }));
+      expect(await refused(id, `bad${i}`)).toBe("kit_archive_invalid");
+      expect(readdirSync(out(`bad${i}`))).toEqual([]);
+      expect(existsSync(join(dir, "evil.sh"))).toBe(false);
+      expect(existsSync(join(dir, "escape"))).toBe(false);
+    });
+  }
+
+  // The kit packer: one ustar archive, manifest.json first, every file under one folder
+  // kit/; the signed list names the files without it.
+  test("the packer's archive, every file under kit/, unpacks with its files at the top of the kit folder", async () => {
+    api.kits.set("run_ukpk01", makeKit("run_ukpk01", files, { entries: files.map((x) => tarEntry(`kit/${x.path}`, x.data)) }));
+    const k = await pullKit({ session, id: "run_ukpk01", dir: out("ukpk"), keys });
+    expect(k.files).toBe(files.length);
+    expect(readFileSync(join(k.kit_dir, "serve.sh"), "utf8")).toContain("echo serve");
+    expect(existsSync(join(k.kit_dir, "kit"))).toBe(false);
+  });
+
+  // The same archive as Python's tarfile writes it with pack.py's settings (USTAR, mode by suffix, owner 0:0, one time),
+  // where a long name goes into ustar's prefix field.
+  test.skipIf(!hasPython3)("an archive written by Python's tarfile as the kit packer writes it unpacks", async () => {
+    const long = "ops/" + "d".repeat(70) + "/" + "k".repeat(60) + ".cubin"; // over 100 bytes: ustar splits it at a /
+    const f = [...files, { path: long, data: Buffer.from("long kernel") }];
+    const src = join(dir, "ukpack-src");
+    for (const x of f) {
+      mkdirSync(dirname(join(src, x.path)), { recursive: true });
+      writeFileSync(join(src, x.path), x.data);
+    }
+    const tarPath = join(dir, "ukpack.tar");
+    const py = [
+      "import io, sys, tarfile",
+      "src, out, names = sys.argv[1], sys.argv[2], sys.argv[3:]",
+      "with tarfile.open(out, mode='w', format=tarfile.USTAR_FORMAT) as tar:",
+      "    for rel in names:",
+      "        body = open(src + '/' + rel, 'rb').read()",
+      "        info = tarfile.TarInfo('kit/' + rel)",
+      "        info.size, info.mtime, info.type = len(body), 1767225600, tarfile.REGTYPE",
+      "        info.mode = 0o755 if rel.endswith('.sh') else 0o644",
+      "        info.uid, info.gid, info.uname, info.gname = 0, 0, '', ''",
+      "        tar.addfile(info, io.BytesIO(body))",
+    ].join("\n");
+    const names = ["manifest.json", ...f.map((x) => x.path).filter((n) => n !== "manifest.json").sort()];
+    const r = Bun.spawnSync(["python3", "-I", "-B", "-c", py, src, tarPath, ...names]);
+    expect(r.exitCode).toBe(0);
+    const archive = readFileSync(tarPath);
+    api.kits.set("run_ukpk02", makeKit("run_ukpk02", f, { archive }));
+    const k = await pullKit({ session, id: "run_ukpk02", dir: out("ukpk2"), keys });
+    expect(readFileSync(join(k.kit_dir, long), "utf8")).toBe("long kernel");
+    expect(readFileSync(join(k.kit_dir, "manifest.json")).equals(files[0]!.data)).toBe(true);
+  });
+
+  test("a long path given by pax is read", async () => {
+    const long = "kernels/" + "a".repeat(150) + ".bin";
+    const f = [...files, { path: long, data: Buffer.from("long") }];
+    const entries = [...good, paxEntry({ path: long }), tarEntry("short-name-ignored", Buffer.from("long"))];
+    api.kits.set("run_pax001", makeKit("run_pax001", f, { entries }));
+    const k = await pullKit({ session, id: "run_pax001", dir: out("pax"), keys });
+    expect(readFileSync(join(k.kit_dir, long), "utf8")).toBe("long");
+  });
+});

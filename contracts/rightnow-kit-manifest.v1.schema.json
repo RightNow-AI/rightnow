@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rightnowai.co/contracts/rightnow-kit-manifest.v1.schema.json",
+  "title": "rightnow-kit-manifest.v1",
+  "description": "What the API hands the CLI for a paid kit: the files the archive must hold, each with its sha256, signed by RightNow with Ed25519 over the manifest's exact bytes. The CLI refuses a manifest whose signature does not verify against a pinned key, an archive whose sha256 differs, and any entry that is not a plain file or folder at a relative path inside the kit. What each program of the kit is comes from the kit's own manifest.json (uk-kit-manifest.v1), which must be one of the files listed here; the CLI runs only `sh serve.sh`, `sh serve-stock.sh`, `python3 nvcache-warm.py <kit>` and `python3 verify/verify.py` from it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "run_id",
+    "kit_id",
+    "created_utc",
+    "order",
+    "archive",
+    "files"
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "relpath": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(^|/)\\.\\.?(/|$))[A-Za-z0-9._/-]{1,240}$"
+    }
+  },
+  "properties": {
+    "schema": {
+      "const": "rightnow-kit-manifest.v1"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$"
+    },
+    "kit_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$"
+    },
+    "created_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "purchase_id": {
+      "description": "The purchase this kit was sold under. Passive: signed with the rest so a kit found elsewhere says whose it was; the CLI never checks it, sends it or phones home.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$"
+    },
+    "order": {
+      "description": "What the kit fits: one model revision, one GPU type and count, one engine version.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "gpu_vendor",
+        "gpu_name",
+        "gpu_count",
+        "engine",
+        "engine_version"
+      ],
+      "properties": {
+        "gpu_vendor": {
+          "enum": [
+            "nvidia",
+            "amd"
+          ]
+        },
+        "gpu_name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$"
+        },
+        "gpu_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "engine": {
+          "enum": [
+            "vllm",
+            "sglang"
+          ]
+        },
+        "engine_version": {
+          "type": "string",
+          "pattern": "^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$"
+        }
+      }
+    },
+    "archive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "format": {
+          "const": "tar"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1099511627776
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "sha256",
+          "bytes",
+          "executable"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/relpath"
+          },
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1099511627776
+          },
+          "executable": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

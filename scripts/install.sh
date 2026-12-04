@@ -1,0 +1,1284 @@
+#!/bin/sh
+#
+# RightNow CLI installer for Linux, macOS and Windows. On Windows it runs in
+# Git Bash (it comes with Git for Windows), MSYS2 or Cygwin, which bring the
+# sh, curl, sha256sum and openssl it checks the download with. In plain
+# PowerShell use scripts/install.ps1 instead:
+#   irm https://www.rightnowai.co/cli/install.ps1 | iex
+#
+#   curl -fsSL https://www.rightnowai.co/cli/install.sh | sh
+#
+# Installs the standalone `rightnow` binary, which needs no Node and no Python
+# runtime on the host. The binary is verified against the release's SHA256SUMS
+# file, and SHA256SUMS is itself checked against an Ed25519 signature made by a
+# key pinned inside this script, before anything is written into place.
+#
+# The check fails closed. When it cannot be made (no openssl here able to do
+# Ed25519, as on a stock Mac whose /usr/bin/openssl is LibreSSL; no signature
+# served; no temporary file for the pinned key), the install stops and says how
+# to fix it. It goes on unchecked in exactly two cases: the artifacts come from
+# an explicit file:/// mirror, or RIGHTNOW_ALLOW_UNSIGNED=1 says to skip it on
+# purpose. Both say on their own line that the signature was not checked, and
+# the checksum comparison still runs and still refuses a bad file.
+# What is never skipped: a signature that fails. It ends the install.
+# While this installer carries no pinned release key at all (see below), it
+# installs nothing, and that is not skippable by any flag or mirror.
+# A remote BusyBox wget download always requires a verified signature, because
+# its redirects cannot be restricted to HTTPS. The skip cases above only apply
+# to HTTPS-enforcing downloaders or an explicitly selected local file mirror.
+#
+# The installer never edits a shell profile: if the install directory is not on
+# PATH it prints the line to add and the file to add it to, and leaves that
+# decision to you.
+#
+# OPTIONS. Most options are an environment variable and a flag. Use the flags
+# when the script is piped, since a pipe has no place to put an assignment:
+#
+#   curl -fsSL <url> | sh -s -- --version 0.1.1 --install-dir /usr/local/bin
+#
+#   RIGHTNOW_VERSION       --version       Pin a release, "0.1.1" or "v0.1.1".
+#                                          Default: the newest release.
+#   RIGHTNOW_INSTALL_DIR   --install-dir   Default: $HOME/.local/bin
+#   RIGHTNOW_INSTALL_BASE_URL --base-url   Take the artifacts from this
+#                                          directory URL instead of a release.
+#                                          HTTPS or an explicit file:/// mirror.
+#                                          Skips the
+#                                          version lookup entirely.
+#   RIGHTNOW_TARGET        --target        Force the build to fetch, for example
+#                                          "linux-x64". Default: detected from
+#                                          uname. Use it to stage a build for a
+#                                          machine you are not standing on.
+#
+# RIGHTNOW_ALLOW_UNSIGNED=1 is the one escape hatch, and it has no flag on
+# purpose: it is not part of a normal install. Set it to install when the
+# signature cannot be checked (a mirror that serves no SHA256SUMS.sig, or a
+# host with no openssl able to do Ed25519), which is a deliberate choice an
+# ordinary user never needs. Without it, an install whose signature cannot be
+# checked ends. While RELEASE_KEY_FINGERPRINT is empty, this
+# hatch changes nothing: the installer has no key to check against and
+# installs nothing.
+#
+# THE RELEASE LAYOUT THIS EXPECTS. Files live under
+# https://releases.rightnowai.co/rightnow-cli/<version>/ (no leading "v" in <version>) as
+# flat names, with no directory components:
+#
+#   rightnow-linux-x64           rightnow-darwin-x64
+#   rightnow-linux-x64-musl      rightnow-darwin-arm64
+#   rightnow-linux-arm64         rightnow-windows-x64.exe
+#   rightnow-linux-arm64-musl    SHA256SUMS
+#                                SHA256SUMS.sig
+#                                THIRD-PARTY-NOTICES.txt
+#
+# SHA256SUMS is coreutils format: one "<64 lowercase hex>  <artifact>" line per
+# artifact. If a build is missing from a release, the machine that needs it
+# gets a refusal naming the exact file, which is the correct outcome. Installing
+# a glibc build on a musl host would produce a loader error nobody can read.
+#
+# WHAT THE SIGNATURE PROVES, stated plainly, because a security claim that
+# oversells itself is worse than none at all.
+#
+# SHA256SUMS.sig is an Ed25519 signature over SHA256SUMS. The public half of
+# that key is pinned in this file as a literal and is never downloaded, so the
+# chain a good signature establishes is: this script trusts one key, that key
+# signed this SHA256SUMS, and this SHA256SUMS names the hash of the binary now
+# on disk.
+#
+# It proves the file came out of the RightNow release pipeline. It does NOT
+# prove the pipeline was not subverted. The signing key is held by security,
+# so whoever can steal the release token or edit the release workflow can also
+# reach the key. What this defends against is a release asset altered after
+# publication, and a hostile mirror or CDN serving something other than what
+# was published. Those are real attacks and this closes them. It is not the
+# same thing as the download being tamper proof, and this installer does not
+# claim that.
+
+set -eu
+
+# pipefail is not in POSIX sh. dash does not have it, bash, ksh, zsh and
+# busybox ash do. Turn it on where it exists rather than demanding a shell.
+# An `if` condition is exempt from `set -e`, which a bare `&&` is not.
+# shellcheck disable=SC3040
+if (set -o pipefail 2>/dev/null); then set -o pipefail; fi
+
+DOWNLOAD_BASE_DEFAULT="https://releases.rightnowai.co/rightnow-cli"
+
+# The oldest release a default install takes from `latest`. That file is not
+# signed, and every older release still verifies, so without this floor
+# whoever can rewrite it could hand out an old release. This file is served
+# by the website, not the release bucket, and publish.ts refuses a release
+# whose installers name another floor. A pinned --version is the caller's own
+# choice and is not held to it.
+MIN_RELEASE="0.1.3"
+BINARY_NAME="rightnow"
+NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
+
+# Every build the release publishes. A target that is not on this list is
+# refused before anything is downloaded.
+SUPPORTED_TARGETS="linux-x64 linux-x64-musl linux-arm64 linux-arm64-musl darwin-x64 darwin-arm64 windows-x64"
+
+tmp_dir=""
+download_headers=""
+staged_path=""
+staged_notices_path=""
+notices_backup_path=""
+notices_destination=""
+notices_replaced=no
+keep_notices_backup=no
+# Which openssl performs the signature check. Resolved for real below, because
+# the one on PATH is not always one that can do the job. Defaulted here so no
+# path can reach it unset.
+openssl_bin="openssl"
+
+# ---------------------------------------------------------------- output ---
+
+say() {
+	printf '%s\n' "$*"
+}
+
+# First argument is the failure. Every argument after it is an indented line of
+# context under it. Always the last thing this script does.
+die() {
+	printf 'rightnow install: %s\n' "$1" >&2
+	shift
+	for die_line in "$@"; do
+		printf '  %s\n' "$die_line" >&2
+	done
+	exit 1
+}
+
+have() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+cleanup() {
+	if [ -n "$download_headers" ]; then rm -f "$download_headers"; fi
+	# The binary rename is the commit point. Until its staged copy disappears,
+	# restore attribution too, including a notices rename that failed midway.
+	if [ "$notices_replaced" = yes ] && [ -n "$staged_path" ] && [ -e "$staged_path" ]; then
+		if [ -n "$notices_backup_path" ] && { [ -e "$notices_backup_path" ] || [ -L "$notices_backup_path" ]; }; then
+			if ! mv -f "$notices_backup_path" "$notices_destination"; then
+				printf 'rightnow install: could not restore previous notices. They remain at %s\n' "$notices_backup_path" >&2
+				keep_notices_backup=yes
+			fi
+		elif [ -e "$notices_destination" ] || [ -L "$notices_destination" ]; then
+			rm -f "$notices_destination" || printf 'rightnow install: could not remove notices at %s\n' "$notices_destination" >&2
+		fi
+	fi
+	if [ -n "$staged_notices_path" ] && [ -e "$staged_notices_path" ]; then
+		rm -f "$staged_notices_path"
+	fi
+	if [ "$keep_notices_backup" = no ] && [ -n "$notices_backup_path" ] && { [ -e "$notices_backup_path" ] || [ -L "$notices_backup_path" ]; }; then
+		rm -f "$notices_backup_path"
+	fi
+	if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+		rm -rf "$tmp_dir"
+	fi
+	# A half-written binary in the install directory is worse than no binary,
+	# and it is a dotfile the user did not ask for. It never survives us.
+	if [ -n "$staged_path" ] && [ -e "$staged_path" ]; then
+		rm -f "$staged_path"
+	fi
+}
+
+trap 'cleanup' EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM HUP
+
+usage() {
+	cat <<'USAGE'
+Installs the rightnow CLI.
+
+  --version VALUE       Release to install, "0.1.1" or "v0.1.1". Default: newest.
+  --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
+  --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
+  --target NAME         Build to fetch, for example linux-x64. Default: detected.
+  -h, --help            This text.
+
+On Windows, run it in Git Bash (it comes with Git for Windows), MSYS2 or Cygwin,
+or in PowerShell: irm https://www.rightnowai.co/cli/install.ps1 | iex
+
+The same values are read from RIGHTNOW_VERSION, RIGHTNOW_INSTALL_DIR,
+RIGHTNOW_INSTALL_BASE_URL and RIGHTNOW_TARGET.
+
+The release signature is checked with openssl (OpenSSL 1.1.1 or newer; on
+macOS, brew install openssl@3). Where it cannot be checked the install stops.
+RIGHTNOW_ALLOW_UNSIGNED=1 installs without that check, on purpose. It has no
+flag. While this installer carries no pinned release key, it installs nothing
+and this hatch changes nothing.
+USAGE
+}
+
+# ----------------------------------------------------------- the options ---
+
+version_req="${RIGHTNOW_VERSION:-}"
+install_dir="${RIGHTNOW_INSTALL_DIR:-}"
+base_url="${RIGHTNOW_INSTALL_BASE_URL:-}"
+forced_target="${RIGHTNOW_TARGET:-}"
+# Read once, compared against the literal 1 and nothing else. A hatch that
+# opens for "0", "false" or an empty accident is not a deliberate act.
+allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
+
+# Flags win over the environment: they are the more recent, more deliberate
+# statement of intent, and on a piped install they are the only one available.
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--version)
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 0.1.1."
+		version_req="$2"
+		shift
+		;;
+	--version=*) version_req="${1#--version=}" ;;
+	--install-dir)
+		[ "$#" -ge 2 ] || die "--install-dir needs a path."
+		install_dir="$2"
+		shift
+		;;
+	--install-dir=*) install_dir="${1#--install-dir=}" ;;
+	--base-url)
+		[ "$#" -ge 2 ] || die "--base-url needs a URL."
+		base_url="$2"
+		shift
+		;;
+	--base-url=*) base_url="${1#--base-url=}" ;;
+	--target)
+		[ "$#" -ge 2 ] || die "--target needs a value, for example linux-x64."
+		forced_target="$2"
+		shift
+		;;
+	--target=*) forced_target="${1#--target=}" ;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		die "unknown option: $1" "Run with --help to see what this accepts."
+		;;
+	esac
+	shift
+done
+
+if [ -z "$install_dir" ]; then
+	if [ -z "${HOME:-}" ]; then
+		die "HOME is not set, so there is no default install directory." \
+			"Pass one: --install-dir /usr/local/bin"
+	fi
+	install_dir="$HOME/.local/bin"
+fi
+
+# ------------------------------------------------------- what machine is this
+
+if [ -n "$forced_target" ]; then
+	target="$forced_target"
+	target_supported=no
+	for candidate in $SUPPORTED_TARGETS; do
+		if [ "$candidate" = "$target" ]; then target_supported=yes; fi
+	done
+	if [ "$target_supported" != yes ]; then
+		die "unknown target: $target" \
+			"Builds that exist: $SUPPORTED_TARGETS"
+	fi
+	detected_as="forced with --target"
+else
+	uname_s="$(uname -s 2>/dev/null || echo unknown)"
+	uname_m="$(uname -m 2>/dev/null || echo unknown)"
+
+	case "$uname_s" in
+	Linux) target_os=linux ;;
+	Darwin) target_os=darwin ;;
+	MINGW* | MSYS* | CYGWIN*) target_os=windows ;;
+	Windows_NT)
+		die "this shell reports Windows_NT and lacks the tools this installer checks the download with." \
+			"In PowerShell run: irm https://www.rightnowai.co/cli/install.ps1 | iex" \
+			"or in Git Bash (it comes with Git for Windows): curl -fsSL https://www.rightnowai.co/cli/install.sh | sh"
+		;;
+	*)
+		die "unsupported operating system: uname -s reported '$uname_s'." \
+			"There are builds for Linux and macOS only." \
+			"If that report is wrong, force it: --target linux-x64"
+		;;
+	esac
+
+	case "$uname_m" in
+	x86_64 | amd64 | x64) target_arch=x64 ;;
+	aarch64 | arm64) target_arch=arm64 ;;
+	*)
+		die "unsupported CPU architecture: uname -m reported '$uname_m'." \
+			"There are builds for x86_64 and arm64 only."
+		;;
+	esac
+
+	# A shell running under Rosetta on an Apple-silicon Mac reports x86_64;
+	# the native build is the right one there.
+	if [ "$target_os" = darwin ] && [ "$target_arch" = x64 ] &&
+		[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then
+		target_arch=arm64
+	fi
+
+	# There is one Windows build, for x64. Windows 11 on Arm runs it under its
+	# x64 emulation, and the run check below proves it starts before it is used.
+	if [ "$target_os" = windows ]; then
+		target_arch=x64
+	fi
+
+	# musl is a different C library, not a different flavour of the same one.
+	# A glibc binary on Alpine dies with a loader error that reads like a
+	# corrupt download, so detect it here and ask for the right file.
+	target_libc=""
+	libc_known=no
+	if [ "$target_os" = linux ]; then
+		if have ldd; then
+			# No pipeline: musl's ldd exits non-zero even when it answers,
+			# and under pipefail that would swallow the detection.
+			ldd_report="$( (ldd --version) 2>&1 || true)"
+			case "$ldd_report" in
+			*musl*) target_libc="-musl" ;;
+			# A glibc system may also carry musl's loader (Debian's musl
+			# package, for static builds): when ldd names glibc, it is glibc.
+			*GLIBC* | *"GNU libc"* | *"GNU C Library"*) libc_known=yes ;;
+			esac
+		fi
+		if [ -z "$target_libc" ] && [ "$libc_known" != yes ]; then
+			for loader in /lib/ld-musl-*.so.1; do
+				if [ -e "$loader" ]; then target_libc="-musl"; fi
+				break
+			done
+		fi
+	fi
+
+	# The musl build links against libstdc++ and libgcc, which a bare Alpine
+	# does not carry. Without them the binary installs perfectly and then dies
+	# on first run with a wall of "Error relocating ... symbol not found" and
+	# exit 127, which reads like a corrupt download and is not. Say so now,
+	# while the reader is still looking at this terminal, rather than letting
+	# them discover it later. This is a note, not a refusal: the file may
+	# already be present under a name we did not look for, and being wrong
+	# here must not stop an install that would have worked.
+	if [ "$target_libc" = "-musl" ]; then
+		if ! ls /usr/lib/libstdc++.so.* >/dev/null 2>&1; then
+			say ""
+			say "Note: this looks like a musl system without libstdc++, which the"
+			say "binary needs in order to start. If it fails with \"Error relocating\""
+			say "then install it and run rightnow again:"
+			say ""
+			say "  apk add --no-cache libstdc++"
+			say ""
+		fi
+	fi
+
+	target="${target_os}-${target_arch}${target_libc}"
+	detected_as="$uname_s $uname_m"
+fi
+
+# Windows runs a program by its .exe name: the release file and the installed
+# one both carry it.
+exe_suffix=""
+case "$target" in windows-*) exe_suffix=".exe" ;; esac
+artifact="${BINARY_NAME}-${target}${exe_suffix}"
+
+# ---------------------------------------------------------------- the tools
+
+# Everything that could refuse is checked before a single byte is transferred.
+# Discovering there is no way to verify a checksum after pulling down a hundred
+# megabytes would be an insult.
+download_tool=""
+if have curl; then
+	download_tool=curl
+elif have wget; then
+	if wget --no-config --version >/dev/null 2>&1; then
+		download_tool=wget
+	else
+		case "$(wget --help 2>&1 || true)" in
+		*BusyBox*) download_tool=wget-busybox ;;
+		esac
+	fi
+fi
+if [ -z "$download_tool" ]; then
+	case "$base_url" in
+	file:///*) download_tool=local ;;
+	*) die "curl is required unless GNU or BusyBox wget is available." ;;
+	esac
+fi
+
+if have sha256sum; then
+	sha_tool=sha256sum
+elif have shasum; then
+	sha_tool=shasum
+elif have openssl; then
+	sha_tool=openssl
+else
+	die "no way to verify a checksum: none of sha256sum, shasum or openssl is installed." \
+		"Refusing to install bytes that cannot be checked against the published hash." \
+		"Install coreutils (sha256sum) or openssl, then run this again."
+fi
+
+sha256_of() {
+	case "$sha_tool" in
+	# From stdin, so no file name is printed: a backslash or newline in the
+	# path would make these tools escape their output line.
+	sha256sum) sha256sum <"$1" | awk '{print $1}' ;;
+	shasum) shasum -a 256 <"$1" | awk '{print $1}' ;;
+	openssl) openssl dgst -sha256 <"$1" | awk '{print $NF}' ;;
+	esac
+}
+
+# Return nothing only when the exact filename is absent. Duplicate, malformed,
+# or hashless entries remain errors rather than becoming optional downloads.
+manifest_checksum() {
+	awk -v want="$1" '
+		{
+			sub(/\r$/, "")
+			listed = 0
+			for (field = 1; field <= NF; field++) {
+				if ($field == want || $field == "*" want) listed = 1
+			}
+			if (listed) {
+				count++
+				hash = $1
+				if (NF != 2 || ($2 != want && $2 != "*" want)) malformed = 1
+			}
+		}
+		END {
+			if (count == 0) exit
+			if (count > 1) print "duplicate"
+			else if (malformed) print "invalid"
+			else print hash
+		}' "$2"
+}
+
+# ------------------------------------------------------------ the transfers
+
+# $1 url, $2 destination, $3 "quiet" or "progress". A hundred megabytes with no
+# progress bar looks like a hang, so the binary gets one and the small files
+# do not.
+require_https_url() {
+	case "$1" in
+	https://*) ;;
+	*) die "Downloads require an HTTPS URL." ;;
+	esac
+	download_authority="${1#https://}"
+	download_authority="${download_authority%%[/?#]*}"
+	case "$download_authority" in
+	"" | *@* | *\\*) die "Downloads require an HTTPS URL without user information." ;;
+	esac
+	case "$1" in
+	*[![:graph:]]*) die "Download URLs must not contain whitespace or control characters." ;;
+	esac
+}
+
+# Only the explicitly selected mirror can authorize a local transfer. No
+# response header may switch a remote download to a file or network share.
+local_mirror_path() {
+	case "$1" in file:///*) local_path="${1#file://}" ;; *) return 1 ;; esac
+	case "$local_path" in
+	//* | *'?'* | *'#'* | *'\\'*) return 1 ;;
+	esac
+	# Match control bytes, not locale-dependent printable characters. Local
+	# filename bytes, including UTF-8 under LC_ALL=C, must survive unchanged.
+	[ "$local_path" = "$(printf '%s' "$local_path" | LC_ALL=C tr -d '\001-\037\177')" ] || return 1
+	# Decode URI bytes without interpreting escapes as shell source.
+	local_encoded="$local_path"
+	local_path=""
+	while [ -n "$local_encoded" ]; do
+		case "$local_encoded" in
+		%*)
+			local_hex=$(printf '%.2s' "${local_encoded#%}")
+			case "$local_hex" in [0-9A-Fa-f][0-9A-Fa-f]) ;; *) return 1 ;; esac
+			case "$local_hex" in 0? | 1? | 7[fF] | 5[cC]) return 1 ;; esac
+			local_oct=$(printf '%03o' "0x$local_hex")
+			local_path="$local_path$(printf "\\$local_oct")"
+			local_encoded="${local_encoded#???}"
+			;;
+		*)
+			local_char="${local_encoded%"${local_encoded#?}"}"
+			local_path="$local_path$local_char"
+			local_encoded="${local_encoded#?}"
+			;;
+		esac
+	done
+	case "$local_path" in //*) return 1 ;; esac
+}
+
+# GNU Wget's https-only option applies to recursive links. max-redirect=0
+# refuses before requesting the next URL, so this loop validates every hop.
+# See GNU wget's doc/wget.texi and src/retr.c for the semantics relied on here.
+# BusyBox lacks those controls and keeps its native redirects. Remote downloads
+# therefore require a verified release signature before their bytes are used.
+wget_https() {
+	wget_url="$1"
+	wget_destination="$2"
+	wget_redirects=0
+	download_headers=$(mktemp "${TMPDIR:-/tmp}/rightnow-headers.XXXXXX") || return 1
+	while :; do
+		require_https_url "$wget_url"
+		wget_status=0
+		if [ "$download_tool" = wget-busybox ]; then
+			wget -S -T 60 -O "$wget_destination" "$wget_url" 2>"$download_headers" || wget_status=$?
+		else
+			wget --no-config --server-response --max-redirect=0 --https-only \
+				--timeout=60 --tries=1 --output-document="$wget_destination" "$wget_url" 2>"$download_headers" || wget_status=$?
+		fi
+		wget_code=$(awk '/^  HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { code=$2 } END { print code }' "$download_headers")
+		case "$wget_code" in
+		301 | 302 | 303 | 307 | 308)
+			[ "$wget_redirects" -lt 5 ] || break
+			wget_location=$(awk '/^  HTTP\// { location="" } /^[ \t]+[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:/ { sub(/^[ \t]+[^:]+:[ \t]*/, ""); sub(/\r$/, ""); sub(/ \[following\]$/, ""); location=$0 } END { print location }' "$download_headers")
+			[ -n "$wget_location" ] || break
+			wget_origin="${wget_url#https://}"
+			wget_origin="https://${wget_origin%%[/?#]*}"
+			case "$wget_location" in
+			https://*) wget_url="$wget_location" ;;
+			//*) wget_url="https:$wget_location" ;;
+			/*) wget_url="$wget_origin$wget_location" ;;
+			\?*) wget_url="${wget_url%%[?#]*}$wget_location" ;;
+			\#*) wget_url="${wget_url%%#*}$wget_location" ;;
+			*:*) break ;;
+			*) wget_url="${wget_url%%[?#]*}"; wget_url="${wget_url%/*}/$wget_location" ;;
+			esac
+			wget_redirects=$((wget_redirects + 1))
+			;;
+		200)
+			if [ "$wget_status" -eq 0 ]; then
+				rm -f "$download_headers"; download_headers=""
+				wget_final_url="$wget_url"
+				return 0
+			fi
+			break ;;
+		*) break ;;
+		esac
+	done
+	rm -f "$download_headers"; download_headers=""
+	if [ "$wget_destination" != /dev/null ]; then rm -f "$wget_destination"; fi
+	case "$wget_code" in 404 | 410) return 22 ;; esac
+	return 1
+}
+
+download() {
+	case "$1" in
+	file:///*)
+		[ -n "$base_url" ] && [ "${1%/*}" = "${base_url%/}" ] && local_mirror_path "$1" || die "Downloads require HTTPS or an explicit local file mirror."
+		[ -e "$local_path" ] || return 22
+		if cp "$local_path" "$2" 2>/dev/null; then return 0; fi
+		rm -f "$2"
+		return 1 ;;
+	esac
+	require_https_url "$1"
+	case "$download_tool" in wget | wget-busybox) wget_https "$1" "$2"; return $? ;; esac
+	# The binary (progress) has no total time cap: on a slow link it may take
+	# longer than any fixed limit, and --speed-limit already ends a stalled
+	# transfer. The small files keep a cap.
+	if [ "$3" = progress ]; then
+		download_display=--progress-bar
+		download_cap=0
+	else
+		download_display=--silent
+		download_cap=120
+	fi
+	# --disable must be first: a user's curlrc must not enable insecure TLS or
+	# add output files. Restrict both the initial URL and every redirect.
+	# The shell opens the output file, not curl: a curl installed as a snap
+	# cannot write under /tmp or a hidden directory in HOME.
+	if curl --disable --fail --show-error --location \
+		--proto '=https' --proto-redir '=https' --max-redirs 5 \
+		--connect-timeout 20 --max-time "$download_cap" --speed-limit 1024 --speed-time 60 \
+		"$download_display" "$1" >"$2"; then
+		return 0
+	else
+		download_status=$?
+		rm -f "$2"
+		return "$download_status"
+	fi
+}
+
+# Resolve the newest release from the download base. The address
+# ${DOWNLOAD_BASE_DEFAULT}/latest serves a plain text body of one line: the
+# version, like "0.1.0", with no leading "v". It is fetched with the same
+# downloader helpers every file transfer uses, so HTTPS-only rules and the
+# redirect handling apply here too, and the answer is held to a strict
+# version shape before it is trusted for anything else.
+# True when release $1 is older than release $2, by major, minor and patch (a
+# -suffix is ignored).
+version_below() {
+	awk -v a="$1" -v b="$2" 'BEGIN { sub(/-.*/, "", a); sub(/-.*/, "", b); split(a, x, "."); split(b, y, "."); for (i = 1; i <= 3; i++) { if (x[i] + 0 < y[i] + 0) exit 0; if (x[i] + 0 > y[i] + 0) exit 1 } exit 1 }'
+}
+
+resolve_latest_tag() {
+	# This runs before the working temp directory exists, so it makes its own.
+	latest_file="$(mktemp "${TMPDIR:-/tmp}/rightnow-latest.XXXXXX")" || return 1
+	if download "${DOWNLOAD_BASE_DEFAULT}/latest" "$latest_file" quiet; then
+		:
+	else
+		latest_status=$?
+		rm -f "$latest_file"
+		return "$latest_status"
+	fi
+	latest_version="$(tr -d '\000-\040\177' <"$latest_file")"
+	rm -f "$latest_file"
+	if [ -z "$latest_version" ]; then
+		return 1
+	fi
+	# One line, one version. Anything that is not exactly this shape ends the
+	# lookup rather than becoming a download address.
+	case "$(printf '%s' "$latest_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
+	1) ;;
+	*) return 1 ;;
+	esac
+	printf '%s\n' "$latest_version"
+}
+
+# ------------------------------------------------------ the release signature
+
+# The public half of the release signing key, pinned here as a literal.
+#
+# It is deliberately not downloaded. A key fetched from the same host as the
+# artifact proves nothing, because whoever is in a position to replace one is
+# in a position to replace the other, and would simply serve a matching pair.
+# Pinning it means the only way to change which key this installer trusts is
+# to change this installer.
+#
+# The fingerprint is sha256 over the raw 32 byte public key, which is the last
+# 32 bytes of the SPKI DER. It is published alongside the release so the value
+# below can be compared against a copy that did not arrive with this file.
+#
+# The key below is the RightNow CLI release key (Ed25519, held in RightNow's
+# secret store, pinned by scripts/pin-release-key.ts). If
+# RELEASE_KEY_FINGERPRINT is ever empty, prepare_signature_check refuses every
+# install, and that refusal is not skippable by RIGHTNOW_ALLOW_UNSIGNED or by a
+# --base-url mirror.
+RELEASE_KEY_FINGERPRINT="234718cf3920ba73985a1f747e8929f08e88a95aa0af581843d3ef93009eb41f"
+
+write_release_key() {
+	cat >"$1" <<'RIGHTNOW_RELEASE_KEY'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAoeoLzC8fs/bb5EjXzee7Dgc/nC+Ygxc0nnapscwgfyg=
+-----END PUBLIC KEY-----
+RIGHTNOW_RELEASE_KEY
+}
+
+# Can the openssl at $1 actually do Ed25519? Answered with a self contained
+# round trip, not by parsing a version banner: make a throwaway key, sign a few
+# bytes, verify them. It touches no network and costs milliseconds.
+#
+# The probe exists because a non-zero exit from openssl has two opposite
+# meanings and no way to tell them apart from the exit code alone. macOS ships
+# LibreSSL as /usr/bin/openssl, and LibreSSL's pkeyutl has no -rawin, so the
+# real verification would fail there with a usage error rather than a
+# cryptographic one. Treating that as an attack would refuse the install on
+# every stock Mac, which is a self inflicted outage rather than security. Only
+# a failure that happens AFTER this round trip has succeeded is evidence about
+# the file we downloaded.
+openssl_can_verify_ed25519() {
+	probe_openssl="$1"
+	probe_dir="${tmp_dir}/sigprobe"
+	# Each candidate is judged on what it writes itself, never on a file the
+	# previous candidate left behind.
+	rm -rf "$probe_dir" >/dev/null 2>&1 || true
+	mkdir -p "$probe_dir" || return 1
+	printf 'rightnow' >"${probe_dir}/msg" || return 1
+	"$probe_openssl" genpkey -algorithm ed25519 -out "${probe_dir}/probe.pem" >/dev/null 2>&1 || return 1
+	"$probe_openssl" pkey -in "${probe_dir}/probe.pem" -pubout -out "${probe_dir}/probe.pub" >/dev/null 2>&1 || return 1
+	"$probe_openssl" pkeyutl -sign -inkey "${probe_dir}/probe.pem" -rawin \
+		-in "${probe_dir}/msg" -out "${probe_dir}/msg.sig" >/dev/null 2>&1 || return 1
+	"$probe_openssl" pkeyutl -verify -pubin -inkey "${probe_dir}/probe.pub" -rawin \
+		-in "${probe_dir}/msg" -sigfile "${probe_dir}/msg.sig" >/dev/null 2>&1 || return 1
+	# The pinned key has to load in this openssl too, or the real verify would
+	# fail for a reason that has nothing to do with the signature.
+	"$probe_openssl" pkey -pubin -in "$release_key_path" -noout >/dev/null 2>&1 || return 1
+	return 0
+}
+
+# The openssl that can do the job is not always the one on PATH, and on macOS
+# it usually is not: /usr/bin/openssl is LibreSSL, so the probe above fails and
+# the signature would go unchecked on a stock Mac. Homebrew's openssl@3 is a
+# real OpenSSL and is frequently already installed; it is kept off PATH by
+# design so it does not shadow the system one. So look where it actually lives,
+# and run the SAME round trip against each candidate rather than assuming a
+# path implies a capability. First one that passes wins.
+#
+# Sets openssl_bin and returns 0, or returns 1 having set openssl_seen to the
+# first candidate that existed, for a message that can name what it tried.
+resolve_openssl_for_ed25519() {
+	openssl_bin=""
+	openssl_seen=""
+
+	for candidate in openssl \
+		/opt/homebrew/opt/openssl@3/bin/openssl \
+		/usr/local/opt/openssl@3/bin/openssl; do
+		have "$candidate" || continue
+		if [ -z "$openssl_seen" ]; then openssl_seen="$candidate"; fi
+		if openssl_can_verify_ed25519 "$candidate"; then
+			openssl_bin="$candidate"
+			return 0
+		fi
+	done
+
+	# Asked last, and only when it is needed, because it shells out to brew.
+	# The two paths above are where brew puts openssl@3 on Apple silicon and on
+	# Intel, so this only earns its keep on a non-default prefix.
+	if have brew; then
+		brew_prefix="$( (brew --prefix openssl@3) 2>/dev/null || true)"
+		if [ -n "$brew_prefix" ] && have "${brew_prefix}/bin/openssl"; then
+			if [ -z "$openssl_seen" ]; then openssl_seen="${brew_prefix}/bin/openssl"; fi
+			if openssl_can_verify_ed25519 "${brew_prefix}/bin/openssl"; then
+				openssl_bin="${brew_prefix}/bin/openssl"
+				return 0
+			fi
+		fi
+	fi
+
+	return 1
+}
+
+# $1 the signature as downloaded, $2 where to leave exactly 64 raw bytes.
+#
+# An Ed25519 signature is 64 bytes. Releases publish it either as those raw
+# bytes or as their base64 text, and both are accepted here rather than
+# hardcoding one: guessing wrong would turn every honest release into a hard
+# refusal. Whatever arrives is normalised to raw bytes before it reaches
+# openssl, and anything that is neither shape is reported as malformed. If the
+# release job ever adopts a third encoding, this function is the one place
+# that has to learn about it.
+normalize_signature() {
+	sig_bytes="$(wc -c <"$1" 2>/dev/null | tr -d '\000-\040')"
+	case "$sig_bytes" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+
+	if [ "$sig_bytes" -eq 64 ]; then
+		cat "$1" >"$2" || return 1
+		return 0
+	fi
+
+	# base64 of 64 bytes is 88 characters, plus whatever line wrapping and
+	# trailing newline the writer chose. Every byte at or below 0x20 goes
+	# first, so a wrapped file, a single line file and a CRLF file all decode
+	# identically. Raw signature bytes are never fed through this path, so
+	# stripping them cannot corrupt a signature that was already raw.
+	tr -d '\000-\040' <"$1" >"${2}.b64" 2>/dev/null || return 1
+	"$openssl_bin" base64 -d -A -in "${2}.b64" -out "$2" >/dev/null 2>&1 || return 1
+
+	sig_bytes="$(wc -c <"$2" 2>/dev/null | tr -d '\000-\040')"
+	[ "$sig_bytes" = 64 ] || return 1
+	return 0
+}
+
+# $1 the SHA256SUMS file to authenticate. Called BEFORE SHA256SUMS is trusted
+# to say anything about the binary, because that is the order the chain runs
+# in: the signature authenticates the manifest, the manifest authenticates the
+# bytes.
+#
+# A bad signature is an attack and ends the install. So is an absent one, when
+# the artifacts came from a release: see the refusal below for why those are
+# the same finding and not two different ones.
+#
+# Only a downloader that enforces HTTPS at every hop, or an explicit local
+# mirror, may skip authentication. A matching binary and checksum can both be
+# replaced after an unchecked redirect, so every other transport fails closed.
+refuse_unverified_download() {
+	case "$source_base" in file:///*) return 0 ;; esac
+	case "$download_tool" in curl | wget) return 0 ;; esac
+	die "Install curl or openssl to verify this download."
+}
+
+# May the install go on with the signature unchecked? Only for an explicit
+# local file:/// mirror, which the person chose by typing its path, or when
+# RIGHTNOW_ALLOW_UNSIGNED=1 says so on purpose. Everything else fails closed:
+# an unchecked signature on the default release path would leave only the
+# sha256 check, and SHA256SUMS comes from the same host as the binary, so it
+# proves nothing against a changed binary there.
+signature_skip_allowed() {
+	case "$source_base" in file:///*) return 0 ;; esac
+	[ "$allow_unsigned" = 1 ]
+}
+
+# The note an allowed skip prints, naming which of the two allowed it.
+say_signature_skipped() {
+	if [ "$allow_unsigned" = 1 ]; then
+		say "Note: $1 and RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked. The sha256 checksum still runs."
+	else
+		say "Note: $1, so the release signature was NOT checked for this local mirror. The sha256 checksum still runs."
+	fi
+}
+
+# Readies the signature check BEFORE anything is downloaded: the pinned key in a
+# temporary file and an openssl that can verify Ed25519 with it. Where that is
+# not possible the install stops here, so a stock Mac does not pull a hundred
+# megabytes to be refused afterwards. Sets signature_checker to yes, or to no
+# with signature_skip_note, only where signature_skip_allowed says so.
+prepare_signature_check() {
+	signature_checker=no
+	signature_skip_note=""
+	# No pinned key, no install: not skippable by RIGHTNOW_ALLOW_UNSIGNED and not
+	# bypassed by a mirror, because both would otherwise turn "cannot verify"
+	# into "will not verify", which is the exact handover this file refuses.
+	if [ -z "$RELEASE_KEY_FINGERPRINT" ]; then
+		die "this installer has no release key yet, so it installs nothing" \
+			"The RightNow CLI release signing key does not exist yet. When it does," \
+			"a new installer pinned to it will be published."
+	fi
+
+	release_key_path="${tmp_dir}/rightnow-release-key.pem"
+	if ! write_release_key "$release_key_path"; then
+		refuse_unverified_download
+		if ! signature_skip_allowed; then
+			die "The release key could not be written to a temporary file in ${tmp_dir}, so the signature cannot be checked. Nothing has been installed." \
+				"Free some disk space, or point TMPDIR at a writable directory, then run this again."
+		fi
+		signature_skip_note="the pinned public key could not be written to a temporary file"
+		return 0
+	fi
+
+	if ! resolve_openssl_for_ed25519; then
+		refuse_unverified_download
+		if [ -z "$openssl_seen" ]; then
+			openssl_state="openssl is not installed"
+		else
+			openssl_state="no openssl here can verify Ed25519 (${openssl_seen} is $("$openssl_seen" version 2>/dev/null || echo unknown))"
+		fi
+		# Fail closed: the default path on every stock Mac (LibreSSL) and on
+		# slim images with no openssl. Going on would leave only a checksum
+		# from the same host as the binary.
+		if ! signature_skip_allowed; then
+			die "The release signature cannot be checked here: ${openssl_state}. Nothing has been installed." \
+				"Every download is checked against the RightNow release key before anything" \
+				"is installed, and that check needs OpenSSL 1.1.1 or newer. Install it, then" \
+				"run this again:" \
+				"" \
+				"  macOS:           brew install openssl@3" \
+				"  Debian, Ubuntu:  sudo apt-get install openssl" \
+				"  Fedora, RHEL:    sudo dnf install openssl" \
+				"  Alpine:          apk add openssl" \
+				"" \
+				"To install without the signature check, on purpose:" \
+				"" \
+				"  curl -fsSL https://www.rightnowai.co/cli/install.sh | RIGHTNOW_ALLOW_UNSIGNED=1 sh"
+		fi
+		signature_skip_note="$openssl_state"
+		return 0
+	fi
+	signature_checker=yes
+}
+
+verify_release_signature() {
+	sums_file="$1"
+	sig_file="${tmp_dir}/SHA256SUMS.sig"
+
+	if download "${source_base}/SHA256SUMS.sig" "$sig_file" quiet; then
+		:
+	else
+		signature_download_status=$?
+		refuse_unverified_download
+		if [ "$signature_download_status" -ne 22 ]; then
+			die "The release signature download did not complete."
+		fi
+		# On a real release this is fatal. An attacker who can serve a swapped
+		# binary can also delete the signature that would expose it, so
+		# accepting the absence would hand away the whole defence to whoever
+		# asks for it: the check this file documents would be worth exactly
+		# nothing against the attacker it is aimed at. A missing signature and
+		# a wrong one are the same event with a different verb, so they get the
+		# same answer.
+		#
+		# An HTTPS --base-url mirror is held to the same rule: a host that can
+		# swap the binary can drop the signature whoever typed its address. A
+		# local file:/// mirror is the one source that may carry only the
+		# binaries, because the person chose those files on their own disk.
+		if ! signature_skip_allowed; then
+			die "SHA256SUMS.sig could not be downloaded from ${source_label}. Nothing has been installed." \
+				"Every RightNow release publishes an Ed25519 signature over SHA256SUMS," \
+				"so a release without one is a refusal here, not a note." \
+				"" \
+				"A dropped connection looks the same from here as a deleted file, so try" \
+				"again before reading anything into it. If it keeps happening, take it" \
+				"seriously: whoever can serve you a swapped binary can also remove the" \
+				"signature that would have exposed it. A check that goes away on request" \
+				"is not a check, which is why this one does not." \
+				"" \
+				"If you are mirroring this release yourself, or installing one published" \
+				"before the signing key existed, skip it deliberately:" \
+				"" \
+				"  curl -fsSL <url> | RIGHTNOW_ALLOW_UNSIGNED=1 sh" \
+				"" \
+				"Otherwise do not run these bytes. Report it to security@rightnowai.co."
+		fi
+		say_signature_skipped "SHA256SUMS.sig could not be downloaded"
+		return 0
+	fi
+
+	# prepare_signature_check ran before the download and either readied the
+	# key and an openssl, or found that this source may go unchecked.
+	if [ "$signature_checker" != yes ]; then
+		say_signature_skipped "$signature_skip_note"
+		return 0
+	fi
+
+	say "Verifying signature"
+
+	sig_raw="${tmp_dir}/SHA256SUMS.sig.raw"
+	if ! normalize_signature "$sig_file" "$sig_raw"; then
+		refuse_unverified_download
+		die "SHA256SUMS.sig is not an Ed25519 signature. Nothing has been installed." \
+			"It is neither 64 raw bytes nor the base64 form of them." \
+			"A signature file that is not a signature is not a formatting quirk," \
+			"it means the published file was replaced. Do not use this download."
+	fi
+
+	# openssl exits non-zero here only after the round trip above proved this
+	# openssl can perform exactly this operation, so there is one explanation
+	# left: these bytes were not signed by the pinned key.
+	if ! "$openssl_bin" pkeyutl -verify -pubin -inkey "$release_key_path" \
+		-rawin -in "$sums_file" -sigfile "$sig_raw" >/dev/null 2>&1; then
+		refuse_unverified_download
+		die "SIGNATURE VERIFICATION FAILED on SHA256SUMS. Nothing has been installed." \
+			"SHA256SUMS was not signed by the RightNow release key" \
+			"${RELEASE_KEY_FINGERPRINT}" \
+			"which is pinned inside this installer." \
+			"" \
+			"This is not a damaged download. A damaged file fails the checksum," \
+			"it does not carry a signature that verifies against the wrong key." \
+			"Someone has changed what ${source_label} is serving, or something" \
+			"between you and it is rewriting the response." \
+			"Do not run these bytes. Report it to security@rightnowai.co."
+	fi
+
+	say "Signature verified. SHA256SUMS was signed by release key ${RELEASE_KEY_FINGERPRINT}"
+}
+
+# ------------------------------------------------------------- where from ---
+
+if [ -n "$base_url" ]; then
+	case "$base_url" in
+	file:///*) local_mirror_path "$base_url" && [ -d "$local_path" ] || die "Downloads require HTTPS or an existing local file mirror." ;;
+	*) require_https_url "$base_url" ;;
+	esac
+	source_base="${base_url%/}"
+	source_label="$source_base"
+	release_tag=""
+	# The user named this source themselves, so it skips the version lookup and
+	# the version check after the boot. The signature rule is the same as for a
+	# release, except that a local file:/// mirror may carry no signature
+	# (signature_skip_allowed).
+	source_is_release=no
+else
+	if [ -n "$version_req" ]; then
+		# The artifact directory carries the bare version, with no leading "v".
+		# Accept the "v0.1.0" spelling people pass out of habit and strip one.
+		case "$version_req" in
+		v[0-9]*) release_version="${version_req#v}" ;;
+		*) release_version="$version_req" ;;
+		esac
+		# A pinned version becomes part of the download address, so it is held
+		# to the same strict shape as a looked-up one.
+		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
+		1) ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 0.1.0" ;;
+		esac
+		release_tag="$release_version"
+	else
+		say "Looking up the newest release."
+		release_tag="$(resolve_latest_tag || true)"
+		if [ -z "$release_tag" ]; then
+			die "could not work out the newest release." \
+				"Check the network, or pin one: --version 0.1.0"
+		fi
+		if version_below "${release_tag#v}" "$MIN_RELEASE"; then
+			die "the newest release is named as ${release_tag#v}, older than ${MIN_RELEASE}, the oldest this installer takes." \
+				"Nothing has been installed. To install an older release on purpose, pin it: --version <version>"
+		fi
+	fi
+	# No leading "v": the directory under the download base is the version.
+	release_version="${release_tag#v}"
+	source_base="${DOWNLOAD_BASE_DEFAULT}/${release_version}"
+	source_label="RightNow CLI ${release_version}"
+	source_is_release=yes
+fi
+
+# ------------------------------------------------------------------ the plan
+
+# Make a relative --install-dir absolute before anything is announced, so the
+# plan names the same place the closing line does. This touches nothing on
+# disk: the directory does not have to exist yet to be named properly.
+# A quoted or `--install-dir=~/bin` reaches here with its tilde unexpanded.
+case "$install_dir" in
+"~") install_dir="${HOME:?HOME is not set}" ;;
+"~/"*) install_dir="${HOME:?HOME is not set}/${install_dir#\~/}" ;;
+esac
+case "$install_dir" in
+/* | [A-Za-z]:[\\/]*) ;;
+*) install_dir="$(pwd)/${install_dir#./}" ;;
+esac
+
+destination="${install_dir}/${BINARY_NAME}${exe_suffix}"
+action="Installing"
+if [ -e "$destination" ]; then
+	action="Upgrading"
+fi
+
+say ""
+say "${action} the rightnow CLI."
+printf '  %-14s %s\n' "machine" "$detected_as"
+printf '  %-14s %s\n' "build" "$artifact"
+printf '  %-14s %s\n' "source" "$source_label"
+printf '  %-14s %s\n' "install to" "$destination"
+printf '  %-14s %s\n' "checked with" "$sha_tool"
+say ""
+
+# ---------------------------------------------------------------- do it -----
+
+mkdir -p "$install_dir" || die "could not create $install_dir" \
+	"Pick somewhere you can write: --install-dir \$HOME/bin"
+
+# Resolve to an absolute path so every message names one real place, including
+# when --install-dir was relative. Without the guard, a directory that exists
+# but cannot be entered would end the script with no explanation at all.
+# Resolved into a second name first: a failed command substitution still
+# assigns, so writing it back into install_dir would empty the very value the
+# error message needs to name.
+install_dir_abs="$(cd "$install_dir" && pwd)" ||
+	die "created ${install_dir} but cannot enter it." \
+		"Check the permissions on it, or pick somewhere else: --install-dir \$HOME/bin"
+install_dir="$install_dir_abs"
+destination="${install_dir}/${BINARY_NAME}${exe_suffix}"
+if [ -d "$destination" ]; then
+	die "${destination} is a directory." \
+		"Nothing has been installed. Move it aside or pick another --install-dir."
+fi
+
+tmp_dir="$(mktemp -d 2>/dev/null || mktemp -d -t rightnow)" ||
+	die "could not create a temporary directory."
+
+# Can this host check the release signature? Answered before any download.
+prepare_signature_check
+
+# The binary is staged inside the install directory, not in the temp
+# directory. That keeps the final step a rename on one filesystem, which is
+# atomic: nobody ever sees a half-written rightnow, and an upgrade cannot
+# leave the old one destroyed and the new one incomplete.
+staged_path="${install_dir}/.${BINARY_NAME}.download.$$${exe_suffix}"
+
+say "Downloading ${artifact}"
+download "${source_base}/${artifact}" "$staged_path" progress || die \
+	"could not download ${artifact}" \
+	"from ${source_base}/${artifact}" \
+	"If that file is missing, this release has no build for ${target}."
+
+say "Downloading SHA256SUMS"
+download "${source_base}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" quiet || die \
+	"could not download SHA256SUMS from ${source_base}/SHA256SUMS" \
+	"Without it the binary cannot be verified, so nothing has been installed."
+
+# Authenticate the manifest before reading a single hash out of it. Nothing
+# below this line is trustworthy on its own: SHA256SUMS arrives from the same
+# place as the binary, so an attacker able to swap the binary can swap its
+# recorded hash to match. The signature is what makes the checksum mean
+# something, which is why it is checked first.
+verify_release_signature "${tmp_dir}/SHA256SUMS"
+
+# GNU writes "<hash>  <name>", and in binary mode "<hash> *<name>". Match both,
+# and match only the exact artifact name so that "rightnow-linux-x64" can never
+# be satisfied by the line for "rightnow-linux-x64-musl".
+expected_sha="$(manifest_checksum "$artifact" "${tmp_dir}/SHA256SUMS")"
+
+if [ "$expected_sha" = duplicate ]; then
+	die "SHA256SUMS contains a duplicate entry for ${artifact}." "Nothing has been installed."
+fi
+
+if [ -z "$expected_sha" ]; then
+	die "SHA256SUMS has no line for ${artifact}." \
+		"Nothing has been installed. This release is incomplete for ${target}."
+fi
+if [ "${#expected_sha}" -ne 64 ]; then
+	die "the SHA256SUMS entry for ${artifact} is not a sha256 hash." \
+		"Nothing has been installed."
+fi
+case "$expected_sha" in
+*[!0-9a-fA-F]*)
+	die "the SHA256SUMS entry for ${artifact} is not a sha256 hash." \
+		"Nothing has been installed."
+	;;
+esac
+
+say "Verifying checksum"
+# Both sides are folded to lowercase before they are compared, because some
+# tools emit uppercase hex. Only the hex letters are folded: a locale-wide
+# A-Z fold is a wider promise than a hash needs.
+actual_sha="$(sha256_of "$staged_path" | tr 'ABCDEF' 'abcdef')"
+expected_sha="$(printf '%s' "$expected_sha" | tr 'ABCDEF' 'abcdef')"
+
+if [ "$actual_sha" != "$expected_sha" ]; then
+	die "checksum mismatch on ${artifact}. Nothing has been installed." \
+		"expected  ${expected_sha}" \
+		"got       ${actual_sha}" \
+		"The download is damaged or it is not the file the release published." \
+		"Try again, and if it happens twice do not use the file."
+fi
+
+# Older releases did not list notices. Once listed, they must be downloaded
+# and verified before the binary is executed or either installed file changes.
+notices_expected_sha="$(manifest_checksum "$NOTICES_NAME" "${tmp_dir}/SHA256SUMS")"
+if [ "$notices_expected_sha" = duplicate ]; then
+	die "SHA256SUMS contains a duplicate entry for ${NOTICES_NAME}." "Nothing has been installed."
+fi
+if [ -n "$notices_expected_sha" ]; then
+	if [ "${#notices_expected_sha}" -ne 64 ]; then
+		die "SHA256SUMS must contain exactly one valid sha256 hash for ${NOTICES_NAME}." "Nothing has been installed."
+	fi
+	case "$notices_expected_sha" in
+	*[!0-9a-fA-F]*)
+		die "SHA256SUMS must contain exactly one valid sha256 hash for ${NOTICES_NAME}." "Nothing has been installed."
+		;;
+	esac
+	staged_notices_path="${install_dir}/.${NOTICES_NAME}.download.$$"
+	say "Downloading ${NOTICES_NAME}"
+	download "${source_base}/${NOTICES_NAME}" "$staged_notices_path" quiet || die \
+		"could not download ${NOTICES_NAME} listed in SHA256SUMS." \
+		"Nothing has been installed. This release is incomplete."
+	notices_actual_sha="$(sha256_of "$staged_notices_path" | tr 'ABCDEF' 'abcdef')"
+	notices_expected_sha="$(printf '%s' "$notices_expected_sha" | tr 'ABCDEF' 'abcdef')"
+	if [ "$notices_actual_sha" != "$notices_expected_sha" ]; then
+		die "checksum mismatch on ${NOTICES_NAME}. Nothing has been installed." \
+			"expected  ${notices_expected_sha}" \
+			"got       ${notices_actual_sha}" \
+			"Try again, and if it happens twice do not use the file."
+	fi
+	chmod 644 "$staged_notices_path" || die "could not make ${NOTICES_NAME} readable."
+fi
+
+chmod 755 "$staged_path" || die "could not make ${artifact} executable."
+
+# Run the staged copy before it takes the real name. If it cannot run here it
+# will not run once renamed, and an upgrade that swapped a working binary for
+# a broken one would be the worst outcome this script could produce.
+#
+# stdin comes from /dev/null on purpose. Under `curl | sh` the shell is
+# reading this script from stdin, so a child that read stdin would eat the
+# rest of the installer.
+if ! installed_version="$("$staged_path" --version 2>&1 </dev/null)"; then
+	case "$installed_version" in
+	*GLIBC_*|*GLIBCXX_*|*built\ for\ macOS*|*requires\ macOS*|*Symbol\ not\ found*|*Error\ relocating*)
+		boot_hint="This system is too old or lacks required runtime libraries. GNU Linux needs glibc 2.25 or newer; macOS needs 13.0 or newer. On Alpine, install libstdc++."
+		;;
+	*Permission\ denied*|*Operation\ not\ permitted*)
+		boot_hint="If ${install_dir} is mounted noexec, install somewhere else: --install-dir \$HOME/bin"
+		;;
+	*)
+		boot_hint="Check that the selected target matches this machine and its OS and runtime requirements."
+		;;
+	esac
+	die "the downloaded binary passed its checksum but will not run here." \
+		"${installed_version}" \
+		"Nothing has been replaced. ${boot_hint}"
+fi
+
+# An older signed release served in place of the one asked for passes the
+# signature check; the binary's own version line does not.
+if [ "$source_is_release" = yes ] && [ "$installed_version" != "rightnow ${release_version}" ]; then
+	die "this release serves ${installed_version}, not rightnow ${release_version}." \
+		"Nothing has been replaced."
+fi
+
+if [ -n "$staged_notices_path" ]; then
+	notices_destination="${install_dir}/${NOTICES_NAME}"
+	if [ -e "$notices_destination" ] || [ -L "$notices_destination" ]; then
+		[ -f "$notices_destination" ] || die "${notices_destination} is not a file." \
+			"Nothing has been replaced. Move it aside and try again."
+		notices_backup_path="${install_dir}/.${NOTICES_NAME}.previous.$$"
+		cp -p -P "$notices_destination" "$notices_backup_path" || die "could not preserve ${notices_destination}." \
+			"Nothing has been replaced."
+	fi
+	notices_replaced=yes
+	mv -f "$staged_notices_path" "$notices_destination" || die "could not put ${NOTICES_NAME} into ${install_dir}." \
+		"The previous binary remains installed."
+	staged_notices_path=""
+fi
+
+# Windows will not overwrite a program that is running (a coding agent's
+# `rightnow mcp`), but it lets one be renamed: the old one steps aside first,
+# and comes back if the new one cannot take its name.
+previous_path=""
+if [ -n "$exe_suffix" ] && [ -e "$destination" ]; then
+	previous_path="${install_dir}/.${BINARY_NAME}.previous.$$${exe_suffix}"
+	mv -f "$destination" "$previous_path" || die \
+		"could not move ${destination} aside." \
+		"Nothing has been replaced. Stop any rightnow that is running (an agent's MCP server), then run this again."
+fi
+if ! mv -f "$staged_path" "$destination"; then
+	if [ -n "$previous_path" ]; then
+		mv -f "$previous_path" "$destination" 2>/dev/null
+	fi
+	die "could not move the new binary into ${destination}." \
+		"Nothing has been replaced."
+fi
+staged_path=""
+notices_replaced=no
+if [ -n "$previous_path" ] && ! rm -f "$previous_path" 2>/dev/null; then
+	say "The previous ${BINARY_NAME}${exe_suffix} is still running. It stays at ${previous_path}. Delete it once it stops."
+fi
+
+# ------------------------------------------------------------------- report
+
+say ""
+say "Installed ${installed_version} to ${destination}"
+
+# The next lines are exact commands with the full path, doctor first: they run
+# before PATH is set and in a new shell, so a person or an agent can paste them.
+shell_name="$(basename "${SHELL:-sh}")"
+quoted_install_dir="$(printf '%s' "$install_dir" | sed "s/'/'\\\\''/g")"
+quoted_destination="$(printf '%s' "$destination" | sed "s/'/'\\\\''/g")"
+if [ "$shell_name" = fish ]; then
+	# Fish single quotes escape both backslashes and apostrophes.
+	quoted_install_dir="$(printf '%s' "$install_dir" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g")"
+	quoted_destination="$(printf '%s' "$destination" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g")"
+fi
+
+case ":${PATH:-}:" in
+*":${install_dir}:"*) ;;
+*)
+	profile_hint="${HOME:-~}/.profile"
+	path_line="export PATH='${quoted_install_dir}':\"\$PATH\""
+	case "$shell_name" in
+	zsh) profile_hint="${HOME:-~}/.zshrc" ;;
+	bash)
+		profile_hint="${HOME:-~}/.bashrc"
+		if [ "${target%%-*}" = darwin ]; then
+			profile_hint="${HOME:-~}/.bash_profile"
+		fi
+		;;
+	fish)
+		profile_hint="${HOME:-~}/.config/fish/config.fish"
+		path_line="fish_add_path '${quoted_install_dir}'"
+		;;
+	esac
+	say ""
+	say "${install_dir} is not on your PATH, so the name ${BINARY_NAME} will not"
+	say "resolve yet. Add this line to ${profile_hint} and open a new terminal:"
+	say ""
+	say "  ${path_line}"
+	if [ -n "$exe_suffix" ]; then
+		windows_dir="$(cygpath -w "$install_dir" 2>/dev/null || printf '%s' "$install_dir")"
+		quoted_windows_dir="$(printf '%s' "$windows_dir" | sed "s/'/''/g")"
+		say ""
+		say "For PowerShell and cmd, this line adds it to your Windows user PATH. Open a new"
+		say "terminal after it:"
+		say ""
+		say "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';${quoted_windows_dir}', 'User')"
+	fi
+	say ""
+	say "This installer does not edit your shell files. The full path works without that line."
+	;;
+esac
+
+say ""
+say "Next, check this machine, then sign in:"
+say ""
+say "  '${quoted_destination}' doctor --json"
+say "  '${quoted_destination}' login --json"
+say ""
+say "A coding agent can run it as an MCP server: '${quoted_destination}' mcp"
+say "Every command: '${quoted_destination}' --help"
+case "$target" in
+windows-* | darwin-*)
+	say ""
+	say "This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs."
+	;;
+esac
+say ""

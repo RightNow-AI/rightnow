@@ -1,0 +1,111 @@
+import { lstatSync, type Stats } from "node:fs";
+import { dirname } from "node:path";
+import { CliError } from "../core/errors.ts";
+
+/**
+ * Who may change what the CLI runs or reads. On Linux and macOS a kit folder, the files and folders in it, a kit home's
+ * rightnow-kit.json, the verify program's work folder and the result it writes are trusted only when this user owns
+ * them and neither the group nor other users can write them. Another account that can change one of them between the
+ * CLI's check and the program's start could swap a program, plant an engine cache the program loads, or forge the
+ * result that gets posted, so the CLI refuses and runs nothing. The folders above the kit folder and above the cache
+ * folder are checked too (foldersAboveSafe): one another account can write lets it rename the whole folder away and
+ * put its own in its place.
+ *
+ * Windows has no owner or mode bits the CLI can read here (and runs no kit program), so only the kind of entry (a real
+ * folder or file, never a link) is checked there.
+ */
+
+export type Entry = Pick<Stats, "uid" | "gid" | "mode" | "size" | "isFile" | "isDirectory" | "isSymbolicLink">;
+
+export interface Owner {
+  /** This process's effective user id (a new file's owner); null where there is none (Windows), and then owner and mode are not checked. */
+  uid: number | null;
+  /** This process's effective group id: a folder its group can write is still this user's when that group is the user's own. */
+  gid: number | null;
+  lstat: (path: string) => Entry;
+}
+
+const posix = process.platform !== "win32";
+
+/** This process. `Owner` is a parameter for tests only, where a real chown is not possible. */
+export const SELF: Owner = {
+  uid: posix && typeof process.geteuid === "function" ? process.geteuid() : null,
+  gid: posix && typeof process.getegid === "function" ? process.getegid() : null,
+  lstat: (path) => lstatSync(path),
+};
+
+/**
+ * Can no other account rename `from` (a real path, no link on the way) or a folder above it? Each folder from `from` up
+ * to the top must be this user's or root's, and unless it is sticky (like /tmp, where only an entry's owner may rename
+ * it), other users may not write it, nor a group other than this user's own. That group rule keeps a folder made under
+ * umask 002 working where each user has a private group (RHEL, Fedora), and refuses a shared group's /data/kits.
+ */
+export function foldersAboveSafe(from: string, owner: Owner): boolean {
+  if (owner.uid === null) return true;
+  for (let d = from; ; d = dirname(d)) {
+    let st: Entry;
+    try {
+      st = owner.lstat(d);
+    } catch {
+      return false;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (st.uid !== owner.uid && st.uid !== 0) return false;
+    const sticky = (st.mode & 0o1000) !== 0;
+    if (!sticky && ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && st.gid !== owner.gid))) return false;
+    if (dirname(d) === d) return true;
+  }
+}
+
+/** Owned by this user, and neither its group nor other users may write it. */
+export function onlyMine(st: Entry, owner: Owner): boolean {
+  return owner.uid === null || (st.uid === owner.uid && (st.mode & 0o022) === 0);
+}
+
+/** A real folder (not a link) that only this user can change. */
+export function privateFolder(path: string, owner: Owner): boolean {
+  let st: Entry;
+  try {
+    st = owner.lstat(path);
+  } catch {
+    return false;
+  }
+  return st.isDirectory() && !st.isSymbolicLink() && onlyMine(st, owner);
+}
+
+/** The verify work folder is the CLI's own; the path is the one it computed, never one read from a file. */
+export function workUnsafe(work: string): CliError {
+  return new CliError(
+    "kit_work_unsafe",
+    "The verify program's work folder could not be made private to you, so nothing was run.",
+    "refused",
+    `It is ${work}. If it is there, remove it; on a shared machine, set XDG_CACHE_HOME to a folder only you can write to. Then run this again.`,
+  );
+}
+
+export function kitFolderUnsafe(): CliError {
+  return new CliError(
+    "kit_folder_unsafe",
+    "The kit folder, or a file or folder in it, belongs to another user or other users can change it, so nothing was run.",
+    "refused",
+    "Pull the kit again with `rightnow kit pull <run id> --dir <folder>` into a folder only you can write to.",
+  );
+}
+
+export function kitAboveUnsafe(): CliError {
+  return new CliError(
+    "kit_folder_unsafe",
+    "A folder that holds the kit folder belongs to another user, or other users can change it, so nothing was run.",
+    "refused",
+    "Pull the kit again with `rightnow kit pull <run id> --dir <folder>` into a folder only you can write to (a sticky one like /tmp is fine).",
+  );
+}
+
+export function homeFileUnsafe(): CliError {
+  return new CliError(
+    "kit_folder_unsafe",
+    "The kit home file rightnow-kit.json belongs to another user or other users can change it, so nothing was run.",
+    "refused",
+    "Give the kit folder you serve (kit-<id>) instead; `rightnow update <kit folder>` writes the file again.",
+  );
+}
