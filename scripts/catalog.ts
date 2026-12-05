@@ -9,15 +9,17 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { COMMANDS } from "../src/commands.ts";
+import { COMMANDS, MCP_CONFIG, MCP_SUMMARY } from "../src/commands.ts";
 import type { Command, Param } from "../src/commands.ts";
-import { ERRORS } from "../src/core/codes.ts";
+import { ERRORS, retrySafe, type ErrorCode } from "../src/core/codes.ts";
 import { EXIT } from "../src/core/errors.ts";
 import { toolName } from "../src/mcp.ts";
-import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_LIVE_FROM, PYPI_PACKAGE } from "../src/core/packages.ts";
+import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_LIVE_FROM, PYPI_PACKAGE, npmChannel } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { compareVersions } from "./bump.ts";
 import { agentPromptTemplate, PLACEHOLDERS } from "./agent-prompt.ts";
+import { GUIDE, GUIDE_URL, START_PROMPT } from "../src/agent/text.ts";
+import { HUMAN_ACTIONS } from "../src/core/output.ts";
 import { binaryName, DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, TARGETS } from "./targets.ts";
 
 interface CatalogParam {
@@ -27,6 +29,8 @@ interface CatalogParam {
   positional: boolean;
   enum: string[] | null;
   description: string;
+  /** Its name in an MCP tool call, only when that is not `name`. */
+  mcp_name?: string;
 }
 
 interface CatalogCommand {
@@ -44,9 +48,10 @@ interface CatalogError {
   exit: number;
   meaning: string;
   next: string;
+  /** Running the same command again, unchanged, can help with no step by a person. */
+  retry_safe: boolean;
 }
 
-const MCP_SUMMARY = "Serve these commands as tools to a coding agent over MCP (stdio).";
 
 function paramOf(p: Param): CatalogParam {
   return {
@@ -56,6 +61,7 @@ function paramOf(p: Param): CatalogParam {
     positional: p.positional === true,
     enum: p.enum ? [...p.enum] : null,
     description: p.description,
+    ...(p.tool ? { mcp_name: p.tool } : {}),
   };
 }
 
@@ -78,7 +84,7 @@ const mcp: CatalogCommand = {
   mcp_tool: null,
   read_only: true,
   changes_machine: false,
-  params: [],
+  params: [{ name: "config", type: "boolean", required: false, positional: false, enum: null, description: MCP_CONFIG }],
 };
 
 const exit_codes = Object.entries(EXIT)
@@ -86,13 +92,15 @@ const exit_codes = Object.entries(EXIT)
   .sort((a, b) => a.code - b.code);
 
 /** Every error code the CLI prints, with its exit code, what it means and what an agent does next (src/core/codes.ts). */
-const errors: CatalogError[] = Object.entries(ERRORS).map(([code, e]) => ({ code, exit: EXIT[e.exit], meaning: e.meaning, next: e.next }));
+const errors: CatalogError[] = Object.entries(ERRORS).map(([code, e]) => ({ code, exit: EXIT[e.exit], meaning: e.meaning, next: e.next, retry_safe: retrySafe(code as ErrorCode) }));
 
 const JSON_FLAG = [
-  "--json prints exactly one JSON document on stdout: {ok, command, data, next} or {ok:false, command, error:{code, message, hint, exit, data}, next}.",
-  "next, when there is one, lists the commands to run next: argv to run as it is, and tool and arguments for the MCP server.",
-  "error.code is one of the codes in errors. error.data is there only for some codes, such as retry_after_s for rate_limited.",
+  "--json prints exactly one JSON document on stdout: {ok, command, data, human, next} or {ok:false, command, error:{code, message, hint, exit, retry_safe, data}, human, next}.",
+  `human, when there is one, is a step only the person takes: action (${HUMAN_ACTIONS.join(", ")}), link (a page on https://www.rightnowai.co), code (a sign-in code, only for approve_terminal) and wait_command (the command the agent runs next to wait for it). Show the person the link and the code. Never take the step for them.`,
+  "next, when there is one, lists the commands to run next: argv to run as it is, and tool and arguments for the MCP server. Read human first, then error, then next.",
+  "error.code is one of the codes in errors. error.retry_safe is true when running the same command again, unchanged, can help with no step by the person. error.data is there only for some codes, such as retry_after_s for rate_limited.",
   "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download (kit pull and update) and recording (trace record). stdout holds the result only.",
+  "The exit code is 0 when ok is true, with one exception: rightnow run --wait --until done exits by data.outcome, 0 for kit_ready or verified, 3 for no_gain, 1 for failed, 6 for payment and 7 for timeout, and ok stays true.",
 ].join(" ");
 
 // PyPI's rightnow-cli holds an older product's release, 1.0.0. pip, pipx and uv install the highest version, so a PyPI
@@ -103,6 +111,8 @@ export const PYPI_FIRST_VERSION = "2.0.0";
 export const pypiChannel = (version: string, liveFrom: string | null = PYPI_LIVE_FROM): boolean =>
   PYPI_PACKAGE !== null && liveFrom !== null && compareVersions(liveFrom, PYPI_FIRST_VERSION) >= 0 && compareVersions(version, liveFrom) >= 0;
 const pypiLines = pypiChannel(VERSION);
+// npm holds packages from before 2.0.0, so its line is drawn only once npm serves ours (NPM_LIVE_FROM).
+const npmLines = npmChannel(VERSION);
 
 const base = {
   package: NPM_PACKAGE,
@@ -116,7 +126,7 @@ const base = {
   install: {
     binary: `curl -fsSL ${INSTALL_URL} | sh`,
     powershell: `irm ${INSTALL_PS1_URL} | iex`,
-    npm: `npm i -g ${NPM_PLAIN_PACKAGE}`,
+    npm: npmLines ? `npm i -g ${NPM_PLAIN_PACKAGE}` : null,
     uv: pypiLines ? `uv tool install ${PYPI_PACKAGE}` : null,
     pipx: pypiLines ? `pipx install ${PYPI_PACKAGE}` : null,
   },
@@ -136,11 +146,20 @@ const base = {
 };
 
 /**
- * docs/commands.json as an object. agent_prompt is the one prompt for a coding agent, built from the commands above,
- * with {run} and {model} for the page to fill in (agent_prompt_placeholders says what each takes).
+ * docs/commands.json as an object. agent_prompt is the prompt that deploys one run's kit, built from the commands above,
+ * with {run} and {model} for the page to fill in (agent_prompt_placeholders says what each takes). agent_start_prompt
+ * and agent_guide are the prompt a person pastes to start an optimization and the guide it reads at agent_guide_url:
+ * the same texts `rightnow guide` prints (src/agent/), so a page copies them and types none of it again.
  */
 export function buildCatalog() {
-  return { ...base, agent_prompt: agentPromptTemplate(base), agent_prompt_placeholders: PLACEHOLDERS };
+  return {
+    ...base,
+    agent_prompt: agentPromptTemplate(base),
+    agent_prompt_placeholders: PLACEHOLDERS,
+    agent_start_prompt: START_PROMPT,
+    agent_guide: GUIDE,
+    agent_guide_url: GUIDE_URL,
+  };
 }
 
 export type Catalog = ReturnType<typeof buildCatalog>;
@@ -152,7 +171,8 @@ function cell(text: string): string {
 function paramRow(p: CatalogParam): string {
   const label = p.positional ? `<${p.name}>` : `--${p.name}`;
   const type = p.enum ? `${p.type} (${p.enum.join(", ")})` : p.type;
-  return `| \`${label}\` | ${cell(type)} | ${p.required ? "yes" : "no"} | ${cell(p.description)} |`;
+  const mcp = p.mcp_name ? ` Over MCP: \`${p.mcp_name}\`.` : "";
+  return `| \`${label}\` | ${cell(type)} | ${p.required ? "yes" : "no"} | ${cell(p.description + mcp)} |`;
 }
 
 function section(c: CatalogCommand): string {
@@ -194,12 +214,7 @@ export function catalogMarkdown(catalog: Catalog): string {
     catalog.install.powershell,
     "```",
     ...(catalog.install.uv && catalog.install.pipx ? ["", "In a Python environment or a GPU container:", "", "```sh", catalog.install.uv, catalog.install.pipx, "```"] : []),
-    "",
-    "With npm (Node 18 or newer):",
-    "",
-    "```sh",
-    catalog.install.npm,
-    "```",
+    ...(catalog.install.npm ? ["", "With npm (Node 18 or newer):", "", "```sh", catalog.install.npm, "```"] : []),
     "",
     catalog.json_flag,
   ].join("\n");
@@ -219,7 +234,16 @@ export function catalogMarkdown(catalog: Catalog): string {
     catalog.agent_prompt,
     "```",
   ].join("\n");
-  return [head, ...catalog.commands.map(section), codes, prompt].join("\n\n") + "\n";
+  const start = [
+    "## The prompt that starts an optimization",
+    "",
+    `It sends the agent to the guide at ${catalog.agent_guide_url}. \`rightnow guide\` prints both, and docs/commands.json carries them as agent_start_prompt and agent_guide.`,
+    "",
+    "```text",
+    catalog.agent_start_prompt.trimEnd(),
+    "```",
+  ].join("\n");
+  return [head, ...catalog.commands.map(section), codes, prompt, start].join("\n\n") + "\n";
 }
 
 if (import.meta.main) {

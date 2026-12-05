@@ -26,7 +26,7 @@ const linux = process.platform === "linux";
 const io: Io = { out: () => {}, err: () => {}, json: true };
 const terminal: Io = { ...io, json: false };
 const keys = testKeys.keys;
-const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [] };
+const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
 const UK = ukManifest("run_flow01");
 const OUT = {
   schema: "uk-verify-out.v1",
@@ -79,6 +79,7 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+// The whole road in one test: many steps and processes, so the 5 s default is too short on a busy CI runner.
 test("pull, check, serve, verify --post, rollback, update, serve the new kit, --back", async () => {
   const pulled = await pullKit({ session, id: "run_flow01", dir: join(dir, "kits"), keys });
   const kit = await openKit(pulled.kit_dir, keys);
@@ -128,4 +129,4 @@ test("pull, check, serve, verify --post, rollback, update, serve the new kit, --
   expect(readHome(home)).toMatchObject({ current: "kit-kit_run_flow01", previous: "kit-kit_run_flow01_b" });
   await stepCommand(home, "serve", { io: terminal, model }, deps);
   expect(state()).toBe("serving kit_run_flow01");
-});
+}, 60_000);

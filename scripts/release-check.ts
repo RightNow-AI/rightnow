@@ -10,7 +10,7 @@ import { createHash, createPublicKey, verify, type KeyObject } from "node:crypto
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
-import { binaryName, TARGETS, versionArg } from "./targets.ts";
+import { binaryName, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
 
 const sha = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
 
@@ -38,7 +38,7 @@ export function pinnedKeyPs1(installerText: string): { key: KeyObject; fingerpri
 }
 
 export type CheckedRelease = {
-  /** The release's files, binaries first, then the notices; SHA256SUMS lists exactly these. */
+  /** The release's files: binaries first, then the notices, then the agent guide when it lists one. SHA256SUMS lists exactly these. */
   files: string[];
   sums: Map<string, string>;
   sumsBytes: Buffer;
@@ -49,10 +49,12 @@ export type CheckedRelease = {
 };
 
 export function checkRelease(dist: string, installerText: string, version: string = VERSION): CheckedRelease {
-  const files = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt"];
   const sumsBytes = readFileSync(join(dist, "SHA256SUMS"));
   const lines = sumsBytes.toString("utf8").trim().split("\n");
   const sums = new Map(lines.map((l) => { const [h, f] = l.split(/ {2}/); return [f!, h!] as const; }));
+  // From 2.1.1 a release also lists the agent guide; an older one does not. The release scan reads the guide and holds
+  // it to the binaries' own before anything is signed (scan-build.ts), so a listed guide is a scanned one.
+  const files = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : [])];
   if (sums.size !== files.length || lines.length !== files.length) throw new Error(`SHA256SUMS has ${lines.length} lines for ${sums.size} names, a release has ${files.length} files`);
   const read = (file: string): Buffer => {
     const want = sums.get(file);

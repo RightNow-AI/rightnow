@@ -31,6 +31,41 @@ describe("the command line", () => {
     expect(JSON.parse(r.out)).toEqual({ ok: true, command: "version", data: { version: VERSION } });
   });
 
+  test("help leads with the first steps, then the kit in its order, then the rest", () => {
+    const r = run("--help");
+    expect(r.code).toBe(0);
+    const lines = r.out.split("\n");
+    const group = (title: string) => {
+      const at = lines.indexOf(title);
+      expect(at, title).toBeGreaterThan(-1);
+      const end = lines.indexOf("", at);
+      return lines.slice(at + 1, end).map((l) => l.trim().split(/\s{2,}/)[0]);
+    };
+    expect(group("Start here:")).toEqual(["doctor", "login", "whoami"]);
+    expect(group("Your kit, in order:")).toEqual(["runs", "run", "kit pull", "kit check", "kit warm", "kit verify", "kit serve", "kit rollback"]);
+    const rest = group("Optional:");
+    expect(rest.at(-1)).toBe("mcp");
+    for (const word of ["doctor", "login", "runs", "kit verify"]) expect(rest).not.toContain(word);
+    expect(rest).toContain("trace import");
+    // --json keeps its shape: every command in the catalog's order.
+    const doc = JSON.parse(run("--json").out);
+    expect(doc.data.commands[0].words).not.toEqual(["doctor"]);
+  });
+
+  test("mcp --config prints the MCP entry for an agent's host and starts no server", () => {
+    const r = run("mcp", "--config");
+    expect(r.code).toBe(0);
+    // Run from source, the entry names the rightnow command. The installed binary names its own full path.
+    expect(JSON.parse(r.out)).toEqual({ mcpServers: { rightnow: { command: "rightnow", args: ["mcp"] } } });
+    expect(r.out.trim().split("\n").length).toBe(1);
+    const j = run("mcp", "--config", "--json");
+    expect(JSON.parse(j.out)).toEqual({ ok: true, command: "mcp", data: { mcpServers: { rightnow: { command: "rightnow", args: ["mcp"] } } } });
+    const h = run("mcp", "--help");
+    expect(h.code).toBe(0);
+    expect(h.out).toContain("rightnow mcp [--config]");
+    expect(h.out).toContain("--config");
+  });
+
   test("an unknown command exits 2 with a JSON error", () => {
     const r = run("deploy", "--json");
     expect(r.code).toBe(2);

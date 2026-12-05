@@ -1,10 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { toCredentials, type Session } from "../src/auth/session.ts";
+import { current, toCredentials, type Session } from "../src/auth/session.ts";
+import { store } from "../src/auth/store.ts";
 import { KIT_KEYS, verifyManifest } from "../src/kit/keys.ts";
 import { openKit } from "../src/kit/local.ts";
 import { archiveUrl, pullKit, MANIFEST_FILE } from "../src/kit/pull.ts";
+import type { Manifest } from "../src/kit/manifest.ts";
+import { reportPullRefusal, reportsSettled, sendReport } from "../src/kit/report.ts";
+import { unpack } from "../src/kit/tar.ts";
+import { CliError } from "../src/core/errors.ts";
 import { fakeApi, makeKit, paxEntry, stdFiles, tarEntry, testKeys, type Fake } from "./fake-api.ts";
 
 /** kit pull in process, with a test key passed as a parameter (there is no other way to add one). */
@@ -14,15 +19,19 @@ let api: Fake;
 let session: Session;
 const keys = testKeys.keys;
 
-beforeAll(async () => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
-  api = fakeApi();
-  const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off" };
-  // sign in through the fake's own device flow
+/** A sign-in through the fake's own device flow, saved (when it is saved) under its own config folder. */
+async function signedIn(config: string): Promise<Session> {
+  const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, config), RIGHTNOW_KEYCHAIN: "off" };
   await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
   api.approve();
   const t = await (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: { "content-type": "application/json" } })).json();
-  session = { base: api.url, creds: toCredentials(api.url, t), env, fixed: false };
+  return { base: api.url, creds: toCredentials(api.url, t), env, fixed: false };
+}
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  api = fakeApi();
+  session = await signedIn("config");
 });
 afterAll(() => {
   api.stop();
@@ -130,6 +139,11 @@ describe("kit pull", () => {
       }
     };
     expect(code("https://storage.googleapis.com/rn-kits/kit.tar?X-Goog-Signature=ab")).toBe("ok");
+    expect(code("https://kits.rightnowai.co/kit.tar?X-Goog-Signature=ab")).toBe("ok");
+    expect(code("https://KITS.rightnowai.co/kit.tar")).toBe("ok"); // a URL's host is read in lower case
+    for (const raw of ["https://kits.rightnowai.co.evil.com/kit.tar", "https://evil.kits.rightnowai.co/kit.tar", "https://rightnowai.co/kit.tar", "https://releases.rightnowai.co/kit.tar", "http://kits.rightnowai.co/kit.tar", "https://kits.rightnowai.co:8443/kit.tar", "https://u:p@kits.rightnowai.co/kit.tar"]) {
+      expect(code(raw)).toBe("kit_url_refused");
+    }
     for (const raw of ["https://example.com/kit.tar", "https://storage.googleapis.com.evil.com/kit.tar", "https://evil.storage.googleapis.com/kit.tar", "http://storage.googleapis.com/kit.tar", "https://u:p@storage.googleapis.com/kit.tar", "https://storage.googleapis.com:8443/kit.tar", "not a link", "http://127.0.0.1:9/kit.tar"]) {
       expect(code(raw)).toBe("kit_url_refused");
     }
@@ -247,5 +261,172 @@ describe("kit pull", () => {
     api.kits.set("run_pax001", makeKit("run_pax001", f, { entries }));
     const k = await pullKit({ session, id: "run_pax001", dir: out("pax"), keys });
     expect(readFileSync(join(k.kit_dir, long), "utf8")).toBe("long");
+  });
+});
+
+/** A pull that refuses, with its error as thrown. */
+async function pullError(id: string, where: string): Promise<CliError> {
+  try {
+    await pullKit({ session, id, dir: out(where), keys });
+  } catch (e) {
+    if (e instanceof CliError) return e;
+    throw e;
+  }
+  throw new Error("pulled");
+}
+
+describe("a refused kit is told to RightNow", () => {
+  const tampered = (id: string) => {
+    const k = makeKit(id, stdFiles());
+    api.kits.set(id, { ...k, manifest: k.manifest.replace('"gpu_count":1', '"gpu_count":2') });
+  };
+  const reportsOf = (id: string) => api.reports.filter((r) => r.id === id);
+
+  test("one report with exactly its code and the bearer, and the refusal stays as it was", async () => {
+    tampered("run_rep001");
+    const e = await pullError("run_rep001", "rep1");
+    expect(reportsOf("run_rep001")).toEqual([{ id: "run_rep001", body: '{"code":"kit_signature_bad"}', auth: true }]);
+    expect(e.code).toBe("kit_signature_bad");
+    expect(e.exit).toBe("refused");
+    expect(e.data).toEqual({ reported: true });
+    // The same refusal when RightNow refuses the report: only `reported` differs.
+    api.reportAnswers.push(422);
+    tampered("run_rep002");
+    const again = await pullError("run_rep002", "rep2");
+    expect([again.code, again.exit, again.message, again.hint?.replaceAll("run_rep002", "run_rep001")]).toEqual([e.code, e.exit, e.message, e.hint]);
+    expect(again.data).toEqual({ reported: false });
+  });
+
+  test("every refusal of a delivered kit is reported with its own code", async () => {
+    api.kits.set("run_rep003", makeKit("run_rep003", stdFiles(), { keyId: "rn-kit-9" }));
+    api.kits.set("run_rep004", makeKit("run_rep004", stdFiles(), { manifestRunId: "run_someone" }));
+    api.kits.set("run_rep005", makeKit("run_rep005", stdFiles(), { archiveSha: "0".repeat(64) }));
+    expect((await pullError("run_rep003", "rep3")).code).toBe("kit_key_unknown");
+    expect((await pullError("run_rep004", "rep4")).code).toBe("kit_manifest_invalid");
+    expect((await pullError("run_rep005", "rep5")).code).toBe("kit_archive_invalid");
+    expect(reportsOf("run_rep003").map((r) => r.body)).toEqual(['{"code":"kit_key_unknown"}']);
+    expect(reportsOf("run_rep004").map((r) => r.body)).toEqual(['{"code":"kit_manifest_invalid"}']);
+    expect(reportsOf("run_rep005").map((r) => r.body)).toEqual(['{"code":"kit_archive_invalid"}']);
+  });
+
+  test("a 4xx is not sent again, a 5xx is sent once more, and never a third time", async () => {
+    api.reportAnswers.push(409);
+    tampered("run_rep006");
+    expect((await pullError("run_rep006", "rep6")).data).toEqual({ reported: false });
+    expect(reportsOf("run_rep006")).toHaveLength(1);
+    api.reportAnswers.push(503);
+    tampered("run_rep007");
+    expect((await pullError("run_rep007", "rep7")).data).toEqual({ reported: true });
+    expect(reportsOf("run_rep007")).toHaveLength(2);
+    api.reportAnswers.push(500, 502);
+    tampered("run_rep008");
+    expect((await pullError("run_rep008", "rep8")).data).toEqual({ reported: false });
+    expect(reportsOf("run_rep008")).toHaveLength(2);
+  });
+
+  test("a server that never answers holds the refusal back at most 3 s", async () => {
+    api.reportAnswers.push("hang");
+    tampered("run_rep009");
+    const t0 = performance.now();
+    const e = await pullError("run_rep009", "rep9");
+    expect(performance.now() - t0).toBeLessThan(4_500);
+    expect(e.code).toBe("kit_signature_bad");
+    expect(e.data).toEqual({ reported: false });
+    expect(reportsOf("run_rep009")).toHaveLength(1);
+    api.reportAnswers.push("hang", "hang");
+    const t1 = performance.now();
+    expect(await sendReport(session, "run_rep010", "kit_verify_failed", { boundMs: 300 })).toBe(false);
+    expect(performance.now() - t1).toBeLessThan(1_500);
+    api.reportAnswers.length = 0;
+  });
+
+  test("a refusal that is not about the delivered kit sends nothing", async () => {
+    api.kits.set("run_rep011", "unpaid");
+    const e = await pullError("run_rep011", "rep11");
+    expect(e.code).toBe("payment_not_cleared");
+    expect(reportsOf("run_rep011")).toEqual([]);
+  });
+
+  test("a network error is tried once more, then the report gives up quietly", async () => {
+    const closed = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null) });
+    const base = `http://127.0.0.1:${closed.port}`;
+    closed.stop(true);
+    expect(await sendReport({ ...session, base }, "run_rep012", "kit_signature_bad")).toBe(false);
+    // An id or a word outside the contract never leaves the machine.
+    const before = api.reports.length;
+    expect(await sendReport(session, "../x", "kit_signature_bad")).toBe(false);
+    expect(await sendReport(session, "run_rep013", "kit_step_failed" as never)).toBe(false);
+    expect(api.reports.length).toBe(before);
+  });
+
+  test("an archive this machine could not write is not reported, and its refusal stays as it was", async () => {
+    const k = makeKit("run_rep014", stdFiles());
+    mkdirSync(out("rep14"), { recursive: true });
+    const tar = join(out("rep14"), "kit.tar");
+    writeFileSync(tar, k.archive);
+    // The folder to unpack into sits under a plain file, so this machine refuses every write there.
+    const blocker = join(out("rep14"), "a-plain-file");
+    writeFileSync(blocker, "not a folder");
+    let e: unknown = null;
+    try {
+      unpack(tar, join(blocker, "kit"), JSON.parse(k.manifest) as Manifest);
+    } catch (x) {
+      e = x;
+    }
+    expect(e).toBeInstanceOf(CliError);
+    const local = e as CliError;
+    expect([local.code, local.exit, local.message]).toEqual(["kit_archive_invalid", "refused", "The kit archive is not valid: a file could not be written."]);
+    expect(local.data).toEqual({ local_write: true });
+    const before = api.reports.length;
+    expect(await reportPullRefusal(local, session, "run_rep014")).toBe(local);
+    expect(api.reports.length).toBe(before);
+    // The same code for a fault of the archive itself is reported.
+    const own = await reportPullRefusal(new CliError("kit_archive_invalid", "The kit archive is not valid: it ends early.", "refused"), session, "run_rep014");
+    expect((own as CliError).data).toEqual({ reported: true });
+    expect(reportsOf("run_rep014").map((r) => r.body)).toEqual(['{"code":"kit_archive_invalid"}']);
+  });
+
+  test("an access token at its end is refreshed first, so a report after hours still reaches RightNow", async () => {
+    // A verify that ran past its access token's hour, then reported through the saved sign-in (as --last --post does).
+    const s = await signedIn("config-rep15");
+    api.expired.add(s.creds.access_token);
+    await store.write({ ...s.creds, expires_utc: "2026-01-01T00:00:00Z" }, s.env);
+    const refreshes = api.refreshes;
+    expect(await sendReport(() => current(s.env), "run_rep015", "kit_verify_failed")).toBe(true);
+    expect(api.refreshes).toBe(refreshes + 1);
+    expect(reportsOf("run_rep015")).toEqual([{ id: "run_rep015", body: '{"code":"kit_verify_failed"}', auth: true }]);
+    const saved = await store.read(s.env);
+    expect(saved?.access_token).not.toBe(s.creds.access_token);
+    expect(api.expired.has(saved!.access_token)).toBe(false);
+    // The pull's own session, held in memory, is refreshed the same way.
+    const held = await signedIn("config-rep15b");
+    const old = held.creds.access_token;
+    api.expired.add(old);
+    held.creds.expires_utc = "2026-01-01T00:00:00Z";
+    expect(await sendReport(held, "run_rep015", "kit_signature_bad")).toBe(true);
+    expect(held.creds.access_token).not.toBe(old);
+    expect(reportsOf("run_rep015").map((r) => r.body)).toEqual(['{"code":"kit_verify_failed"}', '{"code":"kit_signature_bad"}']);
+  });
+
+  test("a refresh slower than the bound is never cut off: it is saved, and only the report is given up", async () => {
+    const s = await signedIn("config-rep16");
+    const used = s.creds.refresh_token;
+    api.expired.add(s.creds.access_token);
+    s.creds.expires_utc = "2026-01-01T00:00:00Z";
+    api.refreshDelayMs = 800;
+    try {
+      const t0 = performance.now();
+      expect(await sendReport(s, "run_rep016", "kit_verify_failed", { boundMs: 200 })).toBe(false);
+      expect(performance.now() - t0).toBeLessThan(700);
+      // What the CLI waits for before it ends.
+      await reportsSettled();
+    } finally {
+      api.refreshDelayMs = 0;
+    }
+    const saved = await store.read(s.env);
+    expect(saved).not.toBeNull();
+    expect(saved!.refresh_token).not.toBe(used);
+    expect(saved!.access_token).toBe(s.creds.access_token);
+    expect(reportsOf("run_rep016")).toEqual([]);
   });
 });

@@ -1,19 +1,20 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { CliError, tellPerson } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
 import { clean } from "../auth/session.ts";
-import { event, nextLine, nextStep, type Io, type Next } from "../core/output.ts";
+import { event, nextLine, nextStep, shellQuote, type Io, type Next } from "../core/output.ts";
 import { KIT_KEYS, verifyManifest } from "./keys.ts";
 import { checkManifest, type Manifest } from "./manifest.ts";
 import type { Report } from "../machine/doctor.ts";
+import { hfRoots } from "../machine/hf.ts";
 import { HOME_FILE, resolveKitDir } from "./home.ts";
 import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "./pull.ts";
-import { ensureVerifyWork, PROGRAM_FILES, readUkKit, VERIFY_OUTS, verifyWork, type UkKit } from "./uk.ts";
+import { verifyCrashed } from "./report.ts";
+import { ensureVerifyWork, PROGRAM_FILES, readUkKit, VERIFY_OUTS, verifyRoot, verifyWork, verifyWorkPrivate, type UkKit } from "./uk.ts";
 
 /**
  * A kit on this machine, after `kit pull`. Before any step runs, the folder is checked again as if it had just been
@@ -185,7 +186,7 @@ const pidOf = (t: string | undefined): number | null => {
 };
 
 /** Is `pid` alive as the process that started at `start` ("-" or none: alive is enough)? */
-function liveAs(pid: number, start: string | undefined): boolean {
+export function liveAs(pid: number, start: string | undefined): boolean {
   if (!alive(pid)) return false;
   const known = start && start !== "-" ? start : null;
   const now = known ? processStart(pid) : null;
@@ -251,14 +252,235 @@ export function hasVerifyOut(kit: LocalKit, env: Env = process.env): boolean {
   return [verifyWork(kit.manifest.kit_id, env), kit.dir].some((dir) => existsSync(join(dir, kit.uk.verifyOut)));
 }
 
+/** When the kept verify result was written (ms), read where hasVerifyOut reads it; null when none is kept. */
+export function verifyOutTime(kit: LocalKit, env: Env = process.env): number | null {
+  for (const dir of [verifyWork(kit.manifest.kit_id, env), kit.dir]) {
+    try {
+      return statSync(join(dir, kit.uk.verifyOut)).mtimeMs;
+    } catch {
+      // not here
+    }
+  }
+  return null;
+}
+
+// ---- a verify started in the background (`kit verify --detach`, and over MCP by default)
+
+/** Set for the CLI a detached verify runs as: it ignores SIGHUP and never detaches again. */
+export const DETACHED_ENV = "RIGHTNOW_VERIFY_DETACHED";
+/** The detached verify's record, beside the work folder's lock: who runs it, since when, with which limit. */
+export const DETACH_RECORD = ".rightnow-verify.pid";
+/** The detached CLI's own output (its JSON events, then its one JSON document), in the work folder. */
+export const DETACH_OUT = ".rightnow-verify.out";
+
+export interface Detached {
+  pid: number;
+  /** When that process started (Linux /proc ticks), so a reused pid is told apart. */
+  start: string | null;
+  started_ms: number;
+  limit_s: number | null;
+  post: boolean;
+  kit_dir: string | null;
+}
+
+/** Most a record or the output file is read: a record is a few hundred bytes, the output its last 1 MB. */
+const RECORD_MAX = 4096;
+const OUT_WINDOW = 1024 * 1024;
+
+/**
+ * A file of the detached verify in the kit's work folder, trusted as readVerifyOut trusts the result there: the work
+ * folder and the folders above it private to this user (kit/uk.ts verifyWorkPrivate), the file a plain file (not a
+ * link) this user owns. Another account's record or output is never read, so it can neither block the GPUs, nor say a
+ * verify runs, nor name an error or a post that never happened. null: not there, or not trusted. `owner` is for tests.
+ */
+function workFile(kitId: string, name: string, env: Env, owner: Owner = SELF): { path: string; size: number } | null {
+  const path = join(verifyWork(kitId, env), name);
+  let st: Entry;
+  try {
+    st = owner.lstat(path);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return null;
+  if (owner.uid !== null && st.uid !== owner.uid) return null;
+  return verifyWorkPrivate(kitId, env, owner) ? { path, size: st.size } : null;
+}
+
+/** The detached verify's record of kit `kitId`, member by member; null when there is none, it does not read, or it is not trusted (workFile). */
+export function readDetached(kitId: string, env: Env = process.env, owner: Owner = SELF): Detached | null {
+  const f = workFile(kitId, DETACH_RECORD, env, owner);
+  if (!f || f.size > RECORD_MAX) return null;
+  let r: Record<string, unknown>;
+  try {
+    const text = readFileSync(f.path, "utf8");
+    if (text.length > RECORD_MAX) return null;
+    r = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof r !== "object" || r === null) return null;
+  const pid = typeof r.pid === "number" && Number.isInteger(r.pid) && r.pid > 0 ? r.pid : null;
+  if (pid === null) return null;
+  return {
+    pid,
+    start: typeof r.start === "string" && /^[0-9]{1,20}$/.test(r.start) ? r.start : null,
+    started_ms: typeof r.started_ms === "number" && Number.isFinite(r.started_ms) ? r.started_ms : 0,
+    limit_s: typeof r.limit_s === "number" && Number.isFinite(r.limit_s) ? r.limit_s : null,
+    post: r.post === true,
+    kit_dir: typeof r.kit_dir === "string" && r.kit_dir.length < 4096 ? r.kit_dir : null,
+  };
+}
+
+/** Written whole beside its final name, then renamed over it (mode 0600), so a reader never sees half of it. */
+export function writeDetached(work: string, r: Detached): void {
+  const path = join(work, DETACH_RECORD);
+  writeFileSync(`${path}.new`, JSON.stringify(r), { mode: 0o600 });
+  renameSync(`${path}.new`, path);
+}
+
+/**
+ * Has `pid` ended without being reaped yet (Linux /proc state Z or X)? A detached verify has no parent once the CLI that
+ * started it exits, and in a container whose first process reaps nothing it stays a zombie for good: kill(pid, 0) still
+ * succeeds on it, so alive alone would read it running forever. false where /proc cannot be read.
+ */
+function unreaped(pid: number): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const state = stat.charAt(stat.lastIndexOf(")") + 2);
+    return state === "Z" || state === "X";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Is the process the record names still that process, running? On Linux the record must name when it started (the
+ * CLI writes it from /proc), so a pid reused since, or a record without it, is not a verify that runs.
+ */
+export const detachedAlive = (r: Detached, platform: string = process.platform): boolean =>
+  (platform !== "linux" || r.start !== null) && liveAs(r.pid, r.start ?? undefined) && !unreaped(r.pid);
+
+/** The detached verifies alive now, of any kit, read from each kit's work folder under `rightnow/verify`; not this process. */
+export function detachedRunning(env: Env = process.env): { kit_id: string; pid: number; kit_dir: string | null }[] {
+  let names: string[];
+  try {
+    names = readdirSync(verifyRoot(env));
+  } catch {
+    return [];
+  }
+  const found: { kit_id: string; pid: number; kit_dir: string | null }[] = [];
+  for (const kit_id of names.slice(0, 1000)) {
+    // A work folder that is not private to this user is skipped (readDetached reads nothing from it).
+    const r = readDetached(kit_id, env);
+    if (r && r.pid !== process.pid && detachedAlive(r)) found.push({ kit_id, pid: r.pid, kit_dir: r.kit_dir });
+  }
+  return found;
+}
+
+/** The detached CLI's output, one JSON value a line (at most its last 1 MB); lines that do not parse are left out. */
+function detachedLines(kitId: string, env: Env, owner: Owner = SELF): unknown[] {
+  const f = workFile(kitId, DETACH_OUT, env, owner);
+  if (!f) return [];
+  let text: string;
+  try {
+    const fd = openSync(f.path, "r");
+    try {
+      const size = Math.max(0, statSync(f.path).size);
+      const len = Math.min(size, OUT_WINDOW);
+      const buf = Buffer.alloc(len);
+      readSync(fd, buf, 0, len, size - len);
+      text = buf.toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+  const lines: unknown[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    try {
+      if (line.trim()) lines.push(JSON.parse(line));
+    } catch {
+      // a line cut by the 1 MB window, or not the CLI's own
+    }
+  }
+  return lines;
+}
+
+/** The closed words of where a detached verify is, from the CLI's own facts only (never the program's log). */
+export const DETACH_PHASES = ["checking", "measuring", "finishing"] as const;
+export type DetachPhase = (typeof DETACH_PHASES)[number];
+
+/**
+ * Where a live detached verify is: checking (the CLI checks the kit folder and the machine, before the program
+ * starts), measuring (its program runs: the CLI said started and holds the work folder's lock), finishing (the program
+ * ended: the CLI reads its result, and posts it with --post).
+ */
+export function detachedPhase(kit: LocalKit, env: Env = process.env): DetachPhase {
+  const started = detachedLines(kit.manifest.kit_id, env).some((l) => (l as { event?: unknown; step?: unknown })?.event === "started" && (l as { step?: unknown }).step === "verify");
+  if (!started) return "checking";
+  return verifyRunning(kit, env) ? "measuring" : "finishing";
+}
+
+/**
+ * How a detached verify that ended answered: its one JSON document, the last line it wrote; null when there is none.
+ * crashed: its program exited with an error or ran past its limit (kit/report.ts verifyCrashed).
+ */
+export function detachedEnd(kitId: string, env: Env = process.env, owner: Owner = SELF): { ok: boolean; code: string | null; posted: boolean; verdict: unknown; crashed: boolean } | null {
+  const last = detachedLines(kitId, env, owner).filter((l) => typeof l === "object" && l !== null && "ok" in l).at(-1) as Record<string, unknown> | undefined;
+  if (!last) return null;
+  const error = last.error as { code?: unknown; data?: unknown } | undefined;
+  const data = last.data as { posted?: unknown; verdict?: unknown } | undefined;
+  const code = typeof error?.code === "string" ? error.code : null;
+  const errorData = typeof error?.data === "object" && error.data !== null ? (error.data as Record<string, unknown>) : undefined;
+  return { ok: last.ok === true, code, posted: data?.posted === true, verdict: data?.verdict ?? null, crashed: last.ok !== true && verifyCrashed(code, errorData) };
+}
+
+/** The flag that starts warm or verify when the GPUs' use could not be read (allow_unread_gpus over MCP). */
+export const ALLOW_UNREAD_FLAG = "--allow-unread-gpus";
+
+/** A detached verify of another kit, or one the step itself did not start, is using the GPUs: refused. */
+function backgroundGuard(need: number): void {
+  const bg = detachedRunning();
+  if (bg.length === 0) return;
+  const read = bg[0]!.kit_dir ? ` Read it with: rightnow kit verify ${shellQuote(bg[0]!.kit_dir)} --last` : "";
+  throw new CliError("gpu_busy", "A verify started in the background is using the GPUs, so the kit's engine was not started.", "machine", `Wait for it to end, then run this again. One kit step runs on the GPUs at a time.${read}`, { data: { needs: need, background_pid: bg[0]!.pid } });
+}
+
+/** The claim on starting a detached verify of a kit, in its work folder beside the record. */
+export const DETACH_CLAIM = ".rightnow-verify.claim";
+
+/**
+ * Held while a detached verify of kit `kitId` is checked, started and recorded: a second start of the same kit at the
+ * same time (another MCP call, another terminal) is refused with `refused` and touches neither the first one's record
+ * nor its output. Taken as the kit's lock is (a file made only if absent, naming this process), so one left by a CLI
+ * that died is taken over.
+ */
+export function claimDetach<T>(kitId: string, refused: () => CliError, fn: () => Promise<T>): Promise<T> {
+  return lockAt(join(verifyWork(kitId), DETACH_CLAIM), fn, refused);
+}
+
+/**
+ * Count a step on the GPUs in this process until the returned release runs: a detached verify from its check until its
+ * record is written (backgroundGuard reads it from then), so no other step of this process starts in between.
+ */
+export function holdGpus(): () => void {
+  gpuSteps++;
+  let held = true;
+  return () => {
+    if (held) gpuSteps--;
+    held = false;
+  };
+}
+
 /** One step at a time per kit: a second `rightnow` on the same kit is refused while the first runs. */
 export function withLock<T>(kit: LocalKit, fn: () => Promise<T>): Promise<T> {
   return lockAt(join(kit.dir, LOCK), fn);
 }
 
 /** The lock file at `path`: held while `fn` runs, refused (kit_busy) while another live process holds it. */
-async function lockAt<T>(path: string, fn: () => Promise<T>): Promise<T> {
-  const busy = () => new CliError("kit_busy", "Another rightnow command is running a step of this kit.", "refused", `Wait for it to finish, then run this again. If none is running, remove ${path}.`);
+async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError): Promise<T> {
+  const busy = refused ?? (() => new CliError("kit_busy", "Another rightnow command is running a step of this kit.", "refused", `Wait for it to finish, then run this again. If none is running, remove ${path}.`));
   // Never stopped here: its pid may be reused by the time anyone acts, so the person stops it.
   const left = (group: number) => new CliError("kit_busy", `A program of this kit from an earlier run is still running (process group ${group}).`, "refused", `Stop it with \`kill -TERM -${group}\`, then run this again.`, { data: { process_group: group } });
   let fd = -1;
@@ -329,16 +551,26 @@ let gpuSteps = 0;
 /**
  * Before warm or verify starts an engine: refused while another warm or verify of this process runs (the MCP server's
  * calls share its GPUs, since a call cannot choose them), and while the GPUs it would use are in use (one may be
- * serving). Those are the GPUs CUDA_VISIBLE_DEVICES (HIP_VISIBLE_DEVICES on AMD) names, else all of them. Nothing more is
- * refused when the use of the GPUs was not read, or for a name in that list that is not an index. `again` is the step to
- * run on free GPUs. Called in the same tick as the runStep it guards, so no other call starts a step in between.
+ * serving). Those are the GPUs CUDA_VISIBLE_DEVICES (HIP_VISIBLE_DEVICES on AMD) names, else all of them. When the use
+ * of the GPUs was not read (nvidia-smi or rocm-smi gave nothing), one of them may be serving unseen: refused with
+ * gpu_unread, unless the person passed --allow-unread-gpus (`allowUnread`). Nothing more is refused for a name in that
+ * list that is not an index. `again` is the step to run on free GPUs. Called in the same tick as the runStep it guards,
+ * so no other call starts a step in between. A verify started in the background is another process, which gpuSteps
+ * cannot count: its record refuses it the same way.
  */
-export function gpuGuard(machine: Report, need: number, env: Env, again: Next): void {
+export function gpuGuard(machine: Report, need: number, env: Env, again: Next, allowUnread = false): void {
   if (gpuSteps > 0) {
     throw new CliError("gpu_busy", "Another kit step this rightnow process started is using the GPUs, so the kit's engine was not started.", "machine", "Wait for that step to end, then run this again. One kit step runs on the GPUs at a time.", { data: { needs: need } });
   }
+  backgroundGuard(need);
   const gpus = machine.gpus;
-  if (!gpus) return;
+  if (!gpus) {
+    if (allowUnread) return;
+    // The same step with the flag, as the person types it (an agent runs it only with their yes).
+    const argv = again.argv.at(-1) === "--json" ? again.argv.slice(0, -1) : again.argv;
+    const anyway = nextLine({ ...again, argv: [...argv, ALLOW_UNREAD_FLAG, "--json"] }, true);
+    throw new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine", `Nothing was started. Check nvidia-smi (rocm-smi on AMD). If no engine serves on these GPUs, start it anyway: ${anyway}`, { data: { needs: need } });
+  }
   const busy = gpus.filter((g) => g.busy).map((g) => g.index);
   if (busy.length === 0) return;
   const name = machine.gpu?.vendor === "amd" ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
@@ -358,28 +590,18 @@ export function gpuGuard(machine: Report, need: number, env: Env, again: Next): 
  * A kit's programs need a POSIX shell, python3 and the GPUs the kit was made for: Linux. Refused before the model folder
  * is read or anything runs, so an agent on another machine is sent to the machine with the GPUs at once.
  */
-export function requireLinux(runId: string, platform: string = process.platform): void {
+export function requireLinux(runId: string, platform: string = process.platform, message = "A kit's programs run on Linux, on the machine with the GPUs."): void {
   if (platform === "linux") return;
   throw new CliError(
     "kit_os",
-    "A kit's programs run on Linux, on the machine with the GPUs.",
+    message,
     "machine",
-    `Nothing ran. On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run rightnow kit pull ${runId} --dir <folder> --json. Traces can still be made and sent from this machine.`,
+    `Nothing ran. On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run rightnow kit pull ${runId} --dir <folder> --json. A kit folder already pulled can be copied there instead. Traces can still be made and sent from this machine.`,
   );
 }
 
 /** Where the model's folder came from: --model, MODEL, or the Hugging Face cache's snapshot of the kit's pinned revision. */
 export type ModelFrom = "flag" | "env" | "hf_cache";
-
-/** The Hugging Face hub's cache folders, in the order the hub itself reads them. */
-function hfRoots(env: Env): string[] {
-  const roots: string[] = [];
-  if (env.HF_HUB_CACHE) roots.push(resolve(env.HF_HUB_CACHE));
-  if (env.HF_HOME) roots.push(join(resolve(env.HF_HOME), "hub"));
-  if (env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME)) roots.push(join(env.XDG_CACHE_HOME, "huggingface", "hub"));
-  roots.push(join(homedir(), ".cache", "huggingface", "hub"));
-  return roots;
-}
 
 /**
  * The local snapshot of the model revision the kit pins, in the Hugging Face cache (models--<org>--<name>/snapshots/
@@ -388,7 +610,7 @@ function hfRoots(env: Env): string[] {
 export function hfSnapshot(model: UkKit["model"], env: Env): string | null {
   if (!model?.revision) return null;
   const [org, name] = model.repo.split("/");
-  for (const root of hfRoots(env)) {
+  for (const { path: root } of hfRoots(env)) {
     try {
       const p = realpathSync(join(root, `models--${org}--${name}`, "snapshots", model.revision));
       if (lstatSync(p).isDirectory()) return p;
@@ -514,6 +736,11 @@ export interface StepOptions {
   timeoutMs?: number;
   /** Tests only: stop a serve after this long, as a person's Ctrl-C would. */
   stopAfterMs?: number;
+  /**
+   * "ignore": a hangup does not stop the program (a detached verify, which runs in its own session and ignores SIGHUP).
+   * SIGINT and SIGTERM still stop its whole process group.
+   */
+  hangup?: "ignore";
 }
 
 /**
@@ -541,6 +768,11 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     const log = join(kit.dir, `.rightnow-${name}.log`);
     // A result an earlier verify left is never read as this run's: a run that dies writes none, and says so.
     if (work !== null) for (const dir of [work, kit.dir]) for (const name of VERIFY_OUTS) rmSync(join(dir, name), { force: true });
+    // An earlier detached verify that ended is not this run: its record and output go, so --last never reads them for it.
+    if (work !== null) {
+      const bg = readDetached(kit.manifest.kit_id);
+      if (bg && bg.pid !== process.pid && !detachedAlive(bg)) for (const name of [DETACH_RECORD, DETACH_OUT]) rmSync(join(work, name), { force: true });
+    }
     const fd = openSync(log, "w", 0o600);
     const started = Date.now();
     const limitMs = o.timeoutMs ?? (limitS === null ? null : limitS * 1000);
@@ -592,7 +824,8 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       stopped = true;
       stop(server ? 30_000 : 10_000); // an engine may take a while to free the GPU
     };
-    const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    // A detached verify ignores a hangup (it has no terminal to lose): SIGINT and SIGTERM still stop it.
+    const SIGNALS: readonly NodeJS.Signals[] = o.hangup === "ignore" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
     for (const s of SIGNALS) process.on(s, onSignal);
     // A stop from outside (the MCP client cancelling the call) is passed on the same way.
     o.io.signal?.addEventListener("abort", onSignal);

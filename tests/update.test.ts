@@ -9,7 +9,7 @@ import { HOME_FILE, readHome } from "../src/kit/home.ts";
 import { openKit } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { serverKit } from "../src/kit/run.ts";
-import { newestKit, UPDATE_COMMAND, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
+import { newestKit, UPDATE_COMMAND, updateHuman, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 
@@ -22,7 +22,7 @@ import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type 
 const keys = testKeys.keys;
 const linux = process.platform === "linux";
 const io: Io = { out: () => {}, err: () => {}, json: true };
-const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [] };
+const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
 const H100: Report = { ...B200, gpu: { vendor: "nvidia", name: "NVIDIA H100 80GB HBM3", count: 1, memory_gb: 80, driver: "580.65.06", runtime: "13.0" } };
 
 let root = "";
@@ -153,6 +153,8 @@ describe("rightnow update", () => {
     // Next: take it, from the folder the serve line names, with the model's folder.
     expect(updateNext(u)).toEqual([{ argv: ["rightnow", "update", s.kit, "--model", model, "--json"], tool: "rightnow_update", arguments: { dir: s.kit, model } }]);
     expect(updateText(u, true)).toContain("Take it, on a GPU that is not serving: rightnow update ");
+    // A kit ready to take is nothing for the person to do.
+    expect(updateHuman(u)).toBeUndefined();
   });
 
   test("a newer kit that is not paid stops with the payment exit and changes nothing", async () => {
@@ -160,6 +162,14 @@ describe("rightnow update", () => {
     offer("run_upd03", "b", { state: "payment_pending" });
     expect(await refused(updateKit(s.kit, opts(), io, deps()))).toEqual({ code: "kit_not_paid", exit: "payment" });
     expect(readdirSync(s.home)).toEqual(["kit-run_upd03_a"]);
+    // The agent gets the step that is the person's: pay on the run's page, then the wait on the run.
+    const e = (await updateKit(s.kit, opts(), io, deps()).catch((x) => x)) as CliError;
+    expect(e.human).toMatchObject({ action: "pay", run: "run_upd03", link: "https://www.rightnowai.co/dashboard/optimizations/run_upd03", wait_command: "rightnow run run_upd03 --wait --json" });
+    expect(e.next).toEqual([{ argv: ["rightnow", "run", "run_upd03", "--wait", "--json"], tool: "rightnow_run", arguments: { id: "run_upd03", wait: true } }]);
+    // --check says the same, as a result: a newer kit to buy, with the same block.
+    const checked = await updateKit(s.kit, opts({ check: true }), io, deps());
+    expect(checked).toMatchObject({ state: "available", ready_to_take: false });
+    expect(updateHuman(checked)).toEqual(e.human);
   });
 
   test("an update downloads beside the kit in use and switches the home; --back swaps once, and again", async () => {
@@ -208,6 +218,43 @@ describe("rightnow update", () => {
     expect(existsSync(join(u.current.dir, ".rightnow-warm.log"))).toBe(false); // no engine was started beside the one serving
     const text = updateText(u, false);
     expect(text).toContain(`It was not warmed: a GPU it would run on is in use (it may be serving). Warm it once, on a GPU that is not in use: rightnow kit warm ${q(u.current.dir)} --model ${q(model)}`);
+  });
+
+  test("GPUs whose use was not read: nothing starts and nothing switches, with or without --no-verify, unless --allow-unread-gpus", async () => {
+    const unread: Report = { ...B200, gpus: null };
+    const s = await served("run_upd13");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd13", "b", { warm: true });
+    for (const verify of [false, true]) {
+      let e: CliError | null = null;
+      try {
+        await updateKit(s.home, opts({ verify }), io, deps(unread));
+      } catch (x) {
+        e = x as CliError;
+      }
+      expect([e?.code, e?.exit]).toEqual(["gpu_unread", "machine"]);
+      expect(e?.hint).toContain(`${verify ? "" : "--no-verify "}--allow-unread-gpus --json`);
+      expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd13_a", previous: null });
+    }
+    // A kit with no warm step under --no-verify starts no engine: nothing to read, so it switches as before.
+    const t = await served("run_upd14");
+    await updateKit(t.kit, opts(), io, deps());
+    offer("run_upd14", "b");
+    expect(await updateKit(t.home, opts(), io, deps(unread))).toMatchObject({ state: "switched", current: { kit_id: "run_upd14_b" }, warm: "no_warm_step" });
+    if (!linux) return;
+    // With the flag the warm runs and the kit is taken (the warm and verify programs run only on Linux).
+    const u = await updateKit(s.home, opts({ allowUnread: true }), io, deps(unread));
+    expect(u).toMatchObject({ state: "switched", current: { kit_id: "run_upd13_b" }, warm: "warmed" });
+  });
+
+  test("a newer kit that fails its signature check is refused as kit pull refuses it, and RightNow is told its code", async () => {
+    const s = await served("run_upd15");
+    await updateKit(s.kit, opts(), io, deps());
+    api.kits.set("run_upd15", makeKit("run_upd15", files(), { kitId: "run_upd15_b", keyId: "rn-kit-9" }));
+    api.runKits.set("run_upd15", { kit_id: "run_upd15_b", state: "ready", reason: "kernels", created_utc: "2026-12-04T01:00:00Z", gain: 1.12 });
+    expect(await refused(updateKit(s.home, opts(), io, deps()))).toEqual({ code: "kit_key_unknown", exit: "refused" });
+    expect(api.reports.filter((r) => r.id === "run_upd15").map((r) => r.body)).toEqual(['{"code":"kit_key_unknown"}']);
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd15_a", previous: null });
   });
 
   test("--back with nothing before is refused", async () => {

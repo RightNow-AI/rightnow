@@ -29,7 +29,7 @@ export type VerifyOutName = (typeof VERIFY_OUTS)[number];
 type Env = Record<string, string | undefined>;
 
 /** This user's own cache folder: XDG_CACHE_HOME when it is an absolute path, else ~/.cache; on Windows, LOCALAPPDATA. */
-function cacheRoot(env: Env): string {
+export function cacheRoot(env: Env = process.env): string {
   if (process.platform === "win32") return resolve(env.LOCALAPPDATA || join(homedir(), "AppData", "Local"));
   const xdg = env.XDG_CACHE_HOME;
   return resolve(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"));
@@ -52,6 +52,9 @@ function workChain(kitId: string, env: Env): string[] {
  * the kit is removed, on the home disk unless XDG_CACHE_HOME names another folder (contracts/cli-api.md).
  */
 export const verifyWork = (kitId: string, env: Env = process.env): string => workChain(kitId, env)[2]!;
+
+/** The folder that holds every kit's verify work folder: `rightnow/verify` in this user's cache folder. */
+export const verifyRoot = (env: Env = process.env): string => workChain("x", env)[1]!;
 
 /** The cache folder and every folder above it: another account that can rename one could swap rightnow/ for its own. */
 function cacheAboveSafe(env: Env, owner: Owner): boolean {

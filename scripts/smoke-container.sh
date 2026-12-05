@@ -57,6 +57,10 @@ else DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommen
 installer | sh -s -- --version "$V" --install-dir /tmp/rn-bin | tee /tmp/install.log
 grep -q "Signature verified" /tmp/install.log || fail "the installer did not verify the signature"
 grep -qx "Downloading rightnow-$WANT" /tmp/install.log || fail "the installer did not pick rightnow-$WANT"
+# This commit's installer ends with the MCP entry, naming the binary by its full path (the website's copy may be older).
+if [ "$FROM" = packed ]; then
+  grep -qxF '  {"mcpServers":{"rightnow":{"command":"/tmp/rn-bin/rightnow","args":["mcp"]}}}' /tmp/install.log || fail "the installer did not print the MCP entry"
+fi
 got=$(/tmp/rn-bin/rightnow --version) || fail "the binary did not start"
 echo "$got"
 [ "$got" = "rightnow $V" ] || fail "it says '$got'"

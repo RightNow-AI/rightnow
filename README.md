@@ -16,20 +16,18 @@ curl -fsSL https://www.rightnowai.co/cli/install.sh | sh
 
 # Windows PowerShell 5.1 or PowerShell 7, no Git Bash
 irm https://www.rightnowai.co/cli/install.ps1 | iex
-
-# Or with npm (Node 18 or later): the same binaries, in a package per platform
-# (@rightnowai/cli is the same command: install one of the two)
-npm i -g rightnow-cli
 ```
 
 Both installers check SHA256SUMS against the same pinned Ed25519 release key before anything is written
 (`scripts/install.sh`, `scripts/install.ps1`; the PowerShell one carries its own RFC 8032 check, since Windows has none
 built in). The website serves the same files at `https://www.rightnowai.co/cli/`.
 
-From 2.0.0 the npm launcher makes the same check before every start (`scripts/npm/launcher.cjs`): the platform package
-carries the release's SHA256SUMS and its signature, the launcher's package carries the pinned key, and a binary whose
-sha256 is not the signed one never runs. npm releases before 2.0.0 run the binary unchecked: use the installers above
-for a checked install until 2.0.0 is on npm.
+npm serves no release of this CLI: `rightnow-cli` and `@rightnowai/cli` there hold packages from before 2.0.0, so
+install with the two lines above. The npm packages (`scripts/npm-pack.ts`) carry the same binaries, and their launcher
+makes the same check before every start (`scripts/npm/launcher.cjs`): the platform package carries the release's
+SHA256SUMS and its signature, the launcher's package carries the pinned key, and a binary whose sha256 is not the
+signed one never runs. Once npm serves a release, `NPM_LIVE_FROM` in `src/core/packages.ts` names it and the install
+lines the CLI prints name npm too.
 
 ## Commands
 

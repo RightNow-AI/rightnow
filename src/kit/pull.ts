@@ -7,13 +7,14 @@ import { event, type Io } from "../core/output.ts";
 import { authed, type Session } from "../auth/session.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
 import { checkManifest, ID, type Manifest } from "./manifest.ts";
+import { reportPullRefusal } from "./report.ts";
 import { unpack } from "./tar.ts";
 
 /**
  * `rightnow kit pull`: fetch a paid kit's signed list, check the signature against a pinned key BEFORE anything is
  * downloaded, download the archive (resuming a broken download with Range), check its sha256, unpack it safely into a
  * fresh folder, then move the folder into place in one rename. The archive host gets no token: its URL is signed, and
- * the CLI takes it only from RightNow's kit storage (ARCHIVE_HOST) over HTTPS, so no answer can send a download elsewhere.
+ * the CLI takes it only from RightNow's kit storage (ARCHIVE_HOSTS) over HTTPS, so no answer can send a download elsewhere.
  */
 
 export const MANIFEST_FILE = ".rightnow-manifest.json";
@@ -65,8 +66,13 @@ export interface PullOptions {
   idleMs?: number;
 }
 
-/** Where the API's signed kit links point (Google Cloud Storage, V4 signed URLs that live 600 s). */
-export const ARCHIVE_HOST = "storage.googleapis.com";
+/**
+ * Where the API's signed kit links may point, each matched exactly: the storage host they point at today (V4 signed URLs
+ * that live 600 s), and RightNow's own name in front of it, so a buyer's firewall rule names a host of ours and
+ * outlives a storage move. Both stay for at least one release, so kits already delivered and older CLIs keep pulling.
+ * The kit's files are checked against its signed list whichever host serves them.
+ */
+export const ARCHIVE_HOSTS: readonly string[] = ["storage.googleapis.com", "kits.rightnowai.co"];
 
 /**
  * The kit archive's address: HTTPS on RightNow's kit storage host, or, for a self-test against an API on this machine,
@@ -81,7 +87,7 @@ export function archiveUrl(raw: string, base: string, runId: string): URL {
     throw refused();
   }
   const local = isLoopback(new URL(base).hostname) && u.protocol === "http:" && isLoopback(u.hostname);
-  const storage = u.protocol === "https:" && u.hostname === ARCHIVE_HOST && u.port === "";
+  const storage = u.protocol === "https:" && ARCHIVE_HOSTS.includes(u.hostname) && u.port === "";
   if (u.username || u.password || !(local || storage)) throw refused();
   return u;
 }
@@ -162,8 +168,20 @@ async function download(url: URL, partial: string, total: number, o: PullOptions
   if (have !== total) throw new CliError("kit_download_incomplete", "The kit download did not finish.", "network", "Run the same command again. It resumes where it stopped.");
 }
 
+/**
+ * A pull that refuses the kit (its signature, its key, its signed list or its archive) tells RightNow which of those it
+ * was, as one closed code (kit/report.ts), before the refusal is thrown as it was, with data.reported added.
+ */
 export async function pullKit(o: PullOptions): Promise<Pulled> {
   if (!ID.test(o.id)) throw new CliError("usage", "That is not a run id.", "usage");
+  try {
+    return await pullChecked(o);
+  } catch (e) {
+    throw await reportPullRefusal(e, o.session, o.id);
+  }
+}
+
+async function pullChecked(o: PullOptions): Promise<Pulled> {
   const r = await authed<Partial<KitAnswer>>(o.session, { method: "GET", path: `/optimizations/${o.id}/kit` });
   const a = r.body ?? {};
   if (typeof a.manifest !== "string" || typeof a.signature !== "string" || typeof a.key_id !== "string" || typeof a.url !== "string" || a.manifest.length > 64 * 1024 * 1024) {

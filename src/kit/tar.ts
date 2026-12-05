@@ -18,8 +18,8 @@ import { RELPATH, type Manifest } from "./manifest.ts";
 const BLOCK = 512;
 const CHUNK = 1 << 20;
 
-function bad(why: string): CliError {
-  return new CliError("kit_archive_invalid", `The kit archive is not valid: ${why}.`, "refused", `Nothing was installed. ${tellPerson()}`);
+function bad(why: string, data?: Record<string, unknown>): CliError {
+  return new CliError("kit_archive_invalid", `The kit archive is not valid: ${why}.`, "refused", `Nothing was installed. ${tellPerson()}`, { data });
 }
 
 function text(b: Buffer, start: number, len: number): string {
@@ -169,7 +169,9 @@ export function unpack(archive: string, dest: string, m: Manifest): Unpacked {
     }
   } catch (e) {
     if (e instanceof CliError) throw e;
-    throw bad("a file could not be written");
+    // This machine refused a write or a read (a full disk, a folder that refuses a file): the archive's sha256 already
+    // matched the signed list, so it is not the kit's fault, and `local_write` keeps it out of the kit report.
+    throw bad("a file could not be written", { local_write: true });
   } finally {
     closeSync(fd);
   }

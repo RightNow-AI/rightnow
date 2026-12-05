@@ -1,6 +1,6 @@
 /**
- * Downloads this version's published release files (every binary, THIRD-PARTY-NOTICES.txt, SHA256SUMS and
- * SHA256SUMS.sig) from releases.rightnowai.co into dist/ (or RIGHTNOW_DIST), for a step that packs what was already
+ * Downloads this version's published release files (every binary, THIRD-PARTY-NOTICES.txt, SHA256SUMS,
+ * SHA256SUMS.sig, and agent-guide.md when SHA256SUMS lists it) from releases.rightnowai.co into dist/ (or RIGHTNOW_DIST), for a step that packs what was already
  * signed and published, such as the public repository's registries.yml:
  *
  *   bun run scripts/fetch-release.ts [--version <x.y.z>]      (default: this checkout's version)
@@ -9,22 +9,30 @@
  * file to SHA256SUMS and SHA256SUMS.sig to the release key scripts/install.sh pins. Nothing here reads a key or sends
  * anything but the GET requests.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { binaryName, DOWNLOAD_BASE, TARGETS, versionArg } from "./targets.ts";
+import { binaryName, DOWNLOAD_BASE, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
 
 export const RELEASE_FILES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", "SHA256SUMS", "SHA256SUMS.sig"];
+
+/** Whether a SHA256SUMS lists the agent guide (a release from 2.1.1 does). */
+export function listsGuide(sums: string): boolean {
+  return sums.split("\n").some((l) => /^[0-9a-f]{64} {2}(\S+)\r?$/.exec(l)?.[1] === GUIDE_FILE);
+}
 
 export async function fetchRelease(dist: string, version: string, base = `${DOWNLOAD_BASE}/${version}`): Promise<string[]> {
   mkdirSync(dist, { recursive: true });
   const written: string[] = [];
-  for (const file of RELEASE_FILES) {
+  const get = async (file: string): Promise<void> => {
     const res = await fetch(`${base}/${file}`, { redirect: "error" });
     if (!res.ok) throw new Error(`${base}/${file} answered ${res.status}: is rightnow ${version} published?`);
     const path = join(dist, file);
     writeFileSync(path, new Uint8Array(await res.arrayBuffer()));
     written.push(path);
-  }
+  };
+  for (const file of RELEASE_FILES) await get(file);
+  // The release check holds every listed file to SHA256SUMS, so a listed guide is fetched too.
+  if (listsGuide(readFileSync(join(dist, "SHA256SUMS"), "utf8"))) await get(GUIDE_FILE);
   return written;
 }
 

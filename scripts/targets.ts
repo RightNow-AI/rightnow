@@ -21,6 +21,13 @@ export const COMPILE_FLAGS: readonly string[] = Object.freeze([
   "--minify", "--sourcemap=none",
 ]);
 
+/**
+ * The agent guide a release lists in SHA256SUMS (from 2.1.1): the same bytes the binaries carry (src/agent/text.ts
+ * GUIDE), so the signed list names the hash `rightnow guide --check` compares the site's copy with. A release before
+ * 2.1.1 does not list it.
+ */
+export const GUIDE_FILE = "agent-guide.md";
+
 export const binaryName = (platform: string): string => `rightnow-${platform}${platform.startsWith("windows") ? ".exe" : ""}`;
 
 /** The release a release script works on: `--version <x.y.z>`, else this checkout's own (src/core/version.ts). */

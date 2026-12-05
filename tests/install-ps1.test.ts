@@ -294,14 +294,34 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const exe = path.join(m.install, "rightnow.exe");
 		const lines = out.stdout.split(/\r?\n/u).map((line) => line.trim());
 		const at = (line: string): number => lines.indexOf(line);
-		expect(at(`& '${exe}' doctor --json`), out.stdout).toBeGreaterThan(-1);
-		expect(at(`& '${exe}' login --json`)).toBeGreaterThan(at(`& '${exe}' doctor --json`));
-		expect(at(`"${exe}" doctor --json`)).toBeGreaterThan(-1);
-		expect(at(`"${exe}" login --json`)).toBeGreaterThan(at(`"${exe}" doctor --json`));
+		expect(at(`& '${exe}' doctor`), out.stdout).toBeGreaterThan(-1);
+		expect(at(`& '${exe}' login`)).toBeGreaterThan(at(`& '${exe}' doctor`));
+		expect(at(`"${exe}" doctor`)).toBeGreaterThan(-1);
+		expect(at(`"${exe}" login`)).toBeGreaterThan(at(`"${exe}" doctor`));
+		// A person reads these lines: no --json on them, and the MCP entry comes after them.
+		expect(out.stdout).not.toMatch(/ (?:doctor|login) --json\s*$/mu);
+		expect(lines.findIndex((line) => line.startsWith('{"mcpServers"'))).toBeGreaterThan(at(`"${exe}" login`));
 		expect(out.stdout).toContain("This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.");
 		// The doctor line runs as printed, in PowerShell, and the binary answers.
-		const ran = run(powershell!, ["-Command", lines[at(`& '${exe}' doctor --json`)]!]);
+		const ran = run(powershell!, ["-Command", lines[at(`& '${exe}' doctor`)]!]);
 		expect(ran.status).toBe(0);
+		expect(ran.stdout).toContain("rightnow 0.1.0 fixture");
+	});
+
+	itWin("it ends with the MCP entry for a coding agent, naming the installed binary by its full path, as JSON that parses", () => {
+		const m = mirror();
+		const out = install(m);
+		expect(out.status, out.stdout + out.stderr).toBe(0);
+		const lines = out.stdout.split(/\r?\n/u);
+		const entry = lines.filter((line) => line.trim().startsWith('{"mcpServers"'));
+		expect(entry.length, out.stdout).toBe(1);
+		const parsed = JSON.parse(entry[0]!.trim());
+		expect(parsed).toEqual({ mcpServers: { rightnow: { command: path.join(m.install, "rightnow.exe"), args: ["mcp"] } } });
+		expect(lines.indexOf(entry[0]!)).toBeGreaterThan(lines.findIndex((line) => line.trim().endsWith("' login")));
+		// The install folder is not on this user's PATH (no -AddToPath), and the entry works anyway.
+		expect(out.stdout).toContain(`${m.install} is not on your user PATH: the entry names the full path, so it works anyway.`);
+		// The command the entry names runs.
+		const ran = spawnSync(parsed.mcpServers.rightnow.command, ["--version"], { encoding: "utf8", timeout: 60_000 });
 		expect(ran.stdout).toContain("rightnow 0.1.0 fixture");
 	});
 

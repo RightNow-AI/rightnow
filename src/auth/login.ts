@@ -1,17 +1,35 @@
-import { call, isLoopback } from "../api/client.ts";
+import { call, isLoopback, requestClosed } from "../api/client.ts";
 import { SIGN_IN_HINT } from "../core/codes.ts";
 import { CliError, tellPerson } from "../core/errors.ts";
-import { CLIENT_ID, SIGN_IN_AGAIN, toCredentials, type Env } from "./session.ts";
+import { signIn, SITE_ORIGIN } from "../core/human.ts";
+import { CLIENT_ID, REQUEST_SCOPE, SIGN_IN_AGAIN, toCredentials, type Env } from "./session.ts";
 import { store, type Credentials, type Pending } from "./store.ts";
 
 /**
  * Sign-in from a machine with no browser: the OAuth 2.0 Device Authorization Grant (RFC 8628). The CLI shows a short
  * code and a RightNow page; the person approves it in a signed-in browser anywhere. The code waits in a private file,
- * so a coding agent can show it, return, and call `login` again to finish. Nothing about the machine is sent unless the
- * person names it with --label.
+ * so a coding agent can show it, return, and call `login` again to finish. The approval page names the terminal by the
+ * person's --label, else by defaultLabel: closed facts only, never the host name, the user name or a path.
  */
 
 export const LABEL = /^[A-Za-z0-9 ._-]{1,64}$/;
+
+const OS_WORD: Record<string, string> = { linux: "linux", darwin: "macos", win32: "windows" };
+
+/** Whether a CI run drives this terminal, from the variables CI services set; a value of 0 or false reads as no. */
+export function inCi(env: Env = process.env): boolean {
+  const ci = env.CI?.trim().toLowerCase();
+  return (ci !== undefined && ci !== "" && ci !== "0" && ci !== "false") || env.GITHUB_ACTIONS === "true" || env.GITLAB_CI === "true" || env.BUILDKITE === "true";
+}
+
+/**
+ * The name the approval page shows when the person gives no --label: the OS family, the CPU and whether a CI run drives
+ * it, each from a closed list, such as "rightnow linux x64 ci". The User-Agent already names the first two.
+ */
+export function defaultLabel(platform: string = process.platform, arch: string = process.arch, env: Env = process.env): string {
+  const cpu = arch === "x64" || arch === "arm64" ? arch : "other";
+  return `rightnow ${OS_WORD[platform] ?? "other"} ${cpu}${inCi(env) ? " ci" : ""}`;
+}
 const USER_CODE = /^[A-Z0-9]{4,8}(-[A-Z0-9]{4,8})?$/;
 const DEVICE_CODE = /^[\x21-\x7e]{8,512}$/;
 
@@ -19,7 +37,7 @@ function bad(): CliError {
   return new CliError("server", "The server's sign-in answer was not complete.", "network", SIGN_IN_AGAIN);
 }
 
-/** The page shown to the person must be a RightNow page (or this machine, for a self-test). */
+/** The page shown to the person must be on RightNow's own site, exactly (or on this machine, for a self-test). */
 function page(u: unknown, base: string): string {
   if (typeof u !== "string" || u.length > 300) throw bad();
   let url: URL;
@@ -29,33 +47,84 @@ function page(u: unknown, base: string): string {
     throw bad();
   }
   if (url.username || url.password) throw bad();
-  if (url.protocol === "https:" && (url.hostname === "rightnowai.co" || url.hostname.endsWith(".rightnowai.co"))) return url.href;
+  if (url.origin === SITE_ORIGIN) return url.href;
   const b = new URL(base);
   if (isLoopback(b.hostname) && url.origin === b.origin) return url.href;
   // Asking again asks the same server: a person looks at it first.
-  throw new CliError("server", "The sign-in page the server named is not a RightNow address, so it is not shown.", "network", tellPerson(null));
+  throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", tellPerson(null));
 }
+
+/** The two scopes a sign-in may ask for: read and pull (`optimizations`), or that and asking for an order. */
+export const PLAIN_SCOPE = "optimizations";
+export type SignInScope = typeof PLAIN_SCOPE | typeof REQUEST_SCOPE;
+const scopeOf = (p: Pending): SignInScope | null => (p.scope === undefined ? PLAIN_SCOPE : p.scope === PLAIN_SCOPE || p.scope === REQUEST_SCOPE ? p.scope : null);
 
 export interface Started {
   pending: Pending;
   fresh: boolean;
 }
 
-/** The code this machine already waits on for `base`, while it has more than 15 s left: the next login picks it up. */
-export function pendingHere(base: string, env: Env, now = Date.now()): Pending | null {
-  const prior = store.readPending(env);
-  return prior && prior.api === base && Date.parse(prior.expires_utc) - now > 15_000 ? prior : null;
+/**
+ * A saved code, checked again as a fresh answer is checked: the file may come from an older CLI (2.0.0 took any
+ * rightnowai.co host) or from anyone who can write the config folder. Null when any member fails.
+ */
+function recheck(prior: Pending, base: string): Pending | null {
+  try {
+    if (typeof prior.device_code !== "string" || !DEVICE_CODE.test(prior.device_code)) return null;
+    if (typeof prior.user_code !== "string" || !USER_CODE.test(prior.user_code)) return null;
+    if (typeof prior.interval !== "number" || !(prior.interval > 0) || prior.interval > 60) return null;
+    if (typeof prior.expires_utc !== "string" || !Number.isFinite(Date.parse(prior.expires_utc))) return null;
+    const scope = scopeOf(prior);
+    if (scope === null) return null;
+    const complete = prior.verification_uri_complete;
+    return {
+      api: base,
+      device_code: prior.device_code,
+      user_code: prior.user_code,
+      verification_uri: page(prior.verification_uri, base),
+      verification_uri_complete: complete === undefined || complete === null ? null : page(complete, base),
+      interval: prior.interval,
+      expires_utc: prior.expires_utc,
+      scope,
+    };
+  } catch {
+    return null;
+  }
 }
 
-export async function start(base: string, env: Env, label: string | undefined, now = Date.now()): Promise<Started> {
-  const prior = pendingHere(base, env, now);
+/**
+ * The code this machine already waits on for `base` and `scope`, while it has more than 15 s left: the next login
+ * picks it up. A saved code that fails its checks (a page off RightNow's own site among them) is deleted, never shown.
+ * A code for the other scope is left as it is, and a new sign-in replaces it.
+ */
+export function pendingHere(base: string, env: Env, now = Date.now(), scope: SignInScope = PLAIN_SCOPE): Pending | null {
+  const prior = store.readPending(env);
+  if (typeof prior !== "object" || prior === null || prior.api !== base) return null;
+  const ok = recheck(prior, base);
+  if (ok === null) {
+    store.clearPending(env);
+    return null;
+  }
+  return ok.scope === scope && Date.parse(ok.expires_utc) - now > 15_000 ? ok : null;
+}
+
+export async function start(base: string, env: Env, label: string | undefined, now = Date.now(), scope: SignInScope = PLAIN_SCOPE): Promise<Started> {
+  const prior = pendingHere(base, env, now, scope);
   if (prior) return { pending: prior, fresh: false };
   if (label !== undefined && !LABEL.test(label)) throw new CliError("usage", "--label takes letters, numbers, spaces, dots, dashes and underscores, at most 64.", "usage");
   const r = await call<Record<string, unknown>>(base, {
     method: "POST",
     path: "/device/code",
-    body: { client_id: CLIENT_ID, scope: "optimizations", ...(label ? { device_label: label } : {}) },
+    body: { client_id: CLIENT_ID, scope, device_label: label ?? defaultLabel(process.platform, process.arch, env) },
+    // A sign-in that may ask for an order is refused (invalid_scope) while RightNow takes none from a terminal.
+    ...(scope === REQUEST_SCOPE ? { pass: [400] } : {}),
   });
+  if (r.status === 400) {
+    const e = r.body?.error;
+    const code = typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
+    if (code === "invalid_scope") throw requestClosed();
+    throw new CliError("server", "The server refused the sign-in.", "network", SIGN_IN_AGAIN);
+  }
   const a = r.body ?? {};
   if (typeof a.device_code !== "string" || !DEVICE_CODE.test(a.device_code)) throw bad();
   if (typeof a.user_code !== "string" || !USER_CODE.test(a.user_code)) throw bad();
@@ -69,6 +138,7 @@ export async function start(base: string, env: Env, label: string | undefined, n
     verification_uri_complete: a.verification_uri_complete === undefined || a.verification_uri_complete === null ? null : page(a.verification_uri_complete, base),
     interval,
     expires_utc: new Date(now + a.expires_in * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    scope,
   };
   store.writePending(pending, env);
   return { pending, fresh: true };
@@ -138,12 +208,12 @@ export async function poll(base: string, env: Env, s: Started, waitS: number, cl
     }
     store.clearPending(env);
     if (code === "access_denied") throw new CliError("access_denied", "The sign-in was turned down in the browser.", "auth", `Ask the person before you start again. ${SIGN_IN_HINT}`);
-    if (code === "expired_token") throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT);
+    if (code === "expired_token") throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT, { human: signIn() });
     throw new CliError("server", "The server refused the sign-in.", "network", SIGN_IN_AGAIN);
   }
   if (clock.now() >= expires - 1000) {
     store.clearPending(env);
-    throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT);
+    throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT, { human: signIn() });
   }
   return { state: "pending", pending: { ...pending, interval } };
 }

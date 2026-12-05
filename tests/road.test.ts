@@ -111,6 +111,8 @@ test("sign in, runs, trace import, check, upload, kit pull refused, sign out: th
   expect(forged.code).toBe(3);
   expect(api.archiveHits).toBe(0);
   expect(existsSync(join(kits, `kit-kit_${RUN}`))).toBe(false);
+  // Each refusal told RightNow its closed code, and nothing else.
+  expect(api.reports.map((r) => r.body)).toEqual(['{"code":"kit_key_unknown"}', '{"code":"kit_signature_bad"}']);
 
   expect((await rightnow("logout")).code).toBe(0);
   expect(api.revoked.length).toBe(1);
@@ -125,6 +127,7 @@ test("sign in, runs, trace import, check, upload, kit pull refused, sign out: th
     "GET /optimizations/{id}/kit",
     "POST /device/code",
     "POST /device/token",
+    "POST /optimizations/{id}/kit/report",
     "POST /token/revoke",
     "PUT /optimizations/{id}/trace",
   ]);

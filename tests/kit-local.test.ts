@@ -6,13 +6,13 @@ import { basename, dirname, join, parse, sep } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import type { Io } from "../src/core/output.ts";
 import { HOME_FILE, writeHome } from "../src/kit/home.ts";
-import { LOCK, lockHeld, openKit, processStart, stepEnv, withLock } from "../src/kit/local.ts";
+import { DETACH_CLAIM, DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, LOCK, lockHeld, openKit, processStart, readDetached, stepEnv, withLock, writeDetached } from "../src/kit/local.ts";
 import type { Entry, Owner } from "../src/kit/owner.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "../src/kit/pull.ts";
 import { ensureVerifyWork, verifyWork, verifyWorkPrivate } from "../src/kit/uk.ts";
 /** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
 const VERIFY_OUT = "uk-verify-out.v1";
-import { fits, stepCommand, verifyCommand, verifyText, warmKit } from "../src/kit/run.ts";
+import { fits, stepCommand, verifyCommand, verifyKit, verifyText, warmKit } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { buildVerify, readVerifyOut } from "../src/verify/report.ts";
 import { fakeApi, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
@@ -29,7 +29,7 @@ const posix = process.platform !== "win32";
 // A kit's programs run only on Linux (kit/local.ts requireLinux): the tests that run them, or ask for their line, too.
 const linux = process.platform === "linux";
 const io: Io = { out: () => {}, err: () => {}, json: true };
-const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [] };
+const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
 const NO_GPU: Report = { os: "linux", gpu: null, engine: null, checks: [] };
 
 let root = "";
@@ -598,7 +598,8 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
 
   test("serve runs the engine line in the foreground from the kit folder, with a clean environment, until it is stopped", async () => {
     const d = kitDir("run_step01", { serve: 'env | sort > "$RIGHTNOW_KIT_DIR/../env.out"; pwd > "$RIGHTNOW_KIT_DIR/../pwd.out"; echo "$@" > "$RIGHTNOW_KIT_DIR/../args.out"; echo started; sleep 30 & echo $! > "$RIGHTNOW_KIT_DIR/../engine.pid"; wait' });
-    const r = await stepCommand(d, "serve", { io: terminal, model, extra: ["--port", "8001"] }, { keys, machine: () => B200, env: { PATH: process.env.PATH, HOME: "/tmp", RIGHTNOW_TOKEN: "secret-token", AWS_SECRET_ACCESS_KEY: "x" }, stopAfterMs: 800 });
+    const r = await stepCommand(d, "serve", { io: terminal, model, extra: ["--port", "8001"] }, { keys, machine: () => B200, env: { PATH: process.env.PATH, HOME: "/tmp", RIGHTNOW_TOKEN: "secret-token", AWS_SECRET_ACCESS_KEY: "x" }, stopAfterMs: 2500 });
+    // 2.5 s: on a busy CI runner the script's first lines took longer than 0.8 s, and the stop came before pwd.out.
     expect(r.run).toMatchObject({ exit_code: 0, stopped: true });
     const env = readFileSync(join(d, "../env.out"), "utf8");
     expect(env).toContain("RIGHTNOW_STEP=serve");
@@ -611,7 +612,7 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
     await Bun.sleep(100);
     expect(alive(Number(readFileSync(join(d, "../engine.pid"), "utf8")))).toBe(false);
     expect(existsSync(join(d, ".rightnow-lock"))).toBe(false);
-  });
+  }, 15_000);
 
   test("rollback runs serve-stock.sh; an engine that exits with an error stops with its code", async () => {
     const d = kitDir("run_step02", { rollback: "echo nope; exit 7" });
@@ -761,5 +762,164 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
     expect(p.verdict).toBe("verified");
     expect(api.verifies.get("run_veri01")).toEqual(JSON.parse(JSON.stringify(p.body)));
     expect(verifyText(p)).not.toContain("IGNORE");
+    expect(text).not.toContain("This machine differs");
+    expect(verifyText({ ...v, fits: { gpu: "false", engine: "true" } })).toContain("This machine differs from the one the kit was made for (the GPU), so the gain here is not comparable to ours.");
+    expect(verifyText({ ...v, fits: { gpu: "false", engine: "false" } })).toContain("(the GPU and the engine build)");
+    expect(verifyText({ ...v, fits: { gpu: "unknown", engine: "unknown" } })).not.toContain("This machine differs");
+  });
+});
+
+describe.skipIf(!linux)("a verify started in the background (kit verify --detach)", () => {
+  const child = (keysFor: Record<string, string>) => ({ keys, machine: () => B200, env: { VERIFY_CHILD_KEYS: JSON.stringify(keysFor) }, self: ["bun", join(import.meta.dir, "verify-child.ts")] });
+  const ended = async (kitId: string) => {
+    for (let i = 0; i < 150 && detachedEnd(kitId) === null; i++) await Bun.sleep(200);
+    return detachedEnd(kitId);
+  };
+  /**
+   * Until the child has its SIGHUP handler (bit 1 of SigCgt or SigIgn in /proc): the CLI installs it as its first line,
+   * so a hangup sent while the runtime still starts would meet the default action. In use the child is in a session of
+   * its own, which a closed terminal's hangup never reaches; the test sends one to its group on purpose.
+   */
+  const hupHandled = async (pid: number) => {
+    for (let i = 0; i < 100; i++) {
+      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      if ([...status.matchAll(/^Sig(?:Cgt|Ign):\s*([0-9a-f]+)$/gm)].some((m) => (BigInt(`0x${m[1]}`) & 1n) === 1n)) return true;
+      await Bun.sleep(50);
+    }
+    return false;
+  };
+  /** Until the record names no live process: the CLI wrote its last line, then exits. */
+  const gone = async (kitId: string) => {
+    for (let i = 0; i < 100; i++) {
+      const r = readDetached(kitId);
+      if (!r || !detachedAlive(r)) return;
+      await Bun.sleep(100);
+    }
+  };
+
+  test("it returns at once, runs in a session of its own that a hangup does not stop, and --last reads it running, then its result", async () => {
+    const d = kitDir("run_det001", { verify: 'import shutil, time\ntime.sleep(3)\nshutil.copy("verify/out.json", "uk-verify-out.v1")' });
+    const work = verifyWork("kit_run_det001");
+    const started = Date.now();
+    const r = await verifyKit(d, { model, post: false, last: false, detach: true }, io, child(keys));
+    expect(Date.now() - started).toBeLessThan(3_000);
+    const data = r.data as { detached: boolean; state: string; pid: number; limit_s: number; out: string };
+    expect(data).toMatchObject({ detached: true, state: "running" });
+    expect(data.out).toBe(join(work, DETACH_OUT));
+    expect(r.next?.[0]).toMatchObject({ tool: "rightnow_kit_verify", arguments: { last: true } });
+    // Its own session: the session id in /proc is its own pid. Its record sits beside the work folder's lock.
+    const stat = readFileSync(`/proc/${data.pid}/stat`, "utf8");
+    expect(Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[3])).toBe(data.pid);
+    expect(existsSync(join(work, DETACH_RECORD))).toBe(true);
+    expect(statSync(join(work, DETACH_OUT)).mode & 0o777).toBe(0o600);
+    // A hangup to its whole group does not stop it.
+    expect(await hupHandled(data.pid)).toBe(true);
+    process.kill(-data.pid, "SIGHUP");
+    await Bun.sleep(300);
+    expect(alive(data.pid)).toBe(true);
+    const running = await verifyKit(d, { post: false, last: true }, io, { keys, machine: () => B200 });
+    expect(running.data).toMatchObject({ state: "running", pid: data.pid, limit_s: data.limit_s });
+    expect(["checking", "measuring", "finishing"]).toContain((running.data as { phase: string }).phase);
+    // A second one of the same kit is refused while it runs.
+    expect(await code(verifyKit(d, { model, post: false, last: false, detach: true }, io, child(keys)))).toBe("kit_busy");
+    expect((await ended("kit_run_det001"))?.ok).toBe(true);
+    await gone("kit_run_det001");
+    const done = await verifyKit(d, { post: false, last: true }, io, { keys, machine: () => B200 });
+    expect((done.data as { program: { verdict: string } }).program.verdict).toBe("verified");
+  }, 60_000);
+
+  test("while it runs, another kit's verify is refused: one kit step on the GPUs at a time", async () => {
+    const a = kitDir("run_det002", { verify: 'import shutil, time\ntime.sleep(3)\nshutil.copy("verify/out.json", "uk-verify-out.v1")' });
+    const b = kitDir("run_det003", { verify: 'import shutil\nshutil.copy("verify/out.json", "uk-verify-out.v1")' });
+    await verifyKit(a, { model, post: false, last: false, detach: true }, io, child(keys));
+    expect(await code(verifyCommand(b, { model, post: false, last: false }, io, { keys, machine: () => B200 }))).toBe("gpu_busy");
+    await ended("kit_run_det002");
+    await gone("kit_run_det002");
+  }, 60_000);
+
+  test("two starts of the same kit at once: one runs, the other is refused, and the one that runs keeps its record and output", async () => {
+    const d = kitDir("run_det005", { verify: 'import shutil, time\ntime.sleep(2)\nshutil.copy("verify/out.json", "uk-verify-out.v1")' });
+    const work = verifyWork("kit_run_det005");
+    // Two starts side by side, as the MCP server runs two calls at once: each checks the kit folder before it starts.
+    const both = await Promise.allSettled([
+      verifyKit(d, { model, post: false, last: false, detach: true }, io, child(keys)),
+      verifyKit(d, { model, post: false, last: false, detach: true }, io, child(keys)),
+    ]);
+    const ran = both.filter((x) => x.status === "fulfilled");
+    const refused = both.filter((x) => x.status === "rejected") as PromiseRejectedResult[];
+    expect(ran.length).toBe(1);
+    expect(refused.length).toBe(1);
+    expect((refused[0]!.reason as { code: string }).code).toBe("kit_busy");
+    const pid = ((ran[0] as PromiseFulfilledResult<{ data: unknown }>).value.data as { pid: number }).pid;
+    // The record names the verify that runs, and its output is the file at the path, still linked.
+    const r = readDetached("kit_run_det005");
+    expect(r?.pid).toBe(pid);
+    expect(r && detachedAlive(r)).toBe(true);
+    expect(statSync(join(work, DETACH_OUT)).nlink).toBe(1);
+    expect((await ended("kit_run_det005"))?.ok).toBe(true);
+    await gone("kit_run_det005");
+    expect(existsSync(join(work, DETACH_CLAIM))).toBe(false);
+  }, 60_000);
+
+  test("a record whose process ended but was never reaped (a zombie) is a verify that ended", async () => {
+    // The inner shell prints its pid and ends a moment later. The outer one is sleep by then, which never reaps it, so
+    // it stays a zombie until that sleep ends. Only the inner one writes to the pipe, so reading it ends when it does.
+    const p = Bun.spawn(["sh", "-c", "sh -c 'echo $$; exec sleep 0.3' & exec sleep 5 >/dev/null"], { stdout: "pipe" });
+    try {
+      const zombie = Number((await new Response(p.stdout).text()).trim().split("\n")[0]);
+      expect(zombie).toBeGreaterThan(0);
+      for (let i = 0; i < 50 && !readFileSync(`/proc/${zombie}/stat`, "utf8").includes(") Z "); i++) await Bun.sleep(50);
+      expect(readFileSync(`/proc/${zombie}/stat`, "utf8")).toContain(") Z ");
+      expect(alive(zombie)).toBe(true);
+      const record = { pid: zombie, start: processStart(zombie), started_ms: Date.now(), limit_s: 60, post: false, kit_dir: null };
+      expect(record.start).not.toBeNull();
+      expect(detachedAlive(record)).toBe(false);
+      // Without when it started, a live pid on Linux is not believed either.
+      expect(detachedAlive({ ...record, pid: process.pid, start: null })).toBe(false);
+      expect(detachedAlive({ ...record, pid: process.pid, start: processStart(process.pid) })).toBe(true);
+    } finally {
+      p.kill();
+    }
+  });
+
+  test("one that ended in an error before it wrote a result: --last names that error by its own code", async () => {
+    const d = kitDir("run_det004", { verify: "import sys\nsys.exit(3)" });
+    const work = verifyWork("kit_run_det004");
+    await verifyKit(d, { model, post: false, last: false, detach: true }, io, child(keys));
+    expect((await ended("kit_run_det004"))?.code).toBe("kit_step_failed");
+    await gone("kit_run_det004");
+    for (let i = 0; i < 50 && existsSync(join(work, LOCK)) && lockHeld(readFileSync(join(work, LOCK), "utf8")); i++) await Bun.sleep(100);
+    expect(await code(verifyKit(d, { post: false, last: true }, io, { keys, machine: () => B200 }))).toBe("kit_step_failed");
+  }, 60_000);
+});
+
+describe("the background verify's record and output are read only when they are this user's own", () => {
+  test("a record or an output another account wrote, or one reached through a link, is not read", () => {
+    const kitId = "kit_run_trust1";
+    const work = ensureVerifyWork(kitId);
+    const record = { pid: process.pid, start: processStart(process.pid), started_ms: Date.now(), limit_s: 60, post: false, kit_dir: null };
+    writeDetached(work, record);
+    writeFileSync(join(work, DETACH_OUT), `${JSON.stringify({ ok: true, command: "kit verify", data: { posted: true, verdict: "verified" } })}\n`);
+    try {
+      expect(readDetached(kitId, process.env, as())?.pid).toBe(process.pid);
+      expect(detachedEnd(kitId, process.env, as())).toMatchObject({ ok: true, posted: true });
+      // Another account's file.
+      const theirs = (name: string) => as((p) => (p.endsWith(name) ? { uid: ME + 1 } : {}));
+      expect(readDetached(kitId, process.env, theirs(DETACH_RECORD))).toBeNull();
+      expect(detachedEnd(kitId, process.env, theirs(DETACH_OUT))).toBeNull();
+      // A link in its place.
+      const link = (name: string) => as((p) => (p.endsWith(name) ? { link: true } : {}));
+      expect(readDetached(kitId, process.env, link(DETACH_RECORD))).toBeNull();
+      expect(detachedEnd(kitId, process.env, link(DETACH_OUT))).toBeNull();
+      // A work folder other users can write.
+      const open = as((p) => (p === work ? { mode: 0o040777 } : {}));
+      expect(readDetached(kitId, process.env, open)).toBeNull();
+      expect(detachedEnd(kitId, process.env, open)).toBeNull();
+      // A record too large to be the CLI's own.
+      writeFileSync(join(work, DETACH_RECORD), JSON.stringify({ ...record, kit_dir: "x".repeat(5000) }));
+      expect(readDetached(kitId, process.env, as())).toBeNull();
+    } finally {
+      for (const f of [DETACH_RECORD, DETACH_OUT]) rmSync(join(work, f), { force: true });
+    }
   });
 });

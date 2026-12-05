@@ -11,6 +11,22 @@ export const NPM_PACKAGE = "@rightnowai/cli";
  * one launcher checks every start. It is published last, once npm serves NPM_PACKAGE at that version.
  */
 export const NPM_PLAIN_PACKAGE = "rightnow-cli";
+/**
+ * The first version of ours npm serves under NPM_PLAIN_PACKAGE, or null while it serves none. npm holds rightnow-cli
+ * 0.0.1 and @rightnowai/cli 0.1.2, packages from before 2.0.0, so no install line names npm (the agent guide, the
+ * catalog, docs/commands.md, the agent prompt) until this is set. Set it to a release's version once registries.yml has
+ * published it and `npm view rightnow-cli version` reads it: that release's own texts name no npm line, the next do.
+ */
+export const NPM_LIVE_FROM: string | null = null;
+
+/** Whether npm is a channel of `version`: npm serves ours from a version at or below it. */
+export function npmChannel(version: string, liveFrom: string | null = NPM_LIVE_FROM): boolean {
+  if (liveFrom === null) return false;
+  const a = version.split(".").map(Number);
+  const b = liveFrom.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
+  return true;
+}
 export const PYPI_PACKAGE: string | null = "rightnow-cli";
 /**
  * The first version of ours PyPI carries, or null while it carries none. PyPI's rightnow-cli holds an older project's

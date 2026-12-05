@@ -35,10 +35,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.0.0'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.0.0
+#   $env:RIGHTNOW_VERSION = '2.2.1'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.2.1
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.0.0" or "v2.0.0".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.2.1" or "v2.2.1".
 #                                           Default: the newest release. A
 #                                           release older than MIN_RELEASE is
 #                                           refused unless RIGHTNOW_ALLOW_OLD=1.
@@ -130,7 +130,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. A pinned -Version is the
 	# caller's own choice and is not held to it.
-	$MIN_RELEASE = '2.0.0'
+	$MIN_RELEASE = '2.2.1'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -560,12 +560,12 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.0.0'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.2.1'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.0.0.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.2.1.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -832,15 +832,24 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		Say ''
 		Say 'Next, check this machine, then sign in. In PowerShell:'
 		Say ''
-		Say "  & '$psPath' doctor --json"
-		Say "  & '$psPath' login --json"
+		Say "  & '$psPath' doctor"
+		Say "  & '$psPath' login"
 		Say ''
 		Say 'In cmd or Git Bash:'
 		Say ''
-		Say "  `"$destination`" doctor --json"
-		Say "  `"$destination`" login --json"
+		Say "  `"$destination`" doctor"
+		Say "  `"$destination`" login"
 		Say ''
-		Say "A coding agent can run it as an MCP server: & '$psPath' mcp"
+		# The MCP entry names the binary by its absolute path, escaped for JSON,
+		# with its members in a fixed order.
+		$mcpPath = $destination.Replace('\', '\\').Replace('"', '\"')
+		Say "A coding agent runs it as an MCP server. Add this entry to the agent's MCP settings:"
+		Say ''
+		Say ('  {"mcpServers":{"rightnow":{"command":"' + $mcpPath + '","args":["mcp"]}}}')
+		if (-not $onUserPath) {
+			Say "$InstallDir is not on your user PATH: the entry names the full path, so it works anyway."
+		}
+		Say ''
 		Say "Every command: & '$psPath' --help"
 		Say ''
 		Say 'This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.'

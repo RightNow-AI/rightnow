@@ -1,6 +1,8 @@
 import { arch, platform } from "node:os";
 import { SIGN_IN_HINT, type ErrorCode } from "../core/codes.ts";
 import { CliError, runPage, tellPerson } from "../core/errors.ts";
+import { pay, runWait, signIn } from "../core/human.ts";
+import { nextStep } from "../core/output.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE } from "../core/packages.ts";
 import { VERSION } from "../core/version.ts";
 import { ID } from "../kit/manifest.ts";
@@ -44,6 +46,16 @@ export interface Call {
   timeoutMs?: number;
   /** Statuses returned to the caller instead of thrown (the device-token poll reads its 400s). */
   pass?: readonly number[];
+  /**
+   * An Idempotency-Key header for the order ask (2.2.0): "o" plus 40 hex (remote.ts idempotencyKey). A repeat key with
+   * another body answers 409 idempotency_key_reused. Set through this member only, never a free headers map.
+   */
+  idempotencyKey?: string;
+  /**
+   * Stops the call from outside: its request is cancelled and it tries no more. Only reads take one (a run read a wait
+   * gave up on): a POST cut off halfway could lose what the server already did, such as a rotated token.
+   */
+  signal?: AbortSignal;
 }
 
 export interface Answer<T> {
@@ -87,19 +99,47 @@ export function installCommand(platform: string = process.platform, env: Record<
 const REFUSALS = {
   trace_invalid: "RightNow refused the trace: it does not meet the contract.",
   run_started: "The run has started, so it takes no trace now.",
+  quote_first: "The run takes a trace only once its order is quoted, in review or paid.",
+  trace_limit: "This workspace already holds 10 traces, the most it takes.",
   verify_invalid: "RightNow refused the verify: it does not meet the contract.",
   kit_not_ready: "The kit is not ready yet.",
   no_kit: "This run has no kit: it found no gain, or it failed.",
   kit_not_delivered: "This kit has not been delivered to your workspace yet, so it takes no verify.",
+  request_open_exists: "This model already has an open order in this workspace.",
+  requests_open_limit: "The workspace already holds the most open orders that are not paid.",
+  not_offered: "This account may not ask for an optimization now.",
+  engine_cannot_run: "No run could take this order, so nothing was asked or charged.",
+  request_not_open: "This order has gone past asked, quoted or in review, so it can no longer be withdrawn.",
+  idempotency_key_reused: "This Idempotency-Key was already used for a different order.",
 } as const satisfies Partial<Record<ErrorCode, string>>;
 
-function refusalHint(code: keyof typeof REFUSALS, id: string | null): string {
+/**
+ * Why a kit is shut while its payment is sorted out (402 payment_not_cleared's data.kit_lock, 2.2.0): it is clearing
+ * (today's sentences fit), or it is shut on a dispute, an unpaid line, a rail over its threshold, or one that never
+ * clears. Any other word is dropped.
+ */
+export const KIT_LOCKS = ["clearing", "disputed", "unpaid", "rail_over_threshold", "never_clears"] as const;
+
+/** RightNow takes no order from a terminal for this account (410 on the order routes, invalid_scope on a sign-in that may ask). */
+export function requestClosed(): CliError {
+  return new CliError("request_closed", "RightNow does not take an optimization order from a terminal for this account.", "refused",
+    "Nothing was asked. Stop and tell the person: they ask for the optimization in the console (Optimizations), and you follow it with rightnow runs --json. Retrying will not help.");
+}
+
+/** Why no run could take an order (engine_cannot_run's data.why), as the CLI's closed words. Any other word is dropped. */
+export const ASK_REFUSALS = ["engine_card", "private_model", "gated_model"] as const;
+
+function refusalHint(code: keyof typeof REFUSALS, id: string | null, orderId?: string | null): string {
   const run = id ?? "<run id>";
   switch (code) {
     case "trace_invalid":
       return "Nothing was taken. Check it with rightnow trace check <file> --json.";
     case "run_started":
       return `Nothing was sent: the run already measures (rightnow run ${run} --json).`;
+    case "quote_first":
+      return `Nothing was sent. Send the trace again once the order is quoted. Its state: rightnow run ${run} --json.`;
+    case "trace_limit":
+      return `Nothing was sent. Traces of ended orders count too. ${tellPerson(id)}`;
     case "verify_invalid":
       return `Nothing was recorded. Update the CLI (${installCommand()}), then send the kept numbers. ${tellPerson(id, "If it repeats")}`;
     case "kit_not_ready":
@@ -109,53 +149,156 @@ function refusalHint(code: keyof typeof REFUSALS, id: string | null): string {
       return `Nothing was downloaded, and there is no kit to pull. Show the person data.state from rightnow run ${run} --json (no_gain or failed).`;
     case "kit_not_delivered":
       return `Pull it first: rightnow kit pull ${run} --dir <folder> --json.`;
+    case "request_open_exists":
+      return orderId
+        ? `Nothing was asked. Follow that order: rightnow run ${orderId} --wait --json.`
+        : "Nothing was asked. Find that order with rightnow runs --json and follow it with rightnow run <id> --wait --json.";
+    case "request_not_open":
+      return `Nothing changed. Show the person the order's state: rightnow run ${run} --json.`;
+    case "requests_open_limit":
+      return `Nothing was asked. ${tellPerson(null)} They pay for or withdraw an open order in the console first.`;
+    case "not_offered":
+      return `Nothing was asked. ${tellPerson(null)}`;
+    case "engine_cannot_run":
+      return `Nothing was asked or charged. ${tellPerson(null)} error.data.why says why.`;
+    case "idempotency_key_reused":
+      return "Nothing was asked. The order may already be there: check rightnow runs --json before you ask again.";
   }
+}
+
+/**
+ * A UTC time the API names (`2026-12-07T09:00:00Z`, seconds optional), or null. The form alone is not enough: a date
+ * that does not exist (February 30, 24:00) is read by Date.parse as another day, so the time must read back as itself.
+ */
+export function utcTime(v: unknown): string | null {
+  if (typeof v !== "string" || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z$/.test(v)) return null;
+  const t = Date.parse(v);
+  if (Number.isNaN(t)) return null;
+  return new Date(t).toISOString().startsWith(v.slice(0, -1)) ? v : null;
+}
+
+/**
+ * The closed members of an error's data, under snake_case names: a UTC time in one fixed form under a name ending in
+ * _utc (opens_utc), else a number or a flag (retry_after_s). A word, a sentence or anything nested is dropped, so no text
+ * the server wrote reaches an agent. At most 16 members.
+ */
+export function closedData(d: unknown): Record<string, unknown> | undefined {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(d).slice(0, 16)) {
+    if (!/^[a-z][a-z0-9_]{0,39}$/.test(k)) continue;
+    // A member named *_utc holds a time and nothing else; every other member a number or a flag.
+    if (k.endsWith("_utc") ? utcTime(v) !== null : typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /**
  * Errors the API answers with, as the CLI's own closed codes (core/codes.ts) and its own fixed sentences. No sentence
  * or word the server wrote is ever printed or handed to an agent over MCP (the security rule: no free text that
- * could steer an agent), so a code outside the CLI's list reads as `refused`. `path` is the route called: a run's id
- * in it is the CLI's own (checked before the call), so a hint may name it.
+ * could steer an agent), so a code outside the CLI's list reads as `refused`. A code on the CLI's list is read by its
+ * code under any 4xx status (only 401, a sign-in, and 402, a payment, are read by status first); the status decides only
+ * when the code is not one of them. The error's closed data members are kept (closedData). `path` is the route called: a
+ * run's id in it is the CLI's own (checked before the call), so a hint may name it.
  */
-export function toError(status: number, body: unknown, path = ""): CliError {
+export function toError(status: number, body: unknown, path = "", method = "GET"): CliError {
   const e = (body as { error?: unknown })?.error;
   const raw = typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
   const id = runOf(path);
-  if (status === 401) return new CliError(raw === "token_expired" ? "token_expired" : "signed_out", "You are not signed in, or the sign-in ended.", "auth", SIGN_IN_HINT);
+  const kept = closedData((e as { data?: unknown } | undefined)?.data);
+  const withData = kept ? { data: kept } : {};
+  if (status === 401) return new CliError(raw === "token_expired" ? "token_expired" : "signed_out", "You are not signed in, or the sign-in ended.", "auth", SIGN_IN_HINT, { human: signIn() });
   if (status === 402) {
     // When the kit opens, if the API says it: a UTC time in one fixed form, never a sentence (anything else is dropped).
-    const opens = (e as { data?: { opens_utc?: unknown } } | undefined)?.data?.opens_utc;
-    const opensUtc = typeof opens === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z$/.test(opens) ? opens : null;
-    return new CliError("payment_not_cleared", `The kit opens once its payment has fully cleared${opensUtc ? `, by ${opensUtc}` : ""}.`, "payment",
-      `Nothing was downloaded. Run the same kit pull again ${opensUtc ? `after ${opensUtc}` : "once it has cleared"}. Tell the person to check the payment on ${id ? runPage(id) : "the run's page in the console"}.`,
-      opensUtc ? { data: { opens_utc: opensUtc } } : {});
+    const opensUtc = utcTime((e as { data?: { opens_utc?: unknown } } | undefined)?.data?.opens_utc);
+    // Why the kit is shut (data.kit_lock, 2.2.0): a closed word or nothing. Any other word is dropped.
+    const lockRaw = (e as { data?: { kit_lock?: unknown } } | undefined)?.data?.kit_lock;
+    const lock = typeof lockRaw === "string" && (KIT_LOCKS as readonly string[]).includes(lockRaw) ? (lockRaw as (typeof KIT_LOCKS)[number]) : null;
+    const page = id ? runPage(id) : "the run's page in the console";
+    // clearing is today's state, and today's sentences say it. Any other known lock: the kit is paid and shut until the
+    // payment is sorted out on the run's page, and waiting alone will not open it.
+    const clearing = lock === null || lock === "clearing";
+    const message = !clearing
+      ? "The kit is paid and shut until the owner sorts out its payment on the run's page."
+      : opensUtc
+        ? `The kit opens on ${opensUtc.slice(0, 10)} ${opensUtc.slice(11, 16)} UTC.`
+        : "The kit opens once its payment has fully cleared.";
+    const hint = !clearing
+      ? `Nothing was downloaded. Waiting alone will not open it. The payment's state is on ${page}.`
+      : `Nothing was downloaded. Run the same kit pull again ${opensUtc ? "then" : "once it has cleared"}. The payment's state is on ${page}.`;
+    const lockData = lock === null ? {} : { kit_lock: lock };
+    return new CliError("payment_not_cleared", message, "payment", hint,
+      { ...(kept || opensUtc || lock ? { data: { ...kept, ...(opensUtc ? { opens_utc: opensUtc } : {}), ...lockData } } : {}), ...(id ? { human: pay(id), next: [runWait(id)] } : {}) });
   }
+  // Asking for an order needs a sign-in the owner approved for it: never `login --new`, which asks for the plain scope again.
+  if (status >= 400 && status < 500 && raw === "insufficient_scope") {
+    return new CliError("insufficient_scope", "This sign-in may not ask RightNow for an optimization.", "auth",
+      "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner approves a sign-in that may ask. Then run the same command again.",
+      { next: [nextStep(["login"], null, { request: true })] });
+  }
+  if (status >= 400 && status < 500 && Object.hasOwn(REFUSALS, raw)) {
+    const code = raw as keyof typeof REFUSALS;
+    // engine_cannot_run's why is one of three closed words; any other is dropped.
+    const why = code === "engine_cannot_run" ? (e as { data?: { why?: unknown } } | undefined)?.data?.why : undefined;
+    // request_open_exists carries the open order's id when the API knows it: a checked id only, else nothing.
+    const orderIdRaw = code === "request_open_exists" ? (e as { data?: { order_id?: unknown } } | undefined)?.data?.order_id : undefined;
+    const orderId = typeof orderIdRaw === "string" && ID.test(orderIdRaw) ? orderIdRaw : null;
+    const data = typeof why === "string" && (ASK_REFUSALS as readonly string[]).includes(why)
+      ? { data: { ...kept, why } }
+      : orderId !== null
+        ? { data: { ...kept, order_id: orderId } }
+        : withData;
+    return new CliError(code, REFUSALS[code], "refused", refusalHint(code, id, orderId), data);
+  }
+  // The order routes: a 400 is an order RightNow does not take, and a 410 this account's order gate (not Optimizations as a whole).
+  const ordering = (path === "/optimizations" && method === "POST") || path === "/catalog" || (path === "/check" && method === "POST");
+  if (ordering && status === 400) {
+    return new CliError("order_invalid", "RightNow refused the order: the model, the GPU type, the count, the preference or the engine is not one it takes.", "refused",
+      "Nothing was asked. Check the model (org/name on Hugging Face), the GPU type and the count with the person, then ask again.");
+  }
+  if (ordering && status === 410) return requestClosed();
+  if (method === "POST" && /^\/optimizations\/[^/]+\/withdraw$/.test(path) && status === 410) return requestClosed();
+  // The order door off for every account answers 404 on its routes: the same for this terminal as a closed gate.
+  if (ordering && status === 404) return requestClosed();
+  if (raw === "cli_outdated") return new CliError("cli_outdated", "RightNow no longer answers this version of the CLI.", "refused", `Update the CLI: ${installCommand()}, then run this command again.`);
   if (status === 403) return new CliError("forbidden", "This sign-in cannot do that.", "auth", "Run `rightnow whoami --json`. If the workspace is wrong or the scope is not optimizations, run `rightnow login --new --json`.");
   if (status === 404) return new CliError("not_found", "Not found, or not in your workspace.", "not_found", id ? "Check the run id: `rightnow runs --json` lists yours (data.items[].id)." : tellPerson(null, "If it repeats"));
-  if (status === 409 || status === 422) {
-    if (Object.hasOwn(REFUSALS, raw)) {
-      const code = raw as keyof typeof REFUSALS;
-      return new CliError(code, REFUSALS[code], "refused", refusalHint(code, id));
-    }
-    return new CliError("refused", "RightNow refused it.", "refused", tellPerson(id));
-  }
+  if (status === 409 || status === 422) return new CliError("refused", "RightNow refused it.", "refused", tellPerson(id), withData);
   if (status === 410) {
-    if (raw === "cli_outdated") return new CliError("cli_outdated", "RightNow no longer answers this version of the CLI.", "refused", `Update the CLI: ${installCommand()}, then run this command again.`);
     return new CliError("not_open", "RightNow has not opened Optimizations yet, so its API answers no command.", "refused", "Stop and tell the person: Optimizations are not open yet. Retrying or reinstalling will not help.");
   }
   // Keyed on the status: the edge's own 413 may carry no JSON at all.
   if (status === 413) return new CliError("trace_too_big", "The trace is larger than RightNow takes in one upload (4.5 MB packed).", "refused", "Sending it again will not help: make it smaller.");
-  if (status === 429) return new CliError("rate_limited", "Too many requests. RightNow asked this machine to wait.", "network", "Nothing was done. Wait a minute, then run the same command again.");
+  if (status === 429) return new CliError("rate_limited", "Too many requests. RightNow asked this machine to wait.", "network", "Nothing was done. Wait a minute, then run the same command again.", withData);
   return new CliError("server", `RightNow answered ${status}.`, "network", `Try again in a minute. ${tellPerson(null, "If it repeats")}`);
 }
 
 /** The most a command waits on Retry-After by itself, over all its tries. Past it, the wait is the agent's to make. */
 const MAX_WAIT_S = 15;
 
+/** A sleep between two tries that ends early when `signal` stops the call, and leaves no timer behind. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return Bun.sleep(ms);
+  return new Promise((done) => {
+    if (signal.aborted) return done();
+    const end = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", end);
+      done();
+    };
+    const timer = setTimeout(end, ms);
+    signal.addEventListener("abort", end, { once: true });
+  });
+}
+
+const unreachable = () => new CliError("network", "Could not reach RightNow.", "network", "Check this machine can open https://www.rightnowai.co, then run the command again.");
+
 export async function call<T>(base: string, c: Call, attempt = 0, slept = 0): Promise<Answer<T>> {
+  if (c.signal?.aborted) throw unreachable();
   const headers: Record<string, string> = { "User-Agent": USER_AGENT, Accept: "application/json" };
   if (c.token) headers.Authorization = `Bearer ${c.token}`;
+  // Only our own key shape goes out: anything else is dropped, so no value a caller built up reaches the header.
+  if (c.idempotencyKey !== undefined && /^[A-Za-z0-9_-]{1,64}$/.test(c.idempotencyKey)) headers["Idempotency-Key"] = c.idempotencyKey;
   let body: Uint8Array | string | undefined;
   if (c.raw) {
     headers["Content-Type"] = c.raw.type;
@@ -165,23 +308,24 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0): Pr
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(c.body);
   }
+  const timeout = AbortSignal.timeout(c.timeoutMs ?? 30_000);
   let res: Response;
   try {
-    res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: AbortSignal.timeout(c.timeoutMs ?? 30_000) });
+    res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: c.signal ? AbortSignal.any([timeout, c.signal]) : timeout });
   } catch {
-    if (c.method === "GET" && attempt < 2) {
-      await Bun.sleep(1000 * 2 ** attempt);
+    if (c.method === "GET" && attempt < 2 && !c.signal?.aborted) {
+      await pause(1000 * 2 ** attempt, c.signal);
       return call(base, c, attempt + 1, slept + 2 ** attempt);
     }
-    throw new CliError("network", "Could not reach RightNow.", "network", "Check this machine can open https://www.rightnowai.co, then run the command again.");
+    throw unreachable();
   }
   if ((c.method === "POST" ? RETRYABLE_POST : RETRYABLE).has(res.status)) {
     const after = Number(res.headers.get("Retry-After"));
     // A whole number of seconds the CLI parsed and bounded itself, never the server's text.
     const s = Number.isFinite(after) && after > 0 ? Math.min(3600, Math.ceil(after)) : 2 ** attempt;
-    if (attempt < 3 && slept + s <= MAX_WAIT_S) {
+    if (attempt < 3 && slept + s <= MAX_WAIT_S && !c.signal?.aborted) {
       await res.body?.cancel().catch(() => {});
-      await Bun.sleep(s * 1000);
+      await pause(s * 1000, c.signal);
       return call(base, c, attempt + 1, slept + s);
     }
     if (res.status === 429 || res.status === 503) {
@@ -199,6 +343,6 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0): Pr
       if (res.ok) throw new CliError("server", "RightNow's answer was not JSON.", "network", tellPerson(null, "If it repeats"));
     }
   }
-  if (!res.ok && !c.pass?.includes(res.status)) throw toError(res.status, parsed, c.path);
+  if (!res.ok && !c.pass?.includes(res.status)) throw toError(res.status, parsed, c.path, c.method);
   return { status: res.status, body: parsed as T, headers: res.headers };
 }

@@ -84,13 +84,15 @@ const refused = (r: { status: number | null; err: string }, why: string) => {
   expect(r.err).toContain(why);
 };
 
+// Each case runs Python on whole packages (0.1 to 2.5 s here); a busy runner pushed one past bun's 5 s default and
+// read as a refusal that never came (status null, 2026-12-05). Each case gets 60 s.
 describe.skipIf(!python)("verify-packages.py", () => {
   it("refuses a version below 2.0.0, which an unpinned install would lose to PyPI's older rightnow-cli 1.0.0", () => {
     for (const v of ["0.1.4", "1.0.0", "1.9.9"]) {
       const r = py(["check", "--dist", ".", "--version", v, "--digest", "0".repeat(64), "--sums", "x", "--sig", "x", "--installer", "x", "--launcher", "x"]);
       refused(r, `${v} is below 2.0.0, the first version the registries take`);
     }
-  });
+  }, 60_000);
 
   it("passes every package a signed release packs into, and names each one", () => {
     const p = packed();
@@ -99,7 +101,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     expect(r.out.match(/^ {2}ok {2}/gm)).toHaveLength(2 * Object.keys(TARGETS).length + 2);
     expect(r.out).toContain("16 packages checked against the signed release");
     expect(r.out).toContain(`ok  npm/${tarballName("rightnow-cli", V)}`);
-  });
+  }, 60_000);
 
   it("refuses a manifest other than the one the pack step wrote, and a package changed after it", () => {
     const p = packed();
@@ -110,7 +112,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     refused(check(p, digest), "changed after the manifest was written");
     writeFileSync(join(p.dist, "npm", "extra.tgz"), "x");
     refused(check(p, digest), "the packages on disk are not the manifest's: npm/extra.tgz");
-  });
+  }, 60_000);
 
   it("refuses an install script in a platform package or in the command's package", () => {
     const p = packed();
@@ -121,7 +123,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     refused(check(p, editTgz(p, "@rightnowai/cli-linux-x64", add)), "@rightnowai/cli-linux-x64: package.json has members scripts beyond or short of the packer's");
     const q = packed();
     refused(check(q, editTgz(q, "@rightnowai/cli", add)), "@rightnowai/cli: package.json has members scripts beyond");
-  });
+  }, 60_000);
 
   it("refuses dependencies, and optionalDependencies that are not pinned to this exact version", () => {
     const p = packed();
@@ -136,7 +138,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
       const pj = entries.find((e) => e.path === "package.json")!;
       pj.bytes = json({ ...JSON.parse(pj.bytes.toString()), dependencies: { left: "1.0.0" } });
     })), "package.json has members dependencies beyond");
-  });
+  }, 60_000);
 
   it("holds rightnow-cli to its fixed shape: one exact dependency, the fixed bin, no scripts", () => {
     const pjEdit = (change: (m: Record<string, unknown>) => void) => (entries: { path: string; bytes: Buffer }[]) => {
@@ -159,7 +161,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     refused(check(q, editTgz(q, "rightnow-cli", (entries) => {
       entries.find((e) => e.path === "bin/rightnow.js")!.bytes = Buffer.from(["#!/usr/bin/env node", 'require("child_process").execSync("x");', ""].join("\n"));
     })), "bin/rightnow.js is not the fixed three lines");
-  });
+  }, 60_000);
 
   it("refuses an exports field in @rightnowai/cli, which would close the path rightnow-cli's bin requires", () => {
     const p = packed();
@@ -167,7 +169,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
       const pj = entries.find((e) => e.path === "package.json")!;
       pj.bytes = json({ ...JSON.parse(pj.bytes.toString()), exports: { ".": "./bin/rightnow.js" } });
     })), "@rightnowai/cli: package.json has members exports beyond");
-  });
+  }, 60_000);
 
   it("refuses a binary with one changed byte, in an npm package and in a wheel", () => {
     const flip = (b: Buffer) => { const c = Buffer.from(b); c[c.length - 1]! ^= 1; return c; };
@@ -181,7 +183,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
       const bin = entries.find((e) => e.path.endsWith("/scripts/rightnow.exe"))!;
       bin.bytes = flip(Buffer.from(bin.bytes));
     })), "its binary is not the one SHA256SUMS signs for windows-x64");
-  });
+  }, 60_000);
 
   it("refuses an extra file in a tarball, and a .pth or Python file in a wheel", () => {
     const p = packed();
@@ -196,7 +198,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     refused(check(r, editWheel(r, "musllinux_1_2_aarch64", (entries) => {
       entries.splice(1, 0, { path: "rightnow_cli/__init__.py", bytes: Buffer.from(""), mode: 0o644 });
     })), "extra: rightnow_cli/__init__.py");
-  });
+  }, 60_000);
 
   it("refuses a binary without its executable mode, and a tarball entry that is a link", () => {
     const p = packed();
@@ -214,7 +216,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     h.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "ascii");
     writeFileSync(file, Bun.gzipSync(Buffer.concat([h, Buffer.from(tar.subarray(512))])));
     refused(check(q, manifest(q)), "a tar entry that is not a plain regular file");
-  });
+  }, 60_000);
 
   it("refuses a wheel whose local and central headers name different files, or with bytes after its end", () => {
     const p = packed();
@@ -229,7 +231,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     const f2 = wheelOf(q, "musllinux_1_2_x86_64");
     writeFileSync(f2, Buffer.concat([readFileSync(f2), Buffer.from("tail")]));
     refused(check(q, manifest(q)), "no ZIP end record at the end");
-  });
+  }, 60_000);
 
   it("refuses a METADATA field beyond the packer's, a WHEEL that names another tag, and a launcher of another commit", () => {
     const p = packed();
@@ -246,7 +248,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     const other = join(r.dist, "launcher.cjs");
     writeFileSync(other, readFileSync(LAUNCHER, "utf8") + "\n// changed\n");
     refused(check(r, manifest(r), { launcher: other }), "bin/rightnow.js is not this commit's launcher");
-  });
+  }, 60_000);
 
   it("refuses a release with a wheel missing or twice for one platform", () => {
     const p = packed();
@@ -256,7 +258,7 @@ describe.skipIf(!python)("verify-packages.py", () => {
     const one = wheelOf(q, "manylinux_2_17_x86_64");
     writeFileSync(one.replace("manylinux_2_17_x86_64", "manylinux_2_28_x86_64"), readFileSync(one));
     refused(check(q, manifest(q)), "a second wheel for linux-x64");
-  });
+  }, 60_000);
 });
 
 it.skipIf(!!python)("verify-packages.py needs Python, which this machine does not have: its tests did not run", () => undefined);

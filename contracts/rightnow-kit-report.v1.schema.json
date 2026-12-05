@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rightnowai.co/contracts/rightnow-kit-report.v1.schema.json",
+  "title": "rightnow-kit-report.v1",
+  "description": "What `rightnow kit pull` (and `rightnow update`, which pulls) sends when it refuses a delivered kit, and what `rightnow kit verify --post` (and `rightnow update --post`) sends when the kit's verify program crashed (it exited with an error or ran past its time limit): one closed code and nothing else. No path, file name, message, log line, exit number, hostname or environment value. POST /optimizations/{id}/kit/report, at most 256 bytes. The CLI sends it once, and once more only on a network error or a 5xx, within 3 s, and never changes its own refusal for it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["code"],
+  "properties": {
+    "code": { "type": "string", "enum": ["kit_signature_bad", "kit_key_unknown", "kit_manifest_invalid", "kit_archive_invalid", "kit_verify_failed"] }
+  }
+}

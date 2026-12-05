@@ -268,11 +268,14 @@ itPosix("the last lines are full-path commands with doctor before login, and onl
 	const linux = runInstall(shippedScript, f);
 	expect(linux.status, output(linux)).toBe(0);
 	const text = output(linux);
-	const doctor = commandLine(text, "doctor --json");
-	const login = commandLine(text, "login --json");
+	const doctor = commandLine(text, "doctor");
+	const login = commandLine(text, "login");
 	expect(doctor.index, text).toBeGreaterThan(-1);
 	expect(login.index, text).toBeGreaterThan(doctor.index);
 	expect(doctor.file).toBe(login.file);
+	// A person reads these lines: no --json on them. The MCP entry follows them.
+	expect(text).not.toMatch(/' (?:doctor|login) --json$/mu);
+	expect(text.indexOf('{"mcpServers"')).toBeGreaterThan(login.index);
 	expect(doctor.file.endsWith("/installed/rightnow")).toBe(true);
 	expect(readFileSync(doctor.file, "utf8")).toBe(f.bytes);
 	expect(text).not.toContain("cannot run kit steps");
@@ -284,8 +287,32 @@ itPosix("the last lines are full-path commands with doctor before login, and onl
 		const other = runInstall(shippedScript, g, ["--target", target!]);
 		expect(other.status, output(other)).toBe(0);
 		expect(output(other)).toContain("This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.");
-		expect(commandLine(output(other), "doctor --json").index).toBeGreaterThan(-1);
+		expect(commandLine(output(other), "doctor").index).toBeGreaterThan(-1);
 	}
+});
+
+// A coding agent runs the binary as an MCP server: the report prints the entry for its settings, with the binary's
+// absolute path as JSON, and one line when the folder is not on PATH (the entry works anyway).
+itPosix("it ends with the MCP entry for a coding agent, naming the installed binary by its full path, as JSON that parses", () => {
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	const run = runInstall(shippedScript, f);
+	expect(run.status, output(run)).toBe(0);
+	const text = output(run);
+	const doctor = new RegExp(`^ {2}'([^']+)' doctor$`, "mu").exec(text);
+	expect(doctor, text).not.toBeNull();
+	const entries = text.split("\n").filter((line) => line.startsWith('  {"mcpServers"'));
+	expect(entries.length, text).toBe(1);
+	const parsed = JSON.parse(entries[0]!);
+	expect(parsed).toEqual({ mcpServers: { rightnow: { command: doctor![1], args: ["mcp"] } } });
+	expect(text.indexOf(entries[0]!)).toBeGreaterThan(doctor!.index);
+	const folder = path.posix.dirname(doctor![1]!);
+	expect(text).toContain(`${folder} is not on your PATH: the entry names the full path, so it works anyway.`);
+	// Installed again with the folder on PATH, the entry stays and the line goes.
+	const onPath = runInstall(shippedScript, f, [], { PATH: `${folder}:${process.env.PATH ?? ""}` });
+	expect(onPath.status, output(onPath)).toBe(0);
+	expect(output(onPath)).toContain(entries[0]!);
+	expect(output(onPath)).not.toContain("the entry names the full path, so it works anyway.");
 });
 
 describe("the release floor", () => {

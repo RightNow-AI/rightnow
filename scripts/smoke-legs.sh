@@ -62,6 +62,10 @@ installer)
   else curl -fsSL "$SITE" | sh -s -- --version "$V" --install-dir "$T/bin"; fi | tee "$T/install.log"
   grep -q "Signature verified" "$T/install.log" || fail "the installer did not verify the signature"
   grep -q "Downloading rightnow-$PLATFORM$EXE" "$T/install.log" || fail "the installer did not pick rightnow-$PLATFORM$EXE"
+  # This commit's installer ends with the MCP entry, naming the binary by its full path (the website's copy may be older).
+  if [ "$FROM" = packed ]; then
+    grep -F '  {"mcpServers":{"rightnow":{"command":"' "$T/install.log" | grep -qF "rightnow$EXE\",\"args\":[\"mcp\"]}}}" || fail "the installer did not print the MCP entry"
+  fi
   runs "$T/bin/rightnow$EXE"
   "$T/bin/rightnow$EXE" doctor --json >"$T/doctor.json" 2>&1 || true
   head -c 400 "$T/doctor.json"

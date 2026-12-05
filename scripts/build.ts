@@ -1,7 +1,7 @@
 /**
  * Standalone binaries: no Node, Python or Bun needed on the customer's box. Writes, in dist/, rightnow-<target> for each
- * target, THIRD-PARTY-NOTICES.txt (the Bun runtime the binaries carry: scripts/BUN-RUNTIME-NOTICES.txt) and SHA256SUMS
- * over all of them, the layout scripts/install.sh reads. Signing SHA256SUMS (Ed25519, key held in
+ * target, THIRD-PARTY-NOTICES.txt (the Bun runtime the binaries carry: scripts/BUN-RUNTIME-NOTICES.txt), agent-guide.md
+ * (the agent guide the binaries carry, byte for byte) and SHA256SUMS over all of them, the layout scripts/install.sh reads. Signing SHA256SUMS (Ed25519, key held in
  * RightNow's secrets vault) is the release step's, not this script's; nothing here reads a key.
  *
  *   bun run scripts/build.ts                  every target
@@ -11,7 +11,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
-import { binaryName, COMPILE_FLAGS, TARGETS } from "./targets.ts";
+import { GUIDE } from "../src/agent/text.ts";
+import { binaryName, COMPILE_FLAGS, GUIDE_FILE, TARGETS } from "./targets.ts";
 
 const root = join(import.meta.dir, "..");
 const dist = join(root, "dist");
@@ -41,5 +42,7 @@ for (const n of names) {
 const notices = "THIRD-PARTY-NOTICES.txt";
 writeFileSync(join(dist, notices), `rightnow ${VERSION}: third-party notices\n\nThe rightnow binary has no runtime dependencies of its own. It is compiled with Bun ${Bun.version}, and it carries the Bun\nruntime, which is under the licenses below.\n\n${bunNotices}`);
 sums.push(`${sha(join(dist, notices))}  ${notices}`);
+writeFileSync(join(dist, GUIDE_FILE), GUIDE);
+sums.push(`${sha(join(dist, GUIDE_FILE))}  ${GUIDE_FILE}`);
 writeFileSync(join(dist, "SHA256SUMS"), sums.join("\n") + "\n");
-console.log(`rightnow ${VERSION}: ${names.length} binaries, ${notices} and SHA256SUMS in dist/`);
+console.log(`rightnow ${VERSION}: ${names.length} binaries, ${notices}, ${GUIDE_FILE} and SHA256SUMS in dist/`);

@@ -4,11 +4,15 @@ import { bool, num, only, req, str, type Parsed } from "./core/args.ts";
 import { CliError, usage } from "./core/errors.ts";
 import { event, fmt, nextLine, table, type Io, type Next, type Result } from "./core/output.ts";
 import { VERSION } from "./core/version.ts";
+import { GUIDE, GUIDE_URL, START_PROMPT } from "./agent/text.ts";
+import { checkGuide, GUIDE_SHA256 } from "./agent/check.ts";
 import { doctor } from "./machine/doctor.ts";
+import { isModelId } from "./machine/hf.ts";
+import { readyFor, readyText } from "./machine/ready.ts";
 import { importText } from "./trace/import.ts";
 import { readWindow, synthesize } from "./trace/metrics.ts";
 import { pathArg, positional, readTraceFile, traceNext } from "./core/files.ts";
-import { REMOTE_COMMANDS } from "./remote.ts";
+import { REMOTE_COMMANDS, uploadSize, uploadSizeText } from "./remote.ts";
 import { RECORD_COMMAND } from "./trace/record.ts";
 import { KIT_COMMANDS } from "./kit/run.ts";
 import { UPDATE_COMMAND } from "./kit/update.ts";
@@ -27,6 +31,10 @@ export interface Param {
   required?: boolean;
   /** The first command word after the command's own words, instead of a --flag. */
   positional?: boolean;
+  /** Its name in an MCP tool call, when that is not the flag's own name (mcp.ts argName). */
+  tool?: string;
+  /** false: a terminal flag only, never an MCP tool argument (kit serve --run: a tool call that never returns would hang the agent). */
+  mcp?: false;
 }
 
 export interface Command {
@@ -38,6 +46,10 @@ export interface Command {
   readOnly: boolean;
   /** MCP: a tool that installs, starts or stops something on the machine; the host must ask the person first. */
   changesMachine?: boolean;
+  /** MCP: a tool that asks RightNow for something on the person's behalf (an order), beyond reading what is theirs. */
+  sendsOut?: boolean;
+  /** MCP: a tool that ends something on RightNow's side for good (an order withdrawn); the host must ask the person first. */
+  ends?: boolean;
   run(p: Parsed, io: Io): Promise<Result>;
 }
 
@@ -61,9 +73,13 @@ function serialize(t: Trace): string {
   return `${top},\n  "rows": [\n${lines.join(",\n")}\n  ]\n}\n`;
 }
 
-/** What to run after a trace is written, in a person's words. */
-function traceNextText(where: string): { next: Next[]; text: string } {
+/**
+ * What to run after a trace is written, in a person's words. A trace that will not fit one upload names no upload
+ * step: that upload is refused for certain, and the way on is the shorter import its size text names.
+ */
+function traceNextText(where: string, fits = true): { next: Next[]; text: string } {
   const next = traceNext(where);
+  if (!fits) return { next: [next[0]!], text: `\n\nCheck what it holds: ${nextLine(next[0]!)}` };
   return { next, text: `\n\nCheck what would be sent: ${nextLine(next[0]!)}\nThen send it to a run that has not started: ${nextLine(next[1]!)}` };
 }
 
@@ -96,14 +112,53 @@ export const COMMANDS: Command[] = [
   },
   {
     words: ["doctor"],
-    summary: "Read this machine: GPU, driver, which GPUs are in use (free_gpus), engine, systemd, disk, user. Sends nothing.",
-    params: [],
+    summary: "Read this machine: GPU, driver, which GPUs are in use (free_gpus), engine, systemd, disk, user. Sends nothing. Each check in data.checks reads pass, warn or fail in result: fail stops a kit on this machine, warn is worth a look. With --for <org/name>, it also says whether this machine is ready for that model: data.for.verdict is ready or fix_first, and data.for.fix_first names the one thing to fix first.",
+    params: [
+      {
+        name: "for",
+        type: "string",
+        description: "A Hugging Face model id (org/name). Reads, on this machine only: its weights in the Hugging Face cache (HF_HUB_CACHE, else HF_HOME/hub, else ~/.cache/huggingface/hub), config.json and the safetensors files, the free disk (at least 50 GB on the cache's disk and the home folder's), the GPUs and how many are free, and the engine. Nothing goes over the network.",
+      },
+    ],
     readOnly: true,
     async run(p) {
-      only(p, []);
+      only(p, ["for"]);
+      const model = str(p, "for");
+      // The id names a folder in the cache, so it is checked strictly first, and never echoed when it is refused.
+      if (model !== undefined && !isModelId(model)) throw usage("--for takes a Hugging Face model id like org/name.", "Give it as the model page names it, for example: rightnow doctor --for Qwen/Qwen3-8B");
       const r = doctor();
-      const text = ["This machine (nothing was sent)", "", table(["check", "state", "value", "why"], r.checks.map((c) => [c.id, c.state, c.value === null ? null : String(c.value), c.why]))].join("\n");
-      return { command: "doctor", data: r, text };
+      const count = (g: string) => r.checks.filter((c) => c.result === g).length;
+      const head = [
+        "This machine (nothing was sent)",
+        "",
+        table(["check", "result", "value", "why"], r.checks.map((c) => [c.id, c.result, c.value === null ? null : String(c.value), c.why])),
+        "",
+        `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail.${count("fail") ? " A fail stops a kit on this machine." : ""}`,
+      ].join("\n");
+      if (model === undefined) return { command: "doctor", data: r, text: head };
+      const ready = readyFor(model, r);
+      return { command: "doctor", data: { ...r, for: ready }, text: `${head}\n\n${readyText(ready)}` };
+    },
+  },
+  {
+    words: ["guide"],
+    summary: "The guide for a coding agent (its steps, install lines and report) and the prompt a person pastes into one. Sends nothing. With --check, it reads the guide at guide_url and says whether it is this release's, byte for byte.",
+    params: [
+      {
+        name: "check",
+        type: "boolean",
+        description: "Read the guide RightNow's site serves at guide_url and compare its sha256 with this release's guide (data.release_sha256, the hash the signed SHA256SUMS lists for agent-guide.md). Ends with error.code guide_differs when they differ. Reads one page, sends nothing about this machine.",
+      },
+    ],
+    booleans: ["check"],
+    readOnly: true,
+    async run(p, io) {
+      only(p, ["check"]);
+      if (bool(p, "check")) {
+        const c = await checkGuide(process.env, io.signal);
+        return { command: "guide", data: c, text: `The guide at ${c.guide_url} is this release's guide (sha256 ${c.release_sha256}).` };
+      }
+      return { command: "guide", data: { guide: GUIDE, prompt: START_PROMPT, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256 }, text: GUIDE.trimEnd() };
     },
   },
   {
@@ -133,9 +188,11 @@ export const COMMANDS: Command[] = [
       const out = pathArg(req(p, "out", "where to write the trace"));
       const { trace, skipped } = importText(readFileSync(file, "utf8"), { format, counts, engine });
       const where = writeOut(out, serialize(trace), bool(p, "force"));
-      const after = traceNextText(where);
-      const text = traceText(trace, where) + (skipped > 0 ? `\n  ${fmt(skipped)} lines had no time or token counts and were left out.` : "") + after.text;
-      return { command: "trace import", data: { file: where, skipped, summary: summarize(trace) }, text, next: after.next };
+      // Said up front, never refused: a shorter window of the same log makes a trace that fits.
+      const upload = uploadSize(trace);
+      const after = traceNextText(where, !upload.too_big);
+      const text = traceText(trace, where) + (skipped > 0 ? `\n  ${fmt(skipped)} lines had no time or token counts and were left out.` : "") + uploadSizeText(upload) + after.text;
+      return { command: "trace import", data: { file: where, skipped, summary: summarize(trace), upload }, text, next: after.next };
     },
   },
   {
@@ -170,13 +227,14 @@ export const COMMANDS: Command[] = [
   RECORD_COMMAND,
   {
     words: ["trace", "check"],
-    summary: "Check a trace file against the contract (rightnow-trace.v1).",
+    summary: "Check a trace file against the contract (rightnow-trace.v1), and whether it fits one upload (data.upload).",
     params: [{ name: "file", type: "string", positional: true, required: true, description: "The trace file." }],
     readOnly: true,
     async run(p) {
       only(p, []);
       const t = readTraceFile(positional(p, 2, "trace file"));
-      return { command: "trace check", data: { valid: true, summary: summarize(t) }, text: "The trace meets the contract.\n" + traceText(t, null) };
+      const upload = uploadSize(t);
+      return { command: "trace check", data: { valid: true, summary: summarize(t), upload }, text: "The trace meets the contract.\n" + traceText(t, null) + uploadSizeText(upload) };
     },
   },
   {
@@ -223,6 +281,7 @@ export function find(words: readonly string[]): { cmd: Command; used: number } |
 const EXAMPLES: Readonly<Record<string, string>> = {
   version: "rightnow version --json",
   doctor: "rightnow doctor --json",
+  guide: "rightnow guide --json",
   "trace import": "rightnow trace import requests.jsonl --out trace.json",
   "trace metrics": "rightnow trace metrics --url http://127.0.0.1:8000/metrics --seconds 600 --out trace.json",
   "trace record": "rightnow trace record --upstream http://127.0.0.1:8000 --listen 127.0.0.1:8001 --seconds 3600 --out trace.json",
@@ -231,8 +290,12 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   login: "rightnow login",
   logout: "rightnow logout",
   whoami: "rightnow whoami --json",
+  catalog: "rightnow catalog --json",
+  check: "rightnow check Qwen/Qwen3-8B --gpu b200 --count 1 --json",
+  optimize: "rightnow optimize Qwen/Qwen3-8B --gpu b200 --count 1 --json",
+  withdraw: "rightnow withdraw <run id> --json",
   runs: "rightnow runs --json",
-  run: "rightnow run <run id> --json",
+  run: "rightnow run <run id> --wait --json",
   "trace upload": "rightnow trace upload trace.json --run <run id> --dry-run",
   "kit pull": "rightnow kit pull <run id> --dir /srv/kits --json",
   "kit check": "rightnow kit check /srv/kits/kit-<kit id> --json",
@@ -245,6 +308,18 @@ const EXAMPLES: Readonly<Record<string, string>> = {
 
 export function exampleOf(cmd: Command): string | null {
   return EXAMPLES[cmd.words.join(" ")] ?? null;
+}
+
+/**
+ * A usage error with no hint of its own (a missing or extra argument) names this command's own line, never the generic
+ * "rightnow <command> --help": `Like this: rightnow run <run id> --wait. All its flags: rightnow run --help.`
+ */
+export function withUsage(e: CliError, cmd: Command): CliError {
+  if (e.code !== "usage" || e.hint) return e;
+  const words = `rightnow ${cmd.words.join(" ")}`;
+  const example = exampleOf(cmd);
+  const hint = `${example ? `Like this: ${example}. ` : ""}All its flags: ${words} --help.`;
+  return new CliError(e.code, e.message, e.exit, hint, { next: e.next, data: e.data, human: e.human });
 }
 
 /** The commands under a first word that is not a command itself (`kit`, `trace`). */
@@ -262,7 +337,14 @@ export function helpEntry(c: Command) {
   };
 }
 
-const MCP_SUMMARY = "Serve these commands as tools to a coding agent over MCP (stdio).";
+export const MCP_SUMMARY = "Serve these commands as tools to a coding agent over MCP (stdio).";
+/** `rightnow mcp --config`, in help and the catalog. */
+export const MCP_CONFIG = "Print the MCP entry for an agent's host, with this binary's full path, then exit. Starts no server.";
+
+/** The help's first group: what a person runs first on a machine. */
+const HELP_START = ["doctor", "login", "whoami"];
+/** The help's second group: a kit from its run to serving, in the order a person takes it. */
+const HELP_KIT = ["runs", "run", "kit pull", "kit check", "kit warm", "kit verify", "kit serve", "kit rollback"];
 
 /** Help as a result: the text for a person, the commands as JSON under --json. */
 export function helpResult(cmds: readonly Command[], text: string): Result {
@@ -271,12 +353,22 @@ export function helpResult(cmds: readonly Command[], text: string): Result {
 
 export function helpText(): string {
   const width = Math.max(...COMMANDS.map((c) => c.words.join(" ").length));
+  const line = (name: string, summary: string) => `  ${name.padEnd(width)}  ${summary}`;
+  const byName = new Map(COMMANDS.map((c) => [c.words.join(" "), c] as const));
+  const pick = (names: readonly string[]) => names.flatMap((n) => (byName.has(n) ? [line(n, byName.get(n)!.summary)] : []));
+  const named = new Set([...HELP_START, ...HELP_KIT]);
   return [
     `rightnow ${VERSION}: trace your traffic, then pull, serve and verify an optimization kit on your own GPUs.`,
     "",
-    "Commands:",
-    ...COMMANDS.map((c) => `  ${c.words.join(" ").padEnd(width)}  ${c.summary}`),
-    `  ${"mcp".padEnd(width)}  ${MCP_SUMMARY}`,
+    "Start here:",
+    ...pick(HELP_START),
+    "",
+    "Your kit, in order:",
+    ...pick(HELP_KIT),
+    "",
+    "Optional:",
+    ...COMMANDS.filter((c) => !named.has(c.words.join(" "))).map((c) => line(c.words.join(" "), c.summary)),
+    line("mcp", MCP_SUMMARY),
     "",
     "Add --json to any command for one JSON document on stdout.",
     "Help on one command: rightnow <command> --help",

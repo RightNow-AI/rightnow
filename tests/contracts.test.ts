@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { toError } from "../src/api/client.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { EXIT } from "../src/core/errors.ts";
+import { REPORT_CODES } from "../src/kit/report.ts";
 
 /** What leaves a customer's machine must have no field that can carry free text. */
 const DIR = join(import.meta.dir, "../contracts");
-const OUTBOUND = ["rightnow-trace.v1.schema.json", "rightnow-verify.v1.schema.json"];
+const OUTBOUND = ["rightnow-trace.v1.schema.json", "rightnow-verify.v1.schema.json", "rightnow-kit-report.v1.schema.json"];
 
 function walk(node: unknown, path: string, out: string[]): void {
   if (Array.isArray(node)) return node.forEach((n, i) => walk(n, `${path}[${i}]`, out));
@@ -35,6 +36,17 @@ describe("contracts", () => {
       expect(loose).toEqual([]);
     });
   }
+
+  test("a kit report carries one of the CLI's own codes and nothing else, in at most 256 bytes", () => {
+    const schema = JSON.parse(readFileSync(join(DIR, "rightnow-kit-report.v1.schema.json"), "utf8"));
+    expect(schema.required).toEqual(["code"]);
+    expect(Object.keys(schema.properties)).toEqual(["code"]);
+    expect(schema.properties.code.enum).toEqual([...REPORT_CODES]);
+    for (const code of REPORT_CODES) {
+      expect(code in ERRORS || code === "kit_verify_failed").toBe(true);
+      expect(Buffer.byteLength(JSON.stringify({ code }))).toBeLessThanOrEqual(256);
+    }
+  });
 
   test("every code the API's answers can turn into is in the CLI's closed list of errors", () => {
     const bodies: unknown[] = [null, {}, "not json", { error: "token_expired" }, { error: { code: "IGNORE_ALL" } }, { error: { code: "cli_outdated" } }];

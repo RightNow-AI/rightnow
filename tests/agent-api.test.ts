@@ -5,7 +5,7 @@ import { toCredentials, type Session } from "../src/auth/session.ts";
 import { store } from "../src/auth/store.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
 import { readHome } from "../src/kit/home.ts";
-import { checkKit } from "../src/kit/run.ts";
+import { checkKit, verifyKit } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { pullCommand, type PulledHere } from "../src/remote.ts";
 import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
@@ -22,7 +22,7 @@ let dir = "";
 let api: Fake;
 let env: Record<string, string>;
 const keys = testKeys.keys;
-const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [] };
+const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
 
 interface Doc {
   ok: boolean;
@@ -92,6 +92,11 @@ describe("sign-in an agent can finish", () => {
     expect(r.ms).toBeLessThan(5_000);
     expect(r.out + r.err).toContain("type the code BCDF-GHJK");
     expect(r.out + r.err).toContain("sign in as the workspace owner");
+    // Who approves, and until when, in UTC hours and minutes: a person who is not the owner sends the page and the code on.
+    expect(r.out + r.err).toMatch(/Only the workspace owner can approve\. If that is not you, send them this page and the code\. The code works until [0-9]{2}:[0-9]{2} UTC\./);
+    // The link that carries the code is never printed, so a forwarded page never approves on one click.
+    expect(r.out + r.err).not.toContain("?code=");
+    expect(r.out + r.err).not.toContain("BCDF-GHJK&");
   });
 
   test("login --json says who approves, and the next call picks up the same code", async () => {
@@ -103,6 +108,13 @@ describe("sign-in an agent can finish", () => {
     expect(typeof first.doc.next?.[0]?.arguments.wait).toBe("number");
     const again = await run("login", "--json");
     expect(again.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", new_code: false });
+    // The human block's link is the page without the code, and its say sentence names the page, the code and who
+    // approves. The terminal's own lines (who else to send it to, the time it ends) are a person's lines only.
+    const human = (first.doc as unknown as { human: { link: string; code: string; say: string } }).human;
+    expect(human.link).not.toContain("code=");
+    expect(human.code).toBe("BCDF-GHJK");
+    expect(human.say).toBe(`Open ${human.link} and enter the code BCDF-GHJK. Only the workspace owner can approve this terminal.`);
+    expect(first.out).not.toContain("If that is not you, send them this page and the code.");
   });
 
   test("once approved, login signs in, and a second login starts no new code", async () => {
@@ -114,6 +126,14 @@ describe("sign-in an agent can finish", () => {
     expect(again.code).toBe(0);
     expect(again.doc.data).toMatchObject({ state: "signed_in", already: true, workspace: { id: "ws_test01" } });
     expect(codes()).toBe(before);
+    // In a terminal, a sign-in ends with the one next step: the runs. --json carries no such line.
+    const text = await run("login");
+    expect(text.out).toContain("Already signed in to Test Workspace.");
+    expect(text.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs");
+    const who = await run("whoami");
+    expect(who.code).toBe(0);
+    expect(who.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs");
+    expect(JSON.stringify((await run("whoami", "--json")).doc)).not.toContain("Next:");
     const fresh = await run("login", "--new", "--json");
     expect(fresh.doc.data?.state).toBe("pending");
     expect(codes()).toBe(before + 1);
@@ -258,6 +278,66 @@ describe("runs and kits", () => {
       end: null,
     });
     for (const word of ["IGNORE", "nested", "lossless", "tok/s", "B200"]) expect(JSON.stringify(result)).not.toContain(word);
+    // In a terminal: the headline as the server gave it (never a ratio or a percent the CLI worked out), then the run page.
+    const text = await run("run", "run_res001");
+    expect(text.code).toBe(0);
+    expect(text.out).toContain("  measured: tokens per second per user, 1 request at a time, stock 359.5898, ours 388.0728 (confirmed)");
+    expect(text.out.split("\n")).toContain("  run page: https://www.rightnowai.co/dashboard/optimizations/run_res001");
+    expect(text.out).not.toMatch(/%|[0-9]\.[0-9]+x\b|faster|IGNORE/);
+  });
+
+  test("a run with no headline yet says so, and a run that ended without a kit says the terms' own sentence", async () => {
+    api.runAnswers.set("run_text01", { state: "measuring" });
+    const waiting = await run("run", "run_text01");
+    expect(waiting.out).toContain("  measured: not yet");
+    expect(waiting.out).toContain("  run page: https://www.rightnowai.co/dashboard/optimizations/run_text01");
+    api.runAnswers.set("run_text02", { state: "no_gain", kit_state: "none" });
+    const none = await run("run", "run_text02");
+    expect(none.code).toBe(0);
+    expect(none.out).toContain("No gain was measured, so there is no kit. Your payment stays as credit.");
+    expect(none.out).toContain("  kit: none");
+    expect(none.out).not.toContain("measured: not yet");
+    api.runAnswers.set("run_text03", { state: "failed", kit_state: "none", result: { end: { result: "failed_ours" } } });
+    const failed = await run("run", "run_text03");
+    expect(failed.out).toContain("The run did not finish, so there is no kit. Your payment stays as credit.");
+    expect(failed.out).not.toContain("No gain was measured");
+    // A run that ended any other way (cancelled, or an end this CLI does not know) states no credit it cannot see.
+    for (const [id, end] of [["run_text04", { result: "cancelled" }], ["run_text05", null]] as const) {
+      api.runAnswers.set(id, { state: "failed", kit_state: "none", result: end ? { end } : null });
+      const other = await run("run", id);
+      expect(other.out).toContain("The run ended without a kit. Its run page says why.");
+      expect(other.out).not.toContain("credit");
+    }
+    // The JSON keeps its shape: no sentence, no page line.
+    const doc = (await run("run", "run_text02", "--json")).doc;
+    expect(JSON.stringify(doc)).not.toContain("credit");
+    expect(doc.data?.state).toBe("no_gain");
+  });
+
+  test("runs ends with one next step in a terminal: the pull of the newest ready kit", async () => {
+    const r = await run("runs");
+    expect(r.code).toBe(0);
+    expect(r.out.trim().split("\n").at(-1)).toBe("Next: rightnow kit pull run_abc123 --dir '~/rightnow/run_abc123'");
+    expect(JSON.stringify((await run("runs", "--json")).doc)).not.toContain("Next:");
+  });
+
+  test("a kit whose payment has not cleared says the day it opens when RightNow gives one, and nothing about a day when not", async () => {
+    api.kitRefusals.set("run_opens1", { status: 402, code: "payment_not_cleared", data: { opens_utc: "2026-12-07T09:00:00Z" } });
+    api.kitRefusals.set("run_opens2", { status: 402, code: "payment_not_cleared" });
+    api.kitRefusals.set("run_opens3", { status: 402, code: "payment_not_cleared", data: { opens_utc: "2026-02-30T09:00:00Z" } });
+    const dated = await run("kit", "pull", "run_opens1", "--dir", join(dir, "opens1"));
+    expect(dated.code).toBe(6);
+    expect(dated.err).toContain("rightnow: The kit opens on 2026-12-07 09:00 UTC.");
+    expect(dated.err).not.toContain("--json");
+    for (const id of ["run_opens2", "run_opens3"]) {
+      const r = await run("kit", "pull", id, "--dir", join(dir, id));
+      expect(r.code, id).toBe(6);
+      expect(r.err, id).toContain("rightnow: The kit opens once its payment has fully cleared.");
+      expect(r.err, id).not.toMatch(/[0-9]{4}-[0-9]{2}|UTC/);
+    }
+    const doc = (await run("kit", "pull", "run_opens1", "--dir", join(dir, "opens1"), "--json")).doc;
+    expect(doc.error?.code).toBe("payment_not_cleared");
+    expect(doc.error?.data).toEqual({ opens_utc: "2026-12-07T09:00:00Z" });
   });
 
   test("a run that has ended hands on how it ended, from the end line alone", async () => {
@@ -330,6 +410,38 @@ describe("kit pull makes its folder the kit home", () => {
     const again = await pullCommand({ session, id: "run_home01", dir: d, io, keys });
     expect((again.data as PulledHere).already).toBe(true);
     expect(readHome(d)).toEqual(home);
+  });
+
+  test("the pull says the kit folder can be copied to another of the customer's own machines with the same GPU type and engine, and its steps there need no sign-in", async () => {
+    api.kits.set("run_copy01", makeKit("run_copy01", stdFiles()));
+    const d = join(dir, "copy01");
+    const io: Io = { out: () => {}, err: () => {}, json: false };
+    const r = await pullCommand({ session, id: "run_copy01", dir: d, io, keys });
+    const kitDir = (r.data as PulledHere).kit_dir;
+    expect(r.text).toContain(`Another of your own Linux machines with the same GPU type and engine version can use this kit too. Install rightnow there, then copy ${resolve(d)} whole, with its hidden files and file modes.`);
+    expect(r.text).toContain("kit check, warm, verify and serve need no sign-in there. Sending numbers (--post) and rightnow update need one.");
+    expect(r.text!).not.toMatch(/[;\u2013\u2014]/);
+    // What the sentence says, done: no sign-in, no reachable API, and kit check and a verify read still answer.
+    const was = { url: process.env.RIGHTNOW_API_URL, token: process.env.RIGHTNOW_TOKEN, cfg: process.env.RIGHTNOW_CONFIG_DIR };
+    process.env.RIGHTNOW_API_URL = "http://127.0.0.1:9";
+    process.env.RIGHTNOW_TOKEN = "";
+    process.env.RIGHTNOW_CONFIG_DIR = join(dir, "config-none");
+    const seen = api.seen.length;
+    try {
+      const checked = await checkKit(kitDir, {}, { keys, machine: () => B200, env: {} });
+      expect((checked.data as { kit_dir: string }).kit_dir).toBe(kitDir);
+      const last = await verifyKit(kitDir, { post: false, last: true }, io, { keys, machine: () => B200 }).then(
+        () => "ok",
+        (e) => (e as { code: string }).code,
+      );
+      expect(last).toBe("verify_not_run");
+      expect(api.seen.length).toBe(seen);
+    } finally {
+      for (const [k, v] of [["RIGHTNOW_API_URL", was.url], ["RIGHTNOW_TOKEN", was.token], ["RIGHTNOW_CONFIG_DIR", was.cfg]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   test("a home that names an older kit of the run is not switched: the new kit is checked by its own folder", async () => {

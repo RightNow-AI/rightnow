@@ -1,5 +1,5 @@
 import type { ErrorCode } from "./codes.ts";
-import type { Next } from "./output.ts";
+import type { Human, Next } from "./output.ts";
 
 /**
  * Every failure the CLI reports is a CliError: a closed code (core/codes.ts lists them all), one plain sentence, an
@@ -26,6 +26,8 @@ export interface ErrorOpts {
   next?: Next[];
   /** The CLI's own reading for this failure (never a sentence a server wrote), printed as error.data. */
   data?: Record<string, unknown>;
+  /** A step only a person can take before this works (sign in, pay), printed as human. */
+  human?: Human;
 }
 
 export class CliError extends Error {
@@ -34,6 +36,7 @@ export class CliError extends Error {
   readonly hint: string | undefined;
   readonly next: Next[] | undefined;
   readonly data: Record<string, unknown> | undefined;
+  readonly human: Human | undefined;
 
   constructor(code: ErrorCode, message: string, exit: ExitName = "failed", hint?: string, opts: ErrorOpts = {}) {
     super(message);
@@ -43,6 +46,7 @@ export class CliError extends Error {
     this.hint = hint;
     this.next = opts.next;
     this.data = opts.data;
+    this.human = opts.human;
   }
 }
 
@@ -50,13 +54,14 @@ export function usage(message: string, hint?: string): CliError {
   return new CliError("usage", message, "usage", hint);
 }
 
-/** Where a person reports what is RightNow's to fix. */
-export const SUPPORT_URL = "https://www.rightnowai.co/docs/open-models/support";
+/** The console's Optimizations page: every run of the workspace. A fault with no run at hand is reported there. */
+export const OPTIMIZATIONS_PAGE = "https://www.rightnowai.co/dashboard/optimizations";
 
 /** A run's own page in the console: its order, its payment, its kits and its verifies. */
-export const runPage = (run: string) => `https://www.rightnowai.co/dashboard/optimizations/${run}`;
+export const runPage = (run: string) => `${OPTIMIZATIONS_PAGE}/${run}`;
 
-const reportTo = (runId?: string | null) => (runId ? `report run ${runId} to RightNow (${SUPPORT_URL}).` : `report it to RightNow (${SUPPORT_URL}).`);
+/** Where a person reports what is RightNow's to fix: the run's own page, else the Optimizations page. */
+const reportTo = (runId?: string | null) => (runId ? `report run ${runId} to RightNow (${runPage(runId)}).` : `report it to RightNow (${OPTIMIZATIONS_PAGE}).`);
 
 /**
  * The hint for a fault that is not the person's or the agent's to fix: stop, and have the person report it. `when`
@@ -70,7 +75,7 @@ export function tellPerson(runId?: string | null, when?: string): string {
 export function forRun(e: unknown, runId: string): unknown {
   const bare = reportTo();
   if (!(e instanceof CliError) || !e.hint?.includes(bare)) return e;
-  return new CliError(e.code, e.message, e.exit, e.hint.replace(bare, reportTo(runId)), { next: e.next, data: e.data });
+  return new CliError(e.code, e.message, e.exit, e.hint.replace(bare, reportTo(runId)), { next: e.next, data: e.data, human: e.human });
 }
 
 /** An unexpected error is reported by its type only: its message may carry a path or a value. */

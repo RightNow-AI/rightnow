@@ -1,6 +1,7 @@
 import { apiBase, call, type Answer, type Call } from "../api/client.ts";
 import { SIGN_IN_HINT } from "../core/codes.ts";
 import { CliError, tellPerson } from "../core/errors.ts";
+import { signIn } from "../core/human.ts";
 import { store, type Credentials } from "./store.ts";
 
 /**
@@ -10,6 +11,8 @@ import { store, type Credentials } from "./store.ts";
  */
 
 export const CLIENT_ID = "rightnow-cli";
+/** The scope a sign-in holds when it may ask RightNow for an optimization, beside the plain `optimizations`. */
+export const REQUEST_SCOPE = "optimizations:request";
 export type Env = Record<string, string | undefined>;
 
 export interface Session {
@@ -64,7 +67,7 @@ export async function current(env: Env = process.env): Promise<Session> {
   }
   const creds = await store.read(env);
   if (!creds || typeof creds.access_token !== "string" || typeof creds.refresh_token !== "string") {
-    throw new CliError("signed_out", "You are not signed in.", "auth", SIGN_IN_HINT);
+    throw new CliError("signed_out", "You are not signed in.", "auth", SIGN_IN_HINT, { human: signIn() });
   }
   if (creds.api !== base) {
     throw new CliError("other_api", "The saved sign-in belongs to another RightNow address, so it is not sent here.", "auth", "Unset RIGHTNOW_API_URL, or sign in for this address: run `rightnow login --json`.");
@@ -89,19 +92,32 @@ async function refresh(s: Session): Promise<void> {
       return;
     }
     await store.clear(s.env);
-    throw new CliError("signed_out", "The sign-in has ended.", "auth", SIGN_IN_HINT);
+    throw new CliError("signed_out", "The sign-in has ended.", "auth", SIGN_IN_HINT, { human: signIn() });
   }
   s.creds = toCredentials(s.base, r.body);
   await store.write(s.creds, s.env);
 }
 
+/**
+ * Refresh the access token now when it ends within a minute, as every call does first. A RIGHTNOW_TOKEN is used as it
+ * is. A refresh that starts is let finish: the server rotates the refresh token, so cutting it off before the new one
+ * is saved would end the sign-in.
+ */
+export async function freshen(s: Session): Promise<void> {
+  if (!s.fixed && Date.parse(s.creds.expires_utc) - Date.now() < 60_000) await refresh(s);
+}
+
 /** One API call as the signed-in workspace. */
 export async function authed<T>(s: Session, c: Omit<Call, "token">): Promise<Answer<T>> {
-  if (Date.parse(s.creds.expires_utc) - Date.now() < 60_000) await refresh(s);
+  await freshen(s);
   try {
     return await call<T>(s.base, { ...c, token: s.creds.access_token });
   } catch (e) {
     if (!(e instanceof CliError) || e.exit !== "auth") throw e;
+    // A token that may not order is not a refused token: it is one made without that scope.
+    if (s.fixed && e.code === "insufficient_scope") {
+      throw new CliError("insufficient_scope", "RIGHTNOW_TOKEN may not ask RightNow for an optimization.", "auth", "Unset RIGHTNOW_TOKEN and run `rightnow login --request --json`, or set a token from a sign-in made that way.");
+    }
     if (s.fixed) throw fixedRefused(e.code === "token_expired" || e.code === "forbidden" ? e.code : "signed_out");
     if (e.code !== "token_expired") throw e;
     await refresh(s);

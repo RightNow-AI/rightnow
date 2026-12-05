@@ -4,14 +4,15 @@ import type { Command } from "../commands.ts";
 import { bool, only, str } from "../core/args.ts";
 import { CliError, runPage, usage } from "../core/errors.ts";
 import { pathArg, positional } from "../core/files.ts";
-import { nextLine, nextStep, selfBin, shellQuote, type Io, type Next } from "../core/output.ts";
+import { pay, runWait } from "../core/human.ts";
+import { nextLine, nextStep, selfBin, shellQuote, type Human, type Io, type Next } from "../core/output.ts";
 import { doctor } from "../machine/doctor.ts";
 import { homeKit, locate, writeHome, type Home } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
 import { gpuGuard, modelFolder, openKit, requireLinux, runStep, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
 import { downloadEvents, pullKit } from "./pull.ts";
-import { fits, verifyCommand, type KitDeps, type Verified } from "./run.ts";
+import { ALLOW_UNREAD_PARAM, fits, verifyCommand, type KitDeps, type Verified } from "./run.ts";
 
 /**
  * `rightnow update`: one command takes the newest kit of the run being served. It downloads it beside the kit in use,
@@ -89,6 +90,8 @@ export interface UpdateOptions {
   back: boolean;
   verify: boolean;
   post: boolean;
+  /** Warm and verify start even when the GPUs' use could not be read (--allow-unread-gpus). */
+  allowUnread?: boolean;
 }
 
 const q = shellQuote;
@@ -140,7 +143,7 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
     return { ...base, state: "available", current: ref(cur), previous: null, ready_to_take: ready, ...(ready ? {} : { run_page: runPage(run) }) };
   }
   if (newest.state !== "ready") {
-    throw new CliError("kit_not_paid", `A newer kit of this run is built (${REASON_WORDS[newest.reason]}). It opens once it is paid${newest.state === "payment_pending" ? " and the payment has cleared" : ""}.`, "payment", `Nothing was changed here. Buy it on the run's page (${runPage(run)}), then run rightnow update again.`, { data: { run_page: runPage(run) } });
+    throw new CliError("kit_not_paid", `A newer kit of this run is built (${REASON_WORDS[newest.reason]}). It opens once it is paid${newest.state === "payment_pending" ? " and the payment has cleared" : ""}.`, "payment", `Nothing was changed here. Buy it on the run's page (${runPage(run)}), then run rightnow update again.`, { data: { run_page: runPage(run) }, human: pay(run), next: [runWait(run)] });
   }
 
   // The new kit is warmed and verified here, and served here after: on a machine that is not Linux nothing is pulled.
@@ -151,7 +154,7 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
   if (pulled.kit_id !== newest.kit_id) throw new CliError("kit_not_newest", "The server sent another kit than the newest one it listed.", "network", "Nothing was switched. Run `rightnow update` again.");
   const next = await openKit(pulled.kit_dir, keys);
   const o2 = next.manifest.order;
-  const f = fits(o2, machine);
+  const f = fits(o2, machine, next.uk.fit.gpu);
   if (f.gpu === "false" || f.engine === "false") {
     const what = f.gpu === "false" ? "GPU" : "engine";
     throw new CliError("kit_does_not_fit", `The new kit is made for ${o2.gpu_count}x ${o2.gpu_name} with ${o2.engine} ${o2.engine_version}. This machine's ${what} differs.`, "machine", `Nothing was switched. The new kit is in ${next.dir}; make this machine's ${what} match, then run \`rightnow update\` again.`);
@@ -159,12 +162,14 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
 
   // Warm and verify start an engine beside the one serving: only on GPUs that are not in use. The new kit is already
   // downloaded here (the guard needs its GPU count), and a run again finds it in place. Under --no-verify, GPUs in use
-  // skip the warm and the kit is still taken: serving is never stopped for it, and no engine starts beside it.
+  // skip the warm and the kit is still taken: serving is never stopped for it, and no engine starts beside it. GPUs whose
+  // use could not be read may be serving unseen: refused (gpu_unread) with or without --no-verify, unless the person
+  // passed --allow-unread-gpus.
   let warm: NonNullable<Updated["warm"]> = next.uk.warm ? "warmed" : "no_warm_step";
   if (next.uk.warm || o.verify) {
     const again = nextStep(["update"], { name: "dir", value: resolve(pathArg(dir)) }, { model: model ?? "<model folder>", "no-verify": o.verify ? undefined : true, post: o.post || undefined });
     try {
-      gpuGuard(machine, o2.gpu_count, env, again);
+      gpuGuard(machine, o2.gpu_count, env, again, o.allowUnread);
     } catch (e) {
       if (o.verify || !(e instanceof CliError) || e.code !== "gpu_busy") throw e;
       warm = "skipped_gpu_busy";
@@ -177,7 +182,7 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
   let v: Verified | null = null;
   if (o.verify) {
     if (!io.json) io.err("Verifying the new kit on this machine (stock, then the kit)...");
-    v = await verifyCommand(next.dir, { model: o.model, post: o.post, last: false }, io, d);
+    v = await verifyCommand(next.dir, { model: o.model, post: o.post, last: false, allowUnread: o.allowUnread }, io, d);
     if (v.program.verdict !== "verified") {
       throw new CliError("update_not_verified", `The new kit did not pass its verify on this machine (${v.program.verdict.replace(/_/g, " ")}). Nothing was switched: the kit in use stays.`, "failed", `Its numbers: rightnow kit verify ${q(next.dir)} --last`);
     }
@@ -201,6 +206,11 @@ function gainWords(g: number | null): string {
 }
 
 /** What to run next: take a newer kit that is ready, from the folder the serve line names, with the model when known. */
+/** A newer kit that is built but not paid: the person buys it on the run's page, then the agent waits on the run. */
+export function updateHuman(u: Updated): Human | undefined {
+  return u.state === "available" && u.ready_to_take === false ? pay(u.run_id) : undefined;
+}
+
 export function updateNext(u: Updated): Next[] {
   if (u.state !== "available" || u.newest?.state !== "ready") return [];
   return [nextStep(["update"], { name: "dir", value: u.serve[3]! }, { model: u.serve[4] === "--model" ? u.serve[5] : "<model folder>" })];
@@ -243,19 +253,21 @@ export const UPDATE_COMMAND: Command = {
     { name: "model", type: "string", description: "The folder with the model's weights (else MODEL from the environment), for the new kit's warm and verify. Read on this machine only, never sent." },
     { name: "check", type: "boolean", description: "Only say whether a newer kit exists. Downloads and changes nothing." },
     { name: "back", type: "boolean", description: "Switch back to the kit used before the last update." },
-    { name: "no-verify", type: "boolean", description: "Switch without running the new kit's verify (when no GPU is free to measure on). Its warm step runs only on GPUs that are not in use. When a GPU it would run on is in use, the warm is skipped and the result says so." },
+    { name: "no-verify", type: "boolean", description: "Switch without running the new kit's verify (when no GPU is free to measure on). Its warm step runs only on GPUs that are not in use. When a GPU it would run on is in use, the warm is skipped and the result says so. When the GPUs' use could not be read, nothing starts and it ends with gpu_unread, unless --allow-unread-gpus." },
     { name: "post", type: "boolean", description: "Send the new kit's verify numbers (rightnow-verify.v1) to the run." },
+    ALLOW_UNREAD_PARAM,
   ],
-  booleans: ["check", "back", "no-verify", "post"],
+  booleans: ["check", "back", "no-verify", "post", ALLOW_UNREAD_PARAM.name],
   readOnly: false,
   changesMachine: true,
   async run(p, io) {
-    only(p, ["model", "check", "back", "no-verify", "post"]);
-    const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"), verify: !bool(p, "no-verify"), post: bool(p, "post") };
+    only(p, ["model", "check", "back", "no-verify", "post", ALLOW_UNREAD_PARAM.name]);
+    const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"), verify: !bool(p, "no-verify"), post: bool(p, "post"), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name) };
     if (o.check && o.back) throw usage("--check and --back do not go together.");
     if (o.post && !o.verify) throw usage("--post sends the verify's numbers, so it needs the verify (drop --no-verify).");
     const u = await updateKit(positional(p, 1, "kit folder"), o, io);
     const next = updateNext(u);
-    return { command: "update", data: u, text: updateText(u, o.verify), ...(next.length ? { next } : {}) };
+    const human = updateHuman(u);
+    return { command: "update", data: u, text: updateText(u, o.verify), ...(human ? { human } : {}), ...(next.length ? { next } : {}) };
   },
 };

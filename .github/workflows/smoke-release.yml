@@ -171,6 +171,11 @@ jobs:
           if ($env:FROM -eq 'packed') { $script = Get-Content -Raw scripts/install.ps1 } else { $script = irm https://www.rightnowai.co/cli/install.ps1 }
           $script | iex 6>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\ps51.log"
           if (-not (Select-String -Path "$env:RUNNER_TEMP\ps51.log" -SimpleMatch 'Signature verified' -Quiet)) { throw 'no verified signature' }
+          # This commit's installer ends with the MCP entry, naming the binary by its full path (the website's copy may be older).
+          if ($env:FROM -eq 'packed') {
+            $entry = '  {"mcpServers":{"rightnow":{"command":"' + "$env:RUNNER_TEMP\rn-ps51\rightnow.exe".Replace('\', '\\') + '","args":["mcp"]}}}'
+            if (-not (Select-String -Path "$env:RUNNER_TEMP\ps51.log" -SimpleMatch $entry -Quiet)) { throw 'no MCP entry' }
+          }
           $got = & "$env:RUNNER_TEMP\rn-ps51\rightnow.exe" --version
           Write-Output $got
           if ($got -ne "rightnow $env:V") { throw "got $got" }

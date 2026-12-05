@@ -55,10 +55,10 @@ describe("install names", () => {
     expect(PYPI_PACKAGE).toBe("rightnow-cli");
   });
 
-  it("no install line names the bare `rightnow` in the README, the docs, the contracts, the CLI's words or the package README", () => {
+  it("no install line names the bare `rightnow` in the README, the docs, the contracts, the CLI's words (its code and the agent guide and prompt it carries) or the package README", () => {
     const texts: [string, string][] = [
       ...["README.md"].map((f) => [f, readFileSync(join(ROOT, f), "utf8")] as [string, string]),
-      ...[...files("docs", /\.(md|json)$/), ...files("contracts", /\.(md|json)$/), ...files("src", /\.ts$/)]
+      ...[...files("docs", /\.(md|json)$/), ...files("contracts", /\.(md|json)$/), ...files("src", /\.(ts|md)$/)]
         .map((f) => [f, readFileSync(f, "utf8")] as [string, string]),
       ["package README (PyPI on)", packageReadme({ version: "0.1.4", pypi: true })],
       ["package README (PyPI off)", packageReadme({ version: "0.1.4", pypi: false })],

@@ -28,6 +28,8 @@ export interface Pending {
   verification_uri_complete: string | null;
   interval: number;
   expires_utc: string;
+  /** The scope the code asks for (2.1.1); a code saved by an older CLI asks for the plain `optimizations`. */
+  scope?: string;
 }
 
 type Env = Record<string, string | undefined>;

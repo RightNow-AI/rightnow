@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
-import { COMMANDS, commandHelp, find, groupHelp, groupOf, helpResult, helpText } from "./commands.ts";
+import { COMMANDS, commandHelp, find, groupHelp, groupOf, helpResult, helpText, MCP_CONFIG, MCP_SUMMARY, withUsage } from "./commands.ts";
 import { parse } from "./core/args.ts";
 import { CliError, describeUnexpected, EXIT, usage } from "./core/errors.ts";
-import { emit, emitError, processIo, type Result } from "./core/output.ts";
+import { emit, emitError, mcpEntry, processIo, type Result } from "./core/output.ts";
+import { DETACHED_ENV } from "./kit/local.ts";
+import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
 
 /** Help for `rightnow help <words>`: everything, one command, or the commands under `kit` or `trace`. null when the words name none. */
@@ -23,6 +25,8 @@ function notACommand(words: readonly string[]): CliError {
   return usage(second === undefined ? `rightnow ${head} needs one more word.` : `"${second}" is not a ${head} command.`, `The ${head} commands: ${list}. Help on one: ${list.split(", ")[0]} --help`);
 }
 
+const NL = "\n";
+
 export async function main(argv: readonly string[]): Promise<number> {
   const json = argv.includes("--json");
   const io = processIo(json);
@@ -41,6 +45,15 @@ export async function main(argv: readonly string[]): Promise<number> {
     return r ? emit(io, r) : emitError(io, "help", notACommand(words));
   }
   if (first === "mcp") {
+    // The entry an agent's host takes, with this binary's own path: printed, never written into a host's settings.
+    if (argv.includes("--config")) {
+      const entry = mcpEntry();
+      return emit(io, { command: "mcp", data: entry, text: JSON.stringify(entry) });
+    }
+    if (argv.includes("--help") || argv.includes("-h")) {
+      const text = ["rightnow mcp [--config]", "", MCP_SUMMARY, "", "Flags:", `  --config  ${MCP_CONFIG}`].join(NL);
+      return emit(io, { command: "mcp", data: { name: "mcp", summary: MCP_SUMMARY, flags: [{ name: "config", description: MCP_CONFIG }] }, text });
+    }
     const { serve } = await import("./mcp.ts");
     return serve();
   }
@@ -57,13 +70,16 @@ export async function main(argv: readonly string[]): Promise<number> {
     if (parsed.flags.has("help")) return emit(io, helpResult([hit.cmd], commandHelp(hit.cmd)));
     return emit(io, await hit.cmd.run(parsed, io));
   } catch (e) {
-    return emitError(io, name, e instanceof CliError ? e : describeUnexpected(e));
+    return emitError(io, name, e instanceof CliError ? withUsage(e, hit.cmd) : describeUnexpected(e));
   }
 }
 
+
 if (import.meta.main) {
-  main(Bun.argv.slice(2)).then(
-    (code) => process.exit(code),
-    () => process.exit(EXIT.failed),
-  );
+  // The CLI a detached verify runs as (kit verify --detach) has no terminal to lose: a hangup does not stop it.
+  if (process.env[DETACHED_ENV] === "1") process.on("SIGHUP", () => {});
+  // A token refresh a kit report started is let finish before the process ends (kit/report.ts): its answer was already
+  // printed, and the rotated refresh token is saved.
+  const end = (code: number) => reportsSettled().then(() => process.exit(code));
+  main(Bun.argv.slice(2)).then(end, () => end(EXIT.failed));
 }
