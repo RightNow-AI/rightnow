@@ -162,7 +162,7 @@ function engaged(v: unknown): Measured["engaged"] {
 }
 
 /**
- * Read the verify result the kit's manifest names (rightnow-verify-out.v1, or uk-verify-out.v1 before 0.1.4) from the verify work folder (kit/uk.ts verifyWork), else from the kit folder (where a kit made
+ * Read the verify result the kit's manifest names (rightnow-verify-out.v1, or uk-verify-out.v1 before 2.0.0) from the verify work folder (kit/uk.ts verifyWork), else from the kit folder (where a kit made
  * before 2026-12-04 writes it). Only the fields below are read; anything else is ignored. The file must be a plain
  * file this user's own run wrote, in a folder only this user can change: another account's result is never read, so
  * it can neither be posted nor reach an agent. `env` and `owner` are for tests only.

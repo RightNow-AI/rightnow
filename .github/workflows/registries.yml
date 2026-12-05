@@ -1,0 +1,372 @@
+name: registries
+run-name: registries ${{ inputs.version }}
+
+# Publishes one signed release of the rightnow CLI to npm (@rightnowai/cli, its seven platform packages, and rightnow-cli,
+# the name the install lines print, last) and PyPI
+# (rightnow-cli), then makes its GitHub Release. It is started once per release, right after the release's commit
+# lands on main, with that commit's sha. npm and PyPI accept uploads from this file only, in the `release` environment,
+# on main, through trusted publishing: there is no token anywhere. Every package is built from the signed files on
+# releases.rightnowai.co, installed and run on every system before anything is published, and checked again by the job
+# that uploads it (the signature against the key the installers pin, every binary's sha256, the exact file lists, the
+# modes and the metadata, no install scripts). The file name is stored by npm and PyPI as the trusted publisher: it
+# never changes. PyPI trusts the environment `pypi`, npm the environment `release`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The release version, like 2.0.0"
+        type: string
+        required: true
+      sha:
+        description: "The commit on main to publish from (main's head)"
+        type: string
+        required: true
+      pypi:
+        description: "Publish to PyPI too (off unless chosen: its first upload's attestation is read before PyPI is on by default)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: registries
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  V: ${{ inputs.version }}
+
+jobs:
+  guard:
+    name: Only main's head, at the release's own version
+    if: github.repository == 'RightNow-AI/rightnow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: main, at the sha given
+        env:
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          WANT_SHA: ${{ inputs.sha }}
+        run: |
+          [ "$REF" = refs/heads/main ] || { echo "::error::registries runs only on main, not $REF"; exit 1; }
+          [ "$SHA" = "$WANT_SHA" ] || { echo "::error::main is at $SHA, not the release's commit $WANT_SHA"; exit 1; }
+          printf '%s' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::'$V' is not a version like 2.0.0"; exit 1; }
+          # PyPI's rightnow-cli holds an older project's 1.0.0, and an unpinned pip, pipx or uv line takes the highest
+          # version: every registry release is 2.0.0 or higher, on npm too, so the channels carry one version.
+          [ "$(printf '%s\n' 2.0.0 "$V" | sort -V | head -n 1)" = 2.0.0 ] || { echo "::error::$V is below 2.0.0, the first version the registries take"; exit 1; }
+      - name: No registry holds a version above this one
+        run: |
+          set -eu
+          get() { code=$(curl -sS --proto '=https' --tlsv1.2 -o "$2" -w '%{http_code}' "$1"); case "$code" in 200) ;; 404) echo '{}' >"$2" ;; *) echo "::error::$1 answered $code"; exit 1 ;; esac; }
+          get https://registry.npmjs.org/@rightnowai%2fcli "$RUNNER_TEMP/npm.json"
+          get https://registry.npmjs.org/rightnow-cli "$RUNNER_TEMP/npm-plain.json"
+          get https://pypi.org/pypi/rightnow-cli/json "$RUNNER_TEMP/pypi.json"
+          python3 -I - "$V" "$RUNNER_TEMP/npm.json" "$RUNNER_TEMP/pypi.json" "$RUNNER_TEMP/npm-plain.json" <<'PY'
+          import json, re, sys
+          def parse(s):
+              m = re.match(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", s)
+              if not m:
+                  sys.exit(f"cannot read the registry version {s!r}")
+              return tuple(int(x or 0) for x in m.groups())
+          v = parse(sys.argv[1])
+          have = {f"npm {k}": parse(k) for k in json.load(open(sys.argv[2], encoding="utf-8")).get("versions", {})}
+          have.update({f"PyPI {k}": parse(k) for k in json.load(open(sys.argv[3], encoding="utf-8")).get("releases", {})})
+          have.update({f"npm rightnow-cli {k}": parse(k) for k in json.load(open(sys.argv[4], encoding="utf-8")).get("versions", {})})
+          above = sorted(name for name, h in have.items() if h > v)
+          if above:
+              sys.exit(f"{sys.argv[1]} is not above what the registries hold: {', '.join(above)}")
+          same = sorted(name for name, h in have.items() if h == v)
+          print(f"{sys.argv[1]} is above all {len(have)} registry versions" if not same else f"{', '.join(same)} exist: a rerun, held to the exact bytes")
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: That commit names this version
+        run: |
+          have=$(sed -n 's/^export const VERSION = "\([0-9.]*\)";$/\1/p' src/core/version.ts)
+          [ "$have" = "$V" ] || { echo "::error::src/core/version.ts at this commit is '$have', not $V"; exit 1; }
+
+  pack:
+    name: Pack from the signed release and check
+    needs: guard
+    if: github.repository == 'RightNow-AI/rightnow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+      pypi: ${{ steps.room.outputs.pypi }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+          no-cache: true
+      - name: The signed release, fetched and checked against the pinned key
+        run: |
+          bun --no-env-file --no-install scripts/fetch-release.ts --version "$V"
+          bun --no-env-file --no-install scripts/release-check.ts --version "$V"
+      - name: The wheels
+        run: bun --no-env-file --no-install scripts/pypi-pack.ts --version "$V"
+      - name: Is PyPI to be published, and does the project still have room
+        id: room
+        env:
+          WANT_PYPI: ${{ inputs.pypi }}
+          LIMIT: ${{ vars.PYPI_PROJECT_LIMIT_BYTES || '10000000000' }}
+        run: |
+          out=false
+          if [ "$WANT_PYPI" = true ]; then
+            code=$(curl -sS -o "$RUNNER_TEMP/pypi.json" -w '%{http_code}' https://pypi.org/pypi/rightnow-cli/json)
+            case "$code" in
+              404) used=0 ;;
+              200) used=$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(sum(f["size"] for fs in d["releases"].values() for f in fs))' "$RUNNER_TEMP/pypi.json") ;;
+              *) echo "::error::PyPI answered $code"; exit 1 ;;
+            esac
+            new=$(cat dist/pypi/*.whl | wc -c)
+            echo "PyPI project: $used bytes used, this release $new, limit $LIMIT"
+            if [ $((used + new)) -le "$LIMIT" ]; then out=true
+            else echo "::warning::PyPI has no room for this release ($used + $new > $LIMIT bytes): npm only. Ask PyPI for a larger project limit."; fi
+          fi
+          echo "pypi=$out" >>"$GITHUB_OUTPUT"
+      - name: The npm packages
+        env:
+          PYPI: ${{ steps.room.outputs.pypi }}
+        run: |
+          if [ "$PYPI" = true ]; then flag=--pypi; else flag=; fi
+          bun --no-env-file --no-install scripts/npm-pack.ts --version "$V" $flag
+      - name: The manifest, and every package checked
+        id: manifest
+        run: |
+          out=$(python3 -I -B scripts/verify-packages.py manifest --dist dist --version "$V")
+          echo "$out"
+          digest=${out##* }
+          sh scripts/registry-check.sh "$V" "$RUNNER_TEMP/signed"
+          python3 -I -B scripts/verify-packages.py check --dist dist --version "$V" --digest "$digest" \
+            --sums "$RUNNER_TEMP/signed/SHA256SUMS" --sig "$RUNNER_TEMP/signed/SHA256SUMS.sig" \
+            --installer scripts/install.sh --launcher scripts/npm/launcher.cjs
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+      - name: Both npm tarballs install in one command, and the Linux wheel with pip, offline
+        env:
+          FROM: packed
+          PLATFORM: linux-x64
+        run: |
+          bash scripts/smoke-legs.sh npm
+          bash scripts/smoke-legs.sh pip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: |
+            dist/npm/
+            dist/pypi/
+            dist/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke-packed:
+    name: Smoke the packed packages
+    needs: pack
+    if: github.repository == 'RightNow-AI/rightnow'
+    uses: ./.github/workflows/smoke-release.yml
+    with:
+      version: ${{ inputs.version }}
+      from: packed
+      npm: true
+      pypi: true
+
+  pypi:
+    name: Publish to PyPI
+    needs: [pack, smoke-packed]
+    if: github.repository == 'RightNow-AI/rightnow' && needs.pack.outputs.pypi == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/rightnow-cli/${{ inputs.version }}/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: packages
+          path: dist
+      - name: Every package checked again before the upload
+        env:
+          DIGEST: ${{ needs.pack.outputs.digest }}
+        run: |
+          sh scripts/registry-check.sh "$V" "$RUNNER_TEMP/signed"
+          python3 -I -B scripts/verify-packages.py check --dist dist --version "$V" --digest "$DIGEST" \
+            --sums "$RUNNER_TEMP/signed/SHA256SUMS" --sig "$RUNNER_TEMP/signed/SHA256SUMS.sig" \
+            --installer scripts/install.sh --launcher scripts/npm/launcher.cjs
+      - name: A version PyPI already has must hold these exact wheels
+        run: |
+          code=$(curl -sS -o "$RUNNER_TEMP/release.json" -w '%{http_code}' "https://pypi.org/pypi/rightnow-cli/$V/json")
+          case "$code" in
+            404) echo "PyPI has no $V yet" ;;
+            200)
+              python3 -I - "$RUNNER_TEMP/release.json" dist/pypi <<'PY'
+          import hashlib, json, pathlib, sys
+          have = {f["filename"]: f["digests"]["sha256"] for f in json.load(open(sys.argv[1], encoding="utf-8"))["urls"]}
+          ours = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in pathlib.Path(sys.argv[2]).glob("*.whl")}
+          bad = sorted(n for n in have if n not in ours or have[n] != ours[n])
+          if bad:
+              sys.exit("PyPI holds other files at this version: " + ", ".join(bad))
+          print(f"PyPI holds {len(have)} of our {len(ours)} wheels at this version, byte for byte")
+          PY
+              ;;
+            *) echo "::error::PyPI answered $code"; exit 1 ;;
+          esac
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/pypi/
+          attestations: true
+          skip-existing: true
+
+  npm:
+    name: Publish to npm
+    needs: [pack, smoke-packed, pypi]
+    if: ${{ !cancelled() && github.repository == 'RightNow-AI/rightnow' && needs.pack.result == 'success' && needs['smoke-packed'].result == 'success' && (needs.pypi.result == 'success' || (needs.pypi.result == 'skipped' && needs.pack.outputs.pypi != 'true')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: release
+      url: https://www.npmjs.com/package/@rightnowai/cli/v/${{ inputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: packages
+          path: dist
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.21.0
+          package-manager-cache: false
+      - name: npm 11.21.3, exactly
+        run: npm install --global npm@11.21.3 --ignore-scripts
+      - name: Every package checked again before the upload
+        env:
+          DIGEST: ${{ needs.pack.outputs.digest }}
+        run: |
+          sh scripts/registry-check.sh "$V" "$RUNNER_TEMP/signed"
+          python3 -I -B scripts/verify-packages.py check --dist dist --version "$V" --digest "$DIGEST" \
+            --sums "$RUNNER_TEMP/signed/SHA256SUMS" --sig "$RUNNER_TEMP/signed/SHA256SUMS.sig" \
+            --installer scripts/install.sh --launcher scripts/npm/launcher.cjs
+      - name: The platform packages, then the command once npm serves all of them, then rightnow-cli once npm serves the command
+        env:
+          NPM_CONFIG_UPDATE_NOTIFIER: "false"
+          NPM_CONFIG_FUND: "false"
+        run: |
+          set -eu
+          publish() {
+            # --provenance: a run that cannot attest where the package was built fails instead of publishing.
+            if out=$(npm publish --access public --ignore-scripts --provenance "$1" 2>&1); then echo "$out" | tail -n 3; return 0; fi
+            echo "$out" | tail -n 20
+            # A rerun finds what the first run already published: done only if npm holds these exact bytes.
+            if echo "$out" | grep -q "cannot publish over the previously published versions"; then
+              name=$(tar -xzOf "$1" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8")).name)')
+              have=$(npm view "$name@$V" dist.integrity --prefer-online)
+              want="sha512-$(openssl dgst -sha512 -binary "$1" | base64 -w0)"
+              [ "$have" = "$want" ] || { echo "::error::npm holds other bytes for $name@$V"; return 1; }
+              echo "already on npm, byte for byte: $name@$V"
+              return 0
+            fi
+            return 1
+          }
+          names=""
+          for f in dist/npm/rightnowai-cli-*-"$V".tgz; do
+            p=${f#dist/npm/rightnowai-cli-}
+            p=${p%-"$V".tgz}
+            publish "$f"
+            names="$names $p"
+          done
+          [ "$(echo $names | wc -w)" = 7 ] || { echo "::error::expected 7 platform packages, found:$names"; exit 1; }
+          end=$(($(date +%s) + 300))
+          for p in $names; do
+            until [ "$(npm view "@rightnowai/cli-$p@$V" version --prefer-online 2>/dev/null)" = "$V" ]; do
+              [ "$(date +%s)" -lt "$end" ] || { echo "::error::npm does not serve @rightnowai/cli-$p@$V after 5 minutes"; exit 1; }
+              sleep 10
+            done
+            echo "npm serves @rightnowai/cli-$p@$V"
+          done
+          publish "dist/npm/rightnowai-cli-$V.tgz"
+          # rightnow-cli depends on @rightnowai/cli at exactly $V: it goes up only once npm serves that version, so it never
+          # names one npm does not have. Same trusted publisher, same --provenance, same byte-for-byte rerun check.
+          end=$(($(date +%s) + 300))
+          until [ "$(npm view "@rightnowai/cli@$V" version --prefer-online 2>/dev/null)" = "$V" ]; do
+            [ "$(date +%s)" -lt "$end" ] || { echo "::error::npm does not serve @rightnowai/cli@$V after 5 minutes"; exit 1; }
+            sleep 10
+          done
+          echo "npm serves @rightnowai/cli@$V"
+          publish "dist/npm/rightnow-cli-$V.tgz"
+
+  smoke-published:
+    name: Smoke what was published
+    needs: [npm, pypi]
+    if: ${{ !cancelled() && github.repository == 'RightNow-AI/rightnow' && needs.npm.result == 'success' }}
+    uses: ./.github/workflows/smoke-release.yml
+    with:
+      version: ${{ inputs.version }}
+      from: published
+      npm: true
+      pypi: ${{ needs.pypi.result == 'success' }}
+
+  github-release:
+    name: The GitHub Release
+    needs: [pypi, smoke-published]
+    if: ${{ !cancelled() && github.repository == 'RightNow-AI/rightnow' && needs['smoke-published'].result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: The release's files, checked again
+        run: sh scripts/registry-check.sh "$V" "$RUNNER_TEMP/release" --files
+      - name: Create the release, unless it exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+          PYPI: ${{ needs.pypi.result == 'success' }}
+        run: |
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # A release made before must carry exactly the checked files.
+            mkdir "$RUNNER_TEMP/existing"
+            gh release download "v$V" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/existing"
+            [ "$(ls "$RUNNER_TEMP/existing" | sort)" = "$(ls "$RUNNER_TEMP/release" | sort)" ] || { echo "::error::v$V's release has other files"; exit 1; }
+            (cd "$RUNNER_TEMP/existing" && sha256sum -c --strict --quiet "$RUNNER_TEMP/release/SHA256SUMS") || { echo "::error::v$V's release has other bytes"; exit 1; }
+            cmp "$RUNNER_TEMP/existing/SHA256SUMS.sig" "$RUNNER_TEMP/release/SHA256SUMS.sig" || { echo "::error::v$V's release has another signature"; exit 1; }
+            echo "v$V already has a release with exactly these files"
+            exit 0
+          fi
+          {
+            echo "rightnow $V"
+            echo
+            echo "Install with the signature-checked installer:"
+            echo
+            echo '    curl -fsSL https://www.rightnowai.co/cli/install.sh | sh'
+            echo
+            echo "Or from npm: \`npm i -g rightnow-cli\` (the same command as \`@rightnowai/cli\`)"
+            if [ "$PYPI" = true ]; then echo; echo "Or from PyPI: \`uv tool install rightnow-cli\` or \`pipx install rightnow-cli\`"; fi
+            echo
+            echo "SHA256SUMS lists every file below and is signed with the release key the installers pin (SHA256SUMS.sig, Ed25519)."
+          } >"$RUNNER_TEMP/notes.md"
+          gh release create "v$V" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "rightnow $V" --latest \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/release/*

@@ -6,7 +6,7 @@ import type { KitFile, Manifest } from "./manifest.ts";
 import { foldersAboveSafe, privateFolder, SELF, workUnsafe, type Owner } from "./owner.ts";
 
 /**
- * The kit's own description of itself: `manifest.json`, rightnow-kit.v1 (uk-kit-manifest.v1 in a kit made before 0.1.4).
+ * The kit's own description of itself: `manifest.json`, rightnow-kit.v1 (uk-kit-manifest.v1 in a kit made before 2.0.0).
  * It is one of the signed files, so it is read only after the folder checked. The CLI reads the few members below to know
  * the kit's programs and what it was measured at; it never reads a kernel's name or entry, and nothing of it is sent.
  *
@@ -18,8 +18,8 @@ import { foldersAboveSafe, privateFolder, SELF, workUnsafe, type Owner } from ".
 
 export const UK_MANIFEST = "manifest.json";
 /**
- * The ids the CLI takes in a kit (the engine's public name is RightNow). 0.1.4 reads both names; the kit
- * packer writes the new ones only after 0.1.4 is the oldest release RightNow answers, so no kit names an id its CLI cannot read.
+ * The ids the CLI takes in a kit (the engine's public name is RightNow). 2.0.0 reads both names; the kit
+ * packer writes the new ones only after 2.0.0 is the oldest release RightNow answers, so no kit names an id its CLI cannot read.
  */
 export const KIT_SCHEMAS = ["rightnow-kit.v1", "uk-kit-manifest.v1"] as const;
 /** The verify program's result: the file it writes, named as its schema. The manifest says which one (verify.writes). */

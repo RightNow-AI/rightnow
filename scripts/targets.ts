@@ -1,3 +1,5 @@
+import { VERSION } from "../src/core/version.ts";
+
 /** The platforms a release ships, and the Bun target each is compiled for. Read by build.ts and catalog.ts. */
 export const TARGETS: Readonly<Record<string, string>> = Object.freeze({
   "linux-x64": "bun-linux-x64-baseline",
@@ -9,7 +11,26 @@ export const TARGETS: Readonly<Record<string, string>> = Object.freeze({
   "windows-x64": "bun-windows-x64-baseline",
 });
 
+/**
+ * The flags every release binary is compiled with (build.ts), after `bun build --compile`. A compiled Bun binary loads
+ * .env, bunfig.toml, tsconfig.json and package.json from the folder it runs in unless told not to: a customer's project
+ * folder could then set RIGHTNOW_* names (the API address among them). The release binary reads no file it was not asked to.
+ */
+export const COMPILE_FLAGS: readonly string[] = Object.freeze([
+  "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json",
+  "--minify", "--sourcemap=none",
+]);
+
 export const binaryName = (platform: string): string => `rightnow-${platform}${platform.startsWith("windows") ? ".exe" : ""}`;
+
+/** The release a release script works on: `--version <x.y.z>`, else this checkout's own (src/core/version.ts). */
+export function versionArg(argv: readonly string[] = process.argv.slice(2)): string {
+  const i = argv.indexOf("--version");
+  if (i < 0) return VERSION;
+  const v = argv[i + 1] ?? "";
+  if (!/^\d+\.\d+\.\d+$/.test(v)) throw new Error(`--version takes a release version like 2.0.0, not ${JSON.stringify(v)}`);
+  return v;
+}
 
 /** Every download stays on a RightNow host name: the installer, each binary, SHA256SUMS and its signature. */
 export const DOWNLOAD_BASE = "https://releases.rightnowai.co/rightnow-cli";

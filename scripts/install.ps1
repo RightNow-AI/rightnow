@@ -35,10 +35,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '0.1.3'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 0.1.3
+#   $env:RIGHTNOW_VERSION = '2.0.0'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.0.0
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "0.1.3" or "v0.1.3".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.0.0" or "v2.0.0".
 #                                           Default: the newest release. A
 #                                           release older than MIN_RELEASE is
 #                                           refused unless RIGHTNOW_ALLOW_OLD=1.
@@ -127,10 +127,10 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# The oldest release a default install takes from `latest`. That file is
 	# not signed, and every older release still verifies, so without this floor
 	# whoever can rewrite it could hand out an old release. This file is served
-	# by the website, not the release bucket, and publish.ts refuses a release
-	# whose installers name another floor. A pinned -Version is the caller's
-	# own choice and is not held to it.
-	$MIN_RELEASE = '0.1.3'
+	# by the website, not the release bucket, and the release upload refuses a
+	# release whose installers name another floor. A pinned -Version is the
+	# caller's own choice and is not held to it.
+	$MIN_RELEASE = '2.0.0'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -560,19 +560,19 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '0.1.3'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.0.0'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 0.1.3.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.0.0.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
 				Fail "the newest release is named as $releaseVersion, older than $MIN_RELEASE, the oldest this installer takes." @(
 					'Nothing has been installed. Try again later, or report it to security@rightnowai.co.')
 			}
-			# An old release can carry what a later one fixed: below the floor only on purpose (security, 12-04).
+			# An old release can carry what a later one fixed: below the floor only on purpose.
 			if ($belowFloor -and $env:RIGHTNOW_ALLOW_OLD -ne '1') {
 				Fail "$releaseVersion is older than $MIN_RELEASE, the oldest this installer takes. Nothing has been installed." @(
 					'Install the newest release instead: leave out -Version and RIGHTNOW_VERSION.')
@@ -726,9 +726,34 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			catch { Say "The previous rightnow.exe is still running. It stays at $previous; delete it once it stops." }
 		}
 
+		# An older, unrelated program also named rightnow (the Python package
+		# rightnow-cli 1.x) put rightnow.bat in WindowsApps, which comes before
+		# this folder on PATH, so typing rightnow would run it. Only that exact
+		# small launcher is set aside beside itself, never deleted, so whoever
+		# still uses that program keeps it.
+		$olderKept = ''
+		try {
+			if ($env:LOCALAPPDATA) {
+				$olderBat = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\rightnow.bat'
+				$olderItem = Get-Item -LiteralPath $olderBat -Force -ErrorAction SilentlyContinue
+				if ($olderItem -and -not $olderItem.PSIsContainer -and -not ($olderItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+					$olderItem.Length -le 4096 -and ([IO.File]::ReadAllText($olderBat) -match 'rightnow_cli')) {
+					$olderKept = "$olderBat.older"
+					if (Test-Path -LiteralPath $olderKept) { $olderKept = "$olderBat.older.$PID" }
+					Move-Item -LiteralPath $olderBat -Destination $olderKept -ErrorAction Stop
+				}
+			}
+		} catch { $olderKept = '' }
+
 		# ----------------------------------------------------------- report
 		Say ''
 		Say "Installed $installedVersion to $destination"
+		if ($olderKept) {
+			Say ''
+			Say 'WindowsApps\rightnow.bat was the launcher of an older program also named rightnow'
+			Say '(the Python package rightnow-cli 1.x). It is kept, unchanged, at:'
+			Say "  $olderKept"
+		}
 		$userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
 		$machinePath = [string][Environment]::GetEnvironmentVariable('Path', 'Machine')
 		# On the machine PATH already, new terminals find it too: nothing to add.
@@ -765,6 +790,40 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			Say "  `$env:RIGHTNOW_ADD_TO_PATH = '1'"
 			Say ''
 			Say 'Until then the full paths below work.'
+		}
+		# Another rightnow earlier on this window's PATH (a new terminal gets
+		# the same order: machine, then user) would run in place of this one
+		# when a person types the name. It is never touched; the warning says
+		# which one and why.
+		$firstOther = ''
+		try {
+			$exts = @(([string]$env:PATHEXT) -split ';' | Where-Object { $_ })
+			if ($exts.Count -eq 0) { $exts = @('.COM', '.EXE', '.BAT', '.CMD') }
+			foreach ($dir in @(([string]$env:Path) -split ';' |ForEach-Object { $_.Trim().TrimEnd('\') } | Where-Object { $_ })) {
+				if ($dir -ieq $InstallDir.TrimEnd('\')) { break }
+				foreach ($ext in $exts) {
+					$candidate = Join-Path $dir ('rightnow' + $ext.ToLowerInvariant())
+					if (Test-Path -LiteralPath $candidate -PathType Leaf) { $firstOther = $candidate; break }
+				}
+				if ($firstOther) { break }
+			}
+		} catch { }
+		if ($firstOther) {
+			$isOlder = $false
+			try {
+				$otherItem = Get-Item -LiteralPath $firstOther -Force
+				$isOlder = ($otherItem.Length -le 1MB) -and ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($firstOther)) -match 'rightnow_cli')
+			} catch { }
+			Say ''
+			Say "Another rightnow comes first on your PATH: $firstOther"
+			if ($isOlder) {
+				Say 'It is an older, unrelated program (the Python package rightnow-cli 1.x).'
+				Say 'Typing rightnow runs it, not this one. Remove it (pip uninstall rightnow-cli),'
+				Say "or put $InstallDir before $(Split-Path -Parent $firstOther) on your PATH."
+			} else {
+				Say "Typing rightnow runs that one, not this one. Put $InstallDir before"
+				Say "$(Split-Path -Parent $firstOther) on your PATH, or use the full paths below."
+			}
 		}
 		# Exact lines with the full path, doctor first: they run before PATH is set and in a new terminal.
 		# PowerShell runs a quoted path only after &. cmd takes no single quotes, so its line (which Git Bash

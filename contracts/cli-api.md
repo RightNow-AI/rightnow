@@ -80,7 +80,7 @@ A private model's name is shown only to its own workspace.
 - `headline`, and `rows` (at most 64), each row as `metric` (`tokens_per_second_per_user` or `first_token_ms`), `percentile`, `concurrency`, `stock` and `ours` (numbers or null) and `state` (`provisional` or `confirmed`). A row of any other metric is dropped.
 - `end.result` as `end`: `gain_confirmed`, `no_kernel_gain`, `failed_ours` or `cancelled`.
 
-A member that is absent or null reads as null, and a word not listed here reads as `unknown`. A run whose `kit_state` reads `ready` or `payment_pending` names `rightnow kit pull <id> --dir ~/rightnow/<id>` as its next step (0.1.4): the pull itself delivers a paid kit once its payment clears, and answers 402 `payment_not_cleared` until then, with `error.data.opens_utc` (`YYYY-MM-DDTHH:MM[:SS]Z`) when the API knows when it clears. `verified` (0.1.4) is a run whose kit passed its own verify on the customer's machine; the API sends it only once 0.1.4 is the oldest release it answers.
+A member that is absent or null reads as null, and a word not listed here reads as `unknown`. A run whose `kit_state` reads `ready` or `payment_pending` names `rightnow kit pull <id> --dir ~/rightnow/<id>` as its next step (2.0.0): the pull itself delivers a paid kit once its payment clears, and answers 402 `payment_not_cleared` until then, with `error.data.opens_utc` (`YYYY-MM-DDTHH:MM[:SS]Z`) when the API knows when it clears. `verified` (2.0.0) is a run whose kit passed its own verify on the customer's machine; the API sends it only once 2.0.0 is the oldest release it answers.
 
 `kit` is the run's newest kit, the one `GET /optimizations/{id}/kit` would send (its `kit_id` is that manifest's). `rightnow update` reads it to decide whether there is anything to take. `reason` says why it was built (`kernels`: faster kernels for the same model and engine; `model_revision`, `engine_version`, `gpu`: made for a new model revision, engine version or GPU type; `first`: the run's first kit). `gain` is its measured gain over stock at the run's headline load, as a ratio, or absent. A run with no kit yet answers `null`. An unknown `state` or `reason` reads as unknown and is never taken.
 
@@ -111,7 +111,7 @@ POST /optimizations     (scope optimizations:request)
 - **`pay_url`** must be an `https://*.rightnowai.co` page, or the CLI refuses to show it, as with the device page.
 - **Abuse:** at most 5 open unpaid orders a workspace, and the console's own request limit. An order nobody pays is withdrawn by the console's existing sweep.
 
-On the CLI (0.1.5, once the API route exists): `rightnow optimize <org/name> --gpu <kind|here> [--count N] [--engine vllm|sglang] [--engine-version V] [--preference P]`, and the same as an MCP tool that is not read-only (the agent's host asks the person first). `--gpu here` maps this machine's GPU (`doctor`) to a `gpu_kind` from `/catalog`. `rightnow run <id> --wait` follows the order to a kit, printing states only.
+On the CLI (2.1.0, once the API route exists): `rightnow optimize <org/name> --gpu <kind|here> [--count N] [--engine vllm|sglang] [--engine-version V] [--preference P]`, and the same as an MCP tool that is not read-only (the agent's host asks the person first). `--gpu here` maps this machine's GPU (`doctor`) to a `gpu_kind` from `/catalog`. `rightnow run <id> --wait` follows the order to a kit, printing states only.
 
 ## Trace
 

@@ -30,7 +30,7 @@ const s = (v: unknown, max = 80) => (typeof v === "string" ? clean(v, max) : nul
 const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 // "waiting": the run has not started measuring yet (requested, quoted, in review or queued for its GPU).
-// verified: the kit passed its own verify on the customer's machine (once 0.1.4 is the oldest release answered).
+// verified: the kit passed its own verify on the customer's machine (once 2.0.0 is the oldest release answered).
 const STATES = ["waiting", "measuring", "provisional", "confirmed", "verified", "no_gain", "failed"] as const;
 const KIT_STATES = ["locked", "payment_pending", "ready"] as const;
 const word = <T extends string>(v: unknown, list: readonly T[]): T | "unknown" => (list.includes(v as T) ? (v as T) : "unknown");
@@ -75,7 +75,7 @@ function runRow(x: Record<string, unknown>): RunRow | null {
 
 const obj = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
-// The closed words of rightnow-run-event.v1 (uk-run-event.v1 before 0.1.4) that `rightnow run` hands on.
+// The closed words of rightnow-run-event.v1 (uk-run-event.v1 before 2.0.0) that `rightnow run` hands on.
 const GRADES = ["exact", "tiny"] as const;
 const METRICS = ["tokens_per_second_per_user", "first_token_ms"] as const;
 const ROW_STATES = ["provisional", "confirmed"] as const;

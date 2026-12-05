@@ -1,0 +1,220 @@
+name: smoke-release
+
+# Installs one version of the rightnow CLI the ways a person does, on every system it ships for, and reads what arrives:
+# every leg must print `rightnow <version>`, and the binaries npm and pip put on the machine must be the signed release's
+# own bytes. registries.yml calls it twice: with from=packed before anything is published (this commit's installers,
+# the packed npm tarballs and wheels, the release files already on the download host), then with from=published (the
+# website's installers, npm and PyPI). It can also be started by hand for a published version. It reads public files
+# only, and writes nothing outside its own runners.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      from:
+        description: "packed or published"
+        type: string
+        required: true
+      npm:
+        type: boolean
+        default: true
+      pypi:
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "A published version, like 2.0.0"
+        type: string
+        required: true
+      npm:
+        description: "Install from npm too"
+        type: boolean
+        default: true
+      pypi:
+        description: "Install from PyPI too"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  V: ${{ inputs.version }}
+  FROM: ${{ inputs.from || 'published' }}
+  NPM: ${{ inputs.npm }}
+  PYPI: ${{ inputs.pypi }}
+  PIPX_VERSION: "1.19.2"
+  UV_VERSION: "0.13.13"
+
+jobs:
+  linux:
+    name: Linux x64 (installer, npm, pip, pipx, uv, glibc 2.17)
+    if: github.repository == 'RightNow-AI/rightnow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PLATFORM: linux-x64
+      # CentOS 7: glibc 2.17, the floor the manylinux_2_17 wheels name.
+      GLIBC_IMAGE: centos@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: env.FROM == 'packed'
+        with:
+          name: packages
+          path: dist
+      - name: The installer, piped as a person does
+        run: bash scripts/smoke-legs.sh installer
+      - name: npm
+        if: env.NPM == 'true'
+        run: bash scripts/smoke-legs.sh npm
+      - name: pip, in a venv
+        if: env.PYPI == 'true'
+        run: bash scripts/smoke-legs.sh pip
+      - name: pipx
+        if: env.PYPI == 'true'
+        run: bash scripts/smoke-legs.sh pipx
+      - name: uv
+        if: env.PYPI == 'true'
+        run: bash scripts/smoke-legs.sh uv
+      - name: What the website serves at /cli/install.sh
+        if: env.FROM == 'published'
+        continue-on-error: true
+        run: |
+          curl -fsS https://www.rightnowai.co/cli/install.sh -o "$RUNNER_TEMP/site-install.sh"
+          cmp "$RUNNER_TEMP/site-install.sh" scripts/install.sh && echo "the website serves this commit's installer"
+
+  containers:
+    name: ${{ matrix.name }}
+    if: github.repository == 'RightNow-AI/rightnow'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Alpine x64 (BusyBox wget, no curl)"
+            os: ubuntu-24.04
+            image: alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+            want: linux-x64-musl
+            busybox: "true"
+          - name: "Alpine arm64"
+            os: ubuntu-24.04-arm
+            image: alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+            want: linux-arm64-musl
+            busybox: "false"
+          - name: "CUDA base image x64"
+            os: ubuntu-24.04
+            image: nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2
+            want: linux-x64
+            busybox: "false"
+          - name: "CUDA base image arm64"
+            os: ubuntu-24.04-arm
+            image: nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2
+            want: linux-arm64
+            busybox: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: env.FROM == 'packed'
+        with:
+          name: packages
+          path: dist
+      - name: Install in the container (installer, then pip)
+        env:
+          WANT: ${{ matrix.want }}
+          BUSYBOX: ${{ matrix.busybox }}
+          IMAGE: ${{ matrix.image }}
+        run: docker run --rm -e V -e FROM -e WANT -e PYPI -e BUSYBOX -v "$GITHUB_WORKSPACE:/w:ro" "$IMAGE" sh /w/scripts/smoke-container.sh
+
+  windows:
+    name: Windows x64 (Git Bash, PowerShell 5.1 and 7, npm, pip)
+    if: github.repository == 'RightNow-AI/rightnow'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      PLATFORM: windows-x64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: env.FROM == 'packed'
+        with:
+          name: packages
+          path: dist
+      - name: The installer in Git Bash, piped as a person does
+        run: bash scripts/smoke-legs.sh installer
+      - name: npm
+        if: env.NPM == 'true'
+        run: bash scripts/smoke-legs.sh npm
+      - name: pip, in a venv
+        if: env.PYPI == 'true'
+        run: bash scripts/smoke-legs.sh pip
+      - name: Windows PowerShell 5.1, piped as a person does (irm | iex)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:V -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "bad version $env:V" }
+          $env:RIGHTNOW_VERSION = $env:V
+          $env:RIGHTNOW_INSTALL_DIR = "$env:RUNNER_TEMP\rn-ps51"
+          if ($env:FROM -eq 'packed') { $script = Get-Content -Raw scripts/install.ps1 } else { $script = irm https://www.rightnowai.co/cli/install.ps1 }
+          $script | iex 6>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\ps51.log"
+          if (-not (Select-String -Path "$env:RUNNER_TEMP\ps51.log" -SimpleMatch 'Signature verified' -Quiet)) { throw 'no verified signature' }
+          $got = & "$env:RUNNER_TEMP\rn-ps51\rightnow.exe" --version
+          Write-Output $got
+          if ($got -ne "rightnow $env:V") { throw "got $got" }
+          # rightnow resolves by name in the same window, with no PATH set by hand.
+          $resolved = (Get-Command rightnow).Source
+          if ($resolved -ne "$env:RUNNER_TEMP\rn-ps51\rightnow.exe") { throw "rightnow resolves to $resolved" }
+      - name: PowerShell 7, as a script block with parameters
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:FROM -eq 'packed') { $script = Get-Content -Raw scripts/install.ps1 } else { $script = irm https://www.rightnowai.co/cli/install.ps1 }
+          & ([scriptblock]::Create($script)) -Version $env:V -InstallDir "$env:RUNNER_TEMP\rn-ps7"
+          $got = & "$env:RUNNER_TEMP\rn-ps7\rightnow.exe" --version
+          Write-Output $got
+          if ($got -ne "rightnow $env:V") { throw "got $got" }
+      - name: What the website serves at /cli/install.ps1
+        if: env.FROM == 'published'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://www.rightnowai.co/cli/install.ps1 -OutFile "$env:RUNNER_TEMP\site-install.ps1"
+          if ((Get-FileHash "$env:RUNNER_TEMP\site-install.ps1").Hash -eq (Get-FileHash scripts/install.ps1).Hash) { "the website serves this commit's installer" } else { throw 'the website serves another install.ps1' }
+
+  macos:
+    name: macOS arm64 (installer, npm, pip)
+    if: github.repository == 'RightNow-AI/rightnow'
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      PLATFORM: darwin-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: env.FROM == 'packed'
+        with:
+          name: packages
+          path: dist
+      - name: The installer, piped as a person does
+        run: bash scripts/smoke-legs.sh installer
+      - name: npm
+        if: env.NPM == 'true'
+        run: bash scripts/smoke-legs.sh npm
+      - name: pip, in a venv
+        if: env.PYPI == 'true'
+        run: bash scripts/smoke-legs.sh pip

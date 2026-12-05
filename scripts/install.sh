@@ -34,9 +34,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 0.1.3 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.0.0 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "0.1.3" or "v0.1.3".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.0.0" or "v2.0.0".
 #                                          Default: the newest release. A
 #                                          release older than MIN_RELEASE is
 #                                          refused unless RIGHTNOW_ALLOW_OLD=1.
@@ -107,10 +107,10 @@ DOWNLOAD_BASE_DEFAULT="https://releases.rightnowai.co/rightnow-cli"
 # The oldest release a default install takes from `latest`. That file is not
 # signed, and every older release still verifies, so without this floor
 # whoever can rewrite it could hand out an old release. This file is served
-# by the website, not the release bucket, and publish.ts refuses a release
-# whose installers name another floor. A pinned --version is the caller's own
-# choice and is not held to it.
-MIN_RELEASE="0.1.3"
+# by the website, not the release bucket, and the release upload refuses a
+# release whose installers name another floor. A pinned --version is the
+# caller's own choice and is not held to it.
+MIN_RELEASE="2.0.0"
 BINARY_NAME="rightnow"
 NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 
@@ -151,6 +151,21 @@ die() {
 
 have() {
 	command -v "$1" >/dev/null 2>&1
+}
+
+# True when $1 is a launcher of an older, unrelated program also named rightnow
+# (the Python package rightnow-cli 1.x): the bash wrapper its installer wrote
+# into ~/.local/bin (`source <venv>/bin/activate`, then `exec rightnow "$@"`),
+# or a pip launcher of its module rightnow_cli. Only a small plain file is read;
+# a link, a folder or a binary is never one.
+is_older_rightnow() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	older_size="$(wc -c <"$1" 2>/dev/null | tr -d ' ')" || return 1
+	[ -n "$older_size" ] && [ "$older_size" -le 4096 ] || return 1
+	grep -q 'rightnow_cli' "$1" 2>/dev/null && return 0
+	head -n 1 "$1" | grep -q '^#!/bin/bash' &&
+		grep -q '/bin/activate"$' "$1" &&
+		grep -q '^exec rightnow "\$@"$' "$1"
 }
 
 cleanup() {
@@ -195,7 +210,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "0.1.3" or "v0.1.3". Default: newest.
+  --version VALUE       Release to install, "2.0.0" or "v2.0.0". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, for example linux-x64. Default: detected.
@@ -230,7 +245,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 0.1.3."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.0.0."
 		version_req="$2"
 		shift
 		;;
@@ -648,7 +663,7 @@ resolve_latest_tag() {
 # below can be compared against a copy that did not arrive with this file.
 #
 # The key below is the RightNow CLI release key (Ed25519, held in RightNow's
-# secret store, pinned by scripts/pin-release-key.ts). If
+# secret store, pinned here when the key was made). If
 # RELEASE_KEY_FINGERPRINT is ever empty, prepare_signature_check refuses every
 # install, and that refusal is not skippable by RIGHTNOW_ALLOW_UNSIGNED or by a
 # --base-url mirror.
@@ -969,10 +984,10 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 0.1.3" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.0.0" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
-		# on purpose (security, 12-04).
+		# on purpose.
 		if version_below "$release_version" "$MIN_RELEASE" && [ "${RIGHTNOW_ALLOW_OLD:-}" != 1 ]; then
 			die "${release_version} is older than ${MIN_RELEASE}, the oldest this installer takes. Nothing has been installed." \
 				"Install the newest release instead: leave out --version and RIGHTNOW_VERSION."
@@ -983,7 +998,7 @@ else
 		release_tag="$(resolve_latest_tag || true)"
 		if [ -z "$release_tag" ]; then
 			die "could not work out the newest release." \
-				"Check the network, or pin one: --version 0.1.3"
+				"Check the network, or pin one: --version 2.0.0"
 		fi
 		if version_below "${release_tag#v}" "$MIN_RELEASE"; then
 			die "the newest release is named as ${release_tag#v}, older than ${MIN_RELEASE}, the oldest this installer takes." \
@@ -1210,9 +1225,23 @@ if [ -n "$exe_suffix" ] && [ -e "$destination" ]; then
 		"could not move ${destination} aside." \
 		"Nothing has been replaced. Stop any rightnow that is running (an agent's MCP server), then run this again."
 fi
+# An older, unrelated rightnow (the Python package rightnow-cli 1.x) put its
+# launcher at this same path, ~/.local/bin/rightnow. It is set aside beside it,
+# never deleted, so whoever still uses that program keeps it.
+older_kept=""
+if [ -z "$exe_suffix" ] && is_older_rightnow "$destination"; then
+	older_kept="${destination}.older"
+	if [ -e "$older_kept" ]; then older_kept="${destination}.older.$$"; fi
+	mv "$destination" "$older_kept" || die \
+		"could not move ${destination} aside: it is the launcher of an older program named rightnow." \
+		"Nothing has been replaced."
+fi
 if ! mv -f "$staged_path" "$destination"; then
 	if [ -n "$previous_path" ]; then
 		mv -f "$previous_path" "$destination" 2>/dev/null
+	fi
+	if [ -n "$older_kept" ]; then
+		mv "$older_kept" "$destination" 2>/dev/null
 	fi
 	die "could not move the new binary into ${destination}." \
 		"Nothing has been replaced."
@@ -1227,6 +1256,32 @@ fi
 
 say ""
 say "Installed ${installed_version} to ${destination}"
+if [ -n "$older_kept" ]; then
+	say ""
+	say "${destination} was the launcher of an older program also named rightnow"
+	say "(the Python package rightnow-cli 1.x). It is kept, unchanged, at:"
+	say "  ${older_kept}"
+fi
+
+# Another rightnow earlier on PATH would run in place of this one when a person
+# types the name. It is never touched; the warning says which one and why.
+first_on_path="$(command -v "${BINARY_NAME}${exe_suffix}" 2>/dev/null || command -v "$BINARY_NAME" 2>/dev/null || true)"
+if [ -n "$first_on_path" ] && [ -e "$first_on_path" ]; then
+	first_dir="$(cd -P "$(dirname "$first_on_path")" 2>/dev/null && pwd)"
+	install_dir_real="$(cd -P "$install_dir" 2>/dev/null && pwd)"
+	if [ -n "$first_dir" ] && [ "$first_dir" != "$install_dir_real" ]; then
+		say ""
+		say "Another ${BINARY_NAME} comes first on your PATH: ${first_on_path}"
+		if is_older_rightnow "$first_on_path"; then
+			say "It is an older, unrelated program (the Python package rightnow-cli 1.x)."
+			say "Typing ${BINARY_NAME} runs it, not this one. Remove it (pip uninstall rightnow-cli),"
+			say "or put ${install_dir} before $(dirname "$first_on_path") on your PATH."
+		else
+			say "Typing ${BINARY_NAME} runs that one, not this one. Put ${install_dir} before"
+			say "$(dirname "$first_on_path") on your PATH, or use the full path below."
+		fi
+	fi
+fi
 
 # The next lines are exact commands with the full path, doctor first: they run
 # before PATH is set and in a new shell, so a person or an agent can paste them.

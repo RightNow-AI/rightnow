@@ -230,6 +230,63 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(out.stdout).toContain("SIGNATURE NOT CHECKED: SHA256SUMS.sig is not there on this file mirror.");
 	});
 
+	// An older, unrelated program is also named rightnow (the Python package rightnow-cli 1.x). Its installer wrote
+	// %LOCALAPPDATA%\Microsoft\WindowsApps\rightnow.bat, which comes before the install folder on PATH. That exact small
+	// launcher is set aside, never deleted; any other rightnow earlier on PATH is named, never touched.
+	const OLDER_BAT = '@echo off\r\ncall "C:\\Users\\u\\.rightnow-venv\\Scripts\\activate.bat"\r\npython -m rightnow_cli %*\r\n';
+	const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "Path";
+	const system = [process.env.SystemRoot ?? "C:\\Windows", "System32"].join("\\");
+	const installWith = (m: { url: string; install: string }, env: { localAppData: string; earlier?: string }) =>
+		run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], {
+			LOCALAPPDATA: env.localAppData,
+			[pathKey]: [...(env.earlier ? [env.earlier] : []), m.install, system, `${system}\\WindowsPowerShell\\v1.0`].join(";"),
+		});
+
+	itWin("the older program's WindowsApps\\rightnow.bat is set aside beside itself, unchanged", () => {
+		const m = mirror();
+		const local = scratch();
+		const apps = path.join(local, "Microsoft", "WindowsApps");
+		mkdirSync(apps, { recursive: true });
+		writeFileSync(path.join(apps, "rightnow.bat"), OLDER_BAT);
+		const out = installWith(m, { localAppData: local });
+		expect(out.status, out.stdout + out.stderr).toBe(0);
+		expect(existsSync(path.join(apps, "rightnow.bat"))).toBe(false);
+		expect(readFileSync(path.join(apps, "rightnow.bat.older"), "utf8")).toBe(OLDER_BAT);
+		expect(out.stdout).toContain("WindowsApps\\rightnow.bat was the launcher of an older program also named rightnow");
+		expect(out.stdout).not.toContain("comes first on your PATH");
+	});
+
+	itWin("any other rightnow.bat in WindowsApps is left as it is", () => {
+		const m = mirror();
+		const local = scratch();
+		const apps = path.join(local, "Microsoft", "WindowsApps");
+		mkdirSync(apps, { recursive: true });
+		const mine = "@echo off\r\necho mine\r\n";
+		writeFileSync(path.join(apps, "rightnow.bat"), mine);
+		const out = installWith(m, { localAppData: local });
+		expect(out.status, out.stdout + out.stderr).toBe(0);
+		expect(readFileSync(path.join(apps, "rightnow.bat"), "utf8")).toBe(mine);
+		expect(readdirSync(apps)).toEqual(["rightnow.bat"]);
+		expect(out.stdout).not.toContain("older program");
+	});
+
+	itWin("a rightnow earlier on PATH is named, the older program with how to remove it, and neither is touched", () => {
+		for (const [body, line] of [
+			[OLDER_BAT, "It is an older, unrelated program (the Python package rightnow-cli 1.x)."],
+			["@echo off\r\necho other\r\n", "Typing rightnow runs that one, not this one."],
+		] as const) {
+			const m = mirror();
+			const earlier = path.join(scratch(), "earlier");
+			mkdirSync(earlier);
+			writeFileSync(path.join(earlier, "rightnow.bat"), body);
+			const out = installWith(m, { localAppData: scratch(), earlier });
+			expect(out.status, out.stdout + out.stderr).toBe(0);
+			expect(out.stdout).toContain(`Another rightnow comes first on your PATH: ${path.join(earlier, "rightnow.bat")}`);
+			expect(out.stdout).toContain(line);
+			expect(readFileSync(path.join(earlier, "rightnow.bat"), "utf8")).toBe(body);
+		}
+	});
+
 	itWin("the last lines are full-path commands with doctor before login, and say this build cannot run kit steps", () => {
 		const m = mirror();
 		const out = install(m);
@@ -275,7 +332,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 
 	// `latest` is not signed and every older release still verifies: a default install refuses a `latest` below the
 	// floor the installer carries (review of 2026-12-04). A pinned version below it is refused too, unless
-	// RIGHTNOW_ALLOW_OLD=1 says so on purpose (security, 12-04).
+	// RIGHTNOW_ALLOW_OLD=1 says so on purpose.
 	itWin("refuses a latest, or a pinned version, older than its floor; RIGHTNOW_ALLOW_OLD=1 lets a pinned one through", () => {
 		const root = scratch();
 		writeFileSync(path.join(root, "latest"), "0.1.1\n");

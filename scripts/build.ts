@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
-import { binaryName, TARGETS } from "./targets.ts";
+import { binaryName, COMPILE_FLAGS, TARGETS } from "./targets.ts";
 
 const root = join(import.meta.dir, "..");
 const dist = join(root, "dist");
@@ -31,11 +31,8 @@ const sums: string[] = [];
 for (const n of names) {
   const file = binaryName(n);
   const out = join(dist, file);
-  // A compiled Bun binary loads .env and bunfig.toml from the folder it runs in unless told not to: a customer's project
-  // folder could then set RIGHTNOW_* names (the API address among them). The release binary reads no file it was not
-  // asked to read.
   const p = Bun.spawnSync(
-    ["bun", "build", "--compile", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json", "--minify", "--sourcemap=none", `--target=${TARGETS[n]}`, "--outfile", out, join(root, "src/main.ts")],
+    ["bun", "build", "--compile", ...COMPILE_FLAGS, `--target=${TARGETS[n]}`, "--outfile", out, join(root, "src/main.ts")],
     { stdout: "inherit", stderr: "inherit" },
   );
   if (p.exitCode !== 0) throw new Error(`build failed for ${n}`);

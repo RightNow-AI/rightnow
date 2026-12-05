@@ -1,6 +1,7 @@
 import { arch, platform } from "node:os";
 import { SIGN_IN_HINT, type ErrorCode } from "../core/codes.ts";
 import { CliError, runPage, tellPerson } from "../core/errors.ts";
+import { NPM_PACKAGE, NPM_PLAIN_PACKAGE } from "../core/packages.ts";
 import { VERSION } from "../core/version.ts";
 import { ID } from "../kit/manifest.ts";
 
@@ -69,9 +70,16 @@ function runOf(path: string): string | null {
   return id && ID.test(id) ? id : null;
 }
 
-/** The installer line for this machine, as its own shell takes it (Git Bash on Windows takes the sh one). */
+/**
+ * The installer line for this machine, as its own shell takes it (Git Bash on Windows takes the sh one). An npm copy
+ * updates under the name it was installed by: both names put the same `rightnow` command on the path, so the other
+ * name's line would stop on that command's link (npm EEXIST). A global rightnow-cli holds the binary in its own
+ * node_modules.
+ */
 export function installCommand(platform: string = process.platform, env: Record<string, string | undefined> = process.env, execPath: string = process.execPath): string {
-  if (execPath.split(/[\\/]/).includes("node_modules")) return "npm i -g @rightnowai/cli@latest";
+  const parts = execPath.split(/[\\/]/);
+  if (parts.some((p, i) => p === NPM_PLAIN_PACKAGE && parts[i - 1] === "node_modules")) return `npm i -g ${NPM_PLAIN_PACKAGE}@latest`;
+  if (parts.includes("node_modules")) return `npm i -g ${NPM_PACKAGE}@latest`;
   return platform === "win32" && !env.MSYSTEM ? "irm https://www.rightnowai.co/cli/install.ps1 | iex (in PowerShell)" : "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh";
 }
 

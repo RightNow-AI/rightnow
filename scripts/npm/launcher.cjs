@@ -77,10 +77,31 @@ function unsignedReason(bin, target, keyPem) {
   return null;
 }
 
-function binaryPath(target) {
-  const pkg = `@rightnowai/cli-${target}`;
-  const file = target.startsWith("windows") ? "rightnow.exe" : "rightnow";
-  return join(dirname(require.resolve(`${pkg}/package.json`)), "bin", file);
+/**
+ * Why the platform package is not this release's own, or null when both package.json files name one version: npm pins
+ * each platform package to the command's exact version, so any other is a broken or changed install.
+ */
+function versionReason(ownManifest, platformManifest) {
+  let own;
+  let theirs;
+  try {
+    own = JSON.parse(readFileSync(ownManifest, "utf8")).version;
+  } catch (_) {
+    return "this command's own package.json cannot be read";
+  }
+  try {
+    theirs = JSON.parse(readFileSync(platformManifest, "utf8")).version;
+  } catch (_) {
+    return "its package.json cannot be read";
+  }
+  if (typeof own !== "string" || own !== theirs) return `it is version ${String(theirs)} and this command is ${String(own)}`;
+  return null;
+}
+
+/** The platform package's package.json and binary. */
+function platformPaths(target) {
+  const manifest = require.resolve(`@rightnowai/cli-${target}/package.json`);
+  return { manifest, bin: join(dirname(manifest), "bin", target.startsWith("windows") ? "rightnow.exe" : "rightnow") };
 }
 
 function run() {
@@ -90,12 +111,18 @@ function run() {
     return process.exit(1);
   }
   let bin;
+  let manifest;
   let mode;
   try {
-    bin = binaryPath(target);
+    ({ bin, manifest } = platformPaths(target));
     mode = statSync(bin).mode;
   } catch (_) {
     process.stderr.write(`rightnow: the package @rightnowai/cli-${target} is missing. Reinstall without --no-optional or --omit=optional: npm i -g @rightnowai/cli\n`);
+    return process.exit(1);
+  }
+  const versionWhy = versionReason(join(__dirname, "..", "package.json"), manifest);
+  if (versionWhy) {
+    process.stderr.write(`rightnow: not started: @rightnowai/cli-${target} is not this release's own (${versionWhy}). Reinstall: npm i -g @rightnowai/cli\n`);
     return process.exit(1);
   }
   // A package packed on a file system with no executable bit arrives as 0644. A failed chmod is its own message: the
@@ -120,7 +147,14 @@ function run() {
     process.stderr.write(`rightnow: not started: the binary in @rightnowai/cli-${target} is not the signed RightNow release (${why}). Reinstall: npm i -g @rightnowai/cli, or use the signed installer: curl -fsSL https://www.rightnowai.co/cli/install.sh | sh\n`);
     return process.exit(1);
   }
-  const child = spawn(bin, process.argv.slice(2), { stdio: "inherit" });
+  // Windows refuses a file it cannot run at once (spawn throws, no error event): the same message as the event below.
+  let child;
+  try {
+    child = spawn(bin, process.argv.slice(2), { stdio: "inherit" });
+  } catch (err) {
+    process.stderr.write(`rightnow: could not start ${bin}: ${err && err.message}\n`);
+    return process.exit(1);
+  }
   // A terminal's Ctrl-C reaches the binary itself (same process group); a signal sent to this process alone is passed
   // on. The terminal is judged from the descriptors, without opening process.stdin. On Windows a forwarded SIGINT
   // kills the child outright, and the console already delivers Ctrl-C to it, so SIGINT is never forwarded there.
@@ -144,5 +178,7 @@ function run() {
   });
 }
 
-module.exports = { platformFor, sha256File, unsignedReason };
+// run is exported for the npm package rightnow-cli, whose bin is only `require("@rightnowai/cli/bin/rightnow.js").run()`:
+// both names start this one launcher. A require alone starts nothing.
+module.exports = { platformFor, run, sha256File, unsignedReason, versionReason };
 if (require.main === module) run();

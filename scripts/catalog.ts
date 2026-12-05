@@ -14,7 +14,9 @@ import type { Command, Param } from "../src/commands.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { EXIT } from "../src/core/errors.ts";
 import { toolName } from "../src/mcp.ts";
+import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_LIVE_FROM, PYPI_PACKAGE } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
+import { compareVersions } from "./bump.ts";
 import { agentPromptTemplate, PLACEHOLDERS } from "./agent-prompt.ts";
 import { binaryName, DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, TARGETS } from "./targets.ts";
 
@@ -93,17 +95,32 @@ const JSON_FLAG = [
   "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download (kit pull and update) and recording (trace record). stdout holds the result only.",
 ].join(" ");
 
+// PyPI's rightnow-cli holds an older product's release, 1.0.0. pip, pipx and uv install the highest version, so a PyPI
+// install line is shown only once PyPI carries ours (PYPI_LIVE_FROM), and never below 2.0.0, the first version the
+// registries take: before that, `pipx install rightnow-cli` would install the older release.
+export const PYPI_FIRST_VERSION = "2.0.0";
+/** Whether PyPI is a channel of this version: a PyPI name is set, and PyPI carries ours from a version at or below it. */
+export const pypiChannel = (version: string, liveFrom: string | null = PYPI_LIVE_FROM): boolean =>
+  PYPI_PACKAGE !== null && liveFrom !== null && compareVersions(liveFrom, PYPI_FIRST_VERSION) >= 0 && compareVersions(version, liveFrom) >= 0;
+const pypiLines = pypiChannel(VERSION);
+
 const base = {
-  package: "@rightnowai/cli",
+  package: NPM_PACKAGE,
+  // pypi is null for a version PyPI cannot serve (above), so no page or agent names that project for it.
+  // npm is the name the install line prints; npm_scoped is the same command under its scoped name.
+  packages: { npm: NPM_PLAIN_PACKAGE, npm_scoped: NPM_PACKAGE, pypi: pypiLines ? PYPI_PACKAGE : null },
   bin: "rightnow",
   version: VERSION,
-  // npm_live: the package is on npm (0.1.2 and its seven platform packages since 2026-12-04, each read back with
-  // `npm view`; npm's binary is the signed release's own bytes). A new version reaches npm after its release files.
-  install: { binary: `curl -fsSL ${INSTALL_URL} | sh`, powershell: `irm ${INSTALL_PS1_URL} | iex`, npm: "npm i -g @rightnowai/cli", npm_live: true },
-  // Whether THIS version's files are published (0.1.0, 0.1.1, 0.1.2 and 0.1.3 were, all on 2026-12-04, each file read
-  // back). The installer itself always works: it installs `latest` and checks SHA256SUMS against its pinned signature.
+  // A version's lines go out with its release: the website copies the catalog only after the release's files, npm and
+  // PyPI are all published and tested.
+  install: {
+    binary: `curl -fsSL ${INSTALL_URL} | sh`,
+    powershell: `irm ${INSTALL_PS1_URL} | iex`,
+    npm: `npm i -g ${NPM_PLAIN_PACKAGE}`,
+    uv: pypiLines ? `uv tool install ${PYPI_PACKAGE}` : null,
+    pipx: pypiLines ? `pipx install ${PYPI_PACKAGE}` : null,
+  },
   downloads: {
-    live: true,
     installer: INSTALL_URL,
     installer_powershell: INSTALL_PS1_URL,
     base: `${DOWNLOAD_BASE}/${VERSION}/`,
@@ -176,7 +193,13 @@ export function catalogMarkdown(catalog: Catalog): string {
     "```powershell",
     catalog.install.powershell,
     "```",
-    ...(catalog.install.npm_live ? ["", "Or with npm:", "", "```sh", catalog.install.npm, "```"] : []),
+    ...(catalog.install.uv && catalog.install.pipx ? ["", "In a Python environment or a GPU container:", "", "```sh", catalog.install.uv, catalog.install.pipx, "```"] : []),
+    "",
+    "With npm (Node 18 or newer):",
+    "",
+    "```sh",
+    catalog.install.npm,
+    "```",
     "",
     catalog.json_flag,
   ].join("\n");

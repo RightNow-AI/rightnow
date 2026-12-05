@@ -288,7 +288,7 @@ itPosix("the last lines are full-path commands with doctor before login, and onl
 	}
 });
 
-describe("the release floor (security, 12-04)", () => {
+describe("the release floor", () => {
 	itPosix("a pinned release older than the floor is refused before anything is downloaded", () => {
 		const f = fixture();
 		const run = spawnSync(shell, [shippedScript, "--version", "0.1.2", "--install-dir", shellPath(f.install)], { cwd: f.root, env: cleanedEnv(f.root), encoding: "utf8", timeout: 60_000 });
@@ -302,6 +302,94 @@ describe("the release floor (security, 12-04)", () => {
 		const text = readFileSync(shippedScript, "utf8");
 		const shown = text.split("\n").filter((line) => /^\s*"/.test(line) || /\bdie\b/.test(line));
 		expect(shown.filter((line) => line.includes("RIGHTNOW_ALLOW_UNSIGNED=1"))).toEqual([]);
+	});
+});
+
+// An older, unrelated program is also named rightnow (the Python package rightnow-cli 1.x). Its installer wrote a bash
+// wrapper into ~/.local/bin, this installer's default folder, and pip writes a launcher of its module rightnow_cli. Such a
+// launcher at the install path is set aside, never deleted; any other rightnow earlier on PATH is named, never touched.
+describe("another program named rightnow", () => {
+	const OLDER_WRAPPER = '#!/bin/bash\nsource "/home/u/.rightnow-venv/bin/activate"\nexec rightnow "$@"\n';
+	const OLDER_PIP = "#!/usr/bin/python3\n# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom rightnow_cli.cli_minimal import main\nif __name__ == '__main__':\n    sys.exit(main())\n";
+	// PATH as the installer sees it: `first` (when given), then the install folder, then this machine's own.
+	const pathEnv = (f: Fixture, first?: string): Record<string, string> => {
+		const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+		return { [key]: [...(first ? [first] : []), f.install, process.env[key] ?? ""].join(path.delimiter) };
+	};
+
+	for (const [name, older] of [["its bash wrapper", OLDER_WRAPPER], ["a pip launcher of it", OLDER_PIP]] as const) {
+		it(`${name} at the install path is set aside beside it, unchanged, and the new binary takes the name`, () => {
+			const f = fixture();
+			writeMirror(f, "rightnow-linux-x64", f.bytes);
+			writeFileSync(path.join(f.install, "rightnow"), older);
+			const result = runInstall(shippedScript, f, [], pathEnv(f));
+			expect(result.status, output(result)).toBe(0);
+			expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+			expect(readFileSync(path.join(f.install, "rightnow.older"), "utf8")).toBe(older);
+			expect(output(result)).toContain("was the launcher of an older program also named rightnow");
+			expect(output(result)).not.toContain("comes first on your PATH");
+		});
+	}
+
+	it("a second install keeps the first set-aside copy and names a new one", () => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		writeFileSync(path.join(f.install, "rightnow.older"), "kept from before\n");
+		writeFileSync(path.join(f.install, "rightnow"), OLDER_WRAPPER);
+		const result = runInstall(shippedScript, f, [], pathEnv(f));
+		expect(result.status, output(result)).toBe(0);
+		expect(readFileSync(path.join(f.install, "rightnow.older"), "utf8")).toBe("kept from before\n");
+		const named = readdirSync(f.install).filter((n) => /^rightnow\.older\.\d+$/u.test(n));
+		expect(named.length).toBe(1);
+		expect(readFileSync(path.join(f.install, named[0]!), "utf8")).toBe(OLDER_WRAPPER);
+	});
+
+	it("an earlier rightnow of ours, or any other file, is replaced as before and nothing is set aside", () => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		writeFileSync(path.join(f.install, "rightnow"), "#!/bin/sh\nprintf 'rightnow 0.0.9\\n'\n");
+		const result = runInstall(shippedScript, f, [], pathEnv(f));
+		expect(result.status, output(result)).toBe(0);
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+		expect(readdirSync(f.install).filter((n) => n.includes("older"))).toEqual([]);
+		expect(output(result)).not.toContain("older program");
+	});
+
+	it("an older program's launcher earlier on PATH is named with how to fix it, and left as it is", () => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		const earlier = path.join(f.root, "earlier");
+		mkdirSync(earlier);
+		writeFileSync(path.join(earlier, "rightnow"), OLDER_PIP);
+		chmodSync(path.join(earlier, "rightnow"), 0o755);
+		const result = runInstall(shippedScript, f, [], pathEnv(f, earlier));
+		expect(result.status, output(result)).toBe(0);
+		expect(output(result)).toContain("Another rightnow comes first on your PATH:");
+		expect(output(result)).toContain("It is an older, unrelated program (the Python package rightnow-cli 1.x).");
+		expect(output(result)).toContain("pip uninstall rightnow-cli");
+		expect(readFileSync(path.join(earlier, "rightnow"), "utf8")).toBe(OLDER_PIP);
+	});
+
+	it("any other rightnow earlier on PATH is named, and left as it is", () => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		const earlier = path.join(f.root, "earlier");
+		mkdirSync(earlier);
+		const other = "#!/bin/sh\necho other\n";
+		writeFileSync(path.join(earlier, "rightnow"), other);
+		chmodSync(path.join(earlier, "rightnow"), 0o755);
+		const result = runInstall(shippedScript, f, [], pathEnv(f, earlier));
+		expect(result.status, output(result)).toBe(0);
+		expect(output(result)).toContain("Another rightnow comes first on your PATH:");
+		expect(output(result)).toContain("Typing rightnow runs that one, not this one.");
+		expect(output(result)).not.toContain("older, unrelated program");
+		expect(readFileSync(path.join(earlier, "rightnow"), "utf8")).toBe(other);
+	});
+
+	it("the installers name no internal script", () => {
+		for (const file of ["scripts/install.sh", "scripts/install.ps1"]) {
+			expect(readFileSync(file, "utf8")).not.toMatch(/publish\.ts|pin-release-key|sign-sums|make-release-key/u);
+		}
 	});
 });
 

@@ -199,6 +199,10 @@ describe("the security rules", () => {
     expect(installCommand("win32", { MSYSTEM: "MINGW64" }, "C:/x/rightnow.exe")).toContain("install.sh");
     expect(installCommand("win32", {}, "C:/x/rightnow.exe")).toContain("install.ps1");
     expect(installCommand("linux", {}, "/usr/lib/node_modules/@rightnowai/cli-linux-x64/rightnow")).toBe("npm i -g @rightnowai/cli@latest");
+    // Installed as rightnow-cli: the binary sits inside that package's node_modules, and updates under that name.
+    expect(installCommand("linux", {}, "/usr/lib/node_modules/rightnow-cli/node_modules/@rightnowai/cli-linux-x64/bin/rightnow")).toBe("npm i -g rightnow-cli@latest");
+    expect(installCommand("win32", {}, String.raw`C:\npm\node_modules\rightnow-cli\node_modules\@rightnowai\cli-windows-x64\bin\rightnow.exe`)).toBe("npm i -g rightnow-cli@latest");
+    expect(installCommand("linux", {}, "/usr/lib/node_modules/@rightnowai/cli/node_modules/@rightnowai/cli-linux-x64/bin/rightnow")).toBe("npm i -g @rightnowai/cli@latest");
   });
 
   test("a kit that is not ready or not delivered is refused in our own words, never the server's", () => {

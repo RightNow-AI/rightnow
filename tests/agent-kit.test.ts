@@ -15,7 +15,7 @@ import { pullKit } from "../src/kit/pull.ts";
 import { writeHome } from "../src/kit/home.ts";
 import { checkKit, serverKit, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
-/** The test kits name the ids a kit made before 0.1.4 names (tests/fake-api.ts ukManifest). */
+/** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
 const VERIFY_OUT = "uk-verify-out.v1";
 import { updateKit, updateText } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";

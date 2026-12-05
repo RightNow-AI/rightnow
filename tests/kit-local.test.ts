@@ -10,7 +10,7 @@ import { LOCK, lockHeld, openKit, processStart, stepEnv, withLock } from "../src
 import type { Entry, Owner } from "../src/kit/owner.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "../src/kit/pull.ts";
 import { ensureVerifyWork, verifyWork, verifyWorkPrivate } from "../src/kit/uk.ts";
-/** The test kits name the ids a kit made before 0.1.4 names (tests/fake-api.ts ukManifest). */
+/** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
 const VERIFY_OUT = "uk-verify-out.v1";
 import { fits, stepCommand, verifyCommand, verifyText, warmKit } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
@@ -280,7 +280,7 @@ describe("kit check: the folder against its signed list and its own manifest.jso
     expect(await code(openKit(home, keys))).toBe("kit_folder_unsafe");
   });
 
-  test("the program's why is shown masked and cleaned, 200 characters at most (security, 12-04)", async () => {
+  test("the program's why is shown masked and cleaned, 200 characters at most", async () => {
     const k = await openKit(kitDir("run_why001"), keys);
     const work = ensureVerifyWork(k.manifest.kit_id);
     const raw = `failed with --api-key sk-live-1234 and Authorization: Bearer abc.def\u001b[31m red‮ ${"x".repeat(400)}`;
