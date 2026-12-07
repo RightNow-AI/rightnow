@@ -1,7 +1,9 @@
 import { statfsSync } from "node:fs";
 import { homedir } from "node:os";
+import { fmt } from "../core/output.ts";
+import { marks, rows } from "../core/style.ts";
 import { freeBytes, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
-import type { Report } from "./doctor.ts";
+import type { Check, Report } from "./doctor.ts";
 
 /**
  * `rightnow doctor --for <org/name>`: is this machine ready to run a kit of that model, read here alone. No network:
@@ -105,18 +107,153 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   };
 }
 
-/** The --for lines as a person reads them, after doctor's table. */
+/** A count and its word: "1 file", "5 files". */
+const counted = (n: number, word: string): string => `${fmt(n)} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * Free gigabytes as a person reads them, always rounded down, so a disk under the rule never reads as meeting it
+ * (49.6 GB reads "49.6", never "50"): one decimal under 100 GB, whole and grouped above ("2,861").
+ */
+const gbText = (v: number): string => {
+  if (v >= 100) return fmt(Math.floor(v));
+  const tenths = Math.floor(v * 10 + 1e-9) / 10;
+  return Number.isInteger(tenths) ? fmt(tenths) : tenths.toFixed(1);
+};
+
+/**
+ * Each thing to fix as the --for line names it (the end of "Not ready for <id>: ..."), and the one step that fixes it
+ * as its Next line. data.for.say keeps the whole sentence: these are a person's short form of it.
+ */
+function fixWords(fix: Fix, id: string): { why: string; next: string } {
+  switch (fix) {
+    case "not_linux":
+      return { why: "a kit runs on Linux only", next: `run rightnow doctor --for ${id} on the Linux machine with the GPUs` };
+    case "no_gpu":
+      return { why: "no NVIDIA or AMD GPU was read", next: "check that nvidia-smi or rocm-smi runs on this machine" };
+    case "weights_missing":
+      return { why: "its weights are not on this machine", next: `hf download ${id}` };
+    case "weights_incomplete":
+      return { why: "its weights here are not complete", next: `hf download ${id}` };
+    case "no_engine":
+      return { why: "no vllm or sglang runs from PATH", next: "install the engine and version the run's order names" };
+    case "disk_low":
+      return { why: `less than ${DISK_RULE_GB} GB free`, next: "free some disk room, then run this again" };
+    case "no_free_gpu":
+      return { why: "every GPU here is in use", next: "free the GPUs a kit step needs, then run this again" };
+  }
+}
+
+/** The --for lines as a person reads them, after doctor's lines: the verdict with its mark, the rows, and the fix. */
 export function readyText(f: ReadyFor): string {
-  const cache = f.weights.cache === null ? "" : f.weights.cache === "default" ? " (in ~/.cache/huggingface/hub)" : ` (in the folder ${f.weights.cache} names)`;
+  const m = marks();
+  const where = f.weights.cache === null ? null : f.weights.cache === "default" ? "~/.cache/huggingface/hub" : `the folder ${f.weights.cache} names`;
   const weights = !f.weights.found
     ? "not in the Hugging Face cache here"
-    : `in the Hugging Face cache${cache}: ${f.weights.safetensors} safetensors file${f.weights.safetensors === 1 ? "" : "s"}, ${f.weights.gb} GB, config.json ${f.weights.config ? "present" : "missing"}${f.weights.missing_shards ? `, ${f.weights.missing_shards} listed file${f.weights.missing_shards === 1 ? "" : "s"} missing` : ""}${f.weights.incomplete ? ", a download not finished" : ""}`;
-  const free = (v: number | null) => (v === null ? "not read" : `${v} GB free`);
+    : [
+        counted(f.weights.safetensors, "safetensors file"),
+        `${f.weights.gb} GB`,
+        ...(where === null ? [] : [`in ${where}`]),
+        ...(f.weights.config ? [] : ["config.json missing"]),
+        ...(f.weights.missing_shards ? [`${counted(f.weights.missing_shards, "listed file")} missing`] : []),
+        ...(f.weights.incomplete ? ["a download not finished"] : []),
+      ].join(", ");
+  const { cache_free_gb: cache, home_free_gb: home } = f.disk;
+  const disk =
+    cache === null && home === null
+      ? "not read"
+      : cache !== null && home !== null && gbText(cache) === gbText(home)
+        ? `${gbText(cache)} GB free for the cache and the home folder (${DISK_RULE_GB} GB needed)`
+        : `cache ${cache === null ? "not read" : `${gbText(cache)} GB free`}, home folder ${home === null ? "not read" : `${gbText(home)} GB free`} (${DISK_RULE_GB} GB needed)`;
+  const fix = f.fix_first === null ? null : fixWords(f.fix_first, f.model);
   return [
-    f.verdict === "ready" ? `For ${f.model}: ready.` : `For ${f.model}: fix this first. ${f.say}`,
-    `  weights: ${weights}`,
-    `  disk: ${free(f.disk.cache_free_gb)} for the cache, ${free(f.disk.home_free_gb)} for the home folder. The rule: ${DISK_RULE}`,
-    `  GPUs: ${f.gpus.name ? `${f.gpus.count} x ${f.gpus.name}${f.gpus.free === null ? "" : `, ${f.gpus.free} free`}` : "none read"}`,
-    `  engine: ${f.engine ? `${f.engine.name} ${f.engine.version}` : "none found"}`,
+    fix === null ? `${m.done} Ready for ${f.model}` : `${m.wait} Not ready for ${f.model}: ${fix.why}.`,
+    ...rows([
+      ["weights", weights],
+      ["disk", disk],
+      ["GPUs", f.gpus.name ? `${f.gpus.count}x ${f.gpus.name}${f.gpus.free === null ? "" : `, ${f.gpus.free} free`}` : "none read"],
+      ["engine", f.engine ? `${f.engine.name} ${f.engine.version}` : "none found"],
+    ]),
+    ...(fix === null ? [] : [`Next: ${fix.next}`]),
   ].join("\n");
+}
+
+/** The note beside a doctor check: what a person needs from it, in a few words. The whole reason stays in data.checks[].why. */
+function checkNote(c: Check, r: Report): string {
+  switch (c.id) {
+    case "os":
+      return c.state === "true" ? "" : "a kit runs on Linux only";
+    case "gpu": {
+      if (!r.gpu) return "no NVIDIA or AMD GPU read";
+      // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
+      const all = r.gpus ?? [];
+      const busy = all.filter((g) => g.busy).map((g) => g.index);
+      const use = !r.gpus
+        ? "use not read"
+        : busy.length === 0
+          ? "none in use"
+          : busy.length === all.length && all.length > 1
+            ? `all ${all.length} in use`
+            : busy.length > 2
+              ? `${busy.length} of ${all.length} in use`
+              : `GPU ${busy.join(", ")} in use`;
+      return [`${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`, ...(r.gpu.sm ? [r.gpu.sm] : []), use].join(", ");
+    }
+    case "engine":
+      if (c.state !== "true") return "no vllm or sglang on PATH";
+      return c.why.startsWith("Read from the python3") ? "from python3, its command is not on PATH" : "";
+    case "systemd":
+      return c.state === "true" ? "" : "not needed";
+    case "disk":
+      return c.state === "false" ? `a kit needs ${DISK_RULE_GB} GB` : c.state === "unknown" ? "not read" : "";
+    case "user":
+      return c.value === "root" ? "the kit runs as root too" : "";
+    default:
+      return "";
+  }
+}
+
+/**
+ * A doctor check's value as a person reads it, within `room` columns: only a GPU name too long for its row is cut, its
+ * end shown as "...". data.checks[].value keeps the raw value.
+ */
+function checkValue(c: Check, r: Report, room: number): string {
+  if (c.id === "gpu" && r.gpu) {
+    const count = `${r.gpu.count}x `;
+    return count.length + r.gpu.name.length <= room ? `${count}${r.gpu.name}` : `${count}${r.gpu.name.slice(0, Math.max(1, room - count.length - 3))}...`;
+  }
+  // The value is whole GB, rounded: a disk that failed the rule with 49.6 GB reads "under 50 GB free", never "50 GB free".
+  if (c.id === "disk" && typeof c.value === "number") return c.state === "false" && c.value >= DISK_RULE_GB ? `under ${DISK_RULE_GB} GB free` : `${fmt(c.value)} GB free`;
+  if (c.id === "systemd") return c.state === "true" ? "running" : "-";
+  return c.value === null ? "-" : String(c.value);
+}
+
+/** A doctor row's widest line. */
+const DOCTOR_LINE = 80;
+
+/**
+ * `rightnow doctor` as a person reads it: one row a check, its mark first (done for pass, the person's step for warn,
+ * failed for fail), the value and a short note in their own columns, then the count. Every row stays within 80
+ * columns: the value column is as wide as it can be with every row in it fitting, and a value wider than that (a long
+ * GPU name) puts its note on the line below, under the value.
+ */
+export function doctorText(r: Report): string {
+  const m = marks();
+  const mark = { pass: m.done, warn: m.wait, fail: m.failed } as const;
+  const keys = r.checks.map((c) => `${mark[c.result]} ${c.id}`);
+  // rows() writes two spaces, the key column and three spaces before each value.
+  const lead = 2 + Math.max(0, ...keys.map((k) => k.length)) + 3;
+  const values = r.checks.map((c) => checkValue(c, r, DOCTOR_LINE - lead));
+  const notes = r.checks.map((c) => checkNote(c, r));
+  const inline = (value: string, note: string, w: number): boolean => value.length <= w && (note === "" || lead + w + 2 + note.length <= DOCTOR_LINE);
+  const fits = (w: number): boolean => values.every((v, i) => v.length > w || inline(v, notes[i]!, w));
+  const width = [...new Set(values.map((v) => v.length))].sort((a, b) => b - a).find(fits) ?? 0;
+  const pairs: [string, string][] = [];
+  r.checks.forEach((_, i) => {
+    const value = values[i]!;
+    const note = notes[i]!;
+    if (inline(value, note, width)) pairs.push([keys[i]!, `${value.padEnd(width)}  ${note}`.trimEnd()]);
+    else pairs.push([keys[i]!, value], ["", note]);
+  });
+  const count = (g: Check["result"]) => r.checks.filter((c) => c.result === g).length;
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

@@ -1,19 +1,24 @@
+import { DEPLOY_COMMAND } from "./kit/deploy.ts";
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { bool, num, only, req, str, type Parsed } from "./core/args.ts";
 import { CliError, usage } from "./core/errors.ts";
 import { event, fmt, nextLine, table, type Io, type Next, type Result } from "./core/output.ts";
 import { VERSION } from "./core/version.ts";
-import { GUIDE, GUIDE_URL, START_PROMPT } from "./agent/text.ts";
+import { GUIDE, GUIDE_STEPS, GUIDE_URL, guideStep, START_PROMPT } from "./agent/text.ts";
 import { checkGuide, GUIDE_SHA256 } from "./agent/check.ts";
 import { doctor } from "./machine/doctor.ts";
 import { isModelId } from "./machine/hf.ts";
-import { readyFor, readyText } from "./machine/ready.ts";
+import { doctorText, readyFor, readyText } from "./machine/ready.ts";
 import { importText } from "./trace/import.ts";
 import { readWindow, synthesize } from "./trace/metrics.ts";
 import { pathArg, positional, readTraceFile, traceNext } from "./core/files.ts";
 import { REMOTE_COMMANDS, uploadSize, uploadSizeText } from "./remote.ts";
 import { RECORD_COMMAND } from "./trace/record.ts";
+import { BENCH_COMMAND } from "./bench/bench.ts";
+import { DETECT_COMMAND } from "./detect/detect.ts";
+import { LOGS_COMMAND } from "./logs/logs.ts";
+import { SETUP_AGENT_COMMAND } from "./setup/agent.ts";
 import { KIT_COMMANDS } from "./kit/run.ts";
 import { UPDATE_COMMAND } from "./kit/update.ts";
 import { COLUMNS, summarize, type Trace } from "./trace/trace.ts";
@@ -50,6 +55,8 @@ export interface Command {
   sendsOut?: boolean;
   /** MCP: a tool that ends something on RightNow's side for good (an order withdrawn); the host must ask the person first. */
   ends?: boolean;
+  /** Runs only from the person's own shell, and is never an MCP tool (it changes another program's settings). */
+  shellOnly?: boolean;
   run(p: Parsed, io: Io): Promise<Result>;
 }
 
@@ -127,19 +134,14 @@ export const COMMANDS: Command[] = [
       // The id names a folder in the cache, so it is checked strictly first, and never echoed when it is refused.
       if (model !== undefined && !isModelId(model)) throw usage("--for takes a Hugging Face model id like org/name.", "Give it as the model page names it, for example: rightnow doctor --for Qwen/Qwen3-8B");
       const r = doctor();
-      const count = (g: string) => r.checks.filter((c) => c.result === g).length;
-      const head = [
-        "This machine (nothing was sent)",
-        "",
-        table(["check", "result", "value", "why"], r.checks.map((c) => [c.id, c.result, c.value === null ? null : String(c.value), c.why])),
-        "",
-        `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail.${count("fail") ? " A fail stops a kit on this machine." : ""}`,
-      ].join("\n");
+      const head = doctorText(r);
       if (model === undefined) return { command: "doctor", data: r, text: head };
       const ready = readyFor(model, r);
       return { command: "doctor", data: { ...r, for: ready }, text: `${head}\n\n${readyText(ready)}` };
     },
   },
+  BENCH_COMMAND,
+  DETECT_COMMAND,
   {
     words: ["guide"],
     summary: "The guide for a coding agent (its steps, install lines and report) and the prompt a person pastes into one. Sends nothing. With --check, it reads the guide at guide_url and says whether it is this release's, byte for byte.",
@@ -149,11 +151,23 @@ export const COMMANDS: Command[] = [
         type: "boolean",
         description: "Read the guide RightNow's site serves at guide_url and compare its sha256 with this release's guide (data.release_sha256, the hash the signed SHA256SUMS lists for agent-guide.md). Ends with error.code guide_differs when they differ. Reads one page, sends nothing about this machine.",
       },
+      {
+        name: "step",
+        type: "number",
+        description: `Only the guide's rules and one step, 1 to ${GUIDE_STEPS}, to read that step again in a small call (the report comes with the last step). Under --json, data.guide holds that part, data.step names the step and data.prompt is null.`,
+      },
     ],
     booleans: ["check"],
     readOnly: true,
     async run(p, io) {
-      only(p, ["check"]);
+      only(p, ["check", "step"]);
+      const step = num(p, "step", 1, GUIDE_STEPS);
+      if (step !== undefined) {
+        if (!Number.isInteger(step)) throw usage(`--step takes a whole step number, 1 to ${GUIDE_STEPS}.`);
+        if (bool(p, "check")) throw usage("--step and --check do not go together.", "Check the whole guide with rightnow guide --check --json, then read one step with rightnow guide --step N --json.");
+        const part = guideStep(step)!;
+        return { command: "guide", data: { guide: part, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256, step }, text: part.trimEnd() };
+      }
       if (bool(p, "check")) {
         const c = await checkGuide(process.env, io.signal);
         return { command: "guide", data: c, text: `The guide at ${c.guide_url} is this release's guide (sha256 ${c.release_sha256}).` };
@@ -262,8 +276,11 @@ export const COMMANDS: Command[] = [
     },
   },
   ...REMOTE_COMMANDS,
+  LOGS_COMMAND,
   ...KIT_COMMANDS,
+  DEPLOY_COMMAND,
   UPDATE_COMMAND,
+  SETUP_AGENT_COMMAND,
 ];
 
 export function find(words: readonly string[]): { cmd: Command; used: number } | null {
@@ -281,6 +298,8 @@ export function find(words: readonly string[]): { cmd: Command; used: number } |
 const EXAMPLES: Readonly<Record<string, string>> = {
   version: "rightnow version --json",
   doctor: "rightnow doctor --json",
+  bench: "rightnow bench --url http://127.0.0.1:8000 --model <served model name>",
+  detect: "rightnow detect --url http://127.0.0.1:8000 --json",
   guide: "rightnow guide --json",
   "trace import": "rightnow trace import requests.jsonl --out trace.json",
   "trace metrics": "rightnow trace metrics --url http://127.0.0.1:8000/metrics --seconds 600 --out trace.json",
@@ -294,16 +313,20 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   check: "rightnow check Qwen/Qwen3-8B --gpu b200 --count 1 --json",
   optimize: "rightnow optimize Qwen/Qwen3-8B --gpu b200 --count 1 --json",
   withdraw: "rightnow withdraw <run id> --json",
+  stop: "rightnow stop <run id> --json",
   runs: "rightnow runs --json",
-  run: "rightnow run <run id> --wait --json",
+  run: "rightnow run <run id> --wait --until done --json",
+  logs: "rightnow logs <run id> --follow --json",
   "trace upload": "rightnow trace upload trace.json --run <run id> --dry-run",
   "kit pull": "rightnow kit pull <run id> --dir /srv/kits --json",
   "kit check": "rightnow kit check /srv/kits/kit-<kit id> --json",
   "kit warm": "rightnow kit warm /srv/kits/kit-<kit id> --model <model folder> --json",
   "kit serve": "rightnow kit serve /srv/kits/kit-<kit id> --model <model folder>",
+  deploy: "rightnow deploy <run id> --json",
   "kit verify": "rightnow kit verify /srv/kits/kit-<kit id> --model <model folder> --json",
   "kit rollback": "rightnow kit rollback /srv/kits/kit-<kit id> --model <model folder>",
   update: "rightnow update /srv/kits/kit-<kit id> --model <model folder> --check",
+  "setup agent": "rightnow setup agent",
 };
 
 export function exampleOf(cmd: Command): string | null {
@@ -341,68 +364,363 @@ export const MCP_SUMMARY = "Serve these commands as tools to a coding agent over
 /** `rightnow mcp --config`, in help and the catalog. */
 export const MCP_CONFIG = "Print the MCP entry for an agent's host, with this binary's full path, then exit. Starts no server.";
 
-/** The help's first group: what a person runs first on a machine. */
-const HELP_START = ["doctor", "login", "whoami"];
-/** The help's second group: a kit from its run to serving, in the order a person takes it. */
-const HELP_KIT = ["runs", "run", "kit pull", "kit check", "kit warm", "kit verify", "kit serve", "kit rollback"];
+/**
+ * `rightnow --help`: Usage and one indented line, named groups with one short line each, and a family of commands (kit,
+ * trace, setup) as one entry whose own --help lists its members. Onboarding holds the first step only (setup), and the
+ * sign-in and the guide sit under Configuration. The long sentences stay in
+ * `--help --json`, the MCP tools and the catalog, where an agent reads them. Every command's first word is in exactly
+ * one group (tests/cli.test.ts checks it).
+ */
+export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [string, string])[] }[] = [
+  { title: "Commands", items: [
+    ["optimize", "Ask RightNow to optimize a Hugging Face model."],
+    ["check", "Estimate an order, without asking for it."],
+    ["catalog", "What RightNow takes for an optimization today."],
+    ["deploy", "Take a paid kit to ready to serve on this machine."],
+  ] },
+  { title: "Runs", items: [
+    ["runs", "List your runs."],
+    ["run", "One run: its state, result and page. --watch follows it."],
+    ["logs", "What a run is doing. --follow streams it."],
+    ["withdraw", "Withdraw an order that has not started."],
+    ["stop", "Stop a run that is running now."],
+  ] },
+  { title: "Kits", items: [
+    ["kit", "Pull, check, warm, verify, serve or roll back a kit."],
+    ["update", "Take the newest kit of the run you serve."],
+  ] },
+  { title: "Measure", items: [
+    ["doctor", "Read this machine: GPUs, driver, engine."],
+    ["detect", "Read what serves your model today."],
+    ["bench", "Measure the speed your engine serves today."],
+    ["trace", "Make, check and send a trace of your traffic."],
+  ] },
+  { title: "Onboarding", items: [
+    ["setup", "Connect your coding agents and sign in, in one step."],
+  ] },
+  { title: "Configuration", items: [
+    ["login", "Sign in through your browser."],
+    ["whoami", "The workspace this machine is signed in to."],
+    ["logout", "Sign out of this machine."],
+    ["guide", "The guide and the prompt for a coding agent."],
+    ["mcp", "Serve these commands to a coding agent over MCP."],
+    ["version", "Print the CLI's version."],
+  ] },
+];
+
+/**
+ * One command as a person reads it in its own --help and in its group's: one short line (else its line in HELP_GROUPS),
+ * a few more where they matter, the name of its argument, and per flag the value it takes ("" for none) and one line, in
+ * the order a person reads them. The entries are in the order a person takes the steps, which is the order of a group's
+ * list (kit: pull, check, warm, verify, serve, rollback). A sentence about a payment, a price or a measure is the
+ * command's own, word for word. --help --json, the MCP tools and the catalog keep the full summary and descriptions.
+ */
+interface PersonHelp {
+  line?: string;
+  more?: string;
+  arg?: string;
+  flags?: Readonly<Record<string, readonly [string, string]>>;
+  /** What a person types, when it is not the agent's example without --json. */
+  example?: string;
+}
+
+const WORKSPACE_FLAG = ["SLUG", "The workspace this must run in, by its slug."] as const;
+// MODEL here is the environment variable, never the MODEL a command takes (a Hugging Face model id).
+const MODEL_DIR_FLAG = ["DIR", "The model's folder (else the MODEL environment variable)."] as const;
+// The flag skips the check that keeps a kit off GPUs that serve, so its one caveat stays, word for word.
+const UNREAD_GPUS_FLAG = ["", "Start even when this machine's GPU use could not be read.\nPass it only when no engine serves on these GPUs."] as const;
+const ORDER_FLAGS = {
+  gpu: ["KIND", "GPU type, such as b200. Up to four, comma separated."],
+  count: ["N", "How many GPUs of that type.\nNeeded unless each --gpu entry has its own,\nsuch as --gpu b200:1,h200:2."],
+  "target-ms": ["MS", "The target, with --at-load: the ms a token a user should see (0.1 to 10000).\nAn input and a stop rule, never a promise."],
+  "at-load": ["N", "With --target-ms: requests at once (1 to 256)."],
+  "yours-today": ["FILE", "A file rightnow bench wrote, sent as Yours today.\nNever called stock and never used for a price."],
+  "today-gpu": ["KIND:N", "The GPUs of --yours-today (default: first --gpu)."],
+  preference: ["WORD", "speed_per_user, throughput, first_token or cost."],
+  engine: ["NAME", "The kit's engine, such as vllm. Else RightNow picks."],
+  "engine-version": ["VERSION", "That engine's version, only with --engine."],
+  workspace: WORKSPACE_FLAG,
+} as const;
+const KIT_RUN_FLAGS = { model: MODEL_DIR_FLAG, run: ["", "Run here even with no terminal, as a process manager does."] } as const;
+
+const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
+  version: {},
+  doctor: { more: "Sends nothing.", flags: { for: ["MODEL", "Also say whether this machine is ready for this model (org/name)."] } },
+  bench: {
+    more: "It loads your engine. Never called stock and never used for a price.",
+    flags: {
+      url: ["URL", "The engine to measure, such as http://127.0.0.1:8000."],
+      model: ["NAME", "The name the engine serves the model under."],
+      loads: ["N,N", "Requests at once, comma separated (default 1,8,32)."],
+      "input-tokens": ["N", "Words of input per request (default 512)."],
+      "output-tokens": ["N", "Output tokens to ask per request (default 256)."],
+      requests: ["N", "Requests per load (default 4 times the load, at least 16)."],
+      seconds: ["SECONDS", "The most each load runs (default 120)."],
+      "api-key-env": ["NAME", "The environment variable that holds the engine's key."],
+      out: ["FILE", "Where to write the numbers (rightnow-bench.v1 JSON)."],
+      force: ["", "Replace --out if it exists."],
+    },
+  },
+  detect: {
+    more: "Reads only, sends nothing.",
+    flags: { url: ["URL", "The engine to read, such as http://127.0.0.1:8000."], "api-key-env": ["NAME", "The environment variable that holds the engine's key."] },
+  },
+  guide: { more: "Sends nothing.", flags: { check: ["", "Check the guide on RightNow's site is this release's."], step: ["N", "Show only the rules and that one step of the guide."] } },
+  "trace import": {
+    line: "Make a trace from your request log (JSONL or CSV).",
+    more: "Prompts in the log are never read further or copied.",
+    arg: "LOG_FILE",
+    flags: {
+      out: ["FILE", "Where to write the trace."],
+      format: ["jsonl|csv", "The log's format (default jsonl)."],
+      counts: ["engine|estimated", "Where the token counts come from (default engine)."],
+      engine: ["NAME", "The log's engine: vllm, sglang, other or unknown."],
+      force: ["", "Replace --out if it exists."],
+    },
+  },
+  "trace metrics": {
+    line: "Make a trace from the engine's /metrics page (vLLM).",
+    more: "Serving does not change.",
+    example: "rightnow trace metrics --url http://127.0.0.1:8000/metrics --out trace.json",
+    flags: {
+      url: ["URL", "The engine's page, such as http://127.0.0.1:8000/metrics."],
+      seconds: ["SECONDS", "How long to watch, 30 to 86400 (default 600)."],
+      out: ["FILE", "Where to write the trace."],
+      force: ["", "Replace --out if it exists."],
+    },
+  },
+  "trace record": {
+    line: "Record a trace by passing requests through for a while.",
+    more: "Numbers only, never any text.",
+    example: "rightnow trace record --upstream http://127.0.0.1:8000 --out trace.json",
+    flags: {
+      upstream: ["URL", "The engine to record, such as http://127.0.0.1:8000."],
+      listen: ["ADDRESS", "Where to listen, loopback only (default 127.0.0.1:8001)."],
+      seconds: ["SECONDS", "How long to record, 10 to 86400 (default 3600)."],
+      out: ["FILE", "Where to write the trace."],
+      force: ["", "Replace --out if it exists."],
+    },
+  },
+  "trace check": { line: "Check a trace against rightnow-trace.v1.", arg: "TRACE_FILE" },
+  "trace show": { line: "Show everything a trace would send.", arg: "TRACE_FILE", flags: { rows: ["N", "How many rows to print (default 10)."] } },
+  "trace upload": {
+    line: "Send a trace to a run that has not started.",
+    more: "Check it first with rightnow trace show.",
+    arg: "TRACE_FILE",
+    flags: { run: ["RUN_ID", "The run to send it to."], "dry-run": ["", "Print what would be sent, and send nothing."] },
+  },
+  login: {
+    more: "A page opens in the browser, and the workspace owner presses Allow.",
+    flags: {
+      wait: ["SECONDS", "How long to wait for the approval (default 600)."],
+      label: ["NAME", "A name for this machine on the approval page."],
+      new: ["", "Start a new sign-in even when signed in."],
+      request: ["", "A sign-in that may also ask for an optimization.\nThe owner approves it like any other, and it never pays."],
+      device: ["", "Show a code to approve instead of the browser (SSH)."],
+      "no-browser": ["", "Show the sign-in link instead of opening it."],
+      workspace: ["SLUG", "The workspace this sign-in must be in."],
+    },
+  },
+  logout: {},
+  whoami: {},
+  optimize: {
+    more: "It only asks: nothing is paid and nothing starts.\nRightNow quotes it, the workspace owner checks the quote and pays on the run's page, and the run starts after that.",
+    arg: "MODEL",
+    flags: ORDER_FLAGS,
+  },
+  check: { more: "Nothing is asked or stored. The order's own quote is what the owner pays.", arg: "MODEL", flags: ORDER_FLAGS },
+  catalog: {},
+  withdraw: { more: "It ends the order, so no run starts on it, and it cannot be undone.", arg: "RUN_ID", flags: { workspace: WORKSPACE_FLAG } },
+  stop: { more: "It stops the run before its end, and it cannot be undone.", arg: "RUN_ID", flags: { workspace: WORKSPACE_FLAG } },
+  runs: {},
+  run: {
+    line: "One run: its state, result, kit and page.",
+    arg: "RUN_ID",
+    flags: {
+      watch: ["", "Follow the run until it ends.\nCtrl-C stops following, never the run."],
+      wait: ["", "Wait until the run moves, then print it."],
+      until: ["done", "With --wait: wait until the run is done."],
+      timeout: ["SECONDS", "How long --wait waits (600, or 21600 with --until)."],
+    },
+    example: "rightnow run <run id> --watch",
+  },
+  logs: {
+    line: "What a run is doing: its stages, steps and how long is left.",
+    more: "Reads only.",
+    arg: "RUN_ID",
+    flags: {
+      follow: ["", "Keep reading as the run posts.\nStops with Ctrl-C (the run goes on)."],
+      tail: ["N", "Show only the last N events (default 100)."],
+      after: ["CURSOR", "Start after a cursor an earlier call gave back."],
+    },
+  },
+  "kit pull": {
+    line: "Download a kit and check its signature and every file.",
+    more: "Installs nothing.",
+    arg: "RUN_ID",
+    flags: { dir: ["DIR", "The folder to put the kit in (default: this folder)."], gpu: ["KIND", "The GPU type whose kit to pull (default: the run's best fit)."] },
+  },
+  "kit check": {
+    line: "Check a pulled kit, and whether it fits this machine.",
+    more: "Runs nothing.",
+    arg: "KIT_DIR",
+    flags: { model: ["DIR", "The folder with the model's weights, to check its revision."] },
+  },
+  "kit warm": { line: "Run the kit's warm step once, before traffic.", arg: "KIT_DIR", flags: { model: MODEL_DIR_FLAG, "allow-unread-gpus": UNREAD_GPUS_FLAG } },
+  "kit verify": {
+    line: "Run the kit's verify: the engine without the kit, then with it.",
+    more: "Use a GPU that is not serving. Sends nothing unless --post.",
+    arg: "KIT_DIR",
+    flags: {
+      model: MODEL_DIR_FLAG,
+      post: ["", "Send the numbers to the run."],
+      last: ["", "Show the last result kept here, without measuring again."],
+      detach: ["", "Linux only. Run in the background, read it with --last."],
+      "allow-unread-gpus": UNREAD_GPUS_FLAG,
+    },
+  },
+  "kit serve": { line: "Run the engine with the kit, in the foreground.", more: "Ctrl-C stops it.", arg: "KIT_DIR [-- ENGINE_ARGS]...", flags: KIT_RUN_FLAGS },
+  "kit rollback": { line: "Run the engine as before the kit, in the foreground.", more: "Ctrl-C stops it.", arg: "KIT_DIR [-- ENGINE_ARGS]...", flags: KIT_RUN_FLAGS },
+  deploy: {
+    more: "Run it again until it is ready. It never stops a server.",
+    arg: "RUN_ID",
+    flags: {
+      dir: ["DIR", "Where the kit lives (default ~/rightnow/<run id>)."],
+      model: ["DIR", "The model's folder (default: the one kit check finds)."],
+      gpu: ["KIND", "The GPU type to deploy for (default: the run's best fit)."],
+      on: ["here|rightnow", "here (default) or rightnow (RightNow GPUs, not open yet)."],
+      start: ["", "Start the verified kit beside your running server."],
+      yes: ["", "Goes with --start: you said yes to starting the kit."],
+      port: ["PORT", "With --start: the port to start the kit on."],
+      stop: ["", "Stop the kit deploy started here, and no other process."],
+    },
+  },
+  update: {
+    more: "Run it on a GPU that is not serving, or pass --no-verify.",
+    arg: "KIT_DIR",
+    flags: {
+      model: MODEL_DIR_FLAG,
+      check: ["", "Only say whether a newer kit exists. Changes nothing."],
+      back: ["", "Switch back to the kit used before the last update."],
+      "no-verify": ["", "Switch without running the new kit's verify."],
+      post: ["", "Send the new kit's verify numbers to the run."],
+      "allow-unread-gpus": UNREAD_GPUS_FLAG,
+    },
+  },
+  // Not a command of COMMANDS: main.ts prints its help through commandHelp, with the same Usage and Options.
+  mcp: {
+    more: "Your agent's host starts it, and talks to it over stdio.",
+    flags: { config: ["", MCP_CONFIG] },
+    example: "rightnow mcp --config",
+  },
+  "setup agent": {
+    line: "Put the RightNow skill in Claude Code and sign in.",
+    more: "It writes no MCP entry and no token. Run it in your own shell.",
+    flags: {
+      target: ["claude", "The agent to set up (default: the one this runs in)."],
+      workspace: ["SLUG", "The workspace the sign-in must be in."],
+      "dry-run": ["", "Say what it would change, and change nothing."],
+      remove: ["", "Take away the skill it wrote, and nothing else."],
+    },
+  },
+};
+
+/** What a help screen reads of a command: its words, summary and params (`rightnow mcp` is helped the same way). */
+type HelpSubject = Pick<Command, "words" | "summary" | "params">;
+
+/** A command's one line for a person: its own, else its line on the top help, else its summary's first sentence. */
+function personLine(c: HelpSubject): string {
+  const words = c.words.join(" ");
+  return PERSON_HELP[words]?.line ?? HELP_GROUPS.flatMap((g) => g.items).find(([name]) => name === words)?.[1] ?? c.summary.split(/(?<=\.) (?=[A-Z])/)[0]!;
+}
+
+/** The commands under a first word in the order a person takes them (kit: pull, check, warm, verify, serve, rollback). */
+export function groupInOrder(word: string): Command[] {
+  const order = Object.keys(PERSON_HELP);
+  const at = (c: Command) => {
+    const i = order.indexOf(c.words.join(" "));
+    return i === -1 ? order.length : i;
+  };
+  return groupOf(word).sort((a, b) => at(a) - at(b));
+}
 
 /** Help as a result: the text for a person, the commands as JSON under --json. */
 export function helpResult(cmds: readonly Command[], text: string): Result {
   return { command: "help", data: { version: VERSION, commands: cmds.map(helpEntry), ...(cmds.length === COMMANDS.length ? { mcp: { words: ["mcp"], summary: MCP_SUMMARY } } : {}) }, text };
 }
 
+/** The rows every help ends its options with: --json is for agents, a person never needs it. */
+const JSON_ROW = ["--json", "One JSON document on stdout, for agents."] as const;
+const HELP_ROW = ["-h, --help", "Show this message and exit."] as const;
+
+/** Rows of a key and its line, the keys padded to one column, two spaces in. */
+const keyRows = (rows: readonly (readonly [string, string])[]): string[] => {
+  const width = Math.max(...rows.map(([k]) => k.length));
+  return rows.map(([k, v]) => `  ${k.padEnd(width)}  ${v}`);
+};
+
 export function helpText(): string {
-  const width = Math.max(...COMMANDS.map((c) => c.words.join(" ").length));
-  const line = (name: string, summary: string) => `  ${name.padEnd(width)}  ${summary}`;
-  const byName = new Map(COMMANDS.map((c) => [c.words.join(" "), c] as const));
-  const pick = (names: readonly string[]) => names.flatMap((n) => (byName.has(n) ? [line(n, byName.get(n)!.summary)] : []));
-  const named = new Set([...HELP_START, ...HELP_KIT]);
+  const width = Math.max(...HELP_GROUPS.flatMap((g) => g.items.map(([name]) => name.length)));
   return [
-    `rightnow ${VERSION}: trace your traffic, then pull, serve and verify an optimization kit on your own GPUs.`,
+    "Usage: rightnow [OPTIONS] COMMAND [ARGS]...",
     "",
-    "Start here:",
-    ...pick(HELP_START),
+    "  RightNow optimizes your model's kernels. Serve the kit on your own GPUs.",
+    ...HELP_GROUPS.flatMap((g) => ["", `${g.title}:`, ...g.items.map(([name, short]) => `  ${name.padEnd(width)}  ${short}`)]),
     "",
-    "Your kit, in order:",
-    ...pick(HELP_KIT),
-    "",
-    "Optional:",
-    ...COMMANDS.filter((c) => !named.has(c.words.join(" "))).map((c) => line(c.words.join(" "), c.summary)),
-    line("mcp", MCP_SUMMARY),
-    "",
-    "Add --json to any command for one JSON document on stdout.",
-    "Help on one command: rightnow <command> --help",
+    "Options:",
+    ...keyRows([JSON_ROW, ["--version", "Print the version and exit."], HELP_ROW]),
   ].join("\n");
 }
 
-/** `rightnow kit --help`: the commands under one first word. */
+/** `rightnow kit --help`: Usage, the group's own line, then each command's last word and its one line, in step order. */
 export function groupHelp(word: string): string {
-  const group = groupOf(word);
-  const width = Math.max(...group.map((c) => c.words.join(" ").length));
+  const group = groupInOrder(word);
+  const top = HELP_GROUPS.flatMap((g) => g.items).find(([name]) => name === word)?.[1];
   return [
-    `rightnow ${word} <${group.map((c) => c.words[1]).join("|")}>`,
+    `Usage: rightnow ${word} COMMAND [ARGS]...`,
+    ...(top ? ["", `  ${top}`] : []),
     "",
     "Commands:",
-    ...group.map((c) => `  ${c.words.join(" ").padEnd(width)}  ${c.summary}`),
+    ...keyRows(group.map((c) => [c.words.slice(1).join(" "), personLine(c)])),
     "",
-    `Help on one command: rightnow ${group[0]!.words.join(" ")} --help`,
+    `Help on one: rightnow ${group[0]!.words.join(" ")} --help`,
   ].join("\n");
 }
 
-export function commandHelp(cmd: Command): string {
-  const positionals = cmd.params.filter((x) => x.positional);
-  const pos = positionals.map((x) => `<${x.name}>`);
-  const flags = cmd.params.filter((x) => !x.positional);
-  const example = exampleOf(cmd);
+/**
+ * `rightnow run --help`: Usage with the argument and the flags it needs, the command's line, then one
+ * column of options, each line wrapped under its own column within 80, and the example a person types. The agent's
+ * summary and descriptions are in --help --json.
+ */
+export function commandHelp(cmd: HelpSubject): string {
+  const person = PERSON_HELP[cmd.words.join(" ")] ?? {};
+  const own = person.flags ?? {};
+  const order = Object.keys(own);
+  const rank = (f: Param) => (order.includes(f.name) ? order.indexOf(f.name) : order.length);
+  const flags = cmd.params.filter((x) => !x.positional).sort((a, b) => rank(a) - rank(b));
+  const pos = cmd.params.find((x) => x.positional);
+  const value = (f: Param) => own[f.name]?.[0] ?? (f.type === "boolean" ? "" : f.enum?.length === 1 ? f.enum[0]! : f.type === "number" ? "N" : f.name.toUpperCase().replace(/-/g, "_"));
+  const key = (f: Param) => `--${f.name}${value(f) ? ` ${value(f)}` : ""}`;
+  const wrap = (text: string, width: number): string[] =>
+    text.split("\n").flatMap((para) => {
+      const lines = [""];
+      for (const w of para.split(" ")) {
+        const last = lines.length - 1;
+        if (lines[last] && lines[last]!.length + 1 + w.length > width) lines.push(w);
+        else lines[last] = lines[last] ? `${lines[last]} ${w}` : w;
+      }
+      return lines;
+    });
+  const rows: (readonly [string, string])[] = [...flags.map((f) => [key(f), own[f.name]?.[1] ?? f.description.split(/(?<=\.) (?=[A-Z])/)[0]!] as const), JSON_ROW, HELP_ROW];
+  const width = Math.max(...rows.map(([k]) => k.length));
+  const example = person.example ?? EXAMPLES[cmd.words.join(" ")]?.replace(/ --json$/, "");
   return [
-    `rightnow ${[...cmd.words, ...pos].join(" ")}${flags.length ? " [flags]" : ""}`,
+    ["Usage: rightnow", ...cmd.words, "[OPTIONS]", ...(pos ? [person.arg ?? pos.name.toUpperCase()] : []), ...flags.filter((f) => f.required).map(key)].join(" "),
     "",
-    cmd.summary,
-    ...(positionals.length ? ["", "Arguments:", ...positionals.map((x) => `  <${x.name}>  ${x.description}`)] : []),
+    ...wrap([personLine(cmd), ...(person.more ? [person.more] : [])].join("\n"), 78).map((l) => `  ${l}`),
     "",
-    "Flags:",
-    ...flags.map((f) => `  --${f.name}${f.type === "boolean" ? "" : ` <${f.enum ? f.enum.join("|") : f.type}>`}${f.required ? " (required)" : ""}  ${f.description}`),
-    "  --json  One JSON document on stdout.",
-    ...(example ? ["", `Example: ${example}`] : []),
+    "Options:",
+    ...rows.flatMap(([k, v]) => wrap(v, 80 - 4 - width).map((l, i) => `  ${(i === 0 ? k : "").padEnd(width)}  ${l}`)),
+    ...(example ? ["", "Example:", `  ${example}`] : []),
   ].join("\n");
 }

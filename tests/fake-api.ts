@@ -24,7 +24,7 @@ export interface Fake {
   stop(): void;
   approve(): void;
   deny(): void;
-  seen: { path: string; method: string; auth: boolean; body: string | null; range: string | null; key: string | null }[];
+  seen: { path: string; method: string; auth: boolean; body: string | null; range: string | null; key: string | null; query: string }[];
   tokens: Set<string>;
   refreshes: number;
   revoked: string[];
@@ -35,6 +35,12 @@ export interface Fake {
   runKits: Map<string, unknown>;
   /** Members of GET /optimizations/{id} that replace the fake's own (state, kit_state, result). */
   runAnswers: Map<string, Record<string, unknown>>;
+  /** The workspace slug /me answers, or undefined for a server that does not say (today's). */
+  meSlug: string | undefined;
+  /** A run's events page (GET /optimizations/<id>/events): its order_state and poll_after_s. A run with none answers 404, as an older server does. */
+  eventsAnswers: Map<string, Record<string, unknown>>;
+  /** A run's detail one_job member (GET /optimizations/<id>/detail), as RightNow serves it once its switch is on. */
+  detailAnswers: Map<string, Record<string, unknown>>;
   /** Members of GET /optimizations that replace each row's own (step, run_url), by run id. */
   runListAnswers: Map<string, Record<string, unknown>>;
   /** Answers GET /optimizations/{id}/kit with this status and code instead of the kit. */
@@ -70,11 +76,27 @@ export interface Fake {
   withdrawals: string[];
   /** The answer to the next withdraw (default: 200, the run read of a withdrawn order). */
   withdrawAnswer: { status: number; body: unknown } | null;
+  /** Every POST /optimizations/{id}/stop, by id. */
+  stops: string[];
+  /** The answer to the next stop (default: 200, the run read of a running run with its stop time), with its headers (Retry-After). */
+  stopAnswer: { status: number; body: unknown; headers?: Record<string, string> } | null;
   /** What GET /agents/optimize.md answers, as the site serves the guide: these bytes with 200, a status, or a redirect. */
   guide: { body: string | Uint8Array } | { status: number } | { redirect: string };
   slowDownOnce: boolean;
   expiresIn: number;
   archiveHits: number;
+  /** Every POST /par, as it reached the server. */
+  pars: Record<string, unknown>[];
+  /** The answer to the next POST /par (default: 201, a request_uri). */
+  parAnswer: { status: number; body: unknown } | null;
+  /** POST /par refuses the request scope (invalid_scope), as the server does while it takes no order from a terminal. */
+  refuseRequestPar: boolean;
+  /** The browser console answers the next authorize visit with this error instead of the code redirect (a deny form). */
+  authorizeError: string | null;
+  /** The request id the next authorize visit names: a fragment never reaches a server, so the test hands it here. */
+  authorizeHandle: string | null;
+  /** POST /token exchanges a code this many times; a second use of the same code is invalid_grant. */
+  tokenExchanges: number;
 }
 
 /** RightNow's one catalog, as GET /catalog answers it. */
@@ -105,6 +127,9 @@ export function fakeApi(): Fake {
     kits: new Map(),
     runKits: new Map(),
     runAnswers: new Map(),
+    meSlug: undefined,
+    eventsAnswers: new Map(),
+    detailAnswers: new Map(),
     runListAnswers: new Map(),
     kitRefusals: new Map(),
     traceRefusals: new Map(),
@@ -124,12 +149,25 @@ export function fakeApi(): Fake {
     checkAnswer: null,
     withdrawals: [],
     withdrawAnswer: null,
+    stops: [],
+    stopAnswer: null,
     guide: { status: 404 },
     slowDownOnce: false,
     expiresIn: 3600,
     archiveHits: 0,
+    pars: [],
+    parAnswer: null,
+    refuseRequestPar: false,
+    authorizeError: null,
+    authorizeHandle: null,
+    tokenExchanges: 0,
   };
   const json = (status: number, body: unknown) => Response.json(body, { status });
+  // The browser sign-in (contracts: Sign-in in a browser): a pushed request holds its PKCE pair until it expires,
+  // and the code it issues is exchanged once, against the redirect it was sent to.
+  const pushed = new Map<string, { challenge: string; redirect_uri: string; state: string; scope: string; ends: number }>();
+  const codes = new Map<string, { challenge: string; redirect_uri: string; used: boolean }>();
+  const b43 = () => Buffer.from(crypto.randomUUID() + crypto.randomUUID()).toString("base64url").replaceAll(/[+/=]/g, "A").slice(0, 43);
   const issue = () => {
     const access = "at_" + rnd() + rnd();
     const ref = "rt_" + rnd() + rnd();
@@ -149,7 +187,7 @@ export function fakeApi(): Fake {
         raw = Buffer.from(await req.arrayBuffer());
         if (req.headers.get("content-encoding") === "gzip") raw = Buffer.from(Bun.gunzipSync(new Uint8Array(raw)));
       }
-      f.seen.push({ path, method: req.method, auth: auth !== null, body: raw && raw.length < 10_000 ? raw.toString("utf8") : null, range: req.headers.get("range"), key: req.headers.get("idempotency-key") });
+      f.seen.push({ path, method: req.method, auth: auth !== null, body: raw && raw.length < 10_000 ? raw.toString("utf8") : null, range: req.headers.get("range"), key: req.headers.get("idempotency-key"), query: u.search });
       const body = raw && req.headers.get("content-type")?.startsWith("application/json") ? JSON.parse(raw.toString("utf8")) : null;
 
       if (path === "/agents/optimize.md" && req.method === "GET") {
@@ -165,6 +203,36 @@ export function fakeApi(): Fake {
         denied = false;
         // The console's codes are consonants only (no vowel, so no word can form), as the approval page takes them.
         return json(200, { device_code: "dc_" + rnd(), user_code: "BCDF-GHJK", verification_uri: f.url + "/device", verification_uri_complete: f.url + "/device?code=BCDF-GHJK", expires_in: 600, interval: 1 });
+      }
+      if (path === "/par" && req.method === "POST") {
+        f.pars.push(body ?? {});
+        if (f.parAnswer !== null) return json(f.parAnswer.status, f.parAnswer.body);
+        if (f.refuseRequestPar && body?.scope === "optimizations:request") return json(400, { error: "invalid_scope" });
+        const requestId = "rncli_q_" + b43();
+        pushed.set(requestId, { challenge: String(body?.code_challenge), redirect_uri: String(body?.redirect_uri), state: String(body?.state), scope: String(body?.scope), ends: Date.now() + 60_000 });
+        return json(201, { request_uri: requestId, expires_in: 60 });
+      }
+      // The console's authorize page, as the site serves it: the fragment names the pushed request, Allow sends the
+      // code to its redirect_uri, a deny answers error=access_denied, both with the state the CLI pushed. A fragment
+      // never reaches a server, so the test hands the request id in authorizeHandle.
+      if (path === "/cli/authorize" && req.method === "GET") {
+        const requestId = f.authorizeHandle ?? (u.hash.match(/^#(rncli_q_[A-Za-z0-9_-]{43})$/) ?? [])[1] ?? "";
+        const push = pushed.get(requestId);
+        if (!push || push.ends <= Date.now()) return new Response("This sign-in request has expired.", { status: 400 });
+        const code = "rncli_c_" + b43();
+        const query = f.authorizeError !== null ? `error=${f.authorizeError}&state=${push.state}` : `code=${code}&state=${push.state}`;
+        if (f.authorizeError === null) codes.set(code, { challenge: push.challenge, redirect_uri: push.redirect_uri, used: false });
+        return Response.redirect(`${push.redirect_uri}?${query}`, 302);
+      }
+      if (path === "/token" && req.method === "POST") {
+        const rec = codes.get(String(body?.code));
+        if (!rec || rec.used || rec.redirect_uri !== body?.redirect_uri) return json(400, { error: "invalid_grant" });
+        // The S256 check (RFC 7636): the verifier must hash to the challenge of the pushed request.
+        const digest = createHash("sha256").update(String(body?.code_verifier)).digest("base64url");
+        if (digest !== rec.challenge) return json(400, { error: "invalid_grant" });
+        rec.used = true;
+        f.tokenExchanges++;
+        return json(200, issue());
       }
       if (path === "/device/token" && req.method === "POST") {
         if (f.slowDownOnce) {
@@ -217,7 +285,7 @@ export function fakeApi(): Fake {
           f.tokens.delete(token);
           return json(401, { error: { code: "token_expired", message: "Expired." } });
         }
-        return json(200, { workspace: { id: "ws_test01", name: "Test Workspace" }, scope: f.meScope, expires_utc: "2026-12-04T00:00:00Z" });
+        return json(200, { workspace: { id: "ws_test01", name: "Test Workspace", ...(f.meSlug !== undefined ? { slug: f.meSlug } : {}) }, scope: f.meScope, expires_utc: "2026-12-04T00:00:00Z" });
       }
       if (path === "/catalog" && req.method === "GET") {
         f.catalogReads++;
@@ -237,6 +305,13 @@ export function fakeApi(): Fake {
         const a = f.withdrawAnswer ?? { status: 200, body: { state: "failed", kit_state: "locked", waiting_on: "none", order_state: "withdrawn",
           step: { code: "ended", who: "nobody", until_utc: null }, withdrawn_reason: "person", declined_reason: null } };
         return json(a.status, a.body);
+      }
+      const stop = path.match(/^\/optimizations\/([A-Za-z0-9_-]+)\/stop$/);
+      if (stop && req.method === "POST") {
+        f.stops.push(stop[1]!);
+        const a = f.stopAnswer ?? { status: 200, body: { state: "measuring", kit_state: "locked", waiting_on: "none",
+          step: { code: "measuring", who: "us", until_utc: null }, stop: { requested_at: "2026-12-07T09:00:00Z" } } };
+        return Response.json(a.body, { status: a.status, ...(a.headers ? { headers: a.headers } : {}) });
       }
       if (path === "/optimizations" && req.method === "POST") {
         f.orders.push(body);
@@ -264,6 +339,12 @@ export function fakeApi(): Fake {
       const one = path.match(/^\/optimizations\/([A-Za-z0-9_-]+)(\/[a-z]+)?$/);
       if (one) {
         const [, id, tail] = one;
+        if (tail === "/detail" && req.method === "GET" && f.detailAnswers.has(id!)) {
+          return json(200, { schema: "optimization-run-detail.v1", id, one_job: f.detailAnswers.get(id!) });
+        }
+        if (tail === "/events" && req.method === "GET" && f.eventsAnswers.has(id!)) {
+          return json(200, { schema: "optimization-run-events.v1", id, order_state: "running", more_expected: true, attempt: 1, restarted: false, events: [], next: null, more: false, poll_after_s: 10, ...f.eventsAnswers.get(id!) });
+        }
         if (!tail && req.method === "GET") {
           return json(200, { id, order: { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 1, engine: "vllm", engine_version: "0.11.0" }, state: "measuring", kit_state: "locked", result: null, trace: null, kit: f.runKits.get(id!) ?? null, ...f.runAnswers.get(id!) });
         }

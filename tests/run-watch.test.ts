@@ -1,0 +1,807 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { Session } from "../src/auth/session.ts";
+import { find } from "../src/commands.ts";
+import { parse } from "../src/core/args.ts";
+import { CliError, EXIT } from "../src/core/errors.ts";
+import { emitError, type AgentEvent, type Io } from "../src/core/output.ts";
+import { liveLine, motionOn, type LiveTerminal } from "../src/core/live.ts";
+import { readRun, stageList, tick, waitForRun, watchRun, WATCH_RUN_MS, type RunFeed, type WaitClock } from "../src/remote.ts";
+import { colourOn, marks } from "../src/core/style.ts";
+import { readEvent, RECONNECT_GIVE_UP_MS } from "../src/logs/logs.ts";
+import { fakeApi, type Fake } from "./fake-api.ts";
+
+// `rightnow run RUN --watch`: the reference CLI's re-attach in our words. The run page first, a line per move, the pay
+// page once, the run's stages as a tree as they finish, one live line that moves while it waits, Ctrl-C stops following
+// and never the run, and the end is by outcome as `run --wait --until done` ends, with the run's page again.
+
+const TOKEN = "at_" + "w2a3t4c5".repeat(6);
+let api: Fake;
+const sessionFor = (base: string): Session => ({ base, env: {}, fixed: true, creds: { api: base, access_token: TOKEN, refresh_token: "", expires_utc: "9999-12-31T00:00:00Z", workspace: { id: "", name: "" } } });
+
+/** A clock that moves only when slept on; `onSleep` runs after each sleep (the run moves meanwhile). */
+function testClock(onSleep: (slept: number[]) => void = () => {}): WaitClock {
+  let t = 1_000_000;
+  const slept: number[] = [];
+  return { now: () => t, sleep: async (ms) => { t += ms; slept.push(ms); onSleep(slept); } };
+}
+
+/** A person's terminal by default (stdout and stderr both one); `lines` are stderr's, `outs` stdout's, colour codes left out. */
+function ioFor(json = false, tty: { out: boolean; err: boolean } = { out: true, err: true }): Io & { lines: string[]; outs: string[]; events: AgentEvent[] } {
+  const lines: string[] = [];
+  const outs: string[] = [];
+  const events: AgentEvent[] = [];
+  const plain = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, "");
+  return { out: (s) => outs.push(plain(s)), err: (s) => lines.push(plain(s)), json, tty, onEvent: json ? (e) => events.push(e) : undefined, lines, outs, events };
+}
+
+beforeAll(() => {
+  api = fakeApi();
+  api.tokens.add(TOKEN);
+});
+afterAll(() => api.stop());
+
+describe("rightnow run RUN --watch", () => {
+  test("the run page first, a line per move, the pay page once, and it ends at kit ready with exit 0", async () => {
+    const id = "run_watch001";
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const clock = testClock((slept) => {
+      if (slept.length === 1) api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+      if (slept.length === 2) api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "nobody" } });
+      if (slept.length === 4) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    const io = ioFor();
+    const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+    expect(io.lines[0]).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`);
+    // Each line's mark follows the run: the person's step, still going, then done. The pay page is said once, under the
+    // person's mark, so it is painted as their step.
+    expect(io.lines.slice(1)).toEqual([
+      "● waiting, kit not ready",
+      `● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "○ measuring, kit not ready",
+      "✓ confirmed, kit ready",
+    ]);
+    expect(r.exit).toBe("ok");
+    expect((r.data as { outcome: string }).outcome).toBe("kit_ready");
+    // Nothing went to stdout before the result, and the result does not say the end a second time. It ends with the
+    // run's page, then the pull as the one Next line: a watch of hours scrolls its first line away.
+    expect(io.outs).toEqual([]);
+    expect(r.text).not.toContain("Done after");
+    const tail = r.text!.split("\n").slice(-2);
+    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id}`]);
+    expect(r.text!.match(/View the run at/g)).toHaveLength(1);
+  });
+
+  test("in a pipe or a log the watch's lines go to stdout in order, before its result, and none to stderr", async () => {
+    const id = "run_watch007";
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const clock = testClock((slept) => {
+      if (slept.length === 1) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    const io = ioFor(false, { out: false, err: false });
+    const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+    expect(io.lines).toEqual([]);
+    // Each line carries its time, in UTC and saying so: a watch kept in a log is dated.
+    expect(io.outs.every((l) => /^\d\d:\d\d:\d\d UTC  /.test(l))).toBe(true);
+    expect(io.outs[0]!.slice(0, 12)).toBe("00:16:40 UTC");
+    expect(io.outs.map((l) => l.slice(14))).toEqual([
+      `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "● waiting, kit not ready",
+      `● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "✓ confirmed, kit ready",
+    ]);
+    // Said once on stdout already: the result does not repeat the end, and names the run's page at its end.
+    expect(r.text).not.toContain("Done after");
+    expect(r.text!.split("\n").at(-2)).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`);
+    expect(r.exit).toBe("ok");
+  });
+
+  test("with stdout sent to a file, the moves stay on the terminal and the file keeps the run page and the end", async () => {
+    const id = "run_watch008";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const io = ioFor(false, { out: false, err: true });
+    const r = await watchRun({ session, id, first, io, clock: testClock(() => api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" })), env: {}, platform: "linux" });
+    expect(io.lines[0]).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`);
+    expect(io.outs).toEqual([]);
+    expect(r.text!.split("\n")[0]).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`);
+    expect(r.text).toMatch(/^. Done after \d+ s: the kit is ready\.$/m);
+  });
+
+  test("--json: one run_move event per move and one run_waits_on_person, and no human lines", async () => {
+    const id = "run_watch002";
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const clock = testClock((slept) => {
+      if (slept.length === 1) api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "nobody" } });
+      if (slept.length === 2) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    const io = ioFor(true);
+    await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+    expect(io.lines).toEqual([]);
+    expect(io.outs).toEqual([]);
+    expect(io.events.filter((e) => e.event === "run_waits_on_person")).toEqual([{ event: "run_waits_on_person", action: "pay", link: `https://www.rightnowai.co/dashboard/optimizations/${id}` }]);
+    expect(io.events.filter((e) => e.event === "run_move").map((e) => e.state)).toEqual(["measuring", "confirmed"]);
+  });
+
+  test("no gain ends with exit refused (3), a failed run with exit failed (1), as --wait --until done ends", async () => {
+    const session = sessionFor(api.url);
+    for (const [id, state, exit] of [["run_watch003", "no_gain", "refused"], ["run_watch004", "failed", "failed"]] as const) {
+      api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+      const first = await readRun(session, id);
+      const r = await watchRun({ session, id, first, io: ioFor(), clock: testClock(() => api.runAnswers.set(id, { state, kit_state: "none" })), env: {}, platform: "linux" });
+      expect(r.exit, id).toBe(exit);
+      expect((r.data as { outcome: string }).outcome, id).toBe(state);
+    }
+  });
+
+  test("Ctrl-C stops following, never the run, and names the line that follows it again", async () => {
+    const id = "run_watch005";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const stop = new AbortController();
+    const io = { ...ioFor(), signal: stop.signal };
+    const r = await watchRun({ session, id, first, io, clock: testClock((slept) => { if (slept.length === 2) stop.abort(); }), env: {}, platform: "linux" });
+    expect((r.data as { following: boolean }).following).toBe(false);
+    // The way back, as the reference CLI's detached run says it: the run's page, the line that follows it again, its log.
+    // main.ts exits 130 after it (tests/ctrl-c.test.ts).
+    expect(r.text!.split("\n")).toEqual([
+      "○ Stopped following. The run keeps going on RightNow.",
+      `  View     https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      `  Follow   rightnow run ${id} --watch`,
+      `  Logs     rightnow logs ${id} --follow`,
+    ]);
+    expect(r.next).toEqual([{ argv: ["rightnow", "run", id, "--watch", "--json"], tool: null, arguments: { id, watch: true } }]);
+    // Its own exit is the stop's, 130 (EXIT.stopped), as main.ts ends it.
+    expect(r.exit).toBe("stopped");
+    expect(EXIT[r.exit!]).toBe(130);
+  });
+
+  test("--watch takes no --wait, --until or --timeout, and is not a tool call over MCP", async () => {
+    const { cmd } = find(["run"])!;
+    for (const extra of [["--wait"], ["--wait", "--until", "done"], ["--timeout", "60"]]) {
+      const e = await cmd.run(parse(["run", "run_watch006", "--watch", ...extra], new Set(["wait", "watch"])), ioFor()).catch((x) => x);
+      expect(e, extra.join(" ")).toBeInstanceOf(CliError);
+      expect((e as CliError).exit).toBe("usage");
+    }
+    const mcp = await cmd.run(parse(["run", "run_watch006", "--watch"], new Set(["wait", "watch"])), { ...ioFor(true), waitCapS: 50 }).catch((x) => x);
+    expect((mcp as CliError).exit).toBe("usage");
+    expect((mcp as CliError).hint).toContain("--wait --until done");
+  });
+
+  test("the check mark falls back to + on the old Windows console", () => {
+    expect(tick({}, "linux")).toBe("✓");
+    expect(tick({}, "win32")).toBe("+");
+    expect(tick({ WT_SESSION: "1" }, "win32")).toBe("✓");
+  });
+});
+
+/** A terminal for the live line that keeps what it was sent, and a ticker the test moves by hand. */
+function liveTerm(cols = 100) {
+  const writes: string[] = [];
+  const ticks: (() => void)[] = [];
+  const term: LiveTerminal = { write: (s) => void writes.push(s), columns: () => cols, tty: () => true };
+  return { term, writes, ticks, ticker: (tick: () => void) => { ticks.push(tick); return () => void ticks.splice(0); } };
+}
+
+const at = (s: number) => new Date(Date.UTC(2026, 11, 7, 9, 0, 0) + s * 1000).toISOString().replace(".000Z", "Z");
+const ev = (stage: string, step: string, status: string, s: number, more: Record<string, unknown> = {}) => ({ source: "box", seq: s, at_utc: at(s), stage, step, status, ...more });
+
+describe("a watch that loses RightNow (G20)", () => {
+  /**
+   * A stand-in in front of the API: while `down(elapsed)` says so, a run's reads answer a page that is not JSON (what a
+   * proxy's error page looks like), and every such read is counted at the elapsed time it came.
+   */
+  function flaky(down: (elapsed: number) => boolean, elapsed: () => number) {
+    const failed: number[] = [];
+    const proxy = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (down(elapsed()) && u.pathname.startsWith("/optimizations/")) {
+          failed.push(elapsed());
+          return new Response("<html>bad gateway</html>", { status: 200, headers: { "content-type": "text/html" } });
+        }
+        return fetch(api.url + u.pathname + u.search, { method: req.method, headers: req.headers });
+      },
+    });
+    return { url: `http://127.0.0.1:${proxy.port}`, failed, stop: () => proxy.stop(true) };
+  }
+
+  /** A clock that starts at 0 elapsed and moves only when slept on; `onSleep` sees the elapsed time after each sleep. */
+  function elapsedClock(onSleep: (elapsed: number) => void = () => {}) {
+    const t0 = 1_000_000;
+    let t = t0;
+    const clock: WaitClock = { now: () => t, sleep: async (ms) => { t += ms; onSleep(t - t0); } };
+    return { clock, elapsed: () => t - t0 };
+  }
+
+  test("on a person's terminal it keeps following across its 600 s round, with one dim Lost line and one Back line", async () => {
+    const id = "run_lost0001";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const c = elapsedClock((el) => {
+      if (el >= 700_000) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    // Down from 585 s to 640 s: the watch's first round of reads ends at 600 s, in the middle of it.
+    const p = flaky((el) => el >= 585_000 && el < 640_000, c.elapsed);
+    try {
+      const session = sessionFor(p.url);
+      const first = await readRun(session, id);
+      const raw: string[] = [];
+      const io = ioFor(false, { out: true, err: true });
+      const err = io.err;
+      io.err = (x) => {
+        raw.push(x);
+        err(x);
+      };
+      const r = await watchRun({ session, id, first, io, clock: c.clock, env: {}, platform: "linux" });
+      // Reads failed on both sides of the round's end, and the watch went on to the end.
+      expect(p.failed.some((el) => el < 600_000)).toBe(true);
+      expect(p.failed.some((el) => el >= 600_000)).toBe(true);
+      expect(r.exit).toBe("ok");
+      expect((r.data as { outcome: string }).outcome).toBe("kit_ready");
+      const lost = io.lines.filter((l) => l.startsWith("Lost RightNow"));
+      const back = io.lines.filter((l) => l.startsWith("Back at"));
+      expect(lost).toHaveLength(1);
+      expect(back).toHaveLength(1);
+      // On a terminal it keeps trying: no time limit is named.
+      expect(lost[0]).toMatch(/^Lost RightNow at \d\d:\d\d:\d\d UTC, trying again\. Ctrl-C stops following, not the run\.$/);
+      expect(back[0]).toMatch(/^Back at \d\d:\d\d:\d\d UTC, following again\.$/);
+      expect(io.lines.indexOf(lost[0]!)).toBeLessThan(io.lines.indexOf(back[0]!));
+      expect(io.lines.at(-1)).toBe("✓ confirmed, kit ready");
+      // Dim, as a Next line is, wherever a terminal draws colour.
+      const rawLost = raw.find((x) => x.includes("Lost RightNow"))!;
+      expect(rawLost.startsWith("\u001b[2m")).toBe(colourOn(true));
+      // Nothing of it on stdout before the result.
+      expect(io.outs).toEqual([]);
+    } finally {
+      p.stop();
+    }
+  }, 60_000);
+
+  test("under --json it says reconnecting and reconnected, and in a pipe its two lines are dated on stdout", async () => {
+    const id = "run_lost0002";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const c = elapsedClock((el) => {
+      if (el >= 200_000) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    const p = flaky((el) => el >= 100_000 && el < 130_000, c.elapsed);
+    try {
+      const session = sessionFor(p.url);
+      const json = ioFor(true, { out: false, err: false });
+      await watchRun({ session, id, first: await readRun(session, id), io: json, clock: c.clock, env: {}, platform: "linux" });
+      const tries = json.events.filter((e) => e.event === "reconnecting");
+      expect(tries.length).toBeGreaterThan(0);
+      expect(tries.map((e) => e.attempt)).toEqual(tries.map((_, i) => i + 1));
+      expect(tries.every((e) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(String(e.last_ok_utc)))).toBe(true);
+      expect(json.events.filter((e) => e.event === "reconnected")).toHaveLength(1);
+      expect(json.lines).toEqual([]);
+      expect(json.outs).toEqual([]);
+    } finally {
+      p.stop();
+    }
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const c2 = elapsedClock((el) => {
+      if (el >= 200_000) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    const p2 = flaky((el) => el >= 100_000 && el < 130_000, c2.elapsed);
+    try {
+      const session = sessionFor(p2.url);
+      const pipe = ioFor(false, { out: false, err: false });
+      await watchRun({ session, id, first: await readRun(session, id), io: pipe, clock: c2.clock, env: {}, platform: "linux" });
+      // Each line carries its own time, so the two lines say none again, and the pipe's tries are bounded.
+      const said = pipe.outs.map((l) => l.slice(14));
+      expect(said.filter((l) => l === "Lost RightNow, trying again for up to 10 min. Ctrl-C stops following, not the run.")).toHaveLength(1);
+      expect(said.filter((l) => l === "Back, following again.")).toHaveLength(1);
+      expect(pipe.lines).toEqual([]);
+    } finally {
+      p2.stop();
+    }
+  }, 60_000);
+
+  test("without a terminal it gives up 10 minutes after the last read that answered, and the failure names the same watch", async () => {
+    const id = "run_lost0003";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const c = elapsedClock();
+    const p = flaky((el) => el >= 50_000, c.elapsed);
+    try {
+      const session = sessionFor(p.url);
+      const io = ioFor(true, { out: false, err: false });
+      const e = (await watchRun({ session, id, first: await readRun(session, id), io, clock: c.clock, env: {}, platform: "linux" }).catch((x) => x)) as CliError;
+      expect(e).toBeInstanceOf(CliError);
+      expect([e.code, e.exit]).toEqual(["server", "network"]);
+      // The last read that answered was before 50 s: it gave up 10 minutes after it, never sooner, never much later.
+      expect(c.elapsed()).toBeGreaterThanOrEqual(50_000 + RECONNECT_GIVE_UP_MS - 5_000);
+      expect(c.elapsed()).toBeLessThanOrEqual(50_000 + RECONNECT_GIVE_UP_MS);
+      expect(e.next?.at(-1)).toEqual({ argv: ["rightnow", "run", id, "--watch", "--json"], tool: null, arguments: { id, watch: true } });
+      // A person reads the same watch as the Next line under the hint.
+      const err: string[] = [];
+      emitError({ out: () => {}, err: (x) => void err.push(x), json: false }, "run", e);
+      expect(err.join("\n")).toContain(`Next: rightnow run ${id} --watch`);
+    } finally {
+      p.stop();
+    }
+  }, 60_000);
+
+  test("a failure that is not RightNow lost ends it at once, with the same watch as its last next", async () => {
+    const id = "run_lost0004";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const c = elapsedClock();
+    // The sign-in ended mid-watch: RightNow answers 401 to the run's reads.
+    const proxy = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (c.elapsed() >= 20_000 && u.pathname.startsWith("/optimizations/")) return Response.json({ error: { code: "token_expired" } }, { status: 401 });
+        return fetch(api.url + u.pathname + u.search, { method: req.method, headers: req.headers });
+      },
+    });
+    try {
+      const session = sessionFor(`http://127.0.0.1:${proxy.port}`);
+      const io = ioFor(false, { out: true, err: true });
+      const e = (await watchRun({ session, id, first: await readRun(session, id), io, clock: c.clock, env: {}, platform: "linux" }).catch((x) => x)) as CliError;
+      // A token this terminal was given (RIGHTNOW_TOKEN) that ended: refused at once, with its own code, and no next
+      // step (a fixed sign-in cannot be made again here, so following the run again would answer the same at once).
+      expect([e.code, e.exit]).toEqual(["token_expired", "auth"]);
+      expect(c.elapsed()).toBeLessThan(60_000);
+      expect(e.next ?? []).toEqual([]);
+      expect(io.lines.filter((l) => l.startsWith("Lost RightNow"))).toEqual([]);
+    } finally {
+      proxy.stop(true);
+    }
+  }, 60_000);
+});
+
+describe("the run's stages in a watch", () => {
+  // queued (one host event with the GPUs), preparing (2 min), measuring stock, then kernel work under way. An off-list
+  // stage and an off-list step come in too: neither is ever printed.
+  const early = [
+    { ...ev("queued", "leased", "done", 0), source: "host", gpu: "B200", count: 1 },
+    ev("preparing", "fetching_weights", "started", 60, { eta_s: 120 }),
+    ev("preparing", "gpu_starting", "done", 180),
+    ev("secret_stage", "small_m_gemm", "done", 200),
+    ev("measuring_stock", "stock_measured", "done", 400),
+    ev("kernel_work", "kernel_candidate_tested", "started", 500, { eta_s: 2100 }),
+    ev("kernel_work", "fused_gemm_xyz", "started", 520),
+  ];
+  const late = [...early, ev("kernel_work", "kernel_kept", "done", 2000), ev("packaging", "kit_built", "done", 2100), ev("done", "run_ended", "done", 2200)];
+  const tree = [
+    "  ✓ queued          1x B200",
+    "  ✓ preparing       2 min",
+    "  ✓ measuring stock",
+    "  ✓ kernel work     25 min",
+    "  ✓ packaging",
+    "  ✓ done",
+  ];
+
+  test("a terminal draws a tree of finished stages under the run's line, in the server's order, with how long each took", async () => {
+    const id = "run_stage001";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: early });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const clock = testClock((slept) => {
+      if (slept.length === 3) {
+        api.eventsAnswers.set(id, { order_state: "kit_delivered", poll_after_s: null, events: late });
+        api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      }
+    });
+    const io = ioFor();
+    const t = liveTerm();
+    const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
+    expect(io.lines).toEqual([
+      `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "○ measuring, kit not ready",
+      ...tree.slice(0, 3),
+      ...tree.slice(3),
+      "✓ confirmed, kit ready",
+    ]);
+    // Nothing off the closed lists reaches a line, the live one included.
+    for (const text of [...io.lines, ...t.writes, r.text!]) {
+      expect(text).not.toContain("secret");
+      expect(text).not.toContain("gemm");
+    }
+    expect(r.exit).toBe("ok");
+    api.eventsAnswers.delete(id);
+  });
+
+  test("the stage under way is the live line: it moves on its own, is erased before each line that stays, and is gone at the end", async () => {
+    const id = "run_stage002";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: early });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const t = liveTerm();
+    const timeline: string[] = [];
+    const io = ioFor();
+    const err = io.err;
+    io.err = (s) => {
+      timeline.push(`err:${s}`);
+      err(s);
+    };
+    t.term.write = (s) => {
+      t.writes.push(s);
+      timeline.push(`term:${s}`);
+    };
+    const clock = testClock((slept) => {
+      // While the wait sleeps the live line ticks on its own: four frames a second.
+      for (const tick of [...t.ticks]) tick();
+      if (slept.length === 3) {
+        api.eventsAnswers.set(id, { order_state: "kit_delivered", poll_after_s: null, events: late });
+        api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      }
+    });
+    await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
+    const frames = t.writes.filter((w) => w.length > 4);
+    // The stage under way, its step and what is left, behind a spinner frame, never the step that is off the list.
+    expect(frames.some((w) => /kernel work +kernel candidate tested  ~35 min left/.test(w))).toBe(true);
+    expect(frames.every((w) => w.startsWith("\r\u001b[2K"))).toBe(true);
+    expect(new Set(frames.map((w) => w.match(/[\u2800-\u28ff]/)?.[0]).filter(Boolean)).size).toBeGreaterThan(1);
+    // No going line stays in a terminal that has the live line: the tree holds finished stages only.
+    expect(io.lines.some((l) => l.includes("○ kernel work"))).toBe(false);
+    // Each line that stays comes after the live line was erased, and the last thing sent to the terminal erases it.
+    timeline.forEach((entry, i) => {
+      if (!entry.startsWith("err:") || i === 0) return;
+      const before = timeline.slice(0, i).filter((x) => x.startsWith("term:"));
+      if (before.length) expect(before.at(-1), entry).toBe("term:\r\u001b[2K");
+    });
+    expect(t.writes.at(-1)).toBe("\r\u001b[2K");
+    api.eventsAnswers.delete(id);
+  });
+
+  test("without a live line each new step of the stage under way is a line, and a failed stage and a failed run read under the failed mark", async () => {
+    const id = "run_stage003";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: early });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const failedLate = [...early, ev("kernel_work", "kernel_measured", "failed", 900)];
+    const clock = testClock((slept) => {
+      if (slept.length === 2) api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: failedLate });
+      if (slept.length === 4) {
+        api.eventsAnswers.set(id, { order_state: "failed", poll_after_s: null, events: failedLate });
+        api.runAnswers.set(id, { state: "failed", kit_state: "none" });
+      }
+    });
+    const io = ioFor();
+    // TERM=dumb: no motion, so the stage under way is said as lines that stay.
+    const r = await watchRun({ session, id, first, io, clock, env: { TERM: "dumb" }, platform: "linux", term: liveTerm().term });
+    expect(io.lines).toEqual([
+      `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "○ measuring, kit not ready",
+      ...tree.slice(0, 3),
+      "  ○ kernel work     kernel candidate tested  ~35 min left",
+      "  ○ kernel work     kernel measured  failed",
+      "  ✗ kernel work     kernel measured  6 min 40 s",
+      "✗ failed, kit none",
+    ]);
+    expect(r.exit).toBe("failed");
+    api.eventsAnswers.delete(id);
+  });
+
+  test("in a pipe or a log the stages are lines on stdout with the server's time, in UTC and saying so", async () => {
+    const id = "run_stage004";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: early });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const clock = testClock((slept) => {
+      if (slept.length === 3) {
+        api.eventsAnswers.set(id, { order_state: "kit_delivered", poll_after_s: null, events: late });
+        api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      }
+    });
+    const io = ioFor(false, { out: false, err: false });
+    await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+    expect(io.lines).toEqual([]);
+    expect(io.outs.filter((l) => l.includes("    ✓ "))).toEqual([
+      "09:00:00 UTC    ✓ queued          1x B200",
+      "09:03:00 UTC    ✓ preparing       2 min",
+      "09:06:40 UTC    ✓ measuring stock",
+      "09:33:20 UTC    ✓ kernel work     25 min",
+      "09:35:00 UTC    ✓ packaging",
+      "09:36:40 UTC    ✓ done",
+    ]);
+    // The stage under way said once, with its own step, and the off-list step never.
+    expect(io.outs.filter((l) => l.includes("○ kernel work"))).toEqual(["09:08:20 UTC    ○ kernel work     kernel candidate tested  ~35 min left"]);
+    api.eventsAnswers.delete(id);
+  });
+
+  test("a watch reads the events at once, then at RightNow's pace, and the run itself within WATCH_RUN_MS", async () => {
+    const id = "run_stage005";
+    api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", step: { code: "kit_locked", who: "owner" } });
+    api.eventsAnswers.set(id, { order_state: "confirmed", poll_after_s: 600, events: [] });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const reads = () => api.seen.filter((s) => s.path === `/optimizations/${id}`).length;
+    const before = reads();
+    let sleeps: number[] = [];
+    const clock = testClock((slept) => {
+      sleeps = slept;
+      // The kit opens without the order's state changing: the run read alone shows it.
+      if (slept.reduce((a, b) => a + b, 0) >= 20_000) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    const r = await watchRun({ session, id, first, io: ioFor(), clock, env: {}, platform: "linux" });
+    expect(r.exit).toBe("ok");
+    // The events at once, then RightNow's ten minutes held to the run read's 15 s: the kit that opened shows by then.
+    expect(WATCH_RUN_MS).toBe(15_000);
+    expect(sleeps).toEqual([0, WATCH_RUN_MS, WATCH_RUN_MS]);
+    expect(reads() - before).toBe(3);
+    api.eventsAnswers.delete(id);
+  });
+
+  /** The events read's and the run read's own counts for one run on the fake API. */
+  const readsOf = (id: string) => ({
+    run: api.seen.filter((s) => s.path === `/optimizations/${id}`).length,
+    events: api.seen.filter((s) => s.path.startsWith(`/optimizations/${id}/events`)).length,
+  });
+
+  test("a watch reads the events at RightNow's pace when it is slower than the run read, never at the run read's 15 s", async () => {
+    const id = "run_stage006";
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    api.eventsAnswers.set(id, { order_state: "quoted", poll_after_s: 60, events: [] });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const before = readsOf(id);
+    const stop = new AbortController();
+    const clock = testClock((slept) => {
+      if (slept.reduce((a, b) => a + b, 0) >= 150_000) stop.abort();
+    });
+    await watchRun({ session, id, first, io: { ...ioFor(), signal: stop.signal }, clock, env: {}, platform: "linux" });
+    const after = readsOf(id);
+    // Over 135 s of reads: the events at 0, 60 and 120 s as RightNow asked, and the run itself every 15 s.
+    expect(after.events - before.events).toBe(3);
+    expect(after.run - before.run).toBe(10);
+    api.eventsAnswers.delete(id);
+  });
+
+  test("a move seen on a run read of its own says the stages since the last events read first, and the next round keeps RightNow's pace", async () => {
+    const id = "run_stage007";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 60, events: early });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const before = readsOf(id);
+    let sleeps: number[] = [];
+    const clock = testClock((slept) => {
+      sleeps = slept;
+      const total = slept.reduce((a, b) => a + b, 0);
+      // At 30 s kernel work finishes and packaging starts, and the run's step moves: the run read alone sees the move.
+      if (total === 30_000) {
+        api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 60, events: [...early, ev("kernel_work", "kernel_kept", "done", 2000), ev("packaging", "kit_built", "started", 2100)] });
+        api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "settling", who: "us" } });
+      }
+      if (total === 120_000) {
+        api.eventsAnswers.set(id, { order_state: "kit_delivered", poll_after_s: null, events: late });
+        api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      }
+    });
+    const io = ioFor();
+    const t = liveTerm();
+    const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
+    expect(r.exit).toBe("ok");
+    // The finished stage comes before the move it led to, and every stage is said by the end.
+    expect(io.lines).toEqual([
+      `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      "○ measuring, kit not ready",
+      ...tree.slice(0, 3),
+      tree[3],
+      expect.stringMatching(/^○ measuring, kit not ready, /),
+      ...tree.slice(4),
+      "✓ confirmed, kit ready",
+    ]);
+    // Each wake is the run read's 15 s, and the round after the move waits out RightNow's pace, never a fresh 5 s.
+    expect(sleeps).toEqual([0, ...Array(8).fill(WATCH_RUN_MS)]);
+    const after = readsOf(id);
+    // The events at 0 s, again at 30 s before the move was said, at 90 s (60 s later), and at 120 s before the end.
+    expect(after.events - before.events).toBe(4);
+    expect(after.run - before.run).toBe(9);
+    api.eventsAnswers.delete(id);
+  });
+
+  test("an events read lost right after a move seen on the run read is read again before the move is said", async () => {
+    const id = "run_stage008";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 60, events: early });
+    // A front that answers the next events read with a proxy's error page once (not JSON: RightNow lost for a moment).
+    let failEvents = false;
+    const proxy = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (failEvents && u.pathname.endsWith("/events")) {
+          failEvents = false;
+          return new Response("<html>bad gateway</html>", { status: 200, headers: { "content-type": "text/html" } });
+        }
+        return fetch(api.url + u.pathname + u.search, { method: req.method, headers: req.headers });
+      },
+    });
+    try {
+      const session = sessionFor(`http://127.0.0.1:${proxy.port}`);
+      const first = await readRun(session, id);
+      const clock = testClock((slept) => {
+        const total = slept.reduce((a, b) => a + b, 0);
+        if (total === 30_000) {
+          api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 60, events: [...early, ev("kernel_work", "kernel_kept", "done", 2000), ev("packaging", "kit_built", "started", 2100)] });
+          api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "settling", who: "us" } });
+          failEvents = true;
+        }
+        if (total >= 60_000) {
+          api.eventsAnswers.set(id, { order_state: "kit_delivered", poll_after_s: null, events: late });
+          api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+        }
+      });
+      const io = ioFor();
+      const t = liveTerm();
+      const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
+      expect(r.exit).toBe("ok");
+      const at = (re: RegExp) => io.lines.findIndex((l) => re.test(l));
+      const lostAt = at(/^Lost RightNow at /);
+      const backAt = at(/^Back at /);
+      const keptAt = io.lines.indexOf(tree[3]!);
+      const movedAt = at(/^○ measuring, kit not ready, /);
+      // The events read failed after the move was seen: it was read again, and its stage came before the move.
+      expect(lostAt).toBeGreaterThan(0);
+      expect(backAt).toBeGreaterThan(lostAt);
+      expect(keptAt).toBeGreaterThan(backAt);
+      expect(movedAt).toBeGreaterThan(keptAt);
+      expect(io.lines.filter((l) => /^○ measuring, kit not ready, /.test(l))).toHaveLength(1);
+      expect(io.lines.slice(-3)).toEqual([...tree.slice(4), "✓ confirmed, kit ready"]);
+    } finally {
+      proxy.stop(true);
+      api.eventsAnswers.delete(id);
+    }
+  });
+
+  /** A front that answers the run's events read with a proxy's error page (not JSON) while `down()` says so. */
+  function eventsDown(down: () => boolean) {
+    const proxy = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (down() && u.pathname.endsWith("/events")) return new Response("<html>bad gateway</html>", { status: 200, headers: { "content-type": "text/html" } });
+        return fetch(api.url + u.pathname + u.search, { method: req.method, headers: req.headers });
+      },
+    });
+    return { url: `http://127.0.0.1:${proxy.port}`, stop: () => proxy.stop(true) };
+  }
+
+  test("an events read that stays lost after the run read showed the end ends the watch with that end, never the failure", async () => {
+    const id = "run_stage009";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 60, events: early });
+    let down = false;
+    const p = eventsDown(() => down);
+    try {
+      const session = sessionFor(p.url);
+      const first = await readRun(session, id);
+      let total = 0;
+      const clock = testClock((slept) => {
+        total = slept.reduce((a, b) => a + b, 0);
+        // At 30 s the run read alone sees the kit ready, and the events read is down from then on.
+        if (total === 30_000) {
+          api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+          down = true;
+        }
+      });
+      // Without a terminal (--json): the watch gives up 10 minutes after the last read that answered (the run read at 30 s).
+      const io = ioFor(true, { out: false, err: false });
+      const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+      expect(r.exit).toBe("ok");
+      expect((r.data as { outcome: string }).outcome).toBe("kit_ready");
+      expect(io.events.filter((e) => e.event === "run_move")).toEqual([expect.objectContaining({ state: "confirmed", kit_state: "ready" })]);
+      // The end is said once the round's 600 s pass, before the watch would give up at 630 s.
+      expect(total).toBe(600_000);
+    } finally {
+      p.stop();
+      api.eventsAnswers.delete(id);
+    }
+  });
+
+  test("a wait whose onLost gives up after the run read showed a move ends with that move, never the failure", async () => {
+    const id = "run_stage010";
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 60, events: early });
+    let down = false;
+    const p = eventsDown(() => down);
+    try {
+      const session = sessionFor(p.url);
+      const first = await readRun(session, id);
+      const clock = testClock((slept) => {
+        if (slept.reduce((a, b) => a + b, 0) === 30_000) {
+          api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "settling", who: "us" } });
+          down = true;
+        }
+      });
+      const feed: RunFeed = { cursor: null, order_state: null, off: false };
+      let losses = 0;
+      const onLost = (e: CliError): number => {
+        if (++losses >= 2) throw new CliError("server", "gave up", "network");
+        return e.exit === "network" ? 1_000 : 0;
+      };
+      const w = await waitForRun({ session, id, first, capS: 600, clock, until: "move", feed, runEveryMs: WATCH_RUN_MS, paceMaxMs: 60_000, firstSleepMs: 0, onLost });
+      expect(losses).toBe(2);
+      expect(w.changed).toBe(true);
+      expect(w.data.step?.code).toBe("settling");
+      // Without a move held, the same give-up still ends the wait with its failure.
+      down = true;
+      let again = 0;
+      const e = await waitForRun({ session, id, first: w.data, capS: 600, clock, until: "move", feed, runEveryMs: WATCH_RUN_MS, paceMaxMs: 60_000, firstSleepMs: 0, onLost: () => {
+        if (++again >= 2) throw new CliError("server", "gave up", "network");
+        return 1_000;
+      } }).catch((x) => x);
+      expect(e).toBeInstanceOf(CliError);
+      expect((e as CliError).message).toBe("gave up");
+    } finally {
+      p.stop();
+      api.eventsAnswers.delete(id);
+    }
+  });
+
+  test("a stage list prints only the closed stages, each once, and a finished stage only once a later one has events", () => {
+    const m = marks({}, "linux");
+    const list = stageList(m);
+    // Read member by member as the events read is: the watch and rightnow logs share one reader.
+    const read = (...events: Record<string, unknown>[]) => events.map(readEvent);
+    expect(list.add(read(ev("queued", "leased", "done", 0)))).toBe(true);
+    expect(list.add(read(ev("queued", "leased", "done", 0)))).toBe(false);
+    expect(list.finished(false)).toEqual([]);
+    expect(list.going()!.line).toBe("  ○ queued          leased  done");
+    expect(list.going()).toBe(null);
+    list.add(read(ev("nope", "x", "done", 5), ev("preparing", "model_checked", "started", 30)));
+    expect(list.finished(false).map((f) => f.line)).toEqual(["  ✓ queued"]);
+    expect(list.live("⠋", Date.parse(at(90)))).toBe("  ⠋ preparing       model checked  1 min");
+    expect(list.finished(true).map((f) => f.line)).toEqual(["  ✓ preparing"]);
+    expect(list.live("⠋", Date.parse(at(90)))).toBe(null);
+  });
+});
+
+describe("the live line (core/live.ts)", () => {
+  const person = { json: false, tty: { out: true, err: true }, out: () => {}, err: () => {} };
+
+  test("it is drawn only on a person's terminal: never under --json, in a pipe, on TERM=dumb or in an agent's shell", () => {
+    const term = liveTerm().term;
+    expect(motionOn(person, {}, term)).toBe(true);
+    expect(motionOn(person, { NO_COLOR: "1" }, term)).toBe(true);
+    expect(motionOn({ ...person, json: true }, {}, term)).toBe(false);
+    expect(motionOn({ ...person, tty: { out: true, err: false } }, {}, term)).toBe(false);
+    expect(motionOn(person, { TERM: "dumb" }, term)).toBe(false);
+    expect(motionOn(person, { CLAUDECODE: "1" }, term)).toBe(false);
+    expect(motionOn(person, { AI_AGENT: "x" }, term)).toBe(false);
+    expect(motionOn(person, { CODEX_SANDBOX: "seatbelt" }, term)).toBe(false);
+    expect(motionOn(person, {}, { ...term, tty: () => false })).toBe(false);
+    const off = liveLine({ ...person, json: true }, { env: {}, term });
+    off.set(() => "x");
+    expect(off.on).toBe(false);
+  });
+
+  test("it is cut under the terminal's width, dim, the person's step painted as theirs, and plain frames on the old console", () => {
+    const t = liveTerm(20);
+    const line = liveLine(person, { env: {}, platform: "linux", term: t.term, ticker: t.ticker });
+    line.set((f) => `${f} measuring, kit not ready  3 min 12 s`);
+    expect(t.writes.at(-1)).toBe("\r\u001b[2K\u001b[2m⠋ measuring, kit no\u001b[0m");
+    t.ticks[0]!();
+    expect(t.writes.at(-1)).toBe("\r\u001b[2K\u001b[2m⠙ measuring, kit no\u001b[0m");
+    line.set(() => "● Waiting on your step  3 s");
+    expect(t.writes.at(-1)).toBe("\r\u001b[2K\u001b[33m● Waiting on your s\u001b[0m");
+    line.stop();
+    expect(t.writes.at(-1)).toBe("\r\u001b[2K");
+    expect(t.ticks).toEqual([]);
+    const old = liveTerm();
+    const plain = liveLine(person, { env: { NO_COLOR: "1" }, platform: "win32", term: old.term, ticker: old.ticker });
+    plain.set((f) => `${f} waiting`);
+    old.ticks[0]!();
+    expect(old.writes).toEqual(["\r\u001b[2K| waiting", "\r\u001b[2K/ waiting"]);
+    plain.stop();
+  });
+});

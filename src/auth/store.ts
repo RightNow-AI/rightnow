@@ -20,7 +20,7 @@ export interface Credentials {
   workspace: { id: string; name: string };
 }
 
-export interface Pending {
+export interface DevicePending {
   api: string;
   device_code: string;
   user_code: string;
@@ -30,7 +30,30 @@ export interface Pending {
   expires_utc: string;
   /** The scope the code asks for (2.1.1); a code saved by an older CLI asks for the plain `optimizations`. */
   scope?: string;
+  /**
+   * Why this machine took the device flow: `--device` (device_flag), no browser here (no_browser), or the browser
+   * flow could not start (fallback). On a machine with a browser no record, whatever its why (none: 2.2.x), holds the
+   * browser back: the browser's own record replaces it, and it is shown again only when the browser cannot start.
+   */
+  why?: "device_flag" | "no_browser" | "fallback";
 }
+
+/** A sign-in waiting in the browser (RFC 8252 loopback with PKCE): the page's link, never the verifier. */
+export interface BrowserPending {
+  api: string;
+  method: "browser";
+  scope: string;
+  link: string;
+  /** The loopback port the listener holds (and its pid, so a watcher can tell a dead keeper). */
+  port: number;
+  pid: number;
+  started_utc: string;
+  expires_utc: string;
+  /** A keeper's last word after the wait: what ended it. Cleared once the sign-in finishes or the record is stale. */
+  outcome?: "access_denied" | "expired" | "failed";
+}
+
+export type Pending = DevicePending | BrowserPending;
 
 type Env = Record<string, string | undefined>;
 
@@ -127,7 +150,13 @@ export const store = {
     writePrivate(credentialsPath(env), { ...meta, keychain: false, access_token: c.access_token, refresh_token: c.refresh_token });
     return "file";
   },
+  /** Sign out here: the saved sign-in and any sign-in still waiting. */
   async clear(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<void> {
+    await store.clearCredentials(env, vault);
+    rmSync(pendingPath(env), { force: true });
+  },
+  /** The saved sign-in only (its keychain entry and its file). A sign-in waiting in a browser or on a code stays. */
+  async clearCredentials(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<void> {
     const s = readPrivate<Saved>(credentialsPath(env));
     if (s?.keychain && vault && typeof s.api === "string") {
       try {
@@ -137,7 +166,6 @@ export const store = {
       }
     }
     rmSync(credentialsPath(env), { force: true });
-    rmSync(pendingPath(env), { force: true });
   },
   readPending(env: Env = process.env): Pending | null {
     return readPrivate<Pending>(pendingPath(env));

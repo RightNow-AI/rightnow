@@ -7,6 +7,7 @@ import { parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
 import { nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
+import { colourOn, marks, paintLines } from "../src/core/style.ts";
 import { downloadEvents, pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyKit } from "../src/kit/run.ts";
 import { DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, LOCK, openKit, processStart, readDetached, writeDetached } from "../src/kit/local.ts";
@@ -185,11 +186,12 @@ describe("the MCP server never blocks (item 5)", () => {
       s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
       expect(await s.reply(1, 10_000)).toBeTruthy();
       const port = await freePort();
-      const args = { upstream: "http://127.0.0.1:9", listen: `127.0.0.1:${port}`, seconds: 60, out: join(dir, "rec.json") };
+      // A window that fits one call's wait runs in the call (a longer one runs on in the server: mcp-journey.test.ts).
+      const args = { upstream: "http://127.0.0.1:9", listen: `127.0.0.1:${port}`, seconds: 40, out: join(dir, "rec.json") };
       s.send(call(10, "rightnow_trace_record", args, "p"));
       // Its progress carries the client's token, in the CLI's own words.
       const progress = await until(() => s.seen.find((x) => x.msg.method === "notifications/progress"), 10_000);
-      expect(progress?.msg.params).toEqual({ progressToken: "p", progress: 0, total: 60, message: "Recording for 60 s." });
+      expect(progress?.msg.params).toEqual({ progressToken: "p", progress: 0, total: 40, message: "Recording for 40 s." });
 
       const sent = Date.now();
       s.send({ jsonrpc: "2.0", id: 11, method: "ping" });
@@ -245,17 +247,43 @@ describe("the MCP server never blocks (item 5)", () => {
     expect(sent.every((m) => m.method === "notifications/progress" && m.params.progressToken === "t")).toBe(true);
   });
 
-  test("a kit download says its percent each 10%, to the agent and in a terminal", () => {
+  test("a kit download says its percent each 10% to the agent, one line in a pipe, and one line drawn again on a terminal", () => {
     const events: AgentEvent[] = [];
     const io: Io = { out: () => {}, err: () => {}, json: true, onEvent: (e) => events.push(e) };
     const on = downloadEvents(io);
     for (const done of [0, 5, 10, 55, 99, 100]) on(done, 100);
     expect(events).toEqual([0, 10, 50, 90, 100].map((percent) => ({ event: "download", percent })));
+    const m = marks();
+    const MB3 = 3_000_000;
+    // A pipe: one line when the download starts, nothing per 10%.
     const lines: string[] = [];
-    const text = downloadEvents({ out: () => {}, err: (s) => lines.push(s), json: false });
-    text(0, 10);
-    text(10, 10);
-    expect(lines).toEqual(["  downloaded 0%", "  downloaded 100%"]);
+    const piped = downloadEvents({ out: () => {}, err: (s) => lines.push(s), json: false });
+    for (const done of [0, MB3 / 2, MB3]) piped(done, MB3);
+    expect(lines).toEqual([`${m.going} Downloading the kit, 3.0 MB`]);
+    // A terminal: the one line is drawn again in place at each new percent (a carriage return and an erased line, never a
+    // row up), and ends with the done mark and its newline.
+    const term = process.env.TERM;
+    process.env.TERM = "xterm";
+    try {
+      const drawn: string[] = [];
+      const lines: string[] = [];
+      const tty = downloadEvents({ out: () => {}, err: (s) => lines.push(s), json: false, tty: { out: true, err: true } }, { write: (s) => drawn.push(s), columns: () => 120 });
+      for (const done of [0, MB3 / 2, MB3 / 2 + 100, MB3]) tty(done, MB3);
+      const again = "\r\u001b[2K";
+      expect(drawn).toEqual([
+        `${m.going} Downloading the kit  0%  0 kB of 3.0 MB`,
+        `${again}${m.going} Downloading the kit  50%  1.5 MB of 3.0 MB`,
+        `${again}${paintLines(`${m.done} Downloaded the kit, 3.0 MB`, colourOn(true), m)}\n`,
+      ]);
+      expect(drawn.join("")).not.toContain("\u001b[1A");
+      expect(lines).toEqual([]);
+      // The line was finished by its done mark, so the end writes nothing more.
+      tty.end();
+      expect(drawn).toHaveLength(3);
+    } finally {
+      if (term === undefined) delete process.env.TERM;
+      else process.env.TERM = term;
+    }
   });
 
   test("rightnow_kit_pull sends progress with the client's token before its answer, and a cancel stops its download with no answer", async () => {
@@ -663,7 +691,7 @@ describe("help an agent can read (item 37)", () => {
   test("one command's help, as text and as JSON, ends with an example", async () => {
     const text = await cli({}, "kit", "verify", "--help");
     expect(text.code).toBe(0);
-    expect(text.out).toContain("Example: rightnow kit verify ");
+    expect(text.out).toContain("\nExample:\n  rightnow kit verify ");
     const doc = JSON.parse((await cli({}, "kit", "verify", "--help", "--json")).out);
     expect(doc.data.commands.length).toBe(1);
     expect(doc.data.commands[0].words).toEqual(["kit", "verify"]);
@@ -691,9 +719,10 @@ describe("help an agent can read (item 37)", () => {
     expect(doc.error.hint).toContain("kit pull");
     const group = await cli({}, "trace", "--help");
     expect(group.code).toBe(0);
-    expect(group.out).toContain("trace import");
+    expect(group.out).toContain("\n  import ");
+    expect(group.out).toContain("\nHelp on one: rightnow trace import --help");
     expect(group.out).not.toContain("kit pull");
     const named = await cli({}, "help", "kit", "pull");
-    expect(named.out).toContain("Example: rightnow kit pull");
+    expect(named.out).toContain("\nExample:\n  rightnow kit pull");
   });
 });

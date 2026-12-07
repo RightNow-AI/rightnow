@@ -24,6 +24,11 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "model.repo",
   "data.model",
   "runs.model",
+  // The name an engine serves the model under (rightnow detect): the engine's own label for it.
+  "served_name",
+  // The Hugging Face id an engine reports it was started with (rightnow detect). Named by its parent too, so a catalog's
+  // measured[].hf_repo (RightNow's own) is not listed.
+  "data.hf_repo",
   // A workspace's name: a person typed it in the console.
   "workspace.name",
 ];

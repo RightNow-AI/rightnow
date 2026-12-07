@@ -8,6 +8,7 @@ import { CliError, EXIT, forRun, OPTIMIZATIONS_PAGE, runPage, tellPerson } from 
 import { homeFolder, pathArg } from "../src/core/files.ts";
 import { emit, emitError, event, mcpEntry, nextStep, personHint, selfBin, shellQuote, type AgentEvent, type Io } from "../src/core/output.ts";
 import { ERRORS } from "../src/core/codes.ts";
+import { marks } from "../src/core/style.ts";
 import { DETACH_OUT, DETACH_RECORD, gpuGuard, LOCK, logTail, maskSecrets, modelFolder, openKit, processStart, writeDetached } from "../src/kit/local.ts";
 import { doctor, gradeOf, readNvidia, runLocal, smOf } from "../src/machine/doctor.ts";
 import { parse } from "../src/core/args.ts";
@@ -68,7 +69,7 @@ describe("the shapes every command shares", () => {
     const c = capture(false);
     emitError(c, "kit verify", e);
     expect(c.outs).toEqual([]);
-    expect(c.errs).toEqual([`rightnow: ${e.message}`, `  ${e.hint}`]);
+    expect(c.errs).toEqual([`${marks().failed} ${e.message}`, `  ${e.hint}`]);
   });
 
   test("every closed error code has one plain sentence for a person, printed where the hint speaks to an agent", () => {
@@ -83,7 +84,7 @@ describe("the shapes every command shares", () => {
     expect(personHint(agent)).toBe(ERRORS.kit_not_ready.say);
     const t = capture(false);
     emitError(t, "kit pull", agent);
-    expect(t.errs).toEqual(["rightnow: The kit is not ready yet.", `  ${ERRORS.kit_not_ready.say}`]);
+    expect(t.errs).toEqual([`${marks().failed} The kit is not ready yet.`, `  ${ERRORS.kit_not_ready.say}`]);
     const j = capture(true);
     emitError(j, "kit pull", agent);
     expect(JSON.parse(j.outs[0]!).error.hint).toBe(agent.hint);
@@ -91,7 +92,103 @@ describe("the shapes every command shares", () => {
     expect(personHint(new CliError("gpu_busy", "x", "machine", "Run it on free GPUs: CUDA_VISIBLE_DEVICES=1 rightnow kit verify /k --model /m --json"))).toBe("Run it on free GPUs: CUDA_VISIBLE_DEVICES=1 rightnow kit verify /k --model /m");
     expect(personHint(new CliError("kit_not_found", "x", "not_found"))).toBe(ERRORS.kit_not_found.say);
     // A fault that is RightNow's to fix asks the person to report it on the run's page.
-    expect(personHint(new CliError("kit_archive_invalid", "x", "refused", `Nothing was installed. ${tellPerson("run_abc123")}`))).toBe(`Nothing was installed. Report run run_abc123 to RightNow (${runPage("run_abc123")}).`);
+    // Too long for one line, it wraps before the run's page, which stays whole.
+    expect(personHint(new CliError("kit_archive_invalid", "x", "refused", `Nothing was installed. ${tellPerson("run_abc123")}`))).toBe(`Nothing was installed. Report run run_abc123 to RightNow\n(${runPage("run_abc123")}).`);
+  });
+
+  test("a long hint wraps within 80 columns at spaces, keeps its words, and never breaks a URL or a command", () => {
+    const printed = (e: CliError) => {
+      const t = capture(false);
+      emitError(t, "help", e);
+      return t.errs.slice(1).join("\n").split("\n");
+    };
+    // Every code's own sentence: the same words, each line two spaces in and within 80 columns.
+    for (const [code, entry] of Object.entries(ERRORS)) {
+      const lines = printed(new CliError(code as keyof typeof ERRORS, "x", entry.exit));
+      expect(lines.map((l) => l.slice(2)).join(" "), code).toBe(entry.say);
+      for (const l of lines) {
+        expect(l.startsWith("  ") && !l.startsWith("   "), `${code}: ${l}`).toBe(true);
+        expect(l.length, `${code}: ${l}`).toBeLessThanOrEqual(80);
+      }
+    }
+    // The line breaks after a sentence or a comma where that takes no more lines.
+    expect(printed(new CliError("other_workspace", "x", "auth"))).toEqual(["  This machine is signed in to another workspace.", "  Run rightnow login --new to sign in to the right one."]);
+    expect(printed(new CliError("insufficient_scope", "x", "auth"))).toEqual(["  Run rightnow login --request,", "  then have the workspace owner approve the code it shows."]);
+    expect(printed(new CliError("gpu_unread", "x", "machine"))).toEqual([
+      "  This machine's GPU use could not be read,",
+      "  so RightNow cannot tell if an engine is serving on them.",
+      "  Check nvidia-smi, or pass --allow-unread-gpus to start anyway.",
+    ]);
+    // A command stays on one line, with its placeholder of two words.
+    expect(printed(new CliError("verify_invalid", "x", "refused"))).toEqual(["  Update rightnow with its installer, then send the kept", "  numbers with rightnow kit verify <kit folder> --last --post."]);
+    // A URL stays whole.
+    expect(printed(new CliError("network", "x", "network"))).toEqual(["  Check this machine can open https://www.rightnowai.co,", "  then run the command again."]);
+    // A comma in a list is no pause, a parenthesis stays whole, and no line is left with a stray clause.
+    const empty = "Each line needs time, input_tokens and output_tokens (see `rightnow trace import --help`).";
+    expect(personHint(new CliError("trace_empty", "x", "refused", empty))).toBe("Each line needs time, input_tokens and output_tokens\n(see rightnow trace import --help).");
+    const engine = "Check --url (the engine's address, like http://127.0.0.1:8000) and that the engine runs.";
+    expect(personHint(new CliError("detect_failed", "x", "refused", engine))).toBe("Check --url (the engine's address, like http://127.0.0.1:8000)\nand that the engine runs.");
+    const outdated = `Update the CLI the way it was installed, then run this again. If it is current, report it to RightNow (${OPTIMIZATIONS_PAGE}).`;
+    expect(personHint(new CliError("cli_outdated", "x", "refused", outdated))).toBe(
+      `Update the CLI the way it was installed, then run this again.\nIf it is current, report it to RightNow\n(${OPTIMIZATIONS_PAGE}).`,
+    );
+    // A command longer than a line stands whole on its own line, with the NAME=value before it.
+    const command = "CUDA_VISIBLE_DEVICES=1 rightnow kit verify /srv/kits/kit-abc123 --model /srv/models/qwen3-8b-instruct";
+    expect(personHint(new CliError("gpu_busy", "x", "machine", `Run it on free GPUs, the ones no engine serves on: ${command} --json`))).toBe(`Run it on free GPUs, the ones no engine serves on:\n${command}`);
+    // A line of 78 or less, and every line of a list that already fits, stay as they are.
+    expect(personHint(new CliError("trace_limit", "x", "refused"))).toBe("This workspace already holds the 10 traces it can take, so nothing was sent.\nReport it to RightNow on the run's page.");
+    // --json keeps the hint on one line, word for word.
+    const j = capture(true);
+    const long = new CliError("kit_step_failed", "x", "machine", "Read the program's log at /srv/kits/kit-abc123/.rightnow-verify.log. If it is not yours to fix, report it to RightNow on the run's page.");
+    emitError(j, "kit verify", long);
+    expect(JSON.parse(j.outs[0]!).error.hint).toBe(long.hint);
+  });
+
+  test("a semicolon in a hint reaches a person as a full stop, and --json keeps the hint", () => {
+    const hint = "Nothing was switched. The new kit is in /srv/kits/kit-b; make this machine's GPU match, then run `rightnow update` again.";
+    const e = new CliError("kit_does_not_fit", "x", "machine", hint);
+    expect(personHint(e)).toBe("Nothing was switched. The new kit is in /srv/kits/kit-b.\nMake this machine's GPU match, then run rightnow update again.");
+    const j = capture(true);
+    emitError(j, "update", e);
+    expect(JSON.parse(j.outs[0]!).error.hint).toBe(hint);
+  });
+
+  test("a person reads the second line of a mistake as a step, and the agent's hint under --json is unchanged", () => {
+    const usageError = (hint?: string, message = "x") => new CliError("usage", message, "usage", hint);
+    // An unknown flag: the flags without --json, then the command's help.
+    expect(personHint(usageError("This command takes no flags but --json."), "version")).toBe("This command takes no flags.\nTry: rightnow version --help");
+    expect(personHint(usageError("Flags of this command: --for, --json."), "doctor")).toBe("Flags: --for\nTry: rightnow doctor --help");
+    expect(personHint(usageError("Flags of this command: --wait, --label, --new, --request, --device, --no-browser, --workspace, --json."), "login")).toBe(
+      "Flags: --wait, --label, --new, --request, --device, --no-browser,\n       --workspace\nTry: rightnow login --help",
+    );
+    // A missing argument: the example without --json, and no example that is only the command.
+    expect(personHint(usageError("Like this: rightnow kit check /srv/kits/kit-<kit id> --json. All its flags: rightnow kit check --help."), "kit check")).toBe(
+      "Like this: rightnow kit check /srv/kits/kit-<kit id>\nTry: rightnow kit check --help",
+    );
+    expect(personHint(usageError("Like this: rightnow login --json. All its flags: rightnow login --help."), "login")).toBe("Try: rightnow login --help");
+    expect(personHint(usageError(undefined), "kit pull")).toBe("Try: rightnow kit pull --help");
+    expect(personHint(usageError(undefined, "RIGHTNOW_TOKEN is not a token."), "whoami")).toBe("Unset RIGHTNOW_TOKEN, or set a current one.");
+    // What RightNow takes, from the error's own data.
+    const notTaken = new CliError("not_in_catalog", "RightNow does not take 3x B200 today.", "refused", "Nothing was asked. Show the person what it takes.", { data: { field: "count", offered: [1, 2, 4, 8] } });
+    expect(personHint(notTaken, "optimize")).toBe("It takes --count 1, 2, 4 or 8. Nothing was asked.");
+    expect(personHint(new CliError("not_in_catalog", "x", "refused", "Show the person.", { data: { field: "gpu", offered: ["b200"] } }))).toBe("It takes --gpu b200. Nothing was asked.");
+    // Run ids, a withdraw refused, a trace refused at one row, a file not there.
+    expect(personHint(usageError("Run `rightnow runs --json` for your runs (data.items[].id)."), "run")).toBe("Find it with: rightnow runs");
+    expect(personHint(new CliError("not_found", "x", "not_found", "Check the run id: `rightnow runs --json` lists yours (data.items[].id)."))).toBe("Find your runs with: rightnow runs");
+    expect(personHint(new CliError("request_not_open", "x", "refused", "Nothing changed. Show the person the order's state: rightnow run run_abc123 --json."))).toBe("See where it stands: rightnow run run_abc123");
+    const row = new CliError("trace_invalid", "Row 4: cached_tokens is more than input_tokens.", "refused", "A trace holds numbers only: see contracts/rightnow-trace.v1.schema.json.");
+    // Any of trace import, metrics or record may have made it, so the sentence names none of them.
+    expect(personHint(row)).toBe("Make the trace again, or fix that row.");
+    expect(personHint(new CliError("trace_invalid", 'The trace has no "schema".', "refused", row.hint))).toBe("Make the trace again, or fix the file.");
+    expect(personHint(new CliError("not_found", "That log file does not exist.", "not_found"))).toBe("Check the file's path.");
+    // A line set for the person where the error was made wins, and never reaches --json.
+    const typo = Object.assign(usageError("Run `rightnow --help` for the list.", '"logn" is not a rightnow command.'), { person: "Did you mean: rightnow login" });
+    const t = capture(false);
+    emitError(t, "help", typo);
+    expect(t.errs).toEqual([`${marks().failed} "logn" is not a rightnow command.`, "  Did you mean: rightnow login"]);
+    const j = capture(true);
+    emitError(j, "help", typo);
+    expect(JSON.parse(j.outs[0]!).error).toEqual({ code: "usage", message: '"logn" is not a rightnow command.', hint: "Run `rightnow --help` for the list.", exit: 2, retry_safe: false });
   });
 
   test("the MCP entry names this binary by its full path when it is the installed one, else the rightnow command", () => {
@@ -278,10 +375,11 @@ describe("a machine that is not Linux: refused first, with the way to the machin
     const d = await kit("run_os02");
     const r = await checkKit(d, {}, { keys, machine: () => MAC, env: {} });
     expect(r.data).toMatchObject({ fits: { gpu: "false" }, runs_here: false });
-    expect(r.text).toContain("A kit runs only on Linux with the GPUs, so it cannot run on this machine.");
+    expect(r.text!.split("\n")).toContain("  this machine   cannot run: a kit runs only on Linux with the GPUs");
+    expect(r.text!.split("\n").at(-1)).toBe("Next: on the Linux machine with the GPUs, rightnow kit check <kit folder>");
     const here = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpu: null }), env: {} });
     expect(here.data).toMatchObject({ fits: { gpu: "unknown" }, runs_here: true });
-    expect(here.text).toContain("(nvidia-smi and rocm-smi gave nothing)");
+    expect(here.text!.split("\n")).toContain("  this machine   no GPU read (nvidia-smi and rocm-smi gave nothing)");
   });
 
   test("rightnow update pulls nothing on a machine that is not Linux", async () => {
@@ -310,7 +408,10 @@ describe("kit check names the model and its local weights, and the unit of the k
     const d = await kit("run_model01", { uk: uk("run_model01", {}, { model: pinned }) });
     const r = await checkKit(d, {}, { keys, machine: () => B200, env: { HF_HUB_CACHE: hub() } });
     expect(r.data).toMatchObject({ model: { repo: "Qwen/Qwen3-4B", revision: REV }, model_folder: realpathSync(snapshot(REV)), model_from: "hf_cache", model_matches: "true" });
-    expect(r.text).toContain(`Made for Qwen/Qwen3-4B at revision ${REV}.`);
+    expect(r.text!.split("\n")).toEqual(expect.arrayContaining(["  model          Qwen/Qwen3-4B", `  revision       ${REV}`]));
+    expect(r.text!.split("\n")).toContain(`  weights        ${realpathSync(snapshot(REV))} (the Hugging Face cache)`);
+    // A person reads the kit's rows, never its figures: kit check names no gain and no tok/s (they stay in data.loads).
+    expect(r.text).not.toMatch(/gain|tok\/s|%/);
     // HF_HOME/hub is read the same way.
     const home = await checkKit(d, {}, { keys, machine: () => B200, env: { HF_HOME: root } });
     expect((home.data as { model_folder: string }).model_folder).toBe(realpathSync(snapshot(REV)));
@@ -323,7 +424,7 @@ describe("kit check names the model and its local weights, and the unit of the k
     expect((await checkKit(d, { model }, deps)).data).toMatchObject({ model_folder: realpathSync(model), model_matches: "unknown" });
     const none = await checkKit(d, {}, deps);
     expect(none.data).toMatchObject({ model_folder: null, model_from: null, model_matches: "unknown" });
-    expect(none.text).toContain("Pass --model <its local snapshot folder>.");
+    expect(none.text!.split("\n")).toContain("  weights        not found here, pass --model <its local snapshot folder>");
     expect((await failure(checkKit(d, { model: join(root, "nope") }, deps)))?.code).toBe("model_folder_missing");
   });
 
@@ -332,7 +433,7 @@ describe("kit check names the model and its local weights, and the unit of the k
     const deps = (env: Record<string, string>) => ({ keys, machine: () => B200, env });
     const r = await checkKit(d, {}, deps({ MODEL: "some-org/some-model" }));
     expect(r.data).toMatchObject({ model_folder: null, model_from: null, model_env: "not_a_folder" });
-    expect(r.text).toContain("MODEL in this environment is not a folder on this machine, so each step needs --model.");
+    expect(r.text!.split("\n")).toContain("  MODEL          not a folder on this machine, so each step needs --model");
     expect(r.text).not.toContain("some-org/some-model");
     expect(r.next?.[0]?.argv).toContain("<model folder>");
     // --model wins over MODEL, as in every step.
@@ -447,12 +548,13 @@ describe("each step says what to run next, as a command line and as the MCP tool
     const r = await checkKit(warm, { model }, deps);
     const m = realpathSync(model);
     expect(r.next?.[0]).toEqual({ argv: ["rightnow", "kit", "warm", dirOf(r), "--model", m, "--json"], tool: "rightnow_kit_warm", arguments: { dir: dirOf(r), model: m } });
-    expect(r.text).toContain(`Before traffic, once: rightnow kit warm ${shellQuote(dirOf(r))} --model ${shellQuote(m)}`);
+    expect(r.text!.split("\n")).toContain("  warm           once, before traffic");
+    expect(r.text!.split("\n").at(-1)).toBe(`Next: rightnow kit warm ${shellQuote(dirOf(r))} --model ${shellQuote(m)}`);
     const plain = await kit("run_next02");
     const p = await checkKit(plain, {}, deps);
     expect(p.next?.[0]?.tool).toBe("rightnow_kit_verify");
     expect(p.next?.[0]?.arguments).toEqual({ dir: dirOf(p), model: "<model folder>" });
-    expect(p.text).toContain("--model <model folder>. Serve only after it says verified.");
+    expect(p.text!.split("\n").at(-1)).toBe(`Next: rightnow kit verify ${shellQuote(dirOf(p))} --model <model folder>`);
     // Nothing of a kit runs on a machine that is not Linux: no next step there.
     expect((await checkKit(plain, {}, { ...deps, machine: () => MAC })).next).toBeUndefined();
   });
@@ -463,6 +565,28 @@ describe("each step says what to run next, as a command line and as the MCP tool
     expect(r.data).toMatchObject({ warmed: false, reason: "no_warm_step", step: null });
     expect(r.next?.[0]?.tool).toBe("rightnow_kit_verify");
     expect(r.next?.[0]?.arguments).toMatchObject({ model: realpathSync(model) });
+    expect(r.text).toBe([
+      "This kit has no warm step, so nothing ran.",
+      "  serve   only after the verify says verified",
+      `Next: rightnow kit verify ${shellQuote(dirOf(r))} --model ${shellQuote(realpathSync(model))}`,
+    ].join("\n"));
+  });
+
+  test("kit check says to serve only after the verify says verified, wherever a step runs next, within 80 columns", async () => {
+    const serveRow = "  serve          only after the verify says verified";
+    const plain = await checkKit(await kit("run_next05"), {}, deps);
+    expect(plain.text!.split("\n").slice(-3)).toEqual([
+      expect.stringMatching(/^ {2}verify {9}needs \d+ free GPUs?( \(\d+ free now\))?, up to \d+ min$/),
+      serveRow,
+      `Next: rightnow kit verify ${shellQuote(dirOf(plain))} --model <model folder>`,
+    ]);
+    const warm = await checkKit(await kit("run_next06", { warm: true }), { model }, deps);
+    expect(warm.text!.split("\n").at(-2)).toBe(serveRow);
+    // Only a line that carries a folder may run past 80 columns.
+    for (const r of [plain, warm]) for (const line of r.text!.split("\n")) if (!line.includes(dirOf(r)) && !line.includes(realpathSync(model))) expect(line.length).toBeLessThanOrEqual(80);
+    // A machine that is not Linux runs no step of the kit: no serve row there.
+    const mac = await checkKit(await kit("run_next07"), {}, { ...deps, machine: () => MAC });
+    expect(mac.text!.split("\n").some((l) => l.trimStart().startsWith("serve"))).toBe(false);
   });
 
   test("kit verify --last: the post step while nothing was sent, and the serve line once the kit's verify says verified", async () => {
@@ -731,11 +855,11 @@ describe("a long step says it runs, can be stopped from outside, and a failure c
     expect(data.free_gpus).toEqual([0]);
     const minutes = Math.max(1, Math.round(data.verify_limit_s / 60));
     const need = k.manifest.order.gpu_count;
-    expect(r.text).toContain(`Verify needs ${need} free GPU${need === 1 ? "" : "s"} (1 is free now) and stops at its limit of ${minutes} min.`);
+    expect(r.text!.split("\n")).toContain(`  verify         needs ${need} free GPU${need === 1 ? "" : "s"} (1 free now), up to ${minutes} min`);
     // GPUs whose use was not read: no count is said, and free_gpus is null.
     const unread = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpus: null }), env: {} });
     expect((unread.data as { free_gpus: unknown }).free_gpus).toBeNull();
-    expect(unread.text).toContain(`Verify needs ${need} free GPU${need === 1 ? "" : "s"} and stops at its limit of ${minutes} min.`);
+    expect(unread.text!.split("\n")).toContain(`  verify         needs ${need} free GPU${need === 1 ? "" : "s"}, up to ${minutes} min`);
   });
 
   test("a verify in the background starts only on Linux, and --detach with --last is refused", async () => {
@@ -884,12 +1008,12 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
     const d = await kit("run_fitty01");
     const same = await checkKit(d, {}, { keys, machine: () => on("NVIDIA B200 SXM6 180GB", "sm_100"), env: {} });
     expect((same.data as { fits: { gpu: string } }).fits.gpu).toBe("true");
-    expect(same.text).toContain("Compared: the GPU type (sm_100) and at least 1 GPU, and the engine build.");
+    expect(same.text!.split("\n")).toContain("  this machine   fits, compared on GPU type, GPU count and engine build");
     const other = await checkKit(d, {}, { keys, machine: () => on("NVIDIA H100 80GB HBM3", "sm_90"), env: {} });
     expect((other.data as { fits: { gpu: string } }).fits.gpu).toBe("false");
-    expect(other.text).toContain("This machine differs (GPU: 1x NVIDIA H100 80GB HBM3 (sm_90) here)");
+    expect(other.text!.split("\n")).toEqual(expect.arrayContaining(["  this machine   differs, compared on GPU type, GPU count and engine build", "                 here: 1x NVIDIA H100 80GB HBM3 (sm_90), vllm 0.11.0", "                 so its numbers here may not match ours"]));
     const byName = await checkKit(d, {}, { keys, machine: () => on("NVIDIA B200 SXM6 180GB", null), env: {} });
-    expect(byName.text).toContain("Compared: the GPU name (NVIDIA B200) and at least 1 GPU, and the engine build.");
+    expect(byName.text!.split("\n")).toEqual(expect.arrayContaining(["  this machine   differs, compared on GPU name, GPU count and engine build", "                 here: 1x NVIDIA B200 SXM6 180GB, vllm 0.11.0"]));
     for (const t of [same.text!, other.text!, byName.text!]) expect(t).not.toMatch(/[;\u2013\u2014]/);
     const r = doctor((argv) => (argv[1]?.includes("compute_cap") ? { ok: true, out: "NVIDIA B200, 183359, 580.65.06, 10.0\n" } : { ok: false, out: "" }));
     expect(r.gpu?.sm).toBe("sm_100");

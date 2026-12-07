@@ -1,6 +1,6 @@
 {
   "name": "rightnow",
-  "version": "2.2.1",
+  "version": "2.6.9",
   "private": true,
   "description": "The rightnow command: trace, kit, serve, verify for RightNow optimizations.",
   "type": "module",

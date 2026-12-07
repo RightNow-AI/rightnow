@@ -147,7 +147,7 @@ async function countBody(body: ReadableStream<Uint8Array>, contentType: string, 
 }
 
 /** The upstream's base address (origin and any path prefix), refused unless it is a bare http(s) URL. */
-function upstreamBase(v: string): string {
+export function upstreamBase(v: string): string {
   let u: URL;
   try {
     u = new URL(v);

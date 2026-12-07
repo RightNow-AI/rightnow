@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
-import { COMMANDS, commandHelp, find, groupHelp, groupOf, helpResult, helpText, MCP_CONFIG, MCP_SUMMARY, withUsage } from "./commands.ts";
+import { COMMANDS, commandHelp, find, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_CONFIG, MCP_SUMMARY, withUsage } from "./commands.ts";
+import { agentShell } from "./core/agent.ts";
 import { parse } from "./core/args.ts";
 import { CliError, describeUnexpected, EXIT, usage } from "./core/errors.ts";
-import { emit, emitError, mcpEntry, processIo, type Result } from "./core/output.ts";
+import { emit, emitError, mcpEntry, processIo, shellQuote, type Io, type Result } from "./core/output.ts";
+import { marks } from "./core/style.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
@@ -16,25 +18,121 @@ function helpOf(words: readonly string[]): Result | null {
   return group.length ? helpResult(group, groupHelp(words[0]!)) : null;
 }
 
-/** Words that name no command. Under `kit` or `trace` the hint lists that word's commands. */
+/**
+ * Words that name no command. Under `kit` or `trace` the hint lists that word's commands. That hint is the agent's, under
+ * --json. A person reads one short line instead, the error's own `person` member (core/output.ts personHint prints it,
+ * errorBody never does): the nearest command when one is close, else the group's words and where its help is.
+ */
 function notACommand(words: readonly string[]): CliError {
   const [head, second] = words;
   const group = groupOf(head ?? "");
-  if (group.length === 0) return usage(`"${head}" is not a rightnow command.`, "Run `rightnow --help` for the list.");
+  // The closest name as difflib reads it: twice the longest common subsequence over both lengths, at least 0.6.
+  const near = (typed: string, names: readonly string[]): string | undefined => {
+    const ratio = (b: string) => {
+      let row: number[] = new Array<number>(b.length + 1).fill(0);
+      for (const ch of typed) {
+        const next = [0];
+        for (let j = 0; j < b.length; j++) next.push(ch === b[j] ? row[j]! + 1 : Math.max(row[j + 1]!, next[j]!));
+        row = next;
+      }
+      return (2 * row[b.length]!) / (typed.length + b.length);
+    };
+    let best: string | undefined;
+    let top = 0;
+    for (const n of names) {
+      const r = ratio(n);
+      if (r >= 0.6 && r > top) [best, top] = [n, r];
+    }
+    return best;
+  };
+  if (group.length === 0) {
+    const close = near(head ?? "", [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])]);
+    // A command reaches here only through `rightnow help` (help mcp, help run extra): it points at its own help, never at itself.
+    const person = close === undefined || close === "help" ? "Try: rightnow --help" : close === head ? `Try: rightnow ${close} --help` : `Did you mean: rightnow ${close}`;
+    return Object.assign(usage(`"${head}" is not a rightnow command.`, "Run `rightnow --help` for the list."), { person });
+  }
   const list = group.map((c) => `rightnow ${c.words.join(" ")}`).join(", ");
-  return usage(second === undefined ? `rightnow ${head} needs one more word.` : `"${second}" is not a ${head} command.`, `The ${head} commands: ${list}. Help on one: ${list.split(", ")[0]} --help`);
+  const subs = groupInOrder(head!).map((c) => c.words.slice(1).join(" "));
+  const close = second === undefined ? undefined : near(second, subs);
+  const person = close ? `Did you mean: rightnow ${head} ${close}` : `Commands: ${subs.join(", ")}\nTry: rightnow ${head} --help`;
+  return Object.assign(usage(second === undefined ? `rightnow ${head} needs one more word.` : `"${second}" is not a ${head} command.`, `The ${head} commands: ${list}. Help on one: ${list.split(", ")[0]} --help`), { person });
 }
 
-const NL = "\n";
+/**
+ * A reader that goes away early (rightnow logs RUN --follow | head -1) ends the CLI quietly, with exit 0 and nothing
+ * printed, as a closed pipe ends any Unix tool. Bun reports the failed write as an error event on stdout, which with no
+ * listener prints a stack trace and exits 1. Any other error on stdout is thrown as before. A token refresh a kit report
+ * started is let finish first, the way the process always ends (reportsSettled).
+ */
+function closedPipe(e: NodeJS.ErrnoException): void {
+  if (e?.code !== "EPIPE") throw e;
+  void reportsSettled().then(() => process.exit(EXIT.ok));
+}
 
-export async function main(argv: readonly string[]): Promise<number> {
-  const json = argv.includes("--json");
+/** The exit code of a follow or a wait the person stopped with Ctrl-C: 130, as a POSIX shell reports an interrupt. */
+export const STOPPED_EXIT = EXIT.stopped;
+
+/** Where a Ctrl-C comes from and how the CLI ends at once: the process itself, or a test's stand-in. */
+export interface Interrupts {
+  on(signal: "SIGINT", press: () => void): unknown;
+  off(signal: "SIGINT", press: () => void): unknown;
+  exit(code: number): void;
+}
+
+const PROCESS_INTERRUPTS: Interrupts = {
+  on: (signal, press) => process.on(signal, press),
+  off: (signal, press) => process.off(signal, press),
+  exit: (code) => process.exit(code),
+};
+
+/**
+ * Ctrl-C while `run --watch`, `run --wait` or `logs --follow` runs: the first press stops following (or waiting), never
+ * the run, and the command prints how to come back, under --json as its one document. A second press ends the CLI at
+ * once. Both exit 130, never 0, so `rightnow run RUN --watch && rightnow kit pull RUN` does not pull. Only these get a
+ * handler: every other command keeps the default, and the kit's own steps, update and trace record keep their own
+ * (they pass the stop to the engine's process group, or hold it until a file is written). null for any other command.
+ */
+export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<string, unknown>, sig: Interrupts = PROCESS_INTERRUPTS): { stopped(): boolean; off(): void } | null {
+  const follows = words.length === 1 && ((words[0] === "run" && (flags.has("watch") || flags.has("wait"))) || (words[0] === "logs" && flags.has("follow")));
+  if (!follows) return null;
+  const stop = new AbortController();
+  io.signal = stop.signal;
+  const press = (): void => {
+    if (stop.signal.aborted) sig.exit(STOPPED_EXIT);
+    else stop.abort();
+  };
+  sig.on("SIGINT", press);
+  return { stopped: () => stop.signal.aborted, off: () => void sig.off("SIGINT", press) };
+}
+
+/**
+ * What a stopped follow or wait prints when the command could not say it itself (it was stopped inside a read): never
+ * a network error, only that the run goes on and the same line goes on with it.
+ */
+function stoppedHere(command: string, argv: readonly string[]): Result {
+  const again = ["rightnow", ...argv.filter((a) => a !== "--json" && a !== "--human")].map(shellQuote).join(" ");
+  return { command, data: { stopped: true }, text: `${marks().going} Stopped. The run keeps going on RightNow.\nNext: ${again}` };
+}
+
+/** `rightnow mcp` as the server (no --config, no --help): it keeps its own handler, and a client that stops reading never ends it. */
+const mcpServer = (argv: readonly string[]): boolean => argv.find((a) => !a.startsWith("-")) === "mcp" && !argv.some((a) => a === "--config" || a === "--help" || a === "-h");
+
+export async function main(argv: readonly string[], interrupts: Interrupts = PROCESS_INTERRUPTS): Promise<number> {
+  if (!mcpServer(argv)) process.stdout.on("error", closedPipe);
+  // A coding agent's shell (AI_AGENT or CLAUDECODE=1) answers as if --json were given. A person in that shell passes --human.
+  // The bare --version stays one text line everywhere: the installers read exactly "rightnow X.Y.Z" from it, and an agent
+  // runs the installer in its own shell.
+  const bareVersion = argv.length === 1 && argv[0] === "--version";
+  const json = argv.includes("--json") || (agentShell() && !argv.includes("--human") && !bareVersion);
   const io = processIo(json);
+  if (argv.includes("--human") && argv.includes("--json")) {
+    return emitError(io, argv.find((a) => !a.startsWith("-")) ?? "help", usage("--human and --json do not go together."));
+  }
   const first = argv.find((a) => !a.startsWith("-"));
   if (first === undefined) {
     if (argv.includes("--version")) return emit(io, { command: "version", data: { version: VERSION }, text: `rightnow ${VERSION}` });
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. Any other flag alone names no command.
-    if (argv.every((a) => a === "--json" || a === "--help" || a === "-h")) return emit(io, helpResult(COMMANDS, helpText()));
+    if (argv.every((a) => a === "--json" || a === "--human" || a === "--help" || a === "-h")) return emit(io, helpResult(COMMANDS, helpText()));
     if (json) return emitError(io, "help", usage("Name a command.", "Run `rightnow --help` for the list."));
     io.out(helpText());
     return EXIT.usage;
@@ -51,7 +149,8 @@ export async function main(argv: readonly string[]): Promise<number> {
       return emit(io, { command: "mcp", data: entry, text: JSON.stringify(entry) });
     }
     if (argv.includes("--help") || argv.includes("-h")) {
-      const text = ["rightnow mcp [--config]", "", MCP_SUMMARY, "", "Flags:", `  --config  ${MCP_CONFIG}`].join(NL);
+      // The same Usage, Options and Example shape as every command's help. --json keeps its own document.
+      const text = commandHelp({ words: ["mcp"], summary: MCP_SUMMARY, params: [{ name: "config", type: "boolean", description: MCP_CONFIG }] });
       return emit(io, { command: "mcp", data: { name: "mcp", summary: MCP_SUMMARY, flags: [{ name: "config", description: MCP_CONFIG }] }, text });
     }
     const { serve } = await import("./mcp.ts");
@@ -64,13 +163,24 @@ export async function main(argv: readonly string[]): Promise<number> {
     return emitError(io, first, notACommand(words));
   }
   const name = hit.cmd.words.join(" ");
+  let stop: ReturnType<typeof ctrlC> = null;
   try {
-    const parsed = parse(argv, new Set(["json", "help", ...(hit.cmd.booleans ?? [])]));
+    const parsed = parse(argv, new Set(["json", "human", "help", ...(hit.cmd.booleans ?? [])]));
     parsed.flags.delete("json");
+    parsed.flags.delete("human");
     if (parsed.flags.has("help")) return emit(io, helpResult([hit.cmd], commandHelp(hit.cmd)));
-    return emit(io, await hit.cmd.run(parsed, io));
+    stop = ctrlC(io, hit.cmd.words, parsed.flags, interrupts);
+    const code = emit(io, await hit.cmd.run(parsed, io));
+    return stop?.stopped() ? STOPPED_EXIT : code;
   } catch (e) {
+    // Stopped with Ctrl-C: whatever the stopped read threw, the person reads that the run goes on.
+    if (stop?.stopped()) {
+      emit(io, stoppedHere(name, argv));
+      return STOPPED_EXIT;
+    }
     return emitError(io, name, e instanceof CliError ? withUsage(e, hit.cmd) : describeUnexpected(e));
+  } finally {
+    stop?.off();
   }
 }
 
@@ -78,6 +188,9 @@ export async function main(argv: readonly string[]): Promise<number> {
 if (import.meta.main) {
   // The CLI a detached verify runs as (kit verify --detach) has no terminal to lose: a hangup does not stop it.
   if (process.env[DETACHED_ENV] === "1") process.on("SIGHUP", () => {});
+  // The sign-in keeper (login --json, RIGHTNOW_LOGIN_KEEPER) waits on the browser the same way: the terminal that
+  // started it may close, and the sign-in keeps waiting until it is approved or it expires.
+  if (process.env.RIGHTNOW_LOGIN_KEEPER === "1") process.on("SIGHUP", () => {});
   // A token refresh a kit report started is let finish before the process ends (kit/report.ts): its answer was already
   // printed, and the rotated refresh token is saved.
   const end = (code: number) => reportsSettled().then(() => process.exit(code));

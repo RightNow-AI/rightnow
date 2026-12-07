@@ -4,6 +4,7 @@ import { isLoopback, USER_AGENT } from "../api/client.ts";
 import { CliError, forRun, tellPerson } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
 import { event, type Io } from "../core/output.ts";
+import { colourOn, marks, paintLines } from "../core/style.ts";
 import { authed, type Session } from "../auth/session.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
 import { checkManifest, ID, type Manifest } from "./manifest.ts";
@@ -20,19 +21,75 @@ import { unpack } from "./tar.ts";
 export const MANIFEST_FILE = ".rightnow-manifest.json";
 export const SIGNATURE_FILE = ".rightnow-signature.json";
 
+/** A download's size as a person reads it: kB under a megabyte, then MB, then GB, one decimal. */
+function sizeText(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+  return `${bytes > 0 ? Math.max(1, Math.round(bytes / 1e3)) : 0} kB`;
+}
+
+/** Back to the start of the line and erase it, so the line is drawn again where it is: a terminal only. Never a row up. */
+const REDRAW = "\r\u001b[2K";
+
+/** Where a terminal's progress line is drawn: stderr itself, with no newline added, and its width when it is known. */
+export interface ProgressTerminal {
+  write(s: string): void;
+  columns(): number | undefined;
+}
+
+const STDERR: ProgressTerminal = {
+  write: (s) => {
+    process.stderr.write(s);
+  },
+  columns: () => process.stderr.columns,
+};
+
+/** The download's progress callback, and `end`: a line still drawn on the terminal is finished with its newline. */
+export type DownloadProgress = ((done: number, total: number) => void) & { end(): void };
+
 /**
  * A download's progress for `io`: one {event:"download", percent} each 10% (under --json on stderr, over MCP a progress
- * notification), and in a terminal the same as words.
+ * notification). A person reads one line on stderr. On a terminal it is drawn again in place as the bytes come (a
+ * carriage return and an erased line, cut to the terminal's width so it never wraps), and it ends with the done mark
+ * and its newline; `end` finishes a line left open, so no other line is ever printed onto it. In a pipe it is written
+ * once, when the download starts, with no escape code.
  */
-export function downloadEvents(io: Io): (done: number, total: number) => void {
+export function downloadEvents(io: Io, term: ProgressTerminal = STDERR): DownloadProgress {
   let shown = -1;
-  return (done, total) => {
+  let drawn = -1;
+  let open = false;
+  const on = (done: number, total: number) => {
     const pct = total > 0 ? Math.floor((done / total) * 10) * 10 : 0;
-    if (pct === shown) return;
-    shown = pct;
-    event(io, { event: "download", percent: pct });
-    if (!io.json) io.err(`  downloaded ${pct}%`);
+    if (pct !== shown) {
+      shown = pct;
+      event(io, { event: "download", percent: pct });
+    }
+    if (io.json) return;
+    const m = marks();
+    const live = io.tty?.err === true && process.env.TERM !== "dumb";
+    if (!live) {
+      if (drawn < 0) io.err(`${m.going} Downloading the kit, ${sizeText(total)}`);
+      drawn = 0;
+      return;
+    }
+    const whole = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+    if (whole === drawn) return;
+    const finished = whole >= 100;
+    const line = finished ? `${m.done} Downloaded the kit, ${sizeText(total)}` : `${m.going} Downloading the kit  ${whole}%  ${sizeText(done)} of ${sizeText(total)}`;
+    // Cut to one character under the terminal's width: a line that wrapped would leave its first row behind.
+    const width = term.columns();
+    const fit = width !== undefined && width > 1 && line.length >= width ? line.slice(0, width - 1) : line;
+    term.write(`${drawn < 0 ? "" : REDRAW}${paintLines(fit, colourOn(true))}${finished ? "\n" : ""}`);
+    open = !finished;
+    drawn = whole;
   };
+  return Object.assign(on, {
+    end: () => {
+      if (!open) return;
+      open = false;
+      term.write("\n");
+    },
+  });
 }
 
 interface KitAnswer {
@@ -59,7 +116,8 @@ export interface PullOptions {
   id: string;
   dir: string;
   keys?: Readonly<Record<string, string>>;
-  progress?: (done: number, total: number) => void;
+  /** Called as the bytes come; its `end`, when it has one, is called once the download stops, finished or not. */
+  progress?: ((done: number, total: number) => void) & { end?(): void };
   /** A stop from outside (the MCP client cancelling the call): the download ends, and the next pull resumes it. */
   signal?: AbortSignal;
   /** Tests only: how long a download may sit with no bytes before it is dropped and resumed. */
@@ -101,6 +159,15 @@ async function sha256File(path: string): Promise<string> {
 const pullStopped = () => new CliError("kit_pull_stopped", "The kit download was stopped before it finished.", "failed", "Run the same command again. It resumes where it stopped.");
 
 async function download(url: URL, partial: string, total: number, o: PullOptions): Promise<void> {
+  try {
+    await downloadTo(url, partial, total, o);
+  } finally {
+    // A progress line still drawn on a terminal gets its newline before anything else is printed (an error included).
+    o.progress?.end?.();
+  }
+}
+
+async function downloadTo(url: URL, partial: string, total: number, o: PullOptions): Promise<void> {
   let have = existsSync(partial) ? statSync(partial).size : 0;
   if (have > total) {
     rmSync(partial, { force: true });

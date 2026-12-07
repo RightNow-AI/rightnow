@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { join } from "node:path";
 import type { Report } from "../src/machine/doctor.ts";
 import { hfLocal, hfRoots, isModelId } from "../src/machine/hf.ts";
-import { DISK_RULE_GB, FIXES, readyFor, readyText, type Fix } from "../src/machine/ready.ts";
+import { DISK_RULE_GB, doctorText, FIXES, readyFor, readyText, type Fix } from "../src/machine/ready.ts";
+import { marks } from "../src/core/style.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 /**
@@ -101,6 +102,17 @@ describe("the weights in the local cache", () => {
   });
 });
 
+/** What each fix reads in a terminal: the end of the verdict line, and its Next line. */
+const FIX_WORDS: Record<Fix, [string, string]> = {
+  not_linux: ["a kit runs on Linux only", "run rightnow doctor --for <id> on the Linux machine with the GPUs"],
+  no_gpu: ["no NVIDIA or AMD GPU was read", "check that nvidia-smi or rocm-smi runs on this machine"],
+  weights_missing: ["its weights are not on this machine", "hf download <id>"],
+  weights_incomplete: ["its weights here are not complete", "hf download <id>"],
+  no_engine: ["no vllm or sglang runs from PATH", "install the engine and version the run's order names"],
+  disk_low: ["less than 50 GB free", "free some disk room, then run this again"],
+  no_free_gpu: ["every GPU here is in use", "free the GPUs a kit step needs, then run this again"],
+};
+
 describe("ready or the one thing to fix first", () => {
   const home = join(import.meta.dir, "..");
 
@@ -112,7 +124,13 @@ describe("ready or the one thing to fix first", () => {
     expect(f.weights).toMatchObject({ found: true, cache: "HF_HOME", config: true, safetensors: 1 });
     // The folder a variable names is said by the variable's name, never its value.
     expect(JSON.stringify(f)).not.toContain(hf.replace(/\\/g, "\\\\"));
-    expect(readyText(f)).toContain("For org/ready: ready.");
+    expect(readyText(f).split("\n")).toEqual([
+      `${marks().done} Ready for org/ready`,
+      "  weights   1 safetensors file, 0 GB, in the folder HF_HOME names",
+      "  disk      4,096 GB free for the cache and the home folder (50 GB needed)",
+      "  GPUs      8x NVIDIA B200, 8 free",
+      "  engine    vllm 0.11.0",
+    ]);
     expect(readyText(f)).not.toContain(hf);
   });
 
@@ -136,7 +154,11 @@ describe("ready or the one thing to fix first", () => {
       expect(f.fix_first, fix).toBe(fix);
       expect(f.say, fix).toBeTruthy();
       expect(f.say!, fix).not.toMatch(/[;–—]|--json|data\./);
-      expect(readyText(f), fix).toContain(`For ${id}: fix this first. ${f.say}`);
+      // A person reads the short form: the verdict with what is wrong, the rows, and the one step that fixes it.
+      const lines = readyText(f).split("\n");
+      expect(lines[0], fix).toBe(`${marks().wait} Not ready for ${id}: ${FIX_WORDS[fix][0]}.`);
+      expect(lines.at(-1), fix).toBe(`Next: ${FIX_WORDS[fix][1].replace("<id>", id)}`);
+      expect(readyText(f), fix).not.toMatch(/[;–—`]/);
     }
     expect(cases.map((c) => c[3])).toEqual([...FIXES]);
     // Two things wrong: the earlier one in the order is the one named.
@@ -160,8 +182,10 @@ describe("rightnow doctor --for through the binary", () => {
     expect(["ready", "fix_first"]).toContain(r.doc.data.for.verdict);
     expect(r.out).not.toContain(hf.replace(/\\/g, "\\\\"));
     const text = await cli(["doctor", "--for", "org/bin"], { HF_HOME: hf });
-    expect(text.out).toMatch(/For org\/bin: (ready\.|fix this first\. )/);
-    expect(text.out).toContain("The rule: At least 50 GB free on the disk of the Hugging Face cache and on the disk of the home folder.");
+    const esc = (m: string) => m.replace(/[*+]/g, (c) => "\\" + c);
+    expect(text.out).toContain("This machine  (read here, nothing sent)\n");
+    expect(text.out).toMatch(new RegExp(`^(?:${esc(marks().done)} Ready for org/bin|${esc(marks().wait)} Not ready for org/bin: [a-zA-Z0-9 ,]+\\.)$`, "m"));
+    expect(text.out).toMatch(/^  disk      .+ \(50 GB needed\)$/m);
   }, 60_000);
 
   test("without --for the report is the same as before: no for member", async () => {
@@ -180,4 +204,141 @@ describe("rightnow doctor --for through the binary", () => {
       expect(r.out, bad).not.toContain(bad);
     }
   }, 60_000);
+});
+
+describe("rightnow doctor as a person reads it", () => {
+  test("one row a check: its mark, the value and a short note in their own columns, then the count", () => {
+    const m = marks();
+    const linux: Report = {
+      ...B200,
+      gpu: { ...B200.gpu!, memory_gb: 179, sm: "sm_100" },
+      checks: [
+        { id: "os", state: "true", result: "pass", value: "linux", why: "Linux." },
+        { id: "gpu", state: "true", result: "warn", value: "8 x NVIDIA B200", why: "179 GB each." },
+        { id: "engine", state: "true", result: "pass", value: "vllm 0.11.0", why: "Read from `vllm --version` on PATH, the command a kit's serve.sh runs." },
+        { id: "systemd", state: "true", result: "pass", value: 255, why: "systemd runs this machine." },
+        { id: "disk", state: "true", result: "pass", value: 2766, why: "GB free in the home folder." },
+        { id: "user", state: "true", result: "pass", value: "not root", why: "Not root." },
+      ],
+      gpus: Array.from({ length: 8 }, (_, index) => ({ index, memory_used_mib: index < 2 ? 160000 : 3, busy: index < 2 })),
+      free_gpus: [2, 3, 4, 5, 6, 7],
+    };
+    expect(doctorText(linux).split("\n")).toEqual([
+      "This machine  (read here, nothing sent)",
+      `  ${m.done} os        linux`,
+      `  ${m.wait} gpu       8x NVIDIA B200  179 GB each, sm_100, GPU 0, 1 in use`,
+      `  ${m.done} engine    vllm 0.11.0`,
+      `  ${m.done} systemd   running`,
+      `  ${m.done} disk      2,766 GB free`,
+      `  ${m.done} user      not root`,
+      "5 pass, 1 warn, 0 fail",
+    ]);
+    // A Mac with no GPU, an engine only python3 imports, a full disk and root: each says what it means in a few words.
+    const bare: Report = {
+      os: "darwin",
+      gpu: null,
+      engine: { name: "sglang", version: "0.4.10" },
+      checks: [
+        { id: "os", state: "false", result: "fail", value: "darwin", why: "Serving a kit needs Linux." },
+        { id: "gpu", state: "false", result: "fail", value: null, why: "No NVIDIA or AMD GPU was read." },
+        { id: "engine", state: "true", result: "pass", value: "sglang 0.4.10", why: "Read from the python3 on PATH. Its own command is not on PATH." },
+        { id: "systemd", state: "false", result: "pass", value: null, why: "systemd does not run this machine." },
+        { id: "disk", state: "false", result: "fail", value: 12, why: "GB free in the home folder." },
+        { id: "user", state: "true", result: "warn", value: "root", why: "Running as root." },
+      ],
+      gpus: null,
+      free_gpus: null,
+    };
+    expect(doctorText(bare).split("\n")).toEqual([
+      "This machine  (read here, nothing sent)",
+      `  ${m.failed} os        darwin         a kit runs on Linux only`,
+      `  ${m.failed} gpu       -              no NVIDIA or AMD GPU read`,
+      `  ${m.done} engine    sglang 0.4.10  from python3, its command is not on PATH`,
+      `  ${m.done} systemd   -              not needed`,
+      `  ${m.failed} disk      12 GB free     a kit needs 50 GB`,
+      `  ${m.wait} user      root           the kit runs as root too`,
+      "2 pass, 1 warn, 3 fail",
+    ]);
+    for (const l of [...doctorText(linux).split("\n"), ...doctorText(bare).split("\n")]) expect(l.length).toBeLessThanOrEqual(80);
+  });
+
+  /** A Linux box of 8 GPUs of one name, `busy` of them serving, the engine not on PATH and root: the widest rows doctor draws. */
+  const box = (name: string, memory_gb: number, sm: string, busy: number): Report => ({
+    os: "linux",
+    gpu: { vendor: "nvidia", name, count: 8, memory_gb, driver: "580.65.06", runtime: "13.0", sm },
+    engine: null,
+    checks: [
+      { id: "os", state: "true", result: "pass", value: "linux", why: "Linux." },
+      { id: "gpu", state: "true", result: busy ? "warn" : "pass", value: `8 x ${name}`, why: "" },
+      { id: "engine", state: "unknown", result: "warn", value: null, why: "" },
+      { id: "systemd", state: "false", result: "pass", value: null, why: "" },
+      { id: "disk", state: "true", result: "pass", value: 2766, why: "" },
+      { id: "user", state: "true", result: "warn", value: "root", why: "" },
+    ],
+    gpus: Array.from({ length: 8 }, (_, index) => ({ index, memory_used_mib: index < busy ? 160000 : 3, busy: index < busy })),
+    free_gpus: Array.from({ length: 8 - busy }, (_, i) => busy + i),
+  });
+
+  test("8 busy GPUs stay one short row within 80 columns, and a long GPU name puts its note on the line below", () => {
+    const m = marks();
+    const b200 = doctorText(box("NVIDIA B200", 179, "sm_100", 8)).split("\n");
+    expect(b200[2]).toBe(`  ${m.wait} gpu       8x NVIDIA B200  179 GB each, sm_100, all 8 in use`);
+    expect(b200[3]).toBe(`  ${m.wait} engine    -               no vllm or sglang on PATH`);
+    const h100 = doctorText(box("NVIDIA H100 80GB HBM3", 80, "sm_90", 8)).split("\n");
+    expect(h100[2]).toBe(`  ${m.wait} gpu       8x NVIDIA H100 80GB HBM3  80 GB each, sm_90, all 8 in use`);
+    // More than two busy and not all of them: a count, never the whole list.
+    expect(doctorText(box("NVIDIA H100 80GB HBM3", 80, "sm_90", 7)).split("\n")[2]).toBe(`  ${m.wait} gpu       8x NVIDIA H100 80GB HBM3  80 GB each, sm_90, 7 of 8 in use`);
+    const rtx = doctorText(box("NVIDIA RTX PRO 6000 Blackwell Server Edition", 96, "sm_120", 8)).split("\n");
+    expect(rtx.slice(1, 5)).toEqual([
+      `  ${m.done} os        linux`,
+      `  ${m.wait} gpu       8x NVIDIA RTX PRO 6000 Blackwell Server Edition`,
+      "              96 GB each, sm_120, all 8 in use",
+      // The other rows keep their own short value column: the long name does not push them along.
+      `  ${m.wait} engine    -              no vllm or sglang on PATH`,
+    ]);
+    // A name at the 64 characters doctor keeps is cut to fit, its end shown as "...". The whole name stays in the data.
+    const longest = box("X".repeat(64), 96, "sm_120", 2);
+    const cut = doctorText(longest).split("\n");
+    expect(cut[2]).toBe(`  ${m.wait} gpu       8x ${"X".repeat(60)}...`);
+    expect(longest.checks[1]!.value).toBe(`8 x ${"X".repeat(64)}`);
+    // A name that fits keeps its note on its own row: only what would pass 80 columns moves to the line below.
+    const laptop: Report = { ...box("NVIDIA GeForce RTX 5090 Laptop GPU", 24, "sm_120", 1), gpus: [{ index: 0, memory_used_mib: 9000, busy: true }], free_gpus: [] };
+    laptop.gpu = { ...laptop.gpu!, count: 1 };
+    const one = doctorText(laptop).split("\n");
+    expect(one[2]).toBe(`  ${m.wait} gpu       1x NVIDIA GeForce RTX 5090 Laptop GPU  24 GB, sm_120, GPU 0 in use`);
+    expect(one[3]).toBe(`  ${m.wait} engine    -                                      no vllm or sglang on PATH`);
+    for (const l of [...b200, ...h100, ...rtx, ...cut, ...one]) expect([...l].length).toBeLessThanOrEqual(80);
+  });
+
+  test("a disk that failed the rule with 49.6 GB free reads under 50 GB, never 50 GB free", () => {
+    const m = marks();
+    // doctor keeps the free space as whole GB, rounded: 49.6 is kept as 50, and the check failed.
+    const r = box("NVIDIA B200", 179, "sm_100", 0);
+    r.checks[4] = { id: "disk", state: "false", result: "fail", value: 50, why: "" };
+    expect(doctorText(r).split("\n")[5]).toBe(`  ${m.failed} disk      under 50 GB free  a kit needs 50 GB`);
+    // A disk that passed with 50 GB kept reads as it is.
+    r.checks[4] = { id: "disk", state: "true", result: "pass", value: 50, why: "" };
+    expect(doctorText(r).split("\n")[5]).toBe(`  ${m.done} disk      50 GB free`);
+  });
+});
+
+describe("free disk as doctor --for reads it", () => {
+  test("rounded down: 49.6 GB reads 49.6, never 50, beside a verdict that says less than 50 GB", () => {
+    const m = marks();
+    const hf = join(dir, "hf-disk");
+    lay(join(hf, "hub"), "org/whole", { "config.json": "{}", "model.safetensors": "w" });
+    const home = join(import.meta.dir, "..");
+    const free = (gb: number) => () => ({ bavail: Math.floor((gb * 1024 ** 3) / 4096), bsize: 4096 });
+    const f = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: free(49.6), home });
+    expect(f.disk).toEqual({ rule_gb: 50, cache_free_gb: 49.6, home_free_gb: 49.6, ok: false });
+    expect(readyText(f).split("\n").slice(0, 3)).toEqual([
+      `${m.wait} Not ready for org/whole: less than 50 GB free.`,
+      "  weights   1 safetensors file, 0 GB, in the folder HF_HOME names",
+      "  disk      49.6 GB free for the cache and the home folder (50 GB needed)",
+    ]);
+    // Each disk read on its own, and a large one whole and grouped, rounded down too.
+    const apart = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: (p: string) => (p.startsWith(hf) ? free(49.96)() : free(2861.9)()), home });
+    expect(apart.disk).toMatchObject({ cache_free_gb: 50, home_free_gb: 2861.9, ok: true });
+    expect(readyText(apart).split("\n")[2]).toBe("  disk      cache 50 GB free, home folder 2,861 GB free (50 GB needed)");
+  });
 });

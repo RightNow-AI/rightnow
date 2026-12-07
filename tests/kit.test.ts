@@ -5,7 +5,9 @@ import { current, toCredentials, type Session } from "../src/auth/session.ts";
 import { store } from "../src/auth/store.ts";
 import { KIT_KEYS, verifyManifest } from "../src/kit/keys.ts";
 import { openKit } from "../src/kit/local.ts";
-import { archiveUrl, pullKit, MANIFEST_FILE } from "../src/kit/pull.ts";
+import { archiveUrl, downloadEvents, pullKit, MANIFEST_FILE } from "../src/kit/pull.ts";
+import type { Io } from "../src/core/output.ts";
+import { marks } from "../src/core/style.ts";
 import type { Manifest } from "../src/kit/manifest.ts";
 import { reportPullRefusal, reportsSettled, sendReport } from "../src/kit/report.ts";
 import { unpack } from "../src/kit/tar.ts";
@@ -261,6 +263,72 @@ describe("kit pull", () => {
     api.kits.set("run_pax001", makeKit("run_pax001", f, { entries }));
     const k = await pullKit({ session, id: "run_pax001", dir: out("pax"), keys });
     expect(readFileSync(join(k.kit_dir, long), "utf8")).toBe("long");
+  });
+});
+
+describe("kit pull's progress line, as a person reads it", () => {
+  const MB3 = 3_000_000;
+  const REDRAW = "\r\u001b[2K";
+  /** Runs `f` with TERM set to `value`, then puts TERM back. */
+  async function withTerm<T>(value: string, f: () => T | Promise<T>): Promise<T> {
+    const was = process.env.TERM;
+    process.env.TERM = value;
+    try {
+      return await f();
+    } finally {
+      if (was === undefined) delete process.env.TERM;
+      else process.env.TERM = was;
+    }
+  }
+  const ttyIo = (errs: string[], tty: boolean): Io => ({ out: (s) => errs.push(`out:${s}`), err: (s) => errs.push(s), json: false, tty: { out: tty, err: tty } });
+
+  test("stderr that is not a terminal (a pipe, or TERM=dumb) gets one plain line and no escape code", async () => {
+    for (const [tty, name] of [[false, "xterm"], [true, "dumb"]] as const) {
+      const errs: string[] = [];
+      const raw: string[] = [];
+      await withTerm(name, () => {
+        const on = downloadEvents(ttyIo(errs, tty), { write: (s) => raw.push(s), columns: () => 80 });
+        for (const done of [0, MB3 / 3, MB3 / 2, MB3]) on(done, MB3);
+        on.end();
+      });
+      expect(errs).toEqual([`${marks().going} Downloading the kit, 3.0 MB`]);
+      expect(raw).toEqual([]);
+      expect(errs.join("")).not.toMatch(/[\u001b\r]/);
+    }
+  });
+
+  test("on a narrow terminal the line is cut under its width, so it never wraps onto a second row", async () => {
+    const raw: string[] = [];
+    await withTerm("xterm", () => {
+      const on = downloadEvents(ttyIo([], true), { write: (s) => raw.push(s), columns: () => 30 });
+      on(MB3 / 3, MB3);
+      on(MB3 / 2, MB3);
+    });
+    expect(raw).toHaveLength(2);
+    expect(raw[1]!.startsWith(REDRAW)).toBe(true);
+    for (const s of raw) expect(s.replace(REDRAW, "").length).toBe(29);
+    expect(raw.join("")).not.toContain("\u001b[1A");
+  });
+
+  test("a download stopped half way finishes its progress line with a newline before the error is printed", async () => {
+    api.kits.set("run_line01", { ...makeKit("run_line01", stdFiles()), dropAfter: 100_000 });
+    const stop = new AbortController();
+    const screen: string[] = [];
+    const e = await withTerm("xterm", async () => {
+      const line = downloadEvents(ttyIo(screen, true), { write: (s) => screen.push(s), columns: () => 120 });
+      const progress = Object.assign((done: number, total: number) => {
+        line(done, total);
+        stop.abort();
+      }, { end: line.end });
+      return pullKit({ session, id: "run_line01", dir: out("line"), keys, signal: stop.signal, progress, idleMs: 300 }).catch((x) => x);
+    });
+    expect((e as CliError).code).toBe("kit_pull_stopped");
+    // A partial line drawn on the terminal, then its newline: the error that follows starts on a line of its own.
+    expect(screen.length).toBeGreaterThanOrEqual(2);
+    expect(screen[0]).toMatch(new RegExp(`^${marks().going} Downloading the kit  \\d+%  `));
+    expect(screen.slice(0, -1).some((s) => s.endsWith("\n"))).toBe(false);
+    expect(screen.at(-1)).toBe("\n");
+    expect(screen.join("")).not.toContain("\u001b[1A");
   });
 });
 

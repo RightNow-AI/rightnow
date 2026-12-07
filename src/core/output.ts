@@ -1,5 +1,7 @@
+import { servesKits } from "./agent.ts";
 import { ERRORS, retrySafe } from "./codes.ts";
 import { CliError, EXIT, type ExitName } from "./errors.ts";
+import { colourOn, marks, paintLines, rows } from "./style.ts";
 import { untrustedPaths } from "./untrusted.ts";
 
 /**
@@ -8,10 +10,10 @@ import { untrustedPaths } from "./untrusted.ts";
  * and under --json zero or more JSON lines {event, ...} (event() below).
  */
 
-/** One step an agent can take next: the exact command line, and the same step as the MCP tool call. */
+/** One step an agent can take next: the exact command line, and the same step as the MCP tool call (null when the step has no tool form, as a --watch does not: watch is not an MCP flag). */
 export interface Next {
   argv: string[];
-  tool: string;
+  tool: string | null;
   arguments: Record<string, unknown>;
 }
 
@@ -36,18 +38,40 @@ export interface Human {
 }
 
 const HUMAN_WORDS: Record<HumanAction, string> = {
-  approve_terminal: "the workspace owner approves this terminal on RightNow's page.",
+  approve_terminal: "Approve this terminal",
   sign_in: "this terminal needs a sign-in the workspace owner approves.",
-  pay: "the kit is paid on the run's page.",
+  pay: "pay on the run's page.",
 };
 
-/** A human block as a person reads it in a terminal. */
-export function humanLines(h: Human): string[] {
-  const run = h.wait_command.replace(/ --json$/, "");
+/**
+ * A human block as a person reads it in a terminal. With `person` (a person's own terminal: stdout a terminal, --json
+ * off), a pay block's line to run is the person's own command, `rightnow run <id> --watch`, which follows the run on
+ * their screen. In a pipe, under --json and over MCP the block keeps the agent's wait_command.
+ */
+export function humanLines(h: Human, person = false): string[] {
+  // A terminal's sign-in: its own block (approveLines), then the command that waits for it.
+  if (h.action === "approve_terminal") return [...approveLines(h.link, h.code), `Then run: ${h.wait_command.replace(/ --json$/, "")}`];
+  // The person's own line follows the run on their screen (--watch, not an MCP flag, so the step has no tool form).
+  const run = person && h.action === "pay" && h.run !== undefined ? nextLine({ ...nextStep(["run"], { name: "id", value: h.run }, { watch: true }), tool: null }) : h.wait_command.replace(/ --json$/, "");
   // No code yet: the error's own hint already says to run the sign-in, which prints the code and the page to approve
   // it on. Under --json the block stays, for the agent to show the person.
   if (h.action === "sign_in" && !h.code) return [];
-  return [`For the person: ${HUMAN_WORDS[h.action]}`, `  Open: ${h.link}`, ...(h.code ? [`  Code: ${h.code}`] : []), `  Then run: ${run}`];
+  return [`${marks().wait} Your step: ${HUMAN_WORDS[h.action]}`, `  Open: ${h.link}`, ...(h.code ? [`  Code: ${h.code}`] : []), `  Then run: ${run}`];
+}
+
+/**
+ * A terminal's sign-in as a person reads it: the step on one line, then the page, the code when there is one and who
+ * approves it, then `more` (until when a code works, what to do instead). A code is approved on the page it names, by
+ * the workspace owner or whoever they send the page and the code to. That page asks an owner whose console sign-in is
+ * older than 15 minutes to confirm it is them first (the console's fresh sign-in check), so the block says so before
+ * the page does. A browser sign-in is one press of Allow, on this computer, in the browser where the person uses
+ * RightNow (the page returns to this machine).
+ */
+export function approveLines(link: string, code?: string | null, more: readonly (readonly [string, string | null | undefined])[] = []): string[] {
+  const m = marks();
+  return code
+    ? [`${m.wait} ${HUMAN_WORDS.approve_terminal}`, ...rows([["Open", link], ["Code", code], ["Who", "the workspace owner (not you? send them the page and the code)"], ["If asked", "confirm it's you first"], ...more])]
+    : [`${m.wait} Press Allow in your browser to sign in this terminal`, ...rows([["Link", link], ["Where", "this computer, in the browser where you use RightNow"], ["Who", "the workspace owner"], ...more])];
 }
 
 /** The longest one MCP tool call waits for something to move: under the 60 s a client commonly waits for one call. */
@@ -84,6 +108,19 @@ export interface Io {
   onEvent?: (e: AgentEvent) => void;
   /** The most seconds one call may wait for something to move. Set by the MCP server in code, never by an argument. */
   waitCapS?: number;
+  /**
+   * Which entry point runs the command, set by that entry point in code and never read from the environment: "shell" is
+   * src/main.ts (a command the person's own shell ran, through their own permission prompt), "mcp" is the MCP server.
+   * Anything that changes the machine beyond a kit step (deploy --start) needs "shell". Unset reads as not a shell.
+   */
+  entry?: "shell" | "mcp";
+  /** Whether stdout and stderr are terminals (set by src/main.ts): colour is drawn only on one (core/style.ts). */
+  tty?: { out: boolean; err: boolean };
+  /**
+   * Whether this machine can serve a kit (core/agent.ts servesKits), set by the entry point from the machine itself. A
+   * run whose kit is ready names its pull here, else the deploy for the Linux machine with the GPUs. Unset reads as yes.
+   */
+  servesKits?: boolean;
 }
 
 export function processIo(json: boolean): Io {
@@ -91,6 +128,9 @@ export function processIo(json: boolean): Io {
     out: (s) => process.stdout.write(s.endsWith("\n") ? s : s + "\n"),
     err: (s) => process.stderr.write(s.endsWith("\n") ? s : s + "\n"),
     json,
+    entry: "shell",
+    tty: { out: process.stdout.isTTY === true, err: process.stderr.isTTY === true },
+    servesKits: servesKits(),
   };
 }
 
@@ -115,7 +155,7 @@ export function errorBody(command: string, e: CliError): Record<string, unknown>
 
 export function emit(io: Io, r: Result): number {
   if (io.json) io.out(JSON.stringify(resultBody(r)));
-  else io.out([r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human) : []), ...(r.tail ?? [])].join("\n"));
+  else io.out(paintLines([r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human, io.tty?.out === true) : []), ...(r.tail ?? [])].join("\n"), colourOn(io.tty?.out === true)));
   return EXIT[r.exit ?? "ok"];
 }
 
@@ -123,28 +163,220 @@ export function emit(io: Io, r: Result): number {
 const AGENT_WORDS = /\b(?:data|human|error|next)\.[a-z_]|\bthe person\b|--json\b/;
 
 /**
- * An error's hint as a person reads it in a terminal: the agent's --json dropped from the lines it names, and "stop and
- * tell the person: report ..." said to the person as "report ...". A hint that still speaks to an agent (it names
- * data.*, human.* or the person) gives way to the code's own sentence for a person (core/codes.ts, say). An error with
- * no hint gets that sentence too, so every code says what to do next.
+ * An error's hint as a person reads it in a terminal, one line or a few. Under --json and over MCP the hint stays as
+ * the agent reads it: everything here is the person's text only.
+ *
+ * - A line written for the person where the error was made (an own `person` member, as main.ts notACommand sets it)
+ *   comes first. errorBody never prints it.
+ * - The hints of an unknown flag (core/args.ts only) and of a missing argument (commands.ts withUsage) become the flags
+ *   and the one line, then `Try: rightnow <command> --help`. A line that is only the command itself is left out.
+ * - not_in_catalog says what RightNow takes for that field, from the CLI's own error.data. A malformed RIGHTNOW_TOKEN
+ *   says to unset it. A run id hint names rightnow runs, and a withdraw refused names where the order stands.
+ * - Any other hint drops the agent's --json, markdown backticks and a parenthesis naming data.*, and says "stop and tell
+ *   the person: report ..." to the person as "report ...". A hint that still speaks to an agent (it names data.*,
+ *   human.* or the person), or names a file of this repository, gives way to the code's own sentence for a person
+ *   (core/codes.ts, say). An error with no hint gets that sentence too, so every code says what to do next. A
+ *   semicolon in a hint becomes a full stop.
+ * - A line longer than 78 wraps at spaces, so with emitError's two spaces in it stays within 80 columns (fitHint).
  */
-export function personHint(e: CliError): string {
-  if (!e.hint) return ERRORS[e.code].say;
+export function personHint(e: CliError, command?: string): string {
+  return fitHint(personWords(e, command));
+}
+
+/** The widest line of a hint: emitError prints each line two spaces in, so a hint stays within 80 columns. */
+const HINT_WIDTH = 78;
+
+/** Words that follow a command in a sentence and are never one of its words or a flag's value ("--new to sign in"). */
+const PLAIN_WORDS = new Set(
+  "a again an and anyway as at be before but can cannot does first for from has if in instead into is it its may meanwhile must not now on once or so than that the then this to until was when will with".split(" "),
+);
+
+/**
+ * A hint's words, grouped into the pieces a line may break between. A URL has no space, so it is one piece. A command
+ * is one piece too: rightnow (or a path that ends in it) with the NAME=value words before it, its command words, its
+ * arguments, its flags and their values, so a person copies it whole from one line. It ends at the first word that
+ * ends a clause (a comma or a full stop), or at the first plain word that is none of those.
+ */
+function hintPieces(text: string): string[] {
+  const words = text.split(" ").filter((w) => w !== "");
+  const bare = (w: string) => w.replace(/^[("'`]+/, "").replace(/[.,;:!?)"'`]+$/, "");
+  const endsClause = (w: string) => /[.,;:!?)]$/.test(w);
+  const pieces: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    if (!/(?:^|[\\/])rightnow(?:\.exe)?$/.test(bare(words[i]!))) {
+      pieces.push(words[i]!);
+      continue;
+    }
+    const env: string[] = [];
+    while (pieces.length > 0 && /^[A-Z_][A-Z0-9_]*=\S*$/.test(pieces.at(-1)!)) env.unshift(pieces.pop()!);
+    let end = i;
+    let named = 0;
+    let flagged = false;
+    let value = false;
+    for (let j = i + 1; j < words.length && !endsClause(words[end]!); j++) {
+      const w = bare(words[j]!);
+      const close = w.startsWith("<") && !w.includes(">") ? words.findIndex((x, k) => k > j && x.includes(">")) : -1;
+      if (close !== -1) {
+        // A placeholder of several words, such as <kit folder>.
+        [end, j, value] = [close, close, false];
+      } else if (/^--?[a-z]/.test(w)) {
+        [end, flagged, value] = [j, true, !w.includes("=")];
+      } else if (/[\\/_=<>:@\d]|\w\.\w/.test(w) || (value && !PLAIN_WORDS.has(w))) {
+        // A path, an id, a number or a flag's value.
+        [end, value] = [j, false];
+      } else if (!flagged && named < 2 && /^[a-z][a-z-]*$/.test(w) && !PLAIN_WORDS.has(w)) {
+        // A command word: kit pull, trace import.
+        [end, named] = [j, named + 1];
+      } else break;
+    }
+    pieces.push([...env, ...words.slice(i, end + 1)].join(" "));
+    i = end;
+  }
+  return pieces;
+}
+
+/** A piece that ends a sentence, and one that ends a clause (a comma, a colon, a closing parenthesis). */
+const SENTENCE_END = /[.!?]\)?$/;
+const CLAUSE_END = /[.!?,;:)]$/;
+
+/**
+ * A hint within 80 columns as emitError prints it. A line of at most 78 stays as it is. A longer line wraps at the
+ * spaces between its pieces (hintPieces), every line at the same indent as the first, in the fewest lines, breaking
+ * where a reader pauses: after a sentence, else after a clause outside any parenthesis, else evenly, so no line is left
+ * with one word. A clause ends a line only when that line holds a third of the width or more: a comma in a list ("time,
+ * input_tokens and output_tokens") is no pause. A piece longer than a line (a long URL) stands on a line of its own.
+ */
+function fitHint(text: string): string {
+  return text
+    .split("\n")
+    .flatMap((line) => {
+      if (line.length <= HINT_WIDTH) return [line];
+      const indent = /^ */.exec(line)![0];
+      const width = HINT_WIDTH - indent.length;
+      const fill = (ps: readonly string[], w: number): string[] => {
+        const lines: string[] = [];
+        for (const p of ps) {
+          const last = lines.at(-1);
+          if (last !== undefined && last.length + 1 + p.length <= w) lines[lines.length - 1] = `${last} ${p}`;
+          else lines.push(p);
+        }
+        return lines;
+      };
+      // The narrowest fill that takes no more lines than the full width does.
+      const even = (ps: readonly string[]): string[] => {
+        const n = fill(ps, width).length;
+        for (let w = Math.ceil(ps.join(" ").length / n); w < width; w++) {
+          const lines = fill(ps, w);
+          if (lines.length === n) return lines;
+        }
+        return fill(ps, width);
+      };
+      /**
+       * Whole parts share a line while they fit. A part ends at a piece that matches ends, outside any parenthesis, and with
+       * clauses also before a parenthesis opens. A part longer than a line is laid out by inner. With clauses, null when a
+       * line would end at a clause while shorter than a third of the width.
+       */
+      const byParts = (ps: readonly string[], ends: RegExp, inner: (ps: readonly string[]) => string[], clauses: boolean): string[] | null => {
+        const parts: string[][] = [];
+        let depth = 0;
+        let cut = true;
+        for (const p of ps) {
+          if (cut || (clauses && depth === 0 && p.startsWith("("))) parts.push([p]);
+          else parts.at(-1)!.push(p);
+          depth = Math.max(0, depth + (p.match(/\(/g)?.length ?? 0) - (p.match(/\)/g)?.length ?? 0));
+          cut = depth === 0 && ends.test(p);
+        }
+        const lines: string[] = [];
+        let open = false;
+        for (const part of parts) {
+          const whole = part.join(" ");
+          if (open && lines.at(-1)!.length + 1 + whole.length <= width) {
+            lines[lines.length - 1] += ` ${whole}`;
+            continue;
+          }
+          const last = lines.at(-1);
+          if (clauses && open && last!.length < width / 3 && !SENTENCE_END.test(last!)) return null;
+          if (whole.length > width) {
+            lines.push(...inner(part));
+            open = false;
+          } else {
+            lines.push(whole);
+            open = true;
+          }
+        }
+        return lines;
+      };
+      const byClause = (ps: readonly string[]) => byParts(ps, CLAUSE_END, even, true) ?? even(ps);
+      const pieces = hintPieces(line.slice(indent.length));
+      const evenly = even(pieces);
+      const fewest = [byParts(pieces, SENTENCE_END, byClause, false)!, byClause(pieces)].find((l) => l.length <= evenly.length) ?? evenly;
+      return fewest.map((l) => indent + l);
+    })
+    .join("\n");
+}
+
+/** The hint's words for a person, before fitHint wraps them (personHint). */
+function personWords(e: CliError, command?: string): string {
+  const own = (e as CliError & { person?: unknown }).person;
+  if (typeof own === "string" && own !== "") return own;
+  const help = command !== undefined && command !== "help" && /^[a-z]+( [a-z]+)?$/.test(command) ? `Try: rightnow ${command} --help` : null;
+  const withHelp = (lines: string[]) => [...lines, ...(help ? [help] : [])].join("\n");
+  // A malformed RIGHTNOW_TOKEN is fixed in the environment, not in the command's flags (auth/session.ts current()).
+  if (e.code === "usage" && e.message === "RIGHTNOW_TOKEN is not a token.") return "Unset RIGHTNOW_TOKEN, or set a current one.";
+  if (!e.hint) return e.code === "usage" && help ? help : ERRORS[e.code].say;
+  if (e.hint === "This command takes no flags but --json.") return withHelp(["This command takes no flags."]);
+  const flags = /^Flags of this command: (.+)\.$/.exec(e.hint);
+  if (flags) {
+    // Within 80 columns: a long list wraps with its names under the first one.
+    const names = flags[1]!.split(", ").filter((x) => x !== "--json");
+    const lines: string[] = [];
+    let line = "Flags:";
+    names.forEach((f, i) => {
+      const piece = ` ${f}${i < names.length - 1 ? "," : ""}`;
+      if (line !== "Flags:" && line.length + piece.length > 76) {
+        lines.push(line);
+        line = `      ${piece}`;
+      } else line += piece;
+    });
+    return withHelp([...lines, line]);
+  }
+  const like = /^(?:Like this: (.+)\. )?All its flags: (rightnow .+) --help\.$/.exec(e.hint);
+  if (like) {
+    const example = like[1]?.replace(/ --json$/, "");
+    return [...(example === undefined || example === like[2] ? [] : [`Like this: ${example}`]), `Try: ${like[2]} --help`].join("\n");
+  }
+  if (e.code === "not_in_catalog") {
+    const { field, offered: raw } = e.data ?? {};
+    const offered: string[] = Array.isArray(raw) ? raw.filter((v) => typeof v === "string" || typeof v === "number").map(String) : [];
+    if (typeof field !== "string" || offered.length === 0) return ERRORS.not_in_catalog.say;
+    const list = offered.length === 1 ? offered[0] : `${offered.slice(0, -1).join(", ")} or ${offered.at(-1)}`;
+    return `It takes --${field} ${list}. Nothing was asked.`;
+  }
   const plain = e.hint
     .replace(/ --json\b/g, "")
+    .replace(/`/g, "")
+    .replace(/ \([^()]*\b(?:data|human|error|next)\.[a-z_][^()]*\)/g, "")
     .replace(/\bstop and tell the person: report\b/g, "report")
-    .replace(/\bStop and tell the person: report\b/g, "Report");
-  return AGENT_WORDS.test(plain) ? ERRORS[e.code].say : plain;
+    .replace(/\bStop and tell the person: report\b/g, "Report")
+    .replace(/^Nothing changed\. Show the person the order's state: (rightnow run \S+)\.$/, "See where it stands: $1")
+    .replace(/^Run rightnow runs for your runs\.$/, "Find it with: rightnow runs")
+    .replace(/^Check the run id: rightnow runs lists yours\.$/, "Find your runs with: rightnow runs")
+    .replace(/; ([a-z])/g, (_, c: string) => `. ${c.toUpperCase()}`);
+  if (AGENT_WORDS.test(plain) || /\bcontracts\//.test(plain)) {
+    // A trace refused at one row says so: the rest of the file was read.
+    return e.code === "trace_invalid" && /^Row \d+:/.test(e.message) ? ERRORS.trace_invalid.say.replace(/the file\.$/, "that row.") : ERRORS[e.code].say;
+  }
+  return plain;
 }
 
 export function emitError(io: Io, command: string, e: CliError): number {
   if (io.json) {
     io.out(JSON.stringify(errorBody(command, e)));
   } else {
-    io.err(`rightnow: ${e.message}`);
-    io.err(`  ${personHint(e)}`);
-    const person = e.human ? humanLines(e.human) : [];
-    if (person.length) io.err(person.join("\n"));
+    io.err(paintLines(`${marks().failed} ${e.message.replace(/`/g, "")}`, colourOn(io.tty?.err === true)));
+    io.err(personHint(e, command).split("\n").map((l) => `  ${l}`).join("\n"));
+    const person = e.human ? humanLines(e.human, io.tty?.out === true) : [];
+    if (person.length) io.err(paintLines(person.join("\n"), colourOn(io.tty?.err === true)));
   }
   return EXIT[e.exit];
 }

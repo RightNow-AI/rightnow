@@ -48,7 +48,7 @@ beforeAll(() => {
   api = fakeApi();
   const base: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("RIGHTNOW_")) base[k] = v;
-  env = { ...base, HOME: dir, USERPROFILE: dir, RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off" };
+  env = { ...base, HOME: dir, USERPROFILE: dir, RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1" };
   api.kits.set(RUN, makeKit(RUN, [{ path: "manifest.json", data: ukManifest(RUN) }]));
   const log = [
     { time: "2026-12-03T10:00:00.000Z", usage: { prompt_tokens: 1200, completion_tokens: 80 }, stream: true, session: "user-42", messages: [{ role: "system", content: SECRET }] },
@@ -124,6 +124,7 @@ test("sign in, runs, trace import, check, upload, kit pull refused, sign out: th
     "GET /me",
     "GET /optimizations",
     "GET /optimizations/{id}",
+    "GET /optimizations/{id}/detail",
     "GET /optimizations/{id}/kit",
     "POST /device/code",
     "POST /device/token",

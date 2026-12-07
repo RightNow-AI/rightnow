@@ -17,6 +17,8 @@ export const EXIT = {
   payment: 6,
   network: 7,
   machine: 8,
+  /** Stopped from outside (Ctrl-C) while it followed or waited, never the run: 130, as a POSIX shell reports an interrupt. */
+  stopped: 130,
 } as const;
 
 export type ExitName = keyof typeof EXIT;

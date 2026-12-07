@@ -8,6 +8,8 @@ import { readHome } from "../src/kit/home.ts";
 import { checkKit, verifyKit } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { pullCommand, type PulledHere } from "../src/remote.ts";
+import { marks, paintLines } from "../src/core/style.ts";
+import { servesKits } from "../src/core/agent.ts";
 import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
 
 /**
@@ -30,6 +32,7 @@ interface Doc {
   data?: Record<string, unknown>;
   error?: { code: string; message: string; hint: string | null; exit: number; data?: Record<string, unknown> };
   next?: { argv: string[]; tool: string; arguments: Record<string, unknown> }[];
+  human?: { action: string; run?: string; link?: string; say: string; wait_command?: string };
 }
 
 async function cli(extra: Record<string, string>, args: string[], stdin: "ignore" | "pipe" = "pipe") {
@@ -53,7 +56,7 @@ const TOKEN = "at_0123456789abcdef0123456789";
 beforeAll(() => {
   dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
   api = fakeApi();
-  env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "" };
+  env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" };
   writeFileSync(
     join(dir, "t.json"),
     JSON.stringify({
@@ -90,10 +93,12 @@ describe("sign-in an agent can finish", () => {
     const r = await cli({ RIGHTNOW_CONFIG_DIR: join(dir, "config-notty") }, ["login"], "ignore");
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(5_000);
-    expect(r.out + r.err).toContain("type the code BCDF-GHJK");
-    expect(r.out + r.err).toContain("sign in as the workspace owner");
+    expect(r.out + r.err).toContain("\n  Code       BCDF-GHJK\n");
     // Who approves, and until when, in UTC hours and minutes: a person who is not the owner sends the page and the code on.
-    expect(r.out + r.err).toMatch(/Only the workspace owner can approve\. If that is not you, send them this page and the code\. The code works until [0-9]{2}:[0-9]{2} UTC\./);
+    expect(r.out + r.err).toContain("\n  Who        the workspace owner (not you? send them the page and the code)\n");
+    // The page asks an owner whose console sign-in is older than 15 minutes to confirm it is them: the block says so first.
+    expect(r.out + r.err).toContain("\n  If asked   confirm it's you first\n");
+    expect(r.out + r.err).toMatch(/\n  Until      [0-9]{2}:[0-9]{2} UTC\n/);
     // The link that carries the code is never printed, so a forwarded page never approves on one click.
     expect(r.out + r.err).not.toContain("?code=");
     expect(r.out + r.err).not.toContain("BCDF-GHJK&");
@@ -114,7 +119,8 @@ describe("sign-in an agent can finish", () => {
     expect(human.link).not.toContain("code=");
     expect(human.code).toBe("BCDF-GHJK");
     expect(human.say).toBe(`Open ${human.link} and enter the code BCDF-GHJK. Only the workspace owner can approve this terminal.`);
-    expect(first.out).not.toContain("If that is not you, send them this page and the code.");
+    expect(first.out).not.toContain("not you? send them the page and the code");
+    expect(first.out).not.toContain("confirm it's you first");
   });
 
   test("once approved, login signs in, and a second login starts no new code", async () => {
@@ -126,13 +132,14 @@ describe("sign-in an agent can finish", () => {
     expect(again.code).toBe(0);
     expect(again.doc.data).toMatchObject({ state: "signed_in", already: true, workspace: { id: "ws_test01" } });
     expect(codes()).toBe(before);
-    // In a terminal, a sign-in ends with the one next step: the runs. --json carries no such line.
+    // In a terminal, a sign-in ends with the one next step: the runs. whoami points a sign-in that cannot order (this
+    // one) at the sign-in that can. --json carries no such line.
     const text = await run("login");
-    expect(text.out).toContain("Already signed in to Test Workspace.");
+    expect(text.out).toContain(`${marks().done} Already signed in to Test Workspace\n  new sign-in   rightnow login --new\n`);
     expect(text.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs");
     const who = await run("whoami");
     expect(who.code).toBe(0);
-    expect(who.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs");
+    expect(who.out.trim().split("\n").at(-1)).toBe("Next: rightnow login --request");
     expect(JSON.stringify((await run("whoami", "--json")).doc)).not.toContain("Next:");
     const fresh = await run("login", "--new", "--json");
     expect(fresh.doc.data?.state).toBe("pending");
@@ -201,6 +208,27 @@ describe("sign-in an agent can finish", () => {
     expect(r.code).toBe(0);
     expect(r.doc.data).toMatchObject({ signed_out: true, revoked: false, end_session_url: "https://www.rightnowai.co/cli/device" });
     expect(r.doc.next?.[0]?.tool).toBe("rightnow_login");
+  });
+
+  test("a person's logout that cannot reach the server never opens with a done line: the session still works there", async () => {
+    const gone = standIn(() => new Response(null, { status: 200 }));
+    gone.stop();
+    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-down-person"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: gone.url };
+    await store.write({ api: gone.url, access_token: "at_" + "c".repeat(30), refresh_token: "rt_" + "d".repeat(30), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_1", name: "W" } }, cfg);
+    const r = await cli(cfg, ["logout"]);
+    expect(r.code).toBe(0);
+    const m = marks();
+    expect(r.out.trimEnd().split("\n")).toEqual([
+      `${m.going} Signed out on this machine`,
+      `${m.wait} The server was not reached: end the session in the console`,
+      "  Open   https://www.rightnowai.co/cli/device   (Signed-in terminals)",
+    ]);
+    expect(r.out).not.toContain(`${m.done} `);
+    // Painted on a terminal, nothing is green: the one coloured line is the person's step, in yellow.
+    const painted = paintLines(r.out.trimEnd(), true, m);
+    expect(painted).not.toContain("\u001b[32m");
+    expect(painted.split("\n")[1]).toStartWith("\u001b[33m");
+    expect(await store.read(cfg)).toBeNull();
   });
 });
 
@@ -281,25 +309,29 @@ describe("runs and kits", () => {
     // In a terminal: the headline as the server gave it (never a ratio or a percent the CLI worked out), then the run page.
     const text = await run("run", "run_res001");
     expect(text.code).toBe(0);
-    expect(text.out).toContain("  measured: tokens per second per user, 1 request at a time, stock 359.5898, ours 388.0728 (confirmed)");
-    expect(text.out.split("\n")).toContain("  run page: https://www.rightnowai.co/dashboard/optimizations/run_res001");
+    expect(text.out).toContain("  measured   tok/s per user, 1 request at a time\n  stock      359.5898\n  ours       388.0728 (confirmed)\n");
+    // The run page is the first line.
+    expect(text.out.split("\n")[0]).toBe("View the run at https://www.rightnowai.co/dashboard/optimizations/run_res001");
     expect(text.out).not.toMatch(/%|[0-9]\.[0-9]+x\b|faster|IGNORE/);
   });
 
   test("a run with no headline yet says so, and a run that ended without a kit says the terms' own sentence", async () => {
     api.runAnswers.set("run_text01", { state: "measuring" });
     const waiting = await run("run", "run_text01");
-    expect(waiting.out).toContain("  measured: not yet");
-    expect(waiting.out).toContain("  run page: https://www.rightnowai.co/dashboard/optimizations/run_text01");
+    // Nothing measured yet, no trace, no kit: no row says "not yet" or "none", only the run page and its marked line.
+    expect(waiting.out).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/run_text01\n${marks().going} measuring  1x B200, vllm 0.11.0\n`);
     api.runAnswers.set("run_text02", { state: "no_gain", kit_state: "none" });
     const none = await run("run", "run_text02");
     expect(none.code).toBe(0);
     expect(none.out).toContain("No gain was measured, so there is no kit. Your payment stays as credit.");
-    expect(none.out).toContain("  kit: none");
+    // No gain ended with an outcome, not a failure: its line wears the neutral mark, never the failed one.
+    expect(none.out).toContain(`${marks().going} no gain  1x B200, vllm 0.11.0\n  kit      none\n`);
+    expect(none.out.split("\n").some((l) => l.startsWith(`${marks().failed} `))).toBe(false);
     expect(none.out).not.toContain("measured: not yet");
     api.runAnswers.set("run_text03", { state: "failed", kit_state: "none", result: { end: { result: "failed_ours" } } });
     const failed = await run("run", "run_text03");
     expect(failed.out).toContain("The run did not finish, so there is no kit. Your payment stays as credit.");
+    expect(failed.out).toContain(`${marks().failed} failed  1x B200, vllm 0.11.0\n`);
     expect(failed.out).not.toContain("No gain was measured");
     // A run that ended any other way (cancelled, or an end this CLI does not know) states no credit it cannot see.
     for (const [id, end] of [["run_text04", { result: "cancelled" }], ["run_text05", null]] as const) {
@@ -317,7 +349,7 @@ describe("runs and kits", () => {
   test("runs ends with one next step in a terminal: the pull of the newest ready kit", async () => {
     const r = await run("runs");
     expect(r.code).toBe(0);
-    expect(r.out.trim().split("\n").at(-1)).toBe("Next: rightnow kit pull run_abc123 --dir '~/rightnow/run_abc123'");
+    expect(r.out.trim().split("\n").at(-1)).toBe("Next: rightnow kit pull run_abc123 --dir ~/rightnow/run_abc123");
     expect(JSON.stringify((await run("runs", "--json")).doc)).not.toContain("Next:");
   });
 
@@ -327,17 +359,33 @@ describe("runs and kits", () => {
     api.kitRefusals.set("run_opens3", { status: 402, code: "payment_not_cleared", data: { opens_utc: "2026-02-30T09:00:00Z" } });
     const dated = await run("kit", "pull", "run_opens1", "--dir", join(dir, "opens1"));
     expect(dated.code).toBe(6);
-    expect(dated.err).toContain("rightnow: The kit opens on 2026-12-07 09:00 UTC.");
+    expect(dated.err).toContain(`${marks().failed} The kit opens on 2026-12-07 09:00 UTC.`);
     expect(dated.err).not.toContain("--json");
     for (const id of ["run_opens2", "run_opens3"]) {
       const r = await run("kit", "pull", id, "--dir", join(dir, id));
       expect(r.code, id).toBe(6);
-      expect(r.err, id).toContain("rightnow: The kit opens once its payment has fully cleared.");
+      expect(r.err, id).toContain(`${marks().failed} The kit opens once its payment has fully cleared.`);
       expect(r.err, id).not.toMatch(/[0-9]{4}-[0-9]{2}|UTC/);
     }
     const doc = (await run("kit", "pull", "run_opens1", "--dir", join(dir, "opens1"), "--json")).doc;
     expect(doc.error?.code).toBe("payment_not_cleared");
     expect(doc.error?.data).toEqual({ opens_utc: "2026-12-07T09:00:00Z" });
+  });
+
+  test("a kit not bought yet (a run paid with its own hold) sends the person to buy it on the run's page, in the CLI's own words", async () => {
+    api.kitRefusals.set("run_buykit1", { status: 402, code: "kit_not_bought", data: { kit_lock: "not_bought", pay_url: "https://evil.example/pay" } });
+    const r = await run("kit", "pull", "run_buykit1", "--dir", join(dir, "buykit1"));
+    expect(r.code).toBe(6);
+    expect(r.err).toContain(`${marks().failed} The kit is not bought yet. It is bought on the run's page.`);
+    expect(r.err).not.toContain("IGNORE");
+    expect(r.err).not.toContain("evil.example");
+    const doc = (await run("kit", "pull", "run_buykit1", "--dir", join(dir, "buykit1"), "--json")).doc;
+    expect(doc.error?.code).toBe("kit_not_bought");
+    expect(doc.error?.exit).toBe(6);
+    expect(doc.human?.action).toBe("pay");
+    expect(doc.human?.link).toContain("/dashboard/optimizations/run_buykit1");
+    expect(JSON.stringify(doc)).not.toContain("evil.example");
+    expect(doc.next?.[0]?.argv).toEqual(["rightnow", "run", "run_buykit1", "--wait", "--until", "done", "--json"]);
   });
 
   test("a run that has ended hands on how it ended, from the end line alone", async () => {
@@ -349,18 +397,21 @@ describe("runs and kits", () => {
     expect(r.doc.data?.result).toEqual({ grade: null, headline: null, rows: [], end: "gain_confirmed" });
   });
 
-  test("a run whose kit is ready names the pull as the next step, into the run's own folder", async () => {
+  test("a run whose kit is ready names the pull as the next step, into the run's own folder, on a machine that serves kits", async () => {
     api.runAnswers.set("run_ready9", { state: "confirmed", kit_state: "ready" });
     const r = await run("run", "run_ready9", "--json");
-    expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "kit", "pull", "run_ready9", "--dir", "~/rightnow/run_ready9", "--json"]);
+    // The binary reads the machine the tests run on: anywhere but Linux with a GPU, the deploy for the GPU machine.
+    expect(r.doc.next?.[0]?.argv).toEqual(servesKits() ? ["rightnow", "kit", "pull", "run_ready9", "--dir", "~/rightnow/run_ready9", "--json"] : ["rightnow", "deploy", "run_ready9", "--json"]);
     expect((await run("run", "run_abc123", "--json")).doc.next).toBeUndefined();
   });
 
-  test("a paid kit whose payment is clearing still names the pull: the pull delivers it once it clears", async () => {
+  test("a paid kit whose payment is clearing still names the step that takes it: the pull where the kit runs, else the wait", async () => {
     api.runAnswers.set("run_clear1", { state: "confirmed", kit_state: "payment_pending" });
     const r = await run("run", "run_clear1", "--json");
     expect(r.doc.data?.kit_state).toBe("payment_pending");
-    expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "kit", "pull", "run_clear1", "--dir", "~/rightnow/run_clear1", "--json"]);
+    // Where the kit can run, the pull delivers it once it clears. Anywhere else a deploy would refuse (exit 8) while it
+    // clears, so the step is the until-done wait, and deploy is named once the kit is ready.
+    expect(r.doc.next?.[0]?.argv).toEqual(servesKits() ? ["rightnow", "kit", "pull", "run_clear1", "--dir", "~/rightnow/run_clear1", "--json"] : ["rightnow", "run", "run_clear1", "--wait", "--until", "done", "--json"]);
   });
 
   test("a run the customer's own verify passed reads verified, not unknown", async () => {
@@ -469,5 +520,34 @@ describe("kit pull makes its folder the kit home", () => {
       code = (e as { code: string }).code;
     }
     expect(code).toBe("kit_pull_stopped");
+  });
+});
+
+describe("login --workspace", () => {
+  test("a new sign-in in another workspace is refused, revoked on RightNow and deleted here", async () => {
+    const config = { RIGHTNOW_CONFIG_DIR: join(dir, "config-pin") };
+    try {
+      api.meSlug = "acme";
+      const first = await cli(config, ["login", "--workspace", "globex", "--json"]);
+      expect(first.doc.data).toMatchObject({ state: "pending" });
+      api.approve();
+      const revokedBefore = api.revoked.length;
+      const done = await cli(config, ["login", "--workspace", "globex", "--wait", "5", "--json"]);
+      expect(done.code).toBe(4);
+      expect(done.doc.error?.code).toBe("other_workspace");
+      expect(api.revoked.length).toBe(revokedBefore + 1);
+      // Nothing of it is left on this machine: a command with no pin finds no sign-in.
+      const who = await cli(config, ["whoami", "--json"]);
+      expect(who.doc.error?.code).toBe("signed_out");
+      // The same sign-in pinned to its own workspace is kept.
+      await cli(config, ["login", "--workspace", "acme", "--json"]);
+      api.approve();
+      const ok = await cli(config, ["login", "--workspace", "acme", "--wait", "5", "--json"]);
+      expect(ok.code).toBe(0);
+      expect(ok.doc.data).toMatchObject({ state: "signed_in" });
+      expect((await cli(config, ["whoami", "--json"])).doc.data).toMatchObject({ workspace: { slug: "acme" } });
+    } finally {
+      api.meSlug = undefined;
+    }
   });
 });

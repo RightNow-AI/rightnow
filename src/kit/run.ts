@@ -9,6 +9,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, rmSync } from
 import { pathArg, positional } from "../core/files.ts";
 import { fmt, nextLine, nextStep, selfArgv, selfBin, shellQuote, table, type Io, type Next, type Result } from "../core/output.ts";
 import { doctor, type Report } from "../machine/doctor.ts";
+import { marks, rows as styleRows } from "../core/style.ts";
 import { WORDS } from "../verify/verdict.ts";
 import { bodySha, buildVerify, readVerifyOut, VERDICTS, type LoadRow, type Side, type Verdict, type VerifyBody } from "../verify/report.ts";
 import { KIT_KEYS } from "./keys.ts";
@@ -313,7 +314,6 @@ const warmNext = (dir: string, model: string | null) => nextStep(["kit", "warm"]
 const verifyNext = (dir: string, model: string | null) => nextStep(["kit", "verify"], atDir(dir), { model: model ?? MODEL_ASK });
 const postNext = (dir: string) => nextStep(["kit", "verify"], atDir(dir), { last: true, post: true });
 const serveNext = (dir: string, model: string | null) => nextStep(["kit", "serve"], atDir(dir), { model: model ?? MODEL_ASK });
-const VERIFY_FIRST = "Serve only after it says verified.";
 
 const GRADE_WORDS: Record<string, string> = {
   exact: "exactly",
@@ -485,7 +485,7 @@ function serverWords(name: "serve" | "rollback"): Command {
   const what = name === "serve" ? "the engine with the kit (serve.sh)" : "the engine as it was before the kit (serve-stock.sh)";
   return {
     words: ["kit", name],
-    summary: `Check the kit folder again, then run ${what} in the foreground until you stop it (Ctrl-C): in a terminal, or with --run. Words after -- go to the engine. With --json, over MCP, or with no terminal attached (an agent's shell) nothing runs: the exact line comes back for your own process manager.`,
+    summary: `Check the kit folder again, then run ${what} in the foreground until you stop it (Ctrl-C): in a terminal, or with --run. Anything after a double dash goes to the engine. With --json, over MCP, or with no terminal attached (an agent's shell) nothing runs: the exact line comes back for your own process manager.`,
     params: [DIR_PARAM, MODEL_PARAM, RUN_PARAM],
     booleans: [RUN_PARAM.name],
     readOnly: false,
@@ -507,21 +507,68 @@ export function modelMatches(model: UkKit["model"], folder: string | null): Stat
   return basename(dirname(folder)) === "snapshots" ? "false" : "unknown";
 }
 
-function modelText(model: UkKit["model"], found: { folder: string; from: ModelFrom } | null, matches: State): string {
-  if (!model) return "";
-  const made = `Made for ${model.repo}${model.revision ? ` at revision ${model.revision}` : ""}.`;
-  if (!found) return ` ${made} Pass --model <its local snapshot folder>.`;
-  const where = ` Its weights: ${found.folder}${found.from === "hf_cache" ? " (the Hugging Face cache)" : ""}.`;
-  return ` ${made}${where}${matches === "false" ? " That folder is another revision than the one the kit pins." : ""}`;
+/** A row and the rows that carry on its value under it: a continuation row has no key. */
+type Row = readonly [string, string | null];
+
+/** The model the kit was made for and its weights here, as kit check's rows. */
+function modelText(model: UkKit["model"], found: { folder: string; from: ModelFrom } | null, matches: State): Row[] {
+  const out: Row[] = [];
+  if (model) out.push(["model", model.repo], ["revision", model.revision]);
+  if (found) {
+    out.push(["weights", `${found.folder}${found.from === "hf_cache" ? " (the Hugging Face cache)" : ""}`]);
+    if (matches === "false") out.push(["", "that folder is another revision than the one the kit pins"]);
+  } else if (model) {
+    out.push(["weights", "not found here, pass --model <its local snapshot folder>"]);
+  }
+  return out;
 }
 
-/** What a verify needs here, in a terminal: its free GPUs (and how many are free now, when read) and its time limit. */
+/** What a verify needs here, as kit check's row: its free GPUs (and how many are free now, when read) and its time limit. */
 function verifyNeeds(kit: LocalKit, m: Report): string {
   const need = kit.manifest.order.gpu_count;
-  const free = m.free_gpus ? ` (${m.free_gpus.length} ${m.free_gpus.length === 1 ? "is" : "are"} free now)` : "";
+  const free = m.free_gpus ? ` (${m.free_gpus.length} free now)` : "";
   const limit = programLimitS(kit, "verify");
-  const stops = limit === null ? "" : ` and stops at its limit of ${minutes(limit)}`;
-  return ` Verify needs ${need} free GPU${need === 1 ? "" : "s"}${free}${stops}.`;
+  return `needs ${need} free GPU${need === 1 ? "" : "s"}${free}${limit === null ? "" : `, up to ${minutes(limit)}`}`;
+}
+
+/** This machine beside what the kit was made for, as kit check's rows. */
+function machineRows(k: LocalKit, f: Fits, m: Report): Row[] {
+  if (m.os !== "linux") return [["this machine", "cannot run: a kit runs only on Linux with the GPUs"]];
+  if (!m.gpu) return [["this machine", "no GPU read (nvidia-smi and rocm-smi gave nothing)"]];
+  const by = `compared on GPU ${gpuFit(k.manifest.order, m, k.uk.fit.gpu).by}, GPU count and engine build`;
+  if (f.gpu === "false" || f.engine === "false") {
+    const here = `${m.gpu.count}x ${m.gpu.name}${m.gpu.sm ? ` (${m.gpu.sm})` : ""}, ${m.engine ? `${m.engine.name} ${m.engine.version}` : "engine not read"}`;
+    return [["this machine", `differs, ${by}`], ["", `here: ${here}`], ["", "so its numbers here may not match ours"]];
+  }
+  if (f.engine === "unknown") return [["this machine", "its GPU fits, its engine could not be read"]];
+  return [["this machine", `fits, ${by}`]];
+}
+
+/** The serve row's words in kit check and kit warm: a kit is served only once its verify says verified. */
+const SERVE_AFTER = "only after the verify says verified";
+
+/** `kit check` as a person reads it: the head, the kit's rows, then the next line. It names no figure of the kit (data.loads). */
+function checkLines(kit: LocalKit, f: Fits, m: Report, model: Row[], modelEnv: string, next: readonly Next[]): string {
+  const u = kit.uk;
+  const o = kit.manifest.order;
+  const pairs: Row[] = [
+    ["kit", u.optimized ? `optimized, sold at the ${u.grade} grade` : null],
+    ["made for", `${o.gpu_count}x ${o.gpu_name} (${u.fit.gpu}), ${o.engine} ${o.engine_version}`],
+    ...machineRows(kit, f, m),
+    ...model,
+    ["MODEL", modelEnv === "not_a_folder" ? "not a folder on this machine, so each step needs --model" : null],
+    ["warm", u.warm ? "once, before traffic" : null],
+    ["verify", verifyNeeds(kit, m)],
+    // Nothing in code stops serving a kit that was not verified, so the person reads it here, wherever a step runs next.
+    ["serve", next.length ? SERVE_AFTER : null],
+  ];
+  const nextText = next[0] ? nextLine(next[0]) : "on the Linux machine with the GPUs, rightnow kit check <kit folder>";
+  return [
+    `${marks().done} Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed`,
+    ...(u.optimized ? [] : ["  It is a stock kit (no gain was measured, so nothing of ours is in it)."]),
+    ...styleRows(pairs),
+    `Next: ${nextText}`,
+  ].join("\n");
 }
 
 /** A time limit in whole minutes, as a person reads it (at least 1). */
@@ -549,7 +596,6 @@ export async function checkKit(dir: string, o: { model?: string } = {}, d: KitDe
   const matches = modelMatches(u.model, found?.folder ?? null);
   // What to run next, on the machine the kit runs on: its warm step once, else its verify.
   const next = m.os !== "linux" ? [] : [u.warm ? warmNext(kit.dir, found?.folder ?? null) : verifyNext(kit.dir, found?.folder ?? null)];
-  const nextText = !next.length ? "" : u.warm ? `\n  Before traffic, once: ${nextLine(next[0]!)}` : `\n  Next, on a GPU that is not serving: ${nextLine(next[0]!)}. ${VERIFY_FIRST}`;
   return {
     command: "kit check",
     data: {
@@ -583,7 +629,7 @@ export async function checkKit(dir: string, o: { model?: string } = {}, d: KitDe
       fits: f,
       runs_here: m.os === "linux",
     },
-    text: `Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed. ${u.optimized ? `It carries our ops, sold at the ${u.grade} grade.` : "It is a stock kit (no gain was measured, so nothing of ours is in it)."} ${fitText(kit, f, m)}${modelText(u.model, found, matches)}${modelEnv === "not_a_folder" ? " MODEL in this environment is not a folder on this machine, so each step needs --model." : ""}${verifyNeeds(kit, m)}${nextText}`,
+    text: checkLines(kit, f, m, modelText(u.model, found, matches), modelEnv, next),
     ...(next.length ? { next } : {}),
   };
 }
@@ -598,7 +644,7 @@ export async function warmKit(dir: string, o: { model?: string; io: Io; allowUnr
     return {
       command: "kit warm",
       data: { ...base, warmed: false, reason: "no_warm_step", step: null },
-      text: `This kit has no warm step, so nothing ran. Next, on a GPU that is not serving: ${nextLine(next[0]!)}. ${VERIFY_FIRST}`,
+      text: ["This kit has no warm step, so nothing ran.", ...styleRows([["serve", SERVE_AFTER]]), `Next: ${nextLine(next[0]!)}`].join("\n"),
       next,
     };
   }
@@ -607,7 +653,7 @@ export async function warmKit(dir: string, o: { model?: string; io: Io; allowUnr
   return {
     command: "kit warm",
     data: { ...base, warmed: true, reason: null, step: r.run },
-    text: `Warmed in ${r.run!.seconds} s. Next, on a GPU that is not serving: ${nextLine(next[0]!)}. ${VERIFY_FIRST}`,
+    text: [`${marks().done} Warmed in ${r.run!.seconds} s.`, ...styleRows([["serve", SERVE_AFTER]]), `Next: ${nextLine(next[0]!)}`].join("\n"),
     next,
   };
 }
@@ -661,7 +707,7 @@ function runningResult(kit: LocalKit, work: string, r: Detached): Result {
  * The kit's lock, the work folder's lock, the time limit and --post work as in a verify in this terminal: the process it
  * starts is that verify. Checked here first, so a refusal comes back now and not in the output file.
  */
-async function detachVerify(dir: string, o: { model?: string; post: boolean; allowUnread?: boolean }, d: KitDeps): Promise<Result> {
+async function detachVerify(dir: string, o: { model?: string; post: boolean; allowUnread?: boolean; by?: "update" }, d: KitDeps): Promise<Result> {
   const kit = await openKit(dir, d.keys ?? KIT_KEYS);
   requireLinux(kit.manifest.run_id, d.platform ?? process.platform, "A verify starts in the background only on Linux, on the machine with the GPUs.");
   const env = d.env ?? process.env;
@@ -714,7 +760,7 @@ async function detachVerify(dir: string, o: { model?: string; post: boolean; all
       }
       const limit_s = programLimitS(kit, "verify");
       const started_ms = Date.now();
-      writeDetached(work, { pid, start: processStart(pid), started_ms, limit_s, post: o.post, kit_dir: kit.dir });
+      writeDetached(work, { pid, start: processStart(pid), started_ms, limit_s, post: o.post, kit_dir: kit.dir, ...(o.by ? { by: o.by } : {}) });
       const stops = limit_s === null ? "" : ` It stops at its limit of ${minutes(limit_s)}.`;
       return {
         command: "kit verify",
@@ -729,7 +775,7 @@ async function detachVerify(dir: string, o: { model?: string; post: boolean; all
 }
 
 /** `kit verify`: the kit's verify program, or its kept result with --last; posts only with --post. */
-export async function verifyKit(dir: string, o: { model?: string; post: boolean; last: boolean; detach?: boolean; allowUnread?: boolean }, io: Io, d: KitDeps = {}): Promise<Result> {
+export async function verifyKit(dir: string, o: { model?: string; post: boolean; last: boolean; detach?: boolean; allowUnread?: boolean; by?: "update" }, io: Io, d: KitDeps = {}): Promise<Result> {
   if (o.detach && o.last) throw usage("--detach and --last do not go together.", "Start the verify with --detach, then read it with --last.");
   // Over MCP a verify starts in the background: one tool call cannot wait for hours. The CLI it starts never detaches again.
   const env = d.env ?? process.env;

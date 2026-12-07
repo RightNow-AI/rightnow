@@ -58,7 +58,7 @@ describe("rightnow guide --check", () => {
   });
 
   test("one changed byte is guide_differs, with both hashes and the binary's own guide to follow", async () => {
-    const changed = GUIDE.replace("Never start serving.", "Never start serving!");
+    const changed = GUIDE.replace("never move their traffic.", "never move their traffic!");
     api.guide = { body: changed };
     const r = await check();
     expect(r.code).toBe(3);

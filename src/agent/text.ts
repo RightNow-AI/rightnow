@@ -1,5 +1,6 @@
 import guide from "./guide.md" with { type: "text" };
 import prompt from "./prompt.md" with { type: "text" };
+import never from "./never.md" with { type: "text" };
 import { npmChannel } from "../core/packages.ts";
 import { VERSION } from "../core/version.ts";
 
@@ -24,5 +25,29 @@ export function guideText(text: string, npm: boolean): string {
 /** The agent guide (guide.md): the steps, the install lines and the report an agent ends with. */
 export const GUIDE: string = guideText(guide, npmChannel(VERSION));
 
-/** The prompt a person pastes into a coding agent (prompt.md). */
-export const START_PROMPT: string = prompt;
+/** How many numbered steps the guide has (its `## N. ` headings). */
+export const GUIDE_STEPS: number = [...GUIDE.matchAll(/^## [0-9]+\. /gm)].length;
+
+/**
+ * One step of the guide for an agent that reads it again mid-way (`rightnow guide --step N`), so one call stays small:
+ * the Rules, then step N, then the report after the last step. Every word is the guide's own, in its order. null when
+ * the guide has no step N.
+ */
+export function guideStep(n: number, text: string = GUIDE): string | null {
+  const parts = text.split(/^(?=## )/m);
+  const rules = parts.find((p) => p.startsWith("## Rules"));
+  const step = parts.find((p) => p.startsWith(`## ${n}. `));
+  if (rules === undefined || step === undefined) return null;
+  const last = !parts.some((p) => p.startsWith(`## ${n + 1}. `));
+  const report = last ? parts.find((p) => p.startsWith("## The report")) : undefined;
+  return [rules, step, report ?? ""].join("").trimEnd() + "\n";
+}
+
+/**
+ * The Never lines (never.md): one source for every way into an agent's session. The pasted prompt carries them, and so
+ * does the skill `rightnow setup agent` writes, word for word, so neither way in can say less than the other.
+ */
+export const NEVER: string = never.trimEnd();
+
+/** The prompt a person pastes into a coding agent (prompt.md), with the Never lines in place. */
+export const START_PROMPT: string = prompt.replace("{{never}}", NEVER);

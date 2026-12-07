@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { exampleOf, find, withUsage } from "../src/commands.ts";
 import { CliError, usage } from "../src/core/errors.ts";
 import { humanLines } from "../src/core/output.ts";
+import { marks } from "../src/core/style.ts";
 
 describe("a missing or extra argument names the command's own line", () => {
   test("rightnow run with no id: the hint is run's own example and its help, never a <command> stand-in", () => {
@@ -29,7 +30,7 @@ describe("in a terminal, a sign-in that has no code yet is said once", () => {
 
   test("with a code: the page, the code and what to run after", () => {
     expect(humanLines({ action: "sign_in", link: "https://www.rightnowai.co/cli/device", code: "ABCD-EFGH", say: "x", wait_command: "rightnow login --wait 90 --json" })).toEqual([
-      "For the person: this terminal needs a sign-in the workspace owner approves.",
+      `${marks().wait} Your step: this terminal needs a sign-in the workspace owner approves.`,
       "  Open: https://www.rightnowai.co/cli/device",
       "  Code: ABCD-EFGH",
       "  Then run: rightnow login --wait 90",

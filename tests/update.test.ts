@@ -1,15 +1,17 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { parse } from "../src/core/args.ts";
 import type { CliError } from "../src/core/errors.ts";
-import type { Io } from "../src/core/output.ts";
+import { emitError, type Io } from "../src/core/output.ts";
 import { HOME_FILE, readHome } from "../src/kit/home.ts";
-import { openKit } from "../src/kit/local.ts";
+import { DETACH_OUT, DETACH_RECORD, detachedAlive, openKit, processStart, readDetached, writeDetached, type Detached } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { serverKit } from "../src/kit/run.ts";
-import { newestKit, UPDATE_COMMAND, updateHuman, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
+import { ensureVerifyWork } from "../src/kit/uk.ts";
+import { pullCommand } from "../src/remote.ts";
+import { newestKit, UPDATE_COMMAND, UPDATE_ON_LINUX, updateHuman, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 
@@ -31,11 +33,12 @@ let api: Fake;
 let session: Session;
 
 // verify's work folder is in this user's cache folder (kit/uk.ts): the tests keep theirs in their own temp folder.
-const cacheWas = process.env.XDG_CACHE_HOME;
+const cacheWas = { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
 
 beforeAll(async () => {
   root = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
   process.env.XDG_CACHE_HOME = join(root, "cache");
+  process.env.LOCALAPPDATA = join(root, "cache");
   model = join(root, "model");
   mkdirSync(model);
   api = fakeApi();
@@ -47,8 +50,10 @@ beforeAll(async () => {
 });
 afterAll(() => {
   api.stop();
-  if (cacheWas === undefined) delete process.env.XDG_CACHE_HOME;
-  else process.env.XDG_CACHE_HOME = cacheWas;
+  for (const [k, v] of Object.entries(cacheWas)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -164,12 +169,13 @@ describe("rightnow update", () => {
     expect(readdirSync(s.home)).toEqual(["kit-run_upd03_a"]);
     // The agent gets the step that is the person's: pay on the run's page, then the wait on the run.
     const e = (await updateKit(s.kit, opts(), io, deps()).catch((x) => x)) as CliError;
-    expect(e.human).toMatchObject({ action: "pay", run: "run_upd03", link: "https://www.rightnowai.co/dashboard/optimizations/run_upd03", wait_command: "rightnow run run_upd03 --wait --json" });
-    expect(e.next).toEqual([{ argv: ["rightnow", "run", "run_upd03", "--wait", "--json"], tool: "rightnow_run", arguments: { id: "run_upd03", wait: true } }]);
-    // --check says the same, as a result: a newer kit to buy, with the same block.
+    expect(e.human).toMatchObject({ action: "pay", run: "run_upd03", link: "https://www.rightnowai.co/dashboard/optimizations/run_upd03", wait_command: "rightnow run run_upd03 --wait --until done --json" });
+    expect(e.next).toEqual([{ argv: ["rightnow", "run", "run_upd03", "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: "run_upd03", wait: true, until: "done" } }]);
+    // --check says the same, as a result: a newer kit to buy, with the same block and the same wait as next[0].
     const checked = await updateKit(s.kit, opts({ check: true }), io, deps());
     expect(checked).toMatchObject({ state: "available", ready_to_take: false });
     expect(updateHuman(checked)).toEqual(e.human);
+    expect(updateNext(checked)).toEqual([{ argv: ["rightnow", "run", "run_upd03", "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: "run_upd03", wait: true, until: "done" } }]);
   });
 
   test("an update downloads beside the kit in use and switches the home; --back swaps once, and again", async () => {
@@ -284,6 +290,44 @@ describe("rightnow update", () => {
     expect(existsSync(join(root, "renamed", HOME_FILE))).toBe(false);
   });
 
+  test("a kit pulled beside another run's kit home is refused before anything is asked, and that run's home file stays", async () => {
+    // Two runs pulled into one folder, as kit pull does with no --dir: the first one's pull made the folder its kit home,
+    // and the second one's left that file alone and named its kit folder.
+    const shared = join(root, "shared-home");
+    for (const run of ["run_upd19", "run_upd20"]) {
+      api.kits.set(run, makeKit(run, files(), { kitId: `${run}_a` }));
+      api.runKits.set(run, { kit_id: `${run}_a`, state: "ready", reason: "first", created_utc: "2026-12-03T22:00:00Z", gain: 1.08 });
+    }
+    await pullCommand({ id: "run_upd19", dir: shared, io, session, keys });
+    const second = await pullCommand({ id: "run_upd20", dir: shared, io, session, keys });
+    expect((second.data as { home: string | null }).home).toBeNull();
+    const before = readFileSync(join(shared, HOME_FILE), "utf8");
+    const kitB = join(shared, "kit-run_upd20_a");
+    const asked = runCalls("run_upd20");
+    // The newest kit is the one in use (which sets a home up), --check, --back, and a newer kit with or without the verify.
+    const tries = [opts(), opts({ check: true }), opts({ back: true })];
+    for (const o of tries) {
+      const e = (await updateKit(kitB, o, io, deps()).catch((x) => x)) as CliError;
+      expect([e.code, e.exit], JSON.stringify(o)).toEqual(["kit_home_invalid", "refused"]);
+      expect(e.message).toBe(`The kit home file in ${shared} belongs to run run_upd19, not to run run_upd20. Nothing was changed.`);
+      expect(e.hint).toContain("Give run run_upd20 a folder of its own: rightnow kit pull run_upd20 --dir ");
+      // The pulled kit is the run's newest, never warmed or verified here: the hint sends it through the kit's order, not
+      // to an update there, which would find it in use and give a serve line for it.
+      expect(e.hint).toContain("Check, warm and verify it there as kit pull's next lines say, then serve that folder.");
+      expect(e.hint).not.toContain("rightnow update");
+      expect(e.next?.[0]).toMatchObject({ tool: "rightnow_kit_pull", arguments: { id: "run_upd20" } });
+      expect(e.next?.[0]?.arguments.dir).not.toBe(shared);
+    }
+    offer("run_upd20", "b");
+    for (const verify of [false, true]) expect((await refused(updateKit(kitB, opts({ verify }), io, deps()))).code).toBe("kit_home_invalid");
+    expect(runCalls("run_upd20")).toBe(asked);
+    expect(readFileSync(join(shared, HOME_FILE), "utf8")).toBe(before);
+    expect(readdirSync(shared).sort()).toEqual(["kit-run_upd19_a", "kit-run_upd20_a", HOME_FILE]);
+    // The first run's home still serves its own kit, and its own update still works.
+    expect((await openKit(shared, keys)).manifest.kit_id).toBe("run_upd19_a");
+    expect((await updateKit(shared, opts(), io, deps())).state).toBe("up_to_date");
+  });
+
   test("the server must send the kit it listed as the newest", async () => {
     const s = await served("run_upd07");
     offer("run_upd07", "b", { listed: "run_upd07_c" });
@@ -299,10 +343,207 @@ describe("rightnow update", () => {
     expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd08_a", previous: null });
   });
 
+  test("off Linux, everything but --check is refused with kit_os (exit 8) before RightNow is asked or a file is written", async () => {
+    const MAC: Report = { ...B200, os: "darwin", gpu: null, engine: null };
+    const s = await served("run_upd16");
+    const asked = runCalls("run_upd16");
+    for (const o of [opts(), opts({ back: true }), opts({ verify: true }), opts({ post: true, verify: true })]) {
+      const e = (await updateKit(s.kit, o, io, deps(MAC)).catch((x) => x)) as CliError;
+      expect([e.code, e.exit], JSON.stringify(o)).toEqual(["kit_os", "machine"]);
+      expect(e.message).toBe("A kit is updated only on the Linux machine that serves it.");
+      expect(e.hint).toBe(`Nothing was changed. On the Linux machine that serves the kit, run rightnow update <kit folder> --json. From this machine, --check only says whether a newer kit exists: rightnow update ${q(s.kit)} --check --json`);
+      // A person reads the failed line and the hint within 80 columns, and the hint's lines with no --json.
+      const lines: string[] = [];
+      expect(emitError({ out: () => {}, err: (x) => lines.push(...x.split("\n")), json: false }, "update", e)).toBe(8);
+      for (const l of lines.filter((x) => !x.includes(s.kit))) expect(l.length, l).toBeLessThanOrEqual(80);
+      expect(lines.join("\n")).not.toContain("--json");
+    }
+    expect(runCalls("run_upd16")).toBe(asked);
+    expect(existsSync(join(s.home, HOME_FILE))).toBe(false);
+    // A newer kit, paid or not, is still refused off Linux before anything is downloaded.
+    offer("run_upd16", "b");
+    const hits = api.archiveHits;
+    expect(await refused(updateKit(s.kit, opts(), io, deps(MAC)))).toEqual({ code: "kit_os", exit: "machine" });
+    expect(api.archiveHits).toBe(hits);
+    // --check reads the run and changes nothing, on any machine.
+    const checked = await updateKit(s.kit, opts({ check: true }), io, deps(MAC));
+    expect(checked).toMatchObject({ state: "available", ready_to_take: true });
+    expect(existsSync(join(s.home, HOME_FILE))).toBe(false);
+  });
+
+  test("--check off Linux says what it found and that the update runs on the Linux machine: no serve line, no update line next", async () => {
+    const MAC: Report = { ...B200, os: "darwin", gpu: null, engine: null };
+    const s = await served("run_upd17");
+    // The newest kit is the one in use: nothing to do, and no line to serve it with on this machine.
+    const same = await updateKit(s.kit, opts({ check: true }), io, deps(MAC));
+    expect(same).toMatchObject({ state: "up_to_date", runs_here: false, serve: [] });
+    expect(same.serve_env).toBeUndefined();
+    expect(updateNext(same)).toEqual([]);
+    expect(updateText(same, true)).toBe(`Kit ${same.current.kit_id} is the newest kit of run run_upd17. Nothing to do.\n  ${UPDATE_ON_LINUX}`);
+    // A newer kit that is ready: the same, with no update line this machine cannot run.
+    offer("run_upd17", "b");
+    const newer = await updateKit(s.kit, opts({ check: true }), io, deps(MAC));
+    expect(newer).toMatchObject({ state: "available", ready_to_take: true, runs_here: false, serve: [] });
+    expect(updateNext(newer)).toEqual([]);
+    const text = updateText(newer, true);
+    expect(text).toContain(UPDATE_ON_LINUX);
+    expect(text).not.toContain("kit serve");
+    expect(text).not.toContain("Take it");
+    // On Linux nothing changes: the serve line and the update line are there, and runs_here is not said.
+    const linux = await updateKit(s.kit, opts({ check: true }), io, deps());
+    expect(linux.runs_here).toBeUndefined();
+    expect(linux.serve[2]).toBe("serve");
+    expect(updateNext(linux).map((n) => n.tool)).toEqual(["rightnow_update"]);
+    expect(UPDATE_ON_LINUX).toBe("rightnow update runs on the Linux machine with the GPUs, in its kit folder.");
+  });
+
   test("--check with --back, and --post without the verify, are usage errors", async () => {
     const run = (argv: string[]) => refused(UPDATE_COMMAND.run(parse(["update", ...argv], new Set(UPDATE_COMMAND.booleans)), io));
     expect((await run([root, "--check", "--back"])).exit).toBe("usage");
     expect((await run([root, "--post", "--no-verify"])).exit).toBe("usage");
+  });
+});
+
+describe("over MCP, rightnow update starts the new kit's verify in the background and is called again until it ends", () => {
+  // The MCP server sets waitCapS: one tool call cannot wait for a verify that can take hours.
+  const mcp: Io = { ...io, waitCapS: 50 };
+
+  test("the first call starts it and switches nothing; a call while it runs starts no other; how it ended is read once, and only its own result", async () => {
+    const s = await served("run_upd21");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd21", "b");
+    // A stand-in for the CLI the verify runs as in the background: it prints the arguments it was given, and ends.
+    const child = join(root, "argv-child.ts");
+    writeFileSync(child, "console.log(JSON.stringify({ argv: process.argv.slice(2) }));\n");
+    const d = { ...deps(), platform: "linux", self: ["bun", child] };
+    const kitB = join(s.home, "kit-run_upd21_b");
+    const work = ensureVerifyWork("run_upd21_b");
+    // The new kit pulled by hand, as a person may have: the update finds it in place.
+    await pullKit({ session, id: "run_upd21", dir: s.home, keys });
+    const verifyOut = (await openKit(kitB, keys)).uk.verifyOut;
+    const kept = JSON.parse(readFileSync(join(kitB, "verify", "out.json"), "utf8"));
+    const record = () => readDetached("run_upd21_b");
+    /** Until the stand-in started for the record now in place printed its arguments and ended. */
+    const stood = async (): Promise<string[]> => {
+      let out = "";
+      for (let i = 0; i < 100 && !(out.includes("argv") && !detachedAlive(record()!)); i++) {
+        await Bun.sleep(100);
+        out = existsSync(join(work, DETACH_OUT)) ? readFileSync(join(work, DETACH_OUT), "utf8") : "";
+      }
+      expect(detachedAlive(record()!)).toBe(false);
+      return JSON.parse(out).argv;
+    };
+    // A pid no process has now, for a verify that ended.
+    const gone = Bun.spawn(["bun", "-e", "0"]);
+    await gone.exited;
+    const ended = (o: Partial<Detached> = {}): Detached => ({ pid: gone.pid, start: null, started_ms: Date.now() - 60_000, limit_s: 600, post: false, kit_dir: kitB, by: "update", ...o });
+    // A result kept from before any verify here started (two minutes ago).
+    const older = () => utimesSync(join(work, verifyOut), new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
+    const endWith = (r: Detached, lines: unknown[]) => {
+      for (const f of [DETACH_RECORD, DETACH_OUT]) rmSync(join(work, f), { force: true });
+      writeFileSync(join(work, DETACH_OUT), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+      writeDetached(work, r);
+    };
+
+    // A verified result kept from a verify run another way: the update never takes it.
+    copyFileSync(join(kitB, "verify", "out.json"), join(work, verifyOut));
+    older();
+
+    const u = await updateKit(s.home, opts({ verify: true, post: true }), mcp, d);
+    expect(u).toMatchObject({ state: "verifying", current: { kit_id: "run_upd21_a" }, new_kit: { kit_id: "run_upd21_b", dir: kitB }, verify: null });
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd21_a", previous: null });
+    // Next is the same update again, with the model's folder. It is never a person's step.
+    expect(updateNext(u)).toEqual([{ argv: ["rightnow", "update", s.home, "--model", model, "--json"], tool: "rightnow_update", arguments: { dir: s.home, model } }]);
+    expect(updateHuman(u)).toBeUndefined();
+    const text = updateText(u, true);
+    expect(text).toContain("Nothing was switched: kit run_upd21_a stays in use.");
+    expect(text).toContain(`Run the same update again every minute or so to read it. It switches only once the verify passes: rightnow update ${q(s.home)} --model ${q(model)}`);
+    expect(text).toContain(`rightnow kit verify ${q(kitB)} --last`);
+    expect(text).not.toMatch(/[;–—`]/);
+    // The verify it started is kit verify's own, of the new kit, with the person's --post, and its record is the update's.
+    expect(record()).toMatchObject({ by: "update", post: true });
+    expect(await stood()).toEqual(["kit", "verify", kitB, "--model", model, "--json", "--post"]);
+
+    // It ended with no answer and no result of its own: that is said once, and nothing switches.
+    const first = record()!;
+    const e = (await updateKit(s.home, opts({ verify: true }), mcp, d).catch((x) => x)) as CliError;
+    expect([e.code, e.exit]).toEqual(["kit_step_stopped", "machine"]);
+    expect(e.message).toBe("The new kit's verify that ran in the background ended: A program of the kit was stopped before it finished. Nothing of it was read or sent.");
+    expect(e.hint).toContain(`Nothing was switched: kit run_upd21_a stays in use. Its output: ${join(work, DETACH_OUT)}.`);
+    // The same update starts a new one, with the --post it was started with.
+    expect(e.hint).toContain(`The same update starts a new verify: rightnow update ${q(s.home)} --model ${q(model)} --post.`);
+    expect(e.next).toEqual([{ argv: ["rightnow", "update", s.home, "--model", model, "--post", "--json"], tool: "rightnow_update", arguments: { dir: s.home, model, post: true } }]);
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd21_a", previous: null });
+    expect(record()).toEqual({ ...first, by: undefined });
+    expect(record()!.by).toBeUndefined();
+
+    // Called again, it starts a new verify: an error that ended one never sticks.
+    const restarted = await updateKit(s.home, opts({ verify: true, post: true }), mcp, d);
+    expect(restarted.state).toBe("verifying");
+    expect(record()).toMatchObject({ by: "update", post: true });
+    expect(record()!.started_ms).toBeGreaterThan(first.started_ms);
+    await stood();
+
+    // Called again while one runs: still verifying, and no other verify starts.
+    const running = { pid: process.pid, start: processStart(process.pid), started_ms: Date.now(), limit_s: 600, post: true, kit_dir: kitB, by: "update" as const };
+    writeDetached(work, running);
+    expect(await updateKit(s.home, opts({ verify: true }), mcp, d)).toMatchObject({ state: "verifying", new_kit: { kit_id: "run_upd21_b" } });
+    expect(record()).toEqual(running);
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd21_a", previous: null });
+
+    // Its own read of the GPUs failed: that error, once, with the line that starts it anyway for the person's yes. That
+    // flag is never in next.
+    endWith(ended(), [{ ok: false, error: { code: "gpu_unread" } }]);
+    const unread = (await updateKit(s.home, opts({ verify: true }), mcp, d).catch((x) => x)) as CliError;
+    expect([unread.code, unread.exit]).toEqual(["gpu_unread", "machine"]);
+    expect(unread.hint).toContain(`If no engine serves on these GPUs, start it anyway: rightnow update ${q(s.home)} --model ${q(model)} --allow-unread-gpus`);
+    expect(unread.next).toEqual([{ argv: ["rightnow", "update", s.home, "--model", model, "--json"], tool: "rightnow_update", arguments: { dir: s.home, model } }]);
+    expect(unread.hint).not.toMatch(/[;–—`]/);
+
+    // It ended below our measure, a result it wrote: nothing switches, once. The next call measures again, and never
+    // takes that result.
+    endWith(ended(), [{ ok: true, data: { verdict: null, posted: false } }]);
+    writeFileSync(join(work, verifyOut), JSON.stringify({ ...kept, verdict: "below_our_measure" }));
+    expect(await refused(updateKit(s.home, opts({ verify: true }), mcp, d))).toEqual({ code: "update_not_verified", exit: "failed" });
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd21_a", previous: null });
+    expect(record()!.by).toBeUndefined();
+    older();
+    expect((await updateKit(s.home, opts({ verify: true }), mcp, d)).state).toBe("verifying");
+    expect(record()!.by).toBe("update");
+    await stood();
+    // A stand-in that ended without writing: the result kept from before it started is not its own.
+    expect((await refused(updateKit(s.home, opts({ verify: true }), mcp, d))).code).toBe("kit_step_stopped");
+
+    // It ended verified, started with --post, and its send failed: the switch says so, and next sends the kept numbers.
+    endWith(ended({ post: true }), [{ ok: false, error: { code: "network" } }]);
+    copyFileSync(join(kitB, "verify", "out.json"), join(work, verifyOut));
+    const done = await updateKit(s.home, opts({ verify: true }), mcp, d);
+    expect(done).toMatchObject({ state: "switched", current: { kit_id: "run_upd21_b" }, previous: { kit_id: "run_upd21_a" }, verify: { verdict: "verified", posted: false, post_failed: true }, warm: "no_warm_step" });
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd21_b", previous: "kit-run_upd21_a" });
+    expect(updateNext(done)).toEqual([{ argv: ["rightnow", "kit", "verify", kitB, "--last", "--post", "--json"], tool: "rightnow_kit_verify", arguments: { dir: kitB, last: true, post: true } }]);
+    const sent = updateText(done, true);
+    expect(sent).toContain(`Its numbers were not sent: sending them failed when its verify ended. Send them, without measuring again: rightnow kit verify ${q(kitB)} --last --post`);
+    expect(sent).not.toMatch(/[;–—`]/);
+    expect(api.verifies.has("run_upd21")).toBe(false);
+  }, 60_000);
+
+  test("a verify that ended verified and sent its numbers switches, and says they were sent", async () => {
+    const s = await served("run_upd22");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd22", "b");
+    await pullKit({ session, id: "run_upd22", dir: s.home, keys });
+    const kitB = join(s.home, "kit-run_upd22_b");
+    const work = ensureVerifyWork("run_upd22_b");
+    const gone = Bun.spawn(["bun", "-e", "0"]);
+    await gone.exited;
+    writeFileSync(join(work, DETACH_OUT), JSON.stringify({ ok: true, data: { verdict: "verified", posted: true } }) + "\n");
+    writeDetached(work, { pid: gone.pid, start: null, started_ms: Date.now() - 60_000, limit_s: 600, post: true, kit_dir: kitB, by: "update" });
+    copyFileSync(join(kitB, "verify", "out.json"), join(work, (await openKit(kitB, keys)).uk.verifyOut));
+    const done = await updateKit(s.home, opts({ verify: true }), mcp, { ...deps(), platform: "linux" });
+    expect(done).toMatchObject({ state: "switched", verify: { verdict: "verified", posted: true, server: "verified" } });
+    expect(done.verify!.post_failed).toBeUndefined();
+    expect(updateNext(done)).toEqual([]);
+    expect(updateText(done, true)).toContain("passed its verify on this machine and the numbers were sent");
   });
 });
 

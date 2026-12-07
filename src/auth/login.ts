@@ -3,7 +3,7 @@ import { SIGN_IN_HINT } from "../core/codes.ts";
 import { CliError, tellPerson } from "../core/errors.ts";
 import { signIn, SITE_ORIGIN } from "../core/human.ts";
 import { CLIENT_ID, REQUEST_SCOPE, SIGN_IN_AGAIN, toCredentials, type Env } from "./session.ts";
-import { store, type Credentials, type Pending } from "./store.ts";
+import { store, type Credentials, type DevicePending, type Pending } from "./store.ts";
 
 /**
  * Sign-in from a machine with no browser: the OAuth 2.0 Device Authorization Grant (RFC 8628). The CLI shows a short
@@ -60,15 +60,17 @@ export type SignInScope = typeof PLAIN_SCOPE | typeof REQUEST_SCOPE;
 const scopeOf = (p: Pending): SignInScope | null => (p.scope === undefined ? PLAIN_SCOPE : p.scope === PLAIN_SCOPE || p.scope === REQUEST_SCOPE ? p.scope : null);
 
 export interface Started {
-  pending: Pending;
+  pending: DevicePending;
   fresh: boolean;
 }
 
 /**
  * A saved code, checked again as a fresh answer is checked: the file may come from an older CLI (2.0.0 took any
- * rightnowai.co host) or from anyone who can write the config folder. Null when any member fails.
+ * rightnowai.co host) or from anyone who can write the config folder. Null when any member fails. A browser record is
+ * not a device code: null here (the login command reads it before it chooses a method).
  */
-function recheck(prior: Pending, base: string): Pending | null {
+function recheck(prior: Pending, base: string): DevicePending | null {
+  if ("method" in prior) return null;
   try {
     if (typeof prior.device_code !== "string" || !DEVICE_CODE.test(prior.device_code)) return null;
     if (typeof prior.user_code !== "string" || !USER_CODE.test(prior.user_code)) return null;
@@ -86,6 +88,7 @@ function recheck(prior: Pending, base: string): Pending | null {
       interval: prior.interval,
       expires_utc: prior.expires_utc,
       scope,
+      ...(prior.why === "device_flag" || prior.why === "no_browser" || prior.why === "fallback" ? { why: prior.why } : {}),
     };
   } catch {
     return null;
@@ -93,13 +96,16 @@ function recheck(prior: Pending, base: string): Pending | null {
 }
 
 /**
- * The code this machine already waits on for `base` and `scope`, while it has more than 15 s left: the next login
- * picks it up. A saved code that fails its checks (a page off RightNow's own site among them) is deleted, never shown.
- * A code for the other scope is left as it is, and a new sign-in replaces it.
+ * The device code this machine already waits on for `base` and `scope`, while it has more than 15 s left: the next
+ * login picks it up. A saved code that fails its checks (a page off RightNow's own site among them) is deleted, never
+ * shown. A code for the other scope is left as it is, and a new sign-in replaces it. A browser record is left as it
+ * is: the login command reads it first and waits on the browser sign-in instead.
  */
-export function pendingHere(base: string, env: Env, now = Date.now(), scope: SignInScope = PLAIN_SCOPE): Pending | null {
+export function pendingHere(base: string, env: Env, now = Date.now(), scope: SignInScope = PLAIN_SCOPE): DevicePending | null {
   const prior = store.readPending(env);
   if (typeof prior !== "object" || prior === null || prior.api !== base) return null;
+  // A browser sign-in's record is never this function's to clear: a keeper may be holding its page open right now.
+  if ("method" in prior) return null;
   const ok = recheck(prior, base);
   if (ok === null) {
     store.clearPending(env);
@@ -108,9 +114,21 @@ export function pendingHere(base: string, env: Env, now = Date.now(), scope: Sig
   return ok.scope === scope && Date.parse(ok.expires_utc) - now > 15_000 ? ok : null;
 }
 
-export async function start(base: string, env: Env, label: string | undefined, now = Date.now(), scope: SignInScope = PLAIN_SCOPE): Promise<Started> {
+/**
+ * The device code for this sign-in: the one this machine already waits on (pendingHere), else a new one. A code picked
+ * up by --device (the wait handed on for that very code) keeps the why it was made with, so its answer reads the same
+ * on every wait; any other call names its own.
+ */
+export async function start(base: string, env: Env, label: string | undefined, now = Date.now(), scope: SignInScope = PLAIN_SCOPE, why?: "device_flag" | "no_browser" | "fallback"): Promise<Started> {
   const prior = pendingHere(base, env, now, scope);
-  if (prior) return { pending: prior, fresh: false };
+  const kept = prior === null ? undefined : why === "device_flag" ? (prior.why ?? why) : (why ?? prior.why);
+  if (prior) {
+    const pending: DevicePending = { ...prior, ...(kept !== undefined ? { why: kept } : {}) };
+    // The record says why too, so the next wait on this code reads the same (a code an older CLI saved as no_browser,
+    // shown now because the browser could not start, is a fallback from here on).
+    if (kept !== prior.why) store.writePending(pending, env);
+    return { pending, fresh: false };
+  }
   if (label !== undefined && !LABEL.test(label)) throw new CliError("usage", "--label takes letters, numbers, spaces, dots, dashes and underscores, at most 64.", "usage");
   const r = await call<Record<string, unknown>>(base, {
     method: "POST",
@@ -139,6 +157,7 @@ export async function start(base: string, env: Env, label: string | undefined, n
     interval,
     expires_utc: new Date(now + a.expires_in * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
     scope,
+    ...(why !== undefined ? { why } : {}),
   };
   store.writePending(pending, env);
   return { pending, fresh: true };

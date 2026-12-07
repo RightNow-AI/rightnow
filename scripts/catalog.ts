@@ -17,7 +17,7 @@ import { toolName } from "../src/mcp.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_LIVE_FROM, PYPI_PACKAGE, npmChannel } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { compareVersions } from "./bump.ts";
-import { agentPromptTemplate, PLACEHOLDERS } from "./agent-prompt.ts";
+import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate, PLACEHOLDERS } from "./agent-prompt.ts";
 import { GUIDE, GUIDE_URL, START_PROMPT } from "../src/agent/text.ts";
 import { HUMAN_ACTIONS } from "../src/core/output.ts";
 import { binaryName, DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, TARGETS } from "./targets.ts";
@@ -94,13 +94,27 @@ const exit_codes = Object.entries(EXIT)
 /** Every error code the CLI prints, with its exit code, what it means and what an agent does next (src/core/codes.ts). */
 const errors: CatalogError[] = Object.entries(ERRORS).map(([code, e]) => ({ code, exit: EXIT[e.exit], meaning: e.meaning, next: e.next, retry_safe: retrySafe(code as ErrorCode) }));
 
+const EXIT_MEANINGS: Record<number, string> = {
+  [EXIT.ok]: "it worked.",
+  [EXIT.failed]: "it did not work, and the error says why.",
+  [EXIT.usage]: "the command, a flag or a value is wrong.",
+  [EXIT.refused]: "RightNow or the kit refused it, or a run ended with no gain.",
+  [EXIT.auth]: "sign in first, or the sign-in was turned down.",
+  [EXIT.not_found]: "not found, or not in your workspace.",
+  [EXIT.payment]: "a payment is needed, and only the person makes it.",
+  [EXIT.network]: "RightNow could not be reached, or a wait reached its time limit.",
+  [EXIT.machine]: "a step on this machine failed (a kit step, the GPU, the engine).",
+  [EXIT.stopped]: "stopped from outside with Ctrl-C while it followed or waited, never the run itself.",
+};
+
 const JSON_FLAG = [
   "--json prints exactly one JSON document on stdout: {ok, command, data, human, next} or {ok:false, command, error:{code, message, hint, exit, retry_safe, data}, human, next}.",
-  `human, when there is one, is a step only the person takes: action (${HUMAN_ACTIONS.join(", ")}), link (a page on https://www.rightnowai.co), code (a sign-in code, only for approve_terminal) and wait_command (the command the agent runs next to wait for it). Show the person the link and the code. Never take the step for them.`,
+  `human, when there is one, is a step only the person takes: action (${HUMAN_ACTIONS.join(", ")}), link (a page on https://www.rightnowai.co), code (a sign-in code, only for approve_terminal) and wait_command (the command the agent runs next to wait for it). Show the person the link and the code. Never take the step for them. A pay block's wait_command is always the one wait line, rightnow run RUN --wait --until done --json, and the wait in next beside it is the same line.`,
   "next, when there is one, lists the commands to run next: argv to run as it is, and tool and arguments for the MCP server. Read human first, then error, then next.",
   "error.code is one of the codes in errors. error.retry_safe is true when running the same command again, unchanged, can help with no step by the person. error.data is there only for some codes, such as retry_after_s for rate_limited.",
-  "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download (kit pull and update) and recording (trace record). stdout holds the result only.",
-  "The exit code is 0 when ok is true, with one exception: rightnow run --wait --until done exits by data.outcome, 0 for kit_ready or verified, 3 for no_gain, 1 for failed, 6 for payment and 7 for timeout, and ok stays true.",
+  "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download (kit pull and update), recording (trace record), and reconnecting and reconnected (logs --follow and run --watch, while RightNow is lost and once it answers again). stdout holds the result only.",
+  "The exit code is 0 when ok is true, with three exceptions: rightnow run --wait --until done exits by data.outcome, 0 for kit_ready or verified, 3 for no_gain, 1 for failed, 6 for payment, 7 for timeout and 130 for stopped, and ok stays true. rightnow deploy exits 3 when data.state is not_verified (the verify did not pass on this machine), and ok stays true. And run --watch, run --wait or logs --follow stopped with Ctrl-C (never the run) exits 130 (stopped) after its one document, with data.following false or data.stopped true, and a wait until done with data.outcome stopped.",
+  "In a coding agent's shell (AI_AGENT or CLAUDECODE=1 set) every command answers as if --json were given (the bare --version stays one text line, which the installers read). --human prints the text instead.",
 ].join(" ");
 
 // PyPI's rightnow-cli holds an older product's release, 1.0.0. pip, pipx and uv install the highest version, so a PyPI
@@ -155,6 +169,8 @@ export function buildCatalog() {
   return {
     ...base,
     agent_prompt: agentPromptTemplate(base),
+    agent_review_prompt: agentReviewPromptTemplate(base),
+    agent_continue_prompt: agentContinuePromptTemplate(base),
     agent_prompt_placeholders: PLACEHOLDERS,
     agent_start_prompt: START_PROMPT,
     agent_guide: GUIDE,
@@ -218,6 +234,13 @@ export function catalogMarkdown(catalog: Catalog): string {
     "",
     catalog.json_flag,
   ].join("\n");
+  const exits = [
+    "## Exit codes",
+    "",
+    "| code | name | what it means |",
+    "| --- | --- | --- |",
+    ...exit_codes.map(({ code, name }) => `| ${code} | \`${name}\` | ${EXIT_MEANINGS[code] ?? ""} |`),
+  ].join("\n");
   const codes = [
     "## Error codes",
     "",
@@ -243,7 +266,7 @@ export function catalogMarkdown(catalog: Catalog): string {
     catalog.agent_start_prompt.trimEnd(),
     "```",
   ].join("\n");
-  return [head, ...catalog.commands.map(section), codes, prompt, start].join("\n\n") + "\n";
+  return [head, exits, ...catalog.commands.map(section), codes, prompt, start].join("\n\n") + "\n";
 }
 
 if (import.meta.main) {

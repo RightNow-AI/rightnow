@@ -1,0 +1,140 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { toCredentials, type Session } from "../src/auth/session.ts";
+import { parse } from "../src/core/args.ts";
+import { CliError } from "../src/core/errors.ts";
+import { errorBody, type Io } from "../src/core/output.ts";
+import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
+import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
+import { checkKit } from "../src/kit/run.ts";
+import type { Report } from "../src/machine/doctor.ts";
+import { kitPullCommand } from "../src/remote.ts";
+import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
+
+// `rightnow deploy RUN` on a machine that cannot serve the kit, with the real kit pull (the test key only) and the real
+// kit check, against the local fake API. An agent runs the same line again while the deploy moves on, so a machine that
+// can never serve the kit must end the loop: exit 8, before anything is downloaded when the machine is not Linux.
+
+const keys = testKeys.keys;
+const io: Io = { out: () => {}, err: () => {}, json: true };
+const LINUX: StartSystem = { ...REAL_SYSTEM, platform: "linux", gpuPresent: () => true };
+const WINDOWS: StartSystem = { ...REAL_SYSTEM, platform: "win32" };
+const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
+const H100: Report = { ...B200, gpu: { vendor: "nvidia", name: "NVIDIA H100 80GB HBM3", count: 1, memory_gb: 80, driver: "580.65.06", runtime: "13.0" } };
+const OLD_ENGINE: Report = { ...B200, engine: { name: "vllm", version: "0.10.2" } };
+const WIN: Report = { ...B200, os: "win32", gpu: null, engine: null };
+
+let root = "";
+let api: Fake;
+let session: Session;
+
+beforeAll(async () => {
+  root = mkdtempSync(join(import.meta.dir, "../tmp-test-deploy-machine-"));
+  api = fakeApi();
+  const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(root, "config"), RIGHTNOW_KEYCHAIN: "off" };
+  await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+  api.approve();
+  const t = await (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: { "content-type": "application/json" } })).json();
+  session = { base: api.url, creds: toCredentials(api.url, t), env, fixed: false };
+});
+afterAll(() => {
+  api.stop();
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** deploy's steps as the CLI runs them: the kit pull command itself (its --gpu check included) and kit check, on `machine`. */
+function real(machine: Report, calls: string[]): DeploySteps {
+  const pull = kitPullCommand({ keys, session: async () => session });
+  const never = (name: string) => async () => {
+    calls.push(name);
+    throw new Error(`${name} must not run on a machine that cannot serve the kit`);
+  };
+  return {
+    pull: async (id, dir, io, gpu) => {
+      calls.push(gpu === undefined ? "pull" : `pull --gpu ${gpu}`);
+      return pull.run(parse(["kit", "pull", id, "--dir", dir, ...(gpu === undefined ? [] : ["--gpu", gpu])]), io);
+    },
+    check: async (dir, model) => {
+      calls.push("check");
+      return checkKit(dir, { model }, { keys, machine: () => machine, env: {} });
+    },
+    warm: never("warm"),
+    verifyLast: never("verifyLast"),
+    verifyStart: never("verifyStart"),
+    line: never("line"),
+  };
+}
+
+const refusal = async (p: Promise<unknown>): Promise<CliError> => {
+  const e = await p.catch((x) => x);
+  expect(e).toBeInstanceOf(CliError);
+  return e as CliError;
+};
+
+describe("rightnow deploy on a machine that cannot serve the kit", () => {
+  test("Windows: kit_os with exit 8 on every call, and nothing is downloaded", async () => {
+    api.kits.set("run_dmwin1", makeKit("run_dmwin1", stdFiles()));
+    const dir = join(root, "run_dmwin1");
+    const hits = api.archiveHits;
+    const asked = api.seen.length;
+    const calls: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const e = await refusal(deploy({ id: "run_dmwin1", dir, io }, real(WIN, calls), WINDOWS));
+      const doc = errorBody("deploy", e) as { ok: boolean; error: { code: string; exit: number; retry_safe: boolean; hint: string } };
+      expect([doc.ok, doc.error.code, doc.error.exit, doc.error.retry_safe]).toEqual([false, "kit_os", 8, false]);
+      expect(doc.error.hint).toContain("then run rightnow deploy run_dmwin1 --json.");
+    }
+    expect(calls).toEqual([]);
+    expect(api.archiveHits).toBe(hits);
+    expect(api.seen.length).toBe(asked);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("Linux with another GPU: the kit is pulled and checked once, then kit_does_not_fit with exit 8 on every call", async () => {
+    api.kits.set("run_dmh100", makeKit("run_dmh100", stdFiles()));
+    const dir = join(root, "run_dmh100");
+    const calls: string[] = [];
+    const first = await refusal(deploy({ id: "run_dmh100", dir, io }, real(H100, calls), LINUX));
+    expect([first.code, first.exit]).toEqual(["kit_does_not_fit", "machine"]);
+    expect(first.message).toBe("The kit was made for 1x NVIDIA B200 with vllm 0.11.0.");
+    expect(first.data).toMatchObject({ state: "does_not_fit", run: "run_dmh100", kit_dir: dir, fits: { gpu: "false", engine: "true" }, made_for: { gpu: "sm_100", engine: "0.11.0" } });
+    expect(first.data?.steps).toEqual([{ step: "pull", result: "done" }, { step: "check", result: "done" }]);
+    const again = await refusal(deploy({ id: "run_dmh100", dir, io }, real(H100, calls), LINUX));
+    expect([again.code, again.exit]).toEqual(["kit_does_not_fit", "machine"]);
+    expect(again.data?.steps).toEqual([{ step: "pull", result: "skipped" }, { step: "check", result: "done" }]);
+    expect(calls).toEqual(["pull", "check", "check"]);
+  });
+
+  test("--gpu for a GPU type the run made no kit for: the folder holding the other kit is pulled for it, and refused", async () => {
+    const dir = join(root, "run_dmh100");
+    const calls: string[] = [];
+    const e = await refusal(deploy({ id: "run_dmh100", dir, gpu: "h200", io }, real(H100, calls), LINUX));
+    expect([e.code, e.exit]).toEqual(["kit_not_offered", "refused"]);
+    expect(calls).toEqual(["pull --gpu h200"]);
+  });
+
+  test("a GPU mismatch hint names the machine with the kit's GPU, never --gpu: the pull serves the run's one kit whatever type --gpu names", async () => {
+    api.kits.set("run_dmgpu2", makeKit("run_dmgpu2", stdFiles()));
+    // The run lists a kit for this machine's GPU type too, as the detail of a one-job run does.
+    api.detailAnswers.set("run_dmgpu2", { kits: [{ gpu_kind: "b200", state: "ready" }, { gpu_kind: "h100", state: "ready" }] });
+    const dir = join(root, "run_dmgpu2");
+    const calls: string[] = [];
+    const first = await refusal(deploy({ id: "run_dmgpu2", dir, io }, real(H100, calls), LINUX));
+    expect(first.code).toBe("kit_does_not_fit");
+    expect(first.hint).toBe("Nothing was started. This machine's GPU is not the one the kit was made for, so running it again here changes nothing. Run rightnow deploy run_dmgpu2 --json on a Linux machine with 1x NVIDIA B200.");
+    // This machine's own type given anyway: the pull answers with the same kit, already here, and it ends the same way.
+    const typed = await refusal(deploy({ id: "run_dmgpu2", dir, gpu: "h100", io }, real(H100, calls), LINUX));
+    expect([typed.code, typed.hint]).toEqual(["kit_does_not_fit", first.hint]);
+    expect(typed.data?.steps).toEqual([{ step: "pull", result: "skipped" }, { step: "check", result: "done" }]);
+    expect(calls).toEqual(["pull", "check", "pull --gpu h100", "check"]);
+  });
+
+  test("Linux with another engine build: kit_does_not_fit, and the hint names the engine to install", async () => {
+    api.kits.set("run_dmeng1", makeKit("run_dmeng1", stdFiles()));
+    const dir = join(root, "run_dmeng1");
+    const e = await refusal(deploy({ id: "run_dmeng1", dir, io }, real(OLD_ENGINE, []), LINUX));
+    expect([e.code, e.exit]).toEqual(["kit_does_not_fit", "machine"]);
+    expect(e.hint).toStartWith("Nothing was started. This machine's engine is not the one the kit was made for. Install vllm 0.11.0 on this machine, then run the same line again: rightnow deploy run_dmeng1 --dir ");
+  });
+});

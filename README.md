@@ -39,7 +39,7 @@ lines the CLI prints name npm too.
 | `rightnow trace record --upstream http://127.0.0.1:8000 --out t.json` | A trace with measured arrivals: point the client at 127.0.0.1:8001 for a while; every request passes through unchanged, only arrival times and token counts are kept (adds about 0.2 ms to the first byte, 2 ms at 32 in flight) | No |
 | `rightnow trace check <t.json>` | Checks a trace against `contracts/rightnow-trace.v1.schema.json` | No |
 | `rightnow trace show <t.json>` | Everything the trace would send: its fields and its rows | No |
-| `rightnow login [--label NAME] [--new] [--wait S]` | Sign in with a code the workspace owner approves on rightnowai.co (RFC 8628). With `--json` or without a terminal it returns the code at once. Run `rightnow login --json --wait 90` to finish: it keeps the same code. Signed in already, it says so and asks for no code unless `--new`. A code `--new` started is picked up by the next `login` | The code request only |
+| `rightnow login [--label NAME] [--new] [--wait S]` | Sign in: on a computer with a browser, a RightNow page opens there and the workspace owner presses Allow (RFC 8252 with PKCE, RFC 9126). On a machine with no browser a code is shown for the owner to approve (RFC 8628). With `--json` or without a terminal it returns the sign-in at once. Run `rightnow login --json --wait 90` to finish: it keeps the same sign-in. Signed in already, it says so and starts nothing unless `--new`. `--device` always takes the code flow | The code request only |
 | `rightnow logout` | Ends the session on the server, then deletes the saved sign-in | The token to revoke |
 | `rightnow whoami` | The signed-in workspace | No body |
 | `rightnow runs`, `rightnow run <id>` | Your runs, and one run's order, state, result and kit | No body |
@@ -69,6 +69,7 @@ Every command takes `--json`, which prints exactly one JSON document on stdout. 
 | 6 | payment not cleared |
 | 7 | network, or RightNow did not take the call (error.code says which) |
 | 8 | machine not ready |
+| 130 | stopped (the person stopped a wait or a watch with Ctrl-C; the run itself keeps going) |
 
 **Where the sign-in is kept:**
 - The tokens go to the OS keychain (macOS Keychain, Windows Credential Manager, libsecret).

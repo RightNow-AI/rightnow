@@ -281,6 +281,11 @@ export interface Detached {
   limit_s: number | null;
   post: boolean;
   kit_dir: string | null;
+  /**
+   * "update": rightnow update started it over MCP (kit/update.ts), which takes only the result of a verify it started
+   * itself, and reads how it ended once. Absent for any other start.
+   */
+  by?: "update";
 }
 
 /** Most a record or the output file is read: a record is a few hundred bytes, the output its last 1 MB. */
@@ -328,6 +333,7 @@ export function readDetached(kitId: string, env: Env = process.env, owner: Owner
     limit_s: typeof r.limit_s === "number" && Number.isFinite(r.limit_s) ? r.limit_s : null,
     post: r.post === true,
     kit_dir: typeof r.kit_dir === "string" && r.kit_dir.length < 4096 ? r.kit_dir : null,
+    ...(r.by === "update" ? { by: "update" as const } : {}),
   };
 }
 
@@ -438,6 +444,13 @@ export function detachedEnd(kitId: string, env: Env = process.env, owner: Owner 
 
 /** The flag that starts warm or verify when the GPUs' use could not be read (allow_unread_gpus over MCP). */
 export const ALLOW_UNREAD_FLAG = "--allow-unread-gpus";
+
+/** gpu_unread's hint: the step `again` with the flag, as the person types it (an agent runs it only with their yes). */
+export function unreadHint(again: Next): string {
+  const argv = again.argv.at(-1) === "--json" ? again.argv.slice(0, -1) : again.argv;
+  const anyway = nextLine({ ...again, argv: [...argv, ALLOW_UNREAD_FLAG, "--json"] }, true);
+  return `Nothing was started. Check nvidia-smi (rocm-smi on AMD). If no engine serves on these GPUs, start it anyway: ${anyway}`;
+}
 
 /** A detached verify of another kit, or one the step itself did not start, is using the GPUs: refused. */
 function backgroundGuard(need: number): void {
@@ -566,10 +579,7 @@ export function gpuGuard(machine: Report, need: number, env: Env, again: Next, a
   const gpus = machine.gpus;
   if (!gpus) {
     if (allowUnread) return;
-    // The same step with the flag, as the person types it (an agent runs it only with their yes).
-    const argv = again.argv.at(-1) === "--json" ? again.argv.slice(0, -1) : again.argv;
-    const anyway = nextLine({ ...again, argv: [...argv, ALLOW_UNREAD_FLAG, "--json"] }, true);
-    throw new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine", `Nothing was started. Check nvidia-smi (rocm-smi on AMD). If no engine serves on these GPUs, start it anyway: ${anyway}`, { data: { needs: need } });
+    throw new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine", unreadHint(again), { data: { needs: need } });
   }
   const busy = gpus.filter((g) => g.busy).map((g) => g.index);
   if (busy.length === 0) return;
@@ -587,16 +597,25 @@ export function gpuGuard(machine: Report, need: number, env: Env, again: Next, a
 }
 
 /**
- * A kit's programs need a POSIX shell, python3 and the GPUs the kit was made for: Linux. Refused before the model folder
- * is read or anything runs, so an agent on another machine is sent to the machine with the GPUs at once.
+ * kit_os's way to the machine with the GPUs: install the CLI there, sign in there, then run `then` there. `lead` says
+ * what this call did here.
  */
-export function requireLinux(runId: string, platform: string = process.platform, message = "A kit's programs run on Linux, on the machine with the GPUs."): void {
+export function onLinuxHint(then: string, lead = "Nothing ran."): string {
+  return `${lead} On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run ${then}.`;
+}
+
+/**
+ * A kit's programs need a POSIX shell, python3 and the GPUs the kit was made for: Linux. Refused before the model folder
+ * is read or anything runs, so an agent on another machine is sent to the machine with the GPUs at once. `hint` is the
+ * step's own way there (deploy and update name their own line), else the kit pull line.
+ */
+export function requireLinux(runId: string, platform: string = process.platform, message = "A kit's programs run on Linux, on the machine with the GPUs.", hint?: string): void {
   if (platform === "linux") return;
   throw new CliError(
     "kit_os",
     message,
     "machine",
-    `Nothing ran. On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run rightnow kit pull ${runId} --dir <folder> --json. A kit folder already pulled can be copied there instead. Traces can still be made and sent from this machine.`,
+    hint ?? `${onLinuxHint(`rightnow kit pull ${runId} --dir <folder> --json`)} A kit folder already pulled can be copied there instead. Traces can still be made and sent from this machine.`,
   );
 }
 

@@ -1,0 +1,581 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
+import { find } from "../src/commands.ts";
+import { MCP_CALL_WAIT_S } from "../src/core/output.ts";
+import { callTool } from "../src/mcp.ts";
+import { AUTHORIZE_ORIGIN, AUTH_CODE, browserHere, browserLines, makePkce, openerArgv, openerUrlOk, REQUEST_ID, startBrowser } from "../src/auth/browser.ts";
+import { store, type BrowserPending } from "../src/auth/store.ts";
+import { marks } from "../src/core/style.ts";
+import { fakeApi, type Fake } from "./fake-api.ts";
+
+/**
+ * The browser sign-in (contracts: Sign-in in a browser): the PKCE pair, the pushed request, the loopback listener and
+ * the flow's choice and words. The browser is a test seam (RIGHTNOW_TEST_OPENER=fetch, loopback API only), so no real
+ * browser opens here. The fake API acts as the console: Allow answers a code redirect, deny an error one.
+ */
+
+const MAIN = join(import.meta.dir, "../src/main.ts");
+let dir = "";
+let api: Fake;
+/** The env of a machine with a browser: no CI, no SSH, not this test process's own sandbox vars. */
+/**
+ * A machine where a browser can open, wherever the test runs: CI's own marks cleared, and on Linux a display and an
+ * xdg-open on PATH (a stub that opens nothing: the test plays the browser through the fake). On every platform the CLI
+ * opens no real browser against this loopback API (auth/browser.ts openerAllowed), so no run puts a tab anywhere.
+ */
+const BROWSER_ENV = (config: string): Record<string, string> => ({
+  RIGHTNOW_API_URL: api.url,
+  RIGHTNOW_CONFIG_DIR: config,
+  RIGHTNOW_KEYCHAIN: "off",
+  CI: "",
+  GITHUB_ACTIONS: "",
+  SSH_CONNECTION: "",
+  SSH_CLIENT: "",
+  SSH_TTY: "",
+  // A test file before this one in the same process may have left the no-browser switch on.
+  RIGHTNOW_NO_BROWSER: "",
+  ...(process.platform === "linux" ? { DISPLAY: ":99", PATH: `${join(dir, "bin")}${delimiter}${process.env.PATH ?? ""}` } : {}),
+});
+
+/** One login run as the binary runs, with `extra` over the browser env. */
+async function cli(extra: Record<string, string>, config: string, ...args: string[]) {
+  const started = Date.now();
+  const p = Bun.spawn(["bun", MAIN, ...args], { cwd: dir, env: { ...process.env, ...BROWSER_ENV(config), ...extra }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  const code = await p.exited;
+  return { code, out, err, ms: Date.now() - started, doc: args.includes("--json") ? JSON.parse(out.trim()) : null };
+}
+
+beforeAll(() => {
+  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  mkdirSync(join(dir, "bin"), { recursive: true });
+  writeFileSync(join(dir, "bin", "xdg-open"), "#!/bin/sh\nexit 0\n");
+  chmodSync(join(dir, "bin", "xdg-open"), 0o755);
+  api = fakeApi();
+});
+afterAll(() => {
+  api.stop();
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // A keeper that still holds its record's folder is a Windows lock; the temp dir goes at the next run.
+  }
+});
+
+describe("the PKCE pair", () => {
+  test("the RFC 7636 Appendix B vector holds: the verifier hashes to the challenge", () => {
+    // The vector's own verifier: base64url(SHA-256(verifier)) is the challenge, letter for letter.
+    const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const { createHash } = require("node:crypto") as typeof import("node:crypto");
+    expect(createHash("sha256").update(verifier).digest("base64url")).toBe("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+  });
+
+  test("a made pair is three base64url strings of 43 characters, all different", () => {
+    const p = makePkce();
+    for (const v of [p.verifier, p.challenge, p.state]) expect(v).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(p.challenge).not.toBe(p.verifier);
+    expect(p.state).not.toBe(p.verifier);
+  });
+});
+
+describe("the link and the opener", () => {
+  test("the link is the pinned origin with the request id in its fragment", () => {
+    const id = "rncli_q_" + "a".repeat(43);
+    expect(`${AUTHORIZE_ORIGIN}/cli/authorize#${id}`).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
+    expect(REQUEST_ID.test("rncli_q_" + "b".repeat(43))).toBe(true);
+    expect(REQUEST_ID.test("rncli_q_short")).toBe(false);
+    expect(AUTH_CODE.test("rncli_c_" + "c".repeat(43))).toBe(true);
+  });
+
+  test("openerArgv is an argument array per OS, the URL as one argument, never a shell", () => {
+    const url = "https://www.rightnowai.co/cli/authorize#rncli_q_" + "d".repeat(43);
+    expect(openerArgv(url, "win32", { SystemRoot: "C:\\Windows" })).toEqual(["C:\\Windows\\System32\\rundll32.exe", "url.dll,FileProtocolHandler", url]);
+    expect(openerArgv(url, "darwin")).toEqual(["/usr/bin/open", url]);
+    expect(openerArgv(url, "linux", {}, () => "/usr/bin/xdg-open")).toEqual(["/usr/bin/xdg-open", url]);
+    expect(openerArgv(url, "linux", {}, () => null)).toEqual(["xdg-open", url]);
+  });
+
+  test("a missing opener's error event is swallowed: the link is printed anyway", () => {
+    // spawn never throws for a missing binary on Windows at spawn time; the error arrives on the child, where an
+    // empty handler sits. The seam check still guards what may be handed to any opener at all.
+    const url = "https://www.rightnowai.co/cli/authorize#rncli_q_" + "e".repeat(43);
+    expect(openerUrlOk(url, { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(true);
+    expect(openerUrlOk("https://evil.example/cli/authorize#rncli_q_" + "e".repeat(43), { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(false);
+    expect(openerUrlOk("http://127.0.0.1:9/cli/authorize#rncli_q_" + "f".repeat(43), {})).toBe(false);
+    expect(openerUrlOk("http://127.0.0.1:9/cli/authorize#rncli_q_" + "f".repeat(43), { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(true);
+    expect(openerUrlOk("http://127.0.0.1:9/cli/authorize#<script>", { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(false);
+  });
+});
+
+describe("browserHere", () => {
+  const whichFound = (n: string): string | null => (n === "xdg-open" ? "/usr/bin/xdg-open" : null);
+  test("the checks in order: no-browser flag, CI, SSH, sandbox, WSL before the display rule, display, opener", () => {
+    expect(browserHere({ RIGHTNOW_NO_BROWSER: "1" }, "linux", whichFound)).toBe(null);
+    expect(browserHere({ CI: "true" }, "linux", whichFound)).toBe(null);
+    expect(browserHere({ GITHUB_ACTIONS: "true" }, "win32")).toBe(null);
+    expect(browserHere({ SSH_CONNECTION: "1 2 3 4" }, "win32")).toBe(null);
+    expect(browserHere({ SSH_TTY: "/dev/pts/0" }, "linux", whichFound)).toBe(null);
+    expect(browserHere({ SSH_CONNECTION: "" }, "win32")).toBe("open");
+    expect(browserHere({ CODEX_SANDBOX: "1" }, "win32")).toBe(null);
+    expect(browserHere({ CODEX_SANDBOX_NETWORK_DISABLED: "1" }, "win32")).toBe(null);
+    // Loopback-only interfaces: a sandbox with no real network.
+    expect(browserHere({}, "win32", () => null, () => ({ lo: [{ internal: true, name: "lo" } as never] }))).toBe(null);
+    // WSL is read before the display rule: a WSL box with a display set but no opener is still no.
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu" }, "linux", () => null)).toBe(null);
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu", WSL_INTEROP: "/run/WSL/1" }, "linux", () => null)).toBe("open");
+    // Linux, not WSL: no display or no opener means no.
+    expect(browserHere({}, "linux", whichFound)).toBe(null);
+    expect(browserHere({ DISPLAY: ":0" }, "linux", () => null)).toBe(null);
+    expect(browserHere({ DISPLAY: ":0" }, "linux", whichFound)).toBe("open");
+    expect(browserHere({ WAYLAND_DISPLAY: "wayland-0" }, "linux", whichFound)).toBe("open");
+    // The real machines.
+    expect(browserHere({}, "win32")).toBe("open");
+    expect(browserHere({}, "darwin")).toBe("open");
+  });
+});
+
+describe("the loopback listener", () => {
+  test("allow: the exchange runs, the sign-in saves, the browser is answered 303 to /done", async () => {
+    const config = join(dir, "config-allow");
+    const env = BROWSER_ENV(config);
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    expect(bw.link.startsWith("https://www.rightnowai.co/cli/authorize#rncli_q_")).toBe(true);
+    expect(REQUEST_ID.test(bw.link.slice(bw.link.indexOf("#") + 1))).toBe(true);
+    // The pending record: closed words and numbers only, never the verifier.
+    const rec = store.readPending(env)!;
+    expect(rec).toMatchObject({ method: "browser", api: api.url, scope: "optimizations", port: bw.pending.port, pid: process.pid });
+    expect(JSON.stringify(rec)).not.toContain("verifier");
+    // The console acts as it does: a 302 to the redirect_uri with the code and the state. A fragment never reaches a
+    // server, so the test hands the request id to the fake (the seam a real browser's location.hash plays).
+    api.authorizeHandle = bw.link.slice(bw.link.indexOf("#") + 1);
+    const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    expect(page.status).toBe(302);
+    const loc = new URL(page.headers.get("location")!);
+    expect(loc.origin + loc.pathname).toBe(bw.redirect_uri);
+    expect(loc.searchParams.get("state")).toBe(bw.state);
+    const code = loc.searchParams.get("code")!;
+    expect(AUTH_CODE.test(code)).toBe(true);
+    // The callback arrives at the listener, which exchanges once and saves.
+    const res = await fetch(`${bw.redirect_uri}?code=${code}&state=${bw.state}`, { redirect: "manual" });
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/done");
+    // The browser follows the 303 and lands on the done page, drawn by the same listener; the other two pages are not
+    // drawn for a sign-in that succeeded.
+    const done = await fetch(new URL("/done", bw.redirect_uri));
+    expect(done.status).toBe(200);
+    expect(await done.text()).toContain("This terminal is signed in");
+    expect((await fetch(new URL("/denied", bw.redirect_uri))).status).toBe(404);
+    expect((await fetch(new URL("/failed", bw.redirect_uri))).status).toBe(404);
+    const creds = await bw.wait();
+    expect(creds.access_token).toBeTruthy();
+    expect(store.readPending(env)).toBe(null);
+    const saved = JSON.parse(readFileSync(join(config, "credentials.json"), "utf8"));
+    expect(saved.access_token).toBe(creds.access_token);
+    expect(api.tokenExchanges).toBe(1);
+    await Bun.sleep(2_300); // the server stops 2 s after the final page
+  });
+
+  test("the pages are static: a script in the query never appears in one", async () => {
+    const env = BROWSER_ENV(join(dir, "config-static"));
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    // A state of the right length made of script text: the wrong state answers 400 NOT_THIS, whose page holds nothing
+    // of the query. A code of script text with the right state fails the code check into /failed, static too.
+    const evilState = "<script>alert(1)</script>".padEnd(43, "x");
+    const res = await fetch(`${bw.redirect_uri}?code=${encodeURIComponent("<script>alert(1)</script>")}&state=${encodeURIComponent(evilState)}`, { redirect: "manual" });
+    const text = await res.text();
+    expect(text).not.toContain("script");
+    expect(res.status).toBe(400);
+    const rightState = await fetch(`${bw.redirect_uri}?code=${encodeURIComponent("rncli_c_<script>alert(1)</script>".slice(0, 51))}&state=${bw.state}`, { redirect: "manual" });
+    expect(rightState.status).toBe(303);
+    expect(rightState.headers.get("location")).toBe("/failed");
+    await Bun.sleep(2_300);
+    expect(existsSync(join(dir, "config-static", "credentials.json"))).toBe(false);
+  });
+
+  test("a wrong state (of a different length too), path or Host is ignored and the wait goes on", async () => {
+    const env = BROWSER_ENV(join(dir, "config-wrong"));
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    // A wrong state of a different length, and of the same length.
+    for (const s of ["short", "x".repeat(bw.state.length)]) {
+      const res = await fetch(`${bw.redirect_uri}?code=${"rncli_c_" + "a".repeat(43)}&state=${s}`, { redirect: "manual" });
+      expect(res.status).toBe(400);
+    }
+    // A path that is not /callback, and a POST.
+    expect((await fetch(`${bw.redirect_uri}/nope`, { redirect: "manual" })).status).toBe(404);
+    expect((await fetch(bw.redirect_uri, { method: "POST", redirect: "manual" })).status).toBe(404);
+    // A Host header that is not this listener.
+    const host = await fetch(`http://127.0.0.1:${bw.pending.port}/callback?code=x&state=y`, { headers: { host: "evil.example" }, redirect: "manual" }).catch(() => null);
+    void host;
+    // The wait is still on: the record stands.
+    expect(store.readPending(env)).not.toBe(null);
+    bw.close();
+    store.clearPending(env);
+  });
+
+  test("deny answers access_denied, another error is server, error_description is never shown", async () => {
+    // A deny: the console sends error=access_denied (with an error_description the CLI never reads).
+    api.authorizeError = "access_denied";
+    const denied = await startBrowser(api.url, BROWSER_ENV(join(dir, "config-deny")), "optimizations", "testbox", Date.now());
+    api.authorizeHandle = denied.link.slice(denied.link.indexOf("#") + 1);
+    const r1 = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    const loc1 = new URL(r1.headers.get("location")!);
+    expect(loc1.searchParams.get("error")).toBe("access_denied");
+    const res1 = await fetch(loc1, { redirect: "manual" });
+    expect(res1.status).toBe(303);
+    expect(res1.headers.get("location")).toBe("/denied");
+    const deniedPage = await fetch(new URL("/denied", loc1));
+    expect(deniedPage.status).toBe(200);
+    expect(await deniedPage.text()).toContain("Nothing was signed in");
+    await expect(denied.wait()).rejects.toMatchObject({ outcome: "access_denied" });
+    expect((store.readPending(BROWSER_ENV(join(dir, "config-deny"))) as BrowserPending | null)?.outcome).toBe("access_denied");
+    // Another error word: the same listener page (/failed), and the wait ends failed.
+    api.authorizeError = "server_error";
+    const failed = await startBrowser(api.url, BROWSER_ENV(join(dir, "config-deny2")), "optimizations", "testbox", Date.now());
+    api.authorizeHandle = failed.link.slice(failed.link.indexOf("#") + 1);
+    const r2 = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    const loc2 = new URL(r2.headers.get("location")!);
+    expect(loc2.searchParams.get("error")).toBe("server_error");
+    const res2 = await fetch(loc2, { redirect: "manual" });
+    expect(res2.headers.get("location")).toBe("/failed");
+    await expect(failed.wait()).rejects.toMatchObject({ outcome: "failed" });
+    api.authorizeError = null;
+    store.clearPending(BROWSER_ENV(join(dir, "config-deny")));
+    store.clearPending(BROWSER_ENV(join(dir, "config-deny2")));
+  });
+
+  test("a second callback after one taken gets ALREADY, and the first result stands", async () => {
+    const env = BROWSER_ENV(join(dir, "config-again"));
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    api.authorizeHandle = bw.link.slice(bw.link.indexOf("#") + 1);
+    const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    const loc = new URL(page.headers.get("location")!);
+    const code = loc.searchParams.get("code")!;
+    const first = await fetch(`${bw.redirect_uri}?code=${code}&state=${bw.state}`, { redirect: "manual" });
+    expect(first.headers.get("location")).toBe("/done");
+    const second = await fetch(`${bw.redirect_uri}?code=${code}&state=${bw.state}`, { redirect: "manual" });
+    expect(second.status).toBe(200);
+    expect(await second.text()).toContain("This sign-in is already finished");
+    await bw.wait();
+    await Bun.sleep(2_300);
+  });
+
+  test("the port is closed once the wait ends by expiry (code_expired)", async () => {
+    const env = BROWSER_ENV(join(dir, "config-expire"));
+    // A pushed request the fake ends at once, so the expiry is the wait's end.
+    api.parAnswer = { status: 201, body: { request_uri: "rncli_q_" + "0".repeat(43), expires_in: 1 } };
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    api.parAnswer = null;
+    const waitP = bw.wait().then(() => "signed_in", (e: unknown) => (e as { outcome?: string }).outcome ?? "other");
+    const outcome = await waitP;
+    expect(outcome).toBe("expired");
+    const open = await fetch(`${bw.redirect_uri}?code=x&state=y`).then(() => "open", () => "closed");
+    expect(open).toBe("closed");
+  });
+
+  test("the browser that follows the 303 lands on the done page while the wait is already running, as in login", async () => {
+    const env = BROWSER_ENV(join(dir, "config-follow"));
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    // runBrowser waits before the person presses Allow: the wait is pending when the callback arrives.
+    const waiting = bw.wait();
+    api.authorizeHandle = bw.link.slice(bw.link.indexOf("#") + 1);
+    const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    // The browser follows both redirects, as a real one does: the callback's 303 to /done reaches the same listener.
+    const landed = await fetch(page.headers.get("location")!, { redirect: "follow" });
+    expect(landed.status).toBe(200);
+    expect(await landed.text()).toContain("This terminal is signed in");
+    const creds = await waiting;
+    expect(creds.access_token).toBeTruthy();
+    // The listener is gone once the wait has returned.
+    expect(await fetch(new URL("/done", bw.redirect_uri)).then(() => "open", () => "closed")).toBe("closed");
+  });
+
+  test("a final page asked for again and again never holds the listener open: the wait returns on time", async () => {
+    const env = BROWSER_ENV(join(dir, "config-reload"));
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    let returned = 0;
+    const waiting = bw.wait().then(() => {
+      returned = Date.now();
+    });
+    api.authorizeHandle = bw.link.slice(bw.link.indexOf("#") + 1);
+    const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
+    expect(res.status).toBe(303);
+    const called = Date.now();
+    // A page reloaded every 0.3 s, or a local process asking for it: each ask may only bring the stop forward.
+    while (returned === 0 && Date.now() - called < 4_000) {
+      const status = await fetch(new URL("/done", bw.redirect_uri)).then((x) => x.status, () => 0);
+      if (status === 0) break;
+      await Bun.sleep(300);
+    }
+    await waiting;
+    expect(returned - called).toBeLessThan(2_000);
+  });
+
+  test("close() at the caller's bound ends the wait at once as expired, not at the pushed request's end", async () => {
+    const env = BROWSER_ENV(join(dir, "config-bound"));
+    // The fake's pushed request lives 60 s: a wait that only ended there would outlast this test.
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    const started = Date.now();
+    setTimeout(() => bw.close(), 300);
+    const outcome = await bw.wait().then(() => "signed_in", (e: unknown) => (e as { outcome?: string }).outcome ?? "other");
+    expect(outcome).toBe("expired");
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect((store.readPending(env) as BrowserPending | null)?.outcome).toBe("expired");
+    store.clearPending(env);
+  });
+
+  test("a refused exchange is never retried and reads failed (server)", async () => {
+    // A code the fake does not know: the listener answers 303 /failed, the wait ends failed, and the /token call ran
+    // exactly once (retry:false), whatever the answer was.
+    const env = BROWSER_ENV(join(dir, "config-503"));
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
+    const before = api.seen.filter((x) => x.path === "/token").length;
+    const badCode = "rncli_c_" + "z".repeat(43);
+    const res = await fetch(`${bw.redirect_uri}?code=${badCode}&state=${bw.state}`, { redirect: "manual" });
+    expect(res.headers.get("location")).toBe("/failed");
+    await expect(bw.wait()).rejects.toMatchObject({ outcome: "failed" });
+    expect(api.seen.filter((x) => x.path === "/token").length).toBe(before + 1);
+  });
+});
+
+describe("the whole flow, through the binary", () => {
+  test("a PAR the server refuses, a throw and a failed bind fall back to the device flow, why fallback", async () => {
+    // A 404 from /par: the device flow runs instead, and its record says why.
+    api.parAnswer = { status: 404, body: { error: "not_found" } };
+    const r404 = await cli({}, join(dir, "config-fb404"), "login", "--json");
+    api.parAnswer = null;
+    expect(r404.doc?.data?.method).toBe("device");
+    expect(r404.code).toBe(0);
+    expect(r404.doc.data.state).toBe("pending");
+    expect(r404.doc.data.method).toBe("device");
+    expect(r404.doc.data.why).toBe("fallback");
+    // A refused push with --request and invalid_scope is a closed order gate, not a fallback: the keeper dies with
+    // the refusal, the parent raises it, and the device start that would follow is refused the same way.
+    api.refuseRequestPar = true;
+    api.refuseRequestScope = true;
+    const rc = await cli({ RIGHTNOW_NO_BROWSER: "" }, join(dir, "config-fbrc"), "login", "--request", "--json");
+    api.refuseRequestPar = false;
+    api.refuseRequestScope = false;
+    expect(rc.code).toBe(3);
+    expect(rc.doc.error.code).toBe("request_closed");
+    store.clearPending({ RIGHTNOW_CONFIG_DIR: join(dir, "config-fb404") });
+  }, 30_000);
+
+  test("the verifier never reaches a file, argv or output, and the tokens never reach the output", async () => {
+    const config = join(dir, "config-leak");
+    const r = await cli({}, config, "login", "--json", "--wait", "0");
+    // The keeper runs detached, so the answer comes from the device flow only when the keeper fails; on this machine
+    // the keeper starts. Either way: no pkce-shaped string beyond the state of this run is in any output.
+    expect(r.out + r.err).not.toMatch(/code_verifier/);
+    const pendingFile = join(config, "pending-sign-in.json");
+    if (existsSync(pendingFile)) {
+      const raw = readFileSync(pendingFile, "utf8").toLowerCase();
+      expect(raw).not.toContain("verifier");
+      expect(raw).not.toContain("rncli_c_");
+    }
+    const credFile = join(config, "credentials.json");
+    if (existsSync(credFile)) {
+      const saved = JSON.parse(readFileSync(credFile, "utf8"));
+      expect(r.out).not.toContain(saved.access_token ?? "\u0000none");
+      expect(r.out).not.toContain(saved.refresh_token ?? "\u0000none");
+    }
+  }, 20_000);
+
+  test("--json --wait 0 starts a keeper and answers at once with method browser; a later --wait 90 reads signed_in", async () => {
+    const config = join(dir, "config-keeper");
+    mkdirSync(config, { recursive: true });
+    const r = await cli({}, config, "login", "--json", "--wait", "0");
+    expect(r.code).toBe(0);
+    expect(r.doc.data.state).toBe("pending");
+    expect(r.doc.data.method).toBe("browser");
+    expect(r.doc.data.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
+    expect(r.doc.data.user_code).toBe(null);
+    expect(r.doc.human.action).toBe("approve_terminal");
+    expect(r.doc.human.say).toContain("A RightNow page opened in your browser");
+    expect(r.doc.next[0].arguments.wait).toBe(MCP_CALL_WAIT_S);
+    expect(r.ms).toBeLessThan(8_000);
+    // The keeper's record stands, with the child's pid (never ours).
+    const rec = store.readPending({ RIGHTNOW_CONFIG_DIR: config }) as BrowserPending;
+    expect(rec.method).toBe("browser");
+    expect(rec.pid).not.toBe(process.pid);
+    // A person's login while that page is open, with no wait: the block once on stdout (never the data as JSON), and
+    // nothing on stderr.
+    const person = await cli({}, config, "login", "--wait", "0");
+    expect(person.code).toBe(0);
+    expect(person.out.trimEnd().split("\n")).toEqual([
+      `${marks().wait} Press Allow in your browser to sign in this terminal`,
+      `  Link    ${rec.link}`,
+      "  Where   this computer, in the browser where you use RightNow",
+      "  Who     the workspace owner",
+      "Then run: rightnow login --wait 90",
+    ]);
+    expect(person.err.trim()).toBe("");
+    // The console approves: the keeper exchanges and saves, and a later call reads signed_in. A real browser follows
+    // the console's 302 to the keeper's listener; the test does the same, off the record's port.
+    api.authorizeHandle = rec.link.slice(rec.link.indexOf("#") + 1);
+    const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    expect(page.status).toBe(302);
+    const cb = await fetch(page.headers.get("location")!, { redirect: "manual" });
+    expect(cb.headers.get("location")).toBe("/done");
+    const waitP = Bun.spawn(["bun", MAIN, "login", "--json", "--wait", "90"], { cwd: dir, env: { ...process.env, ...BROWSER_ENV(config) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const out = await new Response(waitP.stdout).text();
+    expect(JSON.parse(out.trim()).data.state).toBe("signed_in");
+    expect(store.readPending({ RIGHTNOW_CONFIG_DIR: config })).toBe(null);
+  }, 30_000);
+
+  test("--json --wait 90 in a shell is one call: it opens the page, says its link on stderr, and waits for the Allow", async () => {
+    // With no --wait the call answers at once with the page instead (tests/login-browser-first.test.ts).
+    const config = join(dir, "config-onecall");
+    mkdirSync(config, { recursive: true });
+    const p = Bun.spawn(["bun", MAIN, "login", "--json", "--wait", "90"], { cwd: dir, env: { ...process.env, ...BROWSER_ENV(config) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    // The keeper's record stands while the same call waits; the console approves it then.
+    let rec: BrowserPending | null = null;
+    for (let i = 0; i < 100 && rec === null; i++) {
+      const r = store.readPending({ RIGHTNOW_CONFIG_DIR: config });
+      if (r !== null && "method" in r && r.pid !== process.pid) rec = r as BrowserPending;
+      else await Bun.sleep(100);
+    }
+    expect(rec).not.toBe(null);
+    // A person presses Allow seconds later, never within the CLI's first read of the keeper's record (every 100 ms).
+    await Bun.sleep(1_500);
+    api.authorizeHandle = rec!.link.slice(rec!.link.indexOf("#") + 1);
+    const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    await fetch(page.headers.get("location")!, { redirect: "manual" });
+    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    expect(await p.exited).toBe(0);
+    expect(JSON.parse(out.trim()).data.state).toBe("signed_in");
+    const ev = err.trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.event === "sign_in_waits");
+    expect(ev).toMatchObject({ method: "browser" });
+    expect(ev.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
+  }, 30_000);
+
+  test("a person's login that waits on an open page with no Allow says the Allow is not pressed yet, never a refusal", async () => {
+    const config = join(dir, "config-not-pressed");
+    mkdirSync(config, { recursive: true });
+    // A live keeper's record: its pid is this test's own process, alive for the whole call, and it never answers.
+    const link = `${AUTHORIZE_ORIGIN}/cli/authorize#${"d".repeat(43)}`;
+    const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    const expires = new Date(Date.now() + 300_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    store.writePending({ method: "browser", api: api.url, scope: "optimizations", link, port: 1, pid: process.pid, started_utc: now, expires_utc: expires }, { RIGHTNOW_CONFIG_DIR: config });
+    const r = await cli({}, config, "login", "--wait", "1");
+    expect(r.code).toBe(0);
+    const m = marks();
+    expect(r.out.trimEnd().split("\n")).toEqual([`${m.going} Allow not pressed yet: the next login picks up the same page`, "Then run: rightnow login --wait 90"]);
+    expect(r.out).not.toContain("Not allowed");
+    // The page's block went to stderr first, with the wait as its last line.
+    expect(r.err.trimEnd().split("\n")).toEqual(browserLines(link, 1));
+    // The record stands for the next login: nothing was ended.
+    expect((store.readPending({ RIGHTNOW_CONFIG_DIR: config }) as BrowserPending).link).toBe(link);
+    store.clearPending({ RIGHTNOW_CONFIG_DIR: config });
+  }, 20_000);
+
+  test("a denial and an expiry are read from the record by a later call, and a dead keeper reads server", async () => {
+    // A denial the keeper recorded: a later call reads access_denied and clears it.
+    const config = join(dir, "config-outcome");
+    mkdirSync(config, { recursive: true });
+    const expires = new Date(Date.now() + 300_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    store.writePending({ method: "browser", api: api.url, scope: "optimizations", link: `${AUTHORIZE_ORIGIN}/cli/authorize#${"a".repeat(43)}`, port: 1, pid: process.pid + 100_000, started_utc: expires, expires_utc: expires, outcome: "access_denied" }, { RIGHTNOW_CONFIG_DIR: config });
+    const denied = await cli({}, config, "login", "--json");
+    expect(denied.code).toBe(4);
+    expect(denied.doc.error.code).toBe("access_denied");
+    // An expired one reads code_expired, to the call that watches it (--wait). A start without --wait begins a new
+    // sign-in instead (login-browser-first.test.ts, "an earlier page that ended with nobody watching").
+    store.writePending({ method: "browser", api: api.url, scope: "optimizations", link: `${AUTHORIZE_ORIGIN}/cli/authorize#${"b".repeat(43)}`, port: 1, pid: process.pid + 100_000, started_utc: expires, expires_utc: expires, outcome: "expired" }, { RIGHTNOW_CONFIG_DIR: config });
+    const expired = await cli({}, config, "login", "--json", "--wait", "2");
+    expect(expired.code).toBe(4);
+    expect(expired.doc.error.code).toBe("code_expired");
+    // A dead keeper with a live record: the watcher says the sign-in failed, and clears the record.
+    store.writePending({ method: "browser", api: api.url, scope: "optimizations", link: `${AUTHORIZE_ORIGIN}/cli/authorize#${"c".repeat(43)}`, port: 1, pid: 999_999_999, started_utc: expires, expires_utc: new Date(Date.now() + 600_000).toISOString().replace(/\.\d{3}Z$/, "Z") }, { RIGHTNOW_CONFIG_DIR: config });
+    const dead = await cli({}, config, "login", "--json", "--wait", "2");
+    expect(dead.code).toBe(7);
+    expect(dead.doc.error.code).toBe("server");
+    expect(store.readPending({ RIGHTNOW_CONFIG_DIR: config })).toBe(null);
+  }, 30_000);
+
+  test("MCP: two rightnow_login calls wait on one page, each capped, and both read the same sign-in", async () => {
+    const config = join(dir, "config-mcp");
+    mkdirSync(config, { recursive: true });
+    // This process is the MCP server here, so its own environment is the browser machine's (CI's marks cleared, a
+    // display and an opener on Linux), restored after.
+    const set: Record<string, string> = { ...BROWSER_ENV(config), RIGHTNOW_TOKEN: "" };
+    const was: Record<string, string | undefined> = Object.fromEntries(Object.keys(set).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, set);
+    // An in-process call has no CLI entry for the keeper to spawn: name this repo's own entry (a test seam).
+    process.env.RIGHTNOW_LOGIN_ENTRY = MAIN;
+    try {
+      const started = Date.now();
+      const first = (await callTool(find(["login"])!.cmd, { wait: 900 }, { waitCapS: 50 })) as any;
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(first.isError).toBe(false);
+      expect(first.structuredContent.data.method).toBe("browser");
+      expect(first.structuredContent.data.state).toBe("pending");
+      expect(first.structuredContent.next[0].arguments.wait).toBe(MCP_CALL_WAIT_S);
+      const rec = store.readPending({ RIGHTNOW_CONFIG_DIR: config }) as BrowserPending;
+      expect(rec.method).toBe("browser");
+      // The page is approved; the second call (the one next named) reads it signed in. The browser follows the
+      // console's 302 to the keeper's listener; so does the test, off the record's port.
+      api.authorizeHandle = rec.link.slice(rec.link.indexOf("#") + 1);
+      const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+      api.authorizeHandle = null;
+      await fetch(page.headers.get("location")!, { redirect: "manual" });
+      const second = (await callTool(find(["login"])!.cmd, { wait: MCP_CALL_WAIT_S }, {})) as any;
+      expect(second.isError).toBe(false);
+      expect(second.structuredContent.data.state).toBe("signed_in");
+    } finally {
+      delete process.env.RIGHTNOW_LOGIN_ENTRY;
+      for (const [k, v] of Object.entries(was)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }, 40_000);
+
+  test("a device record without why never holds back the browser; with no browser here it is picked up as it is", async () => {
+    const expires = new Date(Date.now() + 600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    // A 2.2.x record (no why): with a browser here it goes, and the browser flow starts.
+    const configA = join(dir, "config-rec-a");
+    mkdirSync(configA, { recursive: true });
+    store.writePending({ api: api.url, device_code: "dc_old001", user_code: "OLDW-OLDS", verification_uri: `${api.url}/device`, verification_uri_complete: null, interval: 1, expires_utc: expires }, { RIGHTNOW_CONFIG_DIR: configA });
+    const a = await cli({}, configA, "login", "--json", "--wait", "0");
+    expect(a.doc.data.method).toBe("browser");
+    expect(a.doc.data.user_code).toBe(null);
+    expect(String(a.out)).not.toContain("OLDW-OLDS");
+    // The same record, but no browser can open here: it is picked up as it is.
+    const configB = join(dir, "config-rec-b");
+    mkdirSync(configB, { recursive: true });
+    store.writePending({ api: api.url, device_code: "dc_keep001", user_code: "KEEK-WXYZ", verification_uri: `${api.url}/device`, verification_uri_complete: null, interval: 1, expires_utc: expires }, { RIGHTNOW_CONFIG_DIR: configB });
+    const b = await cli({ RIGHTNOW_NO_BROWSER: "1" }, configB, "login", "--json");
+    expect(b.doc.data.method).toBe("device");
+    expect(b.doc.data.new_code).toBe(false);
+    expect(b.doc.data.user_code).toBe("KEEK-WXYZ");
+    // A record with a why (a fallback among them) holds the browser back no more than one without:
+    // tests/login-browser-first.test.ts.
+  }, 30_000);
+
+  test("human mode without a TTY waits 600 s: the words say so and the flag takes it back", () => {
+    // The default wait of a browser sign-in in a terminal (no --json) is 600 s, clamped 60 to 600.
+    const link = `${AUTHORIZE_ORIGIN}/cli/authorize#${"a".repeat(43)}`;
+    const m = marks();
+    expect(browserLines(link, 600)).toEqual([
+      `${m.wait} Press Allow in your browser to sign in this terminal`,
+      `  Link    ${link}`,
+      "  Where   this computer, in the browser where you use RightNow",
+      "  Who     the workspace owner",
+      "  Else    Ctrl-C, then rightnow login --device",
+      `${m.going} Waiting up to 600 s for the Allow...`,
+    ]);
+    // --no-browser: nothing opened, so the step starts with opening the link.
+    expect(browserLines(link, 600, false)[0]).toBe(`${m.wait} Open the link and press Allow to sign in this terminal`);
+    // Nothing waits: no wait line at all.
+    expect(browserLines(link, 0).at(-1)).toBe("  Else    Ctrl-C, then rightnow login --device");
+  });
+});

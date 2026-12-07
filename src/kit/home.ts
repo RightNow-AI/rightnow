@@ -81,16 +81,19 @@ export function resolveKitDir(dir: string): string {
   return h ? homeKit(full, h.current) : full;
 }
 
-/** Where an update works: the home folder, the kit in use, and the home file when there is one yet. */
-export function locate(dir: string): { home: string; current: string; file: Home | null } {
+/**
+ * Where an update works: the home folder, the kit in use, the home file when it names that kit, and the run the folder's
+ * home file belongs to (null when there is none), so an update never writes over the home file of another run.
+ */
+export function locate(dir: string): { home: string; current: string; file: Home | null; homeRun: string | null } {
   const full = resolve(pathArg(dir));
   if (existsSync(join(full, MANIFEST_FILE))) {
     const home = dirname(full);
     const file = readHome(home);
-    // A kit folder given by hand is the one in use, whatever an older home file says.
-    return { home, current: full, file: file && file.current === basename(full) ? file : null };
+    // A kit folder given by hand is the one in use, whatever an older home file of its run says.
+    return { home, current: full, file: file && file.current === basename(full) ? file : null, homeRun: file?.run_id ?? null };
   }
   const file = readHome(full);
   if (!file) throw new CliError("kit_not_found", "That folder holds no kit and no kit home file.", "not_found", "The first time, give the kit folder you serve (kit-<id>). After that, give the folder that holds it.");
-  return { home: full, current: homeKit(full, file.current), file };
+  return { home: full, current: homeKit(full, file.current), file, homeRun: file.run_id };
 }

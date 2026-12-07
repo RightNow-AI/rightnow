@@ -18,6 +18,13 @@ export const DEVICE_PAGE = `${SITE_ORIGIN}/cli/device`;
 export const runWait = (run: string): Next => nextStep(["run"], { name: "id", value: run }, { wait: true });
 
 /**
+ * The one wait line while a step is the person's: `rightnow run <id> --wait --until done`. Every pay block names it as
+ * its wait_command, and the wait in next beside it is the same line, wherever the block comes from (an order, a run
+ * read or a wait, kit pull, deploy, update), as the run read names it.
+ */
+export const runUntilDone = (run: string): Next => nextStep(["run"], { name: "id", value: run }, { wait: true, until: "done" });
+
+/**
  * Whether a person may be shown `link`: a page on exactly SITE_ORIGIN, or, for a self-test, on the loopback stand-in of
  * the API the sign-in came from (`api`). No user name or password in it.
  */
@@ -38,11 +45,13 @@ export function shownToPerson(link: string, api: string): boolean {
  * is checked here once more (auth/login.ts checked it on the way in), so no path hands an agent a page off the site.
  */
 /** The sentence a person reads for a terminal's code. */
-export const approveSay = (link: string, code: string): string =>
-  `Open ${link} and enter the code ${code}. Only the workspace owner can approve this terminal.`;
+export const approveSay = (link: string, code: string): string => `Open ${link} and enter the code ${code}. Only the workspace owner can approve this terminal.`;
 
-/** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in, which shows the code. */
-export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next and shows you the page and the code the workspace owner approves.";
+/** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in next. */
+export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. A RightNow page opens in your browser, or you get a link and a code. The workspace owner allows it.";
+
+/** The sentence a person reads when a RightNow page opened in this machine's own browser. */
+export const BROWSER_SAY = "A RightNow page opened in your browser on this computer. Press Allow there to sign in this terminal. If no page opened, open the link on this computer. Only the workspace owner can allow it.";
 
 /** The sentence a person reads for a kit to pay. */
 export const paySay = (link: string): string => `Pay for the kit on its run page, ${link}. Your agent pulls it once the payment has cleared.`;
@@ -50,22 +59,46 @@ export const paySay = (link: string): string => `Pay for the kit on its run page
 /** The sentence a person reads for an order RightNow quoted, which waits on its payment before the run starts. */
 export const orderPaySay = (link: string): string => `Check the quote and pay on the run's page, ${link}. The run starts once the payment has cleared, and your agent follows it from there.`;
 
-export function approveTerminal(pending: { api: string; verification_uri: string; user_code: string }, wait: Next): Human {
+/**
+ * The sentence a person reads for a code shown because the browser sign-in could not start: that first, then the code
+ * as the way on, then the line (`retry`) that tries the browser again.
+ */
+export const fallbackSay = (link: string, code: string, retry: string): string =>
+  `The browser sign-in could not start, so this terminal shows a code instead. ${approveSay(link, code)} To try the browser again later, run ${retry}.`;
+
+/**
+ * The owner approves this terminal's code. With `retry` (the line that tries the browser again), the code is a stated
+ * fallback: the browser sign-in could not start, and the sentence says so.
+ */
+export function approveTerminal(pending: { api: string; verification_uri: string; user_code: string }, wait: Next, retry: string | null = null): Human {
   if (!shownToPerson(pending.verification_uri, pending.api)) {
     throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", tellPerson(null));
   }
   const link = pending.verification_uri;
-  return { action: "approve_terminal", link, code: pending.user_code, say: approveSay(link, pending.user_code), wait_command: nextLine(wait, true) };
+  const say = retry === null ? approveSay(link, pending.user_code) : fallbackSay(link, pending.user_code, retry);
+  return { action: "approve_terminal", link, code: pending.user_code, say, wait_command: nextLine(wait, true) };
 }
 
-/** This terminal is not signed in: `rightnow login` starts a code the owner approves. */
+/** This terminal is not signed in: `rightnow login` starts a sign-in the owner approves. */
 export function signIn(): Human {
   return { action: "sign_in", link: DEVICE_PAGE, say: SIGN_IN_SAY, wait_command: nextLine(nextStep(["login"], null), true) };
 }
 
+/**
+ * A browser sign-in waits: the person presses Allow on the page that opened. The link is the console page (checked on
+ * the way in), the wait is `login --json --wait 90`, and there is no code to type. Checked by shownToPerson like every
+ * block: a link off the site is never handed to a person.
+ */
+export function approveInBrowser(link: string, api: string, wait: Next): Human {
+  if (!shownToPerson(link, api)) {
+    throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", tellPerson(null));
+  }
+  return { action: "approve_terminal", link, say: BROWSER_SAY, wait_command: nextLine(wait, true) };
+}
+
 /** A kit of `run` opens once it is paid on the run's page; an order (`order`) starts once its quote is paid there. */
 export function pay(run: string, link: string = runPage(run), order = false): Human {
-  return { action: "pay", run, link, say: (order ? orderPaySay : paySay)(link), wait_command: nextLine(runWait(run), true) };
+  return { action: "pay", run, link, say: (order ? orderPaySay : paySay)(link), wait_command: nextLine(runUntilDone(run), true) };
 }
 
 /**
