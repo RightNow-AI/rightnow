@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { AUTHORIZE_ORIGIN } from "../src/auth/browser.ts";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { store } from "../src/auth/store.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
@@ -100,6 +101,8 @@ describe("sign-in an agent can finish", () => {
     expect(r.out + r.err).toContain("\n  If asked   confirm it's you first\n");
     expect(r.out + r.err).toMatch(/\n  Until      [0-9]{2}:[0-9]{2} UTC\n/);
     // The link that carries the code is never printed, so a forwarded page never approves on one click.
+    // The stand-in offers that link with the code in its fragment, as the site takes it: neither form is printed.
+    expect(r.out + r.err).not.toContain("#code=");
     expect(r.out + r.err).not.toContain("?code=");
     expect(r.out + r.err).not.toContain("BCDF-GHJK&");
   });
@@ -160,6 +163,36 @@ describe("sign-in an agent can finish", () => {
     expect(done.code).toBe(0);
     expect(done.doc.data).toMatchObject({ state: "signed_in", already: false });
     expect((await run("login", "--json")).doc.data).toMatchObject({ state: "signed_in", already: true });
+  });
+
+  test("signed in, a code of another scope that waits is no answer: a plain login says signed in and asks for no new code", async () => {
+    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-other-scope") };
+    const codes = () => api.seen.filter((x) => x.path === "/device/code").length;
+    expect((await cli(cfg, ["login", "--json"])).doc.data?.state).toBe("pending");
+    api.approve();
+    expect((await cli(cfg, ["login", "--json"])).doc.data).toMatchObject({ state: "signed_in", already: false });
+    // A sign-in that may order, asked and never approved: its code waits on this machine.
+    expect((await cli(cfg, ["login", "--request", "--json"])).doc.data).toMatchObject({ state: "pending" });
+    expect(store.readPending(cfg)).not.toBeNull();
+    const before = codes();
+    const plain = await cli(cfg, ["login", "--json"]);
+    expect(plain.code).toBe(0);
+    expect(plain.doc.data).toMatchObject({ state: "signed_in", already: true, workspace: { id: "ws_test01" } });
+    expect(codes()).toBe(before);
+  });
+
+  test("a browser page whose keeper is gone with no answer (a Ctrl-C) is no answer: the next login starts a new sign-in", async () => {
+    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-dead-keeper") };
+    mkdirSync(cfg.RIGHTNOW_CONFIG_DIR, { recursive: true });
+    const stamp = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+    // The record a browser sign-in leaves when its terminal is closed: a pid no process holds, no outcome, time left.
+    store.writePending({ method: "browser", api: api.url, scope: "optimizations", link: `${AUTHORIZE_ORIGIN}/cli/authorize#${"e".repeat(43)}`, port: 1, pid: 999_999_999,
+      started_utc: stamp(Date.now()), expires_utc: stamp(Date.now() + 600_000) }, cfg);
+    const r = await cli(cfg, ["login", "--json"]);
+    // Never exit 7 "server": nothing came from the server, and the new code is the answer.
+    expect(r.code).toBe(0);
+    expect(r.doc.error).toBeUndefined();
+    expect(r.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", new_code: true });
   });
 
   test("a sign-in the server fails says what to do next: start again, or tell the person", async () => {

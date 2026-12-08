@@ -149,7 +149,8 @@ describe("rightnow logs", () => {
         next: "c1",
       });
       expect((r.data as { events: RunEvent[] }).events).toHaveLength(2);
-      expect(r.text).toBe(`Next: rightnow logs ${RUN} --after c1`);
+      // Nothing more is expected: the step that matters is the run's result, never the same read again.
+      expect(r.text).toBe(`Next: rightnow run ${RUN}`);
       expect(api.queries).toEqual(["?limit=200"]);
     } finally {
       api.stop();
@@ -165,7 +166,7 @@ describe("rightnow logs", () => {
       const { io, lines: ioLines } = testIo();
       const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
       expect((r.data as { events: RunEvent[] }).events.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
-      expect(r.text).toBe(`Next: rightnow logs ${RUN} --after p3`);
+      expect(r.text).toBe(`Next: rightnow run ${RUN}`);
       expect(api.queries).toEqual(["?limit=200", "?after=p2&limit=200"]);
 
       const tailIo = testIo();
@@ -196,8 +197,8 @@ describe("rightnow logs", () => {
       expect(logsOf(ioLines).filter((l: string) => l.startsWith("09:00:0"))).toHaveLength(3);
       expect(events.filter((e) => e.event === "run_log")).toHaveLength(3);
       expect(api.queries).toEqual(["?limit=200", "?after=f1&limit=200", "?after=f2&limit=200"]);
-      // It stopped by itself: more_expected false, so the text is the read-on line, with no --follow on it.
-      expect(r.text).toBe(`Next: rightnow logs ${RUN} --after f3`);
+      // It stopped by itself: more_expected false, so the text points to the run's result.
+      expect(r.text).toBe(`Next: rightnow run ${RUN}`);
     } finally {
       api.stop();
     }
@@ -280,6 +281,7 @@ describe("rightnow logs", () => {
       const bad = await followLogs({ session: sessionFor(api.url), id: RUN, io: badIo.io, follow: false, tail: null, after: "bad cursor!", clock: testClock() }).catch((e) => e);
       expect(bad).toBeInstanceOf(CliError);
       expect(bad.code).toBe("usage");
+      expect(bad.message).toBe("--after takes the cursor an earlier rightnow logs gave back.");
       expect(bad.hint).toContain("without --after");
       // followLogs itself trusts the cursor it is given; the command reads it. The command's own parse is checked below.
       expect(api.queries).toEqual([]);
@@ -352,8 +354,58 @@ describe("rightnow logs", () => {
       const { io } = testIo();
       const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
       expect((r.data as { events: unknown[] }).events).toEqual([]);
-      expect(r.text).toBe(`No events yet.\nNext: rightnow logs ${RUN}`);
+      expect(r.text).toBe(`No events yet.\nNext: rightnow run ${RUN}`);
       expect(empty.events).toEqual([]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("next under --json: a run that ended points to its result, a run still posting reads on with --after, never --follow", async () => {
+    const ended = eventsApi({ "": page([ev(1)], { order_state: "done", more_expected: false, next: "e1" }) });
+    try {
+      const r = await followLogs({ session: sessionFor(ended.url), id: RUN, io: testIo({ json: true }).io, follow: false, tail: null, after: null, clock: testClock() });
+      expect(r.next).toEqual([{ argv: ["rightnow", "run", RUN, "--json"], tool: "rightnow_run", arguments: { id: RUN } }]);
+      expect(r.text).toBe(`Next: rightnow run ${RUN}`);
+    } finally {
+      ended.stop();
+    }
+    const posting = eventsApi({ "": page([ev(1)], { more_expected: true, next: "m1" }) });
+    try {
+      const r = await followLogs({ session: sessionFor(posting.url), id: RUN, io: testIo({ json: true }).io, follow: false, tail: null, after: null, clock: testClock() });
+      // A person may follow on; the step an agent gets is the --after read, which also runs over MCP.
+      expect(r.text).toBe(`Next: rightnow logs ${RUN} --follow --after m1`);
+      expect(r.next).toEqual([{ argv: ["rightnow", "logs", RUN, "--after", "m1", "--json"], tool: "rightnow_logs", arguments: { id: RUN, after: "m1" } }]);
+    } finally {
+      posting.stop();
+    }
+  });
+
+  test("logs --json without --follow hands each event back once, in data.events: no run_log or run_restarted line on stderr", async () => {
+    const api = eventsApi({
+      "": () => page([ev(1), ev(2)], { restarted: true, attempt: 2, more_expected: true, next: "j1" }),
+      j1: () => page([ev(3)], { restarted: true, attempt: 2, more_expected: false, next: "j2" }),
+    });
+    // The io a plain --json run gets: events go to stderr as JSON lines, since nothing else takes them.
+    const plain = () => {
+      const outs: string[] = [];
+      const errs: string[] = [];
+      return { outs, errs, io: { out: (s: string) => void outs.push(s), err: (s: string) => void errs.push(s), json: true } };
+    };
+    try {
+      const once = plain();
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io: once.io, follow: false, tail: null, after: null, clock: testClock() });
+      expect(once.errs).toEqual([]);
+      expect(once.outs).toEqual([]);
+      expect((r.data as { events: RunEvent[] }).events.map((e) => e.seq)).toEqual([1, 2]);
+      expect((r.data as { restarted: boolean }).restarted).toBe(true);
+
+      // A follow still says each event as it comes, once.
+      const follow = plain();
+      await followLogs({ session: sessionFor(api.url), id: RUN, io: follow.io, follow: true, tail: null, after: null, clock: testClock() });
+      const said = follow.errs.map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(said.filter((e) => e.event === "run_log").map((e) => e.seq)).toEqual([1, 2, 3]);
+      expect(said.filter((e) => e.event === "run_restarted")).toEqual([{ event: "run_restarted", attempt: 2 }]);
     } finally {
       api.stop();
     }
@@ -451,7 +503,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
       const { io, outs } = testIo();
       const r = await followLogs({ session: sessionFor(none.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
       expect(outs).toEqual([]);
-      expect(r.text).toBe(`No events yet.\nNext: rightnow logs ${RUN} --after c1`);
+      expect(r.text).toBe(`No events yet.\nNext: rightnow run ${RUN}`);
     } finally {
       none.stop();
     }
@@ -510,7 +562,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
         { event: "reconnected" },
       ]);
       expect(clock.slept).toEqual([5_000, 1_000, 5_000]);
-      expect(r.text).toBe(`Next: rightnow logs ${RUN} --after r4`);
+      expect(r.text).toBe(`Next: rightnow run ${RUN}`);
     } finally {
       api.stop();
     }

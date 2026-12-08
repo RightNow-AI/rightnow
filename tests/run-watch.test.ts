@@ -764,6 +764,21 @@ describe("the run's stages in a watch", () => {
     expect(list.finished(true).map((f) => f.line)).toEqual(["  ✓ preparing"]);
     expect(list.live("⠋", Date.parse(at(90)))).toBe(null);
   });
+
+  test("the live line's estimate counts down from its step, and says nothing once it has run out", () => {
+    const list = stageList(marks({}, "linux"));
+    list.add([ev("kernel_work", "kernel_candidate_tested", "started", 0, { eta_s: 1800 })].map(readEvent));
+    const t0 = Date.parse(at(0));
+    const min = 60_000;
+    expect(list.live("⠋", t0)).toBe("  ⠋ kernel work     kernel candidate tested  ~30 min left  0 s");
+    expect(list.live("⠋", t0 + 25 * min)).toBe("  ⠋ kernel work     kernel candidate tested  ~5 min left  25 min");
+    expect(list.live("⠋", t0 + 29.5 * min)).toBe("  ⠋ kernel work     kernel candidate tested  under a minute left  29 min 30 s");
+    expect(list.live("⠋", t0 + 45 * min)).toBe("  ⠋ kernel work     kernel candidate tested  45 min");
+    // A clock behind the server's counts no time gone.
+    expect(list.live("⠋", t0 - 5 * min)).toBe("  ⠋ kernel work     kernel candidate tested  ~30 min left  0 s");
+    // The line that stays carries its own time, so it keeps the estimate as the step sent it.
+    expect(list.going()!.line).toBe("  ○ kernel work     kernel candidate tested  ~30 min left");
+  });
 });
 
 describe("the live line (core/live.ts)", () => {

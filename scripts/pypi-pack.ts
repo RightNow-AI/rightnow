@@ -19,7 +19,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { NPM_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DESCRIPTION, NPM_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { packageReadme } from "./package-readme.ts";
 import { checkRelease } from "./release-check.ts";
@@ -149,7 +149,7 @@ export function wheelMetadata(name: string, version: string): string {
     "Metadata-Version: 2.4",
     `Name: ${name}`,
     `Version: ${version}`,
-    "Summary: The rightnow command: trace, kit, serve and verify for RightNow optimizations.",
+    `Summary: ${DESCRIPTION}`,
     `Project-URL: Source, ${SOURCE_URL}`,
     `Project-URL: npm, https://www.npmjs.com/package/${NPM_PACKAGE}`,
     `Project-URL: Downloads, ${DOWNLOAD_BASE}/${version}/SHA256SUMS`,

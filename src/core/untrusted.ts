@@ -24,6 +24,9 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "model.repo",
   "data.model",
   "runs.model",
+  // A run's row in `rightnow runs` (data.items[]): the model and the engine as RightNow's list hands them on, free text.
+  "items.model",
+  "items.engine",
   // The name an engine serves the model under (rightnow detect): the engine's own label for it.
   "served_name",
   // The Hugging Face id an engine reports it was started with (rightnow detect). Named by its parent too, so a catalog's
@@ -35,8 +38,11 @@ export const OUTSIDE_TEXT: readonly string[] = [
 
 const SUFFIXES = OUTSIDE_TEXT.map((s) => s.split("."));
 
-/** At most this many paths, and this deep: a result is small, and the walk never runs away on an odd one. */
-const MAX_PATHS = 64;
+/**
+ * At most this many paths, and this deep: the walk never runs away on an odd result. 512 holds 100 runs at 4 such fields
+ * a row, path by path; past that the list ends with the whole body (untrustedPaths).
+ */
+const MAX_PATHS = 512;
 const MAX_DEPTH = 12;
 
 function holdsText(v: unknown): boolean {
@@ -49,11 +55,33 @@ function endsWith(keys: readonly string[], suffix: readonly string[]): boolean {
   return suffix.every((s, i) => keys[keys.length - suffix.length + i] === s);
 }
 
-/** The paths (`data.program.why`, `error.data.log_tail`, `data.runs[2].model`) of every field that holds text from outside. */
+/**
+ * The path of the body a root wraps: its single keys down to `data` (`data` for a result's `{ data }`, `error.data` for
+ * an error's `{ error: { data } }`). A root of several keys names each of them.
+ */
+function bodyPaths(root: Record<string, unknown>): string[] {
+  const keys: string[] = [];
+  let v: unknown = root;
+  while (v !== null && typeof v === "object" && !Array.isArray(v)) {
+    const own = Object.keys(v);
+    if (own.length !== 1) break;
+    keys.push(own[0]!);
+    if (own[0] === "data") break;
+    v = (v as Record<string, unknown>)[own[0]!];
+  }
+  return keys.length > 0 ? [keys.join(".")] : Object.keys(root);
+}
+
+/**
+ * The paths (`data.program.why`, `error.data.log_tail`, `data.runs[2].model`) of every field that holds text from
+ * outside. More than MAX_PATHS never stops the list silently: it keeps the first of them and ends with the whole body's
+ * own path (`data` or `error.data`), MAX_PATHS in all, so an agent reads all of that body as text from outside.
+ */
 export function untrustedPaths(root: Record<string, unknown>): string[] {
   const found: string[] = [];
+  const over = (): boolean => found.length > MAX_PATHS;
   const walk = (v: unknown, keys: string[], shown: string, depth: number): void => {
-    if (found.length >= MAX_PATHS || depth > MAX_DEPTH || v === null || typeof v !== "object") return;
+    if (over() || depth > MAX_DEPTH || v === null || typeof v !== "object") return;
     if (Array.isArray(v)) {
       v.forEach((x, i) => walk(x, keys, `${shown}[${i}]`, depth + 1));
       return;
@@ -62,12 +90,14 @@ export function untrustedPaths(root: Record<string, unknown>): string[] {
       const next = [...keys, k];
       const path = shown ? `${shown}.${k}` : k;
       if (holdsText(x) && SUFFIXES.some((s) => endsWith(next, s))) {
-        if (found.length < MAX_PATHS) found.push(path);
+        if (!over()) found.push(path);
       } else {
         walk(x, next, path, depth + 1);
       }
     }
   };
   walk(root, [], "", 0);
-  return found;
+  if (!over()) return found;
+  const whole = bodyPaths(root);
+  return [...found.slice(0, MAX_PATHS - whole.length), ...whole];
 }

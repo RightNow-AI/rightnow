@@ -9,7 +9,7 @@ import { authed, type Session } from "../auth/session.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
 import { checkManifest, ID, type Manifest } from "./manifest.ts";
 import { reportPullRefusal } from "./report.ts";
-import { unpack } from "./tar.ts";
+import { diskError, unpack } from "./tar.ts";
 
 /**
  * `rightnow kit pull`: fetch a paid kit's signed list, check the signature against a pinned key BEFORE anything is
@@ -122,6 +122,10 @@ export interface PullOptions {
   signal?: AbortSignal;
   /** Tests only: how long a download may sit with no bytes before it is dropped and resumed. */
   idleMs?: number;
+  /** Tests only: the base of the wait between tries of a download (500 ms, doubled each try, at most 8 s). */
+  backoffMs?: number;
+  /** Tests only: how each downloaded part is written to the partial file. */
+  writeChunk?: (fd: number, part: Uint8Array) => void;
 }
 
 /**
@@ -173,8 +177,12 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
     rmSync(partial, { force: true });
     have = 0;
   }
+  const write = o.writeChunk ?? ((fd: number, part: Uint8Array) => void writeSync(fd, part));
+  // Tries made, and tries whose request never got an answer from the download host.
+  let tries = 0;
+  let unreached = 0;
   for (let attempt = 0; have < total && attempt < 5; attempt++) {
-    if (attempt > 0) await Bun.sleep(Math.min(8000, 500 * 2 ** attempt));
+    if (attempt > 0) await Bun.sleep(Math.min(8000, (o.backoffMs ?? 500) * 2 ** attempt));
     if (o.signal?.aborted) throw pullStopped();
     const ctl = new AbortController();
     const idleMs = o.idleMs ?? 60_000;
@@ -182,11 +190,13 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
     const headers: Record<string, string> = { "User-Agent": USER_AGENT };
     if (have > 0) headers.Range = `bytes=${have}-`;
     let res: Response;
+    tries++;
     try {
       res = await fetch(url, { headers, redirect: "error", signal: o.signal ? AbortSignal.any([ctl.signal, o.signal]) : ctl.signal });
     } catch {
       clearTimeout(idle);
       if (o.signal?.aborted) throw pullStopped();
+      unreached++;
       continue;
     }
     // An expired V4 signed link answers 400 on Cloud Storage (403 and 410 elsewhere).
@@ -207,15 +217,22 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
       if (res.status >= 500 || res.status === 429) continue;
       throw new CliError("kit_download_bad", `The kit's download answered ${res.status}.`, "network");
     }
-    const fd = openSync(partial, have === 0 ? "w" : "a", 0o600);
-    if (have === 0) ftruncateSync(fd, 0);
+    let fd: number;
+    try {
+      fd = openSync(partial, have === 0 ? "w" : "a", 0o600);
+      if (have === 0) ftruncateSync(fd, 0);
+    } catch (e) {
+      // This machine refused the partial file: thrown as it is, with no timer left running.
+      clearTimeout(idle);
+      throw e;
+    }
     try {
       if (!res.body) continue;
       for await (const part of res.body) {
         clearTimeout(idle);
         idle = setTimeout(() => ctl.abort(), idleMs);
         if (have + part.length > total) throw new CliError("kit_archive_invalid", "The kit archive is larger than its signed size.", "refused");
-        writeSync(fd, part);
+        write(fd, part);
         have += part.length;
         o.progress?.(have, total);
       }
@@ -224,6 +241,9 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
         rmSync(partial, { force: true });
         throw e;
       }
+      // A full disk or a folder this user cannot write stops the pull at once. What was downloaded stays: once there
+      // is room, the next pull resumes from it.
+      if (diskError(e)) throw e;
       // Stopped from outside: what was downloaded stays, for the next pull to resume.
       if (o.signal?.aborted) throw pullStopped();
       // the connection dropped: the next attempt resumes from `have`
@@ -232,7 +252,13 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
       closeSync(fd);
     }
   }
-  if (have !== total) throw new CliError("kit_download_incomplete", "The kit download did not finish.", "network", "Run the same command again. It resumes where it stopped.");
+  if (have === total) return;
+  // Not one try reached the download host and nothing is here to resume: the host is named, so a firewall or a
+  // proxy that lets RightNow through but not the kit's host can be told apart from a dropped download.
+  if (have === 0 && tries > 0 && unreached === tries) {
+    throw new CliError("network", `Could not reach the kit's download host ${url.hostname}.`, "network", `Nothing was downloaded. Allow https://${url.hostname} through this machine's firewall or proxy, then run the same command again.`, { data: { host: url.hostname } });
+  }
+  throw new CliError("kit_download_incomplete", "The kit download did not finish.", "network", "Run the same command again. It resumes where it stopped.");
 }
 
 /**
@@ -270,48 +296,73 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     throw forRun(e, o.id);
   }
   if (m.run_id !== o.id) throw new CliError("kit_manifest_invalid", "The signed kit belongs to another run.", "refused", `Nothing was downloaded. ${tellPerson(o.id)}`);
+  const answer: KitAnswer = { manifest: a.manifest, signature: a.signature, key_id: a.key_id, url: a.url };
 
   const dir = resolve(pathArg(o.dir));
   mkdirSync(dir, { recursive: true });
+  // Loaded here: local.ts reads this file's names, so a static import would be a cycle.
+  const { openKit, withPullLock } = await import("./local.ts");
   const final = join(dir, `kit-${m.kit_id}`);
   const base = { kit_dir: final, kit_id: m.kit_id, run_id: m.run_id, order: m.order };
-  let moved: string | null = null;
-  if (existsSync(final)) {
-    const prior = existsSync(join(final, MANIFEST_FILE)) ? readFileSync(join(final, MANIFEST_FILE), "utf8") : null;
-    if (prior !== a.manifest) throw new CliError("exists", "Another kit is already in that folder under the same name.", "refused", "Choose another --dir.");
-    // The same kit: kept as it is when it still matches its signed list. One that changed is moved aside, never
-    // deleted, and pulled again in its place, so the kit_changed hint (pull it again) ends the loop.
-    const { openKit } = await import("./local.ts");
-    let changed = false;
-    try {
-      await openKit(final, o.keys ?? KIT_KEYS);
-    } catch (e) {
-      changed = e instanceof CliError && e.code === "kit_changed";
-    }
-    if (!changed) return { ...base, files: m.files.length, bytes: m.files.reduce((s, f) => s + f.bytes, 0), already: true, moved_aside: null };
-    moved = `${final}.changed-${new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
-    renameSync(final, moved);
-  }
-
-  const partial = join(dir, `.kit-${m.kit_id}.tar.partial`);
-  await download(archiveUrl(a.url, o.session.base, m.run_id), partial, m.archive.bytes, o);
-  if ((await sha256File(partial)) !== m.archive.sha256) {
-    rmSync(partial, { force: true });
-    throw new CliError("kit_archive_invalid", "The kit archive's sha256 differs from the signed list.", "refused", `It was deleted. Run the command again. ${tellPerson(o.id, "If it repeats")}`);
-  }
-  const tmp = join(dir, `.kit-${m.kit_id}.tmp`);
-  rmSync(tmp, { recursive: true, force: true });
-  mkdirSync(tmp, { mode: 0o755 });
+  const already = (): Pulled => ({ ...base, files: m.files.length, bytes: m.files.reduce((s, f) => s + f.bytes, 0), already: true, moved_aside: null });
+  const another = () => new CliError("exists", "Another kit is already in that folder under the same name.", "refused", "Choose another --dir.");
+  // A kit already in place is answered before the lock and with no write, so a pull again into a folder this user
+  // cannot write (a read-only mount, a folder another user pulled into) still answers already. It is the lock's check
+  // below, read only. The kit folder appears by one rename, so one read whole here is complete. None yet, a changed
+  // one, and one that went missing while it was read (another pull moving it aside) wait for the lock.
+  let inPlace: string | null;
   try {
-    const u = unpack(partial, tmp, m);
-    writeFileSync(join(tmp, MANIFEST_FILE), a.manifest, { mode: 0o644 });
-    writeFileSync(join(tmp, SIGNATURE_FILE), JSON.stringify({ key_id: a.key_id, signature: a.signature }) + "\n", { mode: 0o644 });
-    renameSync(tmp, final);
-    rmSync(partial, { force: true });
-    return { ...base, files: u.files, bytes: u.bytes, already: false, moved_aside: moved };
-  } catch (e) {
-    rmSync(tmp, { recursive: true, force: true });
-    rmSync(partial, { force: true });
-    throw forRun(e, m.run_id);
+    inPlace = readFileSync(join(final, MANIFEST_FILE), "utf8");
+  } catch {
+    inPlace = null;
   }
+  if (inPlace !== null && inPlace !== answer.manifest) throw another();
+  if (inPlace !== null) {
+    const kept = await openKit(final, o.keys ?? KIT_KEYS).then(
+      () => true,
+      (e) => e instanceof CliError && e.code !== "kit_changed" && e.code !== "kit_not_found",
+    );
+    if (kept) return already();
+  }
+  // One pull of this kit into this folder at a time: they share the partial download and the unpack folder.
+  return withPullLock(dir, m.kit_id, async (): Promise<Pulled> => {
+    let moved: string | null = null;
+    if (existsSync(final)) {
+      const prior = existsSync(join(final, MANIFEST_FILE)) ? readFileSync(join(final, MANIFEST_FILE), "utf8") : null;
+      if (prior !== answer.manifest) throw another();
+      // The same kit: kept as it is when it still matches its signed list. One that changed is moved aside, never
+      // deleted, and pulled again in its place, so the kit_changed hint (pull it again) ends the loop.
+      let changed = false;
+      try {
+        await openKit(final, o.keys ?? KIT_KEYS);
+      } catch (e) {
+        changed = e instanceof CliError && e.code === "kit_changed";
+      }
+      if (!changed) return already();
+      moved = `${final}.changed-${new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
+      renameSync(final, moved);
+    }
+
+    const partial = join(dir, `.kit-${m.kit_id}.tar.partial`);
+    await download(archiveUrl(answer.url, o.session.base, m.run_id), partial, m.archive.bytes, o);
+    if ((await sha256File(partial)) !== m.archive.sha256) {
+      rmSync(partial, { force: true });
+      throw new CliError("kit_archive_invalid", "The kit archive's sha256 differs from the signed list.", "refused", `It was deleted. Run the command again. ${tellPerson(o.id, "If it repeats")}`);
+    }
+    const tmp = join(dir, `.kit-${m.kit_id}.tmp`);
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(tmp, { mode: 0o755 });
+    try {
+      const u = unpack(partial, tmp, m);
+      writeFileSync(join(tmp, MANIFEST_FILE), answer.manifest, { mode: 0o644 });
+      writeFileSync(join(tmp, SIGNATURE_FILE), JSON.stringify({ key_id: answer.key_id, signature: answer.signature }) + "\n", { mode: 0o644 });
+      renameSync(tmp, final);
+      rmSync(partial, { force: true });
+      return { ...base, files: u.files, bytes: u.bytes, already: false, moved_aside: moved };
+    } catch (e) {
+      rmSync(tmp, { recursive: true, force: true });
+      rmSync(partial, { force: true });
+      throw forRun(e, m.run_id);
+    }
+  });
 }

@@ -34,9 +34,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.9 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.10 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.9" or "v2.6.9".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.10" or "v2.6.10".
 #                                          Default: the newest release. A
 #                                          release older than MIN_RELEASE is
 #                                          refused unless RIGHTNOW_ALLOW_OLD=1.
@@ -110,7 +110,7 @@ DOWNLOAD_BASE_DEFAULT="https://releases.rightnowai.co/rightnow-cli"
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. A pinned --version is the
 # caller's own choice and is not held to it.
-MIN_RELEASE="2.6.9"
+MIN_RELEASE="2.6.10"
 BINARY_NAME="rightnow"
 NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 
@@ -210,7 +210,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.9" or "v2.6.9". Default: newest.
+  --version VALUE       Release to install, "2.6.10" or "v2.6.10". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, for example linux-x64. Default: detected.
@@ -245,7 +245,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.9."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.10."
 		version_req="$2"
 		shift
 		;;
@@ -984,7 +984,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.9" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.10" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -998,7 +998,7 @@ else
 		release_tag="$(resolve_latest_tag || true)"
 		if [ -z "$release_tag" ]; then
 			die "could not work out the newest release." \
-				"Check the network, or pin one: --version 2.6.9"
+				"Check the network, or pin one: --version 2.6.10"
 		fi
 		if version_below "${release_tag#v}" "$MIN_RELEASE"; then
 			die "the newest release is named as ${release_tag#v}, older than ${MIN_RELEASE}, the oldest this installer takes." \

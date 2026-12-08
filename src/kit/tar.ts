@@ -22,6 +22,19 @@ function bad(why: string, data?: Record<string, unknown>): CliError {
   return new CliError("kit_archive_invalid", `The kit archive is not valid: ${why}.`, "refused", `Nothing was installed. ${tellPerson()}`, { data });
 }
 
+/** The error codes of a write this machine refused: a full disk or quota, a folder this user cannot write, a path that is not a folder. */
+const DISK_CODES: ReadonlySet<string> = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "ENOTDIR", "EISDIR"]);
+
+/**
+ * Is `e` this machine refusing a write (a full disk, a folder this user cannot write)? Such an error is thrown as it
+ * is, never as a fault of the kit or a dropped download: running the same command again cannot help until a person
+ * frees space or names another folder.
+ */
+export function diskError(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  return typeof code === "string" && DISK_CODES.has(code);
+}
+
 function text(b: Buffer, start: number, len: number): string {
   const s = b.subarray(start, start + len);
   const end = s.indexOf(0);
@@ -169,8 +182,10 @@ export function unpack(archive: string, dest: string, m: Manifest): Unpacked {
     }
   } catch (e) {
     if (e instanceof CliError) throw e;
-    // This machine refused a write or a read (a full disk, a folder that refuses a file): the archive's sha256 already
-    // matched the signed list, so it is not the kit's fault, and `local_write` keeps it out of the kit report.
+    // A full disk or a folder this user cannot write: the errno error as it is, so it reads as this machine's.
+    if (diskError(e)) throw e;
+    // Any other refusal of a write or a read: the archive's sha256 already matched the signed list, so it is not the
+    // kit's fault, and `local_write` keeps it out of the kit report.
     throw bad("a file could not be written", { local_write: true });
   } finally {
     closeSync(fd);

@@ -181,7 +181,7 @@ export function readyText(f: ReadyFor): string {
 function checkNote(c: Check, r: Report): string {
   switch (c.id) {
     case "os":
-      return c.state === "true" ? "" : "a kit runs on Linux only";
+      return c.state === "true" ? "" : "a kit runs on Linux, ordering works here";
     case "gpu": {
       if (!r.gpu) return "no NVIDIA or AMD GPU read";
       // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
@@ -212,9 +212,16 @@ function checkNote(c: Check, r: Report): string {
   }
 }
 
+/** A platform id as a person names it. data.os and data.checks[].value keep the id. */
+const OS_NAMES: ReadonlyMap<string, string> = new Map([
+  ["win32", "Windows"],
+  ["darwin", "macOS"],
+  ["linux", "Linux"],
+]);
+
 /**
  * A doctor check's value as a person reads it, within `room` columns: only a GPU name too long for its row is cut, its
- * end shown as "...". data.checks[].value keeps the raw value.
+ * end shown as "...". The os row names the system (Windows, not win32). data.checks[].value keeps the raw value.
  */
 function checkValue(c: Check, r: Report, room: number): string {
   if (c.id === "gpu" && r.gpu) {
@@ -224,6 +231,7 @@ function checkValue(c: Check, r: Report, room: number): string {
   // The value is whole GB, rounded: a disk that failed the rule with 49.6 GB reads "under 50 GB free", never "50 GB free".
   if (c.id === "disk" && typeof c.value === "number") return c.state === "false" && c.value >= DISK_RULE_GB ? `under ${DISK_RULE_GB} GB free` : `${fmt(c.value)} GB free`;
   if (c.id === "systemd") return c.state === "true" ? "running" : "-";
+  if (c.id === "os" && typeof c.value === "string") return OS_NAMES.get(c.value) ?? c.value;
   return c.value === null ? "-" : String(c.value);
 }
 

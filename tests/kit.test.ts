@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { current, toCredentials, type Session } from "../src/auth/session.ts";
 import { store } from "../src/auth/store.ts";
@@ -161,6 +161,116 @@ describe("kit pull", () => {
     expect(await refused("run_exp001", "exp")).toBe("kit_url_expired");
     api.kits.set("run_exp001", makeKit("run_exp001", stdFiles()));
     expect((await pullKit({ session, id: "run_exp001", dir: out("exp"), keys })).files).toBe(5);
+  });
+
+  test("a full disk stops the pull at once with the machine's own error, and the next pull resumes once there is room", async () => {
+    api.kits.set("run_disk01", makeKit("run_disk01", stdFiles()));
+    const full = Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28, syscall: "write" });
+    const before = api.archiveHits;
+    const e = await pullKit({ session, id: "run_disk01", dir: out("disk"), keys, writeChunk: () => { throw full; } }).catch((x) => x);
+    expect(e).toBe(full);
+    // One request: a full disk is not a dropped download, so it is not tried again.
+    expect(api.archiveHits - before).toBe(1);
+    expect(existsSync(join(out("disk"), ".kit-kit_run_disk01.tar.partial"))).toBe(true);
+    const k = await pullKit({ session, id: "run_disk01", dir: out("disk"), keys });
+    expect(k.files).toBe(5);
+    expect(readdirSync(out("disk"))).toEqual(["kit-kit_run_disk01"]);
+  });
+
+  test("a download host this machine cannot reach is named, and no resume is promised", async () => {
+    // A port that was open a moment ago and is closed now: every try is refused before any answer.
+    const gone = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
+    const port = gone.port;
+    gone.stop(true);
+    api.kits.set("run_host01", { ...makeKit("run_host01", stdFiles()), url: `http://127.0.0.1:${port}/kit.tar` });
+    const before = api.archiveHits;
+    const e = await pullKit({ session, id: "run_host01", dir: out("host"), keys, backoffMs: 1 }).catch((x) => x);
+    expect(e).toBeInstanceOf(CliError);
+    expect([e.code, e.exit, e.message]).toEqual(["network", "network", "Could not reach the kit's download host 127.0.0.1."]);
+    expect(e.data).toEqual({ host: "127.0.0.1" });
+    expect(e.hint).toStartWith("Nothing was downloaded.");
+    expect(e.hint).not.toContain("resumes");
+    expect(api.archiveHits).toBe(before);
+  });
+
+  test("two pulls of one kit into one folder at once: one pulls it, the other is told a pull is running, and a third finds it", async () => {
+    // The first download stalls after a few bytes, so the pull that holds the folder still holds it when the other asks.
+    api.kits.set("run_two001", { ...makeKit("run_two001", stdFiles()), dropAfter: 1000 });
+    const o = { session, id: "run_two001", dir: out("two"), keys, idleMs: 300, backoffMs: 50 };
+    const both = await Promise.allSettled([pullKit(o), pullKit(o)]);
+    const pulled = both.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+    const refusals = both.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []));
+    expect(pulled.map((k) => k.already)).toEqual([false]);
+    expect(refusals.length).toBe(1);
+    expect(refusals[0]).toBeInstanceOf(CliError);
+    expect((refusals[0] as CliError).code).toBe("kit_busy");
+    expect((refusals[0] as CliError).hint).toContain("finds the kit in place");
+    // A pull stopped hard leaves its lock, so the refusal names the file that ends the wait.
+    const lock = join(out("two"), ".kit-kit_run_two001.pull.lock");
+    expect((refusals[0] as CliError).hint).toContain(`If no pull is running, remove ${lock}.`);
+    expect((refusals[0] as CliError).data).toEqual({ lock });
+    expect((await pullKit(o)).already).toBe(true);
+    // The pull's lock is gone with it: only the kit is left in the folder.
+    expect(readdirSync(out("two"))).toEqual(["kit-kit_run_two001"]);
+  });
+
+  // A folder this user can read but not write. Root writes anywhere, and Windows reads no mode bits.
+  const root = process.platform !== "win32" && process.getuid?.() === 0;
+  test.skipIf(process.platform === "win32" || root)("an unpack into a folder this user cannot write fails with the machine's own error, not as a fault of the kit", () => {
+    const k = makeKit("run_ro0001", stdFiles());
+    mkdirSync(out("ro"), { recursive: true });
+    const tar = join(out("ro"), "kit.tar");
+    writeFileSync(tar, k.archive);
+    const locked = join(out("ro"), "locked");
+    mkdirSync(locked);
+    chmodSync(locked, 0o500);
+    let e: unknown = null;
+    try {
+      unpack(tar, join(locked, "kit"), JSON.parse(k.manifest) as Manifest);
+    } catch (x) {
+      e = x;
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+    expect(e).not.toBeInstanceOf(CliError);
+    expect((e as { code?: string }).code).toBe("EACCES");
+  });
+
+  test("a kit already in place is answered without its pull lock; a pull that must write is refused and told which lock to remove", async () => {
+    const o = { session, id: "run_held01", dir: out("held"), keys };
+    api.kits.set("run_held01", makeKit("run_held01", stdFiles()));
+    const first = await pullKit(o);
+    // A lock that a live process holds: a pull stopped hard whose pid now belongs to another program.
+    const holder = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
+    const lock = join(out("held"), ".kit-kit_run_held01.pull.lock");
+    try {
+      writeFileSync(lock, String(holder.pid));
+      expect((await pullKit(o)).already).toBe(true);
+      rmSync(first.kit_dir, { recursive: true, force: true });
+      const e = await pullKit(o).catch((x) => x);
+      expect(e).toBeInstanceOf(CliError);
+      expect(e.code).toBe("kit_busy");
+      expect(e.hint).toContain(`If no pull is running, remove ${lock}.`);
+      expect(e.data).toEqual({ lock });
+    } finally {
+      holder.kill();
+      await holder.exited;
+    }
+    rmSync(lock, { force: true });
+    expect((await pullKit(o)).already).toBe(false);
+  });
+
+  test.skipIf(process.platform === "win32" || root)("a pull again into a folder this user cannot write finds the kit in place and writes nothing", async () => {
+    const o = { session, id: "run_rodir1", dir: out("rodir"), keys };
+    api.kits.set("run_rodir1", makeKit("run_rodir1", stdFiles()));
+    await pullKit(o);
+    chmodSync(out("rodir"), 0o500);
+    try {
+      expect((await pullKit(o)).already).toBe(true);
+    } finally {
+      chmodSync(out("rodir"), 0o700);
+    }
+    expect(readdirSync(out("rodir"))).toEqual(["kit-kit_run_rodir1"]);
   });
 
   test("a kit that changed since it was pulled: its hint is the pull that mends it, and that pull ends the loop", async () => {
@@ -441,11 +551,13 @@ describe("a refused kit is told to RightNow", () => {
     } catch (x) {
       e = x;
     }
-    expect(e).toBeInstanceOf(CliError);
-    const local = e as CliError;
-    expect([local.code, local.exit, local.message]).toEqual(["kit_archive_invalid", "refused", "The kit archive is not valid: a file could not be written."]);
-    expect(local.data).toEqual({ local_write: true });
+    // The machine's own error, never a fault of the kit.
+    expect(e).not.toBeInstanceOf(CliError);
+    expect((e as { code?: string }).code).toBe("ENOTDIR");
     const before = api.reports.length;
+    expect(await reportPullRefusal(e, session, "run_rep014")).toBe(e);
+    // Any other write or read this machine refused keeps the kit's code, marked local_write, and is not reported either.
+    const local = new CliError("kit_archive_invalid", "The kit archive is not valid: a file could not be written.", "refused", undefined, { data: { local_write: true } });
     expect(await reportPullRefusal(local, session, "run_rep014")).toBe(local);
     expect(api.reports.length).toBe(before);
     // The same code for a fault of the archive itself is reported.

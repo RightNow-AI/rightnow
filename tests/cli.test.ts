@@ -104,7 +104,7 @@ describe("the command line", () => {
     expect(r.out.trimEnd().split("\n")).toEqual([
       "Usage: rightnow run [OPTIONS] RUN_ID",
       "",
-      "  One run: its state, result, kit and page.",
+      "  Show one run: its state, result, kit and page.",
       "",
       "Options:",
       "  --watch            Follow the run until it ends.",
@@ -154,6 +154,16 @@ describe("the command line", () => {
         if (!l.startsWith("  --json ")) expect(l, name).not.toContain("--json");
       }
     }
+  });
+
+  test("login's options read as whole sentences, and the first screen's guide line starts with what it does", () => {
+    const lines = run("login", "--help").out.trimEnd().split("\n");
+    const at = lines.indexOf("Options:");
+    const options = lines.slice(at + 1, lines.indexOf("", at));
+    expect(options.some((l) => l.startsWith("  --request "))).toBe(true);
+    // No row stops in the middle of a sentence: each ends where a sentence or a clause ends.
+    for (const l of options) expect(l.trimEnd(), l).toMatch(/[.,:)]$/);
+    expect(run("--help").out).toMatch(/^ {2}guide {2,}Print the prompt to paste into a coding agent\.$/m);
   });
 
   test("a mistake's second line moves the person on, and --json keeps the agent's hint", () => {

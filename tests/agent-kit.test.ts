@@ -113,7 +113,8 @@ describe("the shapes every command shares", () => {
     }
     // The line breaks after a sentence or a comma where that takes no more lines.
     expect(printed(new CliError("other_workspace", "x", "auth"))).toEqual(["  This machine is signed in to another workspace.", "  Run rightnow login --new to sign in to the right one."]);
-    expect(printed(new CliError("insufficient_scope", "x", "auth"))).toEqual(["  Run rightnow login --request,", "  then have the workspace owner approve the code it shows."]);
+    expect(printed(new CliError("insufficient_scope", "x", "auth"))).toEqual(["  Run rightnow login --request, then have the workspace owner approve it."]);
+    expect(printed(new CliError("local_write", "x", "machine"))).toEqual(["  Free disk space, or choose a folder you can write,", "  then run the same command again."]);
     expect(printed(new CliError("gpu_unread", "x", "machine"))).toEqual([
       "  This machine's GPU use could not be read,",
       "  so RightNow cannot tell if an engine is serving on them.",

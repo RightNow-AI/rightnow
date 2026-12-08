@@ -1,0 +1,171 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { toCredentials, type Session } from "../src/auth/session.ts";
+import { CliError } from "../src/core/errors.ts";
+import { errorBody, nextStep, resultBody, shellQuote, type Io, type Result } from "../src/core/output.ts";
+import { openKit } from "../src/kit/local.ts";
+import { pullKit } from "../src/kit/pull.ts";
+import { checkKit, verifyKit, warmKit } from "../src/kit/run.ts";
+import { ensureVerifyWork } from "../src/kit/uk.ts";
+import { updateKit, updateNext, updateText } from "../src/kit/update.ts";
+import type { Report } from "../src/machine/doctor.ts";
+import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+
+/**
+ * `next` under --json and over MCP holds only steps an agent runs as they are. A step that still holds a word to fill in
+ * (<run id>, <model folder>) stays in the person's text, where the command wrote it. Results are read through
+ * resultBody and errorBody, the bodies --json prints and an MCP tool call returns.
+ */
+
+const MAIN = join(import.meta.dir, "../src/main.ts");
+const PLACEHOLDER = /^<[a-z ]+>$/;
+const keys = testKeys.keys;
+const linux = process.platform === "linux";
+const io: Io = { out: () => {}, err: () => {}, json: true };
+const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
+
+let root = "";
+let api: Fake;
+let session: Session;
+let env: Record<string, string>;
+const cacheWas = { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+
+beforeAll(async () => {
+  root = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  process.env.XDG_CACHE_HOME = join(root, "cache");
+  process.env.LOCALAPPDATA = join(root, "cache");
+  api = fakeApi();
+  env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(root, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "" };
+  await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
+  api.approve();
+  const t = await (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: { "content-type": "application/json" } })).json();
+  session = { base: api.url, creds: toCredentials(api.url, t), env, fixed: false };
+  writeFileSync(
+    join(root, "req.jsonl"),
+    [
+      JSON.stringify({ time: "2026-12-03T10:00:00Z", prompt_tokens: 100, completion_tokens: 10 }),
+      JSON.stringify({ time: "2026-12-03T10:00:01Z", prompt_tokens: 200, completion_tokens: 20 }),
+    ].join("\n"),
+  );
+});
+afterAll(() => {
+  api.stop();
+  for (const [k, v] of Object.entries(cacheWas)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** The CLI as a shell runs it, against the local fake API. */
+async function cli(...args: string[]) {
+  const p = Bun.spawn(["bun", MAIN, ...args], { cwd: root, env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const [out] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  return { code: await p.exited, out };
+}
+
+/** A kit as the optimization run writes it, with no warm step. */
+function files(): KitFile[] {
+  const uk = ukManifest(null);
+  return [
+    { path: "manifest.json", data: uk },
+    { path: "serve.sh", data: Buffer.from("#!/bin/sh\necho serve\n"), executable: true },
+    { path: "serve-stock.sh", data: Buffer.from("#!/bin/sh\necho stock\n") },
+    { path: "verify/verify.py", data: Buffer.from('import shutil; shutil.copy("verify/out.json", "uk-verify-out.v1")\n') },
+    { path: "verify/out.json", data: Buffer.from(JSON.stringify(measured(sha(uk)))) },
+  ];
+}
+
+/** The run's kit, pulled into its own folder as `kit pull` leaves it, and listed by RightNow as the run's newest. */
+async function pulled(run: string): Promise<string> {
+  api.kits.set(run, makeKit(run, files(), { kitId: `${run}_a` }));
+  api.runKits.set(run, { kit_id: `${run}_a`, state: "ready", reason: "first", created_utc: "2026-12-04T01:00:00Z", gain: 1.1 });
+  return (await pullKit({ session, id: run, dir: join(root, run), keys })).kit_dir;
+}
+
+/** Every argv word and string argument of a body's next steps that is a word still to fill in. */
+function unfilled(body: Record<string, unknown>): string[] {
+  const steps = (body.next ?? []) as { argv: string[]; arguments: Record<string, unknown> }[];
+  return steps.flatMap((n) => [...n.argv, ...Object.values(n.arguments).filter((v): v is string => typeof v === "string")]).filter((w) => PLACEHOLDER.test(w));
+}
+
+/** No model's folder known here: no flag, no MODEL, no Hugging Face cache. */
+const deps = { keys, machine: () => B200, env: {} };
+const bodies: Record<string, unknown>[] = [];
+const body = (r: Result) => {
+  const b = resultBody(r);
+  bodies.push(b);
+  return b;
+};
+
+describe("next holds only steps an agent runs as they are", () => {
+  test("trace import --json: next is trace show only; the person's text still names the upload with <run id>", async () => {
+    const r = await cli("trace", "import", "req.jsonl", "--out", "t.json", "--json");
+    expect(r.code).toBe(0);
+    const doc = JSON.parse(r.out);
+    bodies.push(doc);
+    expect(doc.next).toEqual([{ argv: ["rightnow", "trace", "show", join(root, "t.json"), "--json"], tool: "rightnow_trace_show", arguments: { file: join(root, "t.json") } }]);
+    const text = await cli("trace", "import", "req.jsonl", "--out", "t2.json");
+    expect(text.code).toBe(0);
+    expect(text.out).toContain(`rightnow trace upload ${shellQuote(join(root, "t2.json"))} --run <run id>`);
+  });
+
+  test("kit check with no model's folder known: no next, and the text still says to verify with <model folder>", async () => {
+    const d = await pulled("run_steps01");
+    const r = await checkKit(d, {}, deps);
+    expect(body(r).next).toBeUndefined();
+    expect(r.text!.split("\n").at(-1)).toBe(`Next: rightnow kit verify ${shellQuote(d)} --model <model folder>`);
+  });
+
+  test.skipIf(!linux)("kit warm of a kit with no warm step, no model's folder known: no next, the text keeps its line", async () => {
+    const d = await pulled("run_steps02");
+    const r = await warmKit(d, { io }, deps);
+    expect(body(r).next).toBeUndefined();
+    expect(r.text).toContain(`Next: rightnow kit verify ${shellQuote(d)} --model <model folder>`);
+  });
+
+  test("kit verify --last --post, no model's folder known: the serve step waits for the folder, so no next", async () => {
+    const d = await pulled("run_steps03");
+    const k = await openKit(d, keys);
+    copyFileSync(join(k.dir, "verify", "out.json"), join(ensureVerifyWork(k.manifest.kit_id), k.uk.verifyOut));
+    const r = await verifyKit(d, { post: true, last: true }, io, { ...deps, session: async () => session });
+    expect(r.next?.map((n) => n.tool)).toEqual(["rightnow_kit_serve"]);
+    expect(body(r).next).toBeUndefined();
+    // With the model's folder known, the same step runs as it is.
+    const model = join(root, "model");
+    mkdirSync(model, { recursive: true });
+    const known = await verifyKit(d, { model, post: true, last: true }, io, { ...deps, session: async () => session });
+    expect((body(known).next as { tool: string }[]).map((n) => n.tool)).toEqual(["rightnow_kit_serve"]);
+  });
+
+  test("update --check finds a newer kit with no model's folder known: no next, and the text still says how to take it", async () => {
+    const run = "run_steps04";
+    const kit = await pulled(run);
+    // RightNow lists a newer kit of the run, ready to take.
+    api.runKits.set(run, { kit_id: `${run}_b`, state: "ready", reason: "kernels", created_utc: "2026-12-05T01:00:00Z", gain: 1.12 });
+    const u = await updateKit(kit, { check: true, back: false, verify: true, post: false }, io, { ...deps, session: async () => session });
+    expect(u.state).toBe("available");
+    const next = updateNext(u, { detach: false, json: true });
+    expect(next).toHaveLength(1);
+    expect(body({ command: "update", data: u, next }).next).toBeUndefined();
+    expect(updateText(u, true)).toContain(`Take it, on a GPU that is not serving: rightnow update ${shellQuote(kit)} --model <model folder>`);
+  });
+
+  test("an error keeps the steps it can run and drops the rest; none left, no next", () => {
+    const show = nextStep(["trace", "show"], { name: "file", value: "/t.json" });
+    const upload = nextStep(["trace", "upload"], { name: "file", value: "/t.json" }, { run: "<run id>" });
+    const both = errorBody("trace upload", new CliError("usage", "x", "usage", "y", { next: [show, upload] }));
+    bodies.push(both);
+    expect(both.next).toEqual([show]);
+    expect(errorBody("trace upload", new CliError("usage", "x", "usage", "y", { next: [upload] })).next).toBeUndefined();
+    // A placeholder only in the tool's arguments counts the same.
+    const hidden = { ...show, arguments: { file: "<trace file>" } };
+    expect(resultBody({ command: "x", data: {}, next: [hidden] }).next).toBeUndefined();
+  });
+
+  test("a walk over every next above finds no word still to fill in", () => {
+    expect(bodies.length).toBeGreaterThanOrEqual(5);
+    for (const b of bodies) expect(unfilled(b), String(b.command)).toEqual([]);
+  });
+});

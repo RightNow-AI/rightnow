@@ -491,6 +491,17 @@ export function withLock<T>(kit: LocalKit, fn: () => Promise<T>): Promise<T> {
   return lockAt(join(kit.dir, LOCK), fn);
 }
 
+/**
+ * One pull of kit `kitId` into folder `dir` at a time: held while `fn` runs, in `.kit-<id>.pull.lock` beside the
+ * download. A second pull of the same kit into the same folder (another terminal, an MCP call, a deploy) is refused
+ * with kit_busy while the first runs; one that starts after it ended finds the kit in place. A pull stopped hard
+ * (Ctrl-C) leaves the lock, and off Linux a reused pid can keep it held, so the refusal names the file to remove.
+ */
+export function withPullLock<T>(dir: string, kitId: string, fn: () => Promise<T>): Promise<T> {
+  const path = join(dir, `.kit-${kitId}.pull.lock`);
+  return lockAt(path, fn, () => new CliError("kit_busy", "Another pull of this kit is running in that folder.", "refused", `Wait for it to end, then run the same command again. It finds the kit in place. If no pull is running, remove ${path}.`, { data: { lock: path } }));
+}
+
 /** The lock file at `path`: held while `fn` runs, refused (kit_busy) while another live process holds it. */
 async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError): Promise<T> {
   const busy = refused ?? (() => new CliError("kit_busy", "Another rightnow command is running a step of this kit.", "refused", `Wait for it to finish, then run this again. If none is running, remove ${path}.`));

@@ -282,13 +282,3 @@ describe("bench helpers", () => {
     expect(endpointWord("http://[fe80::1]:8000")).toBe("public");
   });
 });
-
-describe("Yours today", () => {
-  test("the ms a token comes from the median speed per user, the unit an order's target is given in", async () => {
-    const { msPerToken } = await import("../src/bench/bench.ts");
-    expect(msPerToken(200)).toBe(5);
-    expect(msPerToken(57.5)).toBe(17.39);
-    expect(msPerToken(0)).toBe(null);
-    expect(msPerToken(null)).toBe(null);
-  });
-});

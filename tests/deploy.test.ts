@@ -265,12 +265,14 @@ describe("rightnow deploy", () => {
     const dir = join(root, "unpaid-deploy");
     const same = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --json`;
     const wait = { argv: ["rightnow", "run", RUN, "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: RUN, wait: true, until: "done" } };
-    const cases: [Record<string, unknown>, string][] = [
-      [{ error: { code: "payment_not_cleared" } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again once it has cleared: ${same}.`],
-      [{ error: { code: "payment_not_cleared", data: { opens_utc: "2026-12-08T10:00:00Z" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again then: ${same}.`],
-      [{ error: { code: "kit_not_bought" } }, `Nothing was downloaded. Buy the kit on https://www.rightnowai.co/dashboard/optimizations/${RUN}, then run the same deploy again: ${same}.`],
+    // The last member: whether the person has a step (a pay block). A payment that is clearing has none.
+    const cases: [Record<string, unknown>, string, boolean][] = [
+      [{ error: { code: "payment_not_cleared" } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again once it has cleared: ${same}.`, true],
+      [{ error: { code: "payment_not_cleared", data: { opens_utc: "2026-12-08T10:00:00Z" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again then: ${same}.`, false],
+      [{ error: { code: "kit_not_bought" } }, `Nothing was downloaded. Buy the kit on https://www.rightnowai.co/dashboard/optimizations/${RUN}, then run the same deploy again: ${same}.`, true],
+      [{ error: { code: "payment_not_cleared", data: { kit_lock: "clearing" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again once it has cleared: ${same}.`, false],
     ];
-    for (const [body, hint] of cases) {
+    for (const [body, hint, pays] of cases) {
       // The pull's own refusal, as the client reads RightNow's 402 for this run's kit.
       const pulled = toError(402, body, `/optimizations/${RUN}/kit`);
       expect(pulled.hint).toContain("kit pull");
@@ -279,14 +281,17 @@ describe("rightnow deploy", () => {
       expect([e.code, e.exit, e.message]).toEqual([pulled.code, "payment", pulled.message]);
       expect(e.hint).toBe(hint);
       expect(e.hint).not.toContain("kit pull");
-      // The person's step, with the one wait line, then this same deploy line once the kit opens.
-      expect(e.human).toMatchObject({ action: "pay", run: RUN, wait_command: `rightnow run ${RUN} --wait --until done --json` });
+      // The person's step when there is one, with the one wait line, then this same deploy line once the kit opens.
+      if (pays) expect(e.human).toMatchObject({ action: "pay", run: RUN, wait_command: `rightnow run ${RUN} --wait --until done --json` });
+      else expect(e.human).toBeUndefined();
       expect(e.next).toEqual([wait, { argv: ["rightnow", "deploy", RUN, "--dir", dir, "--json"], tool: "rightnow_deploy", arguments: { id: RUN, dir } }]);
       expect(e.data).toEqual(pulled.data);
       // A person reads the line to run last, whole, with no --json.
       const err: string[] = [];
       emitError({ out: () => {}, err: (x) => void err.push(x), json: false }, "deploy", e);
       expect(err.join("\n")).not.toContain("kit pull");
+      // A clearing payment never asks the person to pay.
+      if (!pays) expect(err.join("\n")).not.toContain("Your step");
       expect(err.join("\n").replace(/\s+/g, " ")).toContain(`rightnow deploy ${RUN} --dir ${shellQuote(dir)}`);
     }
     // A kit shut until the owner sorts out its payment: waiting alone will not open it, and the hint says only that.
@@ -294,6 +299,8 @@ describe("rightnow deploy", () => {
     const e = (await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw shut; } }).steps).catch((x) => x)) as CliError;
     expect(e.hint).toBe(shut.hint);
     expect(e.data).toEqual({ kit_lock: "disputed" });
+    // That one is the owner's step, so its pay block stays.
+    expect(e.human).toMatchObject({ action: "pay", run: RUN });
   });
 
   test("kit_does_not_fit in a terminal: the message within 80 columns, deploy's own words, never update's", async () => {

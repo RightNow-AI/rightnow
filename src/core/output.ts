@@ -140,17 +140,34 @@ export function event(io: Io, e: AgentEvent): void {
   else if (io.json) io.err(JSON.stringify(e));
 }
 
+/** A word left for someone to fill in (<run id>, <model folder>): a step that holds one cannot run as it is. */
+const PLACEHOLDER = /^<[a-z ]+>$/;
+
+/** Whether a step runs as it is: no argv word and no string argument is a placeholder still to fill in. */
+export function runnable(n: Next): boolean {
+  return !n.argv.some((w) => PLACEHOLDER.test(w)) && !Object.values(n.arguments).some((v) => typeof v === "string" && PLACEHOLDER.test(v));
+}
+
+/**
+ * The steps an agent may run as they are, for `next` under --json and over MCP. A step with a placeholder stays in the
+ * person's text only, where the command built it. No step left: no `next` at all.
+ */
+function nextMember(steps: Next[] | undefined): { next?: Next[] } {
+  const ready = steps?.filter(runnable) ?? [];
+  return ready.length ? { next: ready } : {};
+}
+
 /** A result as one JSON document: what --json prints, and what an MCP tool call returns. */
 export function resultBody(r: Result): Record<string, unknown> {
   const untrusted = untrustedPaths({ data: r.data });
-  return { ok: true, command: r.command, data: r.data, ...(untrusted.length ? { untrusted } : {}), ...(r.human ? { human: r.human } : {}), ...(r.next ? { next: r.next } : {}) };
+  return { ok: true, command: r.command, data: r.data, ...(untrusted.length ? { untrusted } : {}), ...(r.human ? { human: r.human } : {}), ...nextMember(r.next) };
 }
 
 /** A failure as one JSON document: what --json prints, and what an MCP tool call returns. */
 export function errorBody(command: string, e: CliError): Record<string, unknown> {
   const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: retrySafe(e.code), ...(e.data ? { data: e.data } : {}) };
   const untrusted = untrustedPaths({ error: { data: e.data } });
-  return { ok: false, command, error, ...(untrusted.length ? { untrusted } : {}), ...(e.human ? { human: e.human } : {}), ...(e.next ? { next: e.next } : {}) };
+  return { ok: false, command, error, ...(untrusted.length ? { untrusted } : {}), ...(e.human ? { human: e.human } : {}), ...nextMember(e.next) };
 }
 
 export function emit(io: Io, r: Result): number {
@@ -171,7 +188,8 @@ const AGENT_WORDS = /\b(?:data|human|error|next)\.[a-z_]|\bthe person\b|--json\b
  * - The hints of an unknown flag (core/args.ts only) and of a missing argument (commands.ts withUsage) become the flags
  *   and the one line, then `Try: rightnow <command> --help`. A line that is only the command itself is left out.
  * - not_in_catalog says what RightNow takes for that field, from the CLI's own error.data. A malformed RIGHTNOW_TOKEN
- *   says to unset it. A run id hint names rightnow runs, and a withdraw refused names where the order stands.
+ *   says to unset it. A run id hint names rightnow runs, a withdraw or a stop refused names where the run stands, and
+ *   a kit pull of a run with no kit names where to see why.
  * - Any other hint drops the agent's --json, markdown backticks and a parenthesis naming data.*, and says "stop and tell
  *   the person: report ..." to the person as "report ...". A hint that still speaks to an agent (it names data.*,
  *   human.* or the person), or names a file of this repository, gives way to the code's own sentence for a person
@@ -358,7 +376,8 @@ function personWords(e: CliError, command?: string): string {
     .replace(/ \([^()]*\b(?:data|human|error|next)\.[a-z_][^()]*\)/g, "")
     .replace(/\bstop and tell the person: report\b/g, "report")
     .replace(/\bStop and tell the person: report\b/g, "Report")
-    .replace(/^Nothing changed\. Show the person the order's state: (rightnow run \S+)\.$/, "See where it stands: $1")
+    .replace(/^Nothing (?:changed|was sent)\. Show the person the (?:order|run)'s state: (rightnow run \S+)\.$/, "See where it stands: $1")
+    .replace(/^Nothing was downloaded, and there is no kit to pull\. Show the person data\.state from (rightnow run \S+) \(no_gain or failed\)\.$/, "See why: $1")
     .replace(/^Run rightnow runs for your runs\.$/, "Find it with: rightnow runs")
     .replace(/^Check the run id: rightnow runs lists yours\.$/, "Find your runs with: rightnow runs")
     .replace(/; ([a-z])/g, (_, c: string) => `. ${c.toUpperCase()}`);
@@ -442,7 +461,7 @@ export function nextStep(words: readonly string[], pos: { name: string; value: s
 /** A next step as a person types it: its argv (without --json unless kept), quoted for a POSIX shell, a <placeholder> left bare. */
 export function nextLine(n: Next, keepJson = false): string {
   const argv = !keepJson && n.argv.at(-1) === "--json" ? n.argv.slice(0, -1) : n.argv;
-  return argv.map((w) => (/^<[a-z ]+>$/.test(w) ? w : shellQuote(w))).join(" ");
+  return argv.map((w) => (PLACEHOLDER.test(w) ? w : shellQuote(w))).join(" ");
 }
 
 /** A plain table for people: columns padded, numbers right-aligned. */

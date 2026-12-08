@@ -2,6 +2,7 @@ import { COMMANDS, type Command, type Param } from "./commands.ts";
 import { servesKits } from "./core/agent.ts";
 import { parse, type Parsed } from "./core/args.ts";
 import { CliError, describeUnexpected, usage } from "./core/errors.ts";
+import { forOrder } from "./core/human.ts";
 import { errorBody, MCP_CALL_WAIT_S, resultBody, type AgentEvent, type Io, type Next } from "./core/output.ts";
 import { VERSION } from "./core/version.ts";
 import { stopBackground, windowCall, type WindowState } from "./trace/background.ts";
@@ -296,9 +297,12 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
     const err = e instanceof CliError ? e : usage("The arguments do not fit this tool.");
     return toolResult(errorBody(command, new CliError(err.code, err.message, err.exit, err.hint ? `${err.hint} ${takes(cmd)}` : takes(cmd))), true);
   }
+  let workspace: string | undefined;
   try {
     const parsed = parse(argv.slice(cmd.words.length), new Set(cmd.booleans ?? []));
     parsed.words.unshift(...cmd.words);
+    const pin = parsed.flags.get("workspace");
+    workspace = typeof pin === "string" ? pin : undefined;
     // The wait cap comes from code alone (waitCapOf): a tool's arguments become flags (argvOf), never a field of io.
     const waitCapS = Math.min(waitCapOf(cmd, parsed), ctx.waitCapS ?? Infinity);
     const io: Io = { out: () => {}, err: toStderr, json: true, signal: ctx.signal, onEvent: ctx.onEvent ?? (() => {}), waitCapS, entry: "mcp", servesKits: servesKits() };
@@ -307,7 +311,8 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
     if (window) return toolResult(resultBody(await windowCall(cmd, parsed, args as Record<string, unknown>, io, window)), false);
     return toolResult(resultBody(await cmd.run(parsed, io)), false);
   } catch (e) {
-    return toolResult(errorBody(command, describeUnexpected(e)), true);
+    // A tool that orders signs in again with a sign-in that may order (request:true), in the call's workspace.
+    return toolResult(errorBody(command, forOrder(describeUnexpected(e), cmd.words, workspace)), true);
   }
 }
 

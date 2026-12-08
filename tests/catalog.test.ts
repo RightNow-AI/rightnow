@@ -61,23 +61,31 @@ describe("the error codes", () => {
     for (const word of ["next", "argv", "error.data", "error.retry_safe", "retry_after_s", "stderr", "started", "running", "download", "recording", "reconnecting", "reconnected"]) {
       expect(catalog.json_flag).toContain(word);
     }
-    // Every ok result that does not exit 0 is named, deploy's not_verified with the run waits.
+    // Every event a command writes on stderr under --json, with the command that writes it.
+    for (const named of ["watching (trace metrics)", "bench_load (bench)", "sign_in_waits (login)", "run_move and run_waits_on_person (run --watch)", "run_log and run_restarted (logs --follow)"]) {
+      expect(catalog.json_flag).toContain(named);
+    }
+    // Every ok result that does not exit 0 is named, deploy's not_verified and run --watch's end with the run waits.
     expect(catalog.json_flag).toContain("rightnow deploy exits 3 when data.state is not_verified");
+    expect(catalog.json_flag).toContain("rightnow run --watch exits 0 when its kit is ready or verified, 3 when it ends with no gain and 1 when it fails.");
+    expect(catalog.json_flag).not.toContain("three exceptions");
   });
 });
 
 describe("the agent prompt", () => {
   test("every command it names in backticks is one the CLI has, with only that command's flags", () => {
     const lines = [...catalog.agent_prompt.matchAll(/`rightnow ([^`]+)`/g)].map((m) => m[1]!.split(" "));
-    expect(lines.length).toBeGreaterThan(10);
+    const named = new Set<string>();
     for (const words of lines) {
       const c = commandOf(words);
       expect(c, words.join(" ")).toBeDefined();
+      named.add(c!.name);
       for (const w of words.slice(c!.words.length).filter((w) => w.startsWith("--"))) {
         const known = w === "--json" || c!.params.some((p) => !p.positional && `--${p.name}` === w);
         expect(known, `${w} on rightnow ${c!.name}`).toBe(true);
       }
     }
+    expect([...named].sort()).toEqual(["deploy", "doctor", "login", "run", "runs", "whoami"]);
     // A flag named in running text is one a command has too.
     const flags = new Set(catalog.commands.flatMap((c) => c.params.filter((p) => !p.positional).map((p) => `--${p.name}`)));
     for (const [w] of catalog.agent_prompt.matchAll(/--[a-z][a-z-]*/g)) expect(w === "--json" || flags.has(w), w).toBe(true);
@@ -90,40 +98,38 @@ describe("the agent prompt", () => {
         .filter((c) => flag !== undefined || c.name !== name)
         .map((c) => (c.name === name && flag ? { ...c, params: c.params.filter((p) => p.name !== flag) } : c)),
     });
-    expect(() => agentPromptTemplate(without("kit verify", "last"))).toThrow("--last");
+    expect(() => agentPromptTemplate(without("deploy", "model"))).toThrow("--model");
+    expect(() => agentPromptTemplate(without("deploy", "gpu"))).toThrow("--gpu");
     expect(() => agentPromptTemplate(without("login", "wait"))).toThrow("--wait");
-    expect(() => agentPromptTemplate(without("kit serve"))).toThrow("kit serve");
+    expect(() => agentPromptTemplate(without("deploy"))).toThrow("deploy");
     expect(agentPromptTemplate(catalog)).toBe(catalog.agent_prompt);
   });
 
-  test("the page fills in the run and the model, and the kit lands in the folder the CLI's own next step names", () => {
+  test("the page fills in the run and the model, and deploy's kit lands in the folder the CLI's own next step names", () => {
     expect(catalog.agent_prompt).toContain("{run}");
     expect(catalog.agent_prompt).toContain("{model}");
     expect(prompt).not.toMatch(/\{run\}|\{model\}/);
-    expect(prompt).toContain(`rightnow kit pull ${RUN} --dir ${runFolder(RUN)} --json`);
+    expect(prompt).toContain(`rightnow deploy ${RUN} --json`);
+    expect(prompt).toContain(runFolder(RUN));
     expect(prompt).toContain("the weights of Qwen/Qwen3-4B");
     expect(prompt).toContain(catalog.install.binary);
   });
 
-  test("it keeps the safe order: ask, doctor, sign in, pull, check, find weights, ask, measure, show, send, then serve", () => {
+  test("it keeps the safe order: ask, doctor, sign in, the run, one yes, the deploy loop and its ends, then the person's own start", () => {
     const order = [
       "ask me, then install it",
       "`rightnow doctor --json`",
       "`rightnow whoami --json`",
       "`rightnow login --json`",
       `\`rightnow run ${RUN} --json\``,
-      `\`rightnow kit pull ${RUN}`,
-      "`rightnow kit check KIT --json`",
+      `\`rightnow deploy ${RUN} --json\``,
+      "Ask me once before its first run",
+      "needs_model",
       "never download weights",
-      "Ask me once before you start the engine",
-      "`rightnow kit warm KIT --model MODEL_DIR --json`",
-      "This call sends nothing: `rightnow kit verify KIT --model MODEL_DIR --json`",
-      "show me data.program.verdict and the parity first",
-      "`rightnow kit verify KIT --model MODEL_DIR --last --post --json`",
-      'Only if the measuring call ended with ok true and data.program.verdict "verified"',
-      "`rightnow kit serve KIT --model MODEL_DIR --json`",
-      "Do not start it yourself",
-      "`rightnow kit rollback KIT --model MODEL_DIR --json`",
+      "Exit 8",
+      "data.lines",
+      "Start the kit beside your server on port N?",
+      "Never run it yourself",
     ];
     let at = -1;
     for (const part of order) {
@@ -131,8 +137,22 @@ describe("the agent prompt", () => {
       expect(i, part).toBeGreaterThan(at);
       at = i;
     }
-    expect(prompt).toContain("send nothing and tell me its error.code");
+    // One deploy line, run again only while it moves: no kit step of its own, no serve line the agent starts.
+    expect(prompt).toMatch(/again while data\.state reads verifying,? or needs_model/);
+    for (const word of ["kit_os", "kit_does_not_fit", "error.hint", "Exit 3", "not_verified", "data.verdict", "data.port", "Roll back"]) expect(prompt, word).toContain(word);
+    expect(prompt).not.toMatch(/`rightnow kit /);
+    expect(prompt).toContain("never stop a server, and never move my traffic");
     expect(prompt).toContain("never send prompts, answers, keys, host names or file paths anywhere");
+  });
+
+  test("no prompt sends the person to the link that carries the sign-in code: each shows human.say word for word", () => {
+    const all = { prompt: catalog.agent_prompt, review: catalog.agent_review_prompt, continue: catalog.agent_continue_prompt, start: catalog.agent_start_prompt };
+    for (const [name, text] of Object.entries(all)) expect(text, name).not.toContain("verification_uri_complete");
+    for (const name of ["prompt", "review", "continue"] as const) {
+      expect(all[name], name).toContain("show me human.say word for word, which names the page and the code apart, and never a link that holds the code");
+      // The page the person opens is the bare one: they enter the code there, it never arrives filled in.
+      expect(all[name], name).not.toContain("check the page shows the code");
+    }
   });
 
   test("its words are plain: no semicolon, no long dash, nothing promised that is not built", () => {
@@ -299,7 +319,11 @@ describe("the guide and the prompt that starts an optimization", () => {
     const { sha256 } = await import("../src/agent/check.ts");
     expect(r.data).toEqual({ guide: catalog.agent_guide, prompt: catalog.agent_start_prompt, guide_url: catalog.agent_guide_url, guide_sha256: sha256(catalog.agent_guide) });
     emit(io, r);
-    expect(outs[0]).toBe(catalog.agent_guide.trimEnd());
+    // A person is handed the prompt to paste, and the agent it starts reads the guide by itself.
+    expect(outs[0]!.startsWith("Paste this into your coding agent:\n\n")).toBe(true);
+    expect(outs[0]).toContain(catalog.agent_start_prompt.trimEnd());
+    expect(outs[0]!.trimEnd().endsWith(`rightnow guide --json, or ${catalog.agent_guide_url}.`)).toBe(true);
+    expect(outs[0]).not.toContain(catalog.agent_guide.trimEnd());
     const mcp = (await callTool(cmd, {})) as { isError: boolean; structuredContent: { data: unknown } };
     expect(mcp.isError).toBe(false);
     expect(mcp.structuredContent.data).toEqual(r.data);

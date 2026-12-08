@@ -80,9 +80,32 @@ export function forRun(e: unknown, runId: string): unknown {
   return new CliError(e.code, e.message, e.exit, e.hint.replace(bare, reportTo(runId)), { next: e.next, data: e.data, human: e.human });
 }
 
+/** The file system's answers that mean this machine refused a write: a full disk, or a folder this user cannot write. */
+export const LOCAL_WRITE_ERRNO = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "ENOTDIR", "EISDIR"]);
+
+/** System calls that read or reach a process, never write: the same answer from one of them is not a refused write. */
+const NOT_A_WRITE = new Set(["read", "scandir", "opendir", "kill", "spawn", "uv_spawn", "connect", "listen"]);
+
+/** Why this machine refused a write (error.data.reason of local_write), or null when `error` is not such a refusal. */
+export function localWriteReason(error: unknown): "disk_full" | "not_writable" | null {
+  const { code, syscall } = error instanceof Error ? (error as NodeJS.ErrnoException) : {};
+  if (typeof code !== "string" || !LOCAL_WRITE_ERRNO.has(code)) return null;
+  if (typeof syscall === "string" && NOT_A_WRITE.has(syscall)) return null;
+  return code === "ENOSPC" || code === "EDQUOT" ? "disk_full" : "not_writable";
+}
+
 /** An unexpected error is reported by its type only: its message may carry a path or a value. */
 export function describeUnexpected(error: unknown): CliError {
   if (error instanceof CliError) return error;
+  // A write this machine refused is the person's to fix, never RightNow's: no path goes into the words or the data.
+  const reason = localWriteReason(error);
+  if (reason !== null) {
+    const message = reason === "disk_full" ? "The disk is full, so the file could not be written." : "This user cannot write to the folder it needs.";
+    // The sign-in's folder in the same words as the store's own refusals (auth/store.ts privateFolderHint).
+    const home = process.platform === "win32" ? "your profile" : "your home folder";
+    const hint = `Free disk space, or name a folder this user can write (--dir for a kit, --out for a file). For the sign-in, set RIGHTNOW_CONFIG_DIR to the full path of a new folder in ${home} that only rightnow uses. Then run the same command again.`;
+    return new CliError("local_write", message, "machine", hint, { data: { reason } });
+  }
   const kind = error instanceof Error ? error.name : typeof error;
   return new CliError("internal", `Something unexpected failed (${kind}).`, "failed", `Run the command again. ${tellPerson(null, "If it fails again")}`);
 }

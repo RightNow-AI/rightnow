@@ -1,4 +1,5 @@
 import { isLoopback } from "../api/client.ts";
+import { SIGN_IN_HINT } from "./codes.ts";
 import { CliError, runPage, tellPerson } from "./errors.ts";
 import { nextLine, nextStep, type Human, type Next } from "./output.ts";
 
@@ -41,6 +42,22 @@ export function shownToPerson(link: string, api: string): boolean {
 }
 
 /**
+ * Whether `link` is a bare page to type `code` on: no query, no fragment, and the code nowhere in its path (with its dash
+ * or without, in any case). Only such a page is shown with a code, so a page handed on never approves on one click.
+ */
+export function barePage(link: string, code: string): boolean {
+  try {
+    const u = new URL(link);
+    if (u.search !== "" || u.hash !== "" || /[?#]/.test(u.href)) return false;
+    const path = decodeURIComponent(u.pathname).toUpperCase();
+    const c = code.toUpperCase();
+    return !path.includes(c) && !path.includes(c.replaceAll("-", ""));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The owner approves this terminal's code on the page the server named: then the same login call finishes it. The page
  * is checked here once more (auth/login.ts checked it on the way in), so no path hands an agent a page off the site.
  */
@@ -74,14 +91,47 @@ export function approveTerminal(pending: { api: string; verification_uri: string
   if (!shownToPerson(pending.verification_uri, pending.api)) {
     throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", tellPerson(null));
   }
+  if (!barePage(pending.verification_uri, pending.user_code)) {
+    throw new CliError("server", "The server's sign-in answer was not complete.", "network", `${SIGN_IN_HINT} ${tellPerson(null, "If it repeats")}`);
+  }
   const link = pending.verification_uri;
   const say = retry === null ? approveSay(link, pending.user_code) : fallbackSay(link, pending.user_code, retry);
   return { action: "approve_terminal", link, code: pending.user_code, say, wait_command: nextLine(wait, true) };
 }
 
-/** This terminal is not signed in: `rightnow login` starts a sign-in the owner approves. */
-export function signIn(): Human {
-  return { action: "sign_in", link: DEVICE_PAGE, say: SIGN_IN_SAY, wait_command: nextLine(nextStep(["login"], null), true) };
+/**
+ * This terminal is not signed in: `rightnow login` starts a sign-in the owner approves. With `request`, the sign-in
+ * starts as one that may order (`rightnow login --request`), so the owner approves once. With `workspace`, the sign-in
+ * names the workspace it must be in.
+ */
+export function signIn(request = false, workspace?: string): Human {
+  return { action: "sign_in", link: DEVICE_PAGE, say: SIGN_IN_SAY, wait_command: nextLine(nextStep(["login"], null, { request: request || undefined, workspace }), true) };
+}
+
+/** The commands that need a sign-in made with `rightnow login --request` (their summaries say so). */
+export const REQUEST_COMMANDS: readonly string[] = ["catalog", "optimize", "withdraw", "stop"];
+
+/** A workspace's slug, the only shape `--workspace` takes (remote.ts checks the same): any other value is never handed on. */
+const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
+/**
+ * A sign-in error of a command that orders (REQUEST_COMMANDS): its next sign-in is one that may order, so the owner
+ * approves once and the same call then goes through. The hint (its start and its wait), the human block and next all
+ * name `login --request`, with the call's --workspace when it had one in a slug's shape (login would refuse any other).
+ * Any other error, and a refused RIGHTNOW_TOKEN (its hint never names a sign-in here), stays as it is.
+ */
+export function forOrder(e: CliError, words: readonly string[], workspace?: string): CliError {
+  const plain = "rightnow login --json";
+  if (!REQUEST_COMMANDS.includes(words.join(" "))) return e;
+  if ((e.code !== "signed_out" && e.code !== "token_expired") || !e.hint?.includes(plain)) return e;
+  const pin = workspace !== undefined && SLUG.test(workspace) ? workspace : undefined;
+  const login = pin === undefined ? "rightnow login --request" : `rightnow login --request --workspace ${pin}`;
+  const again = new CliError(e.code, e.message, e.exit, e.hint.replaceAll(plain, `${login} --json`), {
+    data: e.data,
+    human: signIn(true, pin),
+    next: [nextStep(["login"], null, { request: true, workspace: pin })],
+  });
+  return Object.assign(again, { person: `Run ${login}, then have the workspace owner approve it.` });
 }
 
 /**

@@ -104,7 +104,8 @@ function payAgain(e: unknown, id: string, same: Next): unknown {
   const opensUtc = typeof e.data?.opens_utc === "string" ? e.data.opens_utc : null;
   const lock = e.data?.kit_lock;
   const hint = kitPayHint(e.code, id, { opensUtc, clearing: lock === undefined || lock === "clearing", again: nextLine(same, true) });
-  return new CliError(e.code, e.message, e.exit, hint, { data: e.data, human: e.human ?? pay(id), next: [runUntilDone(id), same] });
+  // payment_not_cleared keeps the pull's own block, none while the payment clears. A kit not bought always has one.
+  return new CliError(e.code, e.message, e.exit, hint, { data: e.data, human: e.code === "kit_not_bought" ? (e.human ?? pay(id)) : e.human, next: [runUntilDone(id), same] });
 }
 
 /**

@@ -223,10 +223,6 @@ export function readEngineFrom(run: Run): { engine: NonNullable<Report["engine"]
   return null;
 }
 
-export function readEngine(run: Run): Report["engine"] {
-  return readEngineFrom(run)?.engine ?? null;
-}
-
 /** systemd runs this machine (sd_booted): installed alone, as in most containers, it runs nothing. */
 export const systemdRunning = (): boolean => existsSync("/run/systemd/system");
 

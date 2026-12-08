@@ -2,12 +2,12 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
 import { apiBase, call, requestClosed, toError, unreadable4xx, utcTime } from "./api/client.ts";
-import { BrowserEnded, ParRefused, browserLines, browserHere, openBrowser, startBrowser, type BrowserOutcome, type BrowserWait } from "./auth/browser.ts";
+import { BrowserEnded, ParRefused, REQUEST_ID, browserLines, browserHere, openBrowser, startBrowser, type BrowserOutcome, type BrowserWait } from "./auth/browser.ts";
 import { ERRORS, SIGN_IN_HINT } from "./core/codes.ts";
 import { signIn } from "./core/human.ts";
 import type { Env } from "./auth/session.ts";
 import type { BrowserPending } from "./auth/store.ts";
-import { defaultLabel, LABEL, PLAIN_SCOPE, poll, start, type Polled, type SignInScope } from "./auth/login.ts";
+import { defaultLabel, holdsOrderScope, LABEL, pendingHere, PLAIN_SCOPE, poll, start, type Polled, type SignInScope } from "./auth/login.ts";
 import { authed, clean, current, REQUEST_SCOPE, type Session } from "./auth/session.ts";
 import { hostLabel } from "./core/agent.ts";
 import { askFlags, candidateWords, oneJobAsk, oneJobClosed, oneJobRows, orderBody, readCandidates, readQuoteLines, readRunOneJob, runOneJobLines, targetWords, type Candidate, type RunOneJob, type Target } from "./one-job.ts";
@@ -94,6 +94,23 @@ const ORDER_STATES = ["requested", "quoted", "declined"] as const;
 // is the ask's own refusal of a private model. Any other word reads "unknown".
 const CANNOT_RUN_WHY = ["engine_card", "gated_model", "not_a_text_model", "weights_do_not_fit", "listing_files", "custom_code", "second_model",
   "config_path", "gpus_do_not_split", "gpu_count_off_road", "params_over_limit", "private_model"] as const;
+// Each of those words as a person reads it, on a check's reach row and an order's declined row. The JSON keeps the code.
+const CANNOT_RUN_WORDS: Readonly<Record<(typeof CANNOT_RUN_WHY)[number], string>> = {
+  engine_card: "RightNow does not run this GPU type or engine yet",
+  gated_model: "the model is gated on Hugging Face",
+  private_model: "the model is private on Hugging Face",
+  not_a_text_model: "it is not a text model",
+  weights_do_not_fit: "its weights do not fit these GPUs",
+  listing_files: "its files did not read on Hugging Face, check the name",
+  custom_code: "it needs its own code to load, which RightNow does not run yet",
+  second_model: "it needs a second model",
+  config_path: "its config is one RightNow does not read yet",
+  gpus_do_not_split: "it does not split across this many GPUs",
+  gpu_count_off_road: "RightNow does not run it on this many GPUs",
+  params_over_limit: "it is larger than RightNow takes today",
+};
+// The cannot-run words another GPU count may answer differently: a check that meets one names the count to try.
+const OTHER_COUNT_WHY: readonly string[] = ["weights_do_not_fit", "gpus_do_not_split", "gpu_count_off_road"];
 // Why a stored order carries no quote yet: a request in the largest sizes (quoted on its run page), or (engine_cannot_run) never.
 const UNQUOTED = ["prices_unpublished", "size_unreadable", "gpu_unlisted", "band_unpriced", "engine_cannot_run", "engine_by_hand"] as const;
 const GAIN_STATES = ["measured", "none_yet"] as const;
@@ -171,19 +188,25 @@ function inCatalog(c: Catalog, gpu: string, count: number, preference: string): 
   if (!(c.preferences as readonly string[]).includes(preference)) throw refuse("preference", `RightNow does not take the preference ${preference} today.`, c.preferences);
 }
 
+/** Counts as a person reads them: "1", "1 or 2", "1, 2, 4 or 8". */
+const countWords = (counts: readonly number[]): string =>
+  counts.length > 1 ? `${counts.slice(0, -1).join(", ")} or ${counts.at(-1)}` : counts.join("");
+
 function catalogText(c: Catalog): string {
   const on = (gpu: string, counts: number[]) => `${counts.join(", ")}x ${c.gpus.find((g) => g.kind === gpu)?.name ?? gpu}`;
   const first = c.gpus[0];
   return [
     "What RightNow takes for an optimization today:",
-    `  GPUs: ${c.gpus.length ? c.gpus.map((g) => `${on(g.kind, g.counts)} (--gpu ${g.kind})`).join(", ") : "none"}`,
+    // One GPU type a line: its name, the flag that names it, and how many of it a run takes at once.
+    ...(c.gpus.length ? ["  GPUs:", ...c.gpus.map((g) => `    ${g.name} (--gpu ${g.kind}): ${countWords(g.counts)} at once`)] : ["  GPUs: none"]),
     `  preferences: ${c.preferences.length ? c.preferences.join(", ") : "none"}`,
     `  quoted at once: ${c.auto_quote.max_params > 0 && c.auto_quote.models.length
       ? `${c.auto_quote.models.map((m) => `${m.architecture} on ${on(m.gpu, m.counts)}`).join(", ")}, up to ${fmt(c.auto_quote.max_params)} parameters`
       : "none today"}`,
     `  gain measured: ${c.measured.length ? c.measured.map((m) => `${m.hf_repo} on ${on(m.gpu, [m.count])}`).join(", ") : "none yet"}`,
     "Another model on these GPUs is a request only in the largest sizes, quoted on its run page. Anything else no run can take yet is answered not yet, with its reason.",
-    first ? `Ask: rightnow optimize <org/name> --gpu ${first.kind} --count ${first.counts[0]} --json` : "Nothing can be asked from this terminal today.",
+    // The free fit check comes first: it orders nothing. <org/name> is a placeholder, so this is a line for a person only.
+    first ? `Next: rightnow check <org/name> --gpu ${first.kind} --count ${first.counts[0]}` : "Nothing can be asked from this terminal today.",
   ].join("\n");
 }
 
@@ -246,7 +269,7 @@ function orderAsk(p: Parsed) {
   const gpuArg = req(p, "gpu", "the GPU type, such as b200");
   const countArg = num(p, "count", 1, MAX_GPUS);
   if (countArg !== undefined && !Number.isInteger(countArg)) throw usage("--count takes a whole number of GPUs.");
-  if (countArg === undefined && !gpuArg.includes(":")) throw usage("--count is required: how many GPUs, as rightnow catalog lists them.");
+  if (countArg === undefined && !gpuArg.includes(":")) throw usage("--count is required: how many GPUs of that type, such as --count 1.");
   const preference = str(p, "preference") ?? "speed_per_user";
   if (!(PREFERENCES as readonly string[]).includes(preference)) throw usage(`--preference takes ${PREFERENCES.join(", ")}.`);
   const engine = str(p, "engine");
@@ -268,7 +291,7 @@ function orderAsk(p: Parsed) {
   // today goes by its full path, so the line runs from any folder and over MCP.
   const yoursToday = str(p, "yours-today");
   const again = { ...askFlags(ask, yoursToday !== undefined ? resolve(pathArg(yoursToday)) : undefined), ...kept };
-  return { model, gpu, count, preference, body, ask, today, again };
+  return { model, gpu, count, preference, body, ask, today, again, kept };
 }
 
 // ---- what an ask would get, asked without asking (POST /check, 2.2.0): the same decision the order ask makes, with
@@ -276,9 +299,9 @@ function orderAsk(p: Parsed) {
 // today, an estimate: the order's own quote, fixed when it is asked, is what the owner pays.
 const REACH = ["quote_at_once", "quote_by_hand", "cannot_run"] as const;
 const REACH_WORDS: Readonly<Record<(typeof REACH)[number], string>> = {
-  quote_at_once: "quoted at once when asked",
-  quote_by_hand: "a request when asked: its quote comes on its run page",
-  cannot_run: "no run can take it, so it would not be quoted",
+  quote_at_once: "quoted at once",
+  quote_by_hand: "a request: its quote comes on its run page",
+  cannot_run: "no run can take it yet",
 };
 export const ESTIMATE_TEXT = "Estimated at today's prices. The order's quote is what you pay.";
 
@@ -318,18 +341,21 @@ const dollars = (c: number | null) => (c === null ? "?" : `$${(c / 100).toLocale
 
 function checkText(c: CheckData, asked: { model: string; candidates: readonly Candidate[]; target: Target | null }): string {
   const q = c.quote;
-  const step = c.step ? stepLine(c.step) : null;
+  // The step an order would take next: no order exists yet, so it reads as what follows once ordered, and a check no
+  // run can take names none.
+  const noRun = c.reach === "cannot_run" || c.step?.code === "cannot_run";
+  const step = c.step && !noRun ? stepLine(c.step) : null;
   return [
-    `${c.reach === "cannot_run" ? marks().failed : marks().done} Checked ${asked.model} on ${candidateWords(asked.candidates)}. Nothing was asked or stored.`,
+    `${c.reach === "cannot_run" ? marks().failed : marks().done} Checked ${asked.model} on ${candidateWords(asked.candidates)}. Free: nothing was ordered or stored.`,
     ...rows([
       // What was asked about, in the run's own words: the target is an input and a stop rule.
       ["target", asked.target ? targetWords(asked.target) : null],
-      ["reach", `${c.reach === "unknown" ? "unknown" : REACH_WORDS[c.reach]}${c.why !== null && c.why !== "unknown" ? ` (${c.why.replace(/_/g, " ")})` : ""}`],
+      ["reach", `${c.reach === "unknown" ? "unknown" : REACH_WORDS[c.reach]}${c.why !== null && c.why !== "unknown" ? ` (${CANNOT_RUN_WORDS[c.why]})` : ""}`],
       ["run", q ? dollars(q.run_cents) : null],
       ["kit", q ? `${dollars(q.kit_cents)}, less the run ${dollars(q.kit_less_run_cents)}` : null],
       ["run budget", q && q.run_minutes !== null ? `${fmt(q.run_minutes)} minutes` : null],
       ["gain", c.gain_state === "measured" ? "measured on this model" : c.gain_state === "none_yet" ? "none measured yet" : null],
-      ["next step", step === null ? null : step.replace(/^\s*next step: /, "")],
+      ["once ordered", step === null ? null : step.replace(/^\s*next step: /, "")],
     ]),
     ...(q ? [`  ${ESTIMATE_TEXT}`] : []),
   ].join("\n");
@@ -589,16 +615,24 @@ const keeperNotStarted = (): CliError => new CliError("server", "The browser sig
 function liveBrowser(base: string, env: Env, scope: SignInScope): BrowserPending | null {
   const r = store.readPending(env);
   if (r === null || !("method" in r) || r.api !== base || r.scope !== scope) return null;
+  return stillWaits(r, env) ? r : null;
+}
+
+/**
+ * Whether a browser record still waits on its page, or holds its keeper's answer. One past its window with no answer
+ * is cleared.
+ */
+function stillWaits(r: BrowserPending, env: Env): boolean {
   // An outcome is the answer the keeper left: it reads (and clears) even when the keeper is gone.
-  if (r.outcome) return r;
-  if (r.pid === process.pid) return r;
+  if (r.outcome) return true;
+  if (r.pid === process.pid) return true;
   if (!Number.isFinite(Date.parse(r.expires_utc)) || Date.parse(r.expires_utc) <= Date.now()) {
     store.clearPending(env);
-    return null;
+    return false;
   }
   // A dead keeper is the watcher's answer to read (it clears the record and says the sign-in failed), not a quiet
   // fallback to a new sign-in: the record stays for watchBrowser.
-  return r;
+  return true;
 }
 
 function pidAlive(pid: number): boolean {
@@ -615,27 +649,36 @@ function pidAlive(pid: number): boolean {
  * A later `login --json` (or an MCP call) while a browser sign-in waits: watch the record every 500 ms until it turns
  * into credentials, an outcome, or the time is up. The keeper does the waiting on the callback; this only reads.
  * `before` is the refresh token saved when the login command began (null: none), so the answer can tell a new sign-in
- * from the one that was already here.
+ * from the one that was already here. `link` is the page this call came to watch, as its record named it: only the
+ * sign-in redeemed with that page's request id answers it. A record that names another page (a `login --new` since,
+ * from any terminal on this config folder) is this page's record gone: its outcome, link and scope are never read,
+ * cleared or handed back here.
  */
-async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: number, again: Next, io: Io, deviceFlag: boolean, before: string | null): Promise<Result> {
+async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: number, again: Next, io: Io, deviceFlag: boolean, before: string | null, link: string): Promise<Result> {
   const end = callEnd(io);
   const deadline = Math.min(Date.now() + waitS * 1000, end ?? Infinity);
-  const record = liveBrowser(base, env, scope);
+  const page = requestIdOf(link);
+  /** The record of the page this call watches, or null when the record is gone or names anything else. */
+  const own = (): BrowserPending | null => {
+    const r = store.readPending(env);
+    return r !== null && "method" in r && r.link === link ? r : null;
+  };
+  const record = own();
   // The page this call came to watch is already gone: its answer is the sign-in saved, or none. Never a code instead.
-  if (!record) return pageGone(base, env, scope, again, io, end, before);
+  if (record === null || !stillWaits(record, env)) return pageGone(base, env, scope, again, io, end, before, page);
   // A person: the page already open (checked like every block, so never a page off the site), and the wait. With no
   // wait, the pending answer shows the same block on stdout.
   if (!io.json && waitS > 0) toPerson(io, browserLines(approveInBrowser(record.link, base, again).link, waitS));
   for (;;) {
-    const r = store.readPending(env);
-    if (r === null || !("method" in r)) return pageGone(base, env, scope, again, io, end, before);
-    if ("method" in r && r.outcome) {
+    const r = own();
+    if (r === null) return pageGone(base, env, scope, again, io, end, before, page);
+    if (r.outcome) {
       store.clearPending(env);
       if (r.outcome === "access_denied") throw new CliError("access_denied", "The sign-in was turned down in the browser.", "auth", `Ask the person before you start again. ${SIGN_IN_HINT}`);
       if (r.outcome === "expired") throw new CliError("code_expired", "The sign-in expired before it was approved.", "auth", SIGN_IN_HINT, { human: signIn() });
       throw new CliError("server", "The sign-in ended without signing in.", "network", `Run the sign-in again: ${nextLine(again)}.`);
     }
-    if ("method" in r && r.pid !== process.pid && !pidAlive(r.pid)) {
+    if (r.pid !== process.pid && !pidAlive(r.pid)) {
       // The keeper is gone and left no answer: the sign-in failed, and its record goes.
       store.clearPending(env);
       throw new CliError("server", "The sign-in ended without signing in.", "network", `Run the sign-in again: ${nextLine(again)}.`);
@@ -653,28 +696,33 @@ async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: n
 }
 
 /**
- * A browser sign-in's record is gone: signed in when this machine's sign-in is saved (the keeper exchanged and cleared
- * it), else the sign-in failed (a dead keeper with no credentials). Other ends clear the record too: an Allow on
- * another page of this machine, or `login --new` in another window. So a page that asked for the order scope is
- * answered only by a sign-in RightNow says holds it, and `already` is true when the saved sign-in is the one that was
- * here when the login command began (`before`), never one this call made.
+ * The request id a browser page's link carries in its fragment, or null when the link names none. The keeper saves its
+ * sign-in with this id (its hash, on disk only), so a watcher finds that page's sign-in and no other.
  */
-async function pageGone(base: string, env: Env, scope: SignInScope, again: Next, io: Io, end: number | null, before: string | null): Promise<Result> {
-  const creds = await store.read(env);
+function requestIdOf(link: string): string | null {
+  const at = link.indexOf("#");
+  const id = at < 0 ? "" : link.slice(at + 1);
+  return REQUEST_ID.test(id) ? id : null;
+}
+
+/**
+ * A browser sign-in's record is gone: signed in only when the sign-in saved here was redeemed with this page's request
+ * id (`page`: the keeper exchanged, saved and cleared it). Any other end reads as the sign-in failed: a dead keeper
+ * with no credentials, an Allow on another page of this machine, another terminal's code, or `login --new` in another
+ * window. Their sign-in stays saved, but it is never this page's answer. A page that asked for the order scope is
+ * answered only by its own sign-in when RightNow says that sign-in holds it (GET /me with its own access token, never
+ * whatever is saved here now), and `already` is true when the saved sign-in is the one that was here when the login
+ * command began (`before`), never one this call made.
+ */
+async function pageGone(base: string, env: Env, scope: SignInScope, again: Next, io: Io, end: number | null, before: string | null, page: string | null): Promise<Result> {
+  const againHint = `Run the sign-in again: ${nextLine(again)}.`;
+  const creds = page === null ? null : await store.readRedeemed(page, env);
   if (creds && creds.api === base) {
-    if (scope === REQUEST_SCOPE) {
-      const now = await byEnd(end, (signal) => signedIn(base, signal), again, io.signal);
-      if (now === null) throw new CliError("server", "The sign-in ended without signing in.", "network", `Run the sign-in again: ${nextLine(again)}.`);
-      if (!now.scopes.includes(REQUEST_SCOPE)) {
-        throw new CliError("insufficient_scope", "The sign-in saved here may not ask RightNow for an optimization.", "auth",
-          "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner approves a sign-in that may ask.",
-          { next: [nextStep(["login"], null, { request: true })] });
-      }
-    }
+    if (scope === REQUEST_SCOPE) await byEnd(end, (signal) => holdsOrderScope(base, creds, signal, againHint), again, io.signal);
     const already = before !== null && creds.refresh_token === before;
     return { command: "login", data: { state: "signed_in", already, workspace: creds.workspace, expires_utc: creds.expires_utc }, text: signedInText(creds.workspace.name) };
   }
-  throw new CliError("server", "The sign-in ended without signing in.", "network", `Run the sign-in again: ${nextLine(again)}.`);
+  throw new CliError("server", "The sign-in ended without signing in.", "network", againHint);
 }
 
 /**
@@ -715,9 +763,10 @@ async function runBrowser(base: string, env: Env, scope: SignInScope, label: str
     const started = await startKeeper(base, env, scope, who, io, noBrowser, renew);
     const d = started.data as { state?: unknown; method?: unknown; link?: unknown };
     // Over MCP the call answers at once, as before: the host shows the person the page from its result.
-    if (waitS > 0 && io.waitCapS === undefined && d.state === "pending" && d.method === "browser") {
-      event(io, { event: "sign_in_waits", method: "browser", link: typeof d.link === "string" ? d.link : null });
-      return watchBrowser(base, env, scope, waitS, again, io, deviceFlag, before);
+    if (waitS > 0 && io.waitCapS === undefined && d.state === "pending" && d.method === "browser" && typeof d.link === "string") {
+      event(io, { event: "sign_in_waits", method: "browser", link: d.link });
+      // The page this call answered with is the one it watches, even if its keeper ends before the watch begins.
+      return watchBrowser(base, env, scope, waitS, again, io, deviceFlag, before, d.link);
     }
     return started;
   }
@@ -843,7 +892,8 @@ async function runDevice(base: string, env: Env, scope: SignInScope, label: stri
       method: "device",
       user_code: pd.user_code,
       verification_uri: pd.verification_uri,
-      verification_uri_complete: pd.verification_uri_complete,
+      // Never the link that carries the code (as the browser answer): the person reads the page and the code apart.
+      verification_uri_complete: null,
       expires_utc: pd.expires_utc,
       new_code: started.fresh,
       approve_by: "workspace_owner",
@@ -1271,7 +1321,7 @@ const STEP_WORDS: Readonly<Record<StepCode, string>> = {
   approve_terminal: "the owner approves this terminal's sign-in",
   quote_by_hand: "the request's quote comes on its run page",
   add_funds: "the owner adds funds before the quote",
-  cannot_run: "none: RightNow cannot run this model on these GPUs",
+  cannot_run: "none: no run can take it",
   pay_run: "the owner pays on the run's page",
   start_run: "the owner presses Start on the run's page (the credit pays it)",
   quote_ended: "the quote ended: asking again replaces it",
@@ -1362,7 +1412,11 @@ function runBlock(d: RunData, view = true, here = true): string {
   const person = unpaid(d);
   const pull = pullLine(d, here) !== null;
   const m = marks();
-  const machine = `${d.order.gpu_count ?? "?"}x ${gpuWords(d.order.gpu_name)}, ${d.order.engine ?? "?"} ${d.order.engine_version ?? ""}`.trimEnd();
+  // The GPUs and the engine, each only once RightNow has set it: never a lone "?" for a part not picked yet.
+  const machine = [
+    d.order.gpu_count !== null && d.order.gpu_name !== null ? `${d.order.gpu_count}x ${gpuWords(d.order.gpu_name)}` : null,
+    d.order.engine !== null ? `${d.order.engine} ${d.order.engine_version ?? ""}`.trim() : null,
+  ].filter((x): x is string => x !== null).join(", ");
   const st = d.step && d.step.code !== "unknown" ? d.step : null;
   const step = st ? stepLine(st) : null;
   const oneJob = d.one_job ? runOneJobLines(d.one_job) : null;
@@ -1394,7 +1448,7 @@ function runBlock(d: RunData, view = true, here = true): string {
   const kept = rows(pairs.map(([k, v]) => [k.padEnd(width), v] as const));
   return [
     ...(view ? [`View the run at ${runPage(d.id)}`] : []),
-    `${kept.length ? head.padEnd(2 + width + 3) : `${head}  `}${machine}`,
+    machine === "" ? head : `${kept.length ? head.padEnd(2 + width + 3) : `${head}  `}${machine}`,
     ...kept,
     // The one job's fit table, one GPU type a line: the numbers under their heads.
     ...(oneJob?.table ? ["", ...table(oneJob.table.head, oneJob.table.rows).split("\n").map((l) => `  ${l}`)] : []),
@@ -1434,7 +1488,7 @@ export function settled(d: RunData): boolean {
 const ENDED_STEPS: readonly string[] = ["ended", "quote_ended", "cannot_run", "no_kit"];
 
 /** An order that ended with no kit to come, read from its step, whatever its state still reads. */
-export const endedStep = (d: RunData): boolean => (d.step ?? null) !== null && ENDED_STEPS.includes(d.step!.code);
+export const endedStep = (d: { step?: Step | null }): boolean => (d.step ?? null) !== null && ENDED_STEPS.includes(d.step!.code);
 
 /**
  * Where `run --wait --until done` hands the run back to the agent: it settled (its order ended included), or something
@@ -2052,8 +2106,17 @@ export function stageList(m: MarkSet) {
   let goingSaid = "";
   const current = (): Stage | null => STAGES.reduce<Stage | null>((at, s) => (seen.has(s) ? s : at), null);
   const took = (s: StageSeen): string | null => (s.first !== null && s.last !== null && s.last - s.first >= 1_000 ? span(Math.round((s.last - s.first) / 1_000)) : null);
-  const detail = (s: StageSeen): string[] =>
-    [s.step ? stageWords(s.step) : null, s.status !== null && s.status !== "started" ? s.status : null, s.eta_s !== null ? `~${Math.round(s.eta_s / 60)} min left` : null, s.gpu].filter((x): x is string => x !== null);
+  // The time left as the step's own estimate says it. With `now` (the live line) it counts down from when the step
+  // happened, and says nothing once the estimate has run out; a line that stays (going) keeps the estimate as sent. A
+  // clock behind the server's counts no time gone, as the time the stage has run does.
+  const left = (s: StageSeen, now?: number): string | null => {
+    if (s.eta_s === null) return null;
+    if (now === undefined) return `~${Math.round(s.eta_s / 60)} min left`;
+    const rest = s.eta_s - Math.max(0, now - (s.step_at ?? s.first ?? now)) / 1_000;
+    return rest >= 60 ? `~${Math.ceil(rest / 60)} min left` : rest > 0 ? "under a minute left" : null;
+  };
+  const detail = (s: StageSeen, now?: number): string[] =>
+    [s.step ? stageWords(s.step) : null, s.status !== null && s.status !== "started" ? s.status : null, left(s, now), s.gpu].filter((x): x is string => x !== null);
   const line = (mark: string, stage: Stage, parts: readonly (string | null)[]): string =>
     `  ${mark} ${stageWords(stage).padEnd(STAGE_W)}  ${parts.filter((x): x is string => x !== null).join("  ")}`.trimEnd();
   return {
@@ -2115,7 +2178,7 @@ export function stageList(m: MarkSet) {
       const cur = current();
       if (cur === null || said.has(cur)) return null;
       const s = seen.get(cur)!;
-      return line(frame, cur, [...detail(s), s.first !== null ? span(Math.max(0, Math.round((now - s.first) / 1_000))) : null]);
+      return line(frame, cur, [...detail(s, now), s.first !== null ? span(Math.max(0, Math.round((now - s.first) / 1_000))) : null]);
     },
   };
 }
@@ -2378,15 +2441,18 @@ export const REMOTE_COMMANDS: Command[] = [
       const before = (await store.read(process.env))?.refresh_token ?? null;
       // A start (no --wait) on a browser sign-in that already ended by itself (its window ran out, or its exchange
       // failed) begins afresh: that end was an earlier call's answer, and no call waits on it now. A turned-down
-      // sign-in stays the answer, so an agent asks the person before it starts again. A watcher (--wait) reads every end.
+      // sign-in stays the answer, so an agent asks the person before it starts again. So does a page whose keeper is gone
+      // with no answer (a Ctrl-C, a closed terminal): nothing waits on it. A watcher (--wait) reads every end.
       if (asked === undefined && process.env.RIGHTNOW_LOGIN_KEEPER !== "1") {
         const ended = store.readPending(process.env);
-        if (ended !== null && "method" in ended && ended.outcome !== undefined && ended.outcome !== "access_denied" && ended.pid !== process.pid) {
+        if (ended !== null && "method" in ended && ended.pid !== process.pid
+          && ((ended.outcome !== undefined && ended.outcome !== "access_denied") || (ended.outcome === undefined && !pidAlive(ended.pid)))) {
           store.clearPending(process.env);
         }
       }
-      // A code this machine already waits on (a login --new not approved yet) is always picked up, never the old session.
-      if (!renew && store.readPending(process.env) === null) {
+      // Only a live code or page of this scope at this address (a login --new not approved yet) is picked up, never the
+      // old session. A code that ran out, or one of another scope, leaves the saved sign-in the answer.
+      if (!renew && pendingHere(base, process.env, Date.now(), scope) === null && liveBrowser(base, process.env, scope) === null) {
         const now = await byEnd(end, (signal) => signedIn(base, signal), again, io.signal);
         // Asked for a sign-in that may order: a session without that scope is no answer, so a new sign-in starts.
         if (now && (!request || now.scopes.includes(REQUEST_SCOPE))) {
@@ -2415,7 +2481,7 @@ export const REMOTE_COMMANDS: Command[] = [
       // A later call on a page already open, under --json in a shell, waits for the Allow (up to JSON_BROWSER_WAIT_S)
       // unless it names its own wait. Over MCP a call never waits past its own cap.
       const browserWait = Math.min(asked ?? (io.json && io.waitCapS === undefined ? JSON_BROWSER_WAIT_S : wait), io.waitCapS ?? Infinity);
-      if (browserLive && !deviceFlag) return watchBrowser(base, process.env, scope, browserWait, again, io, deviceFlag, before);
+      if (browserLive && !deviceFlag) return watchBrowser(base, process.env, scope, browserWait, again, io, deviceFlag, before, browserLive.link);
       // The method: --device always the code; no browser here, the code (--no-browser on such a machine too).
       // Else the browser, always first: a code this machine still holds, whatever its why, never holds it back. That
       // code is shown again only when the browser cannot start, and the wait handed on for it carries --device.
@@ -2532,16 +2598,24 @@ export const REMOTE_COMMANDS: Command[] = [
       }
       const order = readOrder(r.body ?? {});
       const oneJob = { candidates: readCandidates(r.body?.candidates), quote: readQuoteLines(r.body?.quote_v2 ?? r.body?.quote) };
-      // The one wait line while the person pays: the same line the pay block names as its wait_command.
-      const next = [runUntilDone(order.id)];
-      const step = order.step !== null && order.step.code !== "unknown" ? order.step.code : null;
-      const ownerPays = step !== null ? step === "pay_run" || step === "start_run" : order.waiting_on === "payment";
+      const step = order.step !== null && order.step.code !== "unknown" ? order.step : null;
+      const ownerPays = step !== null ? step.code === "pay_run" || step.code === "start_run" : order.waiting_on === "payment";
       const human = ownerPays ? pay(order.id, order.link, true) : undefined;
       const declined = order.state === "declined";
+      // An order that ended at its ask (declined, or its step says no run takes it): nothing moves on it any more, so no
+      // wait is handed on and no Next line names one.
+      const ended = declined || endedStep(order);
+      // The one wait line while the person pays: the same line the pay block names as its wait_command.
+      const next = ended ? [] : [runUntilDone(order.id)];
       const waits = declined ? "nothing: RightNow declined it, so it is never quoted or charged"
         : ownerPays ? "the payment on the run's page" : order.waiting_on === "quote" ? "RightNow's quote"
         : order.waiting_on === "none" ? "nothing: no run can take it, so it is never quoted" : "unknown";
-      const reason = order.why !== null && order.why !== "unknown" ? order.why : order.declined_reason !== null && order.declined_reason !== "unknown" ? order.declined_reason : null;
+      // The order's own next step in the run's words, once RightNow names one. The owner's payment is the Your step
+      // block's to ask, with its deadline here. An API that names no step keeps the waiting words.
+      const stepWords = step !== null && !ownerPays ? stepLine(step)?.replace(/^\s*next step: /, "") ?? null : null;
+      const until = ownerPays && step?.until_utc ? `${step.until_utc.slice(0, 10)} ${step.until_utc.slice(11, 16)} UTC` : null;
+      const reason = order.why !== null && order.why !== "unknown" ? CANNOT_RUN_WORDS[order.why]
+        : order.declined_reason !== null && order.declined_reason !== "unknown" ? order.declined_reason.replace(/_/g, " ") : null;
       const m = marks();
       const text = [
         `View the run at ${order.link}`,
@@ -2549,18 +2623,20 @@ export const REMOTE_COMMANDS: Command[] = [
         ...rows([
           ["order", order.id],
           ["state", order.state],
-          ["declined", declined && reason !== null ? reason.replace(/_/g, " ") : null],
+          ["declined", declined ? reason : null],
           // The payment is asked once, by the Your step block emit adds after the rows.
-          ["waiting on", human ? null : waits],
+          ["waiting on", human || stepWords !== null ? null : waits],
+          ["next step", stepWords],
+          [step?.code === "start_run" ? "start by" : "pay by", until],
           ["budget", order.run_minutes !== null ? `${fmt(order.run_minutes)} min` : null],
           ["target", ask.target ? targetWords(ask.target) : null],
           ...oneJobRows(oneJob.candidates, oneJob.quote),
         ]),
         // A step only the person takes comes alone, after the rows (emit adds it): no second "next" line beside it.
-        ...(human ? [] : [`Next: ${nextLine(runWatch(order.id))}`]),
+        ...(human || ended ? [] : [`Next: ${nextLine(runWatch(order.id))}`]),
       ].join("\n");
       const data = oneJob.candidates || oneJob.quote ? { ...order, candidates: oneJob.candidates, quote_lines: oneJob.quote } : order;
-      return { command: "optimize", data, text, ...(human ? { human } : {}), next };
+      return { command: "optimize", data, text, ...(human ? { human } : {}), ...(next.length ? { next } : {}) };
     },
   },
   {
@@ -2580,7 +2656,7 @@ export const REMOTE_COMMANDS: Command[] = [
     params: ORDER_PARAMS,
     readOnly: true,
     async run(p) {
-      const { model, body, ask, today, again } = orderAsk(p);
+      const { model, gpu, body, ask, today, again, kept } = orderAsk(p);
       const session = await current();
       await checkPin(session, pinOf(p));
       let r: { body: Record<string, unknown> | null };
@@ -2598,7 +2674,14 @@ export const REMOTE_COMMANDS: Command[] = [
       // next orders the job the person approved, never a narrower one.
       const next = c.reach === "quote_at_once" || c.reach === "quote_by_hand" ? [nextStep(["optimize"], { name: "model", value: model }, again)] : [];
       const extra = rows(oneJobRows(cands, lines));
-      const text = checkText(read, { model, candidates: ask.candidates, target: ask.target }) + (extra.length ? `\n${extra.join("\n")}` : "") + (next.length ? `\nNext: ${nextLine(next[0]!)}` : "");
+      // One GPU type no run takes at this count, for a reason the count decides: the same check at another count, for a
+      // person to fill in, with the preference, engine and workspace pin as asked. The count is a placeholder, so it is
+      // never a JSON next.
+      const noRun = read.reach === "cannot_run" || read.step?.code === "cannot_run";
+      const otherCount = ask.candidates.length === 1 && noRun && read.why !== null && OTHER_COUNT_WHY.includes(read.why)
+        ? `\nTry another count: ${nextLine(nextStep(["check"], { name: "model", value: model }, { gpu, count: "<n>", ...kept }))}` : "";
+      const text = checkText(read, { model, candidates: ask.candidates, target: ask.target }) + (extra.length ? `\n${extra.join("\n")}` : "")
+        + otherCount + (next.length ? `\nNext: ${nextLine(next[0]!)}` : "");
       return { command: "check", data: c, text, ...(next.length ? { next } : {}) };
     },
   },

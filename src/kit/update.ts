@@ -111,6 +111,8 @@ export interface UpdateOptions {
   post: boolean;
   /** Warm and verify start even when the GPUs' use could not be read (--allow-unread-gpus). */
   allowUnread?: boolean;
+  /** The new kit's verify starts in the background in a shell too, as over MCP (--detach). */
+  detach?: boolean;
 }
 
 const q = shellQuote;
@@ -257,10 +259,11 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
   // Over MCP one tool call cannot wait for a verify (it can take hours), so it starts in the background as kit verify's
   // does (kit/run.ts verifyKit), marked as this update's, and the update answers verifying, to be called again. Each call
   // reads that verify first (readVerify): one running is never started twice, the warm runs only with its start, how it
-  // ended is read once, and the home switches only once it reads verified. A shell waits for its verify here.
-  const background = o.verify && io.waitCapS !== undefined;
+  // ended is read once, and the home switches only once it reads verified. A shell waits for its verify here, unless
+  // --detach starts it the same way (an agent's shell cuts a command off long before a verify ends).
+  const background = o.verify && (io.waitCapS !== undefined || o.detach === true);
   const verifying = (): Updated => ({ ...base, state: "verifying", current: ref(cur), previous: before, new_kit: ref(next) });
-  const again = (post: boolean) => nextStep(["update"], { name: "dir", value: resolve(pathArg(dir)) }, { model: model ?? "<model folder>", "no-verify": o.verify ? undefined : true, post: post || undefined });
+  const again = (post: boolean) => nextStep(["update"], { name: "dir", value: resolve(pathArg(dir)) }, { model: model ?? "<model folder>", "no-verify": o.verify ? undefined : true, post: post || undefined, detach: o.detach || undefined });
   let v: Verified | null = null;
   let postFailed = false;
   if (background) {
@@ -325,21 +328,31 @@ export function updateHuman(u: Updated): Human | undefined {
   return u.state === "available" && u.ready_to_take === false ? pay(u.run_id) : undefined;
 }
 
-export function updateNext(u: Updated): Next[] {
-  // Over MCP while the new kit's verify runs: the same update again, from the same folder. It reads that verify.
-  if (u.state === "verifying") return [nextStep(["update"], { name: "dir", value: u.serve[3]! }, { model: u.serve[4] === "--model" ? u.serve[5] : undefined })];
+/**
+ * How the update was called: `detach` when it had --detach, `json` under --json (an agent's shell, where a verify in the
+ * foreground is cut off long before it ends).
+ */
+export interface UpdateCall {
+  detach: boolean;
+  json: boolean;
+}
+
+export function updateNext(u: Updated, call: UpdateCall = { detach: false, json: false }): Next[] {
+  // While the new kit's verify runs in the background: the same update again, from the same folder. It reads that verify.
+  if (u.state === "verifying") return [nextStep(["update"], { name: "dir", value: u.serve[3]! }, { model: u.serve[4] === "--model" ? u.serve[5] : undefined, detach: call.detach || undefined })];
   // Switched after a background verify whose send failed: its numbers, sent without measuring again.
   if (u.state === "switched" && u.verify?.post_failed) return [sendNext(u.current.dir)];
   if (u.state !== "available" || u.runs_here === false) return [];
   // A newer kit that is built but not paid: the same until-done wait the pay block names, until the payment clears.
   if (u.newest?.state !== "ready") return [runUntilDone(u.run_id)];
-  return [nextStep(["update"], { name: "dir", value: u.serve[3]! }, { model: u.serve[4] === "--model" ? u.serve[5] : "<model folder>" })];
+  // An agent takes it with its verify in the background, then runs the same line again to read it.
+  return [nextStep(["update"], { name: "dir", value: u.serve[3]! }, { model: u.serve[4] === "--model" ? u.serve[5] : "<model folder>", detach: call.json || undefined })];
 }
 
 /** The new kit's warm step, as a person types it, with the model's folder when known. */
 const warmLine = (u: Updated) => nextLine(nextStep(["kit", "warm"], { name: "dir", value: u.current.dir }, { model: u.serve[4] === "--model" ? u.serve[5] : "<model folder>" }));
 
-export function updateText(u: Updated, verified: boolean): string {
+export function updateText(u: Updated, verified: boolean, detach = false): string {
   const serve = u.serve.map(q).join(" ") + (u.serve_env ? "\n  Set MODEL to the model's folder in the process manager, or add --model <folder>." : "");
   const back = `rightnow update ${q(u.home)} --back`;
   // --check off Linux: what it found, then where the update runs. No serve line or update line this machine cannot run.
@@ -358,7 +371,7 @@ export function updateText(u: Updated, verified: boolean): string {
     case "verifying":
       return [
         `The new kit ${u.new_kit!.kit_id} of run ${u.run_id} is being verified on this machine, in the background. Nothing was switched: kit ${u.current.kit_id} stays in use.`,
-        `  Run the same update again every minute or so to read it. It switches only once the verify passes: ${nextLine(updateNext(u)[0]!)}`,
+        `  Run the same update again every minute or so to read it. It switches only once the verify passes: ${nextLine(updateNext(u, { detach, json: false })[0]!)}`,
         `  Its progress: rightnow kit verify ${q(u.new_kit!.dir)} --last`,
       ].join("\n");
     case "switched_back":
@@ -377,29 +390,39 @@ export function updateText(u: Updated, verified: boolean): string {
   }
 }
 
-export const UPDATE_COMMAND: Command = {
-  words: ["update"],
-  summary: "Take the newest kit of the run you serve: download it beside the kit in use, check it, warm it, verify it on this machine, then switch (the kit before stays for --back). Run it on a GPU that is not serving, or pass --no-verify. --check only says whether there is one. Over MCP the verify runs in the background: call it again every minute or so while data.state is verifying.",
-  params: [
-    { name: "dir", type: "string", positional: true, required: true, description: "The kit folder you serve (kit-<id>), or the folder that holds it (its kit home)." },
-    { name: "model", type: "string", description: "The folder with the model's weights (else MODEL from the environment), for the new kit's warm and verify. Read on this machine only, never sent." },
-    { name: "check", type: "boolean", description: "Only say whether a newer kit exists. Downloads and changes nothing. Off Linux it gives no serve line and no next (data.serve empty, data.runs_here false): the update runs on the Linux machine with the GPUs." },
-    { name: "back", type: "boolean", description: "Switch back to the kit used before the last update." },
-    { name: "no-verify", type: "boolean", description: "Switch without running the new kit's verify (when no GPU is free to measure on). Its warm step runs only on GPUs that are not in use. When a GPU it would run on is in use, the warm is skipped and the result says so. When the GPUs' use could not be read, nothing starts and it ends with gpu_unread, unless --allow-unread-gpus." },
-    { name: "post", type: "boolean", description: "Send the new kit's verify numbers (rightnow-verify.v1) to the run." },
-    ALLOW_UNREAD_PARAM,
-  ],
-  booleans: ["check", "back", "no-verify", "post", ALLOW_UNREAD_PARAM.name],
-  readOnly: false,
-  changesMachine: true,
-  async run(p, io) {
-    only(p, ["model", "check", "back", "no-verify", "post", ALLOW_UNREAD_PARAM.name]);
-    const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"), verify: !bool(p, "no-verify"), post: bool(p, "post"), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name) };
-    if (o.check && o.back) throw usage("--check and --back do not go together.");
-    if (o.post && !o.verify) throw usage("--post sends the verify's numbers, so it needs the verify (drop --no-verify).");
-    const u = await updateKit(positional(p, 1, "kit folder"), o, io);
-    const next = updateNext(u);
-    const human = updateHuman(u);
-    return { command: "update", data: u, text: updateText(u, o.verify), ...(human ? { human } : {}), ...(next.length ? { next } : {}) };
-  },
-};
+/**
+ * `rightnow update`. The CLI's own takes no deps: the pinned keys, the signed-in session and this machine. Tests make the
+ * same command with their own key, session and machine, as kitPullCommand does (there is no setting that adds a key).
+ */
+export function updateCommand(d: KitDeps = {}): Command {
+  return {
+    words: ["update"],
+    summary: "Take the newest kit of the run you serve: download it beside the kit in use, check it, warm it, verify it on this machine, then switch (the kit before stays for --back). Run it on a GPU that is not serving, or pass --no-verify. --check only says whether there is one. Over MCP the verify runs in the background: call it again every minute or so while data.state is verifying. --detach runs the verify in the background in a shell too.",
+    params: [
+      { name: "dir", type: "string", positional: true, required: true, description: "The kit folder you serve (kit-<id>), or the folder that holds it (its kit home)." },
+      { name: "model", type: "string", description: "The folder with the model's weights (else MODEL from the environment), for the new kit's warm and verify. Read on this machine only, never sent." },
+      { name: "check", type: "boolean", description: "Only say whether a newer kit exists. Downloads and changes nothing. Off Linux it gives no serve line and no next (data.serve empty, data.runs_here false): the update runs on the Linux machine with the GPUs." },
+      { name: "back", type: "boolean", description: "Switch back to the kit used before the last update." },
+      { name: "no-verify", type: "boolean", description: "Switch without running the new kit's verify (when no GPU is free to measure on). Its warm step runs only on GPUs that are not in use. When a GPU it would run on is in use, the warm is skipped and the result says so. When the GPUs' use could not be read, nothing starts and it ends with gpu_unread, unless --allow-unread-gpus." },
+      { name: "post", type: "boolean", description: "Send the new kit's verify numbers (rightnow-verify.v1) to the run." },
+      { name: "detach", type: "boolean", description: "Linux only. Warm the new kit if it has a warm step, then start its verify in the background and answer data.state verifying. Run the same line again to read it. Over MCP the verify always starts this way." },
+      ALLOW_UNREAD_PARAM,
+    ],
+    booleans: ["check", "back", "no-verify", "post", "detach", ALLOW_UNREAD_PARAM.name],
+    readOnly: false,
+    changesMachine: true,
+    async run(p, io) {
+      only(p, ["model", "check", "back", "no-verify", "post", "detach", ALLOW_UNREAD_PARAM.name]);
+      const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"), verify: !bool(p, "no-verify"), post: bool(p, "post"), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), detach: bool(p, "detach") };
+      if (o.check && o.back) throw usage("--check and --back do not go together.");
+      if (o.post && !o.verify) throw usage("--post sends the verify's numbers, so it needs the verify (drop --no-verify).");
+      if (o.detach && !o.verify) throw usage("--detach runs the new kit's verify in the background, so it needs the verify (drop --no-verify).");
+      const u = await updateKit(positional(p, 1, "kit folder"), o, io, d);
+      const next = updateNext(u, { detach: o.detach === true, json: io.json });
+      const human = updateHuman(u);
+      return { command: "update", data: u, text: updateText(u, o.verify, o.detach === true), ...(human ? { human } : {}), ...(next.length ? { next } : {}) };
+    },
+  };
+}
+
+export const UPDATE_COMMAND: Command = updateCommand();

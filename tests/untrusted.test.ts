@@ -1,8 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { CliError } from "../src/core/errors.ts";
 import { errorBody, resultBody } from "../src/core/output.ts";
 import { untrustedPaths } from "../src/core/untrusted.ts";
 import { INSTRUCTIONS } from "../src/mcp.ts";
+import { fakeApi, type Fake } from "./fake-api.ts";
 
 describe("text from outside is named in untrusted, wherever a command nests it", () => {
   test("the verify program's sentence, a step's log lines, the machine's GPU and engine text, a model's name", () => {
@@ -43,9 +46,56 @@ describe("text from outside is named in untrusted, wherever a command nests it",
     expect(untrustedPaths({ error: { data: { log: "/k/serve.log", log_tail: ["line one", "line two"] } } })).toEqual(["error.data.log_tail"]);
   });
 
-  test("the list is bounded", () => {
-    const runs = Array.from({ length: 200 }, (_, i) => ({ id: `run_${i}`, model: `org/m${i}` }));
-    expect(untrustedPaths({ data: { runs } }).length).toBe(64);
+  test("the list is bounded at 512 and never stops silently: past that it ends with the whole body, data or error.data", () => {
+    const items = Array.from({ length: 600 }, (_, i) => ({ id: `run_${i}`, model: `org/m${i}` }));
+    const listed = resultBody({ command: "runs", data: { items } }).untrusted as string[];
+    expect(listed).toHaveLength(512);
+    expect(listed.slice(0, 511)).toEqual(items.slice(0, 511).map((_, i) => `data.items[${i}].model`));
+    expect(listed.at(-1)).toBe("data");
+
+    // 512 fit: each one is named, and the body is not.
+    const fit = untrustedPaths({ data: { items: items.slice(0, 512) } });
+    expect(fit).toHaveLength(512);
+    expect(fit.at(-1)).toBe("data.items[511].model");
+
+    const steps = Array.from({ length: 600 }, (_, i) => ({ log_tail: [`line ${i}`] }));
+    const e = new CliError("kit_step_failed", "The kit's warm program exited with code 1.", "machine", undefined, { data: { steps } });
+    const named = errorBody("kit warm", e).untrusted as string[];
+    expect(named).toHaveLength(512);
+    expect(named[0]).toBe("error.data.steps[0].log_tail");
+    expect(named.at(-1)).toBe("error.data");
+  });
+});
+
+describe("rightnow runs --json names each run's model and engine as text from outside", () => {
+  const MAIN = join(import.meta.dir, "../src/main.ts");
+  const TOKEN = "at_" + "u5n7r8s9".repeat(6);
+  let dir = "";
+  let api: Fake;
+
+  beforeAll(() => {
+    dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+    api = fakeApi();
+    api.tokens.add(TOKEN);
+  });
+  afterAll(() => {
+    api.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a row whose model carries control characters is listed, with its engine, row by row", async () => {
+    const env = { ...process.env, RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1", RIGHTNOW_TOKEN: TOKEN };
+    const p = Bun.spawn(["bun", MAIN, "runs", "--json"], { cwd: dir, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
+    expect(code).toBe(0);
+    const doc = JSON.parse(out) as { data: { items: { id: string; model: string }[] }; untrusted: string[] };
+    // The fake's first row sends "org/model\u001b]0;evil\u0007": kept as free text, so an agent reads it as data only.
+    expect(doc.data.items[0]!.id).toBe("run_abc123");
+    expect(doc.data.items[0]!.model).toStartWith("org/model");
+    expect(doc.untrusted).toContain("data.items[0].model");
+    expect(doc.untrusted).toContain("data.items[0].engine");
+    expect(doc.untrusted).toContain("data.items[1].model");
+    expect(doc.untrusted).toContain("data.items[1].engine");
   });
 });
 

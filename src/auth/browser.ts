@@ -2,9 +2,9 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { networkInterfaces, platform } from "node:os";
 import { spawn } from "node:child_process";
 import { call, isLoopback } from "../api/client.ts";
-import { approveLines } from "../core/output.ts";
+import { approveLines, nextLine, nextStep } from "../core/output.ts";
 import { marks } from "../core/style.ts";
-import { CLIENT_ID, toCredentials, type Env } from "./session.ts";
+import { CLIENT_ID, REQUEST_SCOPE, revokeReplaced, saveIssued, toCredentials, type Env } from "./session.ts";
 import { store, type BrowserPending, type Credentials } from "./store.ts";
 
 /**
@@ -25,7 +25,6 @@ export const AUTHORIZE_ORIGIN = "https://www.rightnowai.co";
 /** The request id, the code and the PKCE strings: 43 characters of base64url (32 bytes, no padding). */
 export const REQUEST_ID = /^rncli_q_[A-Za-z0-9_-]{43}$/;
 export const AUTH_CODE = /^rncli_c_[A-Za-z0-9_-]{43}$/;
-const B64 = /^[A-Za-z0-9_-]{43}$/;
 
 export interface Pkce {
   verifier: string;
@@ -194,6 +193,30 @@ export interface BrowserWait {
   close(): void;
 }
 
+/** A signal that stops a browser sign-in's wait: Ctrl-C, a SIGTERM, or the terminal closing. */
+export type StopSignal = "SIGINT" | "SIGTERM" | "SIGHUP";
+
+/** Where a stop of the wait comes from, and how the CLI then ends and says so: the process itself, or a test's stand-in. */
+export interface Stops {
+  on(signal: StopSignal, stop: () => void): unknown;
+  off(signal: StopSignal, stop: () => void): unknown;
+  exit(code: number): void;
+  say(line: string): void;
+}
+
+const PROCESS_STOPS: Stops = {
+  on: (signal, stop) => process.on(signal, stop),
+  off: (signal, stop) => process.off(signal, stop),
+  exit: (code) => process.exit(code),
+  say: (line) => void process.stderr.write(`${line}\n`),
+};
+
+/** The exit code of a wait a signal stopped, as a POSIX shell reports it: 128 plus the signal's number. */
+const STOP_EXIT: Record<StopSignal, number> = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+
+/** The command that starts a stopped sign-in of this scope again, as a person types it: --request kept. */
+const startAgain = (scope: string): string => nextLine(nextStep(["login"], null, { request: scope === REQUEST_SCOPE || undefined }));
+
 /** The random string /ping answers, so the WSL self-test proves the listener is reachable from the Windows side. */
 const pingNonce = (): string => randomBytes(16).toString("base64url");
 
@@ -204,9 +227,13 @@ const pingNonce = (): string => randomBytes(16).toString("base64url");
  * expires_in bounds the wait. The exchange runs inside the listener: the browser is answered 303 to /done only once
  * the sign-in is saved, 303 to /failed otherwise. The server stops 2 s after the callback, or half a second after it
  * first served the final page when that is sooner, and the wait returns only then. It also stops at the expiry or at
- * close(), which end the wait.
+ * close(), which end the wait. A stop while it waits (Ctrl-C, SIGTERM, or a closed terminal outside the keeper) clears
+ * this process's own record, so the next `rightnow login` starts clean, and ends the CLI with 130, 143 or 129. The
+ * keeper marks its record ended instead, so the call watching it reads the end. The line a stop says names `again`:
+ * the caller's own command (with --new when it has it), else this scope's. A pair the exchange got but this machine
+ * could not save is revoked, and the wait throws the save's own error as it is, not a plain failed sign-in.
  */
-export async function startBrowser(base: string, env: Env, scope: string, label: string, now: number): Promise<BrowserWait> {
+export async function startBrowser(base: string, env: Env, scope: string, label: string, now: number, stops: Stops = PROCESS_STOPS, again: string = startAgain(scope)): Promise<BrowserWait> {
   const pkce = makePkce();
   let waitS = 600;
   let port = 0;
@@ -220,6 +247,15 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
   let endAt = Number.POSITIVE_INFINITY;
   let closed = false;
   let finished = false;
+  /**
+   * The revoke of the sign-in a saved one replaced: the wait returns once it is answered (bounded short), a stop or
+   * not, since the CLI's exit right after would cut it off.
+   */
+  let revoking: Promise<void> = Promise.resolve();
+  /** A stop arrived while the wait ran: no end is marked over the stop's. */
+  let stopAsked = false;
+  /** The save of an exchanged pair failed (the pair is revoked): the wait throws this error as it is. */
+  let unsaved: { error: unknown } | null = null;
   /**
    * The one end this listener can reach, with a small margin for the browser to load the last page. It is only ever
    * brought forward: a final page asked for again (a reload, or a local process asking every moment) never holds the
@@ -295,8 +331,20 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
           });
           if (r.status !== 200) throw new Error(`the exchange was refused with ${r.status}`);
           const creds = toCredentials(base, r.body, Date.now());
-          await store.write(creds, env);
-          store.clearPending(env);
+          const old = await store.read(env);
+          try {
+            // Saved with this page's request id (its hash, on disk only): the sign-in names the page it came from.
+            await saveIssued(base, creds, env, requestId);
+          } catch (e) {
+            unsaved = { error: e };
+            throw e;
+          }
+          // Only this keeper's own record goes: a newer page's (a `login --new` since) is not this page's to end.
+          const p = store.readPending(env);
+          if (p !== null && "method" in p && p.pid === process.pid && p.link === link) store.clearPending(env);
+          // The sign-in this one replaced here is ended on RightNow too. The browser is not held for it: the wait
+          // returns only once it is answered.
+          revoking = revokeReplaced(base, old, creds);
           result = { kind: "creds", creds };
           stopAfter(2);
           notify?.();
@@ -370,25 +418,68 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
   const pending: BrowserPending = { method: "browser", api: base, scope, link, port, pid: process.pid, started_utc: new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z"), expires_utc: expiresUtc };
   store.writePending(pending, env);
 
-  const wait = async (): Promise<Credentials> => {
-    // The expiry, or the listener stopped by close(), ends the wait as surely as a callback does: the record already
-    // carries the moment.
-    while (result === null && !finished) {
-      const left = Date.parse(expiresUtc) - Date.now();
-      if (left <= 0) break;
-      await Promise.race([arrived, Bun.sleep(Math.min(500, left))]);
-    }
-    if (result === null) {
+  /**
+   * A stop while the wait runs. A sign-in already saved, or an exchange under way, is let finish: the listener stops
+   * now and the wait returns with its answer once the revoke of the sign-in it replaced is answered (3 s at most).
+   * Anything else ends here, the listener stops, and the CLI ends. In this process, its own record goes: a record left
+   * behind would answer the next `rightnow login` with a failure. The keeper marks its record ended instead: the call
+   * watching it (`login --wait`) reads that the sign-in ended, never the sign-in saved before it, and a plain
+   * `rightnow login` still starts afresh over an end that was not a turn-down.
+   */
+  const stopWait = (signal: StopSignal): void => {
+    stopAsked = true;
+    if (result?.kind === "creds" || exchanging) {
       close();
-      mark("expired", env);
-      throw new BrowserEnded("expired");
+      return;
     }
-    if (result.kind === "outcome") mark(result.outcome, env);
-    // The browser follows the callback's 303 a moment later: the listener stays up to serve that page, then stops
-    // (2 s at most), and only then does this return.
-    await stopped;
-    if (result.kind === "outcome") throw new BrowserEnded(result.outcome);
-    return result.creds;
+    if (env.RIGHTNOW_LOGIN_KEEPER === "1") {
+      // An end the page already gave (a turn-down, a refused exchange) stays the answer.
+      if (result === null) mark("failed", env);
+    } else {
+      const r = store.readPending(env);
+      if (r !== null && "method" in r && r.pid === process.pid) store.clearPending(env);
+    }
+    close();
+    stops.say(`${marks(env).going} Sign-in stopped. Run ${again} to start again.`);
+    stops.exit(STOP_EXIT[signal]);
+  };
+
+  const wait = async (): Promise<Credentials> => {
+    // The keeper ignores a hangup (main.ts): the terminal that started it may close, and its sign-in keeps waiting.
+    const signals: StopSignal[] = env.RIGHTNOW_LOGIN_KEEPER === "1" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+    const held = signals.map((signal) => {
+      const stop = (): void => stopWait(signal);
+      stops.on(signal, stop);
+      return { signal, stop };
+    });
+    try {
+      // The expiry, or the listener stopped by close(), ends the wait as surely as a callback does: the record already
+      // carries the moment.
+      while (result === null && !finished) {
+        const left = Date.parse(expiresUtc) - Date.now();
+        if (left <= 0) break;
+        await Promise.race([arrived, Bun.sleep(Math.min(500, left))]);
+      }
+      if (result === null) {
+        close();
+        // A stop already left its own end (or none): an expiry is not written over it.
+        if (!stopAsked) mark("expired", env);
+        throw new BrowserEnded("expired");
+      }
+      if (result.kind === "outcome") mark(result.outcome, env);
+      // The browser follows the callback's 303 a moment later: the listener stays up to serve that page, then stops
+      // (2 s at most), and only then does this return.
+      await stopped;
+      if (result.kind === "outcome") {
+        if (unsaved !== null) throw unsaved.error;
+        throw new BrowserEnded(result.outcome);
+      }
+      // A stop came or not, the revoke is answered first: the CLI's exit right after this would cut it off.
+      await revoking;
+      return result.creds;
+    } finally {
+      for (const h of held) stops.off(h.signal, h.stop);
+    }
   };
 
   return { link, pending, state: pkce.state, redirect_uri, expires_utc: expiresUtc, wait, close };
@@ -421,6 +512,3 @@ function wslPing(port: number, n: string): boolean {
     return false;
   }
 }
-
-/** A B64 check that reads back (exported for the login command's link check). */
-export const isToken43 = (v: string): boolean => B64.test(v);

@@ -608,7 +608,7 @@ export async function checkKit(dir: string, o: { model?: string } = {}, d: KitDe
       optimized: u.optimized,
       grade: u.grade,
       fit: u.fit,
-      // made_for and this_machine say what fit and fits hold, in plain words. fit and fits stay until 0.2.
+      // made_for and this_machine say what fit and fits hold, in plain words. fit and fits are the older names of the same values.
       made_for: u.fit,
       this_machine: f,
       model: u.model,
@@ -801,7 +801,7 @@ export async function verifyKit(dir: string, o: { model?: string; post: boolean;
 export const KIT_COMMANDS: Command[] = [
   {
     words: ["kit", "check"],
-    summary: "Check a pulled kit folder against its signed list (signature, every file's size and sha256) and whether it fits this machine. Runs nothing. Under --json, made_for and this_machine hold what fit and fits hold. fit and fits go away in 0.2.",
+    summary: "Check a pulled kit folder against its signed list (signature, every file's size and sha256) and whether it fits this machine. Runs nothing. Under --json, made_for and this_machine hold what fit and fits hold.",
     params: [DIR_PARAM, { ...MODEL_PARAM, description: "Optional: the folder with the model's weights, to check it is the revision the kit pins (else MODEL, else the Hugging Face cache). Read on this machine only, never sent." }],
     readOnly: true,
     async run(p) {

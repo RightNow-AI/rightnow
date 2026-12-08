@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { bool, only, parse, str, type Parsed } from "../core/args.ts";
 import { hostLabel } from "../core/agent.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { humanLines, type Io, type Result } from "../core/output.ts";
+import { humanLines, nextStep, shellQuote, type Io, type Result } from "../core/output.ts";
 import { colourOn, marks, paintLines, rows, type Marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { NEVER } from "../agent/text.ts";
@@ -170,8 +170,15 @@ export function placeSkill(sys: SetupSystem, mode: "add" | "plan" | "remove"): S
 /** The signed-in workspace as whoami reads it, or null when this machine is not signed in. */
 interface Me {
   workspace: string;
+  /** The workspace's slug, or null when RightNow does not say (whoami checks its shape). */
+  slug: string | null;
   can_request: boolean;
+  /** The sign-in is RIGHTNOW_TOKEN, which login refuses to replace: a move to another workspace starts by unsetting it. */
+  fixed?: boolean;
 }
+
+/** A workspace's slug, the one shape login's --workspace takes: anything else is refused here as login refuses it. */
+const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
 export interface SetupDeps {
   sys?: SetupSystem;
@@ -185,8 +192,9 @@ async function realMe(): Promise<Me | null> {
   const { find } = await import("../commands.ts");
   try {
     const r = await find(["whoami"])!.cmd.run(parse([]), { out: () => {}, err: () => {}, json: true });
-    const d = r.data as { workspace?: { name?: string }; can_request?: boolean };
-    return { workspace: d.workspace?.name ?? "", can_request: d.can_request === true };
+    const d = r.data as { workspace?: { name?: string; slug?: string | null }; can_request?: boolean };
+    const fixed = process.env.RIGHTNOW_TOKEN !== undefined && process.env.RIGHTNOW_TOKEN !== "";
+    return { workspace: d.workspace?.name ?? "", slug: typeof d.workspace?.slug === "string" ? d.workspace.slug : null, can_request: d.can_request === true, fixed };
   } catch (e) {
     if (e instanceof CliError && e.exit === "auth") return null;
     throw e;
@@ -251,6 +259,8 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
   const remove = bool(p, "remove");
   if (plan && remove) throw usage("--dry-run and --remove go one at a time.");
   const workspace = str(p, "workspace") ?? null;
+  // Before anything changes: a name or a capitalized slug would only reach a login that refuses it.
+  if (workspace !== null && !SLUG.test(workspace)) throw usage("--workspace takes the workspace's slug, as the console's prompt gives it.");
   const target = targetOf(p, sys);
   const others = hostsFound(sys).filter((h) => h !== "Claude Code");
   const m = marks();
@@ -284,17 +294,38 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
   // The version a real run moves our own older skill from, in a dry run too. Our own skill at this same version, edited
   // by hand, has no move to show.
   const moved = skill.from !== null && skill.from !== VERSION && (skill.state === "updated" || skill.state === "planned") ? `${skill.from} to ${VERSION}` : null;
+  // --workspace reaches only a sign-in setup starts. Signed in to another workspace already: that fact, and the login
+  // that moves this machine to the one named, in place of the order's next step. A sign-in with no slug read adds nothing.
+  // Signed in by RIGHTNOW_TOKEN, login refuses while it is set: the step is unsetting it first, and no next for an agent.
+  const other = workspace !== null && who !== null && who.slug !== null && who.slug !== workspace;
+  const fixed = who?.fixed === true;
+  const move = `rightnow login --new --request --workspace ${shellQuote(workspace ?? "")}`;
   const lines = [
     ...head,
     // A sign-in whose workspace has no name still shows, as whoami shows it: "?".
     ...rows([...(path ? [path] : []), ["version", moved], ["workspace", who === null ? null : who.workspace || "?"], ["also found", others.length ? `${others.join(", ")} (paste the prompt from the console there)` : null]]),
-    ...(who === null ? [`${m.wait} Not signed in`] : []),
-    ...(ok && who !== null ? ["Next: rightnow check <org/name> --gpu <kind> --count <n>"] : who === null && !plan ? ["Next: rightnow login --request"] : []),
+    ...(who === null ? [`${m.wait} Not signed in`] : other ? [`${m.wait} Signed in to ${who.workspace || "?"}, not ${workspace}`] : []),
+    ...(other
+      ? [fixed ? `Next: unset RIGHTNOW_TOKEN, then ${move}` : `Next: ${move}`]
+      : ok && who !== null
+        ? ["Next: rightnow check <org/name> --gpu <kind> --count <n>"]
+        : who === null && !plan
+          ? ["Next: rightnow login --request"]
+          : []),
   ];
+  // The same step for an agent under --json: signIn() starts a sign-in only in a person's terminal.
+  const next = other
+    ? fixed
+      ? []
+      : [nextStep(["login"], null, { new: true, request: true, workspace: workspace! })]
+    : who === null && !plan
+      ? [nextStep(["login"], null, { request: true, workspace: workspace ?? undefined })]
+      : [];
   return {
     command: "setup agent",
-    data: { target, skill, signed_in: who !== null, workspace: who?.workspace ?? null, can_request: who?.can_request ?? false, found: hostsFound(sys), dry_run: plan },
+    data: { target, skill, signed_in: who !== null, workspace: who?.workspace ?? null, other_workspace: other, can_request: who?.can_request ?? false, found: hostsFound(sys), dry_run: plan },
     text: lines.join("\n"),
+    ...(next.length ? { next } : {}),
   };
 }
 

@@ -1,11 +1,14 @@
 #!/usr/bin/env bun
+import { installCommand } from "./api/client.ts";
 import { COMMANDS, commandHelp, find, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_CONFIG, MCP_SUMMARY, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
-import { parse } from "./core/args.ts";
+import { parse, type Parsed } from "./core/args.ts";
 import { CliError, describeUnexpected, EXIT, usage } from "./core/errors.ts";
+import { forOrder } from "./core/human.ts";
 import { emit, emitError, mcpEntry, processIo, shellQuote, type Io, type Result } from "./core/output.ts";
 import { marks } from "./core/style.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
+import { ID } from "./kit/manifest.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
 
@@ -19,9 +22,21 @@ function helpOf(words: readonly string[]): Result | null {
 }
 
 /**
+ * Words a person types for a command that has another name here. Spelling alone would point them elsewhere (upgrade is
+ * near update, which takes a newer kit, and ls is near logs), so these are read first.
+ */
+function otherName(word: string): string | undefined {
+  if (word === "upgrade" || word === "self-update") return `To update rightnow itself, run its installer again: ${installCommand()}\nrightnow update takes a newer kit.`;
+  if (["ls", "list", "status", "ps"].includes(word)) return "Did you mean: rightnow runs";
+  if (["auth", "signin", "sign-in"].includes(word)) return "Did you mean: rightnow login";
+  return undefined;
+}
+
+/**
  * Words that name no command. Under `kit` or `trace` the hint lists that word's commands. That hint is the agent's, under
  * --json. A person reads one short line instead, the error's own `person` member (core/output.ts personHint prints it,
- * errorBody never does): the nearest command when one is close, else the group's words and where its help is.
+ * errorBody never does): the command a known other name stands for (otherName), else the nearest command when one is
+ * close, else the group's words and where its help is.
  */
 function notACommand(words: readonly string[]): CliError {
   const [head, second] = words;
@@ -46,9 +61,10 @@ function notACommand(words: readonly string[]): CliError {
     return best;
   };
   if (group.length === 0) {
+    const other = otherName(head ?? "");
     const close = near(head ?? "", [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])]);
     // A command reaches here only through `rightnow help` (help mcp, help run extra): it points at its own help, never at itself.
-    const person = close === undefined || close === "help" ? "Try: rightnow --help" : close === head ? `Try: rightnow ${close} --help` : `Did you mean: rightnow ${close}`;
+    const person = other ?? (close === undefined || close === "help" ? "Try: rightnow --help" : close === head ? `Try: rightnow ${close} --help` : `Did you mean: rightnow ${close}`);
     return Object.assign(usage(`"${head}" is not a rightnow command.`, "Run `rightnow --help` for the list."), { person });
   }
   const list = group.map((c) => `rightnow ${c.words.join(" ")}`).join(", ");
@@ -114,6 +130,14 @@ function stoppedHere(command: string, argv: readonly string[]): Result {
   return { command, data: { stopped: true }, text: `${marks().going} Stopped. The run keeps going on RightNow.\nNext: ${again}` };
 }
 
+/**
+ * What `rightnow mcp` says on stderr when a person types it in a terminal: it waits for a host, and how to stop it. A
+ * host starts it on pipes and never sees these lines, and stdout stays the protocol's.
+ */
+export function mcpTerminalLines(isTTY: boolean): string[] {
+  return isTTY ? ["rightnow mcp serves a coding agent's host over stdin and stdout. To add it to a host: rightnow mcp --config", "Ctrl-C stops it."] : [];
+}
+
 /** `rightnow mcp` as the server (no --config, no --help): it keeps its own handler, and a client that stops reading never ends it. */
 const mcpServer = (argv: readonly string[]): boolean => argv.find((a) => !a.startsWith("-")) === "mcp" && !argv.some((a) => a === "--config" || a === "--help" || a === "-h");
 
@@ -133,9 +157,10 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     if (argv.includes("--version")) return emit(io, { command: "version", data: { version: VERSION }, text: `rightnow ${VERSION}` });
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. Any other flag alone names no command.
     if (argv.every((a) => a === "--json" || a === "--human" || a === "--help" || a === "-h")) return emit(io, helpResult(COMMANDS, helpText()));
-    if (json) return emitError(io, "help", usage("Name a command.", "Run `rightnow --help` for the list."));
-    io.out(helpText());
-    return EXIT.usage;
+    // Any other flag alone: say which one is not an option, never the whole help with no word on what was wrong.
+    const flag = argv.find((a) => a.startsWith("-") && !["--json", "--human", "--help", "-h"].includes(a));
+    const person = flag === "-v" || flag === "-V" ? "Did you mean: rightnow --version" : "Try: rightnow --help";
+    return emitError(io, "help", Object.assign(usage(`"${flag}" is not a rightnow option.`, "Run `rightnow --help` for the list."), { person }));
   }
   if (first === "help") {
     const words = argv.filter((a) => !a.startsWith("-")).slice(1);
@@ -154,6 +179,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       return emit(io, { command: "mcp", data: { name: "mcp", summary: MCP_SUMMARY, flags: [{ name: "config", description: MCP_CONFIG }] }, text });
     }
     const { serve } = await import("./mcp.ts");
+    for (const line of mcpTerminalLines(process.stdin.isTTY === true)) process.stderr.write(`${line}\n`);
     return serve();
   }
   const words = argv.filter((a) => !a.startsWith("-"));
@@ -164,11 +190,20 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   }
   const name = hit.cmd.words.join(" ");
   let stop: ReturnType<typeof ctrlC> = null;
+  let parsed: Parsed | undefined;
   try {
-    const parsed = parse(argv, new Set(["json", "human", "help", ...(hit.cmd.booleans ?? [])]));
+    parsed = parse(argv, new Set(["json", "human", "help", ...(hit.cmd.booleans ?? [])]));
     parsed.flags.delete("json");
     parsed.flags.delete("human");
     if (parsed.flags.has("help")) return emit(io, helpResult([hit.cmd], commandHelp(hit.cmd)));
+    // A word a command does not take is refused, never ignored. The parser's words leave flag values out (login --wait 5).
+    const stray = hit.cmd.params.some((x) => x.positional) ? undefined : parsed.words[hit.used];
+    if (stray !== undefined) {
+      throw Object.assign(usage(`"${stray}" is not an argument of rightnow ${name}.`, `Run \`rightnow ${name} --help\` for what it takes.`), {
+        // Only a word in a run id's shape is guessed as one: runs list is pointed at runs' help, not at run list.
+        person: name === "runs" && ID.test(stray) ? `Did you mean: rightnow run ${stray}` : `Try: rightnow ${name} --help`,
+      });
+    }
     stop = ctrlC(io, hit.cmd.words, parsed.flags, interrupts);
     const code = emit(io, await hit.cmd.run(parsed, io));
     return stop?.stopped() ? STOPPED_EXIT : code;
@@ -178,7 +213,9 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       emit(io, stoppedHere(name, argv));
       return STOPPED_EXIT;
     }
-    return emitError(io, name, e instanceof CliError ? withUsage(e, hit.cmd) : describeUnexpected(e));
+    // A command that orders signs in again with a sign-in that may order, in the call's workspace (core/human.ts forOrder).
+    const workspace = parsed?.flags.get("workspace");
+    return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, hit.cmd) : describeUnexpected(e), hit.cmd.words, typeof workspace === "string" ? workspace : undefined));
   } finally {
     stop?.off();
   }

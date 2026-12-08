@@ -213,6 +213,9 @@ describe("sign-in through the binary", () => {
     const r = await cli(freshConfig(), ["whoami", "--json"]);
     expect(r.code).toBe(4);
     expect(r.doc.human).toEqual({ action: "sign_in", link: "https://www.rightnowai.co/cli/device", say: SIGN_IN_SAY, wait_command: "rightnow login --json" });
+    // A code sign-in is shown as its human.say, the one link the CLI prints, never the link that carries the code.
+    expect(r.doc.error?.hint).toContain("If data.method is device, show the person human.say word for word");
+    expect(r.doc.error?.hint).not.toContain("verification_uri_complete");
     // No sign-in here replaces a RIGHTNOW_TOKEN, so nothing sends the person to sign in.
     const fixed = await cli({ ...freshConfig(), RIGHTNOW_TOKEN: "at_not_a_live_token_000" }, ["whoami", "--json"]);
     expect(fixed.code).toBe(4);
@@ -231,6 +234,44 @@ describe("sign-in through the binary", () => {
     expect((await cli(cfg, ["login", "--json"])).doc.data?.state).toBe("signed_in");
     const renew = await cli(cfg, ["login", "--new", "--json"]);
     expect(renew.doc.human?.wait_command).toBe("rightnow login --wait 90 --new --json");
+  });
+
+  test("no device answer holds the link that carries the code: not under --json, not after a wait, not in a terminal, not over MCP", async () => {
+    // The server does offer one (the fragment form the site's device page takes), so each answer below had it to hand.
+    const offered = (await (await fetch(`${api.url}/device/code`, { method: "POST", body: "{}", headers: { "content-type": "application/json" } })).json()) as { verification_uri_complete: string };
+    expect(offered.verification_uri_complete).toContain("#code=");
+
+    const json = await cli(freshConfig(), ["login", "--json"]);
+    expect(json.doc.data?.method).toBe("device");
+    expect(json.doc.data?.verification_uri_complete).toBeNull();
+    expect(json.doc.human?.link).toBe(`${api.url}/device`);
+    expect(`${json.out}${json.err}`).not.toContain("#code=");
+
+    const waited = await cli(freshConfig(), ["login", "--wait", "1", "--json"]);
+    expect(waited.doc.data?.state).toBe("pending");
+    expect(waited.doc.data?.verification_uri_complete).toBeNull();
+    expect(`${waited.out}${waited.err}`).not.toContain("#code=");
+
+    const plain = await cli(freshConfig(), ["login"]);
+    expect(`${plain.out}${plain.err}`).not.toContain("#code=");
+
+    // rightnow mcp as a host runs it: initialize, then the login tool.
+    const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...env, ...freshConfig() }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }) + "\n");
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "rightnow_login", arguments: {} } }) + "\n");
+    p.stdin.flush();
+    let buf = "";
+    let reply: { result: { structuredContent: { data: Record<string, unknown> } } } | undefined;
+    for await (const chunk of p.stdout) {
+      buf += new TextDecoder().decode(chunk);
+      reply = buf.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === 2);
+      if (reply) break;
+    }
+    p.stdin.end();
+    await p.exited;
+    expect(reply?.result.structuredContent.data.method).toBe("device");
+    expect(reply?.result.structuredContent.data.verification_uri_complete).toBeNull();
+    expect(JSON.stringify(reply)).not.toContain("#code=");
   });
 
   test("in a terminal the pending login prints the page, the code, who approves, until when and the wait once, on stdout", async () => {
@@ -353,6 +394,48 @@ describe("sign-in through the binary", () => {
       expect(() => approveTerminal({ api, verification_uri: link, user_code: "BCDF-GHJK" }, wait), link).toThrow("not on RightNow's own site");
     }
   });
+
+  test("the page to type the code on is bare: one the server names with a query, a fragment or the code in it is never shown", async () => {
+    const holding = [
+      "https://www.rightnowai.co/cli/device?code=BCDF-GHJK",
+      "https://www.rightnowai.co/cli/device#code=BCDF-GHJK",
+      "https://www.rightnowai.co/cli/device/BCDF-GHJK",
+      "https://www.rightnowai.co/cli/device/bcdfghjk",
+      "https://www.rightnowai.co/cli/device?from=cli",
+      "https://www.rightnowai.co/cli/device#",
+    ];
+    for (const page of holding) {
+      const edge = deviceEdge(page);
+      try {
+        const r = await cli({ ...freshConfig(), RIGHTNOW_API_URL: edge.url }, ["login", "--json"]);
+        expect(r.code, page).toBe(7);
+        expect(r.doc.error?.code, page).toBe("server");
+        expect(r.doc.error?.message, page).toBe("The server's sign-in answer was not complete.");
+        expect(r.doc.human, page).toBeUndefined();
+        expect(r.out + r.err, page).not.toContain("BCDF-GHJK");
+        expect((r.out + r.err).toLowerCase(), page).not.toContain("bcdfghjk");
+      } finally {
+        edge.stop();
+      }
+    }
+    // A saved code whose page holds it (written by hand, or by a CLI that took any page) is deleted and never shown.
+    const expires = new Date(Date.now() + 600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const cfg = freshConfig();
+    mkdirSync(cfg.RIGHTNOW_CONFIG_DIR, { recursive: true });
+    const file = join(cfg.RIGHTNOW_CONFIG_DIR, "pending-sign-in.json");
+    writeFileSync(file, JSON.stringify({ api: api.url, device_code: "dc_saved_0123456789", user_code: "WXYZ-WXYZ", verification_uri: `${api.url}/device#code=WXYZ-WXYZ`, verification_uri_complete: null, interval: 5, expires_utc: expires }));
+    const r = await cli(cfg, ["login", "--json"]);
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain("WXYZ-WXYZ");
+    expect(r.doc.data?.new_code).toBe(true);
+    expect(r.doc.human).toMatchObject({ action: "approve_terminal", link: `${api.url}/device`, code: "BCDF-GHJK" });
+    expect(readFileSync(file, "utf8")).not.toContain("WXYZ-WXYZ");
+    // The approve block itself refuses such a page too.
+    const wait = nextStep(["login"], null, { wait: "90" });
+    for (const link of holding) {
+      expect(() => approveTerminal({ api: "https://www.rightnowai.co/api/cli/v1", verification_uri: link, user_code: "BCDF-GHJK" }, wait), link).toThrow("The server's sign-in answer was not complete.");
+    }
+  }, 60_000);
 
   test("an unpaid kit's pull exits 6 with the run page and the wait", async () => {
     api.kits.set("run_unpaid7", "unpaid");

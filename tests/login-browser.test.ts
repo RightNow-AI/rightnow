@@ -4,7 +4,7 @@ import { delimiter, join } from "node:path";
 import { find } from "../src/commands.ts";
 import { MCP_CALL_WAIT_S } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
-import { AUTHORIZE_ORIGIN, AUTH_CODE, browserHere, browserLines, makePkce, openerArgv, openerUrlOk, REQUEST_ID, startBrowser } from "../src/auth/browser.ts";
+import { AUTHORIZE_ORIGIN, AUTH_CODE, browserHere, browserLines, makePkce, openerArgv, openerUrlOk, REQUEST_ID, startBrowser, type StopSignal, type Stops } from "../src/auth/browser.ts";
 import { store, type BrowserPending } from "../src/auth/store.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -262,7 +262,7 @@ describe("the loopback listener", () => {
     expect(await second.text()).toContain("This sign-in is already finished");
     await bw.wait();
     await Bun.sleep(2_300);
-  });
+  }, 20_000);
 
   test("the port is closed once the wait ends by expiry (code_expired)", async () => {
     const env = BROWSER_ENV(join(dir, "config-expire"));
@@ -342,6 +342,121 @@ describe("the loopback listener", () => {
     expect(res.headers.get("location")).toBe("/failed");
     await expect(bw.wait()).rejects.toMatchObject({ outcome: "failed" });
     expect(api.seen.filter((x) => x.path === "/token").length).toBe(before + 1);
+  });
+});
+
+/** A stand-in for the process's signals: the test presses them, and the exit and the line are recorded, not run. */
+function standInStops() {
+  const handlers = new Map<StopSignal, (() => void)[]>();
+  const exits: number[] = [];
+  const said: string[] = [];
+  const stops: Stops = {
+    on: (signal, stop) => handlers.set(signal, [...(handlers.get(signal) ?? []), stop]),
+    off: (signal, stop) => handlers.set(signal, (handlers.get(signal) ?? []).filter((f) => f !== stop)),
+    exit: (code) => void exits.push(code),
+    say: (line) => void said.push(line),
+  };
+  const press = (signal: StopSignal): void => {
+    for (const f of handlers.get(signal) ?? []) f();
+  };
+  const held = (): StopSignal[] => [...handlers].filter(([, fs]) => fs.length > 0).map(([s]) => s).sort();
+  return { stops, exits, said, press, held };
+}
+
+describe("a stop while the browser sign-in waits", () => {
+  test("Ctrl-C clears this process's record, says how to start again, and exits 130 once", async () => {
+    const env = BROWSER_ENV(join(dir, "config-ctrl-c"));
+    const s = standInStops();
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), s.stops);
+    expect(store.readPending(env)).toMatchObject({ method: "browser", pid: process.pid });
+    const waiting = bw.wait().then(() => "signed_in", (e: unknown) => (e as { outcome?: string }).outcome ?? "other");
+    await Bun.sleep(50);
+    expect(s.held()).toEqual(["SIGHUP", "SIGINT", "SIGTERM"]);
+    s.press("SIGINT");
+    // The next `rightnow login` finds no record of a sign-in that will never answer.
+    expect(store.readPending(env)).toBe(null);
+    expect(s.exits).toEqual([130]);
+    expect(s.said).toEqual([`${marks(env).going} Sign-in stopped. Run rightnow login to start again.`]);
+    // The stand-in ends nothing: the wait ends with its listener, and lets its handlers go.
+    expect(await waiting).toBe("expired");
+    expect(s.held()).toEqual([]);
+    expect(s.exits).toEqual([130]);
+    expect(await fetch(`${bw.redirect_uri}?code=x&state=y`).then(() => "open", () => "closed")).toBe("closed");
+  });
+
+  test("a SIGTERM exits 143, and a record another process wrote meanwhile is not this one's to clear", async () => {
+    const env = BROWSER_ENV(join(dir, "config-sigterm"));
+    const s = standInStops();
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), s.stops);
+    const waiting = bw.wait().catch(() => null);
+    await Bun.sleep(50);
+    const theirs: BrowserPending = { ...bw.pending, pid: process.pid + 1 };
+    store.writePending(theirs, env);
+    s.press("SIGTERM");
+    expect(s.exits).toEqual([143]);
+    expect(store.readPending(env)).toEqual(theirs);
+    await waiting;
+    store.clearPending(env);
+  });
+
+  test("the keeper holds no hangup: only Ctrl-C and SIGTERM stop its wait, and a stop leaves its record marked ended", async () => {
+    const env = { ...BROWSER_ENV(join(dir, "config-keeper-stops")), RIGHTNOW_LOGIN_KEEPER: "1" };
+    const s = standInStops();
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), s.stops);
+    const waiting = bw.wait().catch(() => null);
+    await Bun.sleep(50);
+    expect(s.held()).toEqual(["SIGINT", "SIGTERM"]);
+    s.press("SIGHUP");
+    expect(s.exits).toEqual([]);
+    expect(store.readPending(env)).not.toBe(null);
+    s.press("SIGINT");
+    expect(s.exits).toEqual([130]);
+    // The call watching this keeper (`login --wait`) reads that the sign-in ended, never a sign-in saved before it.
+    expect(store.readPending(env)).toMatchObject({ method: "browser", pid: process.pid, outcome: "failed" });
+    await waiting;
+    // The wait's own end does not write an expiry over the stop's.
+    expect(store.readPending(env)).toMatchObject({ outcome: "failed" });
+    store.clearPending(env);
+  });
+
+  test("the stop line names the sign-in that was stopped: --request kept, and the caller's own command when it gives one", async () => {
+    const env = BROWSER_ENV(join(dir, "config-stop-line"));
+    const request = standInStops();
+    const bw = await startBrowser(api.url, env, "optimizations:request", "testbox", Date.now(), request.stops);
+    const waiting = bw.wait().catch(() => null);
+    await Bun.sleep(50);
+    request.press("SIGINT");
+    expect(request.said).toEqual([`${marks(env).going} Sign-in stopped. Run rightnow login --request to start again.`]);
+    await waiting;
+
+    const renew = standInStops();
+    const bw2 = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), renew.stops, "rightnow login --new");
+    const waiting2 = bw2.wait().catch(() => null);
+    await Bun.sleep(50);
+    renew.press("SIGTERM");
+    expect(renew.said).toEqual([`${marks(env).going} Sign-in stopped. Run rightnow login --new to start again.`]);
+    expect(renew.exits).toEqual([143]);
+    await waiting2;
+  });
+
+  test("a stop once the sign-in is saved lets the wait return with it at once: no exit, no stopped line", async () => {
+    const env = BROWSER_ENV(join(dir, "config-stop-saved"));
+    const s = standInStops();
+    const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), s.stops);
+    const waiting = bw.wait();
+    api.authorizeHandle = bw.link.slice(bw.link.indexOf("#") + 1);
+    const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+    api.authorizeHandle = null;
+    const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
+    expect(res.headers.get("location")).toBe("/done");
+    // The listener would stay up 2 s for the browser's last page: the stop ends that grace, not the sign-in.
+    const pressed = Date.now();
+    s.press("SIGINT");
+    const creds = await waiting;
+    expect(Date.now() - pressed).toBeLessThan(1_000);
+    expect(s.exits).toEqual([]);
+    expect(s.said).toEqual([]);
+    expect((await store.read(env))?.refresh_token).toBe(creds.refresh_token);
   });
 });
 

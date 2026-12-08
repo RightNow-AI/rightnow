@@ -363,14 +363,6 @@ function intArg(p: Parsed, name: string, min: number, max: number, dflt: number)
 
 const BENCH_FAILED = "No request to the engine was answered.";
 
-/**
- * The time between two tokens a user sees, in ms, from the median speed per user: the unit an order's target is given
- * in (ms a token at a load). Null when the speed did not read.
- */
-export function msPerToken(tokSPerUser: number | null): number | null {
-  return typeof tokSPerUser === "number" && tokSPerUser > 0 ? Math.round((1000 / tokSPerUser) * 100) / 100 : null;
-}
-
 export const BENCH_COMMAND: Command = {
   words: ["bench"],
   summary: "Measure the serving speed your engine delivers as it runs now, shown as Yours today: several loads of concurrent requests, numbers only, no text kept. It loads your engine, so ask the person first. Never called stock and never used for a price.",

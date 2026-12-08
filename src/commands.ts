@@ -172,7 +172,9 @@ export const COMMANDS: Command[] = [
         const c = await checkGuide(process.env, io.signal);
         return { command: "guide", data: c, text: `The guide at ${c.guide_url} is this release's guide (sha256 ${c.release_sha256}).` };
       }
-      return { command: "guide", data: { guide: GUIDE, prompt: START_PROMPT, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256 }, text: GUIDE.trimEnd() };
+      // A person reads the prompt to paste, and the agent it starts reads the guide itself (--json, or guide_url).
+      const text = `Paste this into your coding agent:\n\n${START_PROMPT.trimEnd()}\n\nThe agent reads the guide itself: rightnow guide --json, or ${GUIDE_URL}.`;
+      return { command: "guide", data: { guide: GUIDE, prompt: START_PROMPT, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256 }, text };
     },
   },
   {
@@ -375,13 +377,13 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
   { title: "Commands", items: [
     ["optimize", "Ask RightNow to optimize a Hugging Face model."],
     ["check", "Estimate an order, without asking for it."],
-    ["catalog", "What RightNow takes for an optimization today."],
+    ["catalog", "List the GPUs, counts and models RightNow takes today."],
     ["deploy", "Take a paid kit to ready to serve on this machine."],
   ] },
   { title: "Runs", items: [
     ["runs", "List your runs."],
-    ["run", "One run: its state, result and page. --watch follows it."],
-    ["logs", "What a run is doing. --follow streams it."],
+    ["run", "Show one run: its state, result and page. --watch follows it."],
+    ["logs", "Show what a run is doing. --follow streams it."],
     ["withdraw", "Withdraw an order that has not started."],
     ["stop", "Stop a run that is running now."],
   ] },
@@ -400,9 +402,9 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
   ] },
   { title: "Configuration", items: [
     ["login", "Sign in through your browser."],
-    ["whoami", "The workspace this machine is signed in to."],
+    ["whoami", "Show the workspace this machine is signed in to."],
     ["logout", "Sign out of this machine."],
-    ["guide", "The guide and the prompt for a coding agent."],
+    ["guide", "Print the prompt to paste into a coding agent."],
     ["mcp", "Serve these commands to a coding agent over MCP."],
     ["version", "Print the CLI's version."],
   ] },
@@ -512,10 +514,10 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   login: {
     more: "A page opens in the browser, and the workspace owner presses Allow.",
     flags: {
-      wait: ["SECONDS", "How long to wait for the approval (default 600)."],
+      wait: ["SECONDS", "Seconds to wait for the approval, 0 to 900 (default 600).\nA browser sign-in waits at least 60 s."],
       label: ["NAME", "A name for this machine on the approval page."],
       new: ["", "Start a new sign-in even when signed in."],
-      request: ["", "A sign-in that may also ask for an optimization.\nThe owner approves it like any other, and it never pays."],
+      request: ["", "Also lets this machine ask for one order within 24 hours.\nThe owner approves it like any other, and it never pays."],
       device: ["", "Show a code to approve instead of the browser (SSH)."],
       "no-browser": ["", "Show the sign-in link instead of opening it."],
       workspace: ["SLUG", "The workspace this sign-in must be in."],
@@ -534,7 +536,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   stop: { more: "It stops the run before its end, and it cannot be undone.", arg: "RUN_ID", flags: { workspace: WORKSPACE_FLAG } },
   runs: {},
   run: {
-    line: "One run: its state, result, kit and page.",
+    line: "Show one run: its state, result, kit and page.",
     arg: "RUN_ID",
     flags: {
       watch: ["", "Follow the run until it ends.\nCtrl-C stops following, never the run."],
@@ -545,7 +547,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     example: "rightnow run <run id> --watch",
   },
   logs: {
-    line: "What a run is doing: its stages, steps and how long is left.",
+    line: "Show what a run is doing: its stages, steps and how long is left.",
     more: "Reads only.",
     arg: "RUN_ID",
     flags: {
@@ -618,7 +620,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     more: "It writes no MCP entry and no token. Run it in your own shell.",
     flags: {
       target: ["claude", "The agent to set up (default: the one this runs in)."],
-      workspace: ["SLUG", "The workspace the sign-in must be in."],
+      workspace: ["SLUG", "The workspace to sign in to, when it signs in."],
       "dry-run": ["", "Say what it would change, and change nothing."],
       remove: ["", "Take away the skill it wrote, and nothing else."],
     },

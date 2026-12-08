@@ -19,8 +19,8 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
   const lines = [
     "# rightnow",
     "",
-    "The RightNow CLI: pull, check, serve and verify a RightNow optimization kit on your own GPUs, from a terminal or a",
-    "coding agent. The command is `rightnow`.",
+    "The RightNow CLI: check, order and deploy a RightNow optimization of your model, and serve its kit on your own",
+    "GPUs, from a terminal or a coding agent. The command is `rightnow`.",
     "",
     "## Install",
     "",

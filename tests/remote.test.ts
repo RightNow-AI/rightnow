@@ -154,6 +154,26 @@ describe("runs and traces", () => {
     expect(api.seen.length).toBe(n);
   });
 
+  test("a run's head line names only the GPUs and the engine RightNow has set, never a lone ?", async () => {
+    const id = "run_q00001";
+    try {
+      // The engine is not picked yet: the GPUs alone.
+      api.runAnswers.set(id, { order: { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 1, engine: null, engine_version: null } });
+      const picked = await run("run", id);
+      expect(picked.code).toBe(0);
+      expect(picked.out.split("\n").find((l) => l.startsWith(`${marks().going} measuring`))).toMatch(/ 1x B200$/);
+      expect(picked.out).not.toContain("?");
+      // No order members at all: the state alone.
+      api.runAnswers.set(id, { order: {} });
+      const bare = await run("run", id);
+      expect(bare.code).toBe(0);
+      expect(bare.out.split("\n")).toContain(`${marks().going} measuring`);
+      expect(bare.out).not.toContain("?");
+    } finally {
+      api.runAnswers.delete(id);
+    }
+  });
+
   test("trace upload sends exactly the checked trace, gzipped, and checks the server's sha256", async () => {
     const r = await run("trace", "upload", "t.json", "--run", "run_abc123", "--json");
     expect(r.code).toBe(0);

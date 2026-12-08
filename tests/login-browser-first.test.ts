@@ -5,7 +5,7 @@ import { AUTHORIZE_ORIGIN } from "../src/auth/browser.ts";
 import { find } from "../src/commands.ts";
 import { BROWSER_SAY } from "../src/core/human.ts";
 import { callTool } from "../src/mcp.ts";
-import { store, type BrowserPending, type DevicePending, type Pending } from "../src/auth/store.ts";
+import { store, type BrowserPending, type Credentials, type DevicePending, type Pending } from "../src/auth/store.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 /**
@@ -76,6 +76,14 @@ async function cli(extra: Record<string, string>, config: string, ...args: strin
 /** The next step a result handed on, run as it is (its argv, with this repo's entry for the binary). */
 const runNext = (extra: Record<string, string>, config: string, doc: any) => cli(extra, config, ...(doc.next[0].argv as string[]).slice(1));
 
+/** What a watched page that ended with no sign-in of its own answers: never signed in, and the sign-in to run again. */
+function endedWithout(r: Awaited<ReturnType<typeof cli>>): void {
+  expect(r.doc.data?.state).toBeUndefined();
+  expect(r.code).toBe(7);
+  expect(r.doc.error).toMatchObject({ code: "server", message: "The sign-in ended without signing in." });
+  expect(r.doc.error.hint).toMatch(/^Run the sign-in again: rightnow login /);
+}
+
 /** The console's Allow on the page a keeper's record names, as a browser follows it to the keeper's listener. */
 async function allow(rec: BrowserPending): Promise<void> {
   api.authorizeHandle = rec.link.slice(rec.link.indexOf("#") + 1);
@@ -85,6 +93,31 @@ async function allow(rec: BrowserPending): Promise<void> {
   const cb = await fetch(page.headers.get("location")!, { redirect: "manual" });
   expect(cb.headers.get("location")).toBe("/done");
 }
+
+/** The request id a record's page carries: the handle its sign-in is saved under (its hash, on disk only). */
+const idOf = (rec: BrowserPending): string => rec.link.slice(rec.link.indexOf("#") + 1);
+
+/** The browser record in a config folder once one is there (10 s at most), its keeper noted for the end. */
+async function browserRecord(config: string): Promise<BrowserPending> {
+  for (let i = 0; i < 100; i++) {
+    const r = store.readPending(cfgEnv(config));
+    if (r !== null && "method" in r) {
+      noteKeeper(config);
+      return r;
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error("no browser record");
+}
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 const device = (config: string): DevicePending | null => {
   const r = store.readPending(cfgEnv(config));
@@ -228,16 +261,22 @@ describe("the keeper is this call's own", () => {
     const config = fresh("agent-twice");
     const codes = count("/device/code");
     // Which call sees the other's page first is a race: a call that finds the page already open waits on it for the
-    // Allow (by design), so both calls bound that wait. Either way: the browser, the same page, no code.
+    // Allow (by design), so both calls bound that wait. Both keepers can push a page at that moment, and the record
+    // names the later one: a call that already held the earlier page reads that its page ended, never the later page.
+    // Either way: the browser, the page the record names, no code.
     const [a, b] = await Promise.all([cli(AGENT, config, "login", "--json", "--wait", "2"), cli(AGENT, config, "login", "--json", "--wait", "2")]);
-    for (const r of [a, b]) {
-      expect(r.code).toBe(0);
-      expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, scope: "optimizations" });
-      expect(r.ms).toBeLessThan(8_000);
-    }
-    expect(count("/device/code")).toBe(codes);
     const rec = store.readPending(cfgEnv(config));
     expect(rec !== null && "method" in rec).toBe(true);
+    for (const r of [a, b]) {
+      expect(r.ms).toBeLessThan(8_000);
+      if (r.doc.error !== undefined) {
+        endedWithout(r);
+        continue;
+      }
+      expect(r.code).toBe(0);
+      expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, scope: "optimizations", link: (rec as BrowserPending).link });
+    }
+    expect(count("/device/code")).toBe(codes);
   }, 30_000);
 
   test("a plain sign-in's open page is never answered to a call that asks to order", async () => {
@@ -256,19 +295,21 @@ describe("the keeper is this call's own", () => {
     const plainPage = store.readPending(cfgEnv(config)) as BrowserPending;
     const ordering = await cli(AGENT, config, "login", "--request", "--json");
     expect(ordering.doc.data).toMatchObject({ method: "browser", scope: "optimizations:request" });
+    const orderingPage = store.readPending(cfgEnv(config)) as BrowserPending;
     // The agent waits on the page that may order. The person presses Allow on the plain page still open in a tab: its
-    // keeper saves a plain sign-in and clears the record, the one this wait reads.
-    const watch = cli(AGENT, config, "login", "--request", "--json", "--wait", "10");
+    // keeper saves a plain sign-in, and leaves the record of the page that may order alone.
+    const watch = cli(AGENT, config, "login", "--request", "--json", "--wait", "5");
     await Bun.sleep(1_500);
     await allow(plainPage);
     const r = await watch;
-    expect(r.doc.data?.state).toBeUndefined();
-    expect(r.code).toBe(4);
-    expect(r.doc.error.code).toBe("insufficient_scope");
-    expect(r.doc.next[0].argv).toContain("--request");
+    // The plain sign-in is not this page's: the wait still waits on its own page, and hands that page on, never signed in.
+    expect(r.code).toBe(0);
+    expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request", link: ordering.doc.data.link });
+    expect(store.readPending(cfgEnv(config))).toEqual(orderingPage);
+    expect(await store.readRedeemed(idOf(plainPage), cfgEnv(config), null)).not.toBeNull();
   }, 40_000);
 
-  test("a watched page whose record another window clears answers the sign-in that was already here as already", async () => {
+  test("a watched page whose record another window clears answers that it ended, and the sign-in already here stays", async () => {
     const config = fresh("agent-new-gone");
     await cli(AGENT, config, "login", "--json");
     await allow(store.readPending(cfgEnv(config)) as BrowserPending);
@@ -281,8 +322,160 @@ describe("the keeper is this call's own", () => {
     // What another window's `login --new` does first: the new page's record goes, and no Allow came.
     store.clearPending(cfgEnv(config));
     const r = await watch;
-    expect(r.doc.data).toMatchObject({ state: "signed_in", already: true });
+    endedWithout(r);
     expect((await store.read(cfgEnv(config)))!.refresh_token).toBe(was);
+  }, 40_000);
+});
+
+describe("a watcher reads only its own page's sign-in", () => {
+  /** A sign-in another terminal's code saved here: the file only (no keychain), with that code's hash beside it. */
+  const otherTerminal = async (config: string): Promise<void> => {
+    const theirs: Credentials = { api: api.url, access_token: "at_other_terminal", refresh_token: "rt_other_terminal", expires_utc: stamp(3_600_000), workspace: { id: "ws_other01", name: "Other Workspace" } };
+    await store.write(theirs, cfgEnv(config), null, "dc_otherterminal01");
+  };
+
+  test("a page whose record another terminal's device sign-in clears is answered that it ended, never signed in", async () => {
+    const config = fresh("agent-device-gone");
+    const first = await cli(AGENT, config, "login", "--json");
+    expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    const watch = cli(AGENT, config, "login", "--json", "--wait", "10");
+    await Bun.sleep(1_500);
+    // Another terminal's `login --device`: its code is approved, its sign-in saved here, and the record goes.
+    await otherTerminal(config);
+    store.clearPending(cfgEnv(config));
+    const r = await watch;
+    endedWithout(r);
+    // That sign-in stays saved as it was: the watcher neither takes it nor clears it.
+    expect((await store.read(cfgEnv(config), null))!.refresh_token).toBe("rt_other_terminal");
+  }, 40_000);
+
+  test("the page's own Allow still reads signed in to its watcher, over a sign-in another terminal saved before", async () => {
+    const config = fresh("agent-own-page");
+    await otherTerminal(config);
+    const renew = await cli(AGENT, config, "login", "--new", "--json");
+    expect(renew.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    const rec = store.readPending(cfgEnv(config)) as BrowserPending;
+    const watch = cli(AGENT, config, "login", "--json", "--wait", "10");
+    await Bun.sleep(1_500);
+    await allow(rec);
+    const r = await watch;
+    expect(r.code).toBe(0);
+    expect(r.doc.data).toMatchObject({ state: "signed_in", already: false, workspace: { id: "ws_test01" } });
+    // The sign-in saved is the one the page's keeper redeemed with its own request id.
+    const saved = await store.readRedeemed(rec.link.slice(rec.link.indexOf("#") + 1), cfgEnv(config), null);
+    expect(saved?.refresh_token).not.toBe("rt_other_terminal");
+    expect(saved?.workspace.id).toBe("ws_test01");
+  }, 40_000);
+
+  test("an Allow on an older page leaves the newer page's record and its keeper alone", async () => {
+    const config = fresh("agent-old-allow");
+    const a = await cli(AGENT, config, "login", "--json");
+    expect(a.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    const older = store.readPending(cfgEnv(config)) as BrowserPending;
+    const b = await cli(AGENT, config, "login", "--new", "--json");
+    const newer = store.readPending(cfgEnv(config)) as BrowserPending;
+    expect(newer.link).toBe(b.doc.data.link);
+    expect(newer.link).not.toBe(older.link);
+    // The person presses Allow on the older page, still open in a tab: its keeper saves the sign-in of that page only.
+    await allow(older);
+    expect(await store.readRedeemed(idOf(older), cfgEnv(config), null)).not.toBeNull();
+    expect(store.readPending(cfgEnv(config))).toEqual(newer);
+    expect(alive(newer.pid)).toBe(true);
+    // The newer page's own wait still waits on it, and its own Allow still signs in with it.
+    const wait = await cli(AGENT, config, "login", "--json", "--wait", "1");
+    expect(wait.doc.data).toMatchObject({ state: "pending", method: "browser", link: newer.link });
+    await allow(newer);
+    expect(await store.readRedeemed(idOf(newer), cfgEnv(config), null)).not.toBeNull();
+    expect(store.readPending(cfgEnv(config))).toBeNull();
+  }, 40_000);
+
+  /**
+   * Another page's record laid straight over the one a call watches, as a second keeper writes its own (two starts at
+   * one moment, or a `login --new` from another terminal): its keeper a live process here, its page one the call never
+   * showed.
+   */
+  const otherPage = (pid: number, scope: string, outcome?: BrowserPending["outcome"]): BrowserPending => ({
+    method: "browser",
+    api: api.url,
+    scope,
+    link: `${AUTHORIZE_ORIGIN}/cli/authorize#rncli_q_${"n".repeat(43)}`,
+    port: 1,
+    pid,
+    started_utc: stamp(0),
+    expires_utc: stamp(300_000),
+    ...(outcome !== undefined ? { outcome } : {}),
+  });
+  const sleeper = () => Bun.spawn(["bun", "-e", "setTimeout(() => {}, 30000)"], { stdout: "ignore", stderr: "ignore" });
+
+  test("a plain page's watcher never hands back another page's link or scope", async () => {
+    const config = fresh("agent-watch-other-scope");
+    const other = sleeper();
+    try {
+      const watch = cli(AGENT, config, "login", "--json", "--wait", "8");
+      const own = await browserRecord(config);
+      // The watch has its own page in hand; then another terminal's page that may order holds the record.
+      await Bun.sleep(1_000);
+      const theirs = otherPage(other.pid, "optimizations:request");
+      expect(theirs.link).not.toBe(own.link);
+      store.writePending(theirs, cfgEnv(config));
+      const r = await watch;
+      // Its own page's record is gone and nothing was redeemed with it: that page ended. The other page is no answer.
+      endedWithout(r);
+      expect(r.doc.error.hint).not.toContain("--request");
+      expect(r.out + r.err).not.toContain(idOf(theirs));
+      expect(r.out).not.toContain("optimizations:request");
+      expect(store.readPending(cfgEnv(config))).toEqual(theirs);
+    } finally {
+      other.kill();
+    }
+  }, 40_000);
+
+  test("a watcher never reads or clears another page's turn-down: that page's own wait reads it", async () => {
+    const config = fresh("agent-watch-other-denied");
+    const other = sleeper();
+    try {
+      const watch = cli(AGENT, config, "login", "--json", "--wait", "8");
+      await browserRecord(config);
+      await Bun.sleep(1_000);
+      // Another terminal's page holds the record, and the person turned that page down.
+      const theirs = otherPage(other.pid, "optimizations", "access_denied");
+      store.writePending(theirs, cfgEnv(config));
+      const r = await watch;
+      endedWithout(r);
+      expect(store.readPending(cfgEnv(config))).toEqual(theirs);
+      // The wait on that page reads its turn-down, and only then does its record go.
+      const wait = await cli(AGENT, config, "login", "--json", "--wait", "5");
+      expect(wait.code).toBe(4);
+      expect(wait.doc.error.code).toBe("access_denied");
+      expect(store.readPending(cfgEnv(config))).toBeNull();
+    } finally {
+      other.kill();
+    }
+  }, 40_000);
+
+  test("a page that asks to order is checked on its own sign-in, never on a pair refreshed from it", async () => {
+    const config = fresh("agent-request-own-token");
+    const first = await cli(AGENT, config, "login", "--request", "--json");
+    expect(first.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
+    const rec = store.readPending(cfgEnv(config)) as BrowserPending;
+    const watch = cli(AGENT, config, "login", "--request", "--json", "--wait", "10");
+    await Bun.sleep(1_500);
+    const was = api.meScope;
+    const refreshes = api.refreshes;
+    // RightNow no longer takes the access token the page's own sign-in was issued, while a refreshed pair would order.
+    api.meScope = "optimizations optimizations:request";
+    api.expireMeOnce = true;
+    try {
+      await allow(rec);
+      const r = await watch;
+      endedWithout(r);
+      expect(r.doc.error.hint).toContain("--request");
+      expect(api.refreshes).toBe(refreshes);
+      expect(api.expireMeOnce).toBe(false);
+    } finally {
+      api.meScope = was;
+      api.expireMeOnce = false;
+    }
   }, 40_000);
 });
 

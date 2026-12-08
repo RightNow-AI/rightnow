@@ -4,14 +4,14 @@ import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { parse } from "../src/core/args.ts";
 import type { CliError } from "../src/core/errors.ts";
-import { emitError, type Io } from "../src/core/output.ts";
+import { emitError, resultBody, type Io, type Next } from "../src/core/output.ts";
 import { HOME_FILE, readHome } from "../src/kit/home.ts";
 import { DETACH_OUT, DETACH_RECORD, detachedAlive, openKit, processStart, readDetached, writeDetached, type Detached } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { serverKit } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 import { pullCommand } from "../src/remote.ts";
-import { newestKit, UPDATE_COMMAND, UPDATE_ON_LINUX, updateHuman, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
+import { newestKit, UPDATE_COMMAND, UPDATE_ON_LINUX, updateCommand, updateHuman, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 
@@ -397,10 +397,13 @@ describe("rightnow update", () => {
     expect(UPDATE_ON_LINUX).toBe("rightnow update runs on the Linux machine with the GPUs, in its kit folder.");
   });
 
-  test("--check with --back, and --post without the verify, are usage errors", async () => {
+  test("--check with --back, and --post or --detach without the verify, are usage errors", async () => {
     const run = (argv: string[]) => refused(UPDATE_COMMAND.run(parse(["update", ...argv], new Set(UPDATE_COMMAND.booleans)), io));
     expect((await run([root, "--check", "--back"])).exit).toBe("usage");
     expect((await run([root, "--post", "--no-verify"])).exit).toBe("usage");
+    expect((await run([root, "--detach", "--no-verify"])).exit).toBe("usage");
+    const e = (await UPDATE_COMMAND.run(parse(["update", root, "--detach", "--no-verify"], new Set(UPDATE_COMMAND.booleans)), io).catch((x) => x)) as CliError;
+    expect(e.message).toBe("--detach runs the new kit's verify in the background, so it needs the verify (drop --no-verify).");
   });
 });
 
@@ -545,6 +548,88 @@ describe("over MCP, rightnow update starts the new kit's verify in the backgroun
     expect(updateNext(done)).toEqual([]);
     expect(updateText(done, true)).toContain("passed its verify on this machine and the numbers were sent");
   });
+});
+
+describe("in a shell, rightnow update --detach starts the new kit's verify in the background too", () => {
+  test("--check under --json names the update with --detach; --detach answers verifying at once, and the same line again starts no other verify", async () => {
+    const s = await served("run_upd31");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd31", "b");
+    const kitB = join(s.home, "kit-run_upd31_b");
+    // An agent's shell under --json: no MCP cap on how long one call waits.
+    expect(io.waitCapS).toBeUndefined();
+
+    // --check under --json: the update to run next starts its verify in the background. A person's line does not.
+    const checked = await updateKit(s.home, opts({ check: true, model }), io, deps());
+    expect(checked.state).toBe("available");
+    expect(updateNext(checked, { detach: false, json: true })).toEqual([{ argv: ["rightnow", "update", s.home, "--model", model, "--detach", "--json"], tool: "rightnow_update", arguments: { dir: s.home, model, detach: true } }]);
+    expect(updateText(checked, true)).toContain(`Take it, on a GPU that is not serving: rightnow update ${q(s.home)} --model ${q(model)}`);
+    expect(updateText(checked, true)).not.toContain("--detach");
+
+    // A stand-in for the CLI the verify runs as in the background: it runs until the test lets it end.
+    const go = join(root, "go-run_upd31");
+    const child = join(root, "waiting-child.ts");
+    writeFileSync(child, `import { existsSync } from "node:fs";\nfor (let i = 0; i < 600 && !existsSync(${JSON.stringify(go)}); i++) await Bun.sleep(50);\nconsole.log(JSON.stringify({ argv: process.argv.slice(2) }));\n`);
+    const d = { ...deps(), platform: "linux", self: ["bun", child] };
+    try {
+      const u = await updateKit(s.home, opts({ verify: true, detach: true, model }), io, d);
+      expect(u).toMatchObject({ state: "verifying", current: { kit_id: "run_upd31_a" }, new_kit: { kit_id: "run_upd31_b", dir: kitB }, verify: null });
+      expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd31_a", previous: null });
+      const started = readDetached("run_upd31_b")!;
+      expect(started).toMatchObject({ by: "update", post: false, kit_dir: kitB });
+      expect(detachedAlive(started)).toBe(true);
+      // Next is the same line again, --detach kept, so it reads that verify and never waits on it.
+      expect(updateNext(u, { detach: true, json: true })).toEqual([{ argv: ["rightnow", "update", s.home, "--model", model, "--detach", "--json"], tool: "rightnow_update", arguments: { dir: s.home, model, detach: true } }]);
+      expect(updateText(u, true, true)).toContain(`It switches only once the verify passes: rightnow update ${q(s.home)} --model ${q(model)} --detach`);
+
+      // The same line again while it runs: still verifying, the same verify, no other started, nothing switched.
+      const again = await updateKit(s.home, opts({ verify: true, detach: true, model }), io, d);
+      expect(again).toMatchObject({ state: "verifying", new_kit: { kit_id: "run_upd31_b" } });
+      expect(readDetached("run_upd31_b")).toEqual(started);
+      expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd31_a", previous: null });
+    } finally {
+      writeFileSync(go, "");
+      for (let i = 0; i < 200 && detachedAlive(readDetached("run_upd31_b")!); i++) await Bun.sleep(50);
+    }
+    expect(detachedAlive(readDetached("run_upd31_b")!)).toBe(false);
+  }, 60_000);
+
+  test("the command itself passes --json and --detach on: --check under --json names the update with --detach, a person's line does not, and --detach answers verifying", async () => {
+    const s = await served("run_upd32");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd32", "b");
+    // A stand-in for the CLI the verify runs as in the background: it prints the arguments it was given, and ends.
+    const child = join(root, "argv-child-upd32.ts");
+    writeFileSync(child, "console.log(JSON.stringify({ argv: process.argv.slice(2) }));\n");
+    const cmd = updateCommand({ ...deps(), platform: "linux", self: ["bun", child] });
+    const call = (argv: string[], json: boolean) => cmd.run(parse(["update", s.home, ...argv], new Set(cmd.booleans)), { ...io, json });
+
+    // An agent's shell: what --json prints for --check.
+    const doc = resultBody(await call(["--check"], true)) as { data: { state: string }; next?: Next[] };
+    expect(doc.data.state).toBe("available");
+    expect(doc.next?.[0]?.argv).toContain("--detach");
+    expect(doc.next?.[0]?.arguments.detach).toBe(true);
+
+    // A person's shell: the same --check, with no --detach in the line it prints nor in next.
+    const person = await call(["--check"], false);
+    expect(person.text).toContain(`Take it, on a GPU that is not serving: rightnow update ${q(s.home)} --model ${q(model)}`);
+    expect(person.text).not.toContain("--detach");
+    expect(person.next?.[0]?.argv).not.toContain("--detach");
+    expect(person.next?.[0]?.arguments.detach).toBeUndefined();
+
+    // --detach through the command: the verify starts in the background, and next is the same line with --detach kept.
+    try {
+      const started = await call(["--detach"], false);
+      expect(started.data).toMatchObject({ state: "verifying", new_kit: { kit_id: "run_upd32_b" } });
+      expect(readDetached("run_upd32_b")).toMatchObject({ by: "update", kit_dir: join(s.home, "kit-run_upd32_b") });
+      expect(started.next?.[0]?.argv).toContain("--detach");
+      expect(started.next?.[0]?.arguments.detach).toBe(true);
+      expect(started.text).toContain(`It switches only once the verify passes: rightnow update ${q(s.home)} --model ${q(model)} --detach`);
+      expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd32_a", previous: null });
+    } finally {
+      for (let i = 0, r = readDetached("run_upd32_b"); i < 200 && r && detachedAlive(r); i++, r = readDetached("run_upd32_b")) await Bun.sleep(50);
+    }
+  }, 60_000);
 });
 
 describe.skipIf(!linux)("rightnow update runs the new kit's verify on this machine first", () => {

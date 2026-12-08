@@ -201,8 +201,9 @@ export function fakeApi(): Fake {
         if (f.refuseRequestScope && body?.scope === "optimizations:request") return json(400, { error: "invalid_scope" });
         approved = false;
         denied = false;
-        // The console's codes are consonants only (no vowel, so no word can form), as the approval page takes them.
-        return json(200, { device_code: "dc_" + rnd(), user_code: "BCDF-GHJK", verification_uri: f.url + "/device", verification_uri_complete: f.url + "/device?code=BCDF-GHJK", expires_in: 600, interval: 1 });
+        // The console's codes are consonants only (no vowel, so no word can form), as the approval page takes them. The
+        // complete link carries the code in its fragment, as the site's device page takes it from an older CLI.
+        return json(200, { device_code: "dc_" + rnd(), user_code: "BCDF-GHJK", verification_uri: f.url + "/device", verification_uri_complete: f.url + "/device#code=BCDF-GHJK", expires_in: 600, interval: 1 });
       }
       if (path === "/par" && req.method === "POST") {
         f.pars.push(body ?? {});

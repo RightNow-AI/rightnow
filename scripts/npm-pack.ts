@@ -22,7 +22,7 @@
  */
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DESCRIPTION, NPM_PACKAGE, NPM_PLAIN_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { packageReadme } from "./package-readme.ts";
 import { checkRelease, pinnedKey } from "./release-check.ts";
@@ -58,7 +58,7 @@ export function mainManifest(version: string = VERSION): Record<string, unknown>
   return {
     name: `${SCOPE}/cli`,
     version,
-    description: "The rightnow command: trace, kit, serve and verify for RightNow optimizations.",
+    description: DESCRIPTION,
     license: "UNLICENSED",
     homepage: HOMEPAGE,
     repository: REPOSITORY,
@@ -78,7 +78,7 @@ export function plainManifest(version: string = VERSION): Record<string, unknown
   return {
     name: NPM_PLAIN_PACKAGE,
     version,
-    description: `The rightnow command: trace, kit, serve and verify for RightNow optimizations. The same command as ${SCOPE}/cli.`,
+    description: `${DESCRIPTION} The same command as ${SCOPE}/cli.`,
     license: "UNLICENSED",
     homepage: HOMEPAGE,
     repository: REPOSITORY,

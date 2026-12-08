@@ -112,8 +112,8 @@ const JSON_FLAG = [
   `human, when there is one, is a step only the person takes: action (${HUMAN_ACTIONS.join(", ")}), link (a page on https://www.rightnowai.co), code (a sign-in code, only for approve_terminal) and wait_command (the command the agent runs next to wait for it). Show the person the link and the code. Never take the step for them. A pay block's wait_command is always the one wait line, rightnow run RUN --wait --until done --json, and the wait in next beside it is the same line.`,
   "next, when there is one, lists the commands to run next: argv to run as it is, and tool and arguments for the MCP server. Read human first, then error, then next.",
   "error.code is one of the codes in errors. error.retry_safe is true when running the same command again, unchanged, can help with no step by the person. error.data is there only for some codes, such as retry_after_s for rate_limited.",
-  "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download (kit pull and update), recording (trace record), and reconnecting and reconnected (logs --follow and run --watch, while RightNow is lost and once it answers again). stdout holds the result only.",
-  "The exit code is 0 when ok is true, with three exceptions: rightnow run --wait --until done exits by data.outcome, 0 for kit_ready or verified, 3 for no_gain, 1 for failed, 6 for payment, 7 for timeout and 130 for stopped, and ok stays true. rightnow deploy exits 3 when data.state is not_verified (the verify did not pass on this machine), and ok stays true. And run --watch, run --wait or logs --follow stopped with Ctrl-C (never the run) exits 130 (stopped) after its one document, with data.following false or data.stopped true, and a wait until done with data.outcome stopped.",
+  "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download (kit pull and update), recording (trace record), watching (trace metrics), bench_load (bench), sign_in_waits (login), run_move and run_waits_on_person (run --watch), run_log and run_restarted (logs --follow), and reconnecting and reconnected (logs --follow and run --watch, while RightNow is lost and once it answers again). stdout holds the result only.",
+  "The exit code is 0 when ok is true, with these exceptions: rightnow run --wait --until done exits by data.outcome, 0 for kit_ready or verified, 3 for no_gain, 1 for failed, 6 for payment, 7 for timeout and 130 for stopped, and ok stays true. rightnow run --watch exits 0 when its kit is ready or verified, 3 when it ends with no gain and 1 when it fails. rightnow deploy exits 3 when data.state is not_verified (the verify did not pass on this machine), and ok stays true. And run --watch, run --wait or logs --follow stopped with Ctrl-C (never the run) exits 130 (stopped) after its one document, with data.following false or data.stopped true, and a wait until done with data.outcome stopped.",
   "In a coding agent's shell (AI_AGENT or CLAUDECODE=1 set) every command answers as if --json were given (the bare --version stays one text line, which the installers read). --human prints the text instead.",
 ].join(" ");
 
@@ -129,7 +129,8 @@ const pypiLines = pypiChannel(VERSION);
 const npmLines = npmChannel(VERSION);
 
 const base = {
-  package: NPM_PACKAGE,
+  // null while npm serves no release of ours, so no prompt or page names an npm package it cannot install.
+  package: npmLines ? NPM_PLAIN_PACKAGE : null,
   // pypi is null for a version PyPI cannot serve (above), so no page or agent names that project for it.
   // npm is the name the install line prints; npm_scoped is the same command under its scoped name.
   packages: { npm: NPM_PLAIN_PACKAGE, npm_scoped: NPM_PACKAGE, pypi: pypiLines ? PYPI_PACKAGE : null },
@@ -260,7 +261,7 @@ export function catalogMarkdown(catalog: Catalog): string {
   const start = [
     "## The prompt that starts an optimization",
     "",
-    `It sends the agent to the guide at ${catalog.agent_guide_url}. \`rightnow guide\` prints both, and docs/commands.json carries them as agent_start_prompt and agent_guide.`,
+    `It sends the agent to the guide at ${catalog.agent_guide_url}. \`rightnow guide\` prints the prompt. With --json it gives both, and docs/commands.json carries them as agent_start_prompt and agent_guide.`,
     "",
     "```text",
     catalog.agent_start_prompt.trimEnd(),

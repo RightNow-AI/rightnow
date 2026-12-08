@@ -38,3 +38,7 @@ export const PYPI_LIVE_FROM: string | null = null;
 
 /** The public source of the CLI, which every package names as its repository and home page. */
 export const SOURCE_URL = "https://github.com/RightNow-AI/rightnow";
+
+/** What the CLI does, in the one sentence the npm and PyPI listings show. */
+export const DESCRIPTION =
+  "The rightnow command: check, order and deploy a RightNow optimization of your model, and serve its kit on your own GPUs.";

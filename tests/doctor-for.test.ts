@@ -193,6 +193,9 @@ describe("rightnow doctor --for through the binary", () => {
     expect(r.code).toBe(0);
     expect(r.doc.data.for).toBeUndefined();
     expect(Object.keys(r.doc.data).sort()).toEqual(["checks", "engine", "free_gpus", "gpu", "gpus", "os"]);
+    // The platform id stays as it is read: only the person's row names the system.
+    expect(r.doc.data.os).toBe(process.platform);
+    expect(r.doc.data.checks.find((c: { id: string }) => c.id === "os").value).toBe(process.platform);
   }, 60_000);
 
   test("an id that is not one is refused before anything is read, and never echoed", async () => {
@@ -225,7 +228,7 @@ describe("rightnow doctor as a person reads it", () => {
     };
     expect(doctorText(linux).split("\n")).toEqual([
       "This machine  (read here, nothing sent)",
-      `  ${m.done} os        linux`,
+      `  ${m.done} os        Linux`,
       `  ${m.wait} gpu       8x NVIDIA B200  179 GB each, sm_100, GPU 0, 1 in use`,
       `  ${m.done} engine    vllm 0.11.0`,
       `  ${m.done} systemd   running`,
@@ -251,7 +254,7 @@ describe("rightnow doctor as a person reads it", () => {
     };
     expect(doctorText(bare).split("\n")).toEqual([
       "This machine  (read here, nothing sent)",
-      `  ${m.failed} os        darwin         a kit runs on Linux only`,
+      `  ${m.failed} os        macOS          a kit runs on Linux, ordering works here`,
       `  ${m.failed} gpu       -              no NVIDIA or AMD GPU read`,
       `  ${m.done} engine    sglang 0.4.10  from python3, its command is not on PATH`,
       `  ${m.done} systemd   -              not needed`,
@@ -260,6 +263,30 @@ describe("rightnow doctor as a person reads it", () => {
       "2 pass, 1 warn, 3 fail",
     ]);
     for (const l of [...doctorText(linux).split("\n"), ...doctorText(bare).split("\n")]) expect(l.length).toBeLessThanOrEqual(80);
+  });
+
+  // The data keeping the platform id is read through the binary, above: doctorText never changes its report.
+  test("a Windows laptop: the os row names Windows and says ordering works here", () => {
+    const m = marks();
+    const laptop: Report = {
+      os: "win32",
+      gpu: null,
+      engine: null,
+      checks: [
+        { id: "os", state: "false", result: "fail", value: "win32", why: "Serving a kit needs Linux. Traces and status work here." },
+        { id: "gpu", state: "false", result: "warn", value: null, why: "No NVIDIA or AMD GPU was read." },
+        { id: "user", state: "true", result: "pass", value: "not root", why: "Not root." },
+      ],
+      gpus: null,
+      free_gpus: null,
+    };
+    expect(doctorText(laptop).split("\n").slice(1, 4)).toEqual([
+      `  ${m.failed} os     Windows   a kit runs on Linux, ordering works here`,
+      `  ${m.wait} gpu    -         no NVIDIA or AMD GPU read`,
+      `  ${m.done} user   not root`,
+    ]);
+    // A platform with no plain name shows as it is read.
+    expect(doctorText({ ...laptop, os: "freebsd", checks: [{ ...laptop.checks[0]!, value: "freebsd" }] }).split("\n")[1]).toBe(`  ${m.failed} os   freebsd  a kit runs on Linux, ordering works here`);
   });
 
   /** A Linux box of 8 GPUs of one name, `busy` of them serving, the engine not on PATH and root: the widest rows doctor draws. */
@@ -290,7 +317,7 @@ describe("rightnow doctor as a person reads it", () => {
     expect(doctorText(box("NVIDIA H100 80GB HBM3", 80, "sm_90", 7)).split("\n")[2]).toBe(`  ${m.wait} gpu       8x NVIDIA H100 80GB HBM3  80 GB each, sm_90, 7 of 8 in use`);
     const rtx = doctorText(box("NVIDIA RTX PRO 6000 Blackwell Server Edition", 96, "sm_120", 8)).split("\n");
     expect(rtx.slice(1, 5)).toEqual([
-      `  ${m.done} os        linux`,
+      `  ${m.done} os        Linux`,
       `  ${m.wait} gpu       8x NVIDIA RTX PRO 6000 Blackwell Server Edition`,
       "              96 GB each, sm_120, all 8 in use",
       // The other rows keep their own short value column: the long name does not push them along.

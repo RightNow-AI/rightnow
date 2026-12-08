@@ -1,8 +1,8 @@
 {
   "name": "rightnow",
-  "version": "2.6.9",
+  "version": "2.6.10",
   "private": true,
-  "description": "The rightnow command: trace, kit, serve, verify for RightNow optimizations.",
+  "description": "The rightnow command: check, order and deploy a RightNow optimization of your model, and serve its kit on your own GPUs.",
   "type": "module",
   "bin": {
     "rightnow": "./src/main.ts"

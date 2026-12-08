@@ -138,7 +138,17 @@ export function requestClosed(): CliError {
 /** Why no run could take an order (engine_cannot_run's data.why), as the CLI's closed words. Any other word is dropped. */
 export const ASK_REFUSALS = ["engine_card", "private_model", "gated_model"] as const;
 
-function refusalHint(code: keyof typeof REFUSALS, id: string | null, orderId?: string | null): string {
+/**
+ * A gated or a private model on Hugging Face, said plainly: no run could take it, and it is not a fault to report. For
+ * a person (personWords prints it first) and inside the agent's hint. Any other why keeps the code's own words.
+ */
+function modelNotRun(why: unknown): string | null {
+  if (why === "gated_model") return "The model is gated on Hugging Face, and RightNow does not run gated models.";
+  if (why === "private_model") return "The model is private on Hugging Face, and RightNow does not run private models.";
+  return null;
+}
+
+function refusalHint(code: keyof typeof REFUSALS, id: string | null, orderId?: string | null, why?: unknown): string {
   const run = id ?? "<run id>";
   switch (code) {
     case "trace_invalid":
@@ -174,8 +184,10 @@ function refusalHint(code: keyof typeof REFUSALS, id: string | null, orderId?: s
       return `Nothing was asked. ${tellPerson(null)} They pay for or withdraw an open order in the console first.`;
     case "not_offered":
       return `Nothing was asked. ${tellPerson(null)}`;
-    case "engine_cannot_run":
-      return `Nothing was asked or charged. ${tellPerson(null)} error.data.why says why.`;
+    case "engine_cannot_run": {
+      const model = modelNotRun(why);
+      return model ? `Nothing was asked or charged. ${model} Tell the person.` : `Nothing was asked or charged. ${tellPerson(null)} error.data.why says why.`;
+    }
     case "preference_not_offered":
       return "Nothing was asked or charged. Run rightnow catalog --json, pick one of its data.preferences with the person, then ask again with --preference.";
     case "idempotency_key_reused":
@@ -263,15 +275,19 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
         ? `The kit opens on ${opensUtc.slice(0, 10)} ${opensUtc.slice(11, 16)} UTC.`
         : "The kit opens once its payment has fully cleared.";
     const lockData = lock === null ? {} : { kit_lock: lock };
+    // The pay block only when the step is the person's: the kit shut for the owner's reason, or an answer that names
+    // neither a lock nor a date (an older server). A payment that is clearing has nothing for the person to do: the one
+    // wait line alone.
+    const ownersStep = (lock !== null && lock !== "clearing") || (lock === null && opensUtc === null);
     return new CliError("payment_not_cleared", message, "payment", kitPayHint("payment_not_cleared", id, { opensUtc, clearing }),
-      { ...(kept || opensUtc || lock ? { data: { ...kept, ...(opensUtc ? { opens_utc: opensUtc } : {}), ...lockData } } : {}), ...(id ? { human: pay(id), next: [runUntilDone(id)] } : {}) });
+      { ...(kept || opensUtc || lock ? { data: { ...kept, ...(opensUtc ? { opens_utc: opensUtc } : {}), ...lockData } } : {}), ...(id ? { ...(ownersStep ? { human: pay(id) } : {}), next: [runUntilDone(id)] } : {}) });
   }
   // A version RightNow no longer answers reads so on every route, the order routes and withdraw included: the fix is an
   // update, never the console.
   if (raw === "cli_outdated") return new CliError("cli_outdated", "RightNow no longer answers this version of the CLI.", "refused", `Update the CLI: ${installCommand()}, then run this command again.`);
   // Asking for an order needs a sign-in the owner approved for it: never `login --new`, which asks for the plain scope again.
   if (status >= 400 && status < 500 && raw === "insufficient_scope") {
-    return new CliError("insufficient_scope", "This sign-in may not ask RightNow for an optimization.", "auth",
+    return new CliError("insufficient_scope", path === "/catalog" ? "Reading the catalog needs a sign-in that may order." : "This sign-in may not ask RightNow for an optimization.", "auth",
       "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner approves a sign-in that may ask. Then run the same command again.",
       { next: [nextStep(["login"], null, { request: true })] });
   }
@@ -287,7 +303,9 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       : orderId !== null
         ? { data: { ...kept, order_id: orderId } }
         : withData;
-    return new CliError(code, REFUSALS[code], "refused", refusalHint(code, id, orderId), data);
+    const refused = new CliError(code, REFUSALS[code], "refused", refusalHint(code, id, orderId, why), data);
+    const model = code === "engine_cannot_run" ? modelNotRun(why) : null;
+    return model ? Object.assign(refused, { person: model }) : refused;
   }
   // The order routes: a 400 is an order RightNow does not take, and a 410 this account's order gate (not Optimizations as a whole).
   const ordering = (path === "/optimizations" && method === "POST") || path === "/catalog" || (path === "/check" && method === "POST");
@@ -356,7 +374,52 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-const unreachable = () => new CliError("network", "Could not reach RightNow.", "network", "Check this machine can open https://www.rightnowai.co, then run the command again.");
+/** Why a call got no answer, as error.data.cause on network: a closed word, read from the runtime's own error. */
+const NET_CAUSES = ["timeout", "tls", "redirect", "refused", "dns", "reset"] as const;
+export type NetCause = (typeof NET_CAUSES)[number];
+
+/**
+ * The cause of a failed fetch or body read: the call's own time ran out (`timeout` is that call's timer), then the
+ * runtime's error code. Anything it does not know reads as reset, which keeps the plain "Could not reach RightNow"
+ * words.
+ */
+export function causeOf(e: unknown, timeout?: AbortSignal): NetCause {
+  if (timeout?.aborted || (e as { name?: unknown } | null | undefined)?.name === "TimeoutError") return "timeout";
+  const raw = (e as { code?: unknown } | null | undefined)?.code;
+  const code = typeof raw === "string" ? raw : "";
+  if (code === "ConnectionRefused" || code === "ECONNREFUSED") return "refused";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "dns";
+  if (code === "UnexpectedRedirect") return "redirect";
+  if (/CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO_VERIFY/.test(code)) return "tls";
+  return "reset";
+}
+
+/**
+ * RightNow not reached, with why when the call knows it (error.data.cause). A call its caller stopped carries no cause:
+ * nothing failed on the way.
+ */
+function unreachable(cause?: NetCause, timeoutMs = 30_000): CliError {
+  const data = cause ? { data: { cause } } : {};
+  switch (cause) {
+    case "timeout":
+      return new CliError("network", `RightNow did not answer within ${Math.max(1, Math.round(timeoutMs / 1000))} s.`, "network", "Run the same command again in a minute.", data);
+    case "tls":
+      // The CA to trust is the person's to give: a certificate this machine was shown may be the one in the middle, and
+      // the next call would send the sign-in to it. So the agent hands the step on and never sets it itself.
+      return Object.assign(
+        new CliError("network", "Could not check RightNow's HTTPS certificate.", "network",
+          "Stop and tell the person: if this network inspects HTTPS, they set NODE_EXTRA_CA_CERTS to the CA file their IT team gives, then run the command again. Never set it yourself.", data),
+        { person: "If this network inspects HTTPS, set NODE_EXTRA_CA_CERTS to the CA file your IT team gives, then run the command again." },
+      );
+    case "redirect":
+      return new CliError("network", "The network sent the request somewhere else, such as a proxy's sign-in page.", "network", "Sign in to this network's proxy, or use another network, then run the command again.", data);
+    default:
+      return new CliError("network", "Could not reach RightNow.", "network", "Check this machine can open https://www.rightnowai.co, then run the command again.", data);
+  }
+}
+
+/** A 503 that named no wait, once its tries are spent: RightNow is busy, and no number of seconds is made up for it. */
+const busy = () => new CliError("server", "RightNow is busy.", "network", "Nothing was done. Wait a minute, then run the same command again.");
 
 /**
  * A 429 or 503 the call does not wait out by itself: nothing was done, and the wait RightNow asked for (`s`, already
@@ -383,20 +446,24 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0): Pr
     body = JSON.stringify(c.body);
   }
   const timeout = AbortSignal.timeout(c.timeoutMs ?? 30_000);
-  // An answer that did not reach this machine whole: a GET is read again, 1 s then 2 s later. Anything else is not sent
-  // again, so a POST the server may have taken is never sent twice.
-  const notReached = async (): Promise<Answer<T>> => {
-    if (c.method === "GET" && attempt < 2 && !c.signal?.aborted) {
+  // An answer that did not reach this machine whole: a GET is read again, 1 s then 2 s later; one that got no answer in
+  // time only once; one stopped by a certificate check or a redirect never, as the same call meets the same wall.
+  // Anything else is not sent again, so a POST the server may have taken is never sent twice. A call its caller stopped
+  // tries no more and names no cause.
+  const notReached = async (cause: NetCause): Promise<Answer<T>> => {
+    if (c.signal?.aborted) throw unreachable();
+    const again = cause === "tls" || cause === "redirect" ? 0 : cause === "timeout" ? 1 : 2;
+    if (c.method === "GET" && attempt < again) {
       await pause(1000 * 2 ** attempt, c.signal);
       return call(base, c, attempt + 1, slept + 2 ** attempt);
     }
-    throw unreachable();
+    throw unreachable(cause, c.timeoutMs);
   };
   let res: Response;
   try {
     res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: c.signal ? AbortSignal.any([timeout, c.signal]) : timeout });
-  } catch {
-    return notReached();
+  } catch (e) {
+    return notReached(causeOf(e, timeout));
   }
   const after = Number(res.headers.get("Retry-After"));
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.
@@ -411,6 +478,8 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0): Pr
     }
     if (res.status === 429 || res.status === 503) {
       await res.body?.cancel().catch(() => {});
+      // A 503 that named no wait hands on none: the backoff's own seconds were never RightNow's to ask.
+      if (res.status === 503 && asked === null) throw busy();
       throw askedToWait(res.status, s);
     }
   }
@@ -419,8 +488,8 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0): Pr
   let text: string;
   try {
     text = await res.text();
-  } catch {
-    return notReached();
+  } catch (e) {
+    return notReached(causeOf(e, timeout));
   }
   let parsed: unknown = null;
   if (text !== "") {

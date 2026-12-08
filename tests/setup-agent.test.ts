@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { store } from "../src/auth/store.ts";
 import { parse } from "../src/core/args.ts";
 import { humanLines, type Io, type Result } from "../src/core/output.ts";
 import { marks, paintLines } from "../src/core/style.ts";
@@ -16,6 +17,7 @@ import { fakeApi } from "./fake-api.ts";
 const HOME = "/srv/test-home";
 const DIR = join(HOME, ".claude", "skills", "rightnow");
 const FILE = join(DIR, "SKILL.md");
+const TOKEN = "at_" + "s1e2t3u4".repeat(6);
 
 function fakeSystem(o: { onPath?: string[]; dirs?: string[]; files?: Record<string, string>; links?: string[]; env?: Record<string, string> } = {}) {
   const files = new Map(Object.entries(o.files ?? {}));
@@ -41,7 +43,7 @@ function fakeSystem(o: { onPath?: string[]; dirs?: string[]; files?: Record<stri
 }
 
 const io = (o: Partial<Io> = {}): Io => ({ out: () => {}, err: () => {}, json: false, entry: "shell", tty: { out: true, err: true }, ...o });
-const signedIn = async () => ({ workspace: "Acme", can_request: true });
+const signedIn = async () => ({ workspace: "Acme", slug: null, can_request: true });
 const m = marks();
 /** Our own skill as an older CLI wrote it. */
 const OLD = skillBody().replace(`setup agent ${VERSION} -->`, "setup agent 2.4.0 -->").replace("# RightNow", "# RightNow old");
@@ -214,7 +216,7 @@ describe("the command", () => {
   });
 
   test("a sign-in whose workspace has no name still shows, as ?, the way whoami shows it", async () => {
-    const r = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => ({ workspace: "", can_request: true }) });
+    const r = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => ({ workspace: "", slug: null, can_request: true }) });
     expect(r.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, "  workspace   ?", "Next: rightnow check <org/name> --gpu <kind> --count <n>"]);
     // The JSON keeps the name as it read it.
     expect(r.data).toMatchObject({ signed_in: true, workspace: "" });
@@ -234,9 +236,11 @@ describe("the command", () => {
     const { sys } = fakeSystem({ dirs: [".claude"] });
     let asked: string | null | undefined;
     let done = false;
-    const r = await setupAgent(parse(["--workspace", "acme"]), io(), { sys, me: async () => (done ? { workspace: "Acme", can_request: true } : null), signIn: async (_io, ws) => { asked = ws; done = true; } });
+    const r = await setupAgent(parse(["--workspace", "acme"]), io(), { sys, me: async () => (done ? { workspace: "Acme", slug: "acme", can_request: true } : null), signIn: async (_io, ws) => { asked = ws; done = true; } });
     expect(asked).toBe("acme");
-    expect(r.data).toMatchObject({ signed_in: true, workspace: "Acme" });
+    expect(r.data).toMatchObject({ signed_in: true, workspace: "Acme", other_workspace: false });
+    // Signed in to the workspace named: the order's next step, as always.
+    expect(r.text!.split("\n").at(-1)).toBe("Next: rightnow check <org/name> --gpu <kind> --count <n>");
   });
 
   test("under --json, or in a dry run, it never starts a sign-in; a dry run writes nothing", async () => {
@@ -247,6 +251,104 @@ describe("the command", () => {
       expect(asked).toBe(false);
       expect(r.data).toMatchObject({ signed_in: false });
       if (args.length) expect(placed).toEqual([]);
+    }
+  });
+
+  test("signed out under --json: next names the login an agent runs, with the workspace when given; no human block", async () => {
+    const json = io({ json: true, tty: { out: false, err: false } });
+    const plain = await setupAgent(parse([]), json, { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null });
+    expect(plain.next?.map((n) => n.argv)).toEqual([["rightnow", "login", "--request", "--json"]]);
+    expect(plain.human).toBeUndefined();
+    expect(plain.data).toMatchObject({ signed_in: false, other_workspace: false });
+    const pinned = await setupAgent(parse(["--workspace", "acme"]), json, { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null });
+    expect(pinned.next?.map((n) => n.argv)).toEqual([["rightnow", "login", "--request", "--workspace", "acme", "--json"]]);
+    expect(pinned.next?.[0]?.arguments).toEqual({ request: true, workspace: "acme" });
+    // A dry run signs nothing in, so it names no step; signed in, the next step is the person's line only.
+    const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), json, { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null });
+    expect(dry.next).toBeUndefined();
+    expect((await setupAgent(parse([]), json, { sys: fakeSystem({ dirs: [".claude"] }).sys, me: signedIn })).next).toBeUndefined();
+  });
+
+  test("--workspace while signed in to another workspace: the fact, the login that moves it, other_workspace, exit 0", async () => {
+    const elsewhere = async () => ({ workspace: "Other Co", slug: "other", can_request: true });
+    const r = await setupAgent(parse(["--workspace", "acme"]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: elsewhere });
+    expect(r.text!.split("\n")).toEqual([
+      `${m.done} Installed RightNow skill to ${FILE}`,
+      "  workspace   Other Co",
+      `${m.wait} Signed in to Other Co, not acme`,
+      "Next: rightnow login --new --request --workspace acme",
+    ]);
+    const tag = (text: string) => paintLines(text, true, m).split("\n").map((l) => /^\u001b\[(\d+)m/.exec(l)?.[1] ?? "plain");
+    expect(tag(r.text!)).toEqual(["32", "plain", "33", "2"]);
+    expect(r.data).toMatchObject({ signed_in: true, workspace: "Other Co", other_workspace: true });
+    expect(r.exit).toBeUndefined();
+    expect(r.next?.map((n) => n.argv)).toEqual([["rightnow", "login", "--new", "--request", "--workspace", "acme", "--json"]]);
+    // A slug RightNow does not name, or the one asked for, adds nothing: today's lines.
+    for (const slug of [null, "acme"]) {
+      const same = await setupAgent(parse(["--workspace", "acme"]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => ({ workspace: "Acme", slug, can_request: true }) });
+      expect(same.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, "  workspace   Acme", "Next: rightnow check <org/name> --gpu <kind> --count <n>"]);
+      expect(same.data).toMatchObject({ other_workspace: false });
+      expect(same.next).toBeUndefined();
+    }
+    // Without --workspace another workspace is no mismatch.
+    const unpinned = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: elsewhere });
+    expect(unpinned.data).toMatchObject({ other_workspace: false });
+    expect(unpinned.text!.split("\n").at(-1)).toBe("Next: rightnow check <org/name> --gpu <kind> --count <n>");
+  });
+
+  test("the real sign-in read: whoami's slug names another workspace; a RIGHTNOW_TOKEN is unset first, never replaced by login", async () => {
+    const api = fakeApi();
+    const dir = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
+    const keys = ["RIGHTNOW_API_URL", "RIGHTNOW_TOKEN", "RIGHTNOW_CONFIG_DIR", "RIGHTNOW_KEYCHAIN"] as const;
+    const was = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    api.tokens.add(TOKEN);
+    api.meSlug = "other";
+    Object.assign(process.env, { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off" });
+    delete process.env.RIGHTNOW_TOKEN;
+    const json = io({ json: true, tty: { out: false, err: false } });
+    try {
+      // A sign-in saved on this machine: login --new moves it to the workspace named.
+      await store.write({ api: api.url, access_token: TOKEN, refresh_token: "rt_" + "r".repeat(30), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Test Workspace" } });
+      const saved = await setupAgent(parse(["--workspace", "acme"]), json, { sys: fakeSystem({ dirs: [".claude"] }).sys });
+      expect(saved.data).toMatchObject({ signed_in: true, workspace: "Test Workspace", other_workspace: true });
+      expect(saved.next?.[0]?.argv).toEqual(["rightnow", "login", "--new", "--request", "--workspace", "acme", "--json"]);
+      expect(saved.text!.split("\n").at(-1)).toBe("Next: rightnow login --new --request --workspace acme");
+      // Signed in by RIGHTNOW_TOKEN: the same fact, but login refuses while it is set, so the step unsets it first and
+      // an agent gets no login to run.
+      process.env.RIGHTNOW_TOKEN = TOKEN;
+      const fixed = await setupAgent(parse(["--workspace", "acme"]), json, { sys: fakeSystem({ dirs: [".claude"] }).sys });
+      expect(fixed.data).toMatchObject({ signed_in: true, workspace: "Test Workspace", other_workspace: true });
+      expect(fixed.text!.split("\n").slice(-2)).toEqual([`${m.wait} Signed in to Test Workspace, not acme`, "Next: unset RIGHTNOW_TOKEN, then rightnow login --new --request --workspace acme"]);
+      expect(fixed.next).toBeUndefined();
+    } finally {
+      for (const k of keys) {
+        if (was[k] === undefined) delete process.env[k];
+        else process.env[k] = was[k];
+      }
+      api.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("--workspace takes only a slug's shape, refused before anything changes, as login refuses it", async () => {
+    for (const given of ["Acme", "Acme Corp", "-acme"]) {
+      const { sys, placed } = fakeSystem({ dirs: [".claude"] });
+      let read = 0;
+      let started = 0;
+      const deps: SetupDeps = {
+        sys,
+        me: async () => {
+          read++;
+          return { workspace: "Acme", slug: "acme", can_request: true };
+        },
+        signIn: async () => {
+          started++;
+        },
+      };
+      const e = await setupAgent(parse(["--workspace", given]), io(), deps).catch((x) => x);
+      expect(e.code).toBe("usage");
+      expect(e.message).toBe("--workspace takes the workspace's slug, as the console's prompt gives it.");
+      expect([placed, read, started]).toEqual([[], 0, 0]);
     }
   });
 

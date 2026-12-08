@@ -1,7 +1,7 @@
 import { bool, num, only, str, type Parsed } from "../core/args.ts";
 import { positional } from "../core/files.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { event, nextStep, personHint, type Io, type Next, type Result } from "../core/output.ts";
+import { event, nextLine, nextStep, personHint, type Io, type Next, type Result } from "../core/output.ts";
 import { colourOn, dimLine, marks } from "../core/style.ts";
 import { unreadable4xx, utcTime } from "../api/client.ts";
 import { realClock, type WaitClock } from "../core/clock.ts";
@@ -301,7 +301,7 @@ export const LOGS_COMMAND: Command = {
     if (tail !== undefined && !Number.isInteger(tail)) throw usage("--tail takes a whole number from 1 to 1000.");
     const after = str(p, "after");
     if (after !== undefined && !CURSOR.test(after)) {
-      throw usage("--after takes the cursor an earlier call gave back (data.next).", "Run it again without --after for the run's whole log.");
+      throw usage("--after takes the cursor an earlier rightnow logs gave back.", "Run it again without --after for the run's whole log.");
     }
     const session = await current();
     return followLogs({ session, id, io, follow: bool(p, "follow"), tail: tail ?? null, after: after ?? null });
@@ -332,7 +332,7 @@ export async function followLogs(o: {
   }
   // The cursor is opaque and checked wherever it comes in: a value outside its shape is refused before any read.
   if (o.after !== null && !CURSOR.test(o.after)) {
-    throw usage("--after takes the cursor an earlier call gave back (data.next).", "Run it again without --after for the run's whole log.");
+    throw usage("--after takes the cursor an earlier rightnow logs gave back.", "Run it again without --after for the run's whole log.");
   }
   // The events go to stdout, so a pipe or a file gets them. With --follow, one line on stderr says how to stop.
   if (!io.json && o.follow) io.err(`Following ${id}. Ctrl-C stops following, not the run.`);
@@ -398,7 +398,8 @@ export async function followLogs(o: {
       io.out(eventLine(e));
       if (day !== null) lastDay = day;
     }
-    event(io, { event: "run_log", ...e });
+    // Only a follow says each event as it comes: a single read hands every event back once, in data.events.
+    if (o.follow) event(io, { event: "run_log", ...e });
   };
 
   // A run that started again is said once, above its events, the way a watch says its pay block once: on the first
@@ -408,7 +409,7 @@ export async function followLogs(o: {
     if (saidRestarted || !restarted) return;
     saidRestarted = true;
     if (!io.json) io.out(`${marks().going} attempt ${attempt ?? 0}: the run started again`);
-    event(io, { event: "run_restarted", attempt: attempt ?? 0 });
+    if (o.follow) event(io, { event: "run_restarted", attempt: attempt ?? 0 });
   };
 
   await readPages(io.signal);
@@ -505,7 +506,13 @@ export async function followLogs(o: {
     following = false;
   }
 
-  // The events are already out, one line each: the text only says how to read on (and when there was nothing to show).
+  // The events are already out, one line each: the text only says what comes next (and when there was nothing to show).
+  // A run that posts nothing more points to its result. One that may still post reads on from the cursor, and the step
+  // an agent gets is the --after read, which also runs over MCP, where --follow does not.
   const none = shown.length === 0 ? [o.after === null ? "No events yet." : "No new events."] : [];
-  return { command: "logs", data: data(), text: [...none, readOnLine(id, next, moreExpected)].join("\n") };
+  if (!moreExpected && !more) {
+    const result = nextStep(["run"], { name: "id", value: id });
+    return { command: "logs", data: data(), text: [...none, `Next: ${nextLine(result)}`].join("\n"), next: [result] };
+  }
+  return { command: "logs", data: data(), text: [...none, readOnLine(id, next, moreExpected)].join("\n"), next: [followAgain(id, next, false)] };
 }

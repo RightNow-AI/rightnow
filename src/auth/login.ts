@@ -1,8 +1,9 @@
 import { call, isLoopback, requestClosed } from "../api/client.ts";
 import { SIGN_IN_HINT } from "../core/codes.ts";
 import { CliError, tellPerson } from "../core/errors.ts";
-import { signIn, SITE_ORIGIN } from "../core/human.ts";
-import { CLIENT_ID, REQUEST_SCOPE, SIGN_IN_AGAIN, toCredentials, type Env } from "./session.ts";
+import { barePage, signIn, SITE_ORIGIN } from "../core/human.ts";
+import { nextStep } from "../core/output.ts";
+import { CLIENT_ID, holdStops, REQUEST_SCOPE, revokeReplaced, saveIssued, SIGN_IN_AGAIN, toCredentials, type Env } from "./session.ts";
 import { store, type Credentials, type DevicePending, type Pending } from "./store.ts";
 
 /**
@@ -54,6 +55,16 @@ function page(u: unknown, base: string): string {
   throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", tellPerson(null));
 }
 
+/**
+ * The page the person types the code on (verification_uri): one on the site (page) that is bare, with no query, no
+ * fragment and never the code in it (barePage). Only verification_uri_complete may carry the code, and it is never shown.
+ */
+function codePage(u: unknown, base: string, code: string): string {
+  const href = page(u, base);
+  if (!barePage(href, code)) throw bad();
+  return href;
+}
+
 /** The two scopes a sign-in may ask for: read and pull (`optimizations`), or that and asking for an order. */
 export const PLAIN_SCOPE = "optimizations";
 export type SignInScope = typeof PLAIN_SCOPE | typeof REQUEST_SCOPE;
@@ -83,7 +94,7 @@ function recheck(prior: Pending, base: string): DevicePending | null {
       api: base,
       device_code: prior.device_code,
       user_code: prior.user_code,
-      verification_uri: page(prior.verification_uri, base),
+      verification_uri: codePage(prior.verification_uri, base, prior.user_code),
       verification_uri_complete: complete === undefined || complete === null ? null : page(complete, base),
       interval: prior.interval,
       expires_utc: prior.expires_utc,
@@ -152,7 +163,7 @@ export async function start(base: string, env: Env, label: string | undefined, n
     api: base,
     device_code: a.device_code,
     user_code: a.user_code,
-    verification_uri: page(a.verification_uri, base),
+    verification_uri: codePage(a.verification_uri, base, a.user_code),
     verification_uri_complete: a.verification_uri_complete === undefined || a.verification_uri_complete === null ? null : page(a.verification_uri_complete, base),
     interval,
     expires_utc: new Date(now + a.expires_in * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
@@ -187,9 +198,48 @@ function pause(clock: Clock, ms: number, signal?: AbortSignal): Promise<unknown>
 }
 
 /**
+ * How long a code the server calls redeemed looks for the sign-in another terminal saved with it: the server answers
+ * that terminal first, and its save lands a moment later.
+ */
+const SAVED_LOOK_MS = 1_000;
+const SAVED_STEP_MS = 100;
+
+/** The error word of a refused poll: a plain string, or the code of an error object. */
+function errorWord(body: Record<string, unknown> | undefined): string {
+  const e = body?.error;
+  return typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
+}
+
+/**
+ * A sign-in redeemed with a code or a page that asked to order holds that scope only when RightNow says so (GET /me
+ * with that sign-in's own access token, never whatever is saved here now, and never a pair refreshed from it). Throws
+ * otherwise: a token RightNow no longer takes reads as the sign-in ended, with `again` as the hint.
+ */
+export async function holdsOrderScope(base: string, creds: Credentials, signal?: AbortSignal, again: string = SIGN_IN_AGAIN): Promise<void> {
+  let scopes: string[];
+  try {
+    const r = await call<Record<string, unknown>>(base, { method: "GET", path: "/me", token: creds.access_token, ...(signal ? { signal } : {}) });
+    const words = r.body?.scope;
+    scopes = typeof words === "string" ? words.slice(0, 1024).split(/\s+/) : [];
+  } catch (e) {
+    if (e instanceof CliError && e.exit === "auth") throw new CliError("server", "The sign-in ended without signing in.", "network", again);
+    throw e;
+  }
+  if (!scopes.includes(REQUEST_SCOPE)) {
+    throw new CliError("insufficient_scope", "The sign-in saved here may not ask RightNow for an optimization.", "auth",
+      "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner approves a sign-in that may ask.",
+      { next: [nextStep(["login"], null, { request: true })] });
+  }
+}
+
+/**
  * Poll until approved, refused, expired, or `waitS` has passed. A code just made is not polled before one interval
  * (RFC 8628 3.5); a resumed one is polled at once, so `login` after approval finishes without waiting. A stop from
- * outside (`signal`, an MCP cancel) ends the wait at once with the code still pending, kept for the next call.
+ * outside (`signal`, an MCP cancel) ends the wait at once with the code still pending, kept for the next call. Two
+ * terminals may wait on one code: the one the server answers second (invalid_grant, a code already redeemed) reads the
+ * sign-in the other saved for this very code, never a refusal. No other sign-in saved here meanwhile is ever an answer.
+ * The wait writes and clears only this code's own record: a record written since (a browser page another call watches,
+ * another code) is not this wait's to end.
  */
 export async function poll(base: string, env: Env, s: Started, waitS: number, clock: Clock = realClock, signal?: AbortSignal): Promise<Polled> {
   const pending = s.pending;
@@ -197,6 +247,61 @@ export async function poll(base: string, env: Env, s: Started, waitS: number, cl
   const until = Math.min(clock.now() + waitS * 1000, expires);
   let interval = pending.interval;
   let wait = s.fresh;
+  /** Whether the pending record still names this code. */
+  const ours = (): boolean => {
+    const r = store.readPending(env);
+    return r !== null && !("method" in r) && r.device_code === pending.device_code;
+  };
+  /**
+   * One poll of the server: this code's sign-in once it is approved, saved with the code's hash beside it (so a second
+   * terminal on this code finds it), else the server's error word. A stop that lands while the poll is sent is held
+   * until the answer is saved and the sign-in it replaced is revoked (bounded short): the server spends the code as it
+   * answers, so a CLI that ended first would leave a live sign-in held nowhere. Between polls a stop ends the wait at
+   * once.
+   */
+  const ask = async (): Promise<Polled | string> => {
+    const release = holdStops(env);
+    try {
+      const r = await call<Record<string, unknown>>(base, {
+        method: "POST",
+        path: "/device/token",
+        body: { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: pending.device_code, client_id: CLIENT_ID },
+        pass: [400],
+      });
+      if (r.status !== 200) return errorWord(r.body);
+      const creds = toCredentials(base, r.body, clock.now());
+      const old = await store.read(env);
+      await saveIssued(base, creds, env, pending.device_code);
+      if (ours()) store.clearPending(env);
+      await revokeReplaced(base, old, creds);
+      return { state: "signed_in", creds };
+    } finally {
+      release();
+    }
+  };
+  /** The sign-in another terminal saved for this very code (the hash beside it matches), looked for a moment. */
+  const redeemedElsewhere = async (): Promise<Credentials | null> => {
+    const look = clock.now() + SAVED_LOOK_MS;
+    for (;;) {
+      const c = await store.readRedeemed(pending.device_code, env);
+      if (c !== null && c.api === base) return c;
+      if (clock.now() >= look || signal?.aborted) return null;
+      await clock.sleep(SAVED_STEP_MS);
+    }
+  };
+  /** An answer that ends this code. Only invalid_grant, a code redeemed, reads the sign-in redeemed with it. */
+  const ended = async (word: string): Promise<Polled> => {
+    const theirs = word === "invalid_grant" ? await redeemedElsewhere() : null;
+    if (ours()) store.clearPending(env);
+    if (theirs !== null) {
+      // A code that asked to order is answered only by a sign-in RightNow says holds that scope.
+      if (pending.scope === REQUEST_SCOPE) await holdsOrderScope(base, theirs, signal);
+      return { state: "signed_in", creds: theirs };
+    }
+    if (word === "access_denied") throw new CliError("access_denied", "The sign-in was turned down in the browser.", "auth", `Ask the person before you start again. ${SIGN_IN_HINT}`);
+    if (word === "expired_token") throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT, { human: signIn() });
+    throw new CliError("server", "The server refused the sign-in.", "network", SIGN_IN_AGAIN);
+  };
   for (;;) {
     if (signal?.aborted) return { state: "pending", pending: { ...pending, interval } };
     if (wait) {
@@ -205,34 +310,22 @@ export async function poll(base: string, env: Env, s: Started, waitS: number, cl
       if (signal?.aborted) return { state: "pending", pending: { ...pending, interval } };
     }
     wait = true;
-    const r = await call<Record<string, unknown>>(base, {
-      method: "POST",
-      path: "/device/token",
-      body: { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: pending.device_code, client_id: CLIENT_ID },
-      pass: [400],
-    });
-    if (r.status === 200) {
-      const creds = toCredentials(base, r.body, clock.now());
-      await store.write(creds, env);
-      store.clearPending(env);
-      return { state: "signed_in", creds };
-    }
-    const e = r.body?.error;
-    const code = typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
-    if (code === "authorization_pending") continue;
-    if (code === "slow_down") {
+    const a = await ask();
+    if (typeof a !== "string") return a;
+    if (a === "authorization_pending") continue;
+    if (a === "slow_down") {
       interval = Math.min(60, interval + 5);
-      store.writePending({ ...pending, interval }, env);
+      if (ours()) store.writePending({ ...pending, interval }, env);
       continue;
     }
-    store.clearPending(env);
-    if (code === "access_denied") throw new CliError("access_denied", "The sign-in was turned down in the browser.", "auth", `Ask the person before you start again. ${SIGN_IN_HINT}`);
-    if (code === "expired_token") throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT, { human: signIn() });
-    throw new CliError("server", "The server refused the sign-in.", "network", SIGN_IN_AGAIN);
+    return ended(a);
   }
   if (clock.now() >= expires - 1000) {
-    store.clearPending(env);
-    throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT, { human: signIn() });
+    // The code's end here: the server is asked once more, never the saved sign-in. An Allow in its last moment signs
+    // in, and a code another terminal redeemed reads that terminal's sign-in; a code still waiting has expired.
+    const a = await ask();
+    if (typeof a !== "string") return a;
+    return ended(a === "authorization_pending" || a === "slow_down" ? "expired_token" : a);
   }
   return { state: "pending", pending: { ...pending, interval } };
 }

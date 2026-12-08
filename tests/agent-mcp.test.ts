@@ -435,15 +435,20 @@ describe("results and errors carry what --json carries (item 21)", () => {
     expect(ok.structuredContent.next[0].tool).toBe("rightnow_kit_warm");
     expect(ok.structuredContent.next[0].arguments).toEqual({ dir: kitDir, model });
 
-    // A refusal keeps its next step: a kept result read before any verify ran.
+    // A refusal keeps its next step when it runs as it is: a kept result read before any verify ran, the model's folder known.
     const vbase = find(["kit", "verify"])!.cmd;
     const verify: Command = { ...vbase, run: async (p, io) => verifyKit(positional(p, 2, "kit folder"), { model: str(p, "model"), post: false, last: true }, io, { keys, machine: () => B200, env: {} }) };
-    const none = (await callTool(verify, { dir: kitDir, last: true })) as any;
+    const none = (await callTool(verify, { dir: kitDir, last: true, model })) as any;
     expect(none.isError).toBe(true);
     expect(none.structuredContent.command).toBe("kit verify");
     expect(none.structuredContent.error.code).toBe("verify_not_run");
     expect(none.structuredContent.error.exit).toBe(5);
-    expect(none.structuredContent.next[0].tool).toBe("rightnow_kit_verify");
+    expect(none.structuredContent.next.map((n: { tool: string }) => n.tool)).toEqual(["rightnow_kit_verify"]);
+    // No model's folder known: the step waits for one, so next is left out and the hint names the step.
+    const bare = (await callTool(verify, { dir: kitDir, last: true })) as any;
+    expect(bare.structuredContent.error.code).toBe("verify_not_run");
+    expect(bare.structuredContent.next).toBeUndefined();
+    expect(bare.structuredContent.error.hint).toContain("--model <model folder>");
 
     // Over MCP a verify starts in the background, which only Linux does: elsewhere it is refused at once, in plain words.
     const start: Command = { ...vbase, run: async (p, io) => verifyKit(positional(p, 2, "kit folder"), { model: str(p, "model"), post: false, last: false }, io, { keys, machine: () => B200, env: {}, platform: "win32" }) };
@@ -617,7 +622,7 @@ describe("bad arguments are tool errors the model reads (item 35)", () => {
 });
 
 describe("trace commands an agent can follow (item 22)", () => {
-  test("trace import reads ~ as the home folder and hands the next steps: show, then upload", async () => {
+  test("trace import reads ~ as the home folder and hands the next step it can run (show); upload waits for a run id, in the text", async () => {
     const home = join(dir, "home");
     mkdirSync(home, { recursive: true });
     const r = await cli({ HOME: home, USERPROFILE: home }, "trace", "import", "~/log-missing.jsonl", "--out=~/t.json", "--json");
@@ -631,8 +636,8 @@ describe("trace commands an agent can follow (item 22)", () => {
     expect(doc.next[0].argv[1]).toBe("trace");
     expect(doc.next[0].tool).toBe("rightnow_trace_show");
     expect(doc.next[0].arguments).toEqual({ file: join(home, "t.json") });
-    expect(doc.next[1].tool).toBe("rightnow_trace_upload");
-    expect(doc.next[1].arguments.run).toBe("<run id>");
+    // The upload needs a run id nobody knows yet: it is not a step to run as it is, so it stays in the text only.
+    expect(doc.next).toHaveLength(1);
     const text = await cli({ HOME: home, USERPROFILE: home }, "trace", "import", "~/log.jsonl", "--out=~/t2.json");
     expect(text.out).toContain("rightnow trace upload");
     expect(text.out).toContain("--run <run id>");
