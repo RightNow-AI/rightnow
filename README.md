@@ -33,8 +33,8 @@ lines the CLI prints name npm too.
 
 1. Install with one of the two lines above.
 2. `rightnow login --request`: sign in so this terminal may order. The workspace owner approves it.
-3. `rightnow check <org/name> --gpu b200 --count 1`: the free fit check. It orders nothing.
-4. `rightnow optimize <org/name> --gpu b200 --count 1`: the order. The owner checks the quote and pays on the run's page.
+3. `rightnow check <org/name> --gpu b200 --count 1`: reads the model and the GPU before any order. It orders nothing.
+4. `rightnow optimize <org/name> --gpu b200 --count 1`: the order. The workspace owner sees the price and pays on the run's page.
 5. `rightnow run <run id> --watch`: follow the run until it ends.
 6. `rightnow deploy <run id>`: on the Linux machine with the GPUs.
 
