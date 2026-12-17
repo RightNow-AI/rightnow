@@ -34,7 +34,7 @@ const UTC = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
 const SEMVER = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$/;
 
 function refuse(message: string): CliError {
-  return new CliError("trace_invalid", message, "refused", "A trace holds numbers only: see contracts/rightnow-trace.v1.schema.json.");
+  return new CliError("trace_invalid", message, "refused", "A trace holds numbers and a few fixed words (timings, token counts, the kind of serving engine), never a prompt or an output: see contracts/rightnow-trace.v1.schema.json.");
 }
 
 /** Throws trace_invalid naming the first problem; never echoes a value it refused (it may be text). */

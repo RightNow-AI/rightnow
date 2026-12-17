@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { apiBase, isLoopback, USER_AGENT } from "../api/client.ts";
+import { apiBase, causeOf, isLoopback, refusedOnTheWay, retryAfterS, unreachable, USER_AGENT, type NetCause } from "../api/client.ts";
 import { CliError } from "../core/errors.ts";
 import { GUIDE, GUIDE_URL } from "./text.ts";
 
@@ -58,31 +58,86 @@ async function capped(res: Response): Promise<Uint8Array | null> {
   return out;
 }
 
+/** The whole check's bound: its one try again and the pause before it included. */
+const GUIDE_BOUND_MS = 20_000;
+
+/**
+ * The guide's page not read: the client's own words for why (api/client.ts unreachable or refusedOnTheWay, its cause in
+ * error.data.cause, and the person's own step for a certificate or a proxy), then the binary's own guide to follow
+ * meanwhile.
+ */
+function followLocal(u: CliError): CliError {
+  const person = (u as CliError & { person?: string }).person;
+  return Object.assign(new CliError(u.code, u.message, u.exit, `${u.hint} ${FOLLOW_LOCAL}`, u.data ? { data: u.data } : {}), person ? { person } : {});
+}
+
+const unread = (cause: NetCause | undefined, waitedMs: number): CliError => followLocal(unreachable(cause, waitedMs));
+
 export async function checkGuide(env: Record<string, string | undefined> = process.env, signal?: AbortSignal): Promise<GuideCheck> {
   const url = guideUrl(env);
-  const timeout = AbortSignal.timeout(20_000);
-  let res: Response;
-  try {
-    res = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "text/markdown, text/plain" }, redirect: "error", signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
-  } catch {
-    throw new CliError("network", "Could not read the guide from RightNow's site.", "network", `Check this machine can open ${GUIDE_URL}, then run rightnow guide --check --json again. ${FOLLOW_LOCAL}`);
-  }
-  if (res.status !== 200) {
-    await res.body?.cancel().catch(() => {});
-    throw new CliError("server", "RightNow's site did not serve the guide.", "network", FOLLOW_LOCAL, { data: { status: res.status } });
-  }
-  let bytes: Uint8Array | null;
-  try {
-    bytes = await capped(res);
-  } catch {
-    throw new CliError("network", "The guide stopped arriving before its end.", "network", `Run rightnow guide --check --json again. ${FOLLOW_LOCAL}`);
-  }
-  if (bytes === null) throw new CliError("server", "RightNow's site served something larger than the guide.", "network", FOLLOW_LOCAL);
-  const web = sha256(bytes);
-  if (web !== GUIDE_SHA256) {
-    throw new CliError("guide_differs", "The guide on RightNow's site is not this release's guide.", "refused", `${FOLLOW_LOCAL} A newer or older rightnow differs too: rightnow version --json names this one.`, {
-      data: { release_sha256: GUIDE_SHA256, web_sha256: web },
+  const started = Date.now();
+  const timeout = AbortSignal.timeout(GUIDE_BOUND_MS);
+  const stop = signal ? AbortSignal.any([timeout, signal]) : timeout;
+  // One try again, after a broken connection, a body that did not arrive whole, or a 503 or a 429, when its pause (the
+  // wait the site asked for, else 1 s) still fits the bound. A check its caller stopped tries no more.
+  const tryAgain = async (attempt: number, s: number | null): Promise<boolean> => {
+    const ms = (s ?? 1) * 1000;
+    if (attempt > 0 || stop.aborted || Date.now() - started + ms >= GUIDE_BOUND_MS) return false;
+    await new Promise<void>((done) => {
+      const end = () => {
+        clearTimeout(timer);
+        stop.removeEventListener("abort", end);
+        done();
+      };
+      const timer = setTimeout(end, ms);
+      stop.addEventListener("abort", end, { once: true });
     });
+    return !stop.aborted;
+  };
+  for (let attempt = 0; ; attempt++) {
+    let res: Response;
+    try {
+      // Never in Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
+      res = await fetch(url, { headers: { "User-Agent": USER_AGENT, Accept: "text/markdown, text/plain" }, redirect: "error", signal: stop, verbose: false });
+    } catch (e) {
+      const cause = signal?.aborted ? undefined : causeOf(e, timeout);
+      if (cause === "reset" && (await tryAgain(attempt, null))) continue;
+      throw unread(cause, Date.now() - started);
+    }
+    if (res.status === 503 || res.status === 429) {
+      await res.body?.cancel().catch(() => {});
+      // The wait the site asked for, in seconds or as an HTTP date, read as every call reads it.
+      if (await tryAgain(attempt, retryAfterS(res.headers.get("Retry-After")))) continue;
+    }
+    if (res.status !== 200) {
+      await res.body?.cancel().catch(() => {});
+      // A proxy's or a firewall's refusal never reached the site: the step is the person's, as for any call.
+      const way = refusedOnTheWay(res, null);
+      if (way) throw followLocal(way);
+      throw new CliError("server", "RightNow's site did not serve the guide.", "network", FOLLOW_LOCAL, { data: { status: res.status } });
+    }
+    let bytes: Uint8Array | null;
+    try {
+      bytes = await capped(res);
+    } catch (e) {
+      const cause = signal?.aborted ? undefined : causeOf(e, timeout);
+      if (cause === "reset" && (await tryAgain(attempt, null))) continue;
+      throw unread(cause, Date.now() - started);
+    }
+    if (bytes === null) throw new CliError("server", "RightNow's site served something larger than the guide.", "network", FOLLOW_LOCAL);
+    // An empty page, or one shorter than the length it named, did not arrive whole: it is no guide that differs. As any
+    // read whose answer was not complete, it is server.
+    const length = Number(res.headers.get("Content-Length"));
+    if (bytes.byteLength === 0 || (Number.isFinite(length) && length > bytes.byteLength)) {
+      if (await tryAgain(attempt, null)) continue;
+      throw new CliError("server", "The guide did not arrive whole from RightNow's site.", "network", `Run rightnow guide --check --json again. ${FOLLOW_LOCAL}`);
+    }
+    const web = sha256(bytes);
+    if (web !== GUIDE_SHA256) {
+      throw new CliError("guide_differs", "The guide on RightNow's site is not this release's guide.", "refused", `${FOLLOW_LOCAL} A newer or older rightnow differs too: rightnow version --json names this one.`, {
+        data: { release_sha256: GUIDE_SHA256, web_sha256: web },
+      });
+    }
+    return { guide_url: url, release_sha256: GUIDE_SHA256, web_sha256: web, same: true };
   }
-  return { guide_url: url, release_sha256: GUIDE_SHA256, web_sha256: web, same: true };
 }

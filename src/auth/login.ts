@@ -1,9 +1,8 @@
 import { call, isLoopback, requestClosed } from "../api/client.ts";
-import { SIGN_IN_HINT } from "../core/codes.ts";
-import { CliError, tellPerson } from "../core/errors.ts";
-import { barePage, signIn, SITE_ORIGIN } from "../core/human.ts";
+import { CliError, writeLast } from "../core/errors.ts";
+import { barePage, OFF_SITE_STEP, signIn, SITE_ORIGIN } from "../core/human.ts";
 import { nextStep } from "../core/output.ts";
-import { CLIENT_ID, holdStops, REQUEST_SCOPE, revokeReplaced, saveIssued, SIGN_IN_AGAIN, toCredentials, type Env } from "./session.ts";
+import { CLIENT_ID, endedSignIn, holdStops, issue, refusedPair, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, SIGN_IN_AGAIN, toCredentials, type Admit, type Env } from "./session.ts";
 import { store, type Credentials, type DevicePending, type Pending } from "./store.ts";
 
 /**
@@ -52,7 +51,7 @@ function page(u: unknown, base: string): string {
   const b = new URL(base);
   if (isLoopback(b.hostname) && url.origin === b.origin) return url.href;
   // Asking again asks the same server: a person looks at it first.
-  throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", tellPerson(null));
+  throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", writeLast(OFF_SITE_STEP));
 }
 
 /**
@@ -100,6 +99,8 @@ function recheck(prior: Pending, base: string): DevicePending | null {
       expires_utc: prior.expires_utc,
       scope,
       ...(prior.why === "device_flag" || prior.why === "no_browser" || prior.why === "fallback" ? { why: prior.why } : {}),
+      ...(typeof prior.workspace === "string" ? { workspace: prior.workspace } : {}),
+      ...(prior.lost === true ? { lost: true as const } : {}),
     };
   } catch {
     return null;
@@ -107,12 +108,13 @@ function recheck(prior: Pending, base: string): DevicePending | null {
 }
 
 /**
- * The device code this machine already waits on for `base` and `scope`, while it has more than 15 s left: the next
- * login picks it up. A saved code that fails its checks (a page off RightNow's own site among them) is deleted, never
- * shown. A code for the other scope is left as it is, and a new sign-in replaces it. A browser record is left as it
- * is: the login command reads it first and waits on the browser sign-in instead.
+ * The device code this machine already waits on for `base`, `scope` and `workspace` (login --workspace; null: none),
+ * while it has more than 15 s left: the next login picks it up. A saved code that fails its checks (a page off
+ * RightNow's own site among them) is deleted, never shown. A code for the other scope, or for another workspace pin
+ * (one with none included), is left as it is, and a new sign-in replaces it. A browser record is left as it is: the
+ * login command reads it first and waits on the browser sign-in instead.
  */
-export function pendingHere(base: string, env: Env, now = Date.now(), scope: SignInScope = PLAIN_SCOPE): DevicePending | null {
+export function pendingHere(base: string, env: Env, now = Date.now(), scope: SignInScope = PLAIN_SCOPE, workspace: string | null = null): DevicePending | null {
   const prior = store.readPending(env);
   if (typeof prior !== "object" || prior === null || prior.api !== base) return null;
   // A browser sign-in's record is never this function's to clear: a keeper may be holding its page open right now.
@@ -122,22 +124,28 @@ export function pendingHere(base: string, env: Env, now = Date.now(), scope: Sig
     store.clearPending(env);
     return null;
   }
-  return ok.scope === scope && Date.parse(ok.expires_utc) - now > 15_000 ? ok : null;
+  return ok.scope === scope && (ok.workspace ?? null) === workspace && Date.parse(ok.expires_utc) - now > 15_000 ? ok : null;
 }
 
 /**
  * The device code for this sign-in: the one this machine already waits on (pendingHere), else a new one. A code picked
  * up by --device (the wait handed on for that very code) keeps the why it was made with, so its answer reads the same
- * on every wait; any other call names its own.
+ * on every wait; any other call names its own. A new code's record names `workspace` (login --workspace), so a later
+ * login with another pin, or none, starts its own code instead of waiting on this one. Every record is written under
+ * the config folder's lock (store.putPending), so it never lands during another sign-in's save and is never cleared by
+ * it; a rewrite of the code's own record lands only while the record still names that code.
  */
-export async function start(base: string, env: Env, label: string | undefined, now = Date.now(), scope: SignInScope = PLAIN_SCOPE, why?: "device_flag" | "no_browser" | "fallback"): Promise<Started> {
-  const prior = pendingHere(base, env, now, scope);
+export async function start(base: string, env: Env, label: string | undefined, now = Date.now(), scope: SignInScope = PLAIN_SCOPE, why?: "device_flag" | "no_browser" | "fallback",
+  workspace: string | null = null): Promise<Started> {
+  const prior = pendingHere(base, env, now, scope, workspace);
   const kept = prior === null ? undefined : why === "device_flag" ? (prior.why ?? why) : (why ?? prior.why);
   if (prior) {
     const pending: DevicePending = { ...prior, ...(kept !== undefined ? { why: kept } : {}) };
     // The record says why too, so the next wait on this code reads the same (a code an older CLI saved as no_browser,
-    // shown now because the browser could not start, is a fallback from here on).
-    if (kept !== prior.why) store.writePending(pending, env);
+    // shown now because the browser could not start, is a fallback from here on). Only while the record still names
+    // this code: a sign-out or a newer sign-in since is never undone by it. A lock that does not come in time leaves the
+    // record as it was.
+    if (kept !== prior.why) await store.putPending(pending, env, () => namesCode(env, prior.device_code)).catch(() => false);
     return { pending, fresh: false };
   }
   if (label !== undefined && !LABEL.test(label)) throw new CliError("usage", "--label takes letters, numbers, spaces, dots, dashes and underscores, at most 64.", "usage");
@@ -169,9 +177,23 @@ export async function start(base: string, env: Env, label: string | undefined, n
     expires_utc: new Date(now + a.expires_in * 1000).toISOString().replace(/\.\d{3}Z$/, "Z"),
     scope,
     ...(why !== undefined ? { why } : {}),
+    ...(workspace !== null ? { workspace } : {}),
   };
-  store.writePending(pending, env);
+  // Two logins at once on one machine each asked for a code. The one whose record lands first is the code the owner
+  // is shown; the other, under the same lock, finds it there and waits on that code instead of writing its own over
+  // it, so the owner's Authorize is never spent on a code no terminal waits on. Its own code is never shown and simply
+  // runs out on RightNow.
+  if (await store.putPending(pending, env, () => pendingHere(base, env, Date.now(), scope, workspace) === null)) return { pending, fresh: true };
+  const landed = pendingHere(base, env, Date.now(), scope, workspace);
+  if (landed !== null) return { pending: landed, fresh: false };
+  await store.putPending(pending, env);
   return { pending, fresh: true };
+}
+
+/** Whether the pending record names this device code still. */
+function namesCode(env: Env, deviceCode: string): boolean {
+  const r = store.readPending(env);
+  return r !== null && !("method" in r) && r.device_code === deviceCode;
 }
 
 export type Polled = { state: "signed_in"; creds: Credentials } | { state: "pending"; pending: Pending };
@@ -199,9 +221,15 @@ function pause(clock: Clock, ms: number, signal?: AbortSignal): Promise<unknown>
 
 /**
  * How long a code the server calls redeemed looks for the sign-in another terminal saved with it: the server answers
- * that terminal first, and its save lands a moment later.
+ * that terminal first, and its save lands a moment later. The save reads and writes the keychain and the per-folder
+ * entry, which on a busy machine takes over a second: a shorter look told the second terminal the server refused it.
+ * While no other terminal holds a poll of this code in flight (store.pollsElsewhere), the look is the short one: a mark
+ * that went had its save land first, but a terminal with no mark this one can read (an older rightnow, or one in another
+ * container on the same config folder) may still be saving, so a moment is left for it. A code the server refused
+ * outright is then said in about a second.
  */
-const SAVED_LOOK_MS = 1_000;
+const SAVED_LOOK_MS = 5_000;
+const UNMARKED_LOOK_MS = 1_000;
 const SAVED_STEP_MS = 100;
 
 /** The error word of a refused poll: a plain string, or the code of an error object. */
@@ -227,7 +255,7 @@ export async function holdsOrderScope(base: string, creds: Credentials, signal?:
   }
   if (!scopes.includes(REQUEST_SCOPE)) {
     throw new CliError("insufficient_scope", "The sign-in saved here may not ask RightNow for an optimization.", "auth",
-      "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner approves a sign-in that may ask.",
+      "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner authorizes a sign-in that may ask.",
       { next: [nextStep(["login"], null, { request: true })] });
   }
 }
@@ -239,67 +267,144 @@ export async function holdsOrderScope(base: string, creds: Credentials, signal?:
  * terminals may wait on one code: the one the server answers second (invalid_grant, a code already redeemed) reads the
  * sign-in the other saved for this very code, never a refusal. No other sign-in saved here meanwhile is ever an answer.
  * The wait writes and clears only this code's own record: a record written since (a browser page another call watches,
- * another code) is not this wait's to end.
+ * another code) is not this wait's to end, and an approval that lands after it is no sign-in here (replacedSignIn: the
+ * pair is revoked, and the newer sign-in, or the sign-out, stays). `o.admit` checks an approved pair before it is saved (login --workspace): a
+ * pair it refuses is revoked, the code's record goes, and the sign-in saved here stays as it was. A turn-down or an
+ * expiry names the sign-in to run again with this code's scope and `o.workspace` kept (rule 6).
  */
-export async function poll(base: string, env: Env, s: Started, waitS: number, clock: Clock = realClock, signal?: AbortSignal): Promise<Polled> {
+export async function poll(base: string, env: Env, s: Started, waitS: number, clock: Clock = realClock, signal?: AbortSignal, o: { admit?: Admit; workspace?: string | null } = {}): Promise<Polled> {
+  try {
+    return await pollCode(base, env, s, waitS, clock, signal, o);
+  } finally {
+    // The folder made ready for this code's save (store.prepareSave) is checked in full again at the next save: a
+    // process that goes on after the wait (the MCP server) never skips that check for the rest of the minute.
+    store.endPrepared();
+  }
+}
+
+async function pollCode(base: string, env: Env, s: Started, waitS: number, clock: Clock, signal: AbortSignal | undefined, o: { admit?: Admit; workspace?: string | null }): Promise<Polled> {
   const pending = s.pending;
+  const request = pending.scope === REQUEST_SCOPE;
+  const workspace = o.workspace ?? undefined;
+  /** The sign-in to run again after this code ended: its scope, its workspace, and --device when the person asked for it. */
+  const retry = nextStep(["login"], null, { device: pending.why === "device_flag" || undefined, request: request || undefined, workspace });
   const expires = Date.parse(pending.expires_utc);
   const until = Math.min(clock.now() + waitS * 1000, expires);
   let interval = pending.interval;
   let wait = s.fresh;
   /** Whether the pending record still names this code. */
-  const ours = (): boolean => {
-    const r = store.readPending(env);
-    return r !== null && !("method" in r) && r.device_code === pending.device_code;
-  };
+  const ours = (): boolean => namesCode(env, pending.device_code);
+  // A poll of this code another CLI here sent, which ended before its save (a hard kill): read before anything here
+  // sweeps its mark away.
+  const diedHere = store.pollDied(pending.device_code, env);
+  /** This code's own record goes, under the lock every record is written with (best effort: a busy lock leaves it). */
+  const dropOurs = (): Promise<unknown> => store.dropPending(ours, env).catch(() => false);
+  /** The last poll's first answer was lost on the way, and its repeat read the code as used: that lost answer used it. */
+  let lostAnswer = false;
   /**
    * One poll of the server: this code's sign-in once it is approved, saved with the code's hash beside it (so a second
-   * terminal on this code finds it), else the server's error word. A stop that lands while the poll is sent is held
-   * until the answer is saved and the sign-in it replaced is revoked (bounded short): the server spends the code as it
-   * answers, so a CLI that ended first would leave a live sign-in held nowhere. Between polls a stop ends the wait at
-   * once.
+   * terminal on this code finds it), else the server's error word. It is saved only while the pending record still
+   * names this code (saveIfOurs): once a newer sign-in or a sign-out replaced it, the pair is revoked, nothing here
+   * changes, and the wait ends with replacedSignIn. A stop that lands while the poll is sent is held until the answer
+   * is saved and the sign-in it replaced is revoked (bounded short): the server spends the code as it answers, so a CLI
+   * that ended first would leave a live sign-in held nowhere. Between polls a stop ends the wait at once.
    */
   const ask = async (): Promise<Polled | string> => {
-    const release = holdStops(env);
+    // The folder is made ready before a poll can redeem the code (store.prepareSave, checked again at most once a
+    // minute): after an approved answer only the write, its sync and the rename remain, so a CLI stopped hard in that
+    // moment rarely loses the sign-in. A folder that will not do is said by the save itself.
     try {
-      const r = await call<Record<string, unknown>>(base, {
+      store.prepareSave(env);
+    } catch {
+      // the save checks it again, and says why
+    }
+    const release = holdStops(env);
+    // In flight from before it is sent until its save ends: a terminal the server answers second for this code waits
+    // for that save, and only then (redeemedElsewhere).
+    const unmark = store.markPoll(pending.device_code, env);
+    let lost = false;
+    try {
+      // An answer lost on the way may have carried the pair: the same poll goes once more, 2 s later (issue), and
+      // RightNow answers it with that pair. Where it cannot, the repeat reads the code as used (lostAnswer).
+      const r = await issue<Record<string, unknown>>(base, {
         method: "POST",
         path: "/device/token",
         body: { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: pending.device_code, client_id: CLIENT_ID },
         pass: [400],
+      }, (ms) => clock.sleep(ms), () => (lost = true)).catch(async (e: unknown) => {
+        // The repeat got no answer either, so the first may have redeemed the code: the record says so, and a later
+        // wait that reads the code as used starts a new code at once (spentHere), never a refusal.
+        if (lost) await store.putPending({ ...pending, interval, lost: true }, env, ours).catch(() => false);
+        throw e;
       });
-      if (r.status !== 200) return errorWord(r.body);
+      if (r.status !== 200) {
+        const word = errorWord(r.body);
+        lostAnswer = lost && word === "invalid_grant";
+        return word;
+      }
       const creds = toCredentials(base, r.body, clock.now());
-      const old = await store.read(env);
-      await saveIssued(base, creds, env, pending.device_code);
-      if (ours()) store.clearPending(env);
-      await revokeReplaced(base, old, creds);
+      // A pair from another workspace than the one asked for is ended at once and never saved: the sign-in saved here
+      // is neither replaced nor revoked (S1).
+      const refused = o.admit ? await o.admit(creds).catch(() => "workspace_unverified" as const) : null;
+      if (refused !== null) {
+        await revoke(base, creds.refresh_token);
+        await dropOurs();
+        throw refusedPair(refused, retry);
+      }
+      const saved = await saveIfOurs(base, creds, env, pending.device_code, ours, () => store.clearPending(env));
+      if (!saved.saved) throw replacedSignIn();
+      await revokeReplaced(base, saved.old, creds);
+      store.noteIssued(creds);
       return { state: "signed_in", creds };
     } finally {
+      unmark();
       release();
     }
   };
-  /** The sign-in another terminal saved for this very code (the hash beside it matches), looked for a moment. */
+  /**
+   * The sign-in another terminal saved for this very code (the hash beside it matches), looked for a moment: while
+   * another terminal's poll of this code is in flight, up to SAVED_LOOK_MS, and with none that this one can read, up to
+   * UNMARKED_LOOK_MS. The last read comes after the last look at the marks: a poll whose mark went between the two saved
+   * its sign-in before it removed the mark.
+   */
   const redeemedElsewhere = async (): Promise<Credentials | null> => {
-    const look = clock.now() + SAVED_LOOK_MS;
-    for (;;) {
+    const began = clock.now();
+    const theirs = async (): Promise<Credentials | null> => {
       const c = await store.readRedeemed(pending.device_code, env);
-      if (c !== null && c.api === base) return c;
-      if (clock.now() >= look || signal?.aborted) return null;
+      return c !== null && c.api === base ? c : null;
+    };
+    for (;;) {
+      const c = await theirs();
+      if (c !== null) return c;
+      const look = store.pollsElsewhere(pending.device_code, env) ? SAVED_LOOK_MS : UNMARKED_LOOK_MS;
+      if (clock.now() - began >= look || signal?.aborted) return theirs();
       await clock.sleep(SAVED_STEP_MS);
     }
   };
   /** An answer that ends this code. Only invalid_grant, a code redeemed, reads the sign-in redeemed with it. */
   const ended = async (word: string): Promise<Polled> => {
     const theirs = word === "invalid_grant" ? await redeemedElsewhere() : null;
-    if (ours()) store.clearPending(env);
+    await dropOurs();
     if (theirs !== null) {
       // A code that asked to order is answered only by a sign-in RightNow says holds that scope.
       if (pending.scope === REQUEST_SCOPE) await holdsOrderScope(base, theirs, signal);
       return { state: "signed_in", creds: theirs };
     }
-    if (word === "access_denied") throw new CliError("access_denied", "The sign-in was turned down in the browser.", "auth", `Ask the person before you start again. ${SIGN_IN_HINT}`);
-    if (word === "expired_token") throw new CliError("code_expired", "The sign-in code expired before it was approved.", "auth", SIGN_IN_HINT, { human: signIn() });
+    // Spent by a poll of another CLI here that stopped hard before its save: not a refusal. The record is gone, and the
+    // login starts a new code at once (spentHere).
+    if (word === "invalid_grant" && diedHere) {
+      throw Object.assign(endedSignIn("code_expired", "This sign-in's code was used by a sign-in on this machine that did not finish, so it cannot sign in.", request, workspace, retry, signIn(request, workspace)),
+        { spentHere: true });
+    }
+    // Used by this poll's own answer, lost on the way, where RightNow could not answer the repeat with its pair, or by
+    // an earlier poll here whose answer and repeat were both lost (pending.lost): no refusal either. The record is gone,
+    // and the login starts a new code at once (spentHere).
+    if (word === "invalid_grant" && (lostAnswer || pending.lost === true)) {
+      throw Object.assign(endedSignIn("code_expired", "This sign-in's code was used by an answer that was lost on the way, so it cannot sign in.", request, workspace, retry, signIn(request, workspace)),
+        { spentHere: true });
+    }
+    if (word === "access_denied") throw endedSignIn("access_denied", "The sign-in was turned down in the browser.", request, workspace, retry);
+    if (word === "expired_token") throw endedSignIn("code_expired", "The sign-in code expired before it was authorized.", request, workspace, retry, signIn(request, workspace));
     throw new CliError("server", "The server refused the sign-in.", "network", SIGN_IN_AGAIN);
   };
   for (;;) {
@@ -315,7 +420,9 @@ export async function poll(base: string, env: Env, s: Started, waitS: number, cl
     if (a === "authorization_pending") continue;
     if (a === "slow_down") {
       interval = Math.min(60, interval + 5);
-      if (ours()) store.writePending({ ...pending, interval }, env);
+      // Under the lock a sign-out takes too, and only while the record still names this code: a rewrite never brings
+      // back a record a sign-out or a newer sign-in cleared, so a late approval of this code never signs in again.
+      await store.putPending({ ...pending, interval }, env, ours).catch(() => false);
       continue;
     }
     return ended(a);
@@ -328,4 +435,9 @@ export async function poll(base: string, env: Env, s: Started, waitS: number, cl
     return ended(a === "authorization_pending" || a === "slow_down" ? "expired_token" : a);
   }
   return { state: "pending", pending: { ...pending, interval } };
+}
+
+/** Whether a login's error is a code a CLI here spent with an answer it never saved (poll, ended): a new code starts. */
+export function spentHere(e: unknown): boolean {
+  return (e as { spentHere?: unknown } | null)?.spentHere === true;
 }

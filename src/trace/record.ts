@@ -1,12 +1,11 @@
-import { existsSync, renameSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
 import { bool, num, only, req, str, type Parsed } from "../core/args.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { pathArg, traceNext } from "../core/files.ts";
-import { event, fmt, nextLine, type Io, type Result } from "../core/output.ts";
+import { freshOut, pathArg, serializeTrace, traceNext, traceNextText, writeOutFile } from "../core/files.ts";
+import { event, fmt, nextStep, type Io, type Result } from "../core/output.ts";
 import { VERSION } from "../core/version.ts";
 import type { Command } from "../commands.ts";
-import { COLUMNS, check, nowUtc, summarize, type Row, type Trace } from "./trace.ts";
+import { uploadSize, uploadSizeText } from "../remote.ts";
+import { COLUMNS, MAX_ROWS, check, nowUtc, summarize, type Row } from "./trace.ts";
 
 /**
  * `rightnow trace record`: a loopback-only pass-through proxy in front of the customer's own engine. The client is
@@ -146,17 +145,20 @@ async function countBody(body: ReadableStream<Uint8Array>, contentType: string, 
   return [at, input, Math.min(cached, input), output, stream, 0, 0, 0];
 }
 
-/** The upstream's base address (origin and any path prefix), refused unless it is a bare http(s) URL. */
-export function upstreamBase(v: string): string {
+/**
+ * The upstream's base address (origin and any path prefix), refused unless it is a bare http(s) URL. `flag` names the
+ * flag it came from in the words (bench and detect take --url).
+ */
+export function upstreamBase(v: string, flag = "--upstream"): string {
   let u: URL;
   try {
     u = new URL(v);
   } catch {
-    throw usage("--upstream must be a URL like http://127.0.0.1:8000.");
+    throw usage(`${flag} must be a URL like http://127.0.0.1:8000.`);
   }
-  if (u.protocol !== "http:" && u.protocol !== "https:") throw usage("--upstream must start with http:// or https://.");
-  if (u.username !== "" || u.password !== "") throw usage("--upstream must not carry a username or password.");
-  if (u.search !== "" || u.hash !== "") throw usage("--upstream must not carry a query or hash.");
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw usage(`${flag} must start with http:// or https://.`);
+  if (u.username !== "" || u.password !== "") throw usage(`${flag} must not carry a username or password.`);
+  if (u.search !== "" || u.hash !== "") throw usage(`${flag} must not carry a query or hash.`);
   return u.origin + (u.pathname === "/" ? "" : u.pathname);
 }
 
@@ -184,17 +186,31 @@ function parseListen(v: string): { host: string; port: number } {
   return { host, port };
 }
 
+/** What a recording kept: its rows, how many requests it counted and skipped, and how many it left out once full. */
+export interface Recorded {
+  rows: Row[];
+  recorded: number;
+  skipped: number;
+  /** Requests counted after the trace held maxRows, the most one trace takes: passed through, never kept. */
+  left_out: number;
+}
+
 /**
  * Start the pass-through recorder. Every request is forwarded to the upstream unchanged (method, path, query,
  * headers and body, minus hop-by-hop headers) and the answer streamed back unchanged; recording requests (POST to a
  * chat or completions path) also have their answer counted on a second branch of the body. Port 0 picks a free port.
+ * It keeps at most maxRows rows (MAX_ROWS, the most one trace takes), the first requests to finish counting: past that
+ * every request still passes through, onFull is called once, and the rest are only counted (left_out), so the window
+ * ends with a trace that is whole.
  */
-export function startRecorder(o: { upstream: string; host: string; port: number }): { port: number; stop(): { rows: Row[]; recorded: number; skipped: number } } {
+export function startRecorder(o: { upstream: string; host: string; port: number; maxRows?: number; onFull?: () => void }): { port: number; stop(): Recorded } {
   const base = upstreamBase(o.upstream);
+  const maxRows = o.maxRows ?? MAX_ROWS;
   const entries: { at: number; row: Row }[] = [];
   const inflight = new Set<Promise<void>>();
   let recorded = 0;
   let skipped = 0;
+  let leftOut = 0;
 
   const server = Bun.serve({
     port: o.port,
@@ -215,7 +231,9 @@ export function startRecorder(o: { upstream: string; host: string; port: number 
       let up: Response;
       try {
         const withBody = req.method !== "GET" && req.method !== "HEAD";
-        up = await fetch(base + url.pathname + url.search, { method: req.method, headers: toEngine(req.headers), body: withBody ? body : undefined, redirect: "manual" });
+        // The client's key and its prompt never reach Bun's request log (verbose false, as every request rightnow sends:
+        // api/client.ts).
+        up = await fetch(base + url.pathname + url.search, { method: req.method, headers: toEngine(req.headers), body: withBody ? body : undefined, redirect: "manual", verbose: false });
       } catch {
         if (recording) skipped++;
         return new Response('{"error":{"code":"upstream_unreachable"}}', { status: 502, headers: { "content-type": "application/json" } });
@@ -233,7 +251,9 @@ export function startRecorder(o: { upstream: string; host: string; port: number 
       const task = countBody(toCount, up.headers.get("content-type") ?? "", stream, at).then(
         (row) => {
           if (row === null) skipped++;
-          else {
+          else if (entries.length >= maxRows) {
+            if (leftOut++ === 0) o.onFull?.();
+          } else {
             entries.push({ at, row });
             recorded++;
           }
@@ -255,7 +275,7 @@ export function startRecorder(o: { upstream: string; host: string; port: number 
     stop() {
       server.stop(true);
       const rows = entries.map((e) => e.row).sort((a, b) => a[0] - b[0]);
-      return { rows, recorded, skipped };
+      return { rows, recorded, skipped, left_out: leftOut };
     },
   };
 }
@@ -279,26 +299,24 @@ function wait(seconds: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** The trace file's shape, one row a line, as commands.ts writes it. */
-function serializeTrace(t: Trace): string {
-  const head = { ...t, rows: undefined };
-  const lines = t.rows.map((r) => "    " + JSON.stringify(r));
-  const top = JSON.stringify(head, null, 2).replace(/\n}$/, "");
-  return `${top},\n  "rows": [\n${lines.join(",\n")}\n  ]\n}\n`;
+/** A free port on the loopback address `host` now, for a refusal's next step. 0 when none could be read. */
+function freePort(host: string): number {
+  try {
+    const s = Bun.serve({ port: 0, hostname: host, fetch: () => new Response(null, { status: 404 }) });
+    const port = s.port as number;
+    s.stop(true);
+    return port;
+  } catch {
+    return 0;
+  }
 }
 
-/** Written next to its final name, then renamed: a reader never sees half a file. */
-function writeTraceFile(path: string, body: string): string {
-  const full = resolve(path);
-  const tmp = join(dirname(full), `.${basename(full)}.${process.pid}.tmp`);
-  writeFileSync(tmp, body, { mode: 0o644 });
-  renameSync(tmp, full);
-  return full;
-}
+/** The address as --listen takes it: an IPv6 host in brackets. */
+const listenOf = (host: string, port: number): string => (host === "::1" ? `[::1]:${port}` : `${host}:${port}`);
 
 export const RECORD_COMMAND: Command = {
   words: ["trace", "record"],
-  summary: "Record a trace by passing the client's requests through to your engine for a while. Numbers only, never any text.",
+  summary: "Record a trace by passing the client's requests through to your engine for a while. Numbers and a few fixed words (timings, token counts, the kind of serving engine), never a prompt or an output.",
   params: [
     { name: "upstream", type: "string", required: true, description: "The engine to record, e.g. http://127.0.0.1:8000." },
     { name: "listen", type: "string", description: "Where to listen, loopback only (default 127.0.0.1:8001)." },
@@ -309,6 +327,9 @@ export const RECORD_COMMAND: Command = {
   booleans: ["force"],
   readOnly: false,
   changesMachine: false,
+  // It passes the client's requests on to the engine its call names, beyond this machine (an MCP host reads it as
+  // openWorldHint).
+  sendsOut: true,
   async run(p: Parsed, io: Io): Promise<Result> {
     only(p, ["upstream", "listen", "seconds", "out", "force"]);
     const listenRaw = str(p, "listen") ?? "127.0.0.1:8001";
@@ -316,10 +337,8 @@ export const RECORD_COMMAND: Command = {
     const upstream = req(p, "upstream", "the engine to record, e.g. http://127.0.0.1:8000");
     upstreamBase(upstream);
     const seconds = num(p, "seconds", 10, 86_400) ?? 3_600;
-    const out = pathArg(req(p, "out", "where to write the trace"));
-    if (existsSync(resolve(out)) && !bool(p, "force")) {
-      throw new CliError("exists", `${basename(out)} already exists.`, "refused", "Pass --force to replace it.");
-    }
+    // Checked before the window: a recording that took an hour is never lost to an --out that could not be written.
+    const out = freshOut(pathArg(req(p, "out", "where to write the trace")), bool(p, "force"));
     // A second Ctrl-C (a launcher that passes the signal on, or an impatient hand) must not kill the CLI while it
     // writes the trace: this listener holds SIGINT from the start of the recording until the file is written.
     const hold = (): void => {};
@@ -330,11 +349,28 @@ export const RECORD_COMMAND: Command = {
       process.removeListener("SIGINT", hold);
     }
     async function recordAndWrite() {
-    const rec = startRecorder({ upstream, host, port });
-    let counts: { rows: Row[]; recorded: number; skipped: number };
+    // Once the trace holds the most it takes: said once, and the window goes on, so the client pointed here keeps working.
+    const onFull = (): void => {
+      event(io, { event: "record_full", rows: MAX_ROWS });
+      if (!io.json) io.err(`The trace holds ${fmt(MAX_ROWS)} requests, the most one trace takes. Requests still pass through, but no more are kept. Ctrl-C writes it now.`);
+    };
+    let rec: ReturnType<typeof startRecorder>;
+    try {
+      rec = startRecorder({ upstream, host, port, onFull });
+    } catch (e) {
+      const code = (e as { code?: unknown } | null)?.code;
+      if (code !== "EADDRINUSE" && code !== "EACCES") throw e;
+      // Another program holds the address (the default 8001 is a common engine port), or this user may not use it.
+      const free = freePort(host === "[::1]" ? "::1" : host);
+      const listen = free > 0 ? listenOf(host === "[::1]" ? "::1" : host, free) : null;
+      const next = listen ? [nextStep(["trace", "record"], null, { upstream, listen, seconds: String(seconds), out, force: bool(p, "force") ? true : undefined })] : undefined;
+      throw new CliError("listen_busy", code === "EADDRINUSE" ? "Another program already listens on the --listen address, so nothing was recorded." : "This user may not listen on the --listen port, so nothing was recorded.", "refused",
+        listen ? `Pass --listen ${listen}, a loopback port free now, and point the client there.` : "Pass --listen with another loopback port above 1024, and point the client there.", { next });
+    }
+    let counts: Recorded;
     try {
       if (!io.json) io.err(`Recording: point the client at http://${listenRaw}. It stops after ${seconds} s or Ctrl-C, then writes ${out}.`);
-      event(io, { event: "recording", listen: `http://${listenRaw}`, seconds, out: resolve(out) });
+      event(io, { event: "recording", listen: `http://${listenRaw}`, seconds, out });
       await wait(seconds, io.signal);
     } finally {
       counts = rec.stop();
@@ -362,17 +398,19 @@ export const RECORD_COMMAND: Command = {
       columns: COLUMNS,
       rows,
     });
-    const where = writeTraceFile(out, serializeTrace(trace));
-    const next = traceNext(where);
+    // A file made at --out during the recording is never replaced: the trace is kept beside it, and named.
+    const where = writeOutFile(out, serializeTrace(trace), { force: bool(p, "force"), keep: { noun: "trace", next: traceNext } });
+    // Said up front, as import says it: a trace too big for one upload names no upload step.
+    const upload = uploadSize(trace);
+    const after = traceNextText(where, !upload.too_big);
+    const full = counts.left_out > 0;
     const text = [
       `Trace written: ${where}`,
       `  ${fmt(counts.recorded)} requests recorded (${fmt(counts.skipped)} skipped without token counts) over ${fmt(trace.duration_s)} s, source record, arrivals measured, token counts from the engine.`,
-      "  Nothing of the requests or answers was kept: numbers only.",
-      "",
-      `Check what would be sent: ${nextLine(next[0]!)}`,
-      `Then send it to a run that has not started: ${nextLine(next[1]!)}`,
-    ].join("\n");
-    return { command: "trace record", data: { file: where, recorded: counts.recorded, skipped: counts.skipped, summary: summarize(trace) }, text, next };
+      ...(full ? [`  It holds the first ${fmt(MAX_ROWS)} requests to finish, the most one trace takes: ${fmt(counts.left_out)} more passed through and were not kept.`] : []),
+      "  Nothing of the requests or answers was kept: only timings, token counts and whether each request streamed.",
+    ].join("\n") + uploadSizeText(upload, trace.source) + after.text;
+    return { command: "trace record", data: { file: where, recorded: counts.recorded, skipped: counts.skipped, full, left_out: counts.left_out, summary: summarize(trace), upload }, text, next: after.next };
     }
   },
 };

@@ -18,17 +18,18 @@ export interface Next {
 }
 
 /** The steps only a person takes, as closed words. */
-export const HUMAN_ACTIONS = ["approve_terminal", "sign_in", "pay"] as const;
+export const HUMAN_ACTIONS = ["approve_terminal", "sign_in", "pay", "end_run", "free_gpus", "start_run"] as const;
 export type HumanAction = (typeof HUMAN_ACTIONS)[number];
 
 /**
- * A step only a person can take (approve this terminal, sign in, pay), printed as `human` beside data or error under
- * --json and over MCP: the one RightNow page to open, the code to type there when there is one, and the exact command
- * the agent runs next to wait for it. The CLI never takes that step itself.
+ * A step only a person can take (approve this terminal, sign in, pay, end a run, stop what serves on the GPUs a kit
+ * needs), printed as `human` beside data or error under --json and over MCP: the one RightNow page to open, the code to
+ * type there when there is one, and the exact command the agent runs next to wait for it. The CLI never takes that step
+ * itself.
  */
 export interface Human {
   action: HumanAction;
-  /** The run (the order) a pay block is for. */
+  /** The run (the order) a pay, end_run or free_gpus block is for. A start_run block names none: no run exists before Start. */
   run?: string;
   link: string;
   code?: string;
@@ -37,10 +38,19 @@ export interface Human {
   wait_command: string;
 }
 
+/**
+ * How the sentence of a pay block for a paid kit that is shut opens (core/human.ts lockSay). A person reads such a block
+ * as the payment to sort out, never as a payment to make.
+ */
+export const LOCK_SAY_HEAD = "The kit is paid and shut";
+
 const HUMAN_WORDS: Record<HumanAction, string> = {
-  approve_terminal: "Approve this terminal",
-  sign_in: "this terminal needs a sign-in the workspace owner approves.",
+  approve_terminal: "Authorize this terminal",
+  sign_in: "this terminal needs a sign-in the workspace owner authorizes.",
   pay: "pay on the run's page.",
+  end_run: "end the run on its page, if you want it ended.",
+  free_gpus: "stop what serves on the GPUs the kit needs.",
+  start_run: "press Start on the Start page.",
 };
 
 /**
@@ -56,22 +66,23 @@ export function humanLines(h: Human, person = false): string[] {
   // No code yet: the error's own hint already says to run the sign-in, which prints the code and the page to approve
   // it on. Under --json the block stays, for the agent to show the person.
   if (h.action === "sign_in" && !h.code) return [];
-  return [`${marks().wait} Your step: ${HUMAN_WORDS[h.action]}`, `  Open: ${h.link}`, ...(h.code ? [`  Code: ${h.code}`] : []), `  Then run: ${run}`];
+  const step = h.action === "pay" && h.say.startsWith(LOCK_SAY_HEAD) ? "sort out the kit's payment on the run's page." : HUMAN_WORDS[h.action];
+  return [`${marks().wait} Your step: ${step}`, `  Open: ${h.link}`, ...(h.code ? [`  Code: ${h.code}`] : []), `  Then run: ${run}`];
 }
 
 /**
  * A terminal's sign-in as a person reads it: the step on one line, then the page, the code when there is one and who
  * approves it, then `more` (until when a code works, what to do instead). A code is approved on the page it names, by
- * the workspace owner or whoever they send the page and the code to. That page asks an owner whose console sign-in is
- * older than 15 minutes to confirm it is them first (the console's fresh sign-in check), so the block says so before
- * the page does. A browser sign-in is one press of Allow, on this computer, in the browser where the person uses
- * RightNow (the page returns to this machine).
+ * the workspace owner, in a browser signed in to RightNow on any computer (the machine with the code may have none): no
+ * line tells a person to forward the page or the code. An owner already signed in authorizes in one press.
+ * A browser sign-in is one press of Authorize, on this computer, in the browser where the person uses RightNow (the page
+ * returns to this machine).
  */
 export function approveLines(link: string, code?: string | null, more: readonly (readonly [string, string | null | undefined])[] = []): string[] {
   const m = marks();
   return code
-    ? [`${m.wait} ${HUMAN_WORDS.approve_terminal}`, ...rows([["Open", link], ["Code", code], ["Who", "the workspace owner (not you? send them the page and the code)"], ["If asked", "confirm it's you first"], ...more])]
-    : [`${m.wait} Press Allow in your browser to sign in this terminal`, ...rows([["Link", link], ["Where", "this computer, in the browser where you use RightNow"], ["Who", "the workspace owner"], ...more])];
+    ? [`${m.wait} ${HUMAN_WORDS.approve_terminal}`, ...rows([["Open", link], ["Code", code], ["Who", "the workspace owner, in any browser signed in to RightNow"], ...more])]
+    : [`${m.wait} Press Authorize in your browser to sign in this terminal`, ...rows([["Link", link], ["Where", "this computer, in the browser where you use RightNow"], ["Who", "the workspace owner"], ...more])];
 }
 
 /** The longest one MCP tool call waits for something to move: under the 60 s a client commonly waits for one call. */
@@ -140,8 +151,8 @@ export function event(io: Io, e: AgentEvent): void {
   else if (io.json) io.err(JSON.stringify(e));
 }
 
-/** A word left for someone to fill in (<run id>, <model folder>): a step that holds one cannot run as it is. */
-const PLACEHOLDER = /^<[a-z ]+>$/;
+/** A word left for someone to fill in (<run id>, <model folder>, <folder of revision 0a1b...>): a step that holds one cannot run as it is. */
+const PLACEHOLDER = /^<[a-z][a-z0-9 ]*>$/;
 
 /** Whether a step runs as it is: no argv word and no string argument is a placeholder still to fill in. */
 export function runnable(n: Next): boolean {
@@ -164,8 +175,14 @@ export function resultBody(r: Result): Record<string, unknown> {
 }
 
 /** A failure as one JSON document: what --json prints, and what an MCP tool call returns. */
+/**
+ * A network stop whose step is the person's: a proxy or a firewall refused it, or this machine could not check the
+ * certificate. The same command again meets the same wall, so it is never retry safe, whatever its code says.
+ */
+const personsWall = (e: CliError): boolean => e.exit === "network" && (e.data?.cause === "proxy" || e.data?.cause === "tls");
+
 export function errorBody(command: string, e: CliError): Record<string, unknown> {
-  const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: retrySafe(e.code), ...(e.data ? { data: e.data } : {}) };
+  const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: retrySafe(e.code) && !personsWall(e), ...(e.data ? { data: e.data } : {}) };
   const untrusted = untrustedPaths({ error: { data: e.data } });
   return { ok: false, command, error, ...(untrusted.length ? { untrusted } : {}), ...(e.human ? { human: e.human } : {}), ...nextMember(e.next) };
 }
@@ -190,8 +207,8 @@ const AGENT_WORDS = /\b(?:data|human|error|next)\.[a-z_]|\bthe person\b|--json\b
  * - not_in_catalog says what RightNow takes for that field, from the CLI's own error.data. A malformed RIGHTNOW_TOKEN
  *   says to unset it. A run id hint names rightnow runs, a withdraw or a stop refused names where the run stands, and
  *   a kit pull of a run with no kit names where to see why.
- * - Any other hint drops the agent's --json, markdown backticks and a parenthesis naming data.*, and says "stop and tell
- *   the person: report ..." to the person as "report ...". A hint that still speaks to an agent (it names data.*,
+ * - Any other hint drops the agent's --json, markdown backticks and a parenthesis naming data.*. Its last sentence, when
+ *   it has one, names the support page (core/errors.ts reportTo) after the step. A hint that still speaks to an agent (it names data.*,
  *   human.* or the person), or names a file of this repository, gives way to the code's own sentence for a person
  *   (core/codes.ts, say). An error with no hint gets that sentence too, so every code says what to do next. A
  *   semicolon in a hint becomes a full stop.
@@ -209,19 +226,32 @@ const PLAIN_WORDS = new Set(
   "a again an and anyway as at be before but can cannot does first for from has if in instead into is it its may meanwhile must not now on once or so than that the then this to until was when will with".split(" "),
 );
 
+/** The lines of other programs a hint may hold, each copied whole from one line. */
+const OTHER_LINES = new Set(["docker pull", "pip install", "hf download"]);
+
 /**
  * A hint's words, grouped into the pieces a line may break between. A URL has no space, so it is one piece. A command
  * is one piece too: rightnow (or a path that ends in it) with the NAME=value words before it, its command words, its
  * arguments, its flags and their values, so a person copies it whole from one line. It ends at the first word that
- * ends a clause (a comma or a full stop), or at the first plain word that is none of those.
+ * ends a clause (a comma or a full stop), or at the first plain word that is none of those. Two rightnow commands joined
+ * by && are one line to copy, so one piece.
  */
 function hintPieces(text: string): string[] {
   const words = text.split(" ").filter((w) => w !== "");
   const bare = (w: string) => w.replace(/^[("'`]+/, "").replace(/[.,;:!?)"'`]+$/, "");
   const endsClause = (w: string) => /[.,;:!?)]$/.test(w);
+  const isCli = (w: string | undefined) => w !== undefined && /(?:^|[\\/])rightnow(?:\.exe)?$/.test(bare(w));
   const pieces: string[] = [];
   for (let i = 0; i < words.length; i++) {
-    if (!/(?:^|[\\/])rightnow(?:\.exe)?$/.test(bare(words[i]!))) {
+    // A line of another program a hint gives (kit/engine.ts, kit/weights.ts): its argument, then each flag with its value.
+    if (OTHER_LINES.has(`${bare(words[i]!)} ${words[i + 1]}`)) {
+      let end = i + 2;
+      while (/^--[a-z]/.test(words[end + 1] ?? "")) end += 2;
+      pieces.push(words.slice(i, end + 1).join(" "));
+      i = end;
+      continue;
+    }
+    if (!isCli(words[i])) {
       pieces.push(words[i]!);
       continue;
     }
@@ -233,6 +263,10 @@ function hintPieces(text: string): string[] {
     let value = false;
     for (let j = i + 1; j < words.length && !endsClause(words[end]!); j++) {
       const w = bare(words[j]!);
+      if (w === "&&" && isCli(words[j + 1])) {
+        [end, j, named, flagged, value] = [j + 1, j + 1, 0, false, false];
+        continue;
+      }
       const close = w.startsWith("<") && !w.includes(">") ? words.findIndex((x, k) => k > j && x.includes(">")) : -1;
       if (close !== -1) {
         // A placeholder of several words, such as <kit folder>.
@@ -374,8 +408,6 @@ function personWords(e: CliError, command?: string): string {
     .replace(/ --json\b/g, "")
     .replace(/`/g, "")
     .replace(/ \([^()]*\b(?:data|human|error|next)\.[a-z_][^()]*\)/g, "")
-    .replace(/\bstop and tell the person: report\b/g, "report")
-    .replace(/\bStop and tell the person: report\b/g, "Report")
     .replace(/^Nothing (?:changed|was sent)\. Show the person the (?:order|run)'s state: (rightnow run \S+)\.$/, "See where it stands: $1")
     .replace(/^Nothing was downloaded, and there is no kit to pull\. Show the person data\.state from (rightnow run \S+) \(no_gain or failed\)\.$/, "See why: $1")
     .replace(/^Run rightnow runs for your runs\.$/, "Find it with: rightnow runs")
@@ -400,9 +432,77 @@ export function emitError(io: Io, command: string, e: CliError): number {
   return EXIT[e.exit];
 }
 
+/**
+ * A word every shell a line is written for reads bare, as it is: POSIX shells, PowerShell 5.1 and later, and cmd (a
+ * comma and = included, measured in each).
+ */
+const PLAIN_WORD = /^[A-Za-z0-9_./=:,+-]+$/;
+
 /** A word as a POSIX shell reads it: plain when it can be, else in single quotes. */
 export function shellQuote(w: string): string {
-  return /^[A-Za-z0-9_./=:,+-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`;
+  return PLAIN_WORD.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The shell a printed line is written for. posix: Linux and macOS. On Windows, git-bash when this CLI runs under Git
+ * Bash (it sets MSYSTEM, as installCommand reads it; a coding agent's shell tool can be one), else windows: PowerShell
+ * and cmd, where a person types.
+ */
+export type LineShell = "posix" | "git-bash" | "windows";
+
+export function lineShell(platform: string = process.platform, env: Record<string, string | undefined> = process.env): LineShell {
+  if (platform !== "win32") return "posix";
+  return env.MSYSTEM ? "git-bash" : "windows";
+}
+
+/** A word in PowerShell's single quotes: nothing in it is read, and each quote mark PowerShell takes as one is doubled. */
+const psQuote = (w: string): string => `'${w.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
+
+/**
+ * A word PowerShell, cmd and Git Bash all read the same in double quotes: no $ or ` (PowerShell and Git Bash), no %
+ * (cmd), no ! (Git Bash), no quote mark, no line break, no two backslashes in a row and none before the closing quote.
+ */
+const DOUBLE_SAFE = /^(?!.*\\\\)[^"$`%!\r\n\u201C\u201D\u201E]*[^"$`%!\r\n\u201C\u201D\u201E\\]$/;
+
+/** A folder under ~ that Windows' shells hand on as typed: rightnow reads ~ itself (core/files.ts), as Git Bash would. */
+const HOME_WORD = /^~\/[A-Za-z0-9_./=:,+-]*$/;
+
+/** A word of a windows line after the binary: bare when it can be, else in double quotes all three read, else PowerShell's. */
+const windowsWord = (w: string): string => (PLAIN_WORD.test(w) || HOME_WORD.test(w) ? w : DOUBLE_SAFE.test(w) ? `"${w}"` : psQuote(w));
+
+/**
+ * argv as one line the shell it is written for runs (lineShell); a <placeholder> stays bare.
+ *
+ * - posix: each word plain, or in POSIX single quotes.
+ * - On Windows the binary's own path (a drive path) is written with forward slashes. Bare when it then needs no quotes:
+ *   PowerShell, cmd and Git Bash all run that. git-bash quotes the rest as POSIX does.
+ * - windows: a binary path that needs quotes is PowerShell's `& '<path>'`, as the Windows installer prints it: PowerShell
+ *   runs a quoted path only after &, and cmd takes no single quotes. Every other word is bare, or in double quotes when
+ *   all three shells read it the same so, else in PowerShell's single quotes.
+ *
+ * next[].argv is never changed: a program starts it with no shell.
+ */
+export function commandLine(argv: readonly string[], shell: LineShell = lineShell()): string {
+  return argv
+    .map((w, i) => {
+      if (PLACEHOLDER.test(w)) return w;
+      if (shell === "posix") return shellQuote(w);
+      if (i === 0) {
+        const bin = /^[A-Za-z]:\\/.test(w) ? w.replace(/\\/g, "/") : w;
+        if (PLAIN_WORD.test(bin)) return bin;
+        return shell === "git-bash" ? shellQuote(bin) : `& ${psQuote(w)}`;
+      }
+      return shell === "git-bash" ? shellQuote(w) : windowsWord(w);
+    })
+    .join(" ");
+}
+
+/**
+ * The step that clears an environment variable in this shell: unset in a POSIX shell, Remove-Item in PowerShell and set
+ * in cmd.
+ */
+export function unsetLine(name: string, shell: LineShell = lineShell()): string {
+  return shell === "windows" ? `Remove-Item Env:${name} (in PowerShell; in cmd: set ${name}=)` : `unset ${name}`;
 }
 
 /**
@@ -434,10 +534,18 @@ export function selfArgv(platform: string = process.platform): string[] {
 /**
  * The MCP entry for an agent's host, its members in the installers' fixed order: this binary's absolute path when this
  * process is the installed binary, else `rightnow` (npm's command, whose launcher checks the binary's signature at every
- * start, and which outlives npx's cache).
+ * start, and which outlives npx's cache). A host starts the entry with no shell. On Windows npm's `rightnow` is a .cmd
+ * file, which such a start never finds, so cmd starts it there (/d: no AutoRun line of cmd's own reaches the server's
+ * stdout). cmd looks in the folder it starts in before PATH, so a rightnow.cmd planted in a project the agent opens would
+ * run in place of ours (and npm's shim then finds node the same way): NoDefaultCurrentDirectoryInExePath turns that off.
  */
-export function mcpEntry(execPath: string = process.execPath): { mcpServers: { rightnow: { command: string; args: string[] } } } {
-  return { mcpServers: { rightnow: { command: selfBin(execPath), args: ["mcp"] } } };
+export type McpEntry = { mcpServers: { rightnow: { command: string; args: string[]; env?: Record<string, string> } } };
+export function mcpEntry(execPath: string = process.execPath, platform: string = process.platform): McpEntry {
+  const bin = selfBin(execPath);
+  if (platform === "win32" && bin === "rightnow") {
+    return { mcpServers: { rightnow: { command: "cmd", args: ["/d", "/c", "rightnow", "mcp"], env: { NoDefaultCurrentDirectoryInExePath: "1" } } } };
+  }
+  return { mcpServers: { rightnow: { command: bin, args: ["mcp"] } } };
 }
 
 /** A next step for the command `words`: its argv (ending in --json) and the same MCP tool call. */
@@ -458,10 +566,10 @@ export function nextStep(words: readonly string[], pos: { name: string; value: s
   return { argv, tool: `rightnow_${words.join("_")}`, arguments: args };
 }
 
-/** A next step as a person types it: its argv (without --json unless kept), quoted for a POSIX shell, a <placeholder> left bare. */
-export function nextLine(n: Next, keepJson = false): string {
+/** A next step as a person types it: its argv (without --json unless kept), written for this machine's shell (commandLine). */
+export function nextLine(n: Next, keepJson = false, shell: LineShell = lineShell()): string {
   const argv = !keepJson && n.argv.at(-1) === "--json" ? n.argv.slice(0, -1) : n.argv;
-  return argv.map((w) => (PLACEHOLDER.test(w) ? w : shellQuote(w))).join(" ");
+  return commandLine(argv, shell);
 }
 
 /** A plain table for people: columns padded, numbers right-aligned. */

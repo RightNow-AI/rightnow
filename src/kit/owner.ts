@@ -20,7 +20,7 @@ export type Entry = Pick<Stats, "uid" | "gid" | "mode" | "size" | "isFile" | "is
 export interface Owner {
   /** This process's effective user id (a new file's owner); null where there is none (Windows), and then owner and mode are not checked. */
   uid: number | null;
-  /** This process's effective group id: a folder its group can write is still this user's when that group is the user's own. */
+  /** This process's effective group id: a folder its group can write is still this user's when that group is the user's own private group (privateGroup). */
   gid: number | null;
   lstat: (path: string) => Entry;
 }
@@ -35,10 +35,21 @@ export const SELF: Owner = {
 };
 
 /**
+ * Is `gid` a group no other account is in, as far as the CLI can prove without the system's user database? Only when it
+ * is this user's own primary group numbered as the user is: the private group useradd gives each user where that is the
+ * default. A primary group other users share (a `users` group, or a directory's `domain users`) is numbered otherwise,
+ * so it never counts, even though it is this user's own.
+ */
+export function privateGroup(gid: number, owner: Owner): boolean {
+  return owner.gid !== null && gid === owner.gid && owner.gid === owner.uid;
+}
+
+/**
  * Can no other account rename `from` (a real path, no link on the way) or a folder above it? Each folder from `from` up
  * to the top must be this user's or root's, and unless it is sticky (like /tmp, where only an entry's owner may rename
- * it), other users may not write it, nor a group other than this user's own. That group rule keeps a folder made under
- * umask 002 working where each user has a private group (RHEL, Fedora), and refuses a shared group's /data/kits.
+ * it), other users may not write it, nor a group unless it is this user's private group (privateGroup). That group rule
+ * keeps a folder made under umask 002 working where each user has a private group, and refuses a group-writable
+ * /data/kits of a group other users share, even when it is this user's primary group.
  */
 export function foldersAboveSafe(from: string, owner: Owner): boolean {
   if (owner.uid === null) return true;
@@ -52,7 +63,7 @@ export function foldersAboveSafe(from: string, owner: Owner): boolean {
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
     if (st.uid !== owner.uid && st.uid !== 0) return false;
     const sticky = (st.mode & 0o1000) !== 0;
-    if (!sticky && ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && st.gid !== owner.gid))) return false;
+    if (!sticky && ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !privateGroup(st.gid, owner)))) return false;
     if (dirname(d) === d) return true;
   }
 }
@@ -98,6 +109,16 @@ export function kitAboveUnsafe(): CliError {
     "A folder that holds the kit folder belongs to another user, or other users can change it, so nothing was run.",
     "refused",
     "Pull the kit again with `rightnow kit pull <run id> --dir <folder>` into a folder only you can write to (a sticky one like /tmp is fine).",
+  );
+}
+
+/** `kit pull --dir`: a kit pulled there could never run (openKit checks the same folders), so nothing is downloaded. */
+export function pullFolderUnsafe(): CliError {
+  return new CliError(
+    "kit_folder_unsafe",
+    "The folder to pull the kit into, or a folder above it, belongs to another user, or other users can change it, so nothing was downloaded.",
+    "refused",
+    "Run the same kit pull with --dir set to a folder only you can write to (a sticky one like /tmp is fine).",
   );
 }
 

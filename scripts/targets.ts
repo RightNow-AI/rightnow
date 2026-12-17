@@ -22,11 +22,25 @@ export const COMPILE_FLAGS: readonly string[] = Object.freeze([
 ]);
 
 /**
+ * What no compile flag covers (Bun 1.4.2): the variables Bun reads from the environment before the binary's own code
+ * starts. A stray preload in BUN_OPTIONS stops every command, --version included, and BUN_BE_BUN starts the binary as
+ * Bun. install.sh, install.ps1 and the npm launcher (scripts/npm/launcher.cjs) start the binary without them, and doctor
+ * names the ones set where it runs.
+ */
+export { BUN_RUNTIME_ENV } from "../src/core/packages.ts";
+
+/**
  * The agent guide a release lists in SHA256SUMS (from 2.1.1): the same bytes the binaries carry (src/agent/text.ts
  * GUIDE), so the signed list names the hash `rightnow guide --check` compares the site's copy with. A release before
  * 2.1.1 does not list it.
  */
 export const GUIDE_FILE = "agent-guide.md";
+
+/**
+ * The bill of materials a release lists in SHA256SUMS (from 2.6.17, scripts/sbom.ts): CycloneDX 1.6 JSON, written from
+ * the release's own binaries, the Bun notices and bun.lock. A release before 2.6.17 does not list it.
+ */
+export const BOM_FILE = "rightnow-cli.cdx.json";
 
 export const binaryName = (platform: string): string => `rightnow-${platform}${platform.startsWith("windows") ? ".exe" : ""}`;
 

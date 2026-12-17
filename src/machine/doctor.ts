@@ -1,5 +1,7 @@
 import { existsSync } from "node:fs";
+import { cliChecks, CLI_CHECK_IDS } from "./cli-checks.ts";
 import { homedir } from "node:os";
+import { runChild } from "../core/child.ts";
 
 /**
  * `rightnow doctor`: what this machine is, read locally with the vendor's own tools. Nothing is sent anywhere. Every
@@ -20,13 +22,14 @@ export interface Check {
 }
 
 /**
- * A check's grade. A false state fails, except systemd (serve never needs it). An unknown state warns, and so do a
- * reachable GPU whose use was not read or that is in use (warm and verify need a GPU that is not), and running as root.
+ * A check's grade. A false state fails, except systemd (serve never needs it) and the checks on rightnow itself
+ * (cli-checks.ts), which warn: neither stops a kit. An unknown state warns, and so do a reachable GPU whose use was not
+ * read or that is in use (warm and verify need a GPU that is not), and running as root.
  */
 export function gradeOf(c: Omit<Check, "result">, gpusRead: boolean, busy: number): Grade {
   if (c.id === "systemd") return "pass";
   if (c.state === "unknown") return "warn";
-  if (c.state === "false") return "fail";
+  if (c.state === "false") return CLI_CHECK_IDS.has(c.id) ? "warn" : "fail";
   if (c.id === "gpu" && (!gpusRead || busy > 0)) return "warn";
   if (c.id === "user" && c.value === "root") return "warn";
   return "pass";
@@ -44,6 +47,8 @@ export interface Gpu {
    * or a driver that does not answer compute_cap), and then a kit's fit is read by the GPU's name.
    */
   sm?: string | null;
+  /** true when this machine holds more than one GPU type (names or compute capabilities differ). Absent when not read. */
+  mixed?: boolean;
 }
 
 /** One GPU's use, by its index. Busy when a compute process is on it or over BUSY_MIB of its memory is in use. */
@@ -52,6 +57,16 @@ export interface GpuUse {
   memory_used_mib: number;
   busy: boolean;
 }
+
+/**
+ * Each GPU's UUID, as the vendor's tool read it with the GPU's use: held in memory beside that GpuUse, never in it, so it
+ * never reaches the report, its JSON or a copy of it. The kit's GPU guard reads it to tell which card a step is given when
+ * CUDA_VISIBLE_DEVICES names cards by UUID.
+ */
+const UUIDS = new WeakMap<GpuUse, string>();
+
+/** The UUID read with this GPU's use; null when none was (AMD, or a GpuUse not made by readGpus). */
+export const gpuUuid = (g: GpuUse): string | null => UUIDS.get(g) ?? null;
 
 export interface Report {
   os: string;
@@ -64,7 +79,18 @@ export interface Report {
   free_gpus?: number[] | null;
 }
 
-type Run = (argv: string[], timeoutMs: number) => { ok: boolean; out: string; timedOut?: boolean };
+/** What one of the vendor's tools answered: ok when it exited 0. timedOut: it ran past its time limit and was stopped. */
+export interface RunOut {
+  ok: boolean;
+  out: string;
+  timedOut?: boolean;
+}
+
+/**
+ * Runs one of the vendor's tools. runLocal waits without holding this process, so the MCP server answers other calls
+ * while a tool runs. A test may answer at once.
+ */
+export type Run = (argv: string[], timeoutMs: number) => RunOut | Promise<RunOut>;
 
 /**
  * On Windows, nvidia-smi finds its NVML library through these (without ProgramFiles it exits 255, "Failed to initialize
@@ -72,7 +98,7 @@ type Run = (argv: string[], timeoutMs: number) => { ok: boolean; out: string; ti
  */
 const WINDOWS_ENV = ["ProgramFiles", "ProgramW6432", "SystemRoot"] as const;
 
-export function runLocal(argv: string[], timeoutMs: number): { ok: boolean; out: string; timedOut?: boolean } {
+export async function runLocal(argv: string[], timeoutMs: number): Promise<RunOut> {
   const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir(), LANG: "C" };
   if (process.platform === "win32") {
     for (const k of WINDOWS_ENV) {
@@ -80,11 +106,14 @@ export function runLocal(argv: string[], timeoutMs: number): { ok: boolean; out:
       if (typeof v === "string") env[k] = v;
     }
   }
+  const p = await runChild(argv, { timeoutMs, env });
+  return { ok: p.code === 0, out: p.out, timedOut: p.timedOut };
+}
+
+/** A tool that could not be asked (one that throws) reads as one that answered nothing. */
+async function ask(run: Run, argv: string[], timeoutMs: number): Promise<RunOut> {
   try {
-    const p = Bun.spawnSync(argv, { stdout: "pipe", stderr: "ignore", timeout: timeoutMs, env });
-    // A program stopped by the time limit has no exit code (Bun kills it): told apart from one that answered no.
-    const timedOut = (p as { exitedDueToTimeout?: boolean }).exitedDueToTimeout === true || p.exitCode === null;
-    return { ok: p.exitCode === 0, out: p.stdout.toString(), timedOut };
+    return await run(argv, timeoutMs);
   } catch {
     return { ok: false, out: "" };
   }
@@ -96,24 +125,31 @@ export function smOf(cap: string | undefined): string | null {
   return m ? `sm_${Number(m[1])}${m[2]}` : null;
 }
 
+/** The fields of a GPU nvidia-smi is asked for, in one query: what it is, then its use. compute_cap goes last. */
+const NV_FIELDS = "name,memory.total,driver_version,index,uuid,memory.used";
+
 /**
- * nvidia-smi's CSV: one line per GPU, "name, memory MiB, driver, compute capability". The CUDA version is in the plain
- * header. A driver that does not know compute_cap refuses the whole query: it is asked again without it (sm null).
- * A query that ran out of time is not asked again (a hung driver would make every step wait twice). The type is named
- * only when every GPU has the same one: on a machine of mixed types sm is null and the name rule decides.
+ * nvidia-smi read once for every GPU field: one line per GPU, "name, memory MiB, driver, index, uuid, memory used MiB,
+ * compute capability". The CUDA version (the plain header) and the compute processes are asked at the same time. A
+ * driver that does not know compute_cap refuses the whole query: it is asked again without it (sm null). A query that
+ * ran out of time is not asked again (a hung driver would make every step wait twice). The type is named only when
+ * every GPU has the same one: on a machine of mixed types sm is null and the name rule decides. The use is null when
+ * a line's index, uuid or memory used does not read, as it was when they were asked apart.
  */
-export function readNvidia(run: Run): Gpu | null {
-  const fields = "name,memory.total,driver_version";
-  let q = run(["nvidia-smi", `--query-gpu=${fields},compute_cap`, "--format=csv,noheader,nounits"], 20_000);
-  if (!q.ok && q.timedOut !== true) q = run(["nvidia-smi", `--query-gpu=${fields}`, "--format=csv,noheader,nounits"], 20_000);
+async function readNvidiaAll(run: Run): Promise<{ gpu: Gpu; gpus: GpuUse[] | null } | null> {
+  const query = (fields: string) => ask(run, ["nvidia-smi", `--query-gpu=${fields}`, "--format=csv,noheader,nounits"], 20_000);
+  const head = ask(run, ["nvidia-smi"], 20_000);
+  const apps = ask(run, ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"], 20_000);
+  let q = await query(`${NV_FIELDS},compute_cap`);
+  if (!q.ok && q.timedOut !== true) q = await query(NV_FIELDS);
   if (!q.ok) return null;
-  const lines = q.out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = rows(q.out).map((l) => l.split(",").map((s) => s.trim()));
   if (lines.length === 0) return null;
-  const [name, mem, driver, cap] = lines[0]!.split(",").map((s) => s.trim());
-  const oneType = lines.every((l) => l.split(",")[3]?.trim() === cap);
-  const head = run(["nvidia-smi"], 20_000);
-  const cuda = /CUDA Version:\s*([0-9.]+)/.exec(head.out)?.[1] ?? null;
-  return {
+  const [name, mem, driver, , , , cap] = lines[0]!;
+  const oneType = lines.every((l) => l[6] === cap);
+  const oneName = lines.every((l) => l[0] === name);
+  const cuda = /CUDA Version:\s*([0-9.]+)/.exec((await head).out)?.[1] ?? null;
+  const gpu: Gpu = {
     vendor: "nvidia",
     name: clean(name ?? "unknown"),
     count: lines.length,
@@ -121,12 +157,36 @@ export function readNvidia(run: Run): Gpu | null {
     driver: version(driver) ?? "unknown",
     runtime: version(cuda ?? undefined),
     sm: oneType ? smOf(cap) : null,
+    ...(oneType && oneName ? {} : { mixed: true }),
   };
+  const seen: { index: number; uuid: string; mib: number }[] = [];
+  for (const l of lines) {
+    const index = Number(l[3]);
+    const mib = Number(l[5]);
+    if (!Number.isInteger(index) || index < 0 || !l[4] || !Number.isFinite(mib)) return { gpu, gpus: null };
+    seen.push({ index, uuid: l[4], mib });
+  }
+  const a = await apps;
+  const used = new Set(a.ok ? rows(a.out).map((l) => l.split(",")[0]!.trim()) : []);
+  const gpus = seen.map((g) => {
+    const use: GpuUse = { index: g.index, memory_used_mib: Math.round(g.mib), busy: used.has(g.uuid) || g.mib > BUSY_MIB };
+    UUIDS.set(use, g.uuid);
+    return use;
+  });
+  return { gpu, gpus };
+}
+
+/** This machine's NVIDIA GPUs, as readNvidiaAll reads them. null when nvidia-smi gave nothing. */
+export async function readNvidia(run: Run): Promise<Gpu | null> {
+  return (await readNvidiaAll(run))?.gpu ?? null;
 }
 
 /** amd-smi when present, else rocm-smi; both read best-effort (their JSON shapes change between releases). */
-export function readAmd(run: Run): Gpu | null {
-  const q = run(["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--showdriverversion", "--json"], 20_000);
+export async function readAmd(run: Run): Promise<Gpu | null> {
+  const [q, rocm] = await Promise.all([
+    ask(run, ["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--showdriverversion", "--json"], 20_000),
+    ask(run, ["cat", "/opt/rocm/.info/version"], 5_000),
+  ]);
   if (!q.ok) return null;
   let j: Record<string, Record<string, string>>;
   try {
@@ -140,7 +200,6 @@ export function readAmd(run: Run): Gpu | null {
   const name = first["Card Series"] ?? first["Card series"] ?? first["Card SKU"] ?? "AMD GPU";
   const bytes = Number(first["VRAM Total Memory (B)"] ?? 0);
   const driver = j.system?.["Driver version"] ?? "unknown";
-  const rocm = run(["cat", "/opt/rocm/.info/version"], 5_000);
   return { vendor: "amd", name: clean(name), count: cards.length, memory_gb: Math.round(bytes / 1024 ** 3), driver: version(driver) ?? "unknown", runtime: rocm.ok ? version(rocm.out.trim()) : null };
 }
 
@@ -150,33 +209,21 @@ export const BUSY_MIB = 1024;
 const rows = (out: string) => out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
 /**
- * Which GPUs are in use, read with the vendor's own tool. A GPU's UUID and the process ids are read only to put a
- * process on its GPU, here in memory: neither reaches the report. null when nothing was read.
+ * This machine's GPUs and which of them are in use, read with the vendor's own tool and nothing else: what `check --gpu
+ * here` and the GPU guard of a kit start need. A GPU's UUID and the process ids are read to put a process on its GPU,
+ * and the UUID is kept beside its GpuUse for the kit's GPU guard (gpuUuid), in memory only: neither reaches the report.
+ * gpu null when no GPU was read, gpus null when their use was not.
  */
-export function readGpuUse(run: Run, vendor: Gpu["vendor"]): GpuUse[] | null {
-  return vendor === "nvidia" ? readNvidiaUse(run) : readAmdUse(run);
-}
-
-function readNvidiaUse(run: Run): GpuUse[] | null {
-  const q = run(["nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits"], 20_000);
-  if (!q.ok) return null;
-  const gpus: { index: number; uuid: string; mib: number }[] = [];
-  for (const line of rows(q.out)) {
-    const [i, uuid, mem] = line.split(",").map((s) => s.trim());
-    const index = Number(i);
-    const mib = Number(mem);
-    if (!Number.isInteger(index) || index < 0 || !uuid || !Number.isFinite(mib)) return null;
-    gpus.push({ index, uuid, mib });
-  }
-  if (gpus.length === 0) return null;
-  const apps = run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"], 20_000);
-  const used = new Set(apps.ok ? rows(apps.out).map((l) => l.split(",")[0]!.trim()) : []);
-  return gpus.map((g) => ({ index: g.index, memory_used_mib: Math.round(g.mib), busy: used.has(g.uuid) || g.mib > BUSY_MIB }));
+export async function readGpus(run: Run = runLocal): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null }> {
+  const nvidia = await readNvidiaAll(run);
+  if (nvidia) return nvidia;
+  const [gpu, gpus] = await Promise.all([readAmd(run), readAmdUse(run)]);
+  return { gpu, gpus: gpu ? gpus : null };
 }
 
 /** rocm-smi's VRAM in use per card: its process list does not say which GPU a process is on, so memory decides. */
-function readAmdUse(run: Run): GpuUse[] | null {
-  const q = run(["rocm-smi", "--showmeminfo", "vram", "--json"], 20_000);
+async function readAmdUse(run: Run): Promise<GpuUse[] | null> {
+  const q = await ask(run, ["rocm-smi", "--showmeminfo", "vram", "--json"], 20_000);
   if (!q.ok) return null;
   let j: Record<string, Record<string, string>>;
   try {
@@ -209,14 +256,14 @@ function lastVersion(out: string): string | null {
  * The engine on this machine: first its own command on PATH (`vllm --version`, `sglang --version`), which is what a
  * kit's serve.sh starts, then the python3 on PATH importing it. Either may be the one a kit runs, so both are read.
  */
-export function readEngineFrom(run: Run): { engine: NonNullable<Report["engine"]>; from: EngineFrom } | null {
+export async function readEngineFrom(run: Run): Promise<{ engine: NonNullable<Report["engine"]>; from: EngineFrom } | null> {
   for (const name of ["vllm", "sglang"] as const) {
-    const q = run([name, "--version"], 60_000);
+    const q = await ask(run, [name, "--version"], 60_000);
     const v = q.ok ? lastVersion(q.out) : null;
     if (v) return { engine: { name, version: v }, from: "command" };
   }
   for (const name of ["vllm", "sglang"] as const) {
-    const q = run(["python3", "-I", "-c", `import ${name},sys;sys.stdout.write(${name}.__version__)`], 60_000);
+    const q = await ask(run, ["python3", "-I", "-c", `import ${name},sys;sys.stdout.write(${name}.__version__)`], 60_000);
     const v = version(q.out.trim());
     if (q.ok && v) return { engine: { name, version: v }, from: "python" };
   }
@@ -226,23 +273,29 @@ export function readEngineFrom(run: Run): { engine: NonNullable<Report["engine"]
 /** systemd runs this machine (sd_booted): installed alone, as in most containers, it runs nothing. */
 export const systemdRunning = (): boolean => existsSync("/run/systemd/system");
 
-export function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning): Report {
+/**
+ * The whole report. Its reads stand alone (the GPUs, the engine, systemd, the disk), so they run at the same time: it
+ * takes as long as the slowest one, `vllm --version` on a GPU box, not their sum.
+ */
+export async function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning): Promise<Report> {
   const checks: Omit<Check, "result">[] = [];
   const linux = process.platform === "linux";
+  const [{ gpu, gpus }, found, sd, df] = await Promise.all([
+    readGpus(run),
+    readEngineFrom(run),
+    ask(run, ["systemctl", "--version"], 5_000),
+    ask(run, ["df", "-Pk", homedir()], 5_000),
+  ]);
   checks.push({ id: "os", state: linux ? "true" : "false", value: process.platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
-  const gpu = readNvidia(run) ?? readAmd(run);
-  const gpus = gpu ? readGpuUse(run, gpu.vendor) : null;
   const busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
   const use = !gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use.";
   checks.push(gpu ? { id: "gpu", state: "true", value: `${gpu.count} x ${gpu.name}`, why: `${gpu.memory_gb} GB each, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}` } : { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read (nvidia-smi and rocm-smi gave nothing)." });
-  const found = readEngineFrom(run);
   const engine = found?.engine ?? null;
   checks.push(
     found
       ? { id: "engine", state: "true", value: `${found.engine.name} ${found.engine.version}`, why: found.from === "command" ? `Read from \`${found.engine.name} --version\` on PATH, the command a kit's serve.sh runs.` : "Read from the python3 on PATH. Its own command is not on PATH." }
       : { id: "engine", state: "unknown", value: null, why: "Neither vllm nor sglang runs from PATH or imports with the python3 on PATH. A kit names the engine it needs." },
   );
-  const sd = run(["systemctl", "--version"], 5_000);
   const sdv = /systemd\s+([0-9]+)/.exec(sd.out)?.[1];
   const running = linux && booted();
   const notNeeded = "Not needed: serve runs without it. Run the line `rightnow kit serve <kit folder> --json` gives in the foreground, or under your own process manager (a container entrypoint, supervisord, tmux).";
@@ -251,11 +304,12 @@ export function doctor(run: Run = runLocal, booted: () => boolean = systemdRunni
       ? { id: "systemd", state: "true", value: sd.ok && sdv ? Number(sdv) : null, why: "systemd runs this machine. It can keep the line `rightnow kit serve <kit folder> --json` gives running as a service. Serve never needs it." }
       : { id: "systemd", state: "false", value: null, why: `systemd does not run this machine${sd.ok && sdv ? " (it is installed, as in most containers)" : ""}. ${notNeeded}` },
   );
-  const df = run(["df", "-Pk", homedir()], 5_000);
   const free = Number(df.out.split(/\r?\n/)[1]?.trim().split(/\s+/)[3] ?? NaN);
   checks.push(Number.isFinite(free) ? { id: "disk", state: free > 50 * 1024 * 1024 ? "true" : "false", value: Math.round(free / 1024 / 1024), why: "GB free in the home folder (a kit needs room for its files. The weights are yours and stay where they are)." } : { id: "disk", state: "unknown", value: null, why: "df gave nothing." });
   const root = typeof process.getuid === "function" && process.getuid() === 0;
   checks.push({ id: "user", state: "true", value: root ? "root" : "not root", why: root ? "Running as root: the kit's programs run as root too. That works (containers usually run so). A named user is safer where you have one." : "Not root." });
+  // Then rightnow itself: the skill a coding agent reads, and what Bun reads before rightnow starts. Only when either has something to say.
+  checks.push(...cliChecks());
   const graded = checks.map((c) => ({ ...c, result: gradeOf(c, gpus !== null, busy.length) }));
   return { os: process.platform, gpu, engine, checks: graded, gpus, free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null };
 }

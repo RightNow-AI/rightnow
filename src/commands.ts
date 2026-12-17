@@ -1,19 +1,19 @@
 import { DEPLOY_COMMAND } from "./kit/deploy.ts";
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { installCommand } from "./api/client.ts";
 import { bool, num, only, req, str, type Parsed } from "./core/args.ts";
 import { CliError, usage } from "./core/errors.ts";
-import { event, fmt, nextLine, table, type Io, type Next, type Result } from "./core/output.ts";
+import { event, fmt, table, type Io, type Result } from "./core/output.ts";
 import { VERSION } from "./core/version.ts";
 import { GUIDE, GUIDE_STEPS, GUIDE_URL, guideStep, START_PROMPT } from "./agent/text.ts";
 import { checkGuide, GUIDE_SHA256 } from "./agent/check.ts";
 import { doctor } from "./machine/doctor.ts";
 import { isModelId } from "./machine/hf.ts";
 import { doctorText, readyFor, readyText } from "./machine/ready.ts";
-import { importText } from "./trace/import.ts";
+import { importFile } from "./trace/import.ts";
 import { readWindow, synthesize } from "./trace/metrics.ts";
-import { pathArg, positional, readTraceFile, traceNext } from "./core/files.ts";
+import { freshOut, pathArg, positional, readTraceFile, regularFile, serializeTrace, traceNext, traceNextText, writeOutFile } from "./core/files.ts";
 import { REMOTE_COMMANDS, uploadSize, uploadSizeText } from "./remote.ts";
+import { TARGET_MS_MAX } from "./one-job.ts";
 import { RECORD_COMMAND } from "./trace/record.ts";
 import { BENCH_COMMAND } from "./bench/bench.ts";
 import { DETECT_COMMAND } from "./detect/detect.ts";
@@ -51,44 +51,25 @@ export interface Command {
   readOnly: boolean;
   /** MCP: a tool that installs, starts or stops something on the machine; the host must ask the person first. */
   changesMachine?: boolean;
-  /** MCP: a tool that asks RightNow for something on the person's behalf (an order), beyond reading what is theirs. */
+  /**
+   * MCP: a tool that reaches beyond this machine (openWorldHint): it asks RightNow for something on the person's behalf
+   * (an order), beyond reading what is theirs, or it reaches the address its call names (an engine anywhere).
+   */
   sendsOut?: boolean;
-  /** MCP: a tool that ends something on RightNow's side for good (an order withdrawn); the host must ask the person first. */
+  /**
+   * MCP: a tool whose act ends something on RightNow's side for good (a run withdrawn or stopped), so it stays marked
+   * destructive. Over MCP it never does it: only the person ends a run, and the tool answers end_needs_person with the run
+   * page, nothing sent (remote.ts endByPerson).
+   */
   ends?: boolean;
   /** Runs only from the person's own shell, and is never an MCP tool (it changes another program's settings). */
   shellOnly?: boolean;
+  /** Hands the words after `--` on to the engine as they are (kit serve, kit rollback). Every other command refuses them (main.ts). */
+  engineArgs?: true;
   run(p: Parsed, io: Io): Promise<Result>;
 }
 
 const MAX_INPUT = 2 * 1024 * 1024 * 1024;
-
-/** Written next to its final name, then renamed: a reader never sees half a file. Refuses to overwrite unless asked. */
-function writeOut(path: string, body: string, force: boolean): string {
-  const full = resolve(path);
-  if (existsSync(full) && !force) throw new CliError("exists", `${basename(full)} already exists.`, "refused", "Pass --force to replace it.");
-  const tmp = join(dirname(full), `.${basename(full)}.${process.pid}.tmp`);
-  writeFileSync(tmp, body, { mode: 0o644 });
-  renameSync(tmp, full);
-  return full;
-}
-
-function serialize(t: Trace): string {
-  // One row a line keeps a large trace readable with head and diff.
-  const head = { ...t, rows: undefined };
-  const lines = t.rows.map((r) => "    " + JSON.stringify(r));
-  const top = JSON.stringify(head, null, 2).replace(/\n}$/, "");
-  return `${top},\n  "rows": [\n${lines.join(",\n")}\n  ]\n}\n`;
-}
-
-/**
- * What to run after a trace is written, in a person's words. A trace that will not fit one upload names no upload
- * step: that upload is refused for certain, and the way on is the shorter import its size text names.
- */
-function traceNextText(where: string, fits = true): { next: Next[]; text: string } {
-  const next = traceNext(where);
-  if (!fits) return { next: [next[0]!], text: `\n\nCheck what it holds: ${nextLine(next[0]!)}` };
-  return { next, text: `\n\nCheck what would be sent: ${nextLine(next[0]!)}\nThen send it to a run that has not started: ${nextLine(next[1]!)}` };
-}
 
 function traceText(t: Trace, where: string | null): string {
   const s = summarize(t);
@@ -114,12 +95,13 @@ export const COMMANDS: Command[] = [
     readOnly: true,
     async run(p) {
       only(p, []);
-      return { command: "version", data: { version: VERSION }, text: `rightnow ${VERSION}` };
+      // A person also reads how to update rightnow itself. The bare --version stays one line (main.ts): installers read it.
+      return { command: "version", data: { version: VERSION }, text: `rightnow ${VERSION}\nTo update: ${installCommand()}` };
     },
   },
   {
     words: ["doctor"],
-    summary: "Read this machine: GPU, driver, which GPUs are in use (free_gpus), engine, systemd, disk, user. Sends nothing. Each check in data.checks reads pass, warn or fail in result: fail stops a kit on this machine, warn is worth a look. With --for <org/name>, it also says whether this machine is ready for that model: data.for.verdict is ready or fix_first, and data.for.fix_first names the one thing to fix first.",
+    summary: "Read this machine: GPU, driver, which GPUs are in use (free_gpus), engine, systemd, disk, user. Sends nothing. Each check in data.checks reads pass, warn or fail in result: fail stops a kit on this machine, warn is worth a look. Two more checks come only when they have something to say: agent_skill, the RightNow skill in Claude Code's folder (a warn when an older rightnow wrote it), and bun_env, the variables Bun reads before rightnow starts (named, never their value). With --for <org/name>, it also says whether this machine is ready for that model: data.for.verdict is ready or fix_first, and data.for.fix_first names the one thing to fix first.",
     params: [
       {
         name: "for",
@@ -133,7 +115,7 @@ export const COMMANDS: Command[] = [
       const model = str(p, "for");
       // The id names a folder in the cache, so it is checked strictly first, and never echoed when it is refused.
       if (model !== undefined && !isModelId(model)) throw usage("--for takes a Hugging Face model id like org/name.", "Give it as the model page names it, for example: rightnow doctor --for Qwen/Qwen3-8B");
-      const r = doctor();
+      const r = await doctor();
       const head = doctorText(r);
       if (model === undefined) return { command: "doctor", data: r, text: head };
       const ready = readyFor(model, r);
@@ -190,24 +172,25 @@ export const COMMANDS: Command[] = [
     ],
     booleans: ["force"],
     readOnly: false,
-    async run(p) {
+    async run(p, io) {
       only(p, ["out", "format", "counts", "engine", "force"]);
-      const file = resolve(pathArg(positional(p, 2, "log file")));
-      if (!existsSync(file)) throw new CliError("not_found", "That log file does not exist.", "not_found");
-      if (statSync(file).size > MAX_INPUT) throw new CliError("input_too_big", "The log file is larger than 2 GB. Split it by time first.", "refused");
+      const { full: file, size } = regularFile(positional(p, 2, "log file"), "log file");
+      if (size > MAX_INPUT) throw new CliError("input_too_big", "The log file is larger than 2 GB. Split it by time first.", "refused");
+      // Never opened: a pipe stats as a file of 0 bytes too.
+      if (size === 0) throw new CliError("trace_empty", "The log file is empty.", "refused", "Name the log that holds the requests, one a line (see `rightnow trace import --help`).");
       const format = (str(p, "format") ?? (file.toLowerCase().endsWith(".csv") ? "csv" : "jsonl")) as "jsonl" | "csv";
       if (format !== "jsonl" && format !== "csv") throw usage("--format must be jsonl or csv.");
       const counts = (str(p, "counts") ?? "engine") as "engine" | "estimated";
       if (counts !== "engine" && counts !== "estimated") throw usage("--counts must be engine or estimated.");
       const engine = (str(p, "engine") ?? "unknown") as Trace["engine"];
       if (!["vllm", "sglang", "other", "unknown"].includes(engine)) throw usage("--engine must be vllm, sglang, other or unknown.");
-      const out = pathArg(req(p, "out", "where to write the trace"));
-      const { trace, skipped } = importText(readFileSync(file, "utf8"), { format, counts, engine });
-      const where = writeOut(out, serialize(trace), bool(p, "force"));
+      const out = freshOut(pathArg(req(p, "out", "where to write the trace")), bool(p, "force"));
+      const { trace, skipped } = await importFile(file, { format, counts, engine }, io.signal);
+      const where = writeOutFile(out, serializeTrace(trace), { force: bool(p, "force") });
       // Said up front, never refused: a shorter window of the same log makes a trace that fits.
       const upload = uploadSize(trace);
       const after = traceNextText(where, !upload.too_big);
-      const text = traceText(trace, where) + (skipped > 0 ? `\n  ${fmt(skipped)} lines had no time or token counts and were left out.` : "") + uploadSizeText(upload) + after.text;
+      const text = traceText(trace, where) + (skipped > 0 ? `\n  ${fmt(skipped)} lines had no time or token counts and were left out.` : "") + uploadSizeText(upload, trace.source) + after.text;
       return { command: "trace import", data: { file: where, skipped, summary: summarize(trace), upload }, text, next: after.next };
     },
   },
@@ -222,11 +205,13 @@ export const COMMANDS: Command[] = [
     ],
     booleans: ["force"],
     readOnly: false,
+    // It reads the metrics page its call names, beyond this machine (an MCP host reads it as openWorldHint).
+    sendsOut: true,
     async run(p, io) {
       only(p, ["url", "seconds", "out", "force"]);
       const seconds = num(p, "seconds", 30, 86_400) ?? 600;
       const out = pathArg(req(p, "out", "where to write the trace"));
-      if (existsSync(resolve(out)) && !bool(p, "force")) throw new CliError("exists", `${basename(out)} already exists.`, "refused", "Pass --force to replace it.");
+      const full = freshOut(out, bool(p, "force"));
       const url = req(p, "url", "the engine's metrics page");
       // Once the first read answered: under --json (and over MCP) one event says the watch runs, so an agent does not
       // take the quiet minutes for a hang.
@@ -235,7 +220,8 @@ export const COMMANDS: Command[] = [
         if (!io.json) io.err(`Watching the engine's metrics for ${s} s (nothing is changed or sent)...`);
       }, io.signal);
       const trace = synthesize(w);
-      const where = writeOut(out, serialize(trace), bool(p, "force"));
+      // A watch that took its whole window is never lost to a file made at --out meanwhile: it is kept beside it.
+      const where = writeOutFile(full, serializeTrace(trace), { force: bool(p, "force"), keep: { noun: "trace", next: traceNext } });
       const after = traceNextText(where);
       return { command: "trace metrics", data: { file: where, summary: summarize(trace) }, text: traceText(trace, where) + "\n  Arrivals are drawn to match the measured rate (the trace says synthetic)." + after.text, next: after.next };
     },
@@ -250,7 +236,7 @@ export const COMMANDS: Command[] = [
       only(p, []);
       const t = readTraceFile(positional(p, 2, "trace file"));
       const upload = uploadSize(t);
-      return { command: "trace check", data: { valid: true, summary: summarize(t), upload }, text: "The trace meets the contract.\n" + traceText(t, null) + uploadSizeText(upload) };
+      return { command: "trace check", data: { valid: true, summary: summarize(t), upload }, text: "The trace meets the contract.\n" + traceText(t, null) + uploadSizeText(upload, t.source) };
     },
   },
   {
@@ -314,8 +300,8 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   catalog: "rightnow catalog --json",
   check: "rightnow check Qwen/Qwen3-8B --gpu b200 --count 1 --json",
   optimize: "rightnow optimize Qwen/Qwen3-8B --gpu b200 --count 1 --json",
-  withdraw: "rightnow withdraw <run id> --json",
-  stop: "rightnow stop <run id> --json",
+  withdraw: "rightnow withdraw <run id>",
+  stop: "rightnow stop <run id>",
   runs: "rightnow runs --json",
   run: "rightnow run <run id> --wait --until done --json",
   logs: "rightnow logs <run id> --follow --json",
@@ -327,6 +313,7 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   deploy: "rightnow deploy <run id> --json",
   "kit verify": "rightnow kit verify /srv/kits/kit-<kit id> --model <model folder> --json",
   "kit rollback": "rightnow kit rollback /srv/kits/kit-<kit id> --model <model folder>",
+  "kit manifest": "rightnow kit manifest /srv/kits/kit-<id> --image <image@sha256> > kit.yaml",
   update: "rightnow update /srv/kits/kit-<kit id> --model <model folder> --check",
   "setup agent": "rightnow setup agent",
 };
@@ -342,7 +329,8 @@ export function exampleOf(cmd: Command): string | null {
 export function withUsage(e: CliError, cmd: Command): CliError {
   if (e.code !== "usage" || e.hint) return e;
   const words = `rightnow ${cmd.words.join(" ")}`;
-  const example = exampleOf(cmd);
+  // A command that ends a run (stop, withdraw) shows no line to run: only the person ends a run.
+  const example = cmd.ends === true ? null : exampleOf(cmd);
   const hint = `${example ? `Like this: ${example}. ` : ""}All its flags: ${words} --help.`;
   return new CliError(e.code, e.message, e.exit, hint, { next: e.next, data: e.data, human: e.human });
 }
@@ -364,7 +352,7 @@ export function helpEntry(c: Command) {
 
 export const MCP_SUMMARY = "Serve these commands as tools to a coding agent over MCP (stdio).";
 /** `rightnow mcp --config`, in help and the catalog. */
-export const MCP_CONFIG = "Print the MCP entry for an agent's host, with this binary's full path, then exit. Starts no server.";
+export const MCP_CONFIG = "Print the MCP entry for an agent's host, then exit. Starts no server. It names this binary by its full path, or from npm the rightnow command (on Windows through cmd).";
 
 /**
  * `rightnow --help`: Usage and one indented line, named groups with one short line each, and a family of commands (kit,
@@ -375,17 +363,17 @@ export const MCP_CONFIG = "Print the MCP entry for an agent's host, with this bi
  */
 export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [string, string])[] }[] = [
   { title: "Commands", items: [
+    ["check", "Check a model: At most, and any reason it cannot start."],
     ["optimize", "Ask RightNow to optimize a Hugging Face model."],
-    ["check", "Estimate an order, without asking for it."],
-    ["catalog", "List the GPUs, counts and models RightNow takes today."],
+    ["catalog", "The GPU types and counts a run can be asked on."],
     ["deploy", "Take a paid kit to ready to serve on this machine."],
   ] },
   { title: "Runs", items: [
     ["runs", "List your runs."],
     ["run", "Show one run: its state, result and page. --watch follows it."],
     ["logs", "Show what a run is doing. --follow streams it."],
-    ["withdraw", "Withdraw an order that has not started."],
-    ["stop", "Stop a run that is running now."],
+    ["withdraw", "Withdraw a run that has not started."],
+    ["stop", "Print the run page, where a run is stopped."],
   ] },
   { title: "Kits", items: [
     ["kit", "Pull, check, warm, verify, serve or roll back a kit."],
@@ -398,7 +386,7 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
     ["trace", "Make, check and send a trace of your traffic."],
   ] },
   { title: "Onboarding", items: [
-    ["setup", "Connect your coding agents and sign in, in one step."],
+    ["setup", "Put the RightNow skill in Claude Code and sign in."],
   ] },
   { title: "Configuration", items: [
     ["login", "Sign in through your browser."],
@@ -424,6 +412,8 @@ interface PersonHelp {
   flags?: Readonly<Record<string, readonly [string, string]>>;
   /** What a person types, when it is not the agent's example without --json. */
   example?: string;
+  /** The Usage line, when the one built from the params leaves out a flag a person must give (check's --count). */
+  usage?: string;
 }
 
 const WORKSPACE_FLAG = ["SLUG", "The workspace this must run in, by its slug."] as const;
@@ -432,13 +422,15 @@ const MODEL_DIR_FLAG = ["DIR", "The model's folder (else the MODEL environment v
 // The flag skips the check that keeps a kit off GPUs that serve, so its one caveat stays, word for word.
 const UNREAD_GPUS_FLAG = ["", "Start even when this machine's GPU use could not be read.\nPass it only when no engine serves on these GPUs."] as const;
 const ORDER_FLAGS = {
-  gpu: ["KIND", "GPU type, such as b200. Up to four, comma separated."],
+  gpu: ["KIND", "GPU type, such as b200, or here for this machine's.\nUp to four, comma separated."],
   count: ["N", "How many GPUs of that type.\nNeeded unless each --gpu entry has its own,\nsuch as --gpu b200:1,h200:2."],
-  "target-ms": ["MS", "The target, with --at-load: the ms a token a user should see (0.1 to 10000).\nAn input and a stop rule, never a promise."],
+  "target-ms": ["MS", `The target, with --at-load: the ms a token a user should see (0.1 to ${TARGET_MS_MAX}).\nAn input and a stop rule, never a promise.`],
   "at-load": ["N", "With --target-ms: requests at once (1 to 256)."],
   "yours-today": ["FILE", "A file rightnow bench wrote, sent as Yours today.\nNever called stock and never used for a price."],
   "today-gpu": ["KIND:N", "The GPUs of --yours-today (default: first --gpu)."],
-  preference: ["WORD", "speed_per_user, throughput, first_token or cost."],
+  "today-engine": ["NAME", "The engine of --yours-today, as rightnow detect reads it."],
+  "today-engine-version": ["V", "That engine's version, as rightnow detect reads it."],
+  preference: ["WORD", "one that rightnow catalog lists, such as speed_per_user."],
   engine: ["NAME", "The kit's engine, such as vllm. Else RightNow picks."],
   "engine-version": ["VERSION", "That engine's version, only with --engine."],
   workspace: WORKSPACE_FLAG,
@@ -493,7 +485,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   },
   "trace record": {
     line: "Record a trace by passing requests through for a while.",
-    more: "Numbers only, never any text.",
+    more: "Numbers and a few fixed words (timings, token counts, the kind of serving engine), never a prompt or an output.",
     example: "rightnow trace record --upstream http://127.0.0.1:8000 --out trace.json",
     flags: {
       upstream: ["URL", "The engine to record, such as http://127.0.0.1:8000."],
@@ -512,13 +504,13 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     flags: { run: ["RUN_ID", "The run to send it to."], "dry-run": ["", "Print what would be sent, and send nothing."] },
   },
   login: {
-    more: "A page opens in the browser, and the workspace owner presses Allow.",
+    more: "A page opens in the browser, and the workspace owner presses Authorize.",
     flags: {
-      wait: ["SECONDS", "Seconds to wait for the approval, 0 to 900 (default 600).\nA browser sign-in waits at least 60 s."],
-      label: ["NAME", "A name for this machine on the approval page."],
+      wait: ["SECONDS", "How long to wait for the owner to press Authorize,\n0 to 900 (default 600).\nA browser sign-in waits at least 60 s."],
+      label: ["NAME", "A name for this machine on the Authorize page."],
       new: ["", "Start a new sign-in even when signed in."],
-      request: ["", "Also lets this machine ask for one order within 24 hours.\nThe owner approves it like any other, and it never pays."],
-      device: ["", "Show a code to approve instead of the browser (SSH)."],
+      request: ["", "Also lets this machine ask for one run within 24 hours.\nThe owner authorizes it like any other, and it never pays."],
+      device: ["", "Show a code to authorize instead of the browser (SSH)."],
       "no-browser": ["", "Show the sign-in link instead of opening it."],
       workspace: ["SLUG", "The workspace this sign-in must be in."],
     },
@@ -526,14 +518,15 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   logout: {},
   whoami: {},
   optimize: {
-    more: "It only asks: nothing is paid and nothing starts.\nRightNow quotes it, the workspace owner checks the quote and pays on the run's page, and the run starts after that.",
+    more: "It only asks: nothing is paid and nothing starts.\nThe workspace owner pays or presses Start on the run's page, and the run starts then.",
     arg: "MODEL",
     flags: ORDER_FLAGS,
+    usage: "Usage: rightnow optimize [OPTIONS] MODEL --gpu KIND --count N",
   },
-  check: { more: "Nothing is asked or stored. The order's own quote is what the owner pays.", arg: "MODEL", flags: ORDER_FLAGS },
+  check: { more: "It shows how the model fits each GPU type, any reason RightNow names,\nand At most. Nothing is stored.", arg: "MODEL", flags: ORDER_FLAGS, usage: "Usage: rightnow check [OPTIONS] MODEL --gpu KIND --count N" },
   catalog: {},
-  withdraw: { more: "It ends the order, so no run starts on it, and it cannot be undone.", arg: "RUN_ID", flags: { workspace: WORKSPACE_FLAG } },
-  stop: { more: "It stops the run before its end, and it cannot be undone.", arg: "RUN_ID", flags: { workspace: WORKSPACE_FLAG } },
+  withdraw: { more: "It ends the run before it starts, and it cannot be undone.", arg: "RUN_ID", flags: { workspace: WORKSPACE_FLAG } },
+  stop: { more: "A run is stopped on its run page only. This sends nothing.", arg: "RUN_ID", flags: { workspace: WORKSPACE_FLAG } },
   runs: {},
   run: {
     line: "Show one run: its state, result, kit and page.",
@@ -543,6 +536,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       wait: ["", "Wait until the run moves, then print it."],
       until: ["done", "With --wait: wait until the run is done."],
       timeout: ["SECONDS", "How long --wait waits (600, or 21600 with --until)."],
+      open: ["", "Open the run's page in this computer's browser."],
     },
     example: "rightnow run <run id> --watch",
   },
@@ -583,22 +577,36 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   },
   "kit serve": { line: "Run the engine with the kit, in the foreground.", more: "Ctrl-C stops it.", arg: "KIT_DIR [-- ENGINE_ARGS]...", flags: KIT_RUN_FLAGS },
   "kit rollback": { line: "Run the engine as before the kit, in the foreground.", more: "Ctrl-C stops it.", arg: "KIT_DIR [-- ENGINE_ARGS]...", flags: KIT_RUN_FLAGS },
+  "kit manifest": {
+    line: "Print a Kubernetes Deployment and Service for the kit.",
+    more: "Prints only. A pod is ready only while the kit is on. Not walked on a GPU yet.",
+    arg: "KIT_DIR",
+    flags: {
+      image: ["REF", "The engine image by digest: registry/repo@sha256:<64 hex>."],
+      name: ["NAME", "The Deployment's and Service's name."],
+      namespace: ["NS", "The namespace (default: kubectl's current one)."],
+      replicas: ["N", "How many pods, 1 to 64 (default 1)."],
+      "kit-claim": ["CLAIM", "The volume claim with the kit folder (default rightnow-kit)."],
+      "model-claim": ["CLAIM", "The volume claim with the weights (default rightnow-model)."],
+    },
+  },
   deploy: {
-    more: "Run it again until it is ready. It never stops a server.",
+    more: "Run it again until it is ready. When its verify ends, it sends the numbers to your run. It never stops a server.",
     arg: "RUN_ID",
     flags: {
       dir: ["DIR", "Where the kit lives (default ~/rightnow/<run id>)."],
       model: ["DIR", "The model's folder (default: the one kit check finds)."],
       gpu: ["KIND", "The GPU type to deploy for (default: the run's best fit)."],
-      on: ["here|rightnow", "here (default) or rightnow (RightNow GPUs, not open yet)."],
-      start: ["", "Start the verified kit beside your running server."],
+      on: ["here|rightnow", "here (default) or rightnow (RightNow GPUs, coming soon)."],
+      start: ["", "Start the verified kit, as deploy's ready lines say."],
       yes: ["", "Goes with --start: you said yes to starting the kit."],
       port: ["PORT", "With --start: the port to start the kit on."],
       stop: ["", "Stop the kit deploy started here, and no other process."],
     },
   },
   update: {
-    more: "Run it on a GPU that is not serving, or pass --no-verify.",
+    // The install line stays whole on a line of its own, so a person copies it as it is.
+    more: `Run it on a GPU that is not serving, or pass --no-verify.\nTo update rightnow itself, run:\n${installCommand()}`,
     arg: "KIT_DIR",
     flags: {
       model: MODEL_DIR_FLAG,
@@ -667,10 +675,24 @@ export function helpText(): string {
     "Usage: rightnow [OPTIONS] COMMAND [ARGS]...",
     "",
     "  RightNow optimizes your model's kernels. Serve the kit on your own GPUs.",
+    // The sign-in that may order, asked for once, up front (rule 5): the check needs none, the run after it does.
+    "  Start: rightnow login --request",
+    "  Then:  rightnow check ORG/NAME --gpu KIND --count N",
+    "         How it fits, At most, and any reason it cannot start.",
+    "         rightnow catalog lists each KIND and N.",
+    "         On the GPU machine, --gpu here reads its KIND and N.",
     ...HELP_GROUPS.flatMap((g) => ["", `${g.title}:`, ...g.items.map(([name, short]) => `  ${name.padEnd(width)}  ${short}`)]),
     "",
     "Options:",
-    ...keyRows([JSON_ROW, ["--version", "Print the version and exit."], HELP_ROW]),
+    ...keyRows([JSON_ROW, ["--human", "Text for a person, even in a coding agent's shell."], ["--version", "Print the version and exit."], HELP_ROW]),
+    "",
+    "Environment:",
+    ...keyRows([
+      ["NO_COLOR=1", "No colour."],
+      ["RIGHTNOW_NO_BROWSER=1", "Show the sign-in link instead of opening a browser."],
+      // One sign-in per folder: a folder of its own for each workspace keeps a sign-in in each.
+      ["RIGHTNOW_CONFIG_DIR=PATH", "The sign-in's folder (full path), one per workspace."],
+    ]),
   ].join("\n");
 }
 
@@ -717,7 +739,7 @@ export function commandHelp(cmd: HelpSubject): string {
   const width = Math.max(...rows.map(([k]) => k.length));
   const example = person.example ?? EXAMPLES[cmd.words.join(" ")]?.replace(/ --json$/, "");
   return [
-    ["Usage: rightnow", ...cmd.words, "[OPTIONS]", ...(pos ? [person.arg ?? pos.name.toUpperCase()] : []), ...flags.filter((f) => f.required).map(key)].join(" "),
+    person.usage ?? ["Usage: rightnow", ...cmd.words, "[OPTIONS]", ...(pos ? [person.arg ?? pos.name.toUpperCase()] : []), ...flags.filter((f) => f.required).map(key)].join(" "),
     "",
     ...wrap([personLine(cmd), ...(person.more ? [person.more] : [])].join("\n"), 78).map((l) => `  ${l}`),
     "",

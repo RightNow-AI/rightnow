@@ -277,6 +277,46 @@ describe("the loopback listener", () => {
     expect(open).toBe("closed");
   });
 
+  test("an Allow whose exchange started before the page expired finishes: the sign-in is saved and the browser lands on done", async () => {
+    // RightNow as the fake answers it, but the pushed request lives 6 s and the code's exchange answers 3 s late.
+    const slow = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        const body = req.method === "GET" ? undefined : await req.text();
+        const res = await fetch(api.url + u.pathname + u.search, { method: req.method, headers: { "content-type": "application/json" }, body });
+        const text = await res.text();
+        if (u.pathname === "/par" && res.status === 201) return Response.json({ ...(JSON.parse(text) as Record<string, unknown>), expires_in: 6 }, { status: 201 });
+        if (u.pathname === "/token") await Bun.sleep(3_000);
+        return new Response(text, { status: res.status, headers: { "content-type": "application/json" } });
+      },
+    });
+    try {
+      const config = join(dir, "config-late-allow");
+      const env = { ...BROWSER_ENV(config), RIGHTNOW_API_URL: `http://127.0.0.1:${slow.port}` };
+      const bw = await startBrowser(`http://127.0.0.1:${slow.port}`, env, "optimizations", "testbox", Date.now());
+      const exchanges = api.tokenExchanges;
+      const waiting = bw.wait().then((c) => ({ ok: true as const, c }), (e: unknown) => ({ ok: false as const, e }));
+      // The Allow comes 1.5 s before the page's end, so its exchange is still under way when the page ends.
+      await Bun.sleep(Math.max(0, Date.parse(bw.expires_utc) - Date.now() - 1_500));
+      api.authorizeHandle = bw.link.slice(bw.link.indexOf("#") + 1);
+      const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+      api.authorizeHandle = null;
+      // The browser's callback: the exchange is still under way when the page ends.
+      const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
+      expect(res.status).toBe(303);
+      expect(res.headers.get("location")).toBe("/done");
+      const got = await waiting;
+      expect(got.ok).toBe(true);
+      expect(api.tokenExchanges).toBe(exchanges + 1);
+      const saved = JSON.parse(readFileSync(join(config, "credentials.json"), "utf8"));
+      expect(got.ok && saved.access_token).toBe(got.ok ? got.c.access_token : "");
+    } finally {
+      slow.stop(true);
+    }
+  }, 20_000);
+
   test("the browser that follows the 303 lands on the done page while the wait is already running, as in login", async () => {
     const env = BROWSER_ENV(join(dir, "config-follow"));
     const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
@@ -525,7 +565,7 @@ describe("the whole flow, through the binary", () => {
     const person = await cli({}, config, "login", "--wait", "0");
     expect(person.code).toBe(0);
     expect(person.out.trimEnd().split("\n")).toEqual([
-      `${marks().wait} Press Allow in your browser to sign in this terminal`,
+      `${marks().wait} Press Authorize in your browser to sign in this terminal`,
       `  Link    ${rec.link}`,
       "  Where   this computer, in the browser where you use RightNow",
       "  Who     the workspace owner",
@@ -584,7 +624,7 @@ describe("the whole flow, through the binary", () => {
     const r = await cli({}, config, "login", "--wait", "1");
     expect(r.code).toBe(0);
     const m = marks();
-    expect(r.out.trimEnd().split("\n")).toEqual([`${m.going} Allow not pressed yet: the next login picks up the same page`, "Then run: rightnow login --wait 90"]);
+    expect(r.out.trimEnd().split("\n")).toEqual([`${m.going} Authorize not pressed yet: the next login picks up the same page`, "Then run: rightnow login --wait 90"]);
     expect(r.out).not.toContain("Not allowed");
     // The page's block went to stderr first, with the wait as its last line.
     expect(r.err.trimEnd().split("\n")).toEqual(browserLines(link, 1));
@@ -681,15 +721,15 @@ describe("the whole flow, through the binary", () => {
     const link = `${AUTHORIZE_ORIGIN}/cli/authorize#${"a".repeat(43)}`;
     const m = marks();
     expect(browserLines(link, 600)).toEqual([
-      `${m.wait} Press Allow in your browser to sign in this terminal`,
+      `${m.wait} Press Authorize in your browser to sign in this terminal`,
       `  Link    ${link}`,
       "  Where   this computer, in the browser where you use RightNow",
       "  Who     the workspace owner",
       "  Else    Ctrl-C, then rightnow login --device",
-      `${m.going} Waiting up to 600 s for the Allow...`,
+      `${m.going} Waiting up to 600 s for the owner to press Authorize...`,
     ]);
     // --no-browser: nothing opened, so the step starts with opening the link.
-    expect(browserLines(link, 600, false)[0]).toBe(`${m.wait} Open the link and press Allow to sign in this terminal`);
+    expect(browserLines(link, 600, false)[0]).toBe(`${m.wait} Open the link and press Authorize to sign in this terminal`);
     // Nothing waits: no wait line at all.
     expect(browserLines(link, 0).at(-1)).toBe("  Else    Ctrl-C, then rightnow login --device");
   });

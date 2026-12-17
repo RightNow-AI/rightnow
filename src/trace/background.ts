@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { Command } from "../commands.ts";
 import type { Parsed } from "../core/args.ts";
 import { CliError } from "../core/errors.ts";
-import { pathArg } from "../core/files.ts";
+import { pathArg, sameFileKey } from "../core/files.ts";
 import { MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io, type Next, type Result } from "../core/output.ts";
 
 /**
@@ -31,6 +31,8 @@ interface Job {
   /** The address the person's client is pointed at (trace record), from the command's own event. */
   listen: string | null;
   out: string;
+  /** out as one key however it is spelled (files.ts sameFileKey): the key of JOBS. */
+  at: string;
   stop: AbortController;
   done: Promise<void>;
   end: { result: Result } | { error: unknown } | null;
@@ -65,7 +67,7 @@ function nap(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 function settle(job: Job): Result {
-  JOBS.delete(job.out);
+  JOBS.delete(job.at);
   const end = job.end!;
   if ("error" in end) throw end.error;
   return end.result;
@@ -101,10 +103,12 @@ export async function windowCall(command: Command, parsed: Parsed, args: Record<
   const out = typeof args.out === "string" && args.out !== "" ? resolve(pathArg(args.out)) : null;
   if (out === null) return command.run(parsed, io);
   const key = callKey(parsed);
-  const known = JOBS.get(out);
+  // One window a file: the same file spelled another way (its case on Windows, a link to its folder) is the same file.
+  const at = sameFileKey(out);
+  const known = JOBS.get(at);
   if (known && known.key !== key) {
     if (known.end === null) throw new CliError("call_running", "A trace window into that file still runs in this server.", "refused", "Call it again with the arguments it started with to read it, or give another out.");
-    JOBS.delete(out); // an ended window nobody read: its file is written, and this call is another one
+    JOBS.delete(at); // an ended window nobody read: its file is written, and this call is another one
   } else if (known) {
     // The same call again: wait at most one call's wait for the window to end.
     known.attached = io.onEvent ?? null;
@@ -116,7 +120,7 @@ export async function windowCall(command: Command, parsed: Parsed, args: Record<
 
   let begun!: (e: AgentEvent) => void;
   const running = new Promise<AgentEvent>((r) => (begun = r));
-  const job: Job = { key, state, started_ms: Date.now(), seconds: 0, listen: null, out, stop: new AbortController(), done: Promise.resolve(), end: null, attached: io.onEvent ?? null, next: sameCall(command, args) };
+  const job: Job = { key, state, started_ms: Date.now(), seconds: 0, listen: null, out, at, stop: new AbortController(), done: Promise.resolve(), end: null, attached: io.onEvent ?? null, next: sameCall(command, args) };
   const onEvent = (e: AgentEvent): void => {
     if (e.event === state) begun(e);
     job.attached?.(e);
@@ -127,7 +131,7 @@ export async function windowCall(command: Command, parsed: Parsed, args: Record<
     (result) => void (job.end = { result }),
     (error) => void (job.end = { error }),
   );
-  JOBS.set(out, job);
+  JOBS.set(at, job);
   // While this call runs, a stop of it stops the window, as a stop of the shell's command does.
   const stopWith = (): void => job.stop.abort();
   if (io.signal?.aborted) stopWith();

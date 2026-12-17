@@ -1,9 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { END_SESSION_URL } from "../core/codes.ts";
 import { CliError, localWriteReason } from "../core/errors.ts";
+import { heldAnswer, whileHeld } from "../core/held.ts";
+import { ownerSid, processStarted } from "./winsec.ts";
 
 /**
  * Where the CLI keeps its sign-in (the security rules):
@@ -40,6 +44,16 @@ export interface DevicePending {
    * browser back: the browser's own record replaces it, and it is shown again only when the browser cannot start.
    */
   why?: "device_flag" | "no_browser" | "fallback";
+  /**
+   * The workspace this code's sign-in must land in, by its slug (login --workspace); none: any. A later login waits on
+   * this code only when it names the same one, else it starts its own.
+   */
+  workspace?: string;
+  /**
+   * A poll of this code sent here lost its answer, and its repeat got none either (2.6.16): RightNow may have redeemed
+   * the code with it. A later wait that reads the code as used starts a new code at once, never a refusal.
+   */
+  lost?: true;
 }
 
 /** A sign-in waiting in the browser (RFC 8252 loopback with PKCE): the page's link, never the verifier. */
@@ -53,8 +67,17 @@ export interface BrowserPending {
   pid: number;
   started_utc: string;
   expires_utc: string;
-  /** A keeper's last word after the wait: what ended it. Cleared once the sign-in finishes or the record is stale. */
-  outcome?: "access_denied" | "expired" | "failed";
+  /**
+   * A keeper's last word after the wait: what ended it. Cleared once the sign-in finishes or the record is stale.
+   * other_workspace and workspace_unverified: the Allow came from another workspace than --workspace names, or RightNow
+   * did not say which one, so that sign-in was ended and never saved.
+   */
+  outcome?: "access_denied" | "expired" | "failed" | "other_workspace" | "workspace_unverified";
+  /**
+   * The workspace the keeper's pair must be in, by its slug (login --workspace); none: any. A later login watches this
+   * page only when it names the same one, else it starts a keeper of its own.
+   */
+  workspace?: string;
 }
 
 export type Pending = DevicePending | BrowserPending;
@@ -69,6 +92,15 @@ export interface Vault {
 }
 
 const SERVICE = "rightnow-cli";
+
+/**
+ * Each saved sign-in has a keychain entry of its own (O4): named by the API address and an id its file keeps
+ * (`keychain_id`), so two config folders of one OS user (RIGHTNOW_CONFIG_DIR, XDG_CONFIG_HOME) never share an entry.
+ * The id is random and kept in the file, not taken from the folder's path, so a record that moves (the Windows move
+ * below) still finds its entry.
+ */
+const ENTRY_ID = /^[0-9a-f]{16}$/;
+const entryName = (api: string, id: string): string => `${api}#${id}`;
 
 export function osVault(env: Env): Vault | null {
   if (env.RIGHTNOW_KEYCHAIN === "off" || typeof Bun === "undefined" || !Bun.secrets) return null;
@@ -123,6 +155,74 @@ function privateFolderHint(): string {
 /** A sign-in not saved because its folder will not do (not this user's, or not private): local_write not_writable. */
 const notSaved = (message: string): CliError => new CliError("local_write", message, "machine", privateFolderHint(), { data: { reason: "not_writable" } });
 
+/**
+ * A strict hold whose lock file this machine refused: local_write, never a hold without the lock. `dir`, when given, is
+ * the sign-in's folder that refused it, named in the hint so the person knows which folder to fix.
+ */
+function lockRefused(e: unknown, dir?: string): CliError {
+  const code = (e as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOSPC" || code === "EDQUOT") return new CliError("local_write", "The disk is full, so the sign-in could not be changed.", "machine", "Free disk space, then run the same command again.", { data: { reason: "disk_full" } });
+  if (dir === undefined) return notSaved("This user cannot write to the sign-in's folder, so the sign-in was not changed.");
+  return new CliError("local_write", "This user cannot make files in the sign-in's folder, so the sign-in was not changed.", "machine",
+    `Nothing was sent or deleted. Let this user make files in ${dir} again. Or: ${privateFolderHint()}`, { data: { reason: "not_writable" } });
+}
+
+/** The longest a read of a sign-in record waits while another program holds it open (Windows), before it says so. */
+const READ_HELD_MS = 3_000;
+/**
+ * The longest a save or a removal of a sign-in record waits while another program holds it open (Windows). Past one
+ * refresh's own answer the new pair is held only in memory, so a save waits for a scan or a backup to let go well past
+ * the few seconds one takes.
+ */
+export const SAVE_HELD_MS = 10_000;
+
+/** A sign-in record another program holds open (a backup, sync or scan tool) past the wait: file_in_use, nothing changed. */
+function recordInUse(path: string, what: "read" | "saved" | "deleted", step = "Nothing was deleted."): CliError {
+  return new CliError("file_in_use", `Another program on this machine holds the sign-in's record open, so it could not be ${what}.`, "machine",
+    `${step} Run the same command again in a few seconds. If it repeats, close the program that holds ${path} (a backup, sync or scan tool), or let it finish first.`);
+}
+
+/**
+ * A sign-in record Windows refused to open for reading past the wait with EPERM or EACCES, never EBUSY: a holder that
+ * shares nothing answers EBUSY, while this answer is a deny for this user, or a record another program deleted and
+ * still holds open. Both are said, as the CLI cannot tell them apart. file_in_use, nothing deleted.
+ */
+function recordUnread(path: string): CliError {
+  return new CliError("file_in_use", "The sign-in's record could not be read: this user may not read it, or another program on this machine holds it open.", "machine",
+    `Nothing was deleted. Run the same command again in a few seconds. If it repeats, give this user back the right to read ${path}, or close the program that holds it (a backup, sync or scan tool).`);
+}
+
+/** A sign-in record Windows keeps read-only: it cannot be replaced, so the sign-in could not be renewed or saved. */
+function readOnlyRecord(path: string, step = "Nothing was sent or deleted."): CliError {
+  return new CliError("local_write", "The sign-in's record is read-only, so the sign-in could not be saved.", "machine",
+    `${step} Make it writable with attrib -R "${path}", then run the same command again.`, { data: { reason: "not_writable" } });
+}
+
+/** A folder, or anything but a file, where a sign-in record or its lock goes: the CLI leaves it as it is. */
+function notAFile(path: string, step = "Nothing was sent or deleted."): CliError {
+  return new CliError("local_write", "A folder or another item that is not a file stands where the sign-in keeps a file, so the CLI left it as it is.", "machine",
+    `${step} Move ${path} out of the way, then run the same command again.`, { data: { reason: "not_writable" } });
+}
+
+/** Whether `path` names something that is there and is not a plain file (a folder, a link). */
+function notPlainFile(path: string): boolean {
+  try {
+    return !lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `path` is a file Windows keeps read-only (its write bits are off): a rename over it is refused. */
+function readOnlyHere(path: string): boolean {
+  if (process.platform !== "win32") return false;
+  try {
+    return (statSync(path).mode & 0o200) === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** A write this machine refused (a full disk, a folder this user cannot write) as local_write; any other error as it is. */
 function refusedWrite(e: unknown): unknown {
   const reason = localWriteReason(e);
@@ -160,9 +260,18 @@ interface Ace {
  */
 function readDacl(dir: string): { protected: boolean; aces: Ace[] } | null {
   let scratch: string | null = null;
+  // The saved list goes to this user's own temp folder, never into the folder it describes before that is private. A
+  // temp folder this user cannot write (TEMP naming a folder that is gone) is its own cause, named as it is: the folder
+  // being made private is not at fault.
+  const temp = tmpdir();
   try {
-    // The saved list goes to this user's own temp folder, never into the folder it describes before that is private.
-    scratch = mkdtempSync(join(tmpdir(), "rightnow-dacl-"));
+    scratch = mkdtempSync(join(temp, "rightnow-dacl-"));
+  } catch (e) {
+    if (localWriteReason(e) === "disk_full") throw new CliError("local_write", "The disk is full, so a folder's access list could not be read.", "machine", "Free disk space, then run the same command again.", { data: { reason: "disk_full" } });
+    throw new CliError("local_write", "This user cannot write to its temp folder, so a folder's access list could not be read, and nothing was changed.", "machine",
+      `Set TEMP and TMP to a folder this user can write (the temp folder now is ${temp}), then run the same command again.`, { data: { reason: "not_writable" } });
+  }
+  try {
     const file = join(scratch, "dacl");
     if (!icacls([dir, "/save", file])) return null;
     const sddl = readFileSync(file).toString("utf16le");
@@ -207,11 +316,25 @@ function ownerOnly(d: { protected: boolean; aces: Ace[] }, me: Set<string>): boo
   return d.protected && d.aces.every((a) => a.type === "A" && me.has(a.sid)) && d.aces.some((a) => a.rights === "FA" && !(a.flags.match(/../g) ?? ([] as string[])).includes("IO"));
 }
 
+let ownerByPowerShell = false;
+
 /**
- * Who owns the folder, as SDDL names it (a SID, or an alias such as BA), read by Windows PowerShell's Get-Acl (icacls
- * never shows an owner). The path goes in an environment variable, never into the command. Null when it cannot be read.
+ * Test seam: "powershell" reads a folder's owner by Windows PowerShell alone, so a test can stand in for that program's
+ * answer; none given: Windows' own record in this process first again.
+ */
+export function setOwnerRead(how?: "powershell"): void {
+  ownerByPowerShell = how === "powershell";
+}
+
+/**
+ * Who owns the folder, as SDDL names it (a SID, or an alias such as BA): read in this process from Windows' own record
+ * (winsec.ts ownerSid), which takes a fraction of a millisecond. Only where that read fails, by Windows PowerShell's
+ * Get-Acl (icacls never shows an owner), which starts a program and takes about a second. The path goes in an
+ * environment variable, never into the command. Null when it cannot be read.
  */
 function folderOwner(dir: string): string | null {
+  const sid = ownerByPowerShell ? null : ownerSid(dir);
+  if (sid !== null) return sid;
   const r = spawnSync(join(system32(), "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RIGHTNOW_OWNER_OF).Sddl"], {
     encoding: "utf8",
     env: { ...process.env, RIGHTNOW_OWNER_OF: dir },
@@ -252,6 +375,18 @@ function makePrivateWindows(dir: string, sid: string): boolean {
   return icacls([dir, "/setowner", `*${sid}`]);
 }
 
+/**
+ * Make a folder this Windows user's alone, as the sign-in's folder is (makePrivateWindows): a protected DACL that lets in
+ * this user only, with full control that what the folder holds inherits, and this user as its owner. True once that is
+ * read back; false when this user's SID cannot be read or the list did not take. Anywhere else it changes nothing and
+ * answers true: there the caller sets the modes. kit pull calls it for the folders it makes.
+ */
+export function ownerOnlyFolder(dir: string): boolean {
+  if (process.platform !== "win32") return true;
+  const sid = currentUserSid();
+  return sid !== null && makePrivateWindows(resolve(dir), sid);
+}
+
 /** Whether a process with this pid still runs (EPERM: it runs as another user). */
 function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -263,14 +398,87 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/** The sign-in's two records, and a write's temporary file of one: `<record>.<pid>.tmp`. Nothing else is the CLI's. */
+/** When the process `pid` started, as this system counts it, or null where that cannot be read. */
+function startOf(pid: number): string | null {
+  if (process.platform === "win32") return processStarted(pid);
+  if (process.platform !== "linux") return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `pid` still runs as the process that started at `start`: a pid the system has given to a new process since
+ * (Windows reuses them soon) is not the one that wrote it. With no start written (an older CLI's lock), or one this
+ * machine cannot read now, a process that runs is enough.
+ */
+function aliveAs(pid: number, start: unknown): boolean {
+  if (!pidAlive(pid)) return false;
+  if (typeof start !== "string" || start === "") return true;
+  const now = startOf(pid);
+  return now === null || now === start;
+}
+
+/**
+ * The sign-in's two records, and a write's temporary file of one: `<record>.<pid>.tmp`. Beside them, only the lock a
+ * move of an older CLI's sign-in holds while it runs (SETTLE_LOCK). Nothing else is the CLI's.
+ */
 const RECORDS = new Set(["credentials.json", "pending-sign-in.json"]);
+const SETTLE_LOCK = "settle.lock";
+const OWN_FILES = new Set([...RECORDS, SETTLE_LOCK]);
+/**
+ * A settle lock whose holder is gone is taken over at once. One whose holder still runs is taken over only when its
+ * time has not been renewed for this long: a holder renews it every LOCK_BEAT_MS while it holds it, so a hold that
+ * runs long (a keychain prompt, a slow save) is never taken from a live holder. A call waits this long at most for one
+ * that is held.
+ */
+const SETTLE_LOCK_STALE_MS = 120_000;
+const SETTLE_LOCK_WAIT_MS = 90_000;
+/** How often a holder renews its lock's time. */
+let lockBeatMs = 10_000;
+
+/** Test seam: how often a holder renews its lock's time (none given: every 10 s again). */
+export function setLockBeat(ms?: number): void {
+  lockBeatMs = ms ?? 10_000;
+}
+
+/** A lock file this user cannot remove, and that no wait will change: a folder it may not write, a read-only disk. */
+const NO_REMOVE_HERE = new Set(["EACCES", "EROFS", ...(process.platform === "win32" ? [] : ["EPERM"])]);
+/**
+ * How long a strict hold of the settle lock (a refresh, a sign-in's save) waits for one another command holds. A refresh
+ * holds it for its two sends at most (26 s) and the save after it, so this is past any such hold, and short of the
+ * stale bound: a hold still under way is never taken over by a waiter that ran out of patience.
+ */
+const STRICT_LOCK_WAIT_MS = 60_000;
+/** Refusals to make the lock file that no wait changes: a strict hold ends the call as local_write. */
+const NO_LOCK_HERE = new Set(["ENOENT", "ENOTDIR", "EACCES", "EROFS", "ENOSPC", "EDQUOT"]);
+/**
+ * How long Windows' EPERM may refuse a new lock file while none is there, before the folder is called one that refuses
+ * new files (a deny on making files in it). EPERM also answers while a lock file another call removed is still being
+ * deleted, which passes in a moment, so it is not one of NO_LOCK_HERE outright.
+ */
+const NO_FILE_REFUSAL_MS = 2_000;
+
+/** A strict hold of the settle lock that did not come in time: the call ends, and the sign-in stays as it is. */
+const lockBusy = (): CliError =>
+  new CliError("network", "The sign-in's lock file is held, and it was not let go in time.", "network",
+    "Nothing was sent or deleted. Another rightnow command on this machine may still be saving the sign-in: run the same command again in a minute.");
 const TMP = /^(?:credentials|pending-sign-in)\.json\.([0-9]+)\.tmp$/;
+
+/**
+ * A poll of a device code in flight on this machine (login.ts poll): `poll-<16 hex of the code's hash>.<pid>.<8 hex>.mark`,
+ * an empty file made before the poll is sent and removed once its save ends. Never the code: its hash's head only.
+ */
+const POLL_MARK = /^poll-([0-9a-f]{16})\.([0-9]+)\.([0-9a-f]{8})\.mark$/;
 
 /**
  * Remove the temporary files a write of the sign-in left when its process died half way (a kill, a crash, a power cut):
  * each `<record>.<pid>.tmp` whose process is gone. This process's own are leftovers too: its writes run start to end at
- * once. Any other file stays, whatever its name.
+ * once. A poll's mark goes only when its process is gone: one of this process's own may be a poll in flight. Any other
+ * file stays, whatever its name.
  */
 function sweepStale(dir: string): void {
   let names: string[];
@@ -280,10 +488,11 @@ function sweepStale(dir: string): void {
     return;
   }
   for (const name of names) {
-    const m = TMP.exec(name);
+    const mark = POLL_MARK.exec(name);
+    const m = mark ?? TMP.exec(name);
     if (m === null) continue;
-    const pid = Number(m[1]);
-    if (pid !== process.pid && pidAlive(pid)) continue;
+    const pid = Number(mark ? mark[2] : m[1]);
+    if (mark ? pidAlive(pid) : pid !== process.pid && pidAlive(pid)) continue;
     try {
       rmSync(join(dir, name), { force: true });
     } catch {
@@ -293,12 +502,12 @@ function sweepStale(dir: string): void {
 }
 
 /**
- * Whether the folder holds nothing but the sign-in's own records (files, never a folder or a link): the only folder,
+ * Whether the folder holds nothing but the sign-in's own records and lock (files, never a folder or a link): the only folder,
  * besides one the CLI just made, whose access list it may change. On Windows a new list spreads to all a folder holds.
  */
 function onlyRecords(dir: string): boolean {
   try {
-    return readdirSync(dir).every((name) => (RECORDS.has(name) || TMP.test(name)) && lstatSync(join(dir, name)).isFile());
+    return readdirSync(dir).every((name) => (OWN_FILES.has(name) || TMP.test(name) || POLL_MARK.test(name)) && lstatSync(join(dir, name)).isFile());
   } catch {
     return false;
   }
@@ -374,9 +583,14 @@ function writePrivate(path: string, value: unknown, env: Env): void {
  */
 function savePrivate(path: string, body: string | Buffer, named: boolean, onlyNew: boolean): boolean {
   const dir = dirname(path);
-  ensureDir(dir, named);
+  // A folder store.prepareSave made ready less than a minute ago is not checked again: after a refresh or a code is
+  // answered, only the write, its sync and the rename remain.
+  if (prepared === null || prepared.dir !== dir || Date.now() >= prepared.until) ensureDir(dir, named);
+  if (notPlainFile(path)) throw notAFile(path, "The sign-in was not saved.");
   const tmp = `${path}.${process.pid}.tmp`;
   let fd: number | null = null;
+  /** Whether the step under way is the rename over the record: Windows refuses that one while another program holds the record. */
+  let renaming = false;
   try {
     // A leftover under this name (a process with the same pid that died half way) goes first. wx then makes a new
     // file only: never one already there, never a link put in its place.
@@ -392,7 +606,11 @@ function savePrivate(path: string, body: string | Buffer, named: boolean, onlyNe
       rmSync(tmp, { force: true });
       return false;
     }
-    renameSync(tmp, path);
+    // A read-only record is never waited on: no wait changes it.
+    if (readOnlyHere(path)) throw readOnlyRecord(path, "The sign-in was not saved.");
+    renaming = true;
+    // Another program that holds the record open (a scan, a backup) lets go in a moment: the rename waits for it.
+    whileHeld(() => renameSync(tmp, path), SAVE_HELD_MS);
   } catch (e) {
     // A half-written file never stays behind.
     if (fd !== null) {
@@ -407,10 +625,31 @@ function savePrivate(path: string, body: string | Buffer, named: boolean, onlyNe
     } catch {
       // the folder refuses that too: the next sweep clears it
     }
+    if (e instanceof CliError) throw e;
+    if (renaming && heldAnswer(e)) throw recordInUse(path, "saved", "The sign-in was not saved.");
     throw refusedWrite(e);
   }
   if (process.platform !== "win32") syncDir(dir);
   return true;
+}
+
+/** A folder store.prepareSave made ready, and until when a save in it skips ensureDir. */
+let prepared: { dir: string; until: number } | null = null;
+/** How long a folder store.prepareSave made ready stays so: past it, the next save or preparation checks it again. */
+const PREPARED_MS = 60_000;
+
+/**
+ * Remove a sign-in record, waiting a moment while another program holds it open (Windows). Gone already is removed. A
+ * folder in its place is left as it is (notAFile); a record still held after the wait is file_in_use.
+ */
+function removeRecord(path: string, step?: string): void {
+  if (notPlainFile(path)) throw notAFile(path, step);
+  try {
+    whileHeld(() => rmSync(path, { force: true }), SAVE_HELD_MS);
+  } catch (e) {
+    if (heldAnswer(e)) throw recordInUse(path, "deleted", step);
+    throw refusedWrite(e);
+  }
 }
 
 /** A record no bigger than this is one: anything larger under a record's name is left where it is. */
@@ -422,7 +661,8 @@ const RECORD_MAX_BYTES = 64 * 1024;
  * the folder. Each is saved in the new folder as any record is (private, a new file), then removed from the old folder;
  * when it cannot be removed there, the new copy goes again, so a record is never held in both. Only those two plain
  * files are read or removed there: anything else in that folder, and its access list, stay as they are. A keychain entry
- * is named by the API address, never by the folder, so a record that points to one finds it after the move. Any failure
+ * is named by the API address and the id the record keeps, never by the folder, so a record that points to one finds it
+ * after the move. Any failure
  * leaves the old record in place, and the next read or save tries again.
  */
 function moveOldRecords(env: Env): void {
@@ -460,11 +700,33 @@ function moveOldRecords(env: Env): void {
   }
 }
 
+/**
+ * A sign-in record: null when there is none, or when what is there does not read as JSON (zero-filled, cut short, a
+ * folder in its place). A record another program holds open (Windows) is read again for a moment, then said as it is
+ * (file_in_use): it is never read as no sign-in, so a held record never sends anyone to sign in again over it. Only
+ * EBUSY is said as a holder for sure; EPERM or EACCES names this user's right to read it too (recordUnread).
+ */
 function readPrivate<T>(path: string): T | null {
   if (!existsSync(path)) return null;
-  if (process.platform !== "win32" && (statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600); // close it before use
+  let text: string;
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as T;
+    if (process.platform !== "win32" && lstatSync(path).isFile() && (statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600); // close it before use
+    text = whileHeld(() => readFileSync(path, "utf8"), READ_HELD_MS);
+  } catch (e) {
+    if (heldAnswer(e)) throw (e as NodeJS.ErrnoException).code === "EBUSY" ? recordInUse(path, "read") : recordUnread(path);
+    return null;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** The settle lock's body, or null: never an error, as a lock read decides only whose it is. */
+function readLock(path: string): { pid?: unknown; id?: unknown; start?: unknown } | null {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as { pid?: unknown; id?: unknown; start?: unknown };
   } catch {
     return null;
   }
@@ -482,9 +744,101 @@ interface Redeemed {
 
 interface Saved extends Omit<Credentials, "access_token" | "refresh_token">, Redeemed {
   keychain: boolean;
+  /** The id that names this sign-in's own keychain entry (entryName). A record an older CLI saved has none. */
+  keychain_id?: string;
+  /**
+   * This sign-in was moved here from the entry an older CLI keeps under the address alone (settleLegacy). That entry
+   * stays, kept in step with every pair this sign-in rotates to while it holds this sign-in, so an older CLI still
+   * running (an MCP server, run --watch, logs --follow started before the upgrade) reads the newest pair, never a spent
+   * one. It goes only on a logout or a new sign-in here. An older CLI that writes this record drops the mark (and the
+   * id): the next command proves and moves its sign-in again, under a new id (lastOwn: the entry the old id named).
+   */
+  migrated_from_legacy?: boolean;
   access_token?: string;
   refresh_token?: string;
 }
+
+/**
+ * What a keychain entry holds: the tokens, the workspace they belong to, and the redeemed hash when there is one. The
+ * entry an older CLI reads by the address alone also names the pair's end (expires_utc) once this CLI keeps it in step.
+ */
+interface Entry extends Redeemed {
+  access_token?: unknown;
+  refresh_token?: unknown;
+  workspace_id?: unknown;
+  expires_utc?: unknown;
+}
+
+/** An entry's JSON, or null when there is none or it does not read. */
+async function entryAt(vault: Vault, name: string): Promise<Entry | null> {
+  try {
+    const v = JSON.parse((await vault.get(name)) ?? "null") as unknown;
+    return typeof v === "object" && v !== null ? (v as Entry) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The refresh tokens this process saw each record's sign-in hold, by the record's path: read from its own entry, taken
+ * from the entry named by the address alone (load), or saved (write). Beside lastOwn, which it leaves as it is: that map
+ * names one entry to clean up, this one says which pairs were this folder's.
+ */
+const heldHere = new Map<string, string[]>();
+/** How many pairs heldHere keeps for one record: a long-lived MCP server rotates one an hour. */
+const HELD_KEPT = 64;
+
+function noteHeld(path: string, token: string): void {
+  const list = heldHere.get(path) ?? [];
+  if (!list.includes(token)) list.push(token);
+  if (list.length > HELD_KEPT) list.splice(0, list.length - HELD_KEPT);
+  heldHere.set(path, list);
+}
+
+/**
+ * Whether the entry an older CLI reads by the address alone (`held`) holds this folder's sign-in (the record at `path`):
+ * the pair it was moved from (`from`), the pair this folder's own entry holds (`own`), or a pair this process saw this
+ * folder hold (heldHere). A pair that only names the same workspace is not enough: another folder may have moved a
+ * sign-in of that workspace too, and its pair there is never written over or removed by this folder. An older CLI never
+ * names a workspace there either, so a pair it wrote is never taken as one unless this folder held it.
+ */
+function holdsOurs(held: Entry | null, path: string, own: Entry | null, from?: Credentials): boolean {
+  if (held === null || typeof held.refresh_token !== "string") return false;
+  if (from !== undefined && held.refresh_token === from.refresh_token) return true;
+  if (own !== null && held.refresh_token === own.refresh_token) return true;
+  return heldHere.get(path)?.includes(held.refresh_token) === true;
+}
+
+/**
+ * The pairs one sign-in call issued (store.tracking): a code or a page redeemed and saved by it, or the sign-in another
+ * terminal saved for that same code or page and read back by it (readRedeemed). A check that runs after the call (the
+ * workspace pin) ends only one of these, never a sign-in another call saved meanwhile. Kept per call, so two calls at
+ * once over MCP never read each other's.
+ */
+const issuedHere = new AsyncLocalStorage<Credentials[]>();
+
+/** The address-only entry a migrated sign-in keeps in step: the tokens, the workspace and the pair's end. */
+const sharedBody = (c: Credentials): string =>
+  JSON.stringify({ access_token: c.access_token, refresh_token: c.refresh_token, workspace_id: c.workspace.id, expires_utc: c.expires_utc });
+
+/**
+ * The keychain entry a record names: its own (address and id), or, for a record an older CLI saved, the entry named by
+ * the address alone, which any config folder of this OS user may have written last. Null when the record names none.
+ */
+function entryOf(s: Saved): { name: string; own: boolean } | null {
+  if (typeof s.api !== "string") return null;
+  if (s.keychain_id === undefined) return { name: s.api, own: false };
+  return typeof s.keychain_id === "string" && ENTRY_ID.test(s.keychain_id) ? { name: entryName(s.api, s.keychain_id), own: true } : null;
+}
+
+/**
+ * The own keychain entry this process last read or saved each record's sign-in under, by the record's path, with the
+ * refresh token that entry held then. An older CLI that saves the record drops the entry's id from it, so the next move
+ * of its sign-in (settleLegacy) takes a new id, and the entry the id named stays behind with the pair that CLI rotated
+ * away from: a spent refresh token, and an access token that may still work. No record names that entry any more, so
+ * only a process that saw it can take it (store.write).
+ */
+const lastOwn = new Map<string, { name: string; refresh_token: string }>();
 
 /** A device code or a request id as the saved sign-in names it: its SHA-256, never the value. */
 const handleHash = (handle: string): string => createHash("sha256").update(handle).digest("hex");
@@ -503,26 +857,68 @@ const pendingPath = (env: Env) => recordPath(env, "pending-sign-in.json");
 
 /**
  * The saved sign-in with the file it was read from (one read of the file, so its members belong together) and, in the
- * keychain, the hash its entry names.
+ * keychain, the hash its entry names. A keychain entry is this file's only when it names the file's own workspace: an
+ * entry another config folder wrote, or one an older CLI saved under the address alone (it names no workspace), reads
+ * as no sign-in, so a file never pairs its workspace with another sign-in's tokens (O4).
+ *
+ * A sign-in moved from an older CLI's entry (migrated_from_legacy) reads that entry too: when it names this same
+ * workspace (only this CLI writes a workspace there, from a pair RightNow named it for) and holds a pair that ends
+ * later than this folder's own, that pair is the sign-in here. Another config folder that moved the same sign-in may
+ * have rotated it there, and this folder's own pair is then spent: it is never sent again.
  */
-async function load(env: Env, vault: Vault | null): Promise<{ saved: Saved; creds: Credentials; entry: Redeemed | null } | null> {
-  const s = readPrivate<Saved>(credentialsPath(env));
-  if (!s || typeof s.api !== "string") return null;
-  let tokens: { access_token?: unknown; refresh_token?: unknown } & Redeemed = s;
+/** Why a read found no sign-in: no file, a file or keychain entry that does not read, or a keychain this session cannot read. */
+export type Miss = "none" | "unreadable" | "keychain_unread";
+type Loaded = { saved: Saved; creds: Credentials; entry: Redeemed | null };
+
+/**
+ * The tokens of a sign-in the OS keychain holds, which this session could not read (locked, or none here, such as over
+ * SSH): nothing is sent, saved or deleted over them, so they never stay live with no record that names them. A sign-in
+ * here comes only after the old session is ended in the console.
+ */
+export const keychainUnread = (): CliError =>
+  new CliError("keychain_unread", "The sign-in saved here keeps its tokens in the OS keychain, and the keychain could not be read, so nothing was sent or deleted.", "auth",
+    `Unlock the keychain, or run the command in the session where you signed in, then run it again. To sign in here instead, first end the old session in the console, in Settings, Security, Signed-in terminals (${END_SESSION_URL}), then run \`rightnow login --json\`.`);
+
+async function load(env: Env, vault: Vault | null): Promise<Loaded | null> {
+  const r = await loadOr(env, vault);
+  return "miss" in r ? null : r;
+}
+
+async function loadOr(env: Env, vault: Vault | null): Promise<Loaded | { miss: Miss }> {
+  const path = credentialsPath(env);
+  const s = readPrivate<Saved>(path);
+  if (!s || typeof s.api !== "string") return { miss: existsSync(path) ? "unreadable" : "none" };
+  let tokens: Entry = s;
+  const at = s.keychain ? entryOf(s) : null;
   if (s.keychain) {
-    if (!vault) return null;
+    if (at === null) return { miss: "unreadable" };
+    if (!vault) return { miss: "keychain_unread" };
+    let raw: string | null;
     try {
-      tokens = JSON.parse((await vault.get(s.api)) ?? "null") ?? {};
+      raw = await vault.get(at.name);
     } catch {
-      return null;
+      // The keychain refused this read (locked, or none in this session): this read's own reason, never one read again.
+      return { miss: "keychain_unread" };
     }
+    try {
+      tokens = JSON.parse(raw ?? "null") ?? {};
+    } catch {
+      return { miss: "unreadable" };
+    }
+    if (typeof tokens.workspace_id !== "string" || tokens.workspace_id !== s.workspace?.id) return { miss: "unreadable" };
   }
-  if (typeof tokens.access_token !== "string" || typeof tokens.refresh_token !== "string") return null;
-  return {
-    saved: s,
-    creds: { api: s.api, access_token: tokens.access_token, refresh_token: tokens.refresh_token, expires_utc: s.expires_utc, workspace: s.workspace },
-    entry: s.keychain ? { redeemed_sha256: tokens.redeemed_sha256 } : null,
-  };
+  if (typeof tokens.access_token !== "string" || typeof tokens.refresh_token !== "string") return { miss: "unreadable" };
+  if (at?.own) lastOwn.set(path, { name: at.name, refresh_token: tokens.refresh_token });
+  noteHeld(path, tokens.refresh_token);
+  const own: Credentials = { api: s.api, access_token: tokens.access_token, refresh_token: tokens.refresh_token, expires_utc: s.expires_utc, workspace: s.workspace };
+  const shared = s.keychain && s.migrated_from_legacy === true && vault ? await entryAt(vault, s.api) : null;
+  if (shared !== null && shared.workspace_id === s.workspace?.id && typeof shared.access_token === "string" && typeof shared.refresh_token === "string"
+    && typeof shared.expires_utc === "string" && Date.parse(shared.expires_utc) > Date.parse(s.expires_utc)) {
+    // Read as this folder's sign-in from here on: the pair a refresh of it rotates to is kept in step there (holdsOurs).
+    noteHeld(path, shared.refresh_token);
+    return { saved: s, creds: { ...own, access_token: shared.access_token, refresh_token: shared.refresh_token, expires_utc: shared.expires_utc }, entry: {} };
+  }
+  return { saved: s, creds: own, entry: s.keychain ? { redeemed_sha256: tokens.redeemed_sha256 } : null };
 }
 
 /**
@@ -550,6 +946,28 @@ async function putBack(vault: Vault, name: string, prior: string | null, env: En
   }
 }
 
+/**
+ * The keychain entry that names this config folder's own entry: `folder#` and the head of the SHA-256 of the folder's
+ * full path. It holds the address and the id (`keychain_id`), never a token. It is written when the record takes an
+ * entry it did not name before, never on a refresh, so a record damaged in a save (a power cut zero-fills a file being
+ * written) still leaves the name of its entry: a sign-out ends and deletes that entry, and a new sign-in takes its
+ * place, never a second entry beside it. It is kept in the keychain, never as a file beside the record: a CLI of 2.6.14
+ * or before refuses to save in a sign-in folder that holds any file it does not know.
+ */
+const folderEntry = (env: Env): string => `folder#${createHash("sha256").update(resolve(configDir(env))).digest("hex").slice(0, 32)}`;
+
+/** The entry folderEntry names: its address, id and name, or null (none, no keychain, one that does not read). Never an error. */
+async function noted(env: Env, vault: Vault | null): Promise<{ api: string; id: string; name: string } | null> {
+  if (!vault) return null;
+  try {
+    const n = JSON.parse((await vault.get(folderEntry(env))) ?? "null") as { api?: unknown; keychain_id?: unknown } | null;
+    if (n === null || typeof n !== "object" || typeof n.api !== "string" || typeof n.keychain_id !== "string" || !ENTRY_ID.test(n.keychain_id)) return null;
+    return { api: n.api, id: n.keychain_id, name: entryName(n.api, n.keychain_id) };
+  } catch {
+    return null;
+  }
+}
+
 export const store = {
   credentialsPath,
   pendingPath,
@@ -561,6 +979,12 @@ export const store = {
   async read(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<Credentials | null> {
     return (await load(env, vault))?.creds ?? null;
   },
+  /** The saved sign-in, or why there is none, from one read: a keychain that refused it is told by that same read. */
+  async readOr(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<{ creds: Credentials } | { miss: Miss }> {
+    const r = await loadOr(env, vault);
+    return "miss" in r ? r : { creds: r.creds };
+  },
+
   /**
    * The saved sign-in when it was redeemed with `handle` (a device code, or a browser page's request id), else null.
    * In the keychain the tokens and the file are written one after the other, so both must name it: the tokens of a
@@ -570,66 +994,573 @@ export const store = {
     const r = await load(env, vault);
     if (r === null) return null;
     const h = handleHash(handle);
-    return r.saved.redeemed_sha256 === h && (r.entry === null || r.entry.redeemed_sha256 === h) ? r.creds : null;
+    if (r.saved.redeemed_sha256 !== h || (r.entry !== null && r.entry.redeemed_sha256 !== h)) return null;
+    // Read back by the code or page it was redeemed with: the pair the calling sign-in issued.
+    store.noteIssued(r.creds);
+    return r.creds;
+  },
+  /**
+   * Run one sign-in call (`work`) and hand back, beside its answer, the pairs it issued (issuedHere): the pin check after
+   * a login ends only one of these.
+   */
+  async tracking<T>(work: () => Promise<T>): Promise<{ value: T; issued: readonly Credentials[] }> {
+    const issued: Credentials[] = [];
+    const value = await issuedHere.run(issued, work);
+    return { value, issued };
+  },
+  /** A pair the sign-in call under way issued (store.tracking): its own code or page, redeemed or read back. */
+  noteIssued(c: Credentials): void {
+    issuedHere.getStore()?.push(c);
   },
   /**
    * Save a sign-in. `handle` is what it was just redeemed with (a device code, or a browser page's request id): only
    * its hash is written, beside the rest. A save that fails leaves the saved sign-in as it was, or none: never the new
    * tokens under the file of the one before.
+   *
+   * `from`: this pair is an older CLI's keychain sign-in (`from`, as readLegacy read it) moved to this folder's own
+   * entry (settleLegacy), or the pair an older CLI rotated a moved sign-in to there (adoptUnnamed). The record is
+   * marked (migrated_from_legacy) and the entry named by the address alone stays, with this pair in it while it still
+   * holds `from`. A refresh of a marked sign-in (no handle, same workspace) keeps
+   * the mark and writes the rotated pair to that entry too while it holds this sign-in (holdsOurs). A new sign-in drops
+   * the mark, and that entry goes while it holds the sign-in replaced. An entry that holds anything else (an older
+   * CLI's sign-in of another config folder) is never written or removed here. A move that takes a new id (an older CLI
+   * saved the record since, without its id) takes the own entry this process last knew the record by, while it still
+   * holds the pair this process saw there (lastOwn).
    */
-  async write(c: Credentials, env: Env = process.env, vault: Vault | null = osVault(env), handle?: string): Promise<"keychain" | "file"> {
+  async write(c: Credentials, env: Env = process.env, vault: Vault | null = osVault(env), handle?: string, from?: Credentials): Promise<"keychain" | "file"> {
     const redeemed: Redeemed = handle !== undefined ? { redeemed_sha256: handleHash(handle) } : {};
     const meta = { api: c.api, expires_utc: c.expires_utc, workspace: c.workspace, ...redeemed };
+    const path = credentialsPath(env);
+    const was = readPrivate<Saved>(path);
     if (vault) {
-      /** What the keychain held for this address before, put back if the file cannot follow (undefined: no keychain). */
+      // This folder's own entry: the id its record already keeps, else the one folderEntry names when the record is there
+      // and does not read (a save cut short): that entry is written over, never left beside a second one. Else a new one.
+      const note = was === null && existsSync(path) ? await noted(env, vault) : null;
+      const id = was?.keychain === true && typeof was.keychain_id === "string" && ENTRY_ID.test(was.keychain_id) ? was.keychain_id
+        : note !== null && note.api === c.api ? note.id : randomBytes(8).toString("hex");
+      const name = entryName(c.api, id);
+      /** What the keychain held under this name before, put back if the file cannot follow (undefined: no keychain). */
       let prior: string | null | undefined;
       try {
-        prior = await vault.get(c.api);
-        await vault.set(c.api, JSON.stringify({ access_token: c.access_token, refresh_token: c.refresh_token, ...redeemed }));
+        prior = await vault.get(name);
+        await vault.set(name, JSON.stringify({ access_token: c.access_token, refresh_token: c.refresh_token, workspace_id: c.workspace.id, ...redeemed }));
       } catch {
         // no keychain here (a headless box): the private file below
         prior = undefined;
       }
       if (prior !== undefined) {
+        const wasMarked = was?.keychain === true && was.migrated_from_legacy === true && typeof was.api === "string";
+        const marked = from !== undefined || (handle === undefined && wasMarked && was.api === c.api && was.workspace?.id === c.workspace.id);
         try {
           // The record that points to the keychain: when it cannot be saved, the tokens never stay there with nothing
           // that names them, and never go to the file as well.
-          writePrivate(credentialsPath(env), { ...meta, keychain: true }, env);
-          return "keychain";
+          writePrivate(path, { ...meta, keychain: true, keychain_id: id, ...(marked ? { migrated_from_legacy: true } : {}) }, env);
         } catch (e) {
-          await putBack(vault, c.api, prior, env);
+          await putBack(vault, name, prior, env);
           throw e;
         }
+        if (was?.keychain_id !== id) {
+          try {
+            await vault.set(folderEntry(env), JSON.stringify({ api: c.api, keychain_id: id }));
+          } catch {
+            // the record names the entry; only a record damaged later loses it
+          }
+        }
+        const left = lastOwn.get(path);
+        lastOwn.set(path, { name, refresh_token: c.refresh_token });
+        noteHeld(path, c.refresh_token);
+        if (from !== undefined && left !== undefined && left.name !== name) {
+          // A move that took a new id: an older CLI saved the record since this process saw its entry. That entry goes
+          // while it still holds the pair seen there, the one this move replaced; one that holds any other pair is
+          // another folder's or another sign-in's, and stays.
+          try {
+            if ((await entryAt(vault, left.name))?.refresh_token === left.refresh_token) await vault.delete(left.name);
+          } catch {
+            // the keychain refused: no record names that entry, so nothing reads it
+          }
+        }
+        if (marked || wasMarked) {
+          let own: Entry | null = null;
+          try {
+            own = JSON.parse(prior ?? "null") as Entry | null;
+          } catch {
+            own = null;
+          }
+          try {
+            if (marked) {
+              if (holdsOurs(await entryAt(vault, c.api), path, own, from)) await vault.set(c.api, sharedBody(c));
+            } else if (holdsOurs(await entryAt(vault, was!.api), path, own)) {
+              await vault.delete(was!.api);
+            }
+          } catch {
+            // the keychain refused: the sign-in here is saved, and an older CLI reads what that entry held
+          }
+        }
+        return "keychain";
       }
     }
-    writePrivate(credentialsPath(env), { ...meta, keychain: false, access_token: c.access_token, refresh_token: c.refresh_token }, env);
+    // The file never goes over a record that names a keychain entry this session could not write: that entry's tokens
+    // would stay live with nothing that names them.
+    if (was?.keychain === true) throw keychainUnread();
+    writePrivate(path, { ...meta, keychain: false, access_token: c.access_token, refresh_token: c.refresh_token }, env);
     return "file";
   },
-  /** Sign out here: the saved sign-in and any sign-in still waiting. */
-  async clear(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<void> {
-    await store.clearCredentials(env, vault);
-    rmSync(pendingPath(env), { force: true });
+  /**
+   * Sign out here: the saved sign-in and any sign-in still waiting. `logout`: the person signed out (rightnow logout),
+   * so the entry an older CLI reads by the address alone goes too while it holds this sign-in (clearCredentials).
+   */
+  async clear(env: Env = process.env, vault: Vault | null = osVault(env), logout = false): Promise<void> {
+    const had = existsSync(credentialsPath(env));
+    await store.clearCredentials(env, vault, logout);
+    removeRecord(pendingPath(env), had ? "The saved sign-in was deleted." : "Nothing was deleted.");
     sweepStale(configDir(env));
   },
-  /** The saved sign-in only (its keychain entry and its file). A sign-in waiting in a browser or on a code stays. */
-  async clearCredentials(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<void> {
-    const s = readPrivate<Saved>(credentialsPath(env));
-    if (s?.keychain && vault && typeof s.api === "string") {
+  /**
+   * The saved sign-in only (its keychain entry and its file). A sign-in waiting in a browser or on a code stays. Only
+   * the entry this file names as its own goes: one an older CLI saved under the address alone may be another config
+   * folder's sign-in, and it stays. On a logout (`logout`) of a sign-in moved from that entry (migrated_from_legacy),
+   * the entry goes too while it holds this sign-in (holdsOurs), so a sign-out never leaves its tokens on this machine.
+   * So does the entry folderEntry names: it is this folder's own, also when the record no longer reads. The record goes
+   * first: one another program holds, or a folder in its place, ends the call with nothing deleted, so a record never
+   * stays behind naming an entry that is gone.
+   */
+  async clearCredentials(env: Env = process.env, vault: Vault | null = osVault(env), logout = false): Promise<void> {
+    const path = credentialsPath(env);
+    const s = readPrivate<Saved>(path);
+    const at = s?.keychain ? entryOf(s) : null;
+    // The entry folderEntry names is this record's own only while the record is there and does not read: with none
+    // here, it may name a sign-in moved to another folder since, and it stays.
+    const damaged = (s === null || typeof s.api !== "string") && existsSync(path);
+    const note = await noted(env, vault);
+    removeRecord(path);
+    if (note !== null && vault) {
       try {
-        await vault.delete(s.api);
+        if (damaged && note.name !== at?.name) await vault.delete(note.name);
+        await vault.delete(folderEntry(env));
+      } catch {
+        // nothing saved there: a later sign-in writes it again
+      }
+    }
+    if (at?.own && vault) {
+      if (logout && s?.migrated_from_legacy === true) {
+        try {
+          if (holdsOurs(await entryAt(vault, s.api), path, await entryAt(vault, at.name))) await vault.delete(s.api);
+        } catch {
+          // nothing saved there
+        }
+      }
+      try {
+        await vault.delete(at.name);
       } catch {
         // nothing saved there
       }
     }
-    rmSync(credentialsPath(env), { force: true });
+  },
+  /**
+   * The sign-in a record that no longer reads left in the keychain: the tokens of the entry folderEntry names, with that
+   * address and workspace, so a sign-out or a new sign-in here ends it on RightNow instead of leaving it live with
+   * nothing that names it. Null for any other state: a record that reads, none named, no keychain.
+   */
+  async orphan(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<Credentials | null> {
+    if (!vault || !existsSync(credentialsPath(env))) return null;
+    const s = readPrivate<Saved>(credentialsPath(env));
+    if (s !== null && typeof s === "object" && typeof s.api === "string") return null;
+    const note = await noted(env, vault);
+    if (note === null) return null;
+    const e = await entryAt(vault, note.name);
+    if (e === null || typeof e.access_token !== "string" || typeof e.refresh_token !== "string") return null;
+    const ws = typeof e.workspace_id === "string" ? e.workspace_id : "";
+    return { api: note.api, access_token: e.access_token, refresh_token: e.refresh_token, expires_utc: "1970-01-01T00:00:00Z", workspace: { id: ws, name: "" } };
+  },
+  /** The keychain entry name the saved record names as its own, or null (a file sign-in, a record an older CLI saved, none). */
+  entryName(env: Env = process.env): string | null {
+    const s = readPrivate<Saved>(credentialsPath(env));
+    const at = s?.keychain ? entryOf(s) : null;
+    return at?.own ? at.name : null;
+  },
+  /**
+   * A sign-in an older CLI saved in the keychain (2.6.10 and before): its file names no entry of its own, and its tokens
+   * sit in the entry named by the address alone, which any config folder of this OS user may have written last. Read
+   * only to be proved (session.ts settleLegacy), never as a sign-in: null for any other record (O4).
+   */
+  async readLegacy(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<Credentials | null> {
+    const s = readPrivate<Saved>(credentialsPath(env));
+    if (!s || typeof s.api !== "string" || s.keychain !== true || s.keychain_id !== undefined || !vault) return null;
+    if (typeof s.workspace?.id !== "string" || typeof s.expires_utc !== "string") return null;
+    let tokens: Entry;
+    try {
+      tokens = JSON.parse((await vault.get(s.api)) ?? "null") ?? {};
+    } catch {
+      return null;
+    }
+    if (typeof tokens.access_token !== "string" || typeof tokens.refresh_token !== "string") return null;
+    return { api: s.api, access_token: tokens.access_token, refresh_token: tokens.refresh_token, expires_utc: s.expires_utc, workspace: s.workspace };
+  },
+  /**
+   * An older CLI's keychain sign-in (`read`, from readLegacy), once RightNow named the workspace of its tokens. `mine`:
+   * they are this folder's (the workspace its file names): the pair is saved as this folder's own entry, marked as
+   * moved, and the entry named by the address alone stays, with `mine` in it (store.write with `from`): an older CLI
+   * still running reads only that entry, and a pair deleted or left spent there would end its session. Null: they are
+   * another folder's sign-in, so only this folder's record goes and that entry stays, with `back` (the pair a refresh
+   * rotated while proving it) put there for the folder it belongs to.
+   *
+   * A record or an entry that changed since `read` (another call settled it, an older CLI wrote it, a logout or a new
+   * sign-in here) is left as it is: false, and the caller reads again (a rotated pair is then held nowhere, so the
+   * caller revokes it). One change is not: a record gone while the entry still holds `read`. Only another settle of
+   * this same sign-in does that (a logout here, by this CLI or an older one, takes the entry too, and a new sign-in
+   * writes a record), so the pair proved here is saved as a new record, never revoked.
+   */
+  async settleLegacy(read: Credentials, mine: Credentials | null, back: Credentials | null, env: Env = process.env, vault: Vault | null = osVault(env)): Promise<boolean> {
+    if (!vault) return false;
+    const s = readPrivate<Saved>(credentialsPath(env));
+    const held = await entryAt(vault, read.api);
+    // The entry still holds the pair that was proved: nothing wrote it meanwhile.
+    const same = held !== null && held.refresh_token === read.refresh_token;
+    const asRead = s !== null && s.api === read.api && s.keychain === true && s.keychain_id === undefined && s.workspace?.id === read.workspace.id;
+    if (!asRead && !(s === null && same)) return false;
+    if (mine !== null) {
+      // A pair proved as it was read (not rotated here) may be spent once something else wrote the entry: read again.
+      if (!same && mine.refresh_token === read.refresh_token) return false;
+      await store.write(mine, env, vault, undefined, read);
+      return true;
+    }
+    if (!same) return false;
+    // An entry that names a workspace is a moved sign-in this CLI keeps in step there (sharedBody): the pair put back
+    // names its workspace too, so the folder that moved it reads it (load) and never sends the spent one. An entry an
+    // older CLI wrote names none, and the pair put back names none either.
+    if (back !== null) {
+      await vault.set(read.api, typeof held?.workspace_id === "string" ? sharedBody(back) : JSON.stringify({ access_token: back.access_token, refresh_token: back.refresh_token }));
+    }
+    if (s !== null) rmSync(credentialsPath(env), { force: true });
+    return true;
+  },
+  /**
+   * The workspace the entry named by the address alone names beside the pair `read` holds (from readLegacy), or null:
+   * it names none (an older CLI wrote it), or it holds another pair now. Only this CLI writes a workspace there, from a
+   * pair RightNow named it for (a moved sign-in kept in step, sharedBody).
+   */
+  async entryWorkspace(read: Credentials, env: Env = process.env, vault: Vault | null = osVault(env)): Promise<string | null> {
+    if (!vault) return null;
+    const held = await entryAt(vault, read.api);
+    return held !== null && held.refresh_token === read.refresh_token && typeof held.workspace_id === "string" ? held.workspace_id : null;
+  },
+  /**
+   * A moved sign-in's (migrated_from_legacy) entry named by the address alone, when it holds another pair than this
+   * folder's own entry and names no workspace: an older CLI wrote it there since. That pair may be this sign-in, rotated
+   * by an older CLI that read it there (this folder's own refresh token is then spent), or another folder's sign-in.
+   * Returned with this record's workspace and end, beside the refresh token this folder's own entry holds, only to be
+   * proved (session.ts proveUnnamed), never as a sign-in. Null for anything else.
+   */
+  async readUnnamed(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<{ pair: Credentials; own: string; ownAccess: string | null } | null> {
+    if (!vault) return null;
+    const s = readPrivate<Saved>(credentialsPath(env));
+    if (!s || s.keychain !== true || s.migrated_from_legacy !== true || typeof s.api !== "string" || typeof s.workspace?.id !== "string" || typeof s.expires_utc !== "string") return null;
+    const at = entryOf(s);
+    if (at === null || !at.own) return null;
+    const own = await entryAt(vault, at.name);
+    if (own === null || own.workspace_id !== s.workspace.id || typeof own.refresh_token !== "string") return null;
+    const held = await entryAt(vault, s.api);
+    if (held === null || typeof held.workspace_id === "string" || typeof held.access_token !== "string" || typeof held.refresh_token !== "string") return null;
+    if (held.refresh_token === own.refresh_token) return null;
+    return {
+      pair: { api: s.api, access_token: held.access_token, refresh_token: held.refresh_token, expires_utc: s.expires_utc, workspace: s.workspace },
+      own: own.refresh_token,
+      // This folder's own access token: whether RightNow still takes it says whether its own refresh token is current.
+      ownAccess: typeof own.access_token === "string" ? own.access_token : null,
+    };
+  },
+  /**
+   * The pair this folder's own entry holds, for a moved sign-in (migrated_from_legacy) only: such a sign-in may read,
+   * and so refresh, the newer pair the entry named by the address alone holds (load), and the save of that refresh
+   * writes over this one. Null for any other record.
+   */
+  async ownEntryPair(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<{ access_token: string; refresh_token: string } | null> {
+    if (!vault) return null;
+    const s = readPrivate<Saved>(credentialsPath(env));
+    if (!s || s.keychain !== true || s.migrated_from_legacy !== true || typeof s.workspace?.id !== "string") return null;
+    const at = entryOf(s);
+    if (at === null || !at.own) return null;
+    const own = await entryAt(vault, at.name);
+    if (own === null || own.workspace_id !== s.workspace.id || typeof own.access_token !== "string" || typeof own.refresh_token !== "string") return null;
+    return { access_token: own.access_token, refresh_token: own.refresh_token };
+  },
+  /**
+   * Take the pair readUnnamed returned as this folder's own, once RightNow named this record's workspace for it: only
+   * while the record, its own entry (`own`) and the entry named by the address alone are still as they were read. That
+   * entry then names the workspace beside the pair (store.write with `from`), as it does for any moved sign-in. False
+   * when anything changed: the caller reads again.
+   */
+  async adoptUnnamed(pair: Credentials, own: string, env: Env = process.env, vault: Vault | null = osVault(env)): Promise<boolean> {
+    const now = await store.readUnnamed(env, vault);
+    if (now === null || now.own !== own || now.pair.api !== pair.api || now.pair.workspace.id !== pair.workspace.id || now.pair.refresh_token !== pair.refresh_token) return false;
+    await store.write(now.pair, env, vault, undefined, now.pair);
+    return true;
+  },
+  /**
+   * Sign out here (logout) of an older CLI's keychain sign-in that could not be proved this folder's (`read`, from
+   * readLegacy): its record and any sign-in still waiting go, as clear() does, and so does the entry named by the
+   * address alone while it holds the pair `read` names, so a sign-out never leaves those tokens on this machine. A pair
+   * written there since is not the one read, and stays.
+   */
+  async clearLegacy(read: Credentials, env: Env = process.env, vault: Vault | null = osVault(env)): Promise<void> {
+    if (vault) {
+      try {
+        const held = await entryAt(vault, read.api);
+        if (held !== null && held.refresh_token === read.refresh_token) await vault.delete(read.api);
+      } catch {
+        // nothing saved there, or nothing this machine can read
+      }
+    }
+    await store.clear(env, vault, true);
+  },
+  /**
+   * Hold the config folder's settle lock while an older CLI's keychain sign-in is proved and moved, or signed out
+   * (session.ts settleLegacy, signOut), so two commands never move the same sign-in at once: the second one waits, and
+   * then reads what the first one saved. Returns the release. While held, the lock's time is renewed every LOCK_BEAT_MS.
+   * A lock whose process is gone is taken over; one whose process runs is taken over only once its time has not been
+   * renewed for SETTLE_LOCK_STALE_MS, never for how long it has been held. One still held after SETTLE_LOCK_WAIT_MS,
+   * or a folder that takes no lock, lets the caller go on without it: every step of a settle still reads the record and
+   * the entry again before it writes. A stale lock this user cannot remove is waited on like a held one, never tried
+   * again at once: a strict hold ends as local_write once the wait is over, or at once where no wait changes it.
+   *
+   * `strict`: the same lock, for a step that must never run beside another (a refresh spends a refresh token; a sign-in
+   * saves only while its own pending record names it; a pending record is written or rewritten). One still held after
+   * STRICT_LOCK_WAIT_MS ends the call (lockBusy), never the sign-in. A folder that is not there holds no sign-in to keep
+   * apart, so there is nothing to hold; any other refusal is waited out the same way (Windows refuses a lock file
+   * another call is removing). `giveUp`: asked before each wait, and true ends the wait at once (lockBusy), as the CLI's
+   * end does for a refresh not sent yet.
+   */
+  async lockSettle(env: Env = process.env, o: { strict?: boolean; giveUp?: () => boolean } = {}): Promise<() => void> {
+    const path = join(configDir(env), SETTLE_LOCK);
+    const mine = randomBytes(8).toString("hex");
+    const until = Date.now() + (o.strict ? STRICT_LOCK_WAIT_MS : SETTLE_LOCK_WAIT_MS);
+    const late = (): boolean => Date.now() >= until || o.giveUp?.() === true;
+    let madeDir = false;
+    /** The last refusal to remove a lock judged stale: the end of a strict wait names it. */
+    let unremoved: unknown = null;
+    /** Since when Windows has refused a new lock file while none was there (EPERM), or null. */
+    let refusedSince: number | null = null;
+    // Written with the lock: a waiter tells this process from a new one Windows gave the same pid (aliveAs).
+    const start = startOf(process.pid);
+    for (;;) {
+      try {
+        const fd = openSync(path, "wx", 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, id: mine, ...(start !== null ? { start } : {}) }));
+        } finally {
+          closeSync(fd);
+        }
+        let held = true;
+        // The lock's time, renewed while it is held: a waiter takes a live holder's lock only once this stops.
+        const beat = setInterval(() => {
+          try {
+            if (readLock(path)?.id !== mine) return;
+            const now = new Date();
+            utimesSync(path, now, now);
+          } catch {
+            // the next beat tries again
+          }
+        }, lockBeatMs);
+        beat.unref?.();
+        return () => {
+          if (!held) return;
+          held = false;
+          clearInterval(beat);
+          // Only this call's own lock goes: one taken over as stale since is another call's now.
+          if (readLock(path)?.id === mine) rmSync(path, { force: true });
+        };
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EEXIST" && notPlainFile(path)) {
+          // A folder (or a link) named settle.lock: no wait and no removal changes it, and it is not this CLI's to delete.
+          if (!o.strict) return () => {};
+          throw notAFile(path);
+        }
+        if (code !== "EEXIST") {
+          if (!o.strict) return () => {};
+          // A strict hold never goes on without the lock: a lock file this user cannot make (another user's settle.lock,
+          // a full disk) can leave the records themselves writable, and two refreshes would then race. A folder not made
+          // yet (a first sign-in) is made as a save makes it, once; any refusal no wait changes ends the call as
+          // local_write at once. Only a passing refusal (Windows' EPERM or EBUSY while a file is deleted) is tried again.
+          if (code === "ENOENT" && !madeDir) {
+            madeDir = true;
+            try {
+              ensureDir(dirname(path), named(env));
+            } catch (made) {
+              throw lockRefused(made);
+            }
+            continue;
+          }
+          // Only EACCES is this user's right to make files there. ENOTDIR, EROFS and a folder still missing are not: a file
+          // stands in the folder's path, or the disk is read-only, so the folder is never named as the cause.
+          if (NO_LOCK_HERE.has(code ?? "")) throw lockRefused(e, code === "EACCES" ? dirname(path) : undefined);
+          // Windows' EPERM while no lock file is there: a removal still under way passes in a moment, a folder that
+          // refuses new files does not. Past a short wait it is the folder, named as such, never another command.
+          if (code === "EPERM" && !existsSync(path)) {
+            refusedSince ??= Date.now();
+            if (Date.now() - refusedSince >= NO_FILE_REFUSAL_MS) throw lockRefused(e, dirname(path));
+          } else {
+            refusedSince = null;
+          }
+          if (late()) throw refusedSince !== null ? lockRefused(e, dirname(path)) : lockBusy();
+          await new Promise((done) => setTimeout(done, 100));
+          continue;
+        }
+      }
+      refusedSince = null;
+      let stale: unknown = undefined;
+      try {
+        // How long since its holder last renewed it (its time is renewed while held, so this is never how long it is held).
+        const quiet = Date.now() - statSync(path).mtimeMs;
+        const at = readLock(path);
+        // A lock with no pid yet is being written: stale only once it has stayed so for a few seconds. One whose pid
+        // now names a process that started at another time is a holder gone, its pid given to a new process.
+        if (quiet > SETTLE_LOCK_STALE_MS || (typeof at?.pid === "number" ? !aliveAs(at.pid, at.start) : quiet > 5_000)) stale = at?.id ?? null;
+      } catch {
+        // gone meanwhile: the next try takes it
+      }
+      // A lock held by a live holder: the wait below is for that holder, not for a lock this user could not remove.
+      if (stale === undefined) unremoved = null;
+      if (stale !== undefined) {
+        try {
+          // Only the lock judged stale goes, never one another call took over a moment ago.
+          if ((readLock(path)?.id ?? null) === stale) rmSync(path, { force: true });
+          continue;
+        } catch (e) {
+          // Not removed. A refusal no wait changes ends a strict hold at once; anything else (Windows refuses a file
+          // another call is removing) is waited on like a held lock, never tried again at once.
+          unremoved = e;
+          const code = (e as NodeJS.ErrnoException).code ?? "";
+          if (NO_REMOVE_HERE.has(code)) {
+            if (o.strict) throw lockRefused(e);
+            return () => {};
+          }
+        }
+      }
+      if (late()) {
+        if (o.strict) throw unremoved !== null ? lockRefused(unremoved) : lockBusy();
+        return () => {};
+      }
+      await new Promise((done) => setTimeout(done, 100));
+    }
   },
   readPending(env: Env = process.env): Pending | null {
     return readPrivate<Pending>(pendingPath(env));
+  },
+  /**
+   * Mark a poll of the code `handle` as in flight here, before it is sent: another terminal the server answers second
+   * for that code then knows this one may still save its sign-in (pollsElsewhere). Returns what removes the mark, called
+   * once the poll's save ends. Only in the sign-in's folder as it stands (its pending record is there): a folder that
+   * is not there, or takes no file, gets no mark, and nothing fails for it.
+   */
+  markPoll(handle: string, env: Env = process.env): () => void {
+    let path: string;
+    try {
+      path = join(dirname(pendingPath(env)), `poll-${handleHash(handle).slice(0, 16)}.${process.pid}.${randomBytes(4).toString("hex")}.mark`);
+      closeSync(openSync(path, "wx", 0o600));
+    } catch {
+      return () => {};
+    }
+    return () => {
+      try {
+        rmSync(path, { force: true });
+      } catch {
+        // the next sweep takes it once this process is gone
+      }
+    };
+  },
+  /**
+   * Whether a poll of the code `handle` was sent here by a process that ended before its save did (a hard kill): its
+   * mark stayed behind, until the next save's sweep. RightNow may have redeemed the code with that poll's answer.
+   */
+  pollDied(handle: string, env: Env = process.env): boolean {
+    const head = handleHash(handle).slice(0, 16);
+    let names: string[];
+    try {
+      names = readdirSync(dirname(pendingPath(env)));
+    } catch {
+      return false;
+    }
+    return names.some((name) => {
+      const m = POLL_MARK.exec(name);
+      return m !== null && m[1] === head && !pidAlive(Number(m[2]));
+    });
+  },
+  /**
+   * Whether a poll of the code `handle` is in flight on this machine: a mark of it whose process still runs. A poll that
+   * already ended removed its mark after its save, so none left means no sign-in for this code is still to come here.
+   */
+  pollsElsewhere(handle: string, env: Env = process.env): boolean {
+    const head = handleHash(handle).slice(0, 16);
+    let names: string[];
+    try {
+      names = readdirSync(dirname(pendingPath(env)));
+    } catch {
+      // No folder to read: no poll of this code holds a mark here.
+      return false;
+    }
+    return names.some((name) => {
+      const m = POLL_MARK.exec(name);
+      return m !== null && m[1] === head && pidAlive(Number(m[2]));
+    });
   },
   writePending(p: Pending, env: Env = process.env): void {
     writePrivate(pendingPath(env), p, env);
   },
   clearPending(env: Env = process.env): void {
-    rmSync(pendingPath(env), { force: true });
+    removeRecord(pendingPath(env));
+  },
+  /**
+   * Make the sign-in's folder ready for a save that follows an answer from RightNow (a refresh, a code redeemed), before
+   * that request is sent: the folder made and checked private (ensureDir, which on Windows runs programs that take up to
+   * a second or more), and the record checked replaceable (a read-only record, or a folder in its place, refuses the
+   * save, so the request is never sent). After the answer only the write, its sync and the rename remain, so a CLI
+   * killed in that moment rarely leaves the spent token saved. A folder made ready less than PREPARED_MS ago is not
+   * made ready again (a device code is polled every few seconds), and a save in it skips the check. endPrepared ends
+   * that at once.
+   */
+  prepareSave(env: Env = process.env): void {
+    const path = credentialsPath(env);
+    const dir = dirname(path);
+    if (prepared === null || prepared.dir !== dir || Date.now() >= prepared.until) {
+      prepared = null;
+      ensureDir(dir, named(env));
+      prepared = { dir, until: Date.now() + PREPARED_MS };
+    }
+    if (notPlainFile(path)) throw notAFile(path);
+    if (readOnlyHere(path)) throw readOnlyRecord(path);
+  },
+  /** The folder prepareSave made ready is checked again at the next save. */
+  endPrepared(): void {
+    prepared = null;
+  },
+  /**
+   * Write a pending record under the settle lock, held strictly: it never lands between a sign-in's look at its own
+   * record and the save and clear after it (session.ts saveIfOurs), nor beside a `login --new`'s clear or a sign-out.
+   * `ours`, for a rewrite of a record already there (a code's longer interval after slow_down, the why it is kept with):
+   * the record is written only while `ours` still holds once the lock is in, so a rewrite never brings back a record a
+   * newer sign-in replaced or a sign-out cleared. A new record takes none: it replaces whatever is there. True once
+   * written. A lock that does not come in time throws (lockBusy), and nothing is written.
+   */
+  async putPending(p: Pending, env: Env = process.env, ours?: () => boolean): Promise<boolean> {
+    const unlock = await store.lockSettle(env, { strict: true });
+    try {
+      if (ours !== undefined && !ours()) return false;
+      store.writePending(p, env);
+      return true;
+    } finally {
+      unlock();
+    }
+  },
+  /** Clear the pending record only while `ours` still holds, under the same lock as putPending. True once cleared. */
+  async dropPending(ours: () => boolean, env: Env = process.env): Promise<boolean> {
+    const unlock = await store.lockSettle(env, { strict: true });
+    try {
+      if (!ours()) return false;
+      store.clearPending(env);
+      return true;
+    } finally {
+      unlock();
+    }
   },
 };

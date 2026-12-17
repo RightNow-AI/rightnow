@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { call, isLoopback } from "../api/client.ts";
 import { approveLines, nextLine, nextStep } from "../core/output.ts";
 import { marks } from "../core/style.ts";
-import { CLIENT_ID, REQUEST_SCOPE, revokeReplaced, saveIssued, toCredentials, type Env } from "./session.ts";
+import { CLIENT_ID, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, toCredentials, type Admit, type Env } from "./session.ts";
 import { store, type BrowserPending, type Credentials } from "./store.ts";
 
 /**
@@ -94,6 +94,44 @@ export function openBrowser(url: string, base: string, env: Env = process.env, p
   }
 }
 
+/** A run's page `run --open` may hand to the opener: the console's page for that run, in its workspace, or its Kit tab. */
+export function runPageOk(url: string, id: string): boolean {
+  const m = /^https:\/\/www\.rightnowai\.co\/dashboard\/(?:[A-Za-z0-9_-]{1,64}\/)?optimizations\/([A-Za-z0-9_-]{6,64})(?:\?tab=kit#run-kit)?$/.exec(url);
+  return m !== null && m[1] === id;
+}
+
+/** The platform's opener, started apart from the CLI. A failed spawn is ignored: the page is printed anyway. */
+function startOpener(argv: string[]): void {
+  try {
+    const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", () => {});
+    child.unref();
+  } catch {
+    // the page is printed anyway
+  }
+}
+
+/**
+ * Open a run's page in this machine's own browser (`run --open`, from the person's own shell): only a page runPageOk
+ * takes for this run, only where a browser can open (browserHere: no CI, no SSH, no sandbox), and never with a loopback
+ * API (a test or a local stand-in). True when the opener was started. The sign-in's own opener (openerAllowed) is not
+ * widened by it. `o` is a test's stand-in for the machine and the opener.
+ */
+export function openRunPage(url: string, id: string, base: string,
+  o: { env?: Env; plat?: string; which?: Which; net?: typeof networkInterfaces; start?: (argv: string[]) => void } = {}): boolean {
+  const env = o.env ?? process.env;
+  const plat = o.plat ?? platform();
+  const which = o.which ?? Bun.which;
+  try {
+    if (isLoopback(new URL(base).hostname)) return false;
+  } catch {
+    return false;
+  }
+  if (!runPageOk(url, id) || browserHere(env, plat, which, o.net) !== "open") return false;
+  (o.start ?? startOpener)(openerArgv(url, plat, env, which));
+  return true;
+}
+
 /** Whether this machine has no address but its own: a sandbox with no network. */
 function onlyInternal(net: ReturnType<typeof networkInterfaces>): boolean {
   const all = Object.values(net).flat();
@@ -131,17 +169,18 @@ function inWsl(env: Env): boolean {
  * what to do with no browser here, then the wait when there is one. `open` is false with --no-browser: nothing opened,
  * so the step starts with opening the link.
  */
-export function browserLines(link: string, waitS: number, open = true): string[] {
+export function browserLines(link: string, waitS: number, open = true, device = "rightnow login --device"): string[] {
   const m = marks();
-  const [step, ...block] = approveLines(link, null, [["Else", "Ctrl-C, then rightnow login --device"]]);
+  // `device` is the code sign-in of the same scope and workspace (rule 5): a person who switches never loses them.
+  const [step, ...block] = approveLines(link, null, [["Else", `Ctrl-C, then ${device}`]]);
   return [
-    open ? step! : `${m.wait} Open the link and press Allow to sign in this terminal`,
+    open ? step! : `${m.wait} Open the link and press Authorize to sign in this terminal`,
     ...block,
-    ...(waitS > 0 ? [`${m.going} Waiting up to ${waitS} s for the Allow...`] : []),
+    ...(waitS > 0 ? [`${m.going} Waiting up to ${waitS} s for the owner to press Authorize...`] : []),
   ];
 }
 
-/** The five pages, as constants. Nothing from a request is ever put into one. */
+/** The listener's pages, as constants. Nothing from a request is ever put into one. */
 const PAGE = (heading: string, line: string): string => `<!doctype html><meta charset="utf-8"><title>RightNow</title><h1>${heading}</h1><p>${line}</p>`;
 
 const HEADERS: Record<string, string> = {
@@ -157,6 +196,8 @@ const PAGES = {
   done: PAGE("This terminal is signed in", "You can close this tab and go back to your terminal."),
   denied: PAGE("Nothing was signed in", "You turned this sign-in down. You can close this tab."),
   failed: PAGE("This terminal is not signed in", "Run rightnow login again in your terminal."),
+  other: PAGE("This terminal is not signed in", "This sign-in was for another workspace than the terminal asked for, so it was not kept. Your terminal says what to run next."),
+  replaced: PAGE("This sign-in was not kept", "A newer sign-in on this machine, or a sign-out, replaced it. You can close this tab."),
   already: PAGE("This sign-in is already finished", "You can close this tab."),
   notThis: PAGE("This is not the sign-in this terminal waits for", "You can close this tab."),
 } as const;
@@ -165,7 +206,11 @@ const html = (body: string, status = 200): Response => new Response(body, { stat
 /** 303 to a path of this listener itself. */
 const see = (path: string): Response => new Response(null, { status: 303, headers: { ...HEADERS, Location: path } });
 
-export type BrowserOutcome = "access_denied" | "expired" | "failed";
+/**
+ * How a browser sign-in ended without one: turned down, expired, failed, or (login --workspace) allowed in another
+ * workspace than the one asked for, or in one RightNow did not name. The last two were never saved.
+ */
+export type BrowserOutcome = "access_denied" | "expired" | "failed" | "other_workspace" | "workspace_unverified";
 
 /** The wait ended without a sign-in: the pending record already carries the outcome. */
 export class BrowserEnded extends Error {
@@ -214,6 +259,15 @@ const PROCESS_STOPS: Stops = {
 /** The exit code of a wait a signal stopped, as a POSIX shell reports it: 128 plus the signal's number. */
 const STOP_EXIT: Record<StopSignal, number> = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
 
+/**
+ * The window of a browser request when the caller names none: the most the API takes. A caller that closes its listener
+ * sooner pushes its own (60 to 600 s), so the request ends with the listener and the console says so (S10).
+ */
+export const REQUEST_WINDOW_S = 600;
+
+/** A request window the API takes: a whole number of seconds, 60 to 600. */
+export const requestWindow = (s: number): number => Math.max(60, Math.min(REQUEST_WINDOW_S, Math.ceil(Number.isFinite(s) ? s : REQUEST_WINDOW_S)));
+
 /** The command that starts a stopped sign-in of this scope again, as a person types it: --request kept. */
 const startAgain = (scope: string): string => nextLine(nextStep(["login"], null, { request: scope === REQUEST_SCOPE || undefined }));
 
@@ -230,18 +284,28 @@ const pingNonce = (): string => randomBytes(16).toString("base64url");
  * close(), which end the wait. A stop while it waits (Ctrl-C, SIGTERM, or a closed terminal outside the keeper) clears
  * this process's own record, so the next `rightnow login` starts clean, and ends the CLI with 130, 143 or 129. The
  * keeper marks its record ended instead, so the call watching it reads the end. The line a stop says names `again`:
- * the caller's own command (with --new when it has it), else this scope's. A pair the exchange got but this machine
- * could not save is revoked, and the wait throws the save's own error as it is, not a plain failed sign-in.
+ * the caller's own command (with --new and --workspace when it has them), else this scope's. A pair the exchange got
+ * but this machine could not save is revoked, and the wait throws the save's own error as it is, not a plain failed
+ * sign-in. `o.windowS` is how long the request lives (requestWindow: the listener's own bound), and `o.admit` checks
+ * the pair before anything is saved (login --workspace): a pair it refuses is revoked, the sign-in saved here stays as
+ * it was (nothing of it is replaced or revoked), and the wait ends with that refusal as its outcome. `o.workspace` is
+ * that pin as the record names it, so a later login with another pin, or none, never waits on this page. An Allow that
+ * comes once this page's record names it no more (a `login --new` or another sign-in started since, or a sign-out)
+ * saves nothing and ends nothing here: its pair is revoked, the browser lands on /replaced, and the wait throws
+ * replacedSignIn (saveIfOurs).
  */
-export async function startBrowser(base: string, env: Env, scope: string, label: string, now: number, stops: Stops = PROCESS_STOPS, again: string = startAgain(scope)): Promise<BrowserWait> {
+export async function startBrowser(base: string, env: Env, scope: string, label: string, now: number, stops: Stops = PROCESS_STOPS, again: string = startAgain(scope),
+  o: { windowS?: number; admit?: Admit; workspace?: string | null } = {}): Promise<BrowserWait> {
   const pkce = makePkce();
-  let waitS = 600;
+  const lives = requestWindow(o.windowS ?? REQUEST_WINDOW_S);
+  let waitS = lives;
   let port = 0;
   let server: ReturnType<typeof Bun.serve>;
   let taken = false;
   /** The exchange is under way: a close() now lets it finish, and its answer still ends the wait. */
   let exchanging = false;
-  let result: { kind: "creds"; creds: Credentials } | { kind: "outcome"; outcome: BrowserOutcome } | null = null;
+  /** `replaced`: the Allow came after a newer sign-in or a sign-out took this page's record (saveIfOurs). */
+  let result: { kind: "creds"; creds: Credentials } | { kind: "outcome"; outcome: BrowserOutcome } | { kind: "replaced" } | null = null;
   let endTimer: ReturnType<typeof setTimeout> | null = null;
   /** When the armed stop fires. */
   let endAt = Number.POSITIVE_INFINITY;
@@ -296,7 +360,9 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
         };
         if (url.pathname === "/done") return result?.kind === "creds" ? last(PAGES.done) : html(PAGES.notThis, 404);
         if (url.pathname === "/denied") return result?.kind === "outcome" && result.outcome === "access_denied" ? last(PAGES.denied) : html(PAGES.notThis, 404);
-        if (url.pathname === "/failed") return result?.kind === "outcome" && result.outcome === "failed" ? last(PAGES.failed) : html(PAGES.notThis, 404);
+        if (url.pathname === "/failed") return result?.kind === "outcome" && (result.outcome === "failed" || result.outcome === "workspace_unverified") ? last(PAGES.failed) : html(PAGES.notThis, 404);
+        if (url.pathname === "/other") return result?.kind === "outcome" && result.outcome === "other_workspace" ? last(PAGES.other) : html(PAGES.notThis, 404);
+        if (url.pathname === "/replaced") return result?.kind === "replaced" ? last(PAGES.replaced) : html(PAGES.notThis, 404);
         if (url.pathname !== "/callback") return html(PAGES.notThis, 404);
         const state = url.searchParams.get("state") ?? "";
         // Length first, then constant time; a mismatch is ignored and the wait goes on.
@@ -331,20 +397,39 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
           });
           if (r.status !== 200) throw new Error(`the exchange was refused with ${r.status}`);
           const creds = toCredentials(base, r.body, Date.now());
-          const old = await store.read(env);
+          // A pair from another workspace than the one asked for is ended at once and never saved: the sign-in saved
+          // here is neither replaced nor revoked (S1).
+          const refused = o.admit ? await o.admit(creds).catch(() => "workspace_unverified" as const) : null;
+          if (refused !== null) {
+            await revoke(base, creds.refresh_token);
+            result = { kind: "outcome", outcome: refused };
+            stopAfter(2);
+            notify?.();
+            return see(refused === "other_workspace" ? "/other" : "/failed");
+          }
+          // Saved with this page's request id (its hash, on disk only): the sign-in names the page it came from. Only
+          // while this page's own record still names it: a newer page's (a `login --new` since), another sign-in's or
+          // a sign-out's is not this page's to undo, so its pair is revoked and nothing here changes (saveIfOurs).
+          const ours = (): boolean => {
+            const p = store.readPending(env);
+            return p !== null && "method" in p && p.pid === process.pid && p.link === link;
+          };
+          let saved: Awaited<ReturnType<typeof saveIfOurs>>;
           try {
-            // Saved with this page's request id (its hash, on disk only): the sign-in names the page it came from.
-            await saveIssued(base, creds, env, requestId);
+            saved = await saveIfOurs(base, creds, env, requestId, ours, () => store.clearPending(env));
           } catch (e) {
             unsaved = { error: e };
             throw e;
           }
-          // Only this keeper's own record goes: a newer page's (a `login --new` since) is not this page's to end.
-          const p = store.readPending(env);
-          if (p !== null && "method" in p && p.pid === process.pid && p.link === link) store.clearPending(env);
+          if (!saved.saved) {
+            result = { kind: "replaced" };
+            stopAfter(2);
+            notify?.();
+            return see("/replaced");
+          }
           // The sign-in this one replaced here is ended on RightNow too. The browser is not held for it: the wait
           // returns only once it is answered.
-          revoking = revokeReplaced(base, old, creds);
+          revoking = revokeReplaced(base, saved.old, creds);
           result = { kind: "creds", creds };
           stopAfter(2);
           notify?.();
@@ -399,7 +484,7 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
       path: PAR_PATH,
       retry: false,
       pass: [400, 404, 410],
-      body: { client_id: CLIENT_ID, redirect_uri, code_challenge: pkce.challenge, code_challenge_method: "S256", state: pkce.state, scope, device_label: label, expires_in: 600 },
+      body: { client_id: CLIENT_ID, redirect_uri, code_challenge: pkce.challenge, code_challenge_method: "S256", state: pkce.state, scope, device_label: label, expires_in: lives },
     });
     const uri = typeof r.body?.request_uri === "string" ? r.body.request_uri : "";
     const expiresIn = typeof r.body?.expires_in === "number" && Number.isFinite(r.body.expires_in) ? r.body.expires_in : 0;
@@ -415,8 +500,26 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
   const link = `${AUTHORIZE_ORIGIN}/cli/authorize#${requestId}`;
   // The pushed request's own window is the sign-in's: the record names it, and the wait ends with it.
   const expiresUtc = new Date(now + waitS * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const pending: BrowserPending = { method: "browser", api: base, scope, link, port, pid: process.pid, started_utc: new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z"), expires_utc: expiresUtc };
-  store.writePending(pending, env);
+  const pending: BrowserPending = {
+    method: "browser",
+    api: base,
+    scope,
+    link,
+    port,
+    pid: process.pid,
+    started_utc: new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z"),
+    expires_utc: expiresUtc,
+    ...(typeof o.workspace === "string" ? { workspace: o.workspace } : {}),
+  };
+  // Under the config folder's lock (store.putPending): never during another sign-in's save, whose clear after it would
+  // take this record along and turn this page's Allow into a revoked one. A lock that does not come in time ends the
+  // start: the listener stops, and the page was never shown.
+  try {
+    await store.putPending(pending, env);
+  } catch (e) {
+    close();
+    throw e;
+  }
 
   /**
    * A stop while the wait runs. A sign-in already saved, or an exchange under way, is let finish: the listener stops
@@ -428,7 +531,8 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
    */
   const stopWait = (signal: StopSignal): void => {
     stopAsked = true;
-    if (result?.kind === "creds" || exchanging) {
+    // A sign-in saved, or one replaced (its answer is already in), ends as it is.
+    if (result?.kind === "creds" || result?.kind === "replaced" || exchanging) {
       close();
       return;
     }
@@ -454,11 +558,12 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
     });
     try {
       // The expiry, or the listener stopped by close(), ends the wait as surely as a callback does: the record already
-      // carries the moment.
+      // carries the moment. An Allow whose exchange started before the expiry is let finish (its call is bounded): its
+      // answer ends the wait, saved or not, so a pair RightNow issued is never cut off before its save.
       while (result === null && !finished) {
         const left = Date.parse(expiresUtc) - Date.now();
-        if (left <= 0) break;
-        await Promise.race([arrived, Bun.sleep(Math.min(500, left))]);
+        if (left <= 0 && !exchanging) break;
+        await Promise.race([arrived, Bun.sleep(Math.min(500, Math.max(left, 100)))]);
       }
       if (result === null) {
         close();
@@ -474,8 +579,12 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
         if (unsaved !== null) throw unsaved.error;
         throw new BrowserEnded(result.outcome);
       }
+      // Its record named another sign-in by the Allow, or none: that one stands, and this pair was revoked.
+      if (result.kind === "replaced") throw replacedSignIn();
       // A stop came or not, the revoke is answered first: the CLI's exit right after this would cut it off.
       await revoking;
+      // The pair this call issued (store.tracking): the exchange ran in the listener, so it is named here.
+      store.noteIssued(result.creds);
       return result.creds;
     } finally {
       for (const h of held) stops.off(h.signal, h.stop);

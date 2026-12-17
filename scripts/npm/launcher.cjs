@@ -98,6 +98,20 @@ function versionReason(ownManifest, platformManifest) {
   return null;
 }
 
+/**
+ * The names Bun reads from the environment before the binary's own code starts (BUN_RUNTIME_ENV in
+ * src/core/packages.ts). The binary carries the Bun runtime and no compile flag turns them off: a preload BUN_OPTIONS names
+ * that is not there stops every command, and BUN_BE_BUN starts the binary as Bun itself.
+ */
+const BUN_RUNTIME_ENV = ["BUN_OPTIONS", "BUN_BE_BUN"];
+
+/** The environment the binary starts with: this one without BUN_RUNTIME_ENV, in any case of the name, and nothing else changed. */
+function childEnv(env) {
+  const out = {};
+  for (const [k, v] of Object.entries(env)) if (!BUN_RUNTIME_ENV.includes(k.toUpperCase())) out[k] = v;
+  return out;
+}
+
 /** The platform package's package.json and binary. */
 function platformPaths(target) {
   const manifest = require.resolve(`@rightnowai/cli-${target}/package.json`);
@@ -150,7 +164,7 @@ function run() {
   // Windows refuses a file it cannot run at once (spawn throws, no error event): the same message as the event below.
   let child;
   try {
-    child = spawn(bin, process.argv.slice(2), { stdio: "inherit" });
+    child = spawn(bin, process.argv.slice(2), { stdio: "inherit", env: childEnv(process.env) });
   } catch (err) {
     process.stderr.write(`rightnow: could not start ${bin}: ${err && err.message}\n`);
     return process.exit(1);
@@ -180,5 +194,5 @@ function run() {
 
 // run is exported for the npm package rightnow-cli, whose bin is only `require("@rightnowai/cli/bin/rightnow.js").run()`:
 // both names start this one launcher. A require alone starts nothing.
-module.exports = { platformFor, run, sha256File, unsignedReason, versionReason };
+module.exports = { BUN_RUNTIME_ENV, childEnv, platformFor, run, sha256File, unsignedReason, versionReason };
 if (require.main === module) run();

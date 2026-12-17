@@ -48,10 +48,19 @@ describe("a command under another name", () => {
     for (const word of ["auth", "signin", "sign-in"]) expect((await cli(word, "--human")).err, word).toContain("\n  Did you mean: rightnow login\n");
   });
 
-  test("the agent's message and hint stay as they were", async () => {
+  test("the agent's message stays as it was, and its hint and error.data name the command meant", async () => {
     const r = await cli("ls", "--json");
     expect(r.code).toBe(2);
-    expect(JSON.parse(r.out).error).toEqual({ code: "usage", message: '"ls" is not a rightnow command.', hint: "Run `rightnow --help` for the list.", exit: 2, retry_safe: false });
+    expect(JSON.parse(r.out).error).toEqual({
+      code: "usage",
+      message: '"ls" is not a rightnow command.',
+      hint: "Did you mean `rightnow runs`? Run `rightnow --help` for the list.",
+      exit: 2,
+      retry_safe: false,
+      data: { did_you_mean: "runs" },
+    });
+    // upgrade names no command of rightnow's: no guess.
+    expect(JSON.parse((await cli("upgrade", "--json")).out).error).not.toHaveProperty("data");
   });
 });
 
@@ -108,6 +117,56 @@ describe("a word a command does not take", () => {
     expect(version.err).toContain("\n  Try: rightnow version --help\n");
     // Help still answers with a word given.
     expect((await cli("whoami", "extra", "--help")).code).toBe(0);
+  });
+
+  test("a refusal quotes a malformed flag by its name only, never the value typed after it", async () => {
+    const eq = await cli("whoami", "--Api_Key=MARK-xyz-one", "--json");
+    expect(eq.code).toBe(2);
+    expect(eq.out + eq.err).not.toContain("MARK-xyz-one");
+    expect(JSON.parse(eq.out).error).toMatchObject({ code: "usage", message: '"--Api_Key" is not a flag this command reads.' });
+    // One dash, with a value after =: the name again, never the value.
+    const dash = await cli("whoami", "-k=MARK-xyz-two", "--json");
+    expect(dash.code).toBe(2);
+    expect(dash.out + dash.err).not.toContain("MARK-xyz-two");
+    expect(JSON.parse(dash.out).error.message).toBe('"-k" is not a flag this command reads. Flags start with two dashes.');
+    // A flag alone, with no command: the same.
+    const alone = await cli("--token=MARK-xyz-three", "--json");
+    expect(alone.code).toBe(2);
+    expect(alone.out + alone.err).not.toContain("MARK-xyz-three");
+    expect(JSON.parse(alone.out).error.message).toBe('"--token" is not a rightnow option.');
+    // Text that is no name at all (a key pasted where a flag goes) is never quoted.
+    const pasted = `--${"Q".repeat(48)}`;
+    const long = await cli("whoami", pasted, "--json");
+    expect(long.code).toBe(2);
+    expect(long.out + long.err).not.toContain("Q".repeat(48));
+    expect(JSON.parse(long.out).error.message).toBe("A flag given is not one this command reads.");
+  });
+
+  test("a stray word as long as a pasted key is never quoted back; a short word still is", async () => {
+    const key = `hf_${"a1B2".repeat(9)}`;
+    const r = await cli("doctor", key, "--json");
+    expect(r.code).toBe(2);
+    expect(r.out + r.err).not.toContain(key);
+    expect(JSON.parse(r.out).error).toMatchObject({ code: "usage", message: "A word given is not an argument of rightnow doctor." });
+  });
+
+  test("a pasted key typed where a command goes is never quoted back: as the command, under a group, or after help", async () => {
+    const key = `hf_${"a1B2".repeat(11)}`;
+    for (const args of [[key], ["kit", key], ["help", key], [key, "--human", "--json"]]) {
+      const r = await cli(...args, ...(args.includes("--json") ? [] : ["--json"]));
+      expect(r.code, args.join(" ")).toBe(2);
+      expect(r.out + r.err, args.join(" ")).not.toContain(key);
+      expect(JSON.parse(r.out).error.code, args.join(" ")).toBe("usage");
+    }
+    expect(JSON.parse((await cli(key, "--json")).out)).toMatchObject({ command: "help", error: { message: "A word given is not a rightnow command." } });
+    expect(JSON.parse((await cli("kit", key, "--json")).out)).toMatchObject({ command: "kit", error: { message: "A word given is not a kit command." } });
+    for (const args of [[key], ["kit", key], ["help", key]]) {
+      const r = await cli(...args, "--human");
+      expect(r.code, args.join(" ")).toBe(2);
+      expect(r.out + r.err, args.join(" ")).not.toContain(key);
+    }
+    // A short mistyped word is still quoted, as a person reads it.
+    expect(JSON.parse((await cli("kit", "pul", "--json")).out).error.message).toBe('"pul" is not a kit command.');
   });
 
   test("a flag's value is not a stray word: login --wait 5 still runs", async () => {

@@ -1,9 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { Command } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
-import type { CliError } from "../src/core/errors.ts";
-import type { Io } from "../src/core/output.ts";
+import { retrySafe } from "../src/core/codes.ts";
+import { CliError } from "../src/core/errors.ts";
+import { event, type Io } from "../src/core/output.ts";
+import { stopBackground, windowCall } from "../src/trace/background.ts";
 import { RECORD_COMMAND, startRecorder } from "../src/trace/record.ts";
 
 /** A fake engine: answers chat completions three ways, chosen by a marker in the request body. */
@@ -123,6 +126,47 @@ describe("trace record", () => {
     expect(e.exit).toBe("refused");
   });
 
+  test("a file made at --out during the recording is never replaced: the trace is kept beside it, and the command refuses", async () => {
+    const up = tracked(fakeUpstream());
+    const free = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
+    const port = free.port;
+    free.stop(true);
+    const where = mkdtempSync(join(import.meta.dir, "../tmp-test-record-"));
+    const out = join(where, "t.json");
+    const stop = new AbortController();
+    // Once recording: one request through, then another program writes --out, then the recording is stopped.
+    const live: Io = {
+      ...io,
+      signal: stop.signal,
+      onEvent: (e) => {
+        if (e.event !== "recording") return;
+        void (async () => {
+          await (await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", body: body("nonstream") })).arrayBuffer();
+          await Bun.sleep(50);
+          writeFileSync(out, "theirs");
+          stop.abort();
+        })();
+      },
+    };
+    try {
+      let e: CliError | undefined;
+      try {
+        await RECORD_COMMAND.run(run(["trace", "record", "--upstream", `http://127.0.0.1:${up.port}`, "--listen", `127.0.0.1:${port}`, "--seconds", "10", "--out", out]), live);
+      } catch (x) {
+        e = x as CliError;
+      }
+      expect([e?.code, e?.exit]).toEqual(["exists", "refused"]);
+      expect(readFileSync(out, "utf8")).toBe("theirs");
+      const kept = e!.data!.file as string;
+      expect(dirname(kept)).toBe(dirname(out));
+      expect(e!.hint).toContain(kept);
+      expect(JSON.parse(readFileSync(kept, "utf8")).schema).toBe("rightnow-trace.v1");
+      expect(readdirSync(where).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      rmSync(where, { recursive: true, force: true });
+    }
+  }, 20000);
+
   test("an unreachable upstream answers one 502 and records a skip", async () => {
     const dead = tracked(Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("x") }));
     const deadPort = dead.port;
@@ -185,4 +229,143 @@ describe("trace record: what an engine may send back", () => {
     const r = rec.stop();
     expect(r.rows.map((x) => [x[1], x[3], x[4]])).toEqual([[11, 600, 1]]);
   });
+});
+
+/** A loopback port free now. */
+function freePort(): number {
+  const s = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
+  const port = s.port as number;
+  s.stop(true);
+  return port;
+}
+
+describe("trace record: a full trace, a busy address, an --out it cannot write, the upload size", () => {
+  test("past the most one trace takes, every request still passes through, the first are kept and the rest only counted", async () => {
+    const up = tracked(fakeUpstream());
+    let full = 0;
+    const rec = startRecorder({ upstream: `http://127.0.0.1:${up.port}`, host: "127.0.0.1", port: 0, maxRows: 2, onFull: () => full++ });
+    for (let i = 0; i < 4; i++) {
+      const res = await fetch(`http://127.0.0.1:${rec.port}/v1/chat/completions`, { method: "POST", body: body("nonstream") });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { usage: { prompt_tokens: number } }).usage.prompt_tokens).toBe(120);
+      await Bun.sleep(30);
+    }
+    await Bun.sleep(100);
+    const s = rec.stop();
+    expect([s.rows.length, s.recorded, s.left_out, full]).toEqual([2, 2, 2, 1]);
+  }, 15000);
+
+  test("a --listen address another program holds is listen_busy, never safe to run unchanged, with a free port as its next step", async () => {
+    const holder = tracked(Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") }));
+    const where = mkdtempSync(join(import.meta.dir, "../tmp-test-record-"));
+    try {
+      const out = join(where, "t.json");
+      const e = await catchRun(["trace", "record", "--upstream", "http://127.0.0.1:1", "--listen", `127.0.0.1:${holder.port}`, "--seconds", "10", "--out", out]);
+      expect([e.code, e.exit, retrySafe(e.code)]).toEqual(["listen_busy", "refused", false]);
+      const listen = e.next![0]!.arguments.listen as string;
+      expect(listen).toMatch(/^127\.0\.0\.1:[0-9]+$/);
+      expect(listen).not.toBe(`127.0.0.1:${holder.port}`);
+      expect(e.hint).toContain(`--listen ${listen}`);
+      expect(e.next![0]!.arguments.out).toBe(out);
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      rmSync(where, { recursive: true, force: true });
+    }
+  });
+
+  test("an --out in a folder that is not there is refused before the window starts, never after it", async () => {
+    const where = mkdtempSync(join(import.meta.dir, "../tmp-test-record-"));
+    try {
+      const t0 = Date.now();
+      const e = await catchRun(["trace", "record", "--upstream", "http://127.0.0.1:1", "--listen", `127.0.0.1:${freePort()}`, "--seconds", "10", "--out", join(where, "missing", "t.json")]);
+      expect(Date.now() - t0).toBeLessThan(5000);
+      expect([e.code, e.exit, e.data, retrySafe(e.code)]).toEqual(["out_unusable", "usage", { reason: "no_folder" }, false]);
+      expect(e.message).not.toContain(where);
+      expect(readdirSync(where)).toEqual([]);
+    } finally {
+      rmSync(where, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("an --out that names a folder is refused as a folder, before the window starts", async () => {
+    const where = mkdtempSync(join(import.meta.dir, "../tmp-test-record-"));
+    try {
+      const e = await catchRun(["trace", "record", "--upstream", "http://127.0.0.1:1", "--listen", `127.0.0.1:${freePort()}`, "--seconds", "10", "--out", where, "--force"]);
+      expect([e.code, e.data]).toEqual(["out_unusable", { reason: "is_folder" }]);
+    } finally {
+      rmSync(where, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("the result says whether the trace fits one upload, and names the upload step when it does", async () => {
+    const up = tracked(fakeUpstream());
+    const port = freePort();
+    const where = mkdtempSync(join(import.meta.dir, "../tmp-test-record-"));
+    const out = join(where, "t.json");
+    const stop = new AbortController();
+    const live: Io = {
+      ...io,
+      signal: stop.signal,
+      onEvent: (e) => {
+        if (e.event !== "recording") return;
+        void (async () => {
+          await (await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", body: body("nonstream") })).arrayBuffer();
+          await Bun.sleep(50);
+          stop.abort();
+        })();
+      },
+    };
+    try {
+      const r = await RECORD_COMMAND.run(run(["trace", "record", "--upstream", `http://127.0.0.1:${up.port}`, "--listen", `127.0.0.1:${port}`, "--seconds", "10", "--out", out]), live);
+      const data = r.data as { upload: { too_big: boolean; gzip_bytes: number }; full: boolean; left_out: number };
+      expect(data.upload.too_big).toBe(false);
+      expect(data.upload.gzip_bytes).toBeGreaterThan(0);
+      expect([data.full, data.left_out]).toEqual([false, 0]);
+      expect(r.next!.map((n) => n.tool)).toEqual(["rightnow_trace_show", "rightnow_trace_upload"]);
+    } finally {
+      rmSync(where, { recursive: true, force: true });
+    }
+  }, 20000);
+});
+
+describe("trace windows over MCP: one window a file", () => {
+  test("the same file spelled another way (through a link to its folder, or in another case where names ignore case) is refused while its window runs", async () => {
+    const where = mkdtempSync(join(import.meta.dir, "../tmp-test-record-"));
+    mkdirSync(join(where, "real"));
+    symlinkSync(join(where, "real"), join(where, "link"), "junction");
+    let started = 0;
+    const cmd: Command = {
+      words: ["trace", "record"],
+      summary: "a window that runs until it is stopped",
+      params: [],
+      readOnly: false,
+      async run(_p, wio) {
+        started++;
+        event(wio, { event: "recording", seconds: 3600, listen: "http://127.0.0.1:1" });
+        await new Promise((done) => wio.signal!.addEventListener("abort", done));
+        throw new CliError("trace_stopped", "Stopped.", "failed");
+      },
+    };
+    const mcpIo: Io = { out: () => {}, err: () => {}, json: true, waitCapS: 1 };
+    const callOf = (out: string) => {
+      const args = { out, seconds: 3600 };
+      return windowCall(cmd, parse(["trace", "record", "--out", out, "--seconds", "3600"], new Set()), args, mcpIo, "recording");
+    };
+    try {
+      const first = await callOf(join(where, "real", "t.json"));
+      expect((first.data as { state: string }).state).toBe("recording");
+      const other = process.platform === "win32" || process.platform === "darwin" ? "T.json" : "t.json";
+      let e: CliError | undefined;
+      try {
+        await callOf(join(where, "link", other));
+      } catch (x) {
+        e = x as CliError;
+      }
+      expect(e?.code).toBe("call_running");
+      expect(started).toBe(1);
+    } finally {
+      await stopBackground();
+      rmSync(where, { recursive: true, force: true });
+    }
+  }, 20000);
 });

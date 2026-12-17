@@ -10,7 +10,38 @@ import { createHash, createPublicKey, verify, type KeyObject } from "node:crypto
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
-import { binaryName, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
+import { binaryName, BOM_FILE, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
+
+/** Signing and publishing check the same pins. Rotate this list and src/kit/keys.ts together. */
+export const RELEASE_KIT_KEYS: Readonly<Record<string, string>> = Object.freeze({
+  "kit-2026-12-a": "Gy28Gd3HwI5l0f6xcBcIWs/viYh1LnHTQnExS9yYgXc=",
+  "kit-2026-12-b": "x7uIjp1uMsChvH0PUXawVW+l8ZWMsZJr1OmlrVcVhEU=",
+});
+
+/** Every kit key pin a text holds (`"id": "<32-byte key in base64>"`, quoted or not, as a bundle writes it). */
+export function kitKeyPins(text: string): [string, string][] {
+  return [...text.matchAll(/["'`]?([A-Za-z0-9._-]{1,32})["'`]?\s*:\s*["'`]([A-Za-z0-9+/]{43}=)["'`]/g)].map((m) => [m[1]!, m[2]!]);
+}
+
+/** Why a binary's kit keys are not the release's: it holds each release key, and no other kit key pin. */
+export function binaryKitKeyHits(file: string, binary: Uint8Array, release: Readonly<Record<string, string>> = RELEASE_KIT_KEYS): string[] {
+  const text = Buffer.from(binary.buffer, binary.byteOffset, binary.byteLength).toString("latin1");
+  const pins = kitKeyPins(text);
+  const hits = Object.entries(release).filter(([id, key]) => !pins.some(([i, k]) => i === id && k === key)).map(([id]) => `${file}: does not hold the release's ${id}`);
+  for (const [id, key] of pins) if (release[id] !== key) hits.push(`${file}: pins ${id} to a key that is not the release's`);
+  if (/\d+\.\d+\.\d+-street\b/.test(text)) hits.push(file + ": a street version cannot ship");
+  return hits;
+}
+
+function releaseVersion(version: string): void {
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Only a numbered release version can ship");
+}
+
+/** Only release-check accepts a version other than the checkout's. */
+export function checkBuildVersion(): void {
+  releaseVersion(VERSION);
+  if (versionArg() !== VERSION) throw new Error("This build names another version");
+}
 
 const sha = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
 
@@ -38,7 +69,7 @@ export function pinnedKeyPs1(installerText: string): { key: KeyObject; fingerpri
 }
 
 export type CheckedRelease = {
-  /** The release's files: binaries first, then the notices, then the agent guide when it lists one. SHA256SUMS lists exactly these. */
+  /** The release's files: binaries first, then the notices, then the agent guide and the bill of materials when it lists them. SHA256SUMS lists exactly these. */
   files: string[];
   sums: Map<string, string>;
   sumsBytes: Buffer;
@@ -49,12 +80,15 @@ export type CheckedRelease = {
 };
 
 export function checkRelease(dist: string, installerText: string, version: string = VERSION): CheckedRelease {
+  releaseVersion(version);
   const sumsBytes = readFileSync(join(dist, "SHA256SUMS"));
   const lines = sumsBytes.toString("utf8").trim().split("\n");
   const sums = new Map(lines.map((l) => { const [h, f] = l.split(/ {2}/); return [f!, h!] as const; }));
   // From 2.1.1 a release also lists the agent guide; an older one does not. The release scan reads the guide and holds
   // it to the binaries' own before anything is signed (scan-build.ts), so a listed guide is a scanned one.
-  const files = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : [])];
+  // From 2.6.17 it also lists the bill of materials, which the release scan writes again and compares before signing.
+  const binaries = Object.keys(TARGETS).map(binaryName);
+  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : [])];
   if (sums.size !== files.length || lines.length !== files.length) throw new Error(`SHA256SUMS has ${lines.length} lines for ${sums.size} names, a release has ${files.length} files`);
   const read = (file: string): Buffer => {
     const want = sums.get(file);
@@ -63,7 +97,13 @@ export function checkRelease(dist: string, installerText: string, version: strin
     if (sha(bytes) !== want) throw new Error(`dist/${file} does not match SHA256SUMS`);
     return bytes;
   };
-  for (const f of files) read(f);
+  for (const f of files) {
+    const bytes = read(f);
+    if (binaries.includes(f)) {
+      const hits = binaryKitKeyHits(f, bytes);
+      if (hits.length) throw new Error(hits.join(", "));
+    }
+  }
   if (!read("THIRD-PARTY-NOTICES.txt").toString("utf8").startsWith(`rightnow ${version}: `)) throw new Error(`dist/ is not rightnow ${version}: its notices name another version`);
   const { key, fingerprint } = pinnedKey(installerText);
   const sig = readFileSync(join(dist, "SHA256SUMS.sig"));

@@ -1,14 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import { pendingHere } from "../src/auth/login.ts";
+import { REQUEST_SCOPE } from "../src/auth/session.ts";
 import { store } from "../src/auth/store.ts";
 import { parse } from "../src/core/args.ts";
-import { humanLines, type Io, type Result } from "../src/core/output.ts";
+import { CliError } from "../src/core/errors.ts";
+import { humanLines, personHint, type Io, type Result } from "../src/core/output.ts";
 import { marks, paintLines } from "../src/core/style.ts";
 import { VERSION } from "../src/core/version.ts";
 import { NEVER, START_PROMPT } from "../src/agent/text.ts";
 import { toolList } from "../src/mcp.ts";
-import { placeSkill, setupAgent, signInLines, skillBody, type SetupDeps, type SetupSystem } from "../src/setup/agent.ts";
+import { placeSkill, REAL_SETUP, renameInto, setupAgent, setupHome, signInHere, signInLines, skillBody, skillInPlace, skillOlder, type SetupDeps, type SetupSystem } from "../src/setup/agent.ts";
 import { fakeApi } from "./fake-api.ts";
 
 // `rightnow setup agent`: only the skill, only the host it runs in, the prompt's Never lines word
@@ -19,18 +22,32 @@ const DIR = join(HOME, ".claude", "skills", "rightnow");
 const FILE = join(DIR, "SKILL.md");
 const TOKEN = "at_" + "s1e2t3u4".repeat(6);
 
-function fakeSystem(o: { onPath?: string[]; dirs?: string[]; files?: Record<string, string>; links?: string[]; env?: Record<string, string> } = {}) {
+/** An errno error as node:fs throws it. */
+const errno = (code: string, syscall = "rename") => Object.assign(new Error(`${code}: x`), { code, syscall });
+
+function fakeSystem(o: { onPath?: string[]; dirs?: string[]; folders?: string[]; files?: Record<string, string>; links?: string[]; env?: Record<string, string>; stdinTty?: boolean; bin?: string; platform?: string; unwritable?: string[]; placeError?: string; cwd?: string } = {}) {
   const files = new Map(Object.entries(o.files ?? {}));
   const placed: string[] = [];
   const removed: string[] = [];
+  const swept: string[] = [];
+  const kind = (path: string): "file" | "folder" | null => {
+    if (files.has(path)) return "file";
+    const folder = (o.dirs ?? []).some((d) => join(HOME, d) === path) || (o.folders ?? []).includes(path) || [...files.keys()].some((f) => f.startsWith(path + sep));
+    return folder ? "folder" : null;
+  };
   const sys: SetupSystem = {
     home: HOME,
     env: o.env ?? {},
+    bin: o.bin ?? "rightnow",
+    platform: o.platform ?? "linux",
     which: (cmd) => ((o.onPath ?? []).includes(cmd) ? `/usr/bin/${cmd}` : null),
-    exists: (path) => (o.dirs ?? []).some((d) => join(HOME, d) === path) || files.has(path),
+    exists: (path) => kind(path) !== null,
+    kind,
     isLink: (path) => (o.links ?? []).includes(path),
     read: (path) => files.get(path) ?? null,
+    writable: (path) => !(o.unwritable ?? []).includes(path),
     placeFile: (path, body) => {
+      if (o.placeError) throw errno(o.placeError);
       placed.push(path);
       files.set(path, body);
     },
@@ -38,21 +55,30 @@ function fakeSystem(o: { onPath?: string[]; dirs?: string[]; files?: Record<stri
       removed.push(path);
       files.delete(path);
     },
+    sweep: (dir) => void swept.push(dir),
+    stdinTty: () => o.stdinTty ?? true,
+    cwd: () => o.cwd ?? "/srv/proj",
   };
-  return { sys, files, placed, removed };
+  return { sys, files, placed, removed, swept };
 }
 
 const io = (o: Partial<Io> = {}): Io => ({ out: () => {}, err: () => {}, json: false, entry: "shell", tty: { out: true, err: true }, ...o });
 const signedIn = async () => ({ workspace: "Acme", slug: null, can_request: true });
 const m = marks();
-/** Our own skill as an older CLI wrote it. */
-const OLD = skillBody().replace(`setup agent ${VERSION} -->`, "setup agent 2.4.0 -->").replace("# RightNow", "# RightNow old");
+/** The stamp line of a skill, whatever it carries. */
+const STAMP_LINE = /<!-- written by rightnow setup agent [^\n]* -->/;
+/** Our own skill as an older CLI wrote it: its stamp names its version and no hash, as every CLI before the hash wrote it. */
+const older = (version: string): string => skillBody().replace(STAMP_LINE, `<!-- written by rightnow setup agent ${version} -->`).replace("# RightNow", "# RightNow old");
+const OLD = older("2.4.0");
 
 describe("the skill", () => {
   test("it carries the pasted prompt's Never lines word for word, from the same constant, and the CLI's version", () => {
     expect(START_PROMPT).toContain(NEVER);
     expect(skillBody()).toContain(NEVER);
-    expect(skillBody()).toContain(`<!-- written by rightnow setup agent ${VERSION} -->`);
+    // The wait's exit codes, each with its reading: an agent that meets 9 knows the run ended before a result.
+    expect(skillBody()).toContain("0 the kit is ready, 3 no gain confirmed, 1 the run failed, 9 the run ended before a result (it was not paid in time, or it was withdrawn, declined, stopped or cancelled), 6 the run waits on the person or on a payment, 7 run it again.");
+    expect(skillBody()).not.toContain("quote ended");
+    expect(skillBody()).toMatch(new RegExp(`<!-- written by rightnow setup agent ${VERSION.replace(/[.]/g, "\\.")} sha256:[0-9a-f]{64} -->`));
     expect(skillBody().startsWith("---\nname: rightnow\n")).toBe(true);
   });
 
@@ -64,10 +90,42 @@ describe("the skill", () => {
     expect(placed).toEqual([FILE]);
   });
 
+  test("it names the full path of the CLI that writes it: the agent that reads it never saw the installer's output", () => {
+    const BIN = "/opt/rn/bin/rightnow";
+    const { sys, files } = fakeSystem({ dirs: [".claude"], bin: BIN });
+    expect(placeSkill(sys, "add").state).toBe("added");
+    expect(files.get(FILE)).toBe(skillBody(VERSION, BIN));
+    expect(files.get(FILE)).toContain(`Call rightnow by its full path, \`${BIN}\`, for every command, even when rightnow is found on PATH`);
+    expect(placeSkill(sys, "add").state).toBe("already");
+    // The same CLI run from another path rewrites its own skill with that path: it was never edited by hand.
+    const moved = fakeSystem({ dirs: [".claude"], files: { [FILE]: skillBody(VERSION, BIN) }, bin: "/home/user/.local/bin/rightnow" });
+    expect(placeSkill(moved.sys, "add").state).toBe("updated");
+    expect(moved.files.get(FILE)).toContain("by its full path, `/home/user/.local/bin/rightnow`, for every command");
+    // A path the skill's code span cannot hold keeps the installer's sentence, and the skill keeps its lines.
+    const odd = skillBody(VERSION, "/opt/a`b\nc/rightnow");
+    expect(odd).toContain("Call rightnow by the full path its installer printed, for every command");
+    expect(odd).not.toContain("a`b");
+  });
+
   test("our own older skill is updated and names the version it came from", () => {
-    const old = skillBody().replace(`setup agent ${VERSION} -->`, "setup agent 2.4.0 -->").replace("# RightNow", "# RightNow old");
-    const { sys } = fakeSystem({ files: { [FILE]: old } });
+    const { sys } = fakeSystem({ files: { [FILE]: OLD } });
     expect(placeSkill(sys, "add")).toMatchObject({ state: "updated", from: "2.4.0" });
+    // One an older CLI stamped with its hash, untouched since: updated the same way.
+    const hashed = fakeSystem({ files: { [FILE]: skillBody("2.6.13") } });
+    expect(placeSkill(hashed.sys, "add")).toMatchObject({ state: "updated", from: "2.6.13" });
+    expect(hashed.files.get(FILE)).toBe(skillBody());
+  });
+
+  test("our own skill edited by hand is kept as it is: never overwritten, never removed", () => {
+    // kept_changed, not kept_theirs: the file is ours, edited since, so --force may replace it (a file the person wrote never).
+    for (const edited of [skillBody() + "\nmy own line\n", skillBody("2.6.13").replace("# RightNow", "# RightNow\n\nOur engine serves on port 8000.")]) {
+      const { sys, files, placed, removed } = fakeSystem({ files: { [FILE]: edited } });
+      expect(placeSkill(sys, "add")).toMatchObject({ state: "kept_changed", path: FILE });
+      expect(placeSkill(sys, "plan")).toMatchObject({ state: "kept_changed" });
+      expect(placeSkill(sys, "remove")).toMatchObject({ state: "kept_changed" });
+      expect([placed, removed]).toEqual([[], []]);
+      expect(files.get(FILE)).toBe(edited);
+    }
   });
 
   test("a file the person wrote, or a link, is left exactly as it is", () => {
@@ -82,8 +140,7 @@ describe("the skill", () => {
 
   test("only SKILL.md is ever written or deleted: a file the person keeps beside it stays", () => {
     const NOTES = join(DIR, "notes.md");
-    const old = skillBody().replace(`setup agent ${VERSION} -->`, "setup agent 2.4.0 -->").replace("# RightNow", "# RightNow old");
-    const { sys, files, placed, removed } = fakeSystem({ files: { [FILE]: old, [NOTES]: "mine" } });
+    const { sys, files, placed, removed } = fakeSystem({ files: { [FILE]: OLD, [NOTES]: "mine" } });
     expect(placeSkill(sys, "add").state).toBe("updated");
     expect(placeSkill(sys, "remove").state).toBe("removed");
     expect(placed).toEqual([FILE]);
@@ -111,13 +168,65 @@ describe("the command", () => {
     expect(toolList().map((t) => (t as { name: string }).name)).not.toContain("rightnow_setup_agent");
   });
 
-  test("inside Claude Code: the skill, the sign-in, the next command on its own line, and the other agents only named", async () => {
-    const { sys } = fakeSystem({ env: { CLAUDECODE: "1" }, dirs: [".claude", ".cursor"] });
+  test("off a terminal (an agent's shell, a pipe) it adds, updates and removes nothing; a dry run still answers", async () => {
+    for (const files of [{}, { [FILE]: OLD }, { [FILE]: skillBody() }]) {
+      for (const args of [[], ["--remove"]]) {
+        const { sys, placed, removed } = fakeSystem({ env: { CLAUDECODE: "1" }, dirs: [".claude"], files, stdinTty: false });
+        let asked = false;
+        const e = await setupAgent(parse(args, new Set(["dry-run", "remove"])), io({ tty: { out: false, err: false } }), { sys, me: signedIn, signIn: async () => void (asked = true) }).catch((x) => x);
+        expect(e.code).toBe("setup_needs_terminal");
+        expect(e.exit).toBe("refused");
+        expect([placed, removed, asked]).toEqual([[], [], false]);
+      }
+    }
+    const { sys, placed } = fakeSystem({ env: { CLAUDECODE: "1" }, dirs: [".claude"], stdinTty: false });
+    const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys, me: signedIn });
+    expect(dry.data).toMatchObject({ skill: { state: "planned" }, dry_run: true });
+    expect(placed).toEqual([]);
+  });
+
+  test("on Windows with no terminal on stdin (Git Bash's own window), the person is told where it runs: PowerShell or Windows Terminal", async () => {
+    const refused = async (o: Parameters<typeof fakeSystem>[0]) => {
+      const { sys, placed } = fakeSystem({ dirs: [".claude"], stdinTty: false, ...o });
+      const e = await setupAgent(parse([]), io(), { sys, me: signedIn }).catch((x) => x);
+      expect(e.code).toBe("setup_needs_terminal");
+      expect(placed).toEqual([]);
+      const shown = personHint(e, "setup agent");
+      for (const line of shown.split("\n")) expect([...line].length).toBeLessThanOrEqual(78);
+      return shown.replace(/\s*\n\s*/g, " ");
+    };
+    expect(await refused({ platform: "win32" })).toBe("Nothing was changed. Git Bash's own window gives rightnow no terminal: run rightnow setup in PowerShell or Windows Terminal.");
+    // Anywhere else, and in a coding agent's shell on Windows, the code's own sentence.
+    for (const o of [{ platform: "linux" }, { platform: "win32", env: { CLAUDECODE: "1" } }]) expect(await refused(o)).toBe("Nothing was changed. Run rightnow setup in your own terminal.");
+  });
+
+  test("a coding agent's shell that has a terminal (a pty wrapper, a tmux it started) adds, updates and removes nothing", async () => {
+    for (const env of [{ CLAUDECODE: "1" }, { AI_AGENT: "x" }] as Record<string, string>[]) {
+      for (const files of [{}, { [FILE]: OLD }, { [FILE]: skillBody() }]) {
+        for (const args of [[], ["--remove"]]) {
+          const { sys, placed, removed } = fakeSystem({ env, dirs: [".claude"], files, stdinTty: true });
+          let asked = false;
+          const e = await setupAgent(parse(args, new Set(["dry-run", "remove"])), io(), { sys, me: signedIn, signIn: async () => void (asked = true) }).catch((x) => x);
+          expect(e.code, `${JSON.stringify(env)} ${args}`).toBe("setup_needs_terminal");
+          expect(e.exit).toBe("refused");
+          expect([placed, removed, asked]).toEqual([[], [], false]);
+        }
+      }
+      // A dry run changes nothing, so it still answers there.
+      const { sys, placed } = fakeSystem({ env, dirs: [".claude"], stdinTty: true });
+      const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys, me: signedIn });
+      expect(dry.data).toMatchObject({ target: "claude", skill: { state: "planned" }, dry_run: true });
+      expect(placed).toEqual([]);
+    }
+  });
+
+  test("in the person's own terminal, with Claude Code here: the skill, the sign-in, the next command on its own line, and the other agents only named", async () => {
+    const { sys } = fakeSystem({ dirs: [".claude", ".cursor"] });
     const r = await setupAgent(parse([]), io(), { sys, me: signedIn });
     expect(r.text!.split("\n")).toEqual([
       `${m.done} Installed RightNow skill to ${FILE}`,
       "  workspace    Acme",
-      "  also found   Cursor (paste the prompt from the console there)",
+      "  also found   Cursor (rightnow guide prints their prompt)",
       "Next: rightnow check <org/name> --gpu <kind> --count <n>",
     ]);
     expect(r.data).toMatchObject({ target: "claude", skill: { state: "added" }, signed_in: true });
@@ -170,40 +279,72 @@ describe("the command", () => {
     expect((await remove({ dirs: [".claude"], files: { [FILE]: "my own notes" } })).text).toBe(`${m.wait} A skill named rightnow is already there and was left as it is\n  path   ${FILE}`);
   });
 
-  test("inside another agent it writes nothing and says where to paste the prompt", async () => {
-    const { sys, placed } = fakeSystem({ env: { CURSOR_TRACE_ID: "x" }, dirs: [".claude", ".cursor"] });
+  test("inside Codex's own sandbox it writes nothing, says so, and names the line for Claude Code", async () => {
+    const { sys, placed } = fakeSystem({ env: { CODEX_SANDBOX: "seatbelt" }, dirs: [".claude", ".codex"] });
     const r = await setupAgent(parse([]), io(), { sys, me: signedIn });
     expect(placed).toEqual([]);
-    expect(r.text).toContain("Cursor reads its skills elsewhere");
+    expect(r.text!.split("\n")).toEqual([
+      `${m.going} Nothing was installed: Codex reads its skills elsewhere`,
+      `${m.wait} Paste the prompt from rightnow guide into Codex instead`,
+      "Next: rightnow setup agent --target claude",
+    ]);
+    // Plain, then the person's step yellow, then Next dim, each within 80 columns; the JSON names no target and no skill.
+    expect(paintLines(r.text!, true, m).split("\n").map((l) => /^\u001b\[(\d+)m/.exec(l)?.[1] ?? "plain")).toEqual(["plain", "33", "2"]);
+    for (const line of r.text!.split("\n")) expect([...line].length).toBeLessThanOrEqual(80);
+    expect(r.data).toEqual({ target: null, skill: null, signed_in: null, found: ["Claude Code", "Codex"] });
   });
 
-  test("no skill to set up here: the fact on a plain line, the person's step on a yellow line of its own, each within 80 columns", async () => {
-    const tag = (text: string) => paintLines(text, true, m).split("\n").map((l) => /^\u001b\[(\d+)m/.exec(l)?.[1] ?? "plain");
-    const vscode = await setupAgent(parse([]), io(), { sys: fakeSystem({ env: { TERM_PROGRAM: "vscode" }, dirs: [".claude"], onPath: ["code"] }).sys, me: signedIn });
-    expect(vscode.text!.split("\n")).toEqual([
-      `${m.going} VS Code reads its skills elsewhere: RightNow sets up Claude Code today`,
-      `${m.wait} Paste the prompt from the console into VS Code instead`,
-    ]);
-    const bare = await setupAgent(parse([]), io(), { sys: fakeSystem().sys, me: signedIn });
-    expect(bare.text!.split("\n")).toEqual([`${m.going} No Claude Code on this machine`, `${m.wait} Paste the prompt from the console into your coding agent instead`]);
-    for (const r of [vscode, bare]) {
-      expect(tag(r.text!)).toEqual(["plain", "33"]);
-      for (const line of r.text!.split("\n")) expect([...line].length).toBeLessThanOrEqual(80);
+  test("typed in VS Code's or Cursor's terminal with Claude Code on the machine: the skill goes where Claude Code reads it", async () => {
+    // An editor's terminal is where a person types, whatever agent they use: TERM_PROGRAM and CURSOR_TRACE_ID name no agent.
+    for (const env of [{ TERM_PROGRAM: "vscode" }, { CURSOR_TRACE_ID: "x" }] as Record<string, string>[]) {
+      const { sys, files } = fakeSystem({ env, dirs: [".claude", ".cursor"], onPath: ["code"] });
+      const r = await setupAgent(parse([]), io(), { sys, me: signedIn });
+      expect(r.data, JSON.stringify(env)).toMatchObject({ target: "claude", skill: { state: "added", path: FILE } });
+      expect(files.get(FILE)).toBe(skillBody());
+      expect(r.text!.split("\n")[0]).toBe(`${m.done} Installed RightNow skill to ${FILE}`);
+      // --remove there takes it away again, and a dry run reads it.
+      const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys, me: signedIn });
+      expect(dry.data).toMatchObject({ target: "claude", skill: { state: "already" } });
+      const gone = await setupAgent(parse(["--remove"], new Set(["dry-run", "remove"])), io(), { sys, me: signedIn });
+      expect(gone.data).toMatchObject({ target: "claude", skill: { state: "removed" } });
+      expect(files.has(FILE)).toBe(false);
     }
-    // The JSON stays as it was: no target, no skill, the agents found.
-    expect(vscode.data).toEqual({ target: null, skill: null, signed_in: null, found: ["Claude Code", "VS Code"] });
-    expect(bare.data).toEqual({ target: null, skill: null, signed_in: null, found: [] });
+  });
+
+  test("--remove and --dry-run find the skill by its path even where nothing names Claude Code", async () => {
+    // Codex's sandbox with our skill in place: --remove takes it away, --dry-run reads it.
+    const here = fakeSystem({ env: { CODEX_SANDBOX: "seatbelt" }, files: { [FILE]: skillBody() } });
+    const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys: here.sys, me: signedIn });
+    expect(dry.data).toMatchObject({ target: "claude", skill: { state: "already", path: FILE } });
+    const gone = await setupAgent(parse(["--remove"], new Set(["dry-run", "remove"])), io(), { sys: here.sys, me: signedIn });
+    expect(gone.data).toMatchObject({ target: "claude", skill: { state: "removed" } });
+    expect(here.removed).toEqual([FILE]);
+  });
+
+  test("no skill to set up here: nothing was installed on a plain line, the person's step yellow, the line for Claude Code, each within 80 columns", async () => {
+    const tag = (text: string) => paintLines(text, true, m).split("\n").map((l) => /^\u001b\[(\d+)m/.exec(l)?.[1] ?? "plain");
+    const bare = await setupAgent(parse([]), io(), { sys: fakeSystem({ env: { TERM_PROGRAM: "vscode" }, onPath: ["code"] }).sys, me: signedIn });
+    expect(bare.text!.split("\n")).toEqual([
+      `${m.going} Nothing was installed: no Claude Code on this machine`,
+      `${m.wait} Paste the prompt from rightnow guide into your coding agent instead`,
+      "Next: rightnow setup agent --target claude",
+    ]);
+    expect(tag(bare.text!)).toEqual(["plain", "33", "2"]);
+    for (const line of bare.text!.split("\n")) expect([...line].length).toBeLessThanOrEqual(80);
+    // The JSON: no target, no skill, the agents found.
+    expect(bare.data).toEqual({ target: null, skill: null, signed_in: null, found: ["VS Code"] });
   });
 
   test("Cursor, VS Code and Codex all found: every line but the path's stays within 80 columns, in every state", async () => {
-    const all = { env: { CLAUDECODE: "1" }, dirs: [".claude", ".cursor", ".codex"], onPath: ["code"] };
+    // The person's own terminal: Claude Code is found by its folder, never by a coding agent's shell.
+    const all = { dirs: [".claude", ".cursor", ".codex"], onPath: ["code"] };
     const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys: fakeSystem({ ...all, files: { [FILE]: OLD } }).sys, me: signedIn });
     expect(dry.text!.split("\n")).toEqual([
       `${m.going} Dry run: nothing was changed`,
       `  would write   ${FILE}`,
       `  version       2.4.0 to ${VERSION}`,
       "  workspace     Acme",
-      "  also found    Cursor, VS Code, Codex (paste the prompt from the console there)",
+      "  also found    Cursor, VS Code, Codex (rightnow guide prints their prompt)",
     ]);
     for (const files of [{}, { [FILE]: skillBody() }, { [FILE]: OLD }, { [FILE]: "my own notes" }]) {
       for (const args of [[], ["--dry-run"], ["--remove"]]) {
@@ -222,15 +363,26 @@ describe("the command", () => {
     expect(r.data).toMatchObject({ signed_in: true, workspace: "" });
   });
 
-  test("our own skill at this same version, edited by hand: updated, with no version row", async () => {
+  test("our own skill at this same version, edited by hand: kept as it is, in a real run, a dry run and --remove", async () => {
     const edited = skillBody() + "\nmy own line\n";
-    const real = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"], files: { [FILE]: edited } }).sys, me: signedIn });
-    expect(real.text!.split("\n")).toEqual([`${m.done} Updated RightNow skill in ${FILE}`, "  workspace   Acme", "Next: rightnow check <org/name> --gpu <kind> --count <n>"]);
-    expect(real.data).toMatchObject({ skill: { state: "updated", from: VERSION } });
+    const one = fakeSystem({ dirs: [".claude"], files: { [FILE]: edited } });
+    const real = await setupAgent(parse([]), io(), { sys: one.sys, me: signedIn });
+    expect(real.text!.split("\n")).toEqual([
+      `${m.wait} The RightNow skill was edited here and was left as it is`,
+      `  path         ${FILE}`,
+      "  to replace   rightnow setup agent --force",
+      "  workspace    Acme",
+    ]);
+    expect(real.data).toMatchObject({ skill: { state: "kept_changed", from: VERSION } });
+    expect(one.files.get(FILE)).toBe(edited);
     const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys: fakeSystem({ dirs: [".claude"], files: { [FILE]: edited } }).sys, me: signedIn });
-    expect(dry.text!.split("\n")).toEqual([`${m.going} Dry run: nothing was changed`, `  would write   ${FILE}`, "  workspace     Acme"]);
-    expect(dry.data).toMatchObject({ skill: { state: "planned", from: VERSION } });
+    expect(dry.data).toMatchObject({ skill: { state: "kept_changed" } });
+    const two = fakeSystem({ dirs: [".claude"], files: { [FILE]: edited } });
+    const gone = await setupAgent(parse(["--remove"], new Set(["dry-run", "remove"])), io(), { sys: two.sys, me: signedIn });
+    expect(gone.data).toMatchObject({ skill: { state: "kept_changed" } });
+    expect(two.removed).toEqual([]);
   });
+
 
   test("not signed in, in a terminal: it signs in (with the workspace when given), then checks with one real call", async () => {
     const { sys } = fakeSystem({ dirs: [".claude"] });
@@ -320,6 +472,11 @@ describe("the command", () => {
       expect(fixed.data).toMatchObject({ signed_in: true, workspace: "Test Workspace", other_workspace: true });
       expect(fixed.text!.split("\n").slice(-2)).toEqual([`${m.wait} Signed in to Test Workspace, not acme`, "Next: unset RIGHTNOW_TOKEN, then rightnow login --new --request --workspace acme"]);
       expect(fixed.next).toBeUndefined();
+      // On Windows, outside Git Bash, the step is the one PowerShell and cmd take: neither has unset.
+      const windows = await setupAgent(parse(["--workspace", "acme"]), json, { sys: fakeSystem({ dirs: [".claude"], platform: "win32" }).sys });
+      expect(windows.text!.split("\n").at(-1)).toBe("Next: Remove-Item Env:RIGHTNOW_TOKEN (in PowerShell; in cmd: set RIGHTNOW_TOKEN=), then rightnow login --new --request --workspace acme");
+      const gitBash = await setupAgent(parse(["--workspace", "acme"]), json, { sys: fakeSystem({ dirs: [".claude"], platform: "win32", env: { MSYSTEM: "MINGW64" } }).sys });
+      expect(gitBash.text!.split("\n").at(-1)).toBe("Next: unset RIGHTNOW_TOKEN, then rightnow login --new --request --workspace acme");
     } finally {
       for (const k of keys) {
         if (was[k] === undefined) delete process.env[k];
@@ -417,4 +574,504 @@ describe("the sign-in it starts shows the person where to approve it", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe("the skill is reported even when the sign-in is not read", () => {
+  const down = async (): Promise<never> => {
+    throw new CliError("network", "Could not reach RightNow.", "network", "Check this machine can open https://www.rightnowai.co, then run the command again.");
+  };
+
+  test("RightNow out of reach: the skill line first, then the sign-in not read and its own step, exit by the sign-in's code", async () => {
+    const { sys, files } = fakeSystem({ dirs: [".claude"] });
+    const r = await setupAgent(parse([]), io(), { sys, me: down });
+    expect(files.get(FILE)).toBe(skillBody());
+    expect(r.text!.split("\n")).toEqual([
+      `${m.done} Installed RightNow skill to ${FILE}`,
+      `${m.wait} Sign-in not read: Could not reach RightNow.`,
+      // The hint as an error prints it in a terminal (emitError): two spaces in, wrapped within 80 columns.
+      "  Check this machine can open https://www.rightnowai.co,",
+      "  then run the command again.",
+    ]);
+    expect(r.data).toMatchObject({ skill: { state: "added" }, signed_in: null, sign_in_error: "network" });
+    expect(r.exit).toBe("network");
+    // A dry run offline still says what it would do.
+    const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: down });
+    expect(dry.text!.split("\n").slice(0, 3)).toEqual([`${m.going} Dry run: nothing was changed`, `  would add   ${FILE}`, `${m.wait} Sign-in not read: Could not reach RightNow.`]);
+    expect(dry.data).toMatchObject({ skill: { state: "planned" }, signed_in: null, sign_in_error: "network" });
+  });
+
+  test("RightNow busy, or asking this machine to wait: under the skill's line nothing says nothing was done, and the wait stays", async () => {
+    // As the API client throws them: a 503 that named no wait (busy), and a 429 that named one.
+    const answers = [
+      new CliError("server", "RightNow is busy.", "network", "Nothing was done. Wait a minute, then run the same command again."),
+      new CliError("rate_limited", "Too many requests. RightNow asked this machine to wait.", "network", "Nothing was done. Wait 30 s, then run the same command again.", { data: { retry_after_s: 30 } }),
+    ];
+    for (const e of answers) {
+      const { sys, files } = fakeSystem({ dirs: [".claude"] });
+      const r = await setupAgent(parse([]), io(), { sys, me: async () => { throw e; } });
+      expect(files.get(FILE)).toBe(skillBody());
+      const lines = r.text!.split("\n");
+      expect(lines[0]).toBe(`${m.done} Installed RightNow skill to ${FILE}`);
+      const after = lines.slice(1).join("\n");
+      expect(after, e.code).not.toContain("Nothing was");
+      expect(after.replace(/\n +/g, " "), e.code).toContain(`Wait ${e.code === "server" ? "a minute" : "30 s"}, then run the same command again.`);
+      expect(r.data).toMatchObject({ skill: { state: "added" }, signed_in: null, sign_in_error: e.code });
+      expect(r.exit).toBe("network");
+    }
+    // A sign-in setup started that failed the same way: its own words stay, without the call's nothing-was sentence.
+    const signIn = async () => {
+      throw Object.assign(new CliError("server", "RightNow is busy.", "network", "Nothing was sent. Wait a minute, then run the same command again."), { person: "Nothing was changed. Wait a minute, then run rightnow setup again." });
+    };
+    const r = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null, signIn });
+    expect(r.text!.split("\n").slice(1)).toEqual([`${m.wait} Not signed in: RightNow is busy.`, "  Wait a minute, then run rightnow setup again."]);
+  });
+
+  test("a sign-in read that hangs gets one short try, never a minute of nothing", async () => {
+    const hang = () => new Promise<never>(() => {});
+    const began = Date.now();
+    const r = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: hang, readCapMs: 50 });
+    expect(Date.now() - began).toBeLessThan(5_000);
+    expect(r.data).toMatchObject({ skill: { state: "added" }, signed_in: null, sign_in_error: "network" });
+    // RightNow may have answered (a 429 the client waits out): the line says the read did not finish, never that it was silent.
+    expect(r.text!.split("\n")[1]).toBe(`${m.wait} Sign-in not read: The read did not finish within 1 s.`);
+  });
+
+  test("in a terminal, a slow read says on stderr that the skill is in place and the sign-in is still being read; --json says nothing there", async () => {
+    const slow = () => new Promise<null>((ok) => setTimeout(() => ok(null), 150));
+    const err: string[] = [];
+    await setupAgent(parse([]), io({ err: (s) => void err.push(s), tty: { out: false, err: true } }), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: slow, noteAfterMs: 10 });
+    expect(err.join("\n")).toContain("Skill in place. Still reading this machine's sign-in from RightNow...");
+    const quiet: string[] = [];
+    await setupAgent(parse([]), io({ json: true, err: (s) => void quiet.push(s), tty: { out: false, err: true } }), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: slow, noteAfterMs: 10 });
+    expect(quiet).toEqual([]);
+    // A fast read prints nothing more.
+    const fast: string[] = [];
+    await setupAgent(parse([]), io({ err: (s) => void fast.push(s) }), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: signedIn, noteAfterMs: 10 });
+    expect(fast).toEqual([]);
+  });
+
+  test("a sign-in turned down in the browser: the skill still reported, then not signed in with the reason, exit by its code", async () => {
+    const turnedDown = async () => {
+      throw new CliError("access_denied", "The sign-in was turned down in the browser.", "auth", "Ask the person before you start again with rightnow login --json.");
+    };
+    const r = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null, signIn: turnedDown });
+    expect(r.text!.split("\n")).toEqual([
+      `${m.done} Installed RightNow skill to ${FILE}`,
+      `${m.wait} Not signed in: The sign-in was turned down in the browser.`,
+      "  The sign-in was turned down. Run rightnow login to start again.",
+    ]);
+    expect(r.data).toMatchObject({ skill: { state: "added" }, signed_in: null, sign_in_error: "access_denied" });
+    expect(r.exit).toBe("auth");
+  });
+
+  test("a sign-in stopped with Ctrl-C: the skill still reported, not signed in, the login line, exit 130", async () => {
+    let reads = 0;
+    const r = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => (reads++, null), signIn: async () => ({ stopped: true }) });
+    expect(r.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, `${m.wait} Not signed in: the sign-in was stopped`, "Next: rightnow login --request"]);
+    expect(r.exit).toBe("stopped");
+    expect(reads).toBe(1);
+  });
+
+  test("the real sign-in's wait ends at the first Ctrl-C with the code still pending; a second press ends the CLI", async () => {
+    const api = fakeApi();
+    const dir = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
+    const keys = ["RIGHTNOW_API_URL", "RIGHTNOW_TOKEN", "RIGHTNOW_CONFIG_DIR", "RIGHTNOW_KEYCHAIN", "RIGHTNOW_NO_BROWSER"] as const;
+    const was = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    Object.assign(process.env, { RIGHTNOW_API_URL: api.url, RIGHTNOW_TOKEN: "", RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1" });
+    // A terminal on stdin: login waits up to 10 minutes for the owner's Authorize.
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    let press: (() => void) | null = null;
+    const exits: number[] = [];
+    const sig = { on: (_s: "SIGINT", f: () => void) => void (press = f), off: () => void (press = null), exit: (code: number) => void exits.push(code) };
+    try {
+      const began = Date.now();
+      let afterFirst: number[] = [];
+      // Two presses before the wait has ended: the first ends the wait, the second ends the CLI with 130.
+      setTimeout(() => {
+        press?.();
+        afterFirst = [...exits];
+        press?.();
+      }, 300);
+      const r = await signInHere(io({ err: () => {}, tty: { out: true, err: false } }), null, sig);
+      expect(r.stopped).toBe(true);
+      expect(Date.now() - began).toBeLessThan(10_000);
+      expect(afterFirst).toEqual([]);
+      expect(exits).toEqual([130]);
+      // The handler is gone once the sign-in returns: the process keeps its default Ctrl-C.
+      expect(press).toBeNull();
+      // The code stays pending: the next login picks it up, and the person's Authorize still counts.
+      expect(pendingHere(api.url, process.env, Date.now(), REQUEST_SCOPE)).not.toBeNull();
+    } finally {
+      if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+      else delete (process.stdin as { isTTY?: boolean }).isTTY;
+      for (const k of keys) {
+        if (was[k] === undefined) delete process.env[k];
+        else process.env[k] = was[k];
+      }
+      api.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("where the skill goes", () => {
+  test("CLAUDE_CONFIG_DIR, as a full path, is where Claude Code reads its skills: the skill goes there and is found and removed there", async () => {
+    const ALT = "/srv/alt-claude";
+    const ALT_FILE = join(ALT, "skills", "rightnow", "SKILL.md");
+    const { sys, files } = fakeSystem({ env: { CLAUDE_CONFIG_DIR: ALT }, folders: [ALT] });
+    const r = await setupAgent(parse([]), io(), { sys, me: signedIn });
+    expect(r.data).toMatchObject({ target: "claude", skill: { state: "added", path: ALT_FILE } });
+    expect(files.get(ALT_FILE)).toBe(skillBody());
+    expect(files.has(FILE)).toBe(false);
+    expect(r.text!.split("\n")[0]).toBe(`${m.done} Installed RightNow skill to ${ALT_FILE}`);
+    const gone = await setupAgent(parse(["--remove"], new Set(["dry-run", "remove"])), io(), { sys, me: signedIn });
+    expect(gone.data).toMatchObject({ skill: { state: "removed", path: ALT_FILE } });
+    // A relative one is not a folder Claude Code names: the home's .claude stays the place.
+    const rel = fakeSystem({ env: { CLAUDE_CONFIG_DIR: "claude-alt" }, dirs: [".claude"] });
+    expect((await setupAgent(parse([]), io(), { sys: rel.sys, me: signedIn })).data).toMatchObject({ skill: { path: FILE } });
+  });
+
+  test("--project puts the skill in the project's .claude, naming no path of this machine, and refuses a folder that is not there", async () => {
+    const PROJ = resolve("/srv/proj");
+    const PROJ_FILE = join(PROJ, ".claude", "skills", "rightnow", "SKILL.md");
+    for (const args of [["--project"], ["--project", "/srv/proj"]]) {
+      const { sys, files } = fakeSystem({ folders: [PROJ], bin: "/home/user/.local/bin/rightnow" });
+      const r = await setupAgent(parse(args, new Set(["dry-run", "remove", "force"])), io(), { sys, me: signedIn });
+      expect(r.data, args.join(" ")).toMatchObject({ target: "claude", skill: { state: "added", path: PROJ_FILE } });
+      // A teammate's copy never carries this machine's path: the installer's sentence instead.
+      expect(files.get(PROJ_FILE)).toBe(skillBody(VERSION, "rightnow"));
+      expect(files.has(FILE)).toBe(false);
+    }
+    const { sys, placed } = fakeSystem({});
+    const e = await setupAgent(parse(["--project", "/srv/nowhere"]), io(), { sys, me: signedIn }).catch((x) => x);
+    expect(e.code).toBe("not_found");
+    expect(e.message).not.toContain("nowhere");
+    expect(placed).toEqual([]);
+  });
+
+  test("the home folder is read only when setup runs, and one that is empty or not a full path is refused with a code", () => {
+    const thrower = () => {
+      throw errno("ENOENT", "uv_os_homedir");
+    };
+    for (const [env, platform, fallback] of [
+      [{ USERPROFILE: "" }, "win32", thrower],
+      [{ USERPROFILE: "relhome" }, "win32", () => "relhome"],
+      [{ HOME: "relhome" }, "linux", () => "relhome"],
+      [{ HOME: "" }, "linux", thrower],
+    ] as const) {
+      const e = (() => {
+        try {
+          return setupHome(env, platform, fallback);
+        } catch (x) {
+          return x as CliError;
+        }
+      })() as CliError;
+      expect(e.code, JSON.stringify(env)).toBe("home_unread");
+      expect(e.exit).toBe("machine");
+      expect(e.message).not.toContain("relhome");
+    }
+    expect(setupHome({ USERPROFILE: "C:\\Users\\alice" }, "win32", thrower)).toBe("C:\\Users\\alice");
+    expect(setupHome({ HOME: "/home/alice" }, "linux", thrower)).toBe("/home/alice");
+  });
+
+  test("an empty USERPROFILE and HOME: --version still answers, and setup refuses with a code, never a crash", () => {
+    const MAIN = join(import.meta.dir, "../src/main.ts");
+    // Bun itself keeps its transpiler cache under the home: with none, it would write it where the process stands. The
+    // spawned CLI stands in a folder of its own, with that cache off.
+    const cwd = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
+    const env: Record<string, string | undefined> = { ...process.env, USERPROFILE: "", HOME: "", RIGHTNOW_API_URL: "http://127.0.0.1:9", RIGHTNOW_KEYCHAIN: "off", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
+    delete env.CLAUDECODE;
+    delete env.AI_AGENT;
+    try {
+      const version = Bun.spawnSync(["bun", MAIN, "--version"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+      expect(version.exitCode).toBe(0);
+      expect(version.stdout.toString().trim()).toBe(`rightnow ${VERSION}`);
+      expect(version.stderr.toString()).toBe("");
+      if (process.platform === "win32") {
+        const setup = Bun.spawnSync(["bun", MAIN, "setup", "agent", "--dry-run", "--json"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+        expect(setup.exitCode).toBe(8);
+        expect(JSON.parse(setup.stdout.toString()).error.code).toBe("home_unread");
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("what stands in the skill's way", () => {
+  test("a file where the skill's folder goes, or a folder where its file goes: setup's own words and the path, in a real run and a dry run", async () => {
+    const cases: [Parameters<typeof fakeSystem>[0], string, string][] = [
+      [{ files: { [DIR]: "x" } }, "not_a_folder", DIR],
+      [{ files: { [join(HOME, ".claude", "skills")]: "x" } }, "not_a_folder", join(HOME, ".claude", "skills")],
+      [{ folders: [FILE] }, "not_a_file", FILE],
+    ];
+    for (const [o, reason, at] of cases) {
+      for (const args of [[], ["--dry-run"]]) {
+        const { sys, placed } = fakeSystem({ dirs: [".claude"], ...o });
+        const e = await setupAgent(parse(args, new Set(["dry-run", "remove"])), io(), { sys, me: signedIn }).catch((x) => x);
+        expect(e.code, `${reason} ${args}`).toBe("skill_blocked");
+        expect(e.exit).toBe("machine");
+        expect(e.data).toEqual({ reason });
+        expect(e.message).toBe(reason === "not_a_folder" ? `${at} is a file, not a folder.` : `${at} is a folder, not a file.`);
+        expect(placed).toEqual([]);
+      }
+    }
+  });
+
+  test("a skill this user cannot write: the path and setup's own step, never the kit's --dir hint; a dry run says the same", async () => {
+    for (const args of [[], ["--dry-run"]]) {
+      const { sys } = fakeSystem({ dirs: [".claude"], files: { [FILE]: OLD }, unwritable: [FILE] });
+      const e = await setupAgent(parse(args, new Set(["dry-run", "remove"])), io(), { sys, me: signedIn }).catch((x) => x);
+      expect(e.code).toBe("skill_blocked");
+      expect(e.data).toEqual({ reason: "not_writable" });
+      expect(e.message).toBe(`This user cannot write to ${FILE}.`);
+      expect(e.hint).not.toContain("--dir");
+    }
+    // A write the file system refuses at the rename (a program holding the file open): the same answer.
+    for (const code of ["EPERM", "EBUSY", "EACCES"]) {
+      const { sys } = fakeSystem({ dirs: [".claude"], placeError: code });
+      const e = await setupAgent(parse([]), io(), { sys, me: signedIn }).catch((x) => x);
+      expect(e.code, code).toBe("skill_blocked");
+      expect(e.data).toEqual({ reason: "not_writable" });
+    }
+  });
+
+  test("an empty, zero-filled or cut copy of our skill is ours: replaced, and removed by --remove", () => {
+    const body = skillBody();
+    const mark = body.indexOf("<!-- written by rightnow setup agent");
+    // A cut inside the stamp line, and one near the end: each carries our mark.
+    for (const damaged of ["", "\0".repeat(4096), body.slice(0, mark + 50), body.slice(0, body.length - 10)]) {
+      const add = fakeSystem({ files: { [FILE]: damaged } });
+      expect(placeSkill(add.sys, "add").state).toBe("updated");
+      expect(add.files.get(FILE)).toBe(body);
+      const gone = fakeSystem({ files: { [FILE]: damaged } });
+      expect(placeSkill(gone.sys, "remove").state).toBe("removed");
+    }
+    // A file of the person's own stays theirs: notes, and a start of a skill named rightnow that never reached our mark.
+    for (const theirs of ["my own notes", "---\nname: rightnow\n", body.slice(0, mark)]) {
+      for (const mode of ["add", "plan", "remove"] as const) {
+        const { sys, placed, removed } = fakeSystem({ files: { [FILE]: theirs } });
+        expect(placeSkill(sys, mode).state, `${mode} ${JSON.stringify(theirs.slice(0, 20))}`).toBe("kept_theirs");
+        expect([...placed, ...removed]).toEqual([]);
+      }
+    }
+  });
+
+  test("a rename the file system refuses for a moment is tried again, and a same body put there meanwhile is ours", () => {
+    const BODY = "body";
+    let tries = 0;
+    const flaky = () => {
+      if (++tries < 3) throw errno("EBUSY");
+    };
+    renameInto("tmp", "target", BODY, { rename: flaky, read: () => null, sleep: () => {} });
+    expect(tries).toBe(3);
+    // Another setup put the same skill there: done.
+    renameInto("tmp", "target", BODY, { rename: () => { throw errno("EPERM"); }, read: () => BODY, sleep: () => {} });
+    // Held for good: the error goes on.
+    expect(() => renameInto("tmp", "target", BODY, { rename: () => { throw errno("EPERM"); }, read: () => "other", sleep: () => {} })).toThrow("EPERM");
+    // Any other error is not waited on.
+    let once = 0;
+    expect(() => renameInto("tmp", "target", BODY, { rename: () => { once++; throw errno("ENOSPC"); }, read: () => null, sleep: () => {} })).toThrow("ENOSPC");
+    expect(once).toBe(1);
+  });
+
+  test("on disk: a temp file a killed setup left is swept, so --remove leaves no folder; a folder in the file's place is named", () => {
+    const home = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
+    try {
+      const sys: SetupSystem = { ...REAL_SETUP, home, env: {}, bin: "rightnow", platform: process.platform };
+      const dir = join(home, ".claude", "skills", "rightnow");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), skillBody());
+      // A pid no process holds: that setup was killed between its write and its rename.
+      writeFileSync(join(dir, ".SKILL.md.999999.tmp"), "half");
+      expect(placeSkill(sys, "remove").state).toBe("removed");
+      expect(existsSync(dir)).toBe(false);
+      // A live process's name is never swept (this one's here): it may be writing it, so its folder stays.
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), skillBody());
+      writeFileSync(join(dir, `.SKILL.md.${process.pid}.tmp`), "mine");
+      expect(placeSkill(sys, "remove").state).toBe("removed");
+      expect(existsSync(join(dir, `.SKILL.md.${process.pid}.tmp`))).toBe(true);
+      rmSync(join(dir, `.SKILL.md.${process.pid}.tmp`));
+      // A folder where SKILL.md goes: read says so, never "not there".
+      mkdirSync(join(dir, "SKILL.md"), { recursive: true });
+      expect(() => placeSkill(sys, "plan")).toThrow(`${join(dir, "SKILL.md")} is a folder, not a file.`);
+      rmSync(join(dir, "SKILL.md"), { recursive: true });
+      // A real add writes the body whole.
+      expect(placeSkill(sys, "add").state).toBe("added");
+      expect(readFileSync(join(dir, "SKILL.md"), "utf8")).toBe(skillBody());
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("on disk: a dead setup's leftover the sweep cannot delete stays where it is, and never blocks the skill", () => {
+    const home = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
+    try {
+      const sys: SetupSystem = { ...REAL_SETUP, home, env: {}, bin: "rightnow", platform: process.platform };
+      const dir = join(home, ".claude", "skills", "rightnow");
+      // A leftover under a dead pid's temp name that a delete refuses (here a folder that holds a file, as a file a virus
+      // scan holds open refuses it).
+      const held = join(dir, ".SKILL.md.999999.tmp");
+      mkdirSync(held, { recursive: true });
+      writeFileSync(join(held, "x"), "held");
+      expect(placeSkill(sys, "add").state).toBe("added");
+      expect(readFileSync(join(dir, "SKILL.md"), "utf8")).toBe(skillBody());
+      expect(placeSkill(sys, "remove").state).toBe("removed");
+      expect(existsSync(join(held, "x"))).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+// After an update the skill stays as an older rightnow wrote it: doctor and a finished login read its stamp, and only
+// that one file, to say when setup agent would bring it up to date.
+describe("the skill a later read finds", () => {
+  test("no file is null, ours names the version on its stamp, and a file of the person's own or a link names none", () => {
+    expect(skillInPlace(fakeSystem().sys)).toBeNull();
+    expect(skillInPlace(fakeSystem({ files: { [FILE]: skillBody() } }).sys)).toEqual({ from: VERSION });
+    expect(skillInPlace(fakeSystem({ files: { [FILE]: OLD } }).sys)).toEqual({ from: "2.4.0" });
+    // A checkout with CRLF line ends is the same skill.
+    expect(skillInPlace(fakeSystem({ files: { [FILE]: OLD.replace(/\n/g, "\r\n") } }).sys)).toEqual({ from: "2.4.0" });
+    expect(skillInPlace(fakeSystem({ files: { [FILE]: "---\nname: rightnow\n---\nmine\n" } }).sys)).toEqual({ from: null });
+    expect(skillInPlace(fakeSystem({ files: { [FILE]: skillBody() }, links: [DIR] }).sys)).toEqual({ from: null });
+    // A stamp whose version is not a version's shape is no stamp, so nothing of it is ever printed.
+    expect(skillInPlace(fakeSystem({ files: { [FILE]: OLD.replace("2.4.0", "2.4.0\u001b]0;x\u0007") } }).sys)).toEqual({ from: null });
+  });
+
+  test("Claude Code's folder moved by CLAUDE_CONFIG_DIR is read there, and a home that cannot be read reads as no file", () => {
+    const moved = "/srv/claude-config";
+    const there = join(moved, "skills", "rightnow", "SKILL.md");
+    expect(skillInPlace(fakeSystem({ env: { CLAUDE_CONFIG_DIR: moved }, files: { [there]: OLD, [FILE]: skillBody() } }).sys)).toEqual({ from: "2.4.0" });
+    const { sys } = fakeSystem({ files: { [FILE]: OLD } });
+    const unread: SetupSystem = Object.defineProperty({ ...sys }, "home", { get: () => setupHome({ HOME: "" }, "linux", () => "") });
+    expect(skillInPlace(unread)).toBeNull();
+    const refused: SetupSystem = { ...sys, read: () => { throw errno("EACCES", "open"); } };
+    expect(skillInPlace(refused)).toBeNull();
+  });
+
+  test("older is by major, minor and patch: this CLI's own version and a newer one are not older", () => {
+    expect(skillOlder("2.4.0")).toBe(true);
+    expect(skillOlder("2.6.9", "2.6.10")).toBe(true);
+    expect(skillOlder(VERSION)).toBe(false);
+    expect(skillOlder("99.0.0")).toBe(false);
+  });
+});
+
+describe("a linked Claude Code folder", () => {
+  test("on disk: a ~/.claude linked to another folder (dotfiles) is a folder, and the skill goes in through it", () => {
+    const home = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
+    try {
+      const real = join(home, "dotfiles", "claude");
+      mkdirSync(real, { recursive: true });
+      symlinkSync(real, join(home, ".claude"), process.platform === "win32" ? "junction" : "dir");
+      const sys: SetupSystem = { ...REAL_SETUP, home, env: {}, bin: "rightnow", platform: process.platform };
+      expect(placeSkill(sys, "plan").state).toBe("planned");
+      expect(placeSkill(sys, "add").state).toBe("added");
+      expect(readFileSync(join(real, "skills", "rightnow", "SKILL.md"), "utf8")).toBe(skillBody());
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a skill a newer rightnow wrote, or one edited by hand", () => {
+  const NEWER = skillBody("2.6.99");
+
+  test("a skill stamped by a newer rightnow is never moved back: kept, with its version, in a run and a dry run", async () => {
+    const { sys, files, placed } = fakeSystem({ dirs: [".claude"], files: { [FILE]: NEWER } });
+    expect(placeSkill(sys, "add")).toMatchObject({ state: "kept_changed", from: "2.6.99" });
+    expect(placeSkill(sys, "plan")).toMatchObject({ state: "kept_changed", from: "2.6.99" });
+    expect(placed).toEqual([]);
+    expect(files.get(FILE)).toBe(NEWER);
+    const r = await setupAgent(parse([]), io(), { sys, me: signedIn });
+    expect(r.text!.split("\n").slice(0, 3)).toEqual([
+      `${m.wait} A newer rightnow (2.6.99) wrote this skill and it was left as it is`,
+      `  path         ${FILE}`,
+      "  to replace   rightnow setup agent --force",
+    ]);
+  });
+
+  test("--force replaces our own skill, edited or newer, but never a file the person wrote or a link", async () => {
+    for (const have of [NEWER, skillBody() + "\nmy own line\n"]) {
+      const { sys, files } = fakeSystem({ dirs: [".claude"], files: { [FILE]: have } });
+      const r = await setupAgent(parse(["--force"], new Set(["dry-run", "remove", "force"])), io(), { sys, me: signedIn });
+      expect(r.data).toMatchObject({ skill: { state: "updated" } });
+      expect(files.get(FILE)).toBe(skillBody());
+    }
+    for (const o of [{ files: { [FILE]: "my own notes" } }, { links: [DIR] }]) {
+      const { sys, placed } = fakeSystem({ dirs: [".claude"], ...o });
+      const r = await setupAgent(parse(["--force"], new Set(["dry-run", "remove", "force"])), io(), { sys, me: signedIn });
+      expect(r.data).toMatchObject({ skill: { state: "kept_theirs" } });
+      expect(placed).toEqual([]);
+    }
+  });
+
+  test("a copy git checked out with CRLF line ends is the same skill, never one edited by hand", () => {
+    const crlf = (text: string) => text.replace(/\n/g, "\r\n");
+    expect(placeSkill(fakeSystem({ files: { [FILE]: crlf(skillBody()) } }).sys, "add").state).toBe("already");
+    const older = fakeSystem({ files: { [FILE]: crlf(skillBody("2.6.13")) } });
+    expect(placeSkill(older.sys, "add")).toMatchObject({ state: "updated", from: "2.6.13" });
+    expect(placeSkill(fakeSystem({ files: { [FILE]: crlf(skillBody("2.6.13")) } }).sys, "remove").state).toBe("removed");
+  });
+
+  test("--remove keeps a skill a newer rightnow wrote, as --force says, and names the line that removes it anyway", async () => {
+    const { sys, files, removed } = fakeSystem({ dirs: [".claude"], files: { [FILE]: NEWER } });
+    expect(placeSkill(sys, "remove")).toMatchObject({ state: "kept_changed", from: "2.6.99" });
+    const r = await setupAgent(parse(["--remove"], new Set(["dry-run", "remove", "force"])), io(), { sys, me: signedIn });
+    expect(r.text!.split("\n")).toEqual([`${m.wait} A newer rightnow (2.6.99) wrote this skill and it was left as it is`, `  path        ${FILE}`, "  to remove   rightnow setup agent --remove --force"]);
+    expect(removed).toEqual([]);
+    expect(files.get(FILE)).toBe(NEWER);
+    const forced = await setupAgent(parse(["--remove", "--force"], new Set(["dry-run", "remove", "force"])), io(), { sys, me: signedIn });
+    expect(forced.data).toMatchObject({ skill: { state: "removed", from: "2.6.99" } });
+    expect(removed).toEqual([FILE]);
+  });
+
+  test("the line that replaces or removes our own skill keeps every flag the person gave: --target, --project, --workspace", async () => {
+    const PROJ = resolve("/srv/proj");
+    const PROJ_FILE = join(PROJ, ".claude", "skills", "rightnow", "SKILL.md");
+    const flags = new Set(["dry-run", "remove", "force"]);
+    const run = (args: string[]) => setupAgent(parse(args, flags), io(), { sys: fakeSystem({ folders: [PROJ], files: { [PROJ_FILE]: skillBody("2.6.99", "rightnow") } }).sys, me: signedIn });
+    const row = (r: Result) => r.text!.split("\n").find((l) => /^ {2}to (?:replace|remove) /.test(l))?.replace(/^ {2}to (?:replace|remove) +/, "");
+    expect(row(await run(["--project", "--workspace", "acme", "--dry-run"]))).toBe("rightnow setup agent --project --workspace acme --force");
+    expect(row(await run(["--target", "claude", "--project", "--workspace", "acme"]))).toBe("rightnow setup agent --target claude --project --workspace acme --force");
+    expect(row(await run(["--project", "--remove"]))).toBe("rightnow setup agent --project --remove --force");
+  });
+
+  test("--remove keeps our own skill edited by hand, and names the line that removes it anyway", async () => {
+    const r = await setupAgent(parse(["--remove"], new Set(["dry-run", "remove", "force"])), io(), { sys: fakeSystem({ dirs: [".claude"], files: { [FILE]: skillBody() + "\nmine\n" } }).sys, me: signedIn });
+    expect(r.text!.split("\n")).toEqual([`${m.wait} The RightNow skill was edited here and was left as it is`, `  path        ${FILE}`, "  to remove   rightnow setup agent --remove --force"]);
+    const { sys, removed } = fakeSystem({ dirs: [".claude"], files: { [FILE]: skillBody() + "\nmine\n" } });
+    const forced = await setupAgent(parse(["--remove", "--force"], new Set(["dry-run", "remove", "force"])), io(), { sys, me: signedIn });
+    expect(forced.data).toMatchObject({ skill: { state: "removed" } });
+    expect(removed).toEqual([FILE]);
+  });
+
+  test("a stamp that is not a version's shape is never printed: control codes and a huge number read as no version", async () => {
+    for (const odd of ["\u001b]0;pwned\u0007", "9".repeat(40_000), "2.6.1\u202e", "1.2.3456789"]) {
+      const have = skillBody().replace(STAMP_LINE, `<!-- written by rightnow setup agent ${odd} -->`).replace("# RightNow", "# RightNow old");
+      const { sys } = fakeSystem({ dirs: [".claude"], files: { [FILE]: have } });
+      const dry = await setupAgent(parse(["--dry-run"], new Set(["dry-run", "remove"])), io(), { sys, me: signedIn });
+      expect(dry.data).toMatchObject({ skill: { state: "planned", from: null } });
+      expect(dry.text).not.toContain(odd.slice(0, 8));
+      expect(dry.text!.length).toBeLessThan(400);
+    }
+  });
+});
+
+describe("the person's lines", () => {
+  test("signed out after setup agent --workspace acme: the Next line keeps the workspace, as next does", async () => {
+    const r = await setupAgent(parse(["--workspace", "acme"]), io({ tty: { out: false, err: false } }), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null });
+    expect(r.text!.split("\n").at(-1)).toBe("Next: rightnow login --request --workspace acme");
+    expect(r.next?.map((n) => n.argv)).toEqual([["rightnow", "login", "--request", "--workspace", "acme", "--json"]]);
+  });
+
+  test("the skill's wait: an error is read before its exit code, 4 and 5 are named, and 6 shows a human block only when there is one", () => {
+    const body = skillBody();
+    expect(body).toContain("When ok is false, read error.code and its hint first: an exit code names an outcome only when data.outcome is set.");
+    expect(body).toContain("On 6, show the person the human block's say sentence and link when there is one: they pay or press Start on that page themselves. With no human block (data.step.code kit_clearing), the payment is clearing and nothing is theirs to do. Either way, run the same wait again.");
+    expect(body).toContain("Exit 4 means this machine is not signed in, and 5 that the run is not in this workspace: follow the error's hint.");
+  });
 });

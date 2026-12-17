@@ -17,6 +17,11 @@ export const EXIT = {
   payment: 6,
   network: 7,
   machine: 8,
+  /**
+   * A run that ended before a result, with no kit to come and nothing failed: its quote ended, it was withdrawn,
+   * declined, stopped or cancelled (`run --wait --until done`, data.outcome ended). Never read as a failure.
+   */
+  ended: 9,
   /** Stopped from outside (Ctrl-C) while it followed or waited, never the run: 130, as a POSIX shell reports an interrupt. */
   stopped: 130,
 } as const;
@@ -56,28 +61,48 @@ export function usage(message: string, hint?: string): CliError {
   return new CliError("usage", message, "usage", hint);
 }
 
-/** The console's Optimizations page: every run of the workspace. A fault with no run at hand is reported there. */
+/** The console's Optimizations page: every run of the workspace. The prefix of every run's own page. */
 export const OPTIMIZATIONS_PAGE = "https://www.rightnowai.co/dashboard/optimizations";
 
-/** A run's own page in the console: its order, its payment, its kits and its verifies. */
+/** A run's own page in the console: its quote, its payment, its kits and its verifies. */
 export const runPage = (run: string) => `${OPTIMIZATIONS_PAGE}/${run}`;
 
-/** Where a person reports what is RightNow's to fix: the run's own page, else the Optimizations page. */
-const reportTo = (runId?: string | null) => (runId ? `report run ${runId} to RightNow (${runPage(runId)}).` : `report it to RightNow (${OPTIMIZATIONS_PAGE}).`);
+/** The console's support page: the one address where a person writes to RightNow, with the run's id when there is one. */
+export const SUPPORT_PAGE = "https://www.rightnowai.co/dashboard/support";
+
+/** The support page for a run, or the page alone. */
+export const supportPage = (run?: string | null): string => (run ? `${SUPPORT_PAGE}?run=${run}` : SUPPORT_PAGE);
 
 /**
- * The hint for a fault that is not the person's or the agent's to fix: stop, and have the person report it. `when`
- * leads it, as in "If it repeats, stop and tell the person: ...".
+ * The last sentence of a hint whose fault may be RightNow's: where a person who wants to write about it does. It is never
+ * the next step: the hint's own self-serve step comes first (writeLast), and nothing waits on a reply.
  */
-export function tellPerson(runId?: string | null, when?: string): string {
-  return `${when ? `${when}, s` : "S"}top and tell the person: ${reportTo(runId)}`;
+export const reportTo = (runId?: string | null): string => `To write to RightNow about it: ${supportPage(runId)}`;
+
+/** A hint: the call site's own next step (`step`, a sentence or a few the person or agent takes now), then reportTo, last. */
+export function writeLast(step: string, runId?: string | null): string {
+  return `${step} ${reportTo(runId)}`;
 }
 
-/** The same failure with the run id put into its tellPerson hint: for a fault found where the run id was not at hand. */
+/**
+ * The same failure with the run id put into its last sentence (reportTo): for a fault found where the run id was not
+ * at hand. Only a hint that ends with the bare support page is changed, so a page that already names a run stays.
+ */
 export function forRun(e: unknown, runId: string): unknown {
   const bare = reportTo();
-  if (!(e instanceof CliError) || !e.hint?.includes(bare)) return e;
-  return new CliError(e.code, e.message, e.exit, e.hint.replace(bare, reportTo(runId)), { next: e.next, data: e.data, human: e.human });
+  if (!(e instanceof CliError) || !e.hint?.endsWith(bare)) return e;
+  return new CliError(e.code, e.message, e.exit, `${e.hint.slice(0, -bare.length)}${reportTo(runId)}`, { next: e.next, data: e.data, human: e.human });
+}
+
+/**
+ * A hint that says rightnow told RightNow about this by itself (a kit pull's closed report, kit/report.ts, sent and taken):
+ * that sentence goes before the last one, reportTo, or at the end of a hint with none.
+ */
+export function reportedHint(hint: string | undefined): string {
+  const said = "rightnow told RightNow about it by itself.";
+  if (hint === undefined || hint === "") return said;
+  const at = hint.lastIndexOf(" To write to RightNow about it: ");
+  return at === -1 ? `${hint} ${said}` : `${hint.slice(0, at)} ${said}${hint.slice(at)}`;
 }
 
 /** The file system's answers that mean this machine refused a write: a full disk, or a folder this user cannot write. */
@@ -86,10 +111,22 @@ export const LOCAL_WRITE_ERRNO = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM",
 /** System calls that read or reach a process, never write: the same answer from one of them is not a refused write. */
 const NOT_A_WRITE = new Set(["read", "scandir", "opendir", "kill", "spawn", "uv_spawn", "connect", "listen"]);
 
+/**
+ * System calls that make something in a folder and read nothing: ENOENT from one of them is that folder not there (one
+ * removed meanwhile, or TEMP naming a folder that is gone), a refused write too. From any other call (a rename, a copy,
+ * a read) ENOENT may be the file it was given, so it is never read as a refused write.
+ */
+const ONLY_WRITES = new Set(["mkdir", "mkdtemp"]);
+
 /** Why this machine refused a write (error.data.reason of local_write), or null when `error` is not such a refusal. */
 export function localWriteReason(error: unknown): "disk_full" | "not_writable" | null {
   const { code, syscall } = error instanceof Error ? (error as NodeJS.ErrnoException) : {};
-  if (typeof code !== "string" || !LOCAL_WRITE_ERRNO.has(code)) return null;
+  if (typeof code !== "string") return null;
+  // The runtime's own file system errors (ERR_FS_EISDIR: a folder where a file was to be removed or written; the copy
+  // family, ERR_FS_CP_*) are refused writes too, never a fault inside the CLI. A file too large to read is not a write.
+  if (code.startsWith("ERR_FS_")) return code === "ERR_FS_FILE_TOO_LARGE" ? null : "not_writable";
+  if (code === "ENOENT") return typeof syscall === "string" && ONLY_WRITES.has(syscall) ? "not_writable" : null;
+  if (!LOCAL_WRITE_ERRNO.has(code)) return null;
   if (typeof syscall === "string" && NOT_A_WRITE.has(syscall)) return null;
   return code === "ENOSPC" || code === "EDQUOT" ? "disk_full" : "not_writable";
 }
@@ -97,6 +134,11 @@ export function localWriteReason(error: unknown): "disk_full" | "not_writable" |
 /** An unexpected error is reported by its type only: its message may carry a path or a value. */
 export function describeUnexpected(error: unknown): CliError {
   if (error instanceof CliError) return error;
+  // A file another program holds open (Windows answers EBUSY): it passes once that program lets go.
+  if ((error as { code?: unknown } | null)?.code === "EBUSY") {
+    return new CliError("file_in_use", "Another program on this machine holds a file rightnow needs open, so it was not read or changed.", "machine",
+      "Run the same command again in a few seconds. If it repeats, close the program that holds it (a backup, sync or scan tool), or let it finish.");
+  }
   // A write this machine refused is the person's to fix, never RightNow's: no path goes into the words or the data.
   const reason = localWriteReason(error);
   if (reason !== null) {
@@ -107,5 +149,6 @@ export function describeUnexpected(error: unknown): CliError {
     return new CliError("local_write", message, "machine", hint, { data: { reason } });
   }
   const kind = error instanceof Error ? error.name : typeof error;
-  return new CliError("internal", `Something unexpected failed (${kind}).`, "failed", `Run the command again. ${tellPerson(null, "If it fails again")}`);
+  return new CliError("internal", `Something unexpected failed (${kind}).`, "failed",
+    writeLast("Run the command again. If it fails again, update rightnow with its installer and run it once more."));
 }

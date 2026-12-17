@@ -84,14 +84,17 @@ function endedWithout(r: Awaited<ReturnType<typeof cli>>): void {
   expect(r.doc.error.hint).toMatch(/^Run the sign-in again: rightnow login /);
 }
 
-/** The console's Allow on the page a keeper's record names, as a browser follows it to the keeper's listener. */
-async function allow(rec: BrowserPending): Promise<void> {
+/**
+ * The console's Allow on the page a keeper's record names, as a browser follows it to the keeper's listener, and the
+ * listener's page it lands on (`lands`): /done once the keeper saved its sign-in.
+ */
+async function allow(rec: BrowserPending, lands = "/done"): Promise<void> {
   api.authorizeHandle = rec.link.slice(rec.link.indexOf("#") + 1);
   const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
   api.authorizeHandle = null;
   expect(page.status).toBe(302);
   const cb = await fetch(page.headers.get("location")!, { redirect: "manual" });
-  expect(cb.headers.get("location")).toBe("/done");
+  expect(cb.headers.get("location")).toBe(lands);
 }
 
 /** The request id a record's page carries: the handle its sign-in is saved under (its hash, on disk only). */
@@ -296,17 +299,19 @@ describe("the keeper is this call's own", () => {
     const ordering = await cli(AGENT, config, "login", "--request", "--json");
     expect(ordering.doc.data).toMatchObject({ method: "browser", scope: "optimizations:request" });
     const orderingPage = store.readPending(cfgEnv(config)) as BrowserPending;
-    // The agent waits on the page that may order. The person presses Allow on the plain page still open in a tab: its
-    // keeper saves a plain sign-in, and leaves the record of the page that may order alone.
+    // The agent waits on the page that may order. The person presses Allow on the plain page still open in a tab: the
+    // record names the page that may order now, so the plain page's keeper saves nothing (its pair is revoked), and
+    // leaves that record alone.
     const watch = cli(AGENT, config, "login", "--request", "--json", "--wait", "5");
     await Bun.sleep(1_500);
-    await allow(plainPage);
+    await allow(plainPage, "/replaced");
     const r = await watch;
-    // The plain sign-in is not this page's: the wait still waits on its own page, and hands that page on, never signed in.
+    // The wait still waits on its own page, and hands that page on, never signed in.
     expect(r.code).toBe(0);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request", link: ordering.doc.data.link });
     expect(store.readPending(cfgEnv(config))).toEqual(orderingPage);
-    expect(await store.readRedeemed(idOf(plainPage), cfgEnv(config), null)).not.toBeNull();
+    expect(await store.readRedeemed(idOf(plainPage), cfgEnv(config), null)).toBeNull();
+    expect(await store.read(cfgEnv(config), null)).toBeNull();
   }, 40_000);
 
   test("a watched page whose record another window clears answers that it ended, and the sign-in already here stays", async () => {
@@ -367,7 +372,7 @@ describe("a watcher reads only its own page's sign-in", () => {
     expect(saved?.workspace.id).toBe("ws_test01");
   }, 40_000);
 
-  test("an Allow on an older page leaves the newer page's record and its keeper alone", async () => {
+  test("an Allow on an older page saves nothing, and leaves the newer page's record and its keeper alone", async () => {
     const config = fresh("agent-old-allow");
     const a = await cli(AGENT, config, "login", "--json");
     expect(a.doc.data).toMatchObject({ state: "pending", method: "browser" });
@@ -376,9 +381,13 @@ describe("a watcher reads only its own page's sign-in", () => {
     const newer = store.readPending(cfgEnv(config)) as BrowserPending;
     expect(newer.link).toBe(b.doc.data.link);
     expect(newer.link).not.toBe(older.link);
-    // The person presses Allow on the older page, still open in a tab: its keeper saves the sign-in of that page only.
-    await allow(older);
-    expect(await store.readRedeemed(idOf(older), cfgEnv(config), null)).not.toBeNull();
+    // The person presses Allow on the older page, still open in a tab: --new replaced it, so its keeper saves nothing,
+    // and the pair RightNow issued for it is revoked.
+    const revokedBefore = api.revoked.length;
+    await allow(older, "/replaced");
+    expect(await store.readRedeemed(idOf(older), cfgEnv(config), null)).toBeNull();
+    expect(await store.read(cfgEnv(config), null)).toBeNull();
+    expect(api.revoked.slice(revokedBefore)).toHaveLength(1);
     expect(store.readPending(cfgEnv(config))).toEqual(newer);
     expect(alive(newer.pid)).toBe(true);
     // The newer page's own wait still waits on it, and its own Allow still signs in with it.
@@ -528,8 +537,8 @@ describe("a browser that cannot start: one code, stated, kept", () => {
       const r = await cli({}, config, "login", "--request");
       expect(r.code).toBe(0);
       const lines = r.out.trimEnd().split("\n");
-      expect(lines[0]).toContain("Approve this terminal");
-      expect(lines).toContain("  Browser    could not start. Try it later: rightnow login --request");
+      expect(lines[0]).toContain("Authorize this terminal");
+      expect(lines).toContain("  Browser   could not start. Try it later: rightnow login --request");
       expect(lines.at(-1)).toBe("Then run: rightnow login --device --wait 90 --request");
       for (const line of lines) if (!line.includes("://")) expect(line.length).toBeLessThanOrEqual(80);
     } finally {
@@ -571,8 +580,10 @@ describe("a browser that cannot start: one code, stated, kept", () => {
       const general = await cli(AGENT, config, "login", "--wait", "3", "--request");
       expect(general.code).toBe(0);
       // Held: polled once a second (the fake's interval) until the next poll would pass the 3 s, never the 0 s of 2.6.x.
+      // The wait counts from the command's start, so a slow start on a busy runner leaves room for two polls, not three
+      // (CI 12-16, run 49727493101): more than one poll and the time held are what prove the wait was kept.
       expect(general.ms).toBeGreaterThanOrEqual(1_800);
-      expect(count("/device/token") - polls).toBeGreaterThanOrEqual(3);
+      expect(count("/device/token") - polls).toBeGreaterThanOrEqual(2);
       expect(general.doc.data).toMatchObject({ state: "pending", method: "device", why: "fallback", new_code: false });
       expect(device(config)!.device_code).toBe(code);
       // The person approves; the command the first answer handed on collects it, with no browser and no new code.
@@ -633,8 +644,10 @@ describe("only a browser that could not start falls back", () => {
       expect(person.code).toBe(4);
       expect(person.err + person.out).toContain("expired");
       // An agent's shell: the keeper's wait ends, and the call that watches it reads the expiry.
-      api.parAnswer = { status: 201, body: { request_uri: "rncli_q_" + "2".repeat(43), expires_in: 2 } };
-      const agent = await cli(AGENT, fresh("expired-agent"), "login", "--wait", "8");
+      // Long enough that a busy runner's call starts to watch before the page runs out: one that comes later begins a new
+      // sign-in at once (below), which is right and is not this case.
+      api.parAnswer = { status: 201, body: { request_uri: "rncli_q_" + "2".repeat(43), expires_in: 6 } };
+      const agent = await cli(AGENT, fresh("expired-agent"), "login", "--wait", "15");
       expect(agent.code).toBe(4);
       expect(agent.doc.error.code).toBe("code_expired");
       await Bun.sleep(1_000);
@@ -648,14 +661,15 @@ describe("only a browser that could not start falls back", () => {
 describe("an earlier page that ended with nobody watching", () => {
   test("a start after the page ran out begins a new sign-in at once, never an expired error", async () => {
     const config = fresh("stale-expired");
-    api.parAnswer = { status: 201, body: { request_uri: "rncli_q_" + "3".repeat(43), expires_in: 1 } };
+    // Long enough that a busy runner still answers the first call before the page runs out (its end is kept to the second).
+    api.parAnswer = { status: 201, body: { request_uri: "rncli_q_" + "3".repeat(43), expires_in: 5 } };
     let firstLink = "";
     try {
       const first = await cli(AGENT, config, "login", "--json");
       expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
       firstLink = first.doc.data.link;
       // The keeper's window runs out and it leaves its end on the record; no call watches it.
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < 200; i++) {
         const r = store.readPending(cfgEnv(config));
         if (r !== null && "method" in r && r.outcome === "expired") break;
         await Bun.sleep(100);
@@ -757,5 +771,109 @@ describe("over MCP", () => {
         else process.env[k] = v;
       }
     }
+  }, 40_000);
+});
+
+describe("login --workspace and --request ride every step of the sign-in (S1, rules 5 and 6; S10)", () => {
+  /** A sign-in saved here before: live on the fake, its file only. */
+  const savedHere = async (config: string): Promise<Credentials> => {
+    const mine: Credentials = { api: api.url, access_token: "at_pinned_here_0001", refresh_token: "rt_pinned_here_0001", expires_utc: stamp(3_600_000), workspace: { id: "ws_test01", name: "Acme" } };
+    api.tokens.add(mine.access_token);
+    await store.write(mine, cfgEnv(config), null);
+    return mine;
+  };
+
+  test("through the keeper, an Allow in another workspace is ended unsaved: the sign-in here stays, live, and the wait names the same sign-in", async () => {
+    const config = fresh("pin-keeper");
+    const mine = await savedHere(config);
+    // Every sign-in the fake names is in globex: the owner allows the page while signed in to the wrong workspace.
+    api.meSlug = "globex";
+    try {
+      const first = await cli(AGENT, config, "login", "--request", "--workspace", "acme");
+      expect(first.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
+      // The wait it hands on keeps the pin and the scope.
+      expect(first.doc.next[0].argv.join(" ")).toContain("--request --workspace acme");
+      const rec = await browserRecord(config);
+      const revoked = api.revoked.length;
+      api.authorizeHandle = idOf(rec);
+      const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+      api.authorizeHandle = null;
+      const cb = await fetch(page.headers.get("location")!, { redirect: "manual" });
+      expect(cb.headers.get("location")).toBe("/other");
+      const r = await runNext(AGENT, config, first.doc);
+      expect(r.code).toBe(4);
+      expect(r.doc.error.code).toBe("other_workspace");
+      expect(r.doc.next[0].argv.join(" ")).toContain("login --request --workspace acme");
+      // The sign-in here was neither replaced nor ended: only the pair from the other workspace was revoked.
+      expect((await store.read(cfgEnv(config), null))?.refresh_token).toBe(mine.refresh_token);
+      expect(api.revoked.slice(revoked)).toHaveLength(1);
+      expect(api.revoked).not.toContain(mine.refresh_token);
+    } finally {
+      api.meSlug = undefined;
+    }
+  }, 40_000);
+
+  test("in a person's terminal the request lives as long as the wait, and a turn-down names the same sign-in again", async () => {
+    const config = fresh("pin-terminal");
+    const run = cli({}, config, "login", "--request", "--workspace", "acme", "--wait", "60");
+    const rec = await browserRecord(config);
+    // The console's page ends with this terminal's own wait, not ten minutes later.
+    expect(api.pars.at(-1)).toMatchObject({ scope: "optimizations:request", expires_in: 60 });
+    api.authorizeError = "access_denied";
+    try {
+      api.authorizeHandle = idOf(rec);
+      const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+      api.authorizeHandle = null;
+      await fetch(page.headers.get("location")!, { redirect: "manual" }).catch(() => null);
+    } finally {
+      api.authorizeError = null;
+    }
+    const r = await run;
+    expect(r.code).toBe(4);
+    // The way out to a code keeps the scope and the workspace, and so does the line to start again.
+    expect(r.err).toContain("Ctrl-C, then rightnow login --device --request --workspace acme");
+    expect(r.err + r.out).toContain("Run rightnow login --request --workspace acme to start again.");
+  }, 40_000);
+
+  test("a page started for one --workspace is never watched by a login that names another, or none: that login starts its own keeper", async () => {
+    const config = fresh("pin-other-page");
+    const acme = await cli(AGENT, config, "login", "--workspace", "acme");
+    expect(acme.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    expect((await browserRecord(config)).workspace).toBe("acme");
+    const pars = api.pars.length;
+    // Each later call waits a second at most on the page it answers with.
+    const globex = await cli(AGENT, config, "login", "--workspace", "globex", "--wait", "1");
+    expect(globex.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    expect(globex.doc.data.link).not.toBe(acme.doc.data.link);
+    expect(api.pars.length).toBe(pars + 1);
+    expect(store.readPending(cfgEnv(config))).toMatchObject({ link: globex.doc.data.link, workspace: "globex" });
+    // The same pin again watches that same page: no second push.
+    const again = await cli(AGENT, config, "login", "--workspace", "globex", "--wait", "1");
+    expect(again.doc.data.link).toBe(globex.doc.data.link);
+    expect(api.pars.length).toBe(pars + 1);
+    // No pin: a page of its own too, whose record names none.
+    const plain = await cli(AGENT, config, "login", "--wait", "1");
+    expect(plain.doc.data.link).not.toBe(globex.doc.data.link);
+    expect(api.pars.length).toBe(pars + 2);
+    expect(store.readPending(cfgEnv(config))).not.toHaveProperty("workspace");
+  }, 60_000);
+
+  test("a turn-down through the keeper keeps --request and --workspace in the hint and next", async () => {
+    const config = fresh("pin-keeper-denied");
+    const first = await cli(AGENT, config, "login", "--request", "--workspace", "acme");
+    const rec = await browserRecord(config);
+    api.authorizeError = "access_denied";
+    try {
+      api.authorizeHandle = idOf(rec);
+      const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+      api.authorizeHandle = null;
+      await fetch(page.headers.get("location")!, { redirect: "manual" }).catch(() => null);
+    } finally {
+      api.authorizeError = null;
+    }
+    const r = await runNext(AGENT, config, first.doc);
+    expect(r.doc.error.code).toBe("access_denied");
+    expect(r.doc.error.hint).toContain("rightnow login --request --workspace acme --json");
+    expect(r.doc.next[0].argv.join(" ")).toContain("login --request --workspace acme");
   }, 40_000);
 });

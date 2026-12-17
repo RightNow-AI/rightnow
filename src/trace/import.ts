@@ -1,7 +1,7 @@
 import { randomBytes, createHmac } from "node:crypto";
 import { CliError } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
-import { COLUMNS, check, nowUtc, type Row, type Trace } from "./trace.ts";
+import { COLUMNS, MAX_ROWS, check, nowUtc, type Row, type Trace } from "./trace.ts";
 
 /**
  * `rightnow trace import`: turn the customer's own request log into rightnow-trace.v1 on their machine.
@@ -23,6 +23,9 @@ import { COLUMNS, check, nowUtc, type Row, type Trace } from "./trace.ts";
  * answered from its own response cache (cache_hit true) never reached the engine, and a failed call has no counts:
  * both are left out.
  *
+ * A line longer than 64 MB (MAX_LINE: a log exported whole as one array) is left out, as a line without counts is, and
+ * never held whole.
+ *
  * Every other field of a line is ignored and never read further, so a log line that carries the prompt is fine as
  * input: the prompt is not copied anywhere. session and prefix values are keyed with a random salt made for this run
  * and kept only in memory, then replaced by small numbers in order of first sight; neither the values nor the salt
@@ -41,56 +44,187 @@ interface Raw {
   output: number;
   cached: number;
   stream: number;
-  session: string | null;
-  prefix: string | null;
+  /** The conversation and the shared prefix, as numbers in order of first sight in the log (0: none), renumbered once sorted. */
+  session: number;
+  prefix: number;
   prefixTokens: number;
 }
 
-export function importText(text: string, opts: ImportOptions): { trace: Trace; skipped: number } {
-  const lines = text.split(/\r?\n/);
-  const raws: Raw[] = [];
-  let skipped = 0;
-  const rows = opts.format === "csv" ? csvObjects(lines) : jsonlObjects(lines);
-  for (const o of rows) {
-    if (o === null) {
-      skipped++;
-      continue;
+/**
+ * One import, fed a line at a time: of each line only the numbers of its request are kept, never the line, so a log of
+ * any size costs memory for its requests' numbers alone. More than MAX_ROWS requests are refused as soon as they are
+ * counted (trace_too_many), before the rest of the log is read.
+ */
+export class Importer {
+  private readonly raws: Raw[] = [];
+  private skipped = 0;
+  /** The CSV header's names, once its first line is read. */
+  private head: string[] | null = null;
+  private readonly salt = randomBytes(32);
+  private readonly sessions = new Numbering(this.salt);
+  private readonly prefixes = new Numbering(this.salt);
+
+  constructor(private readonly opts: ImportOptions) {}
+
+  /** A line too long to be one request's record (LineCutter): left out, as a line without counts is. */
+  skipLine(): void {
+    // A CSV header past the most: no column can be named, so no row is read.
+    if (this.opts.format === "csv" && this.head === null) this.head = [];
+    this.skipped++;
+  }
+
+  /** The key that matched sessions and prefixes, wiped: at the end of the import, and at once on a refusal or a stop. */
+  drop(): void {
+    this.salt.fill(0);
+  }
+
+  line(line: string): void {
+    if (line.trim() === "") return;
+    let o: Record<string, unknown> | null;
+    if (this.opts.format === "csv") {
+      if (this.head === null) {
+        this.head = cells(line).map((h) => h.trim().toLowerCase());
+        return;
+      }
+      o = csvObject(this.head, line);
+    } else o = jsonlObject(line);
+    const r = o === null ? null : readRaw(o, this.sessions, this.prefixes);
+    if (r === null) {
+      this.skipped++;
+      return;
     }
-    const r = readRaw(o);
-    if (r === null) skipped++;
-    else raws.push(r);
+    this.raws.push(r);
+    if (this.raws.length > MAX_ROWS) {
+      this.drop();
+      throw new CliError("trace_too_many", `The log holds more than ${MAX_ROWS.toLocaleString("en-US")} requests, the most one trace takes.`, "refused", "Import one busy window of the log at a time (an hour or a day is plenty) into a new file.");
+    }
   }
-  if (raws.length === 0) {
-    throw new CliError("trace_empty", "No line held a time and token counts.", "refused", "Each line needs time, input_tokens and output_tokens (see `rightnow trace import --help`).");
+
+  finish(): { trace: Trace; skipped: number } {
+    this.drop();
+    const raws = this.raws;
+    if (raws.length === 0) {
+      throw new CliError("trace_empty", "No line held a time and token counts.", "refused", "Each line needs time, input_tokens and output_tokens (see `rightnow trace import --help`).");
+    }
+    raws.sort((a, b) => a.ms - b.ms);
+    const t0 = raws[0]!.ms;
+    if (raws[raws.length - 1]!.ms - t0 > 31 * 86_400_000) {
+      throw new CliError("trace_too_long", "The log spans more than 31 days.", "refused", "Import one busy window at a time (a day or an hour is plenty), or check that every time is in the same unit.");
+    }
+    // Numbered again in order of first sight in time, as the trace reads them.
+    const sessions = new Renumber();
+    const prefixes = new Renumber();
+    const out: Row[] = raws.map((r) => {
+      const group = prefixes.of(r.prefix);
+      const pt = group === 0 ? 0 : Math.min(r.prefixTokens, r.input);
+      return [Math.round(r.ms - t0), r.input, Math.min(r.cached, r.input), r.output, r.stream, sessions.of(r.session), group, pt];
+    });
+    const last = out[out.length - 1]![0];
+    const trace = check({
+      schema: "rightnow-trace.v1",
+      source: "import",
+      arrivals: "measured",
+      counts: this.opts.counts,
+      engine: this.opts.engine,
+      created_utc: nowUtc(),
+      cli_version: VERSION,
+      duration_s: Math.round(last / 10) / 100,
+      columns: [...COLUMNS],
+      rows: out,
+    });
+    return { trace, skipped: this.skipped };
   }
-  raws.sort((a, b) => a.ms - b.ms);
-  const t0 = raws[0]!.ms;
-  if (raws[raws.length - 1]!.ms - t0 > 31 * 86_400_000) {
-    throw new CliError("trace_too_long", "The log spans more than 31 days.", "refused", "Import one busy window at a time (a day or an hour is plenty), or check that every time is in the same unit.");
+}
+
+export function importText(text: string, opts: ImportOptions): { trace: Trace; skipped: number } {
+  const im = new Importer(opts);
+  try {
+    for (const line of text.split(/\r?\n/)) im.line(line);
+    return im.finish();
+  } finally {
+    im.drop();
   }
-  const salt = randomBytes(32);
-  const sessions = new Numbering(salt);
-  const prefixes = new Numbering(salt);
-  const out: Row[] = raws.map((r) => {
-    const group = r.prefix === null || r.prefixTokens === 0 ? 0 : prefixes.of(r.prefix);
-    const pt = group === 0 ? 0 : Math.min(r.prefixTokens, r.input);
-    return [Math.round(r.ms - t0), r.input, Math.min(r.cached, r.input), r.output, r.stream, r.session === null ? 0 : sessions.of(r.session), group, pt];
-  });
-  salt.fill(0);
-  const last = out[out.length - 1]![0];
-  const trace = check({
-    schema: "rightnow-trace.v1",
-    source: "import",
-    arrivals: "measured",
-    counts: opts.counts,
-    engine: opts.engine,
-    created_utc: nowUtc(),
-    cli_version: VERSION,
-    duration_s: Math.round(last / 10) / 100,
-    columns: [...COLUMNS],
-    rows: out,
-  });
-  return { trace, skipped };
+}
+
+/**
+ * The longest line read as one request's record (64 MB). A longer one (a log exported whole as one array, a stray dump)
+ * is left out as it runs, never held whole, so no line costs more memory than this.
+ */
+export const MAX_LINE = 64 * 1024 * 1024;
+
+/**
+ * Text that comes a part at a time, cut into the lines a reader of the whole text would see: \n ends a line, and the \r
+ * before it is dropped, wherever the parts end. Each part is scanned once, so a line that runs over many parts costs
+ * its length and no more. A line longer than `max` is given as null.
+ */
+export class LineCutter {
+  /** The start of the line not yet ended, in the parts it came in, and their length. */
+  private pending: string[] = [];
+  private held = 0;
+  /** The line not yet ended is past the most: the rest of it is passed over. */
+  private over = false;
+
+  constructor(private readonly take: (line: string | null) => void, private readonly max = MAX_LINE) {}
+
+  push(text: string): void {
+    const first = text.indexOf("\n");
+    if (first === -1) return this.hold(text);
+    this.close(text.slice(0, first));
+    const last = text.lastIndexOf("\n");
+    if (last > first) for (const line of text.slice(first + 1, last).split("\n")) this.give(line);
+    this.hold(text.slice(last + 1));
+  }
+
+  /** The text has ended: its last line, when the text does not end with one. */
+  end(): void {
+    this.close("");
+  }
+
+  private hold(text: string): void {
+    if (this.over || text === "") return;
+    this.held += text.length;
+    // One more for the \r a line ends with before its \n.
+    if (this.held > this.max + 1) {
+      this.over = true;
+      this.pending = [];
+      this.held = 0;
+    } else this.pending.push(text);
+  }
+
+  private close(tail: string): void {
+    const line = this.over || this.held + tail.length > this.max + 1 ? null : this.pending.join("") + tail;
+    this.pending = [];
+    this.held = 0;
+    this.over = false;
+    if (line === null) this.take(null);
+    else this.give(line);
+  }
+
+  private give(line: string): void {
+    const l = line.endsWith("\r") ? line.slice(0, -1) : line;
+    this.take(l.length > this.max ? null : l);
+  }
+}
+
+/**
+ * The log at `full` (a regular file), read a part at a time and never whole: each line goes to the import as it ends,
+ * and a stop from outside (an MCP cancel) is read between parts, so a large log holds up no other call.
+ */
+export async function importFile(full: string, opts: ImportOptions, signal?: AbortSignal): Promise<{ trace: Trace; skipped: number }> {
+  const im = new Importer(opts);
+  const decoder = new TextDecoder();
+  const lines = new LineCutter((line) => (line === null ? im.skipLine() : im.line(line)));
+  try {
+    for await (const part of Bun.file(full).stream()) {
+      if (signal?.aborted) throw new CliError("trace_stopped", "The read of the request log was stopped before it ended.", "failed", "Nothing was written. Run it again to read the whole log.");
+      lines.push(decoder.decode(part, { stream: true }));
+    }
+    lines.push(decoder.decode());
+    lines.end();
+    return im.finish();
+  } finally {
+    im.drop();
+  }
 }
 
 /** Values become 1, 2, 3 in order of first sight, keyed by an HMAC so equal values match without being kept. */
@@ -108,32 +242,36 @@ class Numbering {
   }
 }
 
-function jsonlObjects(lines: string[]): (Record<string, unknown> | null)[] {
-  const out: (Record<string, unknown> | null)[] = [];
-  for (const line of lines) {
-    if (line.trim() === "") continue;
-    try {
-      const v: unknown = JSON.parse(line);
-      out.push(typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
-    } catch {
-      out.push(null);
+/** Numbers 1, 2, 3 given again in a new order of first sight; 0 stays 0. */
+class Renumber {
+  private readonly ids = new Map<number, number>();
+  of(n: number): number {
+    if (n === 0) return 0;
+    let id = this.ids.get(n);
+    if (id === undefined) {
+      id = this.ids.size + 1;
+      this.ids.set(n, id);
     }
+    return id;
   }
-  return out;
 }
 
-/** A plain CSV reader: a header row, commas, double-quoted cells with "" for a quote. */
-function csvObjects(lines: string[]): (Record<string, unknown> | null)[] {
-  const nonEmpty = lines.filter((l) => l.trim() !== "");
-  if (nonEmpty.length === 0) return [];
-  const head = cells(nonEmpty[0]!).map((h) => h.trim().toLowerCase());
-  return nonEmpty.slice(1).map((l) => {
-    const c = cells(l);
-    if (c.length !== head.length) return null;
-    const o: Record<string, unknown> = {};
-    head.forEach((h, i) => (o[h] = c[i]));
-    return o;
-  });
+function jsonlObject(line: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(line);
+    return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A plain CSV row under its header: commas, double-quoted cells with "" for a quote. A row of another width is null. */
+function csvObject(head: string[], line: string): Record<string, unknown> | null {
+  const c = cells(line);
+  if (c.length !== head.length) return null;
+  const o: Record<string, unknown> = {};
+  head.forEach((h, i) => (o[h] = c[i]));
+  return o;
 }
 
 function cells(line: string): string[] {
@@ -158,7 +296,7 @@ function cells(line: string): string[] {
   return out;
 }
 
-function readRaw(o: Record<string, unknown>): Raw | null {
+function readRaw(o: Record<string, unknown>, sessions: Numbering, prefixes: Numbering): Raw | null {
   if (flag(o.cache_hit, false) || o.status === "failure") return null;
   const meta = obj(o.metadata) ?? jsonCell(o.metadata);
   const usage = obj(o.usage) ?? obj(o.usage_object) ?? obj(meta?.usage_object) ?? obj(obj(o.response)?.usage);
@@ -168,15 +306,18 @@ function readRaw(o: Record<string, unknown>): Raw | null {
   const output = count(o.output_tokens ?? o.completion_tokens ?? usage?.completion_tokens ?? usage?.output_tokens);
   if (ms === null || input === null || output === null) return null;
   const cached = count(o.cached_tokens ?? details?.cached_tokens ?? usage?.cache_read_input_tokens) ?? 0;
+  const session = key(o.session ?? o.session_id ?? o.conversation_id ?? meta?.session_id);
+  const prefix = key(o.prefix);
+  const prefixTokens = count(o.prefix_tokens) ?? 0;
   return {
     ms,
     input,
     output,
     cached,
     stream: flag(o.stream ?? obj(o.model_parameters)?.stream) ? 1 : 0,
-    session: key(o.session ?? o.session_id ?? o.conversation_id ?? meta?.session_id),
-    prefix: key(o.prefix),
-    prefixTokens: count(o.prefix_tokens) ?? 0,
+    session: session === null ? 0 : sessions.of(session),
+    prefix: prefix === null || prefixTokens === 0 ? 0 : prefixes.of(prefix),
+    prefixTokens,
   };
 }
 

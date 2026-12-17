@@ -1,11 +1,11 @@
-import { only, req, str, type Parsed } from "../core/args.ts";
-import { CliError, usage } from "../core/errors.ts";
+import { only, req, type Parsed } from "../core/args.ts";
+import { CliError } from "../core/errors.ts";
 import { fmt, shellQuote, type Io, type Result } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
-import { endpointWord } from "../bench/bench.ts";
+import { API_KEY_ENV_PARAM, endpointWord, engineKey } from "../bench/bench.ts";
 import { parseProm } from "../trace/metrics.ts";
 import { upstreamBase } from "../trace/record.ts";
-import { doctor, type Report } from "../machine/doctor.ts";
+import { readGpus, type Gpu } from "../machine/doctor.ts";
 import { isModelId } from "../machine/hf.ts";
 import type { Command } from "../commands.ts";
 
@@ -55,7 +55,8 @@ async function getPage(url: string, apiKey: string | undefined): Promise<string 
   try {
     const headers: Record<string, string> = {};
     if (apiKey !== undefined) headers.authorization = `Bearer ${apiKey}`;
-    const res = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) });
+    // The key never reaches Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
+    const res = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS), verbose: false });
     if (!res.ok) {
       try {
         await res.body?.cancel();
@@ -203,10 +204,16 @@ async function readMetrics(base: string, apiKey: string | undefined): Promise<Me
   };
 }
 
-/** This machine's GPUs, from the same doctor a person runs. Only the name and the count are kept. */
-function readGpu(doctorFn: () => Report): { name: string | null; count: number | null } {
+/** What reads this machine's GPUs: doctor's own GPU read, or in a test a whole doctor report. */
+export type GpuRead = () => { gpu: Gpu | null } | Promise<{ gpu: Gpu | null }>;
+
+/**
+ * This machine's GPUs, read as doctor reads them, with the GPU's own tool only. Only the name and the count are kept, so
+ * the engine's version is never asked for them.
+ */
+async function readGpu(doctorFn: GpuRead): Promise<{ name: string | null; count: number | null }> {
   try {
-    const g = doctorFn().gpu;
+    const g = (await doctorFn()).gpu;
     return g === null ? { name: null, count: null } : { name: g.name, count: g.count };
   } catch {
     return { name: null, count: null };
@@ -243,38 +250,32 @@ function detectText(d: DetectData): string {
 }
 
 /**
- * The body of `rightnow detect`. doctorFn is the machine read, given as a parameter so a test can hand a report in
- * place of the vendor's tools.
+ * The body of `rightnow detect`. doctorFn is the GPU read, given as a parameter so a test can hand a report in place
+ * of the vendor's tools.
  */
-export async function runDetect(p: Parsed, io: Io, doctorFn: () => Report = doctor): Promise<Result> {
+export async function runDetect(p: Parsed, io: Io, doctorFn: GpuRead = readGpus): Promise<Result> {
   only(p, ["url", "api-key-env"]);
   const url = req(p, "url", "the engine to read, e.g. http://127.0.0.1:8000");
   // An address given with its /v1 (as an OpenAI client takes it) is the same engine.
-  const base = upstreamBase(url).replace(/\/v1\/?$/u, "");
-  const keyEnv = str(p, "api-key-env");
-  let apiKey: string | undefined;
-  if (keyEnv !== undefined) {
-    if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(keyEnv)) throw usage("--api-key-env takes the NAME of an environment variable, like ENGINE_API_KEY.");
-    const v = process.env[keyEnv];
-    if (v === undefined || v === "") throw usage(`The environment variable --api-key-env names is not set: ${keyEnv}.`);
-    apiKey = v;
-  }
+  const base = upstreamBase(url, "--url").replace(/\/v1\/?$/u, "");
+  const { keyEnv, apiKey } = engineKey(p);
   if (!io.json) io.err(`${marks().going} Reading the engine`);
   // The three pages start together, and the GPUs are read while they run.
   const modelsP = readModels(base, apiKey);
   const versionP = readVersion(base, apiKey);
   const metricsP = readMetrics(base, apiKey);
-  const gpu = readGpu(doctorFn);
-  const [models, engineVersion, metrics] = await Promise.all([modelsP, versionP, metricsP]);
+  const gpuP = readGpu(doctorFn);
+  const [models, engineVersion, metrics, gpu] = await Promise.all([modelsP, versionP, metricsP, gpuP]);
   if (models === null && engineVersion === null && metrics === null) {
     // Nothing refused anything: this machine's engine did not answer, so it ends as the machine's (exit 8). An engine that
-    // wants a key answers every page with 401, so the flag that sends one is named when none was given.
-    throw new CliError(
-      "detect_failed",
-      "No answer from the engine at that address.",
-      "machine",
-      `Check --url (the engine's address, like http://127.0.0.1:8000) and that the engine runs.${keyEnv === undefined ? " If the engine asks for a key, pass --api-key-env with the name of the variable that holds it." : ""}`,
-    );
+    // wants a key answers every page with 401, so the flag that sends one is named when none was given: over MCP as the
+    // shell line it is, since no tool call takes it.
+    const key = keyEnv !== undefined
+      ? ""
+      : io.entry === "mcp"
+        ? " If the engine asks for a key, it is read in a shell: rightnow detect --url URL --api-key-env NAME, with NAME the variable that holds it."
+        : " If the engine asks for a key, pass --api-key-env with the name of the variable that holds it.";
+    throw new CliError("detect_failed", "No answer from the engine at that address.", "machine", `Check --url (the engine's address, like http://127.0.0.1:8000) and that the engine runs.${key}`);
   }
   const engine = metrics === null ? "unknown" : metrics.engine;
   const data: DetectData = {
@@ -295,13 +296,15 @@ export async function runDetect(p: Parsed, io: Io, doctorFn: () => Report = doct
 
 export const DETECT_COMMAND: Command = {
   words: ["detect"],
-  summary: "Read what serves the model today: the engine kind and version, the model name it serves, the Hugging Face id it was started with (data.hf_repo, when the engine reports one), its context window, the live load and this machine's GPUs. Reads only, sends nothing.",
+  summary: "Read what serves the model today: the engine kind and version, the model name it serves, the Hugging Face id it was started with (data.hf_repo, when the engine reports one), its context window, the live load and this machine's GPUs. Reads only, and sends nothing to RightNow.",
   params: [
     { name: "url", type: "string", required: true, description: "The engine to read, e.g. http://127.0.0.1:8000 (an OpenAI-compatible engine, such as vLLM, SGLang or TGI)." },
-    { name: "api-key-env", type: "string", description: "The NAME of an environment variable that holds the engine's key. Its value is sent as the bearer token and is never printed." },
+    API_KEY_ENV_PARAM,
   ],
   readOnly: true,
   changesMachine: false,
+  // It reads the address its call names, beyond this machine (an MCP host reads it as openWorldHint).
+  sendsOut: true,
   async run(p, io) {
     return runDetect(p, io);
   },

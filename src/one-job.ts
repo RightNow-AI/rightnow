@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { num, str, type Parsed } from "./core/args.ts";
 import { CliError, usage } from "./core/errors.ts";
 import { pathArg } from "./core/files.ts";
@@ -7,7 +7,7 @@ import { pathArg } from "./core/files.ts";
  * The one job (RightNow's one-job order contract, v1): "reach this latency, on one of these GPUs, tell me the best fit".
  * An order may carry a target (ms a token at a load), up to four candidate GPU kinds, and the person's own numbers as
  * "Yours today" (a rightnow-bench.v1 record, never called stock, never used for a price). The answer gives each
- * candidate a level (instant, assisted, not_yet) and a free fit verdict, and the quote as breakdown lines.
+ * candidate a level (its own word, kept in data) and a free fit verdict, and the quote, read as one figure: At most.
  *
  * Every member here is RightNow's closed words, ids and numbers, read as such: anything else is dropped or "unknown".
  * The new request members open behind one switch on RightNow's side; until then it refuses them, and the CLI says so
@@ -18,6 +18,8 @@ const GPU_KIND = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const MAX_CANDIDATES = 4;
 const MAX_GPUS = 64;
 const MAX_LOADS = 8;
+/** A bench file holds numbers for at most six loads: a few kilobytes. Anything past a megabyte is not one. */
+const MAX_BENCH_BYTES = 1024 * 1024;
 
 export interface Candidate {
   gpu_kind: string;
@@ -30,18 +32,27 @@ export interface Target {
   at_load: number;
 }
 
+/** The N of kind:N, read as --count is read: whole digits only, so 0x10, 1e1, 0b11, +2 and 2.0 are no count. */
+const COUNT_DIGITS = /^[0-9]{1,9}$/;
+
 /**
  * --gpu as one kind or several: "b200", "b200,h200" (each with --count), or "b200:1,h200:2". Each kind once, at most
- * four. One kind with no target and no Yours today is today's order, sent as gpu_kind and gpu_count.
+ * four. One kind with no target and no Yours today is today's order, sent as gpu_kind and gpu_count. A count is given
+ * one way: --count, or kind:N, never both, so no count typed is ever dropped.
  */
 export function candidatesOf(gpuArg: string, count: number | undefined): Candidate[] {
   const parts = gpuArg.split(",").map((x) => x.trim().toLowerCase()).filter((x) => x !== "");
   if (parts.length === 0 || parts.length > MAX_CANDIDATES) throw usage(`--gpu takes one to ${MAX_CANDIDATES} GPU types, comma separated, such as b200,h200.`);
+  if (count !== undefined && parts.some((x) => x.includes(":"))) {
+    throw usage("Give each count as --count or as kind:N in --gpu, not both.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
+  }
   const out: Candidate[] = [];
   for (const part of parts) {
-    const [kind, c] = part.split(":");
+    const fields = part.split(":");
+    if (fields.length > 2) throw usage("--gpu takes each GPU type as kind or kind:N, such as b200 or b200:2.");
+    const [kind, c] = fields;
     if (!kind || !GPU_KIND.test(kind)) throw usage("--gpu takes GPU types as RightNow names them, such as b200, or b200:2 with its count.");
-    const n = c !== undefined ? Number(c) : count;
+    const n = c === undefined ? count : COUNT_DIGITS.test(c) ? Number(c) : undefined;
     if (n === undefined || !Number.isInteger(n) || n < 1 || n > MAX_GPUS) throw usage("Each GPU type needs a count: --count N, or kind:N in --gpu.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
     if (out.some((x) => x.gpu_kind === kind)) throw usage(`--gpu names ${kind} twice.`);
     out.push({ gpu_kind: kind, gpu_count: n });
@@ -50,17 +61,26 @@ export function candidatesOf(gpuArg: string, count: number | undefined): Candida
 }
 
 /**
- * --target-ms with --at-load: the target is ms a token at a load, an input and a stop rule, never a promise. It is read
- * to a thousandth of a ms, so the line that asks for it again (check's next) is one an MCP host passes as it is.
+ * The most ms a token a target names: the bound Start and the run's lease hold too, so an ask never names a target the
+ * run would then drop.
+ */
+export const TARGET_MS_MAX = 1_000;
+
+/**
+ * --target-ms with --at-load: the target is ms a token at a load, an input and a stop rule, never a promise. RightNow
+ * takes one decimal at most, so a finer target is refused here before anything is sent, and the value goes out as it
+ * was given: the line that asks for it again (check's next) carries the very same number. A load RightNow does not run
+ * is its own refusal (high_load), said as it answers it.
  */
 export function targetOf(p: Parsed): Target | null {
-  const value = num(p, "target-ms", 0.1, 10_000);
+  const value = num(p, "target-ms", 0.1, TARGET_MS_MAX);
   const load = num(p, "at-load", 1, 256);
   if (value === undefined && load === undefined) return null;
   if (value === undefined || load === undefined || !Number.isInteger(load)) {
     throw usage("--target-ms and --at-load go together: the ms a token to reach, at how many requests at once.", "Such as --target-ms 12 --at-load 8.");
   }
-  return { metric: "ms_per_token", value: Math.round(value * 1000) / 1000, at_load: load };
+  if (Math.round(value * 10) / 10 !== value) throw usage("--target-ms takes one decimal at most, such as 12.5.");
+  return { metric: "ms_per_token", value, at_load: load };
 }
 
 const numOrNull = (v: unknown, max = 1e9): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= max ? v : null);
@@ -79,14 +99,28 @@ const ENGINE_VERSION = /^[0-9A-Za-z._+-]{1,40}$/;
 
 export function yoursTodayOf(file: string, today: Candidate, engine: string | undefined, engineVersion: string | undefined): Record<string, unknown> {
   // RightNow keeps Yours today with the engine and its version it was measured on (both required): what detect reads.
+  // They are flags of their own, never the order's engine: the kit's engine is only the one the person names.
   if (engine === undefined || engineVersion === undefined || !ENGINE_VERSION.test(engineVersion)) {
-    throw usage("--yours-today needs the engine it was measured on: --engine and --engine-version, as rightnow detect reads them.", "Such as --engine vllm --engine-version 0.11.0.");
+    throw usage("--yours-today needs the engine it was measured on: --today-engine and --today-engine-version, as rightnow detect reads them.",
+      "Read both with rightnow detect --url ENGINE --json: data.engine and data.engine_version.");
   }
+  const notBench = () => usage("--yours-today takes the file rightnow bench wrote with --out.", "Measure first, with the person's yes: rightnow bench --url ENGINE --model SERVED_NAME --out yours-today.json");
+  const path = pathArg(file);
+  // A plain file of a bench file's size only: a console (CON), a pipe or a device is never read, as a read of one could
+  // wait for ever, and a file far larger than bench writes is never read whole.
+  let st: ReturnType<typeof statSync> | null;
+  try {
+    st = statSync(path);
+  } catch {
+    st = null;
+  }
+  if (!st?.isFile()) throw notBench();
+  if (st.size > MAX_BENCH_BYTES) throw usage("That file is larger than any file rightnow bench writes.", "Measure again with the person's yes: rightnow bench --url ENGINE --model SERVED_NAME --out yours-today.json");
   let doc: Record<string, unknown>;
   try {
-    doc = JSON.parse(readFileSync(pathArg(file), "utf8")) as Record<string, unknown>;
+    doc = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
   } catch {
-    throw usage("--yours-today takes the file rightnow bench wrote with --out.", "Measure first, with the person's yes: rightnow bench --url ENGINE --model SERVED_NAME --out yours-today.json");
+    throw notBench();
   }
   if (doc.schema !== "rightnow-bench.v1" || !Array.isArray(doc.loads)) throw usage("--yours-today takes a rightnow-bench.v1 file, as rightnow bench --out writes it.");
   const loads = (doc.loads as unknown[]).slice(0, MAX_LOADS).flatMap((l) => {
@@ -122,7 +156,8 @@ export function oneJobAsk(p: Parsed, gpuArg: string, count: number | undefined, 
   const candidates = candidatesOf(gpuArg, count);
   const target = targetOf(p);
   const todayArg = str(p, "today-gpu");
-  const today = todayArg !== undefined ? candidatesOf(todayArg, count)[0]! : candidates[0]!;
+  // --count is --gpu's: --today-gpu takes it for a bare kind, and its own kind:N beside it.
+  const today = todayArg !== undefined ? candidatesOf(todayArg, todayArg.includes(":") ? undefined : count)[0]! : candidates[0]!;
   const file = str(p, "yours-today");
   const yoursToday = file !== undefined ? yoursTodayOf(file, today, engine, engineVersion) : null;
   const todayGpu = todayArg !== undefined && yoursToday !== null ? today : null;
@@ -164,20 +199,29 @@ export function orderBody(base: Record<string, unknown>, a: ReturnType<typeof on
 }
 
 /**
- * RightNow's refusal of the one-job members while its switch is off (a 400 on the order routes), said as what to do today:
- * the same ask with one GPU type and no target.
+ * A refusal of a one-job ask, said for that ask. RightNow's own code for its switch being off (one_job_not_open, read as
+ * one_job_closed) is said as what to do today: the same ask with one GPU type and no target. A plain 400 (order_invalid)
+ * names no reason on the wire, so it stays order_invalid: the person's target and GPU types are kept, never dropped on a
+ * guess. The same body gets the same answer, so it hands on no next.
  */
 export function oneJobClosed(e: unknown, oneJob: boolean, todayLine: string): unknown {
-  if (!oneJob || !(e instanceof CliError) || (e.code !== "order_invalid" && e.code !== "one_job_closed")) return e;
-  return new CliError("one_job_closed", "RightNow does not take a target or several GPU types in one order yet.", "refused", `Nothing was asked. Ask for one GPU type with no target: ${todayLine}`);
+  if (!oneJob || !(e instanceof CliError)) return e;
+  if (e.code === "one_job_closed") {
+    return new CliError("one_job_closed", "RightNow does not take a target or several GPU types in one run.", "refused", `Nothing was asked. Ask for one GPU type with no target: ${todayLine}`);
+  }
+  if (e.code === "order_invalid") {
+    return new CliError("order_invalid", "RightNow refused the ask: the model, a GPU type or its count, the target, the preference or the engine is not one it takes.", "refused",
+      "Nothing was asked. Check the model (org/name on Hugging Face), each GPU type and its count, and the target with the person, then run it again with the same target.");
+  }
+  return e;
 }
 
-// ---- the answer: each candidate's level, its free fit verdict, and the quote's lines.
+// ---- the answer: each candidate's free fit verdict with any reason RightNow names, and the one figure, At most.
 
+/** RightNow's own level words, kept in data as it sends them. No person reads a level: every model starts. */
 export const LEVELS = ["instant", "assisted", "not_yet"] as const;
 export const FIT_VERDICTS = ["fits", "tight", "does_not_fit", "unknown"] as const;
 export const FIT_WHY = ["weights_fit", "kv_room_low", "weights_too_large", "size_unknown", "gpu_memory_unknown"] as const;
-const LINE_KINDS = ["work_fee", "scout", "gpu_time", "test_endpoint", "kit"] as const;
 const WORD = /^[a-z][a-z0-9_]{0,40}$/;
 
 const pick = <T extends string>(v: unknown, list: readonly T[]): T | "unknown" => (list.includes(v as T) ? (v as T) : "unknown");
@@ -203,101 +247,172 @@ export function readCandidates(v: unknown): CandidateAnswer[] | null {
   });
 }
 
-export interface QuoteLine {
-  kind: (typeof LINE_KINDS)[number] | "unknown";
-  gpu_kind: string | null;
-  cents: number | null;
-  optional: boolean;
-  /** A kit line priced in bands by the confirmed gain: its lowest band's cents is cents, and this says more follow. */
-  banded: boolean;
-}
-
 /** A time RightNow writes (ISO 8601, with or without its milliseconds, in UTC or with an offset), kept as it came. */
 const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/;
 
 /** Why a quote carries no price, as RightNow names it (a closed word), or null. */
 const UNPRICED = /^[a-z][a-z0-9_]{0,40}$/;
 
+/** What an ask's quote says beside its lines: the figure Start holds, why no figure is set, and when the run ends by. */
+export interface Quote {
+  hold_cents: number | null;
+  unpriced: string | null;
+  ends_by: string | null;
+}
+
 /**
- * quote v2 (optimization-quote.v2, the check's quote_v2): its lines as kind, the GPU a line is for and its cents. A work
- * fee carries cents, a scout, GPU time or test endpoint line its cap in cents_cap, a kit line its bands (the lowest
- * band's cents is shown, with "from"). A quote with no price row published carries unpriced and no lines: it says so.
+ * quote v2 (optimization-quote.v2, the check's quote_v2) as three members: what Start holds, RightNow's closed reason when no
+ * price is set, and the time the run ends by. The lines the figure is made of are never read: no one sees them, a person in
+ * a terminal or an agent in --json. null when it says none of the three.
  */
-export function readQuoteLines(v: unknown): { lines: QuoteLine[]; hold_cents: number | null; unpriced: string | null; ends_by: string | null } | null {
-  const q = typeof v === "object" && v !== null ? (v as Record<string, unknown>) : null;
-  if (q === null) return null;
-  const unpriced = typeof q.unpriced === "string" && UNPRICED.test(q.unpriced) ? q.unpriced : null;
-  if (!Array.isArray(q.lines) && unpriced === null) return null;
-  const lines = (Array.isArray(q.lines) ? q.lines : []).slice(0, 40).map((l) => {
-    const o = typeof l === "object" && l !== null ? (l as Record<string, unknown>) : {};
-    const bands = Array.isArray(o.bands) ? o.bands.map((b) => numOrNull((b as Record<string, unknown> | null)?.cents, 1e10)).filter((c): c is number => c !== null && Number.isInteger(c)) : [];
-    const own = numOrNull(o.cents ?? o.cents_cap, 1e10);
-    const cents = bands.length ? Math.min(...bands) : own !== null && Number.isInteger(own) ? own : null;
-    return {
-      kind: pick(o.kind, LINE_KINDS),
-      gpu_kind: typeof o.gpu_kind === "string" && GPU_KIND.test(o.gpu_kind) ? o.gpu_kind : null,
-      cents,
-      optional: o.optional === true,
-      banded: bands.length > 1,
-    };
-  });
+export function readQuote(v: unknown): Quote | null {
+  const q = typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
   const hold = numOrNull(q.hold_cents, 1e10);
-  const endsBy = typeof q.ends_by === "string" && TIME.test(q.ends_by) ? q.ends_by : null;
-  return { lines, hold_cents: hold !== null && Number.isInteger(hold) ? hold : null, unpriced, ends_by: endsBy };
+  const quote: Quote = {
+    hold_cents: hold !== null && Number.isInteger(hold) ? hold : null,
+    unpriced: typeof q.unpriced === "string" && UNPRICED.test(q.unpriced) ? q.unpriced : null,
+    ends_by: typeof q.ends_by === "string" && TIME.test(q.ends_by) ? q.ends_by : null,
+  };
+  return quote.hold_cents === null && quote.unpriced === null && quote.ends_by === null ? null : quote;
 }
 
 /** A time as a person reads it: its date and minute in UTC. */
-const utcWords = (t: string): string => {
+export const utcWords = (t: string): string => {
   const d = new Date(t);
   return Number.isNaN(d.getTime()) ? t : `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC`;
 };
 
-const LEVEL_WORDS: Readonly<Record<CandidateAnswer["level"], string>> = {
-  instant: "Instant",
-  assisted: "Assisted (our agents run it)",
-  not_yet: "Not yet",
-  unknown: "unknown",
+/** A fit verdict as a person reads it. */
+const FIT_WORDS: Readonly<Record<CandidateAnswer["fit"]["verdict"], string>> = {
+  fits: "fits",
+  tight: "a tight fit",
+  does_not_fit: "does not fit",
+  unknown: "fit not read",
 };
 
-const LINE_WORDS: Readonly<Record<QuoteLine["kind"], string>> = {
-  work_fee: "work fee (not refundable)",
-  scout: "scout, up to",
-  gpu_time: "GPU time, up to",
-  test_endpoint: "test endpoint, up to",
-  kit: "kit, second payment",
-  unknown: "other",
-};
+/**
+ * At most: the most a run can cost, in cents, and the one money figure a person reads before it. It is the figure RightNow
+ * sent: what Start holds (quote v2's hold_cents), else the run's own price (`runCents`). Null when it named none.
+ */
+export function atMostCents(quote: Quote | null, runCents: number | null = null): number | null {
+  return quote?.hold_cents ?? runCents;
+}
+
+/**
+ * An ask's money as --json hands it on: At most alone, or why it is not set, with the time the run ends by. Each member only
+ * when there is one, as a person reads the same rows (oneJobRows).
+ */
+export function atMostData(quote: Quote | null, runCents: number | null = null): { at_most_cents?: number; unpriced?: string; ends_by?: string } {
+  const most = atMostCents(quote, runCents);
+  return { ...(most !== null ? { at_most_cents: most } : quote?.unpriced ? { unpriced: quote.unpriced } : {}), ...(quote?.ends_by ? { ends_by: quote.ends_by } : {}) };
+}
+
+/** A candidate as kitFitWords reads it: its GPU type, and any reason RightNow named for it. */
+export type KitFitCandidate = { gpu_kind: string | null; level?: string; not_yet?: string | null };
+
+/**
+ * Where the kit runs, said before anything is paid: Linux, with the GPU type the run is asked on (several types: the one
+ * the run picks), and on a computer that is not Linux, that it is not this one. A type RightNow named a reason for is no
+ * type the run picks, so only the others count. Every word comes from the ask and this machine: no GPU type and no
+ * engine is named here of its own. The engine build is said once RightNow sends it.
+ */
+export function kitFitWords(cands: readonly KitFitCandidate[] | null, platform: string = process.platform): string {
+  const runs = (cands ?? []).filter((c) => c.level !== "not_yet" && (c.not_yet ?? null) === null);
+  const kinds = [...new Set(runs.map((c) => c.gpu_kind).filter((k): k is string => k !== null))];
+  const gpus = kinds.length === 1 ? `${gpuName(kinds[0]!)} GPUs` : kinds.length > 1 ? "the GPU type this run picks" : "the GPU type of this run";
+  return `it runs on Linux with ${gpus}${platform === "darwin" || platform === "win32" ? " (not on this computer)" : ""}`;
+}
+
+/**
+ * At most as rows: the figure, and that the kit is a second payment, with where it runs (kitFitWords). No line of what
+ * the figure is made of. With no figure, why none is set, but for a run held back or not taken (engine_cannot_run), whose
+ * own reason is said already.
+ */
+export function atMostRows(quote: Quote | null, runCents: number | null = null, cands: readonly KitFitCandidate[] | null = null,
+  platform: string = process.platform): [string, string][] {
+  const most = atMostCents(quote, runCents);
+  if (most === null) return quote?.unpriced && quote.unpriced !== "engine_cannot_run" ? [["at most", `not set (${quote.unpriced.replace(/_/g, " ")})`]] : [];
+  return [["at most", `${usd(most)}${quote !== null && quote.hold_cents !== null ? " (what the run does not use returns to your balance)" : ""}`],
+    ["kit", `a second payment, after the result; ${kitFitWords(cands, platform)}`]];
+}
 
 /** A GPU type as a person reads it: its kind in capitals (b200 is B200). The JSON keeps RightNow's own kind. */
 const gpuName = (kind: string | null): string => (kind === null ? "?" : kind.toUpperCase());
 
-const usd = (cents: number | null): string => (cents === null ? "price not set yet" : `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+export const usd = (cents: number): string => `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /**
- * A not_yet reason as a person reads it. The JSON keeps RightNow's word, and a word not named here reads as itself.
- * unreadable: the Hub did not answer for this name. listing_unread: the Hub's file list did not read whole. size_unknown:
- * the Hub states no parameter count.
+ * The reasons RightNow names for an ask it does not start, as its closed words: a not_yet candidate's reason, a check's
+ * data.not_yet and an order's 422 not_yet (error.data.not_yet). RightNow's own list (its reach rules), in its order.
  */
-const NOT_YET_WORDS: Readonly<Record<string, string>> = {
+export const NOT_YET = ["over_size", "gpus_unproven", "multi_gpu", "compare", "not_text", "speech", "architecture", "quantized", "remote_code", "pickle_weights", "gated",
+  "internal", "unreadable", "trillion", "listing_unread", "size_unknown", "high_load", "first_token", "outputs_not_offered", "extras_not_offered", "listing_extras", "quote_unavailable"] as const;
+
+/**
+ * A not_yet reason as a person reads it: the reason alone, said as what stops this run, with no promise of when that
+ * changes and no rule about every model or GPU type (any Hugging Face model starts). The step that follows is the Next
+ * line's to say (remote.ts notYetStep), so no step is said twice. The JSON keeps RightNow's word.
+ * over_size: RightNow names it for weights that do not fit these GPUs, and also for a size above its limit or above its
+ * price line on weights that fit, so its words are true of every cause: too large for this run on these GPUs, never "the
+ * weights do not fit". They say that fact once RightNow names over_size for the weights alone.
+ * unreadable: the Hub did not answer for this name. listing_unread: the Hub's file list did not read whole. size_unknown:
+ * the Hub states no parameter count. listing_extras: the run's download refuses some files of the model's repository.
+ */
+const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
+  over_size: "the model is too large for this run on these GPUs",
+  gpus_unproven: "this run does not take this GPU type",
+  multi_gpu: "this run does not split the model across these GPUs",
+  compare: "this run does not compare GPU types",
+  not_text: "this run needs a text model",
+  speech: "this run needs a text model, not a speech model",
+  architecture: "this run does not take this model's architecture",
+  quantized: "this run does not take this weight format",
+  remote_code: "this run does not take a model that ships its own code",
+  pickle_weights: "this run needs safetensors weights",
+  gated: "the model is gated on Hugging Face",
+  internal: "Hugging Face does not show this model publicly",
   unreadable: "the model did not read on Hugging Face",
-  listing_unread: "the Hub's file list did not read whole, check again",
+  trillion: "the model is in the trillion range",
+  listing_unread: "the Hub's file list did not read whole",
   size_unknown: "the Hub states no parameter count",
+  high_load: "this run does not take a load this high",
+  first_token: "this run does not take a first-token goal",
+  outputs_not_offered: "this run does not offer those outputs for this model",
+  extras_not_offered: "this run does not offer those extras for this model",
+  listing_extras: "this run cannot use some files the model ships",
+  quote_unavailable: "its price could not be set",
 };
 
-/** The candidates and the quote's lines as aligned rows a person reads: one GPU type a row, one price a row. */
-export function oneJobRows(cands: CandidateAnswer[] | null, quote: ReturnType<typeof readQuoteLines>): [string, string][] {
+/**
+ * What a check changes for a not_yet reason, in its one Next line: another GPU type (a reason about the GPUs or the
+ * load), a smaller size of the model (over_size: the model is too large for this run on these GPUs, which a smaller one
+ * answers whatever the cause), or nothing: the run goes on from the console's page with the model filled in. A word this
+ * CLI does not list reads as that page.
+ */
+const NOT_YET_GPU: readonly string[] = ["gpus_unproven", "multi_gpu", "compare", "high_load"];
+const NOT_YET_SIZE: readonly string[] = ["over_size"];
+export function notYetNext(word: string): "gpu" | "size" | "page" {
+  return NOT_YET_GPU.includes(word) ? "gpu" : NOT_YET_SIZE.includes(word) ? "size" : "page";
+}
+
+/** A not_yet word as a person reads it: its own words, or a word not listed as itself with spaces. */
+export function notYetWords(word: string): string {
+  return Object.hasOwn(NOT_YET_WORDS, word) ? NOT_YET_WORDS[word as (typeof NOT_YET)[number]] : word.replace(/_/g, " ");
+}
+
+/**
+ * The candidates and At most as aligned rows a person reads: one GPU type a row, with its fit and any reason RightNow
+ * named for it, then the one figure. No level, and no line of what the figure is made of.
+ */
+export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null, runCents: number | null = null): [string, string][] {
   const rows: [string, string][] = [];
   for (const c of cands ?? []) {
-    // The verdict as a person says it: "fits", "a tight fit", "does not fit".
-    const fit = c.fit.verdict === "unknown" ? "" : `, ${c.fit.verdict === "tight" ? "a tight fit" : c.fit.verdict.replace(/_/g, " ")}`;
-    const why = c.level === "not_yet" && c.not_yet ? ` (${NOT_YET_WORDS[c.not_yet] ?? c.not_yet.replace(/_/g, " ")})` : "";
-    rows.push([`${c.gpu_count ?? "?"}x ${gpuName(c.gpu_kind)}`, `${LEVEL_WORDS[c.level]}${why}${fit}`]);
+    const why = c.level === "not_yet" && c.not_yet ? notYetWords(c.not_yet) : null;
+    // A fit that did not read beside a reason says nothing the reason does not.
+    const said = why === null ? FIT_WORDS[c.fit.verdict] : c.fit.verdict === "unknown" ? why : `${FIT_WORDS[c.fit.verdict]} (${why})`;
+    rows.push([`${c.gpu_count ?? "?"}x ${gpuName(c.gpu_kind)}`, said]);
   }
-  if (quote?.unpriced) rows.push(["price", `not set yet (${quote.unpriced.replace(/_/g, " ")})`]);
-  for (const l of quote?.lines ?? []) {
-    rows.push([`${LINE_WORDS[l.kind]}${l.gpu_kind ? ` ${gpuName(l.gpu_kind)}` : ""}`, `${l.banded ? "from " : ""}${usd(l.cents)}${l.banded ? ", by the measured gain" : ""}${l.optional ? " (only if you open it)" : ""}`]);
-  }
-  if (quote && quote.hold_cents !== null) rows.push(["held at Pay", `${usd(quote.hold_cents)} (the unused part returns)`]);
+  rows.push(...atMostRows(quote, runCents, cands));
   if (quote?.ends_by) rows.push(["ends by", utcWords(quote.ends_by)]);
   return rows;
 }
@@ -306,7 +421,14 @@ export function oneJobRows(cands: CandidateAnswer[] | null, quote: ReturnType<ty
 
 const VERDICTS = ["meets", "within_reach", "out_of_reach", "not_measured"] as const;
 const FIT_REASONS = ["lowest_cost_meeting_target", "best_measured_no_target"] as const;
-const KIT_STATES = ["locked", "payment_pending", "ready"] as const;
+/**
+ * A kit's state per GPU type. not_offered: the run confirmed a result and no kit is sold for it, so no buy and no pull
+ * comes; its not_offered_why says which (KIT_NOT_OFFERED_WHY). A read that loops on a wait reads it as an end, never as
+ * a kit still to come.
+ */
+export const KIT_STATES = ["locked", "payment_pending", "ready", "not_offered"] as const;
+/** Why a kit is not offered, as RightNow names it: a grade read and not taken, or no grade read. */
+export const KIT_NOT_OFFERED_WHY = ["kit_not_taken", "result_not_read"] as const;
 const KIT_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const UTC = TIME;
 
@@ -317,23 +439,32 @@ export interface FitRow {
   ours_ms: number | null;
   verdict: (typeof VERDICTS)[number] | "unknown";
   gpus_needed: number | null;
+  /** What an hour of that GPU costs the person, as they said it (source their). A rate that is not theirs is never handed on. */
   cents_per_hour: number | null;
   source: "their" | "default" | "unknown";
 }
 
-/** A GPU line's stage, the bill's own words. */
-export const COST_STAGES = ["scout", "optimize", "confirm", "test_endpoint"] as const;
-
 /**
- * The run's cost from its hold (2.6.2): the work fee, the whole hold (the fee and the GPU time's cap), the GPU time used
- * so far or in all, and what went back (null until the hold is settled). Each GPU line is a stage's own time, never a rate.
+ * The run's money, three figures and nothing they are made of, in --json as in a terminal: what Start held, what was
+ * charged (null while the run goes on, unless RightNow sends the figure so far), and what went back once the hold is settled.
  */
 export interface RunCost {
-  work_fee_cents: number | null;
   held_cents: number | null;
-  used_cents: number | null;
+  charged_cents: number | null;
   returned_cents: number | null;
-  gpu: { stage: (typeof COST_STAGES)[number] | "unknown"; gpu_kind: string; count: number; seconds: number; cents: number }[];
+}
+
+/**
+ * A kit's offer by the GPU, as RightNow sends it on the kit's row: the GPUs it is for, the least and the most one buy
+ * names, until when new kits of the model come with it, and whether its price grows with the GPUs (never the figure). Each
+ * member only when the row carries it, handed on in --json alone: a person reads no words of it before the terms say them.
+ */
+export interface KitOffer {
+  gpu_count?: number | null;
+  min_gpus?: number | null;
+  max_gpus?: number | null;
+  updates_until?: string | null;
+  per_gpu?: boolean | null;
 }
 
 export interface RunOneJob {
@@ -342,7 +473,13 @@ export interface RunOneJob {
   fit_table: FitRow[];
   cost: RunCost | null;
   ends_by: string | null;
-  kits: { gpu_kind: string; kit_id: string | null; state: (typeof KIT_STATES)[number] | "unknown"; gain_pct: number | null; cents: number | null }[];
+  kits: ({
+    gpu_kind: string; kit_id: string | null; state: (typeof KIT_STATES)[number] | "unknown";
+    /** The gain the run confirmed for this kit, in percent, as RightNow sends it (confirmed_gain_pct). Never worked out here. */
+    gain_pct: number | null;
+    /** Only with state not_offered: why, as a closed word ("unknown" for a word this CLI does not know). */
+    not_offered_why?: (typeof KIT_NOT_OFFERED_WHY)[number] | "unknown";
+  } & KitOffer)[];
 }
 
 const o = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
@@ -350,6 +487,34 @@ const kind = (v: unknown): string | null => (typeof v === "string" && GPU_KIND.t
 const count = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v > 0 && v <= MAX_GPUS ? v : null);
 const cents = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 1e10 ? v : null);
 const p50 = (v: unknown): number | null => numOrNull(o(o(v).ms_per_token).p50, 1e6);
+/** The most GPUs a kit's offer names: wider than a run's own count, since one kit may serve many machines. */
+const KIT_GPUS_MAX = 4096;
+const kitGpus = (v: unknown): number | null => (typeof v === "number" && Number.isInteger(v) && v > 0 && v <= KIT_GPUS_MAX ? v : null);
+
+/** The offer's members a kit row carries, each read to its shape; a member the row does not carry stays out. */
+function readKitOffer(x: Record<string, unknown>): KitOffer {
+  return {
+    ...(x.gpu_count !== undefined ? { gpu_count: kitGpus(x.gpu_count) } : {}),
+    ...(x.min_gpus !== undefined ? { min_gpus: kitGpus(x.min_gpus) } : {}),
+    ...(x.max_gpus !== undefined ? { max_gpus: kitGpus(x.max_gpus) } : {}),
+    ...(x.updates_until !== undefined ? { updates_until: typeof x.updates_until === "string" && UTC.test(x.updates_until) ? x.updates_until : null } : {}),
+    // Whether one more GPU adds to the price, as a yes or a no: the figure itself is never kept.
+    ...(x.per_gpu_cents !== undefined ? { per_gpu: cents(x.per_gpu_cents) === null ? null : (x.per_gpu_cents as number) > 0 } : {}),
+  };
+}
+
+/**
+ * The three figures from what RightNow sends, and from nothing else it may still send beside them. Once the hold is settled,
+ * what was charged is what was held less what went back, so a run given back whole reads nothing charged. A charged_cents
+ * RightNow sends itself is the figure.
+ */
+function readCost(v: unknown): RunCost | null {
+  const c = o(v);
+  const held = cents(c.held_cents);
+  const returned = cents(c.returned_cents);
+  const charged = cents(c.charged_cents) ?? (held !== null && returned !== null && held >= returned ? held - returned : null);
+  return held === null && charged === null && returned === null ? null : { held_cents: held, charged_cents: charged, returned_cents: returned };
+}
 
 /** The run's target, best fit, fit table, cost, end time and kits per GPU type, as closed words and numbers; null when absent. */
 export function readRunOneJob(b: Record<string, unknown>): RunOneJob | null {
@@ -367,37 +532,34 @@ export function readRunOneJob(b: Record<string, unknown>): RunOneJob | null {
     // The detail sends its readings flat (stock_ms_per_token, ours_ms_per_token); a nested reading is read too.
     const stock = numOrNull(x.stock_ms_per_token, 1e6) ?? p50(x.stock);
     const ours = numOrNull(x.ours_ms_per_token, 1e6) ?? p50(x.ours);
-    return { gpu_kind: kind(x.gpu_kind), gpu_count: count(x.gpu_count), stock_ms: stock, ours_ms: ours, verdict: pick(x.verdict, VERDICTS), gpus_needed: count(x.gpus_needed), cents_per_hour: cents(x.cents_per_hour), source: src } as FitRow;
+    return { gpu_kind: kind(x.gpu_kind), gpu_count: count(x.gpu_count), stock_ms: stock, ours_ms: ours, verdict: pick(x.verdict, VERDICTS), gpus_needed: count(x.gpus_needed), cents_per_hour: src === "their" ? cents(x.cents_per_hour) : null, source: src } as FitRow;
   });
-  const c = b.cost === undefined || b.cost === null ? null : o(b.cost);
   const kits = (Array.isArray(b.kits) ? b.kits : []).slice(0, MAX_CANDIDATES).flatMap((k) => {
     const x = o(k);
     const gk = kind(x.gpu_kind);
     // A kit not made yet has no id: its row still says its state.
     const id = typeof x.kit_id === "string" && KIT_ID.test(x.kit_id) ? x.kit_id : null;
     if (gk === null) return [];
-    const band = o(x.band);
-    return [{ gpu_kind: gk, kit_id: id, state: pick(x.state, KIT_STATES), gain_pct: numOrNull(band.gain_pct, 1000), cents: cents(band.cents) }];
+    const state = pick(x.state, KIT_STATES);
+    // An added member, only with not_offered: a row of any other state reads exactly as before.
+    const why = state === "not_offered" ? { not_offered_why: pick(x.not_offered_why, KIT_NOT_OFFERED_WHY) } : {};
+    return [{ gpu_kind: gk, kit_id: id, state, gain_pct: numOrNull(x.confirmed_gain_pct, 100_000), ...why, ...readKitOffer(x) }];
   });
   return {
     target,
     best_fit: bk !== null && bc !== null ? { gpu_kind: bk, gpu_count: bc, reason: pick(bf.reason, FIT_REASONS) } : null,
     fit_table,
-    cost: c === null ? null : {
-      work_fee_cents: cents(c.work_fee_cents), held_cents: cents(c.held_cents), used_cents: cents(c.used_cents), returned_cents: cents(c.returned_cents),
-      gpu: (Array.isArray(c.gpu) ? c.gpu : []).slice(0, 64).flatMap((g) => {
-        const x = o(g);
-        const gk = kind(x.gpu_kind);
-        const n = count(x.count);
-        const s = typeof x.seconds === "number" && Number.isInteger(x.seconds) && x.seconds >= 0 && x.seconds <= 1e9 ? x.seconds : null;
-        const at = cents(x.cents);
-        return gk !== null && n !== null && s !== null && at !== null ? [{ stage: pick(x.stage, COST_STAGES), gpu_kind: gk, count: n, seconds: s, cents: at }] : [];
-      }),
-    },
+    cost: readCost(b.cost),
     ends_by: typeof b.ends_by === "string" && UTC.test(b.ends_by) ? b.ends_by : null,
     kits,
   };
 }
+
+/** Why a kit is not offered, as a person reads it. No price and no promise: RightNow acts next. */
+const NOT_OFFERED_WORDS: Readonly<Record<(typeof KIT_NOT_OFFERED_WHY)[number], string>> = {
+  kit_not_taken: "the result was read and no kit is sold for it",
+  result_not_read: "the result could not be read for a kit",
+};
 
 const VERDICT_WORDS: Readonly<Record<FitRow["verdict"], string>> = {
   meets: "meets the target",
@@ -407,17 +569,12 @@ const VERDICT_WORDS: Readonly<Record<FitRow["verdict"], string>> = {
   unknown: "unknown",
 };
 
-/**
- * The cost as a person reads it: the work fee on its own line, then the GPU time against its own cap (the hold less the
- * fee), never against the whole hold, which holds the fee too. What went back shows once the hold is settled.
- */
+/** The run's money as a person reads it: Held, Charged (so far, while it runs) and Returned, each when it is known. */
 function costRows(c: RunCost | null): [string, string | null][] {
   if (c === null) return [];
-  const fee = c.work_fee_cents;
-  const cap = c.held_cents !== null && fee !== null && c.held_cents >= fee ? c.held_cents - fee : null;
-  const gpu = c.used_cents === null ? null
-    : `${usd(c.used_cents)} used${cap !== null ? ` of ${usd(cap)} held` : ""}${c.returned_cents !== null ? `, ${usd(c.returned_cents)} returned` : ""}`;
-  return [["work fee", fee !== null ? usd(fee) : null], ["GPU time", gpu]];
+  return [["held", c.held_cents !== null ? usd(c.held_cents) : null],
+    ["charged", c.charged_cents !== null ? `${usd(c.charged_cents)}${c.returned_cents === null ? " so far" : ""}` : null],
+    ["returned", c.returned_cents !== null ? usd(c.returned_cents) : null]];
 }
 
 /** The run's one-job part as a person reads it: rows, then the fit table, one GPU type a line. */
@@ -427,7 +584,9 @@ export function runOneJobLines(j: RunOneJob): { rows: [string, string | null][];
     ["best fit", j.best_fit ? `${j.best_fit.gpu_count}x ${gpuName(j.best_fit.gpu_kind)}${j.best_fit.reason === "lowest_cost_meeting_target" ? " (the lowest cost that meets the target)" : j.best_fit.reason === "best_measured_no_target" ? " (the best measured)" : ""}` : null],
     ["ends by", j.ends_by ? utcWords(j.ends_by) : null],
     ...costRows(j.cost),
-    ...j.kits.map((k): [string, string | null] => [`kit ${gpuName(k.gpu_kind)}`, `${k.state.replace(/_/g, " ")}${k.gain_pct !== null ? `, gain ${k.gain_pct}%` : ""}${k.cents !== null ? `, ${usd(k.cents)}` : ""}`]),
+    ...j.kits.map((k): [string, string | null] => [`kit ${gpuName(k.gpu_kind)}`, k.state === "not_offered"
+      ? `not offered${k.not_offered_why && k.not_offered_why !== "unknown" ? `, ${NOT_OFFERED_WORDS[k.not_offered_why]}` : ""}`
+      : `${k.state.replace(/_/g, " ")}${k.gain_pct !== null ? `, gain ${k.gain_pct}%` : ""}`]),
   ];
   const table = j.fit_table.length
     ? {

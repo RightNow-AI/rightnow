@@ -30,7 +30,7 @@ describe("in a terminal, a sign-in that has no code yet is said once", () => {
 
   test("with a code: the page, the code and what to run after", () => {
     expect(humanLines({ action: "sign_in", link: "https://www.rightnowai.co/cli/device", code: "ABCD-EFGH", say: "x", wait_command: "rightnow login --wait 90 --json" })).toEqual([
-      `${marks().wait} Your step: this terminal needs a sign-in the workspace owner approves.`,
+      `${marks().wait} Your step: this terminal needs a sign-in the workspace owner authorizes.`,
       "  Open: https://www.rightnowai.co/cli/device",
       "  Code: ABCD-EFGH",
       "  Then run: rightnow login --wait 90",

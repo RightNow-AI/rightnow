@@ -50,7 +50,16 @@ describe("judge: the kit's verify rules, read again on the server", () => {
   });
 
   test("a clean result is verified", () => {
-    expect(judge(D, body())).toMatchObject({ verdict: "verified", reason: "verified" });
+    expect(judge(D, body())).toMatchObject({
+      verdict: "verified",
+      reason: "verified",
+      words: "Verified on your GPUs: the answers are as sold, and every load reached at least half of the measured gain in a short check.",
+    });
+  });
+
+  test("the verified words name the kit's own share, never a fixed half", () => {
+    expect(judge({ ...D, share: 0.6 }, body()).words).toContain("at least 60% of the measured gain");
+    expect(judge({ ...D, share: 0.6 }, body()).words).not.toContain("half");
   });
 
   test("a gain at the share of ours passes; under it is below our measure, naming the load", () => {

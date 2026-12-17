@@ -12,12 +12,13 @@ export const NPM_PACKAGE = "@rightnowai/cli";
  */
 export const NPM_PLAIN_PACKAGE = "rightnow-cli";
 /**
- * The first version of ours npm serves under NPM_PLAIN_PACKAGE, or null while it serves none. npm holds rightnow-cli
- * 0.0.1 and @rightnowai/cli 0.1.2, packages from before 2.0.0, so no install line names npm (the agent guide, the
- * catalog, docs/commands.md, the agent prompt) until this is set. Set it to a release's version once registries.yml has
- * published it and `npm view rightnow-cli version` reads it: that release's own texts name no npm line, the next do.
+ * The first version of ours npm serves under NPM_PLAIN_PACKAGE, or null while it serves none. The install lines (the agent
+ * guide, the catalog, docs/commands.md, the agent prompt) name npm from the version after it: it is set once
+ * `npm view rightnow-cli version` reads that release, so that release's own texts name no npm line and the next do.
+ * 2.6.16 is the first: published on 2026-12-16 from its signed files, all nine packages byte for byte the checked
+ * tarballs, read back with npm view and installed on seven systems by smoke-release.yml.
  */
-export const NPM_LIVE_FROM: string | null = null;
+export const NPM_LIVE_FROM: string | null = "2.6.16";
 
 /** Whether npm is a channel of `version`: npm serves ours from a version at or below it. */
 export function npmChannel(version: string, liveFrom: string | null = NPM_LIVE_FROM): boolean {
@@ -36,9 +37,26 @@ export const PYPI_PACKAGE: string | null = "rightnow-cli";
  */
 export const PYPI_LIVE_FROM: string | null = null;
 
-/** The public source of the CLI, which every package names as its repository and home page. */
+/** The public source of the CLI, which every package names as its repository (the home page is DOCS_URL). */
 export const SOURCE_URL = "https://github.com/RightNow-AI/rightnow";
 
-/** What the CLI does, in the one sentence the npm and PyPI listings show. */
+/**
+ * What the CLI is for, in the words the npm and PyPI listings show: the one product as RightNow's site says it, with no
+ * price, gain, model or card name.
+ */
 export const DESCRIPTION =
-  "The rightnow command: check, order and deploy a RightNow optimization of your model, and serve its kit on your own GPUs.";
+  "The rightnow command: optimization as a service for any Hugging Face model, with kernels custom-tuned for your GPUs. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs.";
+
+/** The listings' keywords, the same on npm and PyPI: plain words of what the CLI is for, never a model or a card. */
+export const KEYWORDS = ["rightnow", "optimization", "model-optimization", "hugging-face", "gpu", "gpu-kernels", "llm", "cli", "mcp", "coding-agent"] as const;
+
+/** The CLI's docs page on RightNow's site: the listings' home page and the README's first link. */
+export const DOCS_URL = "https://www.rightnowai.co/docs/optimizations/cli";
+
+/**
+ * The variables Bun reads from the environment before rightnow's own code starts. The release binary carries the Bun
+ * runtime, and no compile flag turns these off (scripts/targets.ts): a preload BUN_OPTIONS names runs inside rightnow,
+ * one that is not there stops every command, --version included, and BUN_BE_BUN starts the binary as Bun itself. The
+ * installers and the npm launcher start the binary without them, and doctor names the ones set where it runs.
+ */
+export const BUN_RUNTIME_ENV = ["BUN_OPTIONS", "BUN_BE_BUN"] as const;

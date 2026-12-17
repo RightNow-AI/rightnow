@@ -181,7 +181,9 @@ describe("the sign-in's default folder", () => {
     const held = new Map([[creds.api, JSON.stringify({ access_token: creds.access_token, refresh_token: creds.refresh_token })]]);
     const vault = { get: async (n: string) => held.get(n) ?? null, set: async (n: string, v: string) => void held.set(n, v), delete: async (n: string) => held.delete(n) };
 
-    expect(await store.read(p.env, vault)).toEqual(creds);
+    // The moved record still finds its entry: an older CLI's, read only to be proved (session.ts settleLegacy, O4).
+    expect(await store.readLegacy(p.env, vault)).toEqual(creds);
+    expect(await store.read(p.env, vault)).toBeNull();
     expect(store.readPending(p.env)).toEqual(PENDING());
     expect(readdirSync(p.cli).sort()).toEqual(["credentials.json", "pending-sign-in.json"]);
     expect(readdirSync(p.old).sort()).toEqual(["CachedData", "User", "languagepacks.json", "logs"]);

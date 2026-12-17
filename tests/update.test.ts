@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
+import { installCommand } from "../src/api/client.ts";
 import { parse } from "../src/core/args.ts";
 import type { CliError } from "../src/core/errors.ts";
 import { emitError, resultBody, type Io, type Next } from "../src/core/output.ts";
 import { HOME_FILE, readHome } from "../src/kit/home.ts";
-import { DETACH_OUT, DETACH_RECORD, detachedAlive, openKit, processStart, readDetached, writeDetached, type Detached } from "../src/kit/local.ts";
+import { DETACH_OUT, DETACH_RECORD, detachedAlive, openKit, processStart, readDetached, VERIFY_ATTEMPT, writeDetached, type Detached } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { serverKit } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
@@ -154,7 +155,7 @@ describe("rightnow update", () => {
     expect(u.state).toBe("available");
     expect(u.newest).toMatchObject({ kit_id: "run_upd02_b", reason: "kernels", gain: 1.12 });
     expect(readdirSync(s.home)).toEqual(["kit-run_upd02_a"]);
-    expect(updateText(u, true)).toContain("faster kernels, same model and engine, measured 12% faster than stock on our GPU");
+    expect(updateText(u, true)).toContain("new kernels, same model and engine, its gain here measured by its verify, measured 12% faster than stock on our GPU");
     // Next: take it, from the folder the serve line names, with the model's folder.
     expect(updateNext(u)).toEqual([{ argv: ["rightnow", "update", s.kit, "--model", model, "--json"], tool: "rightnow_update", arguments: { dir: s.kit, model } }]);
     expect(updateText(u, true)).toContain("Take it, on a GPU that is not serving: rightnow update ");
@@ -164,7 +165,7 @@ describe("rightnow update", () => {
 
   test("a newer kit that is not paid stops with the payment exit and changes nothing", async () => {
     const s = await served("run_upd03");
-    offer("run_upd03", "b", { state: "payment_pending" });
+    offer("run_upd03", "b", { state: "locked" });
     expect(await refused(updateKit(s.kit, opts(), io, deps()))).toEqual({ code: "kit_not_paid", exit: "payment" });
     expect(readdirSync(s.home)).toEqual(["kit-run_upd03_a"]);
     // The agent gets the step that is the person's: pay on the run's page, then the wait on the run.
@@ -176,6 +177,23 @@ describe("rightnow update", () => {
     expect(checked).toMatchObject({ state: "available", ready_to_take: false });
     expect(updateHuman(checked)).toEqual(e.human);
     expect(updateNext(checked)).toEqual([{ argv: ["rightnow", "run", "run_upd03", "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: "run_upd03", wait: true, until: "done" } }]);
+  });
+
+  test("a newer kit whose payment clears asks the person for nothing: no pay block, only the wait, and never to buy it", async () => {
+    const s = await served("run_upd18");
+    offer("run_upd18", "b", { state: "payment_pending" });
+    const wait = [{ argv: ["rightnow", "run", "run_upd18", "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: "run_upd18", wait: true, until: "done" } }];
+    const e = (await updateKit(s.kit, opts(), io, deps()).catch((x) => x)) as CliError;
+    expect([e.code, e.exit]).toEqual(["kit_not_paid", "payment"]);
+    expect(e.human).toBeUndefined();
+    expect(e.next).toEqual(wait);
+    expect(e.hint).toBe("Nothing was changed here. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/run_upd18. Run rightnow update again once it has cleared.");
+    expect(readdirSync(s.home)).toEqual(["kit-run_upd18_a"]);
+    // --check: a newer kit, not ready to take, with the same wait and no block.
+    const checked = await updateKit(s.kit, opts({ check: true }), io, deps());
+    expect(checked).toMatchObject({ state: "available", ready_to_take: false });
+    expect(updateHuman(checked)).toBeUndefined();
+    expect(updateNext(checked)).toEqual(wait);
   });
 
   test("an update downloads beside the kit in use and switches the home; --back swaps once, and again", async () => {
@@ -208,6 +226,25 @@ describe("rightnow update", () => {
     await updateKit(s.home, opts({ back: true }), io, deps());
     const again = await updateKit(s.home, opts(), io, deps());
     expect(again).toMatchObject({ state: "switched", current: { kit_id: "run_upd04_b" }, previous: { kit_id: "run_upd04_a" } });
+  });
+
+  test.skipIf(!linux)("a kit other users read is followed by one they do not, and the update says so with the exact lines; --shared lets them", async () => {
+    const readable = (path: string) => (statSync(path).mode & 0o005) === 0o005;
+    const s = await served("run_upd30");
+    // As a pull before kits were private left it.
+    for (const path of [s.home, s.kit]) expect(Bun.spawnSync(["chmod", "-R", "a+rX", path]).exitCode).toBe(0);
+    offer("run_upd30", "b");
+    const u = await updateKit(s.kit, opts(), io, deps());
+    expect([u.state, readable(u.current.dir)]).toEqual(["switched", false]);
+    expect(u.share_lines).toEqual([`chmod -R a+rX ${q(u.current.dir)}`]);
+    expect(updateText(u, false)).toContain(`If your engine runs as another user, run this before its restart:\n    ${u.share_lines![0]}`);
+    // A kit only this user read before: nothing to say.
+    offer("run_upd30", "c");
+    const quiet = await updateKit(s.home, opts(), io, deps());
+    expect([quiet.state, readable(quiet.current.dir), quiet.share_lines]).toEqual(["switched", false, undefined]);
+    offer("run_upd30", "d");
+    const shared = await updateKit(s.home, opts({ shared: true }), io, deps());
+    expect([shared.state, readable(shared.current.dir), shared.share_lines]).toEqual(["switched", true, undefined]);
   });
 
   test("every GPU serves: --no-verify takes a kit with a warm step unwarmed, and says so; the verify is refused", async () => {
@@ -335,11 +372,42 @@ describe("rightnow update", () => {
     expect(readHome(s.home)).toBeNull();
   });
 
+  test("a GPU that was not read: the newer kit is not downloaded or switched to, with or without --no-verify", async () => {
+    const s = await served("run_upd40");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd40", "b");
+    const hits = api.archiveHits;
+    for (const verify of [false, true]) {
+      const e = await updateKit(s.home, opts({ verify }), io, deps({ ...B200, gpu: null, gpus: null })).then(() => null, (x: CliError) => x);
+      expect([e?.code, e?.exit], String(verify)).toEqual(["no_gpu", "machine"]);
+      expect(e?.hint).toContain("Nothing was downloaded or switched: kit run_upd40_a stays in use.");
+      expect(e?.hint).toContain("nvidia-smi or rocm-smi must answer");
+    }
+    expect(api.archiveHits).toBe(hits);
+    expect(existsSync(join(s.home, "kit-run_upd40_b"))).toBe(false);
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd40_a", previous: null });
+  });
+
   test("a new kit made for another GPU is kept on disk but not switched to", async () => {
     const s = await served("run_upd08");
     await updateKit(s.kit, opts(), io, deps());
     offer("run_upd08", "b");
     expect(await refused(updateKit(s.home, opts(), io, deps(H100)))).toEqual({ code: "kit_does_not_fit", exit: "machine" });
+    // Another engine build, and RightNow's answer says where the new kit's engine comes from: the exact line in the hint and
+    // data. As next only when the kit's own signed files say it.
+    const image = `vllm/vllm-openai@sha256:${"e".repeat(64)}`;
+    rmSync(join(s.home, "kit-run_upd08_b"), { recursive: true, force: true });
+    api.kits.set("run_upd08", { ...(api.kits.get("run_upd08") as object), answer: { engine_image: image } } as never);
+    const e = await updateKit(s.home, opts(), io, deps({ ...B200, engine: { name: "vllm", version: "0.10.2" } })).then(() => null, (x: CliError) => x);
+    expect(e?.code).toBe("kit_does_not_fit");
+    expect(e?.hint).toContain(`Get its engine with docker pull ${image} then run rightnow update again where that engine runs.`);
+    expect(e?.data).toEqual({ engine_install: [`docker pull ${image}`], engine_install_signed: false });
+    expect(e?.next).toBeUndefined();
+    rmSync(join(s.home, "kit-run_upd08_b"), { recursive: true, force: true });
+    api.kits.set("run_upd08", makeKit("run_upd08", files(), { kitId: "run_upd08_b", signed: { engine_image: image } }));
+    const signed = await updateKit(s.home, opts(), io, deps({ ...B200, engine: { name: "vllm", version: "0.10.2" } })).then(() => null, (x: CliError) => x);
+    expect(signed?.data).toEqual({ engine_install: [`docker pull ${image}`], engine_install_signed: true });
+    expect(signed?.next).toEqual([{ argv: ["docker", "pull", image], tool: null, arguments: {} }]);
     expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd08_a", previous: null });
   });
 
@@ -397,6 +465,18 @@ describe("rightnow update", () => {
     expect(UPDATE_ON_LINUX).toBe("rightnow update runs on the Linux machine with the GPUs, in its kit folder.");
   });
 
+  test("rightnow update with no folder asks for the kit folder, and names the line that updates rightnow itself", async () => {
+    for (const argv of [["update"], ["update", "--check"]]) {
+      const e = (await UPDATE_COMMAND.run(parse(argv, new Set(UPDATE_COMMAND.booleans)), io).catch((x) => x)) as CliError;
+      expect([e.code, e.exit, e.message], argv.join(" ")).toEqual(["usage", "usage", "Name the kit folder you serve."]);
+      expect(e.hint).toBe(`Like this: rightnow update /srv/kits/kit-<kit id> --model <model folder>. To update rightnow itself, run: ${installCommand()}`);
+      // A person reads the same words in a terminal.
+      const lines: string[] = [];
+      emitError({ out: () => {}, err: (x) => lines.push(x), json: false }, "update", e);
+      expect(lines.join(" ").replace(/\s+/g, " ")).toContain(`To update rightnow itself, run: ${installCommand()}`);
+    }
+  });
+
   test("--check with --back, and --post or --detach without the verify, are usage errors", async () => {
     const run = (argv: string[]) => refused(UPDATE_COMMAND.run(parse(["update", ...argv], new Set(UPDATE_COMMAND.booleans)), io));
     expect((await run([root, "--check", "--back"])).exit).toBe("usage");
@@ -410,6 +490,30 @@ describe("rightnow update", () => {
 describe("over MCP, rightnow update starts the new kit's verify in the background and is called again until it ends", () => {
   // The MCP server sets waitCapS: one tool call cannot wait for a verify that can take hours.
   const mcp: Io = { ...io, waitCapS: 50 };
+
+  test("with no model folder given, the same update after a background verify that ended with an error runs as it is: no --model, no placeholder", async () => {
+    const s = await served("run_upd23");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd23", "b");
+    await pullKit({ session, id: "run_upd23", dir: s.home, keys });
+    // Its verify, started by the update, ended on its own read of the GPUs. Neither --model nor MODEL was given.
+    const work = ensureVerifyWork("run_upd23_b");
+    const gone = Bun.spawn(["bun", "-e", "0"]);
+    await gone.exited;
+    writeFileSync(join(work, DETACH_OUT), JSON.stringify({ ok: false, error: { code: "gpu_unread" } }) + "\n");
+    writeDetached(work, { pid: gone.pid, start: null, started_ms: Date.now() - 60_000, limit_s: 600, post: false, kit_dir: join(s.home, "kit-run_upd23_b"), by: "update" });
+    const bare = { ...deps(), env: { PATH: process.env.PATH, HOME: root } };
+    const e = (await updateKit(s.home, opts({ verify: true }), mcp, bare).catch((x) => x)) as CliError;
+    expect([e.code, e.exit]).toEqual(["gpu_unread", "machine"]);
+    // Its own read may have been of GPUs the visible devices name and none read here matched: the words say both causes.
+    expect(e.message).toContain("nvidia-smi or rocm-smi gave nothing");
+    expect(e.message).toContain("CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES");
+    expect(e.next).toEqual([{ argv: ["rightnow", "update", s.home, "--json"], tool: "rightnow_update", arguments: { dir: s.home } }]);
+    expect(e.hint).toContain(`The same update starts a new verify: rightnow update ${q(s.home)}.`);
+    expect(e.hint).toContain(`start it anyway: rightnow update ${q(s.home)} --allow-unread-gpus`);
+    expect(e.hint).not.toContain("<model folder>");
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd23_a", previous: null });
+  });
 
   test("the first call starts it and switches nothing; a call while it runs starts no other; how it ended is read once, and only its own result", async () => {
     const s = await served("run_upd21");
@@ -454,6 +558,8 @@ describe("over MCP, rightnow update starts the new kit's verify in the backgroun
 
     const u = await updateKit(s.home, opts({ verify: true, post: true }), mcp, d);
     expect(u).toMatchObject({ state: "verifying", current: { kit_id: "run_upd21_a" }, new_kit: { kit_id: "run_upd21_b", dir: kitB }, verify: null });
+    // Where its verify is, as kit verify --last says it: just started, so checking, at 0 s, with its own limit.
+    expect({ phase: u.phase, seconds: u.seconds, limit_s: u.limit_s }).toEqual({ phase: "checking", seconds: 0, limit_s: record()!.limit_s });
     expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd21_a", previous: null });
     // Next is the same update again, with the model's folder. It is never a person's step.
     expect(updateNext(u)).toEqual([{ argv: ["rightnow", "update", s.home, "--model", model, "--json"], tool: "rightnow_update", arguments: { dir: s.home, model } }]);
@@ -488,9 +594,11 @@ describe("over MCP, rightnow update starts the new kit's verify in the backgroun
     await stood();
 
     // Called again while one runs: still verifying, and no other verify starts.
-    const running = { pid: process.pid, start: processStart(process.pid), started_ms: Date.now(), limit_s: 600, post: true, kit_dir: kitB, by: "update" as const };
+    const running = { pid: process.pid, start: processStart(process.pid), started_ms: Date.now() - 254_000, limit_s: 600, post: true, kit_dir: kitB, by: "update" as const };
     writeDetached(work, running);
-    expect(await updateKit(s.home, opts({ verify: true }), mcp, d)).toMatchObject({ state: "verifying", new_kit: { kit_id: "run_upd21_b" } });
+    const still = await updateKit(s.home, opts({ verify: true }), mcp, d);
+    expect(still).toMatchObject({ state: "verifying", new_kit: { kit_id: "run_upd21_b" }, phase: "checking", seconds: 254, limit_s: 600 });
+    expect(updateText(still, true)).toContain(`rightnow kit verify ${q(kitB)} --last (it has run 254 s of at most 600 s)`);
     expect(record()).toEqual(running);
     expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd21_a", previous: null });
 
@@ -547,6 +655,30 @@ describe("over MCP, rightnow update starts the new kit's verify in the backgroun
     expect(done.verify!.post_failed).toBeUndefined();
     expect(updateNext(done)).toEqual([]);
     expect(updateText(done, true)).toContain("passed its verify on this machine and the numbers were sent");
+  });
+
+  test("a verify whose CLI was killed hard after its program wrote a result: read once as stopped, and the same update starts a new one", async () => {
+    const s = await served("run_upd24");
+    await updateKit(s.kit, opts(), io, deps());
+    offer("run_upd24", "b");
+    await pullKit({ session, id: "run_upd24", dir: s.home, keys });
+    const kitB = join(s.home, "kit-run_upd24_b");
+    const work = ensureVerifyWork("run_upd24_b");
+    const gone = Bun.spawn(["bun", "-e", "0"]);
+    await gone.exited;
+    // It said it started, wrote its result, and never said it finished: its mark of a verify not finished stays.
+    writeFileSync(join(work, DETACH_OUT), JSON.stringify({ event: "started", step: "verify" }) + "\n");
+    writeDetached(work, { pid: gone.pid, start: null, started_ms: Date.now() - 60_000, limit_s: 600, post: false, kit_dir: kitB, by: "update" });
+    copyFileSync(join(kitB, "verify", "out.json"), join(work, (await openKit(kitB, keys)).uk.verifyOut));
+    writeFileSync(join(work, VERIFY_ATTEMPT), String(Date.now() - 60_000));
+    const d = { ...deps(), platform: "linux" };
+    const e = (await updateKit(s.home, opts({ verify: true }), mcp, d).catch((x) => x)) as CliError;
+    expect([e.code, e.exit]).toEqual(["kit_step_stopped", "machine"]);
+    expect(e.hint).toContain(`The same update starts a new verify: rightnow update ${q(s.home)} --model ${q(model)}.`);
+    expect(e.next).toEqual([{ argv: ["rightnow", "update", s.home, "--model", model, "--json"], tool: "rightnow_update", arguments: { dir: s.home, model } }]);
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd24_a", previous: null });
+    // Read once: the record is no longer the update's, so the next call starts a new verify instead of failing again.
+    expect(readDetached("run_upd24_b")!.by).toBeUndefined();
   });
 });
 
@@ -647,5 +779,20 @@ describe.skipIf(!linux)("rightnow update runs the new kit's verify on this machi
     expect(api.verifies.has("run_upd09")).toBe(true);
     expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd09_c", previous: "kit-run_upd09_a" });
     expect(updateText(u, true)).toContain("passed its verify on this machine and the numbers were sent");
+  });
+
+  test("a new kit priced on a load its verify did not measure switches nothing (row 4)", async () => {
+    const s = await served("run_upd10");
+    await updateKit(s.kit, opts(), io, deps());
+    const uk = JSON.parse(ukManifest(null).toString("utf8"));
+    uk.figures.priced_loads = [1, 8];
+    const priced = Buffer.from(JSON.stringify(uk));
+    const kitFiles = files().map((f) => (f.path === "manifest.json" ? { ...f, data: priced } : f.path === "verify/out.json" ? { ...f, data: Buffer.from(JSON.stringify(measured(sha(priced)))) } : f));
+    api.kits.set("run_upd10", makeKit("run_upd10", kitFiles, { kitId: "run_upd10_b" }));
+    api.runKits.set("run_upd10", { kit_id: "run_upd10_b", state: "ready", reason: "kernels", created_utc: "2026-12-04T01:00:00Z", gain: 1.12 });
+    const e = await updateKit(s.home, opts({ verify: true }), io, deps()).catch((x) => x);
+    expect([e.code, e.exit]).toEqual(["update_not_verified", "failed"]);
+    expect(e.message).toContain("(it did not measure 8 requests at once, a load the kit was priced on)");
+    expect(readHome(s.home)).toMatchObject({ current: "kit-run_upd10_a", previous: null });
   });
 });

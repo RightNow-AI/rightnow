@@ -27,6 +27,17 @@ export function hostLabel(env: Record<string, string | undefined> = process.env)
   return null;
 }
 
+/**
+ * The coding agent this CLI runs inside, read only from that agent's own variable: CLAUDECODE=1 (Claude Code) or Codex's
+ * sandbox. Never an editor's terminal (TERM_PROGRAM, CURSOR_TRACE_ID): a person types there into whatever agent they use,
+ * and Cursor reads Claude Code's skills too. null otherwise. setup agent picks the skill's place by it.
+ */
+export function agentHost(env: Record<string, string | undefined> = process.env): "Claude Code" | "Codex" | null {
+  if (env.CLAUDECODE === "1") return "Claude Code";
+  if (env.CODEX_SANDBOX !== undefined || env.CODEX_SANDBOX_NETWORK_DISABLED !== undefined) return "Codex";
+  return null;
+}
+
 /** The device files a GPU's driver makes: NVIDIA's control device, AMD's compute device, and WSL2's GPU paravirtualization device. */
 const GPU_DEVICES = ["/dev/nvidiactl", "/dev/kfd", "/dev/dxg"] as const;
 

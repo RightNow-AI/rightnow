@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import catalog from "../docs/commands.json" with { type: "json" };
 import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate } from "../scripts/agent-prompt.ts";
 import { buildCatalog } from "../scripts/catalog.ts";
+import { VERIFY_POLL_S } from "../src/kit/deploy.ts";
 
 // The review and continue prompts beside agent_prompt: built through the same guard (a command or flag the CLI does not
 // have fails the build), each with the {run} and {model} stand-ins, sheet fields only, and the money and serving rules.
@@ -25,12 +26,18 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
     expect(review).toContain("`rightnow logs {run} --json`");
   });
 
-  test("the continue reads the run first, says the run payment is not refundable, never pays, never starts or stops serving", () => {
+  test("the continue reads the run first, shows the pay block as RightNow words it, never pays, never starts or stops serving", () => {
+    // The say sentence is RightNow's: a pay block is a run's payment, a kit's, or a Start the credit pays, so no sentence of
+    // the prompt's own says what any of them costs or keeps.
+    const pays = "show me its say sentence and link word for word";
     expect(cont.indexOf("`rightnow run {run} --json` first")).toBeGreaterThan(-1);
-    expect(cont.indexOf("`rightnow run {run} --json` first")).toBeLessThan(cont.indexOf("not refundable"));
+    expect(cont.indexOf("`rightnow run {run} --json` first")).toBeLessThan(cont.indexOf(pays));
+    expect(cont).not.toMatch(/work fee|refund|balance/i);
     expect(cont).toContain("never pay for me");
     expect(cont).toContain("Never start serving on your own, never stop a server, and never move my traffic.");
-    expect(cont).toContain("about an hour");
+    // No length a run is promised: it can take hours.
+    expect(cont).not.toContain("about an hour");
+    expect(cont).toContain("A run can take hours");
   });
 
   test("the guide and the continue prompt run the deploy line again only while it moves, and name exit 8 as its end", () => {
@@ -49,8 +56,9 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
     }
   });
 
-  test("the deploy prompt and the continue prompt wait a few minutes between deploy runs while it verifies", () => {
+  test("the deploy prompt and the continue prompt wait the pause deploy answers between deploy runs while it verifies", () => {
     // deploy answers verifying at once and the verify can run for hours: a loop with no gap only burns the agent's turns.
+    // The pause is the one deploy itself answers (data.poll_after_s), so no prompt names a pause of its own.
     const prompt = (catalog as { agent_prompt: string }).agent_prompt;
     const loops = {
       agent_prompt: prompt.split("\n").find((l) => l.startsWith("6. "))!,
@@ -58,7 +66,19 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
     };
     for (const [name, line] of Object.entries(loops)) {
       expect(line, name).toMatch(/again while data\.state reads verifying,? or needs_model/);
-      expect(line, name).toMatch(/While it reads verifying, wait a few minutes between runs \(sleep \d{3}\)/);
+      expect(line, name).toContain(`While it reads verifying, wait data.poll_after_s seconds between runs (sleep ${VERIFY_POLL_S})`);
+    }
+  });
+
+  test("the continue prompt reads the log on at RightNow's pace, never at once, and goes back to the run once nothing posts", () => {
+    // logs --json answers in milliseconds: an agent that reads on with --after at once only burns its turns and RightNow's reads.
+    for (const [name, text] of [["published", cont], ["built", agentContinuePromptTemplate(buildCatalog())]] as const) {
+      const step = text.split("\n").find((l) => l.startsWith("5. "))!;
+      const wait = step.indexOf("wait data.poll_after_s seconds");
+      expect(wait, name).toBeGreaterThan(-1);
+      expect(wait, name).toBeLessThan(step.indexOf("--after <data.next>"));
+      expect(step, name).toContain("When data.poll_after_s reads null");
+      expect(step, name).not.toMatch(/[;–—]/);
     }
   });
 
@@ -71,6 +91,9 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
     expect(back).not.toContain("at any time");
     const code = prompt.split("\n").find((l) => l.includes("data.user_code changes"))!;
     expect(code).toContain("show me the new human.say word for word");
+    // The wait is the one the sign-in's own result names: a code shown after a browser that did not start keeps its flags.
+    expect(code).toContain("run human.wait_command until data.state reads signed_in");
+    expect(prompt).not.toMatch(/login --wait/);
   });
 
   test("neither names a price, a gain figure or a free-text field", () => {

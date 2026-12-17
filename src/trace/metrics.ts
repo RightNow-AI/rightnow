@@ -175,7 +175,8 @@ export function metricsUrl(raw: string): string {
 async function get(url: string): Promise<string> {
   let res: Response;
   try {
-    res = await fetch(url, { signal: AbortSignal.timeout(15_000), redirect: "error" });
+    // Never in Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
+    res = await fetch(url, { signal: AbortSignal.timeout(15_000), redirect: "error", verbose: false });
   } catch {
     throw new CliError("metrics_unreachable", "The engine's metrics page did not answer.", "machine", "Check the engine is running and the address and port are right.");
   }

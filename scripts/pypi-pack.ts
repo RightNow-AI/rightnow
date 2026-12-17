@@ -19,7 +19,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DESCRIPTION, NPM_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DESCRIPTION, DOCS_URL, KEYWORDS, NPM_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { packageReadme } from "./package-readme.ts";
 import { checkRelease } from "./release-check.ts";
@@ -150,6 +150,9 @@ export function wheelMetadata(name: string, version: string): string {
     `Name: ${name}`,
     `Version: ${version}`,
     `Summary: ${DESCRIPTION}`,
+    `Keywords: ${KEYWORDS.join(",")}`,
+    `Project-URL: Homepage, ${DOCS_URL}`,
+    `Project-URL: Documentation, ${DOCS_URL}`,
     `Project-URL: Source, ${SOURCE_URL}`,
     `Project-URL: npm, https://www.npmjs.com/package/${NPM_PACKAGE}`,
     `Project-URL: Downloads, ${DOWNLOAD_BASE}/${version}/SHA256SUMS`,

@@ -3,8 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { COMMANDS } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
+import type { CliError } from "../src/core/errors.ts";
 import type { Io } from "../src/core/output.ts";
-import { TRACE_MAX_PACKED, TRACE_MAX_UNPACKED, uploadSize } from "../src/remote.ts";
+import { TRACE_MAX_PACKED, TRACE_MAX_UNPACKED, uploadSize, uploadSizeText } from "../src/remote.ts";
 import { check, COLUMNS, summarize } from "../src/trace/trace.ts";
 
 const schema = JSON.parse(readFileSync(join(import.meta.dir, "../contracts/rightnow-trace.v1.schema.json"), "utf8"));
@@ -145,4 +146,47 @@ describe("whether a trace fits one upload, said up front", () => {
     expect((imp.next ?? []).map((n) => n.argv.slice(1, 3).join(" "))).toEqual(["trace show"]);
     expect(imp.text).not.toContain("trace upload");
   }, 60_000);
+
+  test("a recorded trace too big for one upload is told to record a shorter window, never to import a log it does not have", async () => {
+    // 600,000 requests of scattered counts: past 4.5 MB packed.
+    let s = 0x2545f491;
+    const rnd = (m: number) => {
+      s ^= s << 13;
+      s ^= s >>> 17;
+      s ^= s << 5;
+      return (s >>> 0) % m;
+    };
+    const rows: number[][] = [];
+    let t = 0;
+    for (let i = 0; i < 600_000; i++) {
+      t += rnd(4000);
+      rows.push([t, 1_000_000 + rnd(9_000_000), 0, 100_000 + rnd(900_000), 1, 0, 0, 0]);
+    }
+    const file = join(dir, "recorded-big.json");
+    writeFileSync(file, JSON.stringify({ ...valid(), source: "record", duration_s: Math.round(t / 1000), rows }));
+    const chk = await command("trace", "check", file);
+    expect((chk.data as { upload: { too_big: boolean } }).upload.too_big).toBe(true);
+    expect(chk.text).toContain("Keep fewer rows: record a shorter window (fewer --seconds) into a new file.");
+    const dry = await command("trace", "upload", file, "--run", "run_abc123", "--dry-run");
+    expect((dry.data as { too_big: boolean }).too_big).toBe(true);
+    expect(dry.text).toEndWith("It is larger than RightNow takes in one upload (4.5 MB packed): record a shorter window (fewer --seconds) into a new file.");
+    // Refused before anything is sent: no sign-in is asked for.
+    let e: CliError | undefined;
+    try {
+      await command("trace", "upload", file, "--run", "run_abc123");
+    } catch (x) {
+      e = x as CliError;
+    }
+    expect(e?.code).toBe("trace_too_big");
+    expect(e?.hint).toBe("Nothing was sent. Run the same rightnow trace record line with fewer --seconds and a new --out, and upload that file.");
+    for (const words of [chk.text, dry.text, e?.hint ?? ""]) expect(words).not.toMatch(/request log|import/);
+  }, 60_000);
+
+  test("the way to a smaller trace follows how it was made: a log is imported again, a window recorded or watched again", () => {
+    const u = { bytes: 30_000_000, gzip_bytes: 5_000_000, max_bytes: TRACE_MAX_UNPACKED, max_gzip_bytes: TRACE_MAX_PACKED, too_big: true };
+    expect(uploadSizeText(u, "import")).toEndWith("Keep fewer rows: import a shorter window of the request log into a new file.");
+    expect(uploadSizeText(u, "record")).toEndWith("Keep fewer rows: record a shorter window (fewer --seconds) into a new file.");
+    expect(uploadSizeText(u, "metrics")).toEndWith("Keep fewer rows: watch a shorter window (fewer --seconds) into a new file.");
+    expect(uploadSizeText({ ...u, too_big: false }, "record")).toBe("");
+  });
 });

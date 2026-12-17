@@ -32,8 +32,15 @@ export const OUTSIDE_TEXT: readonly string[] = [
   // The Hugging Face id an engine reports it was started with (rightnow detect). Named by its parent too, so a catalog's
   // measured[].hf_repo (RightNow's own) is not listed.
   "data.hf_repo",
-  // A workspace's name: a person typed it in the console.
+  // The files a model folder lacks of the revision a kit pins (kit/weights.ts): their names as the model's maker wrote them.
+  "data.missing",
+  "data.differs",
+  "model_files.missing",
+  "model_files.differs",
+  // A workspace's name: a person typed it in the console. Also the workspace a machine is signed in to now, beside the one
+  // a command began in (other_workspace's error.data).
   "workspace.name",
+  "signed_in_to.name",
 ];
 
 const SUFFIXES = OUTSIDE_TEXT.map((s) => s.split("."));

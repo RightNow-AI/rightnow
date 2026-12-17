@@ -2,16 +2,16 @@
 // one prompt for a coding agent. The catalog is built in memory here: importing the script writes no file.
 import { describe, expect, test } from "bun:test";
 import { agentPromptTemplate, renderAgentPrompt } from "../scripts/agent-prompt.ts";
-import { buildCatalog } from "../scripts/catalog.ts";
+import { buildCatalog, catalogMarkdown } from "../scripts/catalog.ts";
 import { scanAgentWords, scanText } from "../scripts/words.mjs";
 import { ERRORS } from "../src/core/codes.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
-import { errorBody } from "../src/core/output.ts";
+import { errorBody, MCP_CALL_WAIT_S } from "../src/core/output.ts";
 import { runFolder } from "../src/remote.ts";
 import { npmChannel } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { GUIDE, guideText } from "../src/agent/text.ts";
-import { MCP_RUN_WAIT_MAX_S, toolList } from "../src/mcp.ts";
+import { handle, MCP_RUN_WAIT_MAX_S, toolList } from "../src/mcp.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import rawGuide from "../src/agent/guide.md" with { type: "text" };
@@ -36,14 +36,25 @@ describe("the error codes", () => {
     }
   });
 
-  test("each code says whether the same command, run again unchanged, can help: every network stop can, a stop for a person cannot", () => {
+  test("each code says whether the same command, run again unchanged, can help: every network stop can but a lost answer or a busy stop, a stop for a person cannot", () => {
     const safe = new Set(catalog.errors.filter((e) => e.retry_safe).map((e) => e.code));
-    for (const e of catalog.errors) if (e.exit === EXIT.network) expect(safe.has(e.code)).toBe(true);
+    // Every network code can but two. stop_busy: a stop is the person's to send again, never an agent's to repeat.
+    // answer_lost: a stop or a withdraw may already be done, so the same command again could do it twice. The run is read first.
+    for (const e of catalog.errors) if (e.exit === EXIT.network) expect(safe.has(e.code), e.code).toBe(e.code !== "stop_busy" && e.code !== "answer_lost");
+    expect((errorBody("stop", new CliError("answer_lost", "The stop may have reached RightNow, but its answer did not come back whole.", "network")).error as { retry_safe: boolean }).retry_safe).toBe(false);
     for (const code of ["kit_busy", "call_running", "internal", "kit_not_ready", "kit_archive_invalid"]) expect(safe.has(code)).toBe(true);
     for (const code of ["signed_out", "usage", "insufficient_scope", "guide_differs", "kit_not_paid", "access_denied"]) expect(safe.has(code)).toBe(false);
     const failure = errorBody("kit pull", new CliError("kit_url_expired", "The kit's download link expired.", "network"));
     expect((failure.error as { retry_safe: boolean }).retry_safe).toBe(true);
     expect((errorBody("whoami", new CliError("signed_out", "Not signed in.", "auth")).error as { retry_safe: boolean }).retry_safe).toBe(false);
+  });
+
+  test("a network stop whose step is the person's (a proxy's refusal, a certificate not checked) is never retry safe; a time-out still is", () => {
+    const safe = (cause: string) => (errorBody("whoami", new CliError("network", "Not reached.", "network", "Stop and tell the person.", { data: { cause } })).error as { retry_safe: boolean }).retry_safe;
+    expect(safe("proxy")).toBe(false);
+    expect(safe("tls")).toBe(false);
+    expect(safe("timeout")).toBe(true);
+    expect(safe("reset")).toBe(true);
   });
 
   test("each code's class and words say what happened: an engine that does not answer is the machine's, and a kit's payment names the line that met it", () => {
@@ -55,6 +66,44 @@ describe("the error codes", () => {
       expect(ERRORS[code].next, code).toContain("the same kit pull or deploy line again");
       expect(ERRORS[code].say, code).toContain("the same kit pull or deploy line again");
     }
+    // one_job_closed and not_yet are RightNow's answer: the agent shows it and stops, never a narrower ask in its place
+    // and never a page that sends the same ask somewhere else (tests/optimize.test.ts).
+    for (const code of ["one_job_closed", "not_yet"] as const) {
+      expect(ERRORS[code].next, code).toContain("The same ask gets the same answer");
+      for (const field of ["meaning", "next", "say"] as const) {
+        expect(ERRORS[code][field], `${code} ${field}`).not.toMatch(/\byet\b|\btoday\b|rightnowai\.co|continue this run|error\.hint says the line drops|Run the line in error\.hint/);
+      }
+    }
+  });
+
+  test("needs_free_gpu is listed with the machine's exit: what serves is the person's to stop, never the agent's", () => {
+    const listed = catalog.errors.find((e) => e.code === "needs_free_gpu");
+    expect(listed?.exit).toBe(EXIT.machine);
+    expect(listed?.retry_safe).toBe(false);
+    expect(ERRORS.needs_free_gpu.next).toContain("Never stop it yourself");
+    expect(ERRORS.needs_free_gpu.next).not.toContain("unless");
+    expect(ERRORS.needs_free_gpu.next).toContain("the line in next");
+    expect(ERRORS.needs_free_gpu.say).toBe("Nothing was started. Stop what serves on this machine's GPUs yourself, then run the same deploy line again.");
+  });
+
+  test("ending a run: a stop is the run page's, and a withdraw keeps the person's y in their own terminal", () => {
+    for (const field of ["meaning", "next", "say"] as const) {
+      const said = ERRORS.end_needs_person[field];
+      expect(said, field).not.toMatch(/stop\w* [^.]*answering y|end the run yourself, on its page or by answering y/i);
+    }
+    expect(ERRORS.end_needs_person.meaning).toContain("A run is stopped on its run page only.");
+    expect(ERRORS.end_needs_person.meaning).toContain("A run is withdrawn on its run page, or by answering y in the person's own terminal.");
+    // One sentence for a refused stop and a refused withdraw alike: it opens with neither act.
+    expect(ERRORS.end_needs_person.say).toBe("Nothing was sent. End the run yourself on its page, if you want it ended. Before it is paid, you can also withdraw it by answering y in your own terminal.");
+    expect(ERRORS.end_needs_person.say).not.toMatch(/^Nothing was sent\. (Stop|Withdraw)/);
+    // A stop RightNow was busy for, or one it takes no stop for from here: the run page, never a y in a terminal.
+    for (const code of ["stop_busy", "stop_not_open"] as const) {
+      for (const field of ["meaning", "next", "say"] as const) expect(ERRORS[code][field], `${code} ${field}`).not.toMatch(/answer y|\byet\b/);
+    }
+    // No code speaks of what RightNow takes "today".
+    for (const code of ["not_in_catalog", "not_open_yet"] as const) {
+      for (const field of ["meaning", "next", "say"] as const) expect(ERRORS[code][field], `${code} ${field}`).not.toMatch(/\btoday\b|not open yet/i);
+    }
   });
 
   test("the --json sentence names next, error.data and the stderr events the commands emit", () => {
@@ -62,12 +111,29 @@ describe("the error codes", () => {
       expect(catalog.json_flag).toContain(word);
     }
     // Every event a command writes on stderr under --json, with the command that writes it.
-    for (const named of ["watching (trace metrics)", "bench_load (bench)", "sign_in_waits (login)", "run_move and run_waits_on_person (run --watch)", "run_log and run_restarted (logs --follow)"]) {
+    // run --wait writes run_waits_on_person once at its start when the run already waits on the person (tests/run-wait.test.ts).
+    for (const named of ["watching (trace metrics)", "bench_load (bench)", "sign_in_waits (login)", "run_move (run --watch)", "run_waits_on_person (run --watch, and run --wait once at its start when the run already waits on the person)", "run_log and run_restarted (logs --follow)"]) {
       expect(catalog.json_flag).toContain(named);
     }
     // Every ok result that does not exit 0 is named, deploy's not_verified and run --watch's end with the run waits.
     expect(catalog.json_flag).toContain("rightnow deploy exits 3 when data.state is not_verified");
-    expect(catalog.json_flag).toContain("rightnow run --watch exits 0 when its kit is ready or verified, 3 when it ends with no gain and 1 when it fails.");
+    expect(catalog.json_flag).toContain("rightnow kit verify, also with --last, exits 3 when the result does not count as verified on this machine");
+    expect(catalog.json_flag).toContain("rightnow run --watch exits 0 when its kit is ready or verified, 3 when it ends with no gain, 1 when it fails and 9 when it ended before a result.");
+    // A run that ended before a result has its own exit code, never failed's.
+    expect(catalog.json_flag).toContain("9 for ended (it was not paid in time, or it was withdrawn, declined, stopped or cancelled)");
+    expect(catalog.json_flag).not.toContain("quote ended");
+    // A stop asks no question anywhere: only a withdraw's no in the person's own terminal ends ok with exit 3.
+    expect(catalog.json_flag).toContain("rightnow withdraw exits 3 when the person answers no to the question in their own terminal, with data.withdrawn false");
+    expect(catalog.json_flag).toContain("rightnow stop never stops a run: it asks nothing, sends nothing and ends with end_needs_person and the run page, where only the person stops it.");
+    expect(catalog.json_flag).not.toContain("data.stopped or data.withdrawn false");
+    // A free_gpus block names the deploy line that met it: the agent runs it again only on the person's word.
+    expect(catalog.json_flag).toContain("A free_gpus block's wait_command is the same deploy line that met it: run it again only once the person says what serves on those GPUs is stopped, never in a loop.");
+    // A wait RightNow says nothing moves on any more ends as still, with the same exit, in words true of any run read.
+    expect(catalog.json_flag).toContain("or still (RightNow says nothing moves on it any more and the run read does not say how it ended), 6 for payment");
+    expect(catalog.json_flag).not.toContain("in a state this rightnow cannot read");
+    // A pay block's wait keeps --timeout, over MCP only past what one call waits by itself.
+    expect(catalog.json_flag).toContain(`(with the same --timeout when the wait that returned it had one, and over MCP only a timeout past ${MCP_CALL_WAIT_S} s)`);
+    expect(catalog.exit_codes).toContainEqual({ code: 9, name: "ended" });
     expect(catalog.json_flag).not.toContain("three exceptions");
   });
 });
@@ -100,7 +166,8 @@ describe("the agent prompt", () => {
     });
     expect(() => agentPromptTemplate(without("deploy", "model"))).toThrow("--model");
     expect(() => agentPromptTemplate(without("deploy", "gpu"))).toThrow("--gpu");
-    expect(() => agentPromptTemplate(without("login", "wait"))).toThrow("--wait");
+    // The sign-in's wait is the result's own wait_command, so the prompt names no login flag: the guard is held by another.
+    expect(() => agentPromptTemplate(without("deploy", "allow-unread-gpus"))).toThrow("--allow-unread-gpus");
     expect(() => agentPromptTemplate(without("deploy"))).toThrow("deploy");
     expect(agentPromptTemplate(catalog)).toBe(catalog.agent_prompt);
   });
@@ -279,7 +346,7 @@ describe("the guide and the prompt that starts an optimization", () => {
   test("the prompt keeps every Never line of the draft it came from, and sends the agent to the guide at its one address", () => {
     const p = catalog.agent_start_prompt;
     for (const line of [
-      "Never approve, pay, accept terms or sign in for me, even in a browser.",
+      "Never authorize, pay, accept terms or sign in for me, even in a browser.",
       "Never ask me for a password, key, token or card.",
       "Never send RightNow my prompts, weights, host names or file paths.",
       "Never quote a price or promise a speed-up.",
@@ -382,6 +449,11 @@ describe("what the contract, the catalog and the guide say alike", () => {
     expect(GUIDE).toContain(`up to ${MCP_RUN_WAIT_MAX_S} s with timeout`);
   });
 
+  test("a run in review names no person: the contract's review row says what the CLI says", () => {
+    expect(contract).toContain("| `review` | RightNow | RightNow reviews a paid-for run before it starts, and nothing is charged until it starts |");
+    expect(contract).not.toMatch(/person at RightNow reviews|nothing is taken until/);
+  });
+
   test("a tool with no argument it needs leaves required out of its schema, and the contract says so", () => {
     expect(contract).toContain("a tool with none leaves `required` out");
     const tools = toolList() as { inputSchema: { required?: string[] } }[];
@@ -401,5 +473,24 @@ describe("the help", () => {
       }
     }
     expect(hits).toEqual([]);
+  });
+});
+
+describe("the MCP tools the catalog publishes", () => {
+  test("each one is a tool the server lists, and a command that runs only in the person's own terminal publishes none", async () => {
+    // What the server itself answers to tools/list and to a call of a name it does not serve.
+    const listed = (await handle({ jsonrpc: "2.0", id: 1, method: "tools/list" })) as { result: { tools: { name: string }[] } };
+    const served = listed.result.tools.map((t) => t.name).sort();
+    const published = catalog.commands.flatMap((c) => (c.mcp_tool ? [c.mcp_tool] : [])).sort();
+    expect(published).toEqual(served);
+    // setup agent adds the skill only from the person's own terminal: the server answers no tool for it, so an agent
+    // that reads the catalog is never sent to one.
+    const setup = catalog.commands.find((c) => c.name === "setup agent")!;
+    expect(setup.mcp_tool).toBeNull();
+    const call = (await handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "rightnow_setup_agent", arguments: {} } })) as { error?: { message: string } };
+    expect(call.error?.message).toBe("Unknown tool.");
+    // The docs page says the same.
+    const section = catalogMarkdown(catalog).split("\n## ").find((s) => s.startsWith("rightnow setup agent\n"))!;
+    expect(section).toContain("MCP tool: none,");
   });
 });

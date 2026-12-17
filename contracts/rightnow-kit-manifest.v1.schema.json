@@ -45,6 +45,16 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$"
     },
+    "engine_image": {
+      "description": "Optional: the public image of the engine build the kit fits, by its digest and never by a tag. The CLI prints `docker pull <engine_image>` when this machine's engine is another build.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}(?:/[a-z0-9][a-z0-9._-]{0,62}){0,3}@sha256:[0-9a-f]{64}$"
+    },
+    "engine_wheels": {
+      "description": "Optional: the engine's own wheels of the commit the kit fits. The CLI prints `pip install \"vllm==<engine_version>\" --extra-index-url <engine_wheels>` when this machine's engine is another build.",
+      "type": "string",
+      "pattern": "^https://wheels\\.vllm\\.ai/[0-9a-f]{40}/$"
+    },
     "order": {
       "description": "What the kit fits: one model revision, one GPU type and count, one engine version.",
       "type": "object",

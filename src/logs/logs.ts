@@ -4,18 +4,20 @@ import { CliError, usage } from "../core/errors.ts";
 import { event, nextLine, nextStep, personHint, type Io, type Next, type Result } from "../core/output.ts";
 import { colourOn, dimLine, marks } from "../core/style.ts";
 import { unreadable4xx, utcTime } from "../api/client.ts";
-import { realClock, type WaitClock } from "../core/clock.ts";
+import { monoOf, realClock, type WaitClock } from "../core/clock.ts";
 import { authed, current, type Session } from "../auth/session.ts";
 import { ID } from "../kit/manifest.ts";
+import { LIVE_STAGES, readRunLive, runLiveLines, stagePhrase, type RunLive } from "../run-live.ts";
 import type { Command } from "../commands.ts";
 
 /**
- * `rightnow logs RUN`: what the run is doing, in RightNow's own words (GET /optimizations/{id}/events, the same pages
- * the run page reads). Events come oldest first, the cursor `next` chains pages, and `--follow` keeps reading from it
- * while the run may still post. Every member is checked here against a closed shape (a word field must be lowercase
- * words with underscores, a number finite, a time in one fixed form), so nothing a fault wrote reaches a terminal or
- * an agent: a member that does not fit reads unknown, null, or is dropped. Nothing is sent anywhere: the command only
- * reads the run's own log.
+ * `rightnow logs RUN`: what the run is doing. A person first reads the run as its page shows it (run-live.ts, from one
+ * read of its detail), then its log (GET /optimizations/{id}/events, the same pages the run page reads), one line an
+ * event: the time, the stage's phrase and the status. The step each event names stays in --json, never on a person's
+ * line. Events come oldest first, the cursor `next` chains pages, and `--follow` keeps reading from it while the run may
+ * still post. Every member is checked here against a closed shape (a word field must be lowercase words with
+ * underscores, a number finite, a time in one fixed form), so nothing a fault wrote reaches a terminal or an agent: a
+ * member that does not fit reads unknown, null, or is dropped. Nothing is sent anywhere: the command only reads the run.
  */
 
 /** One event's members, all closed words and numbers. `source` "box" is the person's machine, any other the engine. */
@@ -69,6 +71,15 @@ const FOLLOW_SLEEP_MS = 5_000;
 /** RightNow's pace, kept between 1 s and a minute for a person who watches the log. */
 const FOLLOW_MIN_MS = 1_000;
 const FOLLOW_MAX_MS = 60_000;
+/**
+ * The pace an agent that reads on with --after is handed (data.poll_after_s): RightNow's own, kept between 1 s and 5
+ * minutes, as a wait keeps it (remote.ts).
+ */
+const AGENT_PACE_MIN_S = 1;
+const AGENT_PACE_MAX_S = 300;
+
+/** The most events --tail shows, and the most a follow's final document keeps: the last ones read. */
+const TAIL_MAX = 1_000;
 
 /**
  * A follow that lost RightNow tries again after 1 s, then 2, 4 and so on up to a minute between tries, on top of the
@@ -161,12 +172,52 @@ export function pageFrom(b: unknown): EventsPage {
   };
 }
 
+/** The most pages one round reads (200 events each) before it hands the rest to the next round. */
+const PAGES_PER_ROUND = 1_000;
+
+/**
+ * Adds `items` to the end of `list` one at a time, never spread as a call's arguments (a page far larger than asked
+ * would overflow the stack), and keeps only the last `cap` when there is one.
+ */
+function append<T>(list: T[], items: readonly T[], cap: number | null): void {
+  for (let i = cap === null ? 0 : Math.max(0, items.length - cap); i < items.length; i++) list.push(items[i]!);
+  if (cap !== null && list.length > cap) list.splice(0, list.length - cap);
+}
+
 /** The query string of one read: the cursor when there is one, and the page size, always 200. */
 function eventsQuery(after: string | null): string {
   const q = new URLSearchParams();
   if (after !== null) q.set("after", after);
   q.set("limit", "200");
   return q.toString();
+}
+
+/**
+ * The run as its page shows it, from one read of its detail (its `live` member), or null: a detail that does not answer
+ * or names no live view leaves only the log.
+ */
+async function readLive(session: Session, id: string, signal?: AbortSignal): Promise<RunLive | null> {
+  try {
+    const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${id}/detail`, timeoutMs: 15_000, ...(signal ? { signal } : {}) });
+    return readRunLive(r.body?.live);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the run's result is held back for review (remote.ts underReview, the one rule `rightnow run` reads), from one
+ * read of the run beside its detail: the live view knows no review hold. A read that does not answer counts as held, so
+ * the view then names no gain, outputs or result rather than one RightNow may be holding back. remote.ts is loaded here
+ * only, when a person reads the view: it imports this file.
+ */
+async function heldForReview(session: Session, id: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const { readRun, underReview } = await import("../remote.ts");
+    return underReview(await readRun(session, id, { timeoutMs: 15_000, ...(signal ? { signal } : {}) }));
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -186,8 +237,24 @@ async function readPage(session: Session, id: string, after: string | null, sign
 /** A stage, step or status as words: underscores become spaces. "wait_gpu" reads "wait gpu". */
 const asWords = (s: string): string => s.replaceAll("_", " ");
 
-/** The run's stages, in the order a run goes through them: the server's own closed words (uk-run-event.v1). */
-export const RUN_STAGES = ["queued", "preparing", "measuring_stock", "kernel_work", "serving_setup", "confirming", "packaging", "done"] as const;
+/**
+ * The steps whose own word is a machine's, said as a buyer reads them. The JSON keeps RightNow's closed word; every
+ * other step reads as its word with spaces (asWords).
+ */
+const STEP_SAY: Readonly<Record<string, string>> = {
+  kernel_map_read: "kernels planned",
+  kernel_candidate_tested: "kernel tried",
+  box_started: "GPU started",
+  leased: "GPU reserved",
+  sheet_written: "results written",
+  host_ended: "GPU released",
+};
+
+/** A step as a person reads it (STEP_SAY, else `plain`: its word with spaces, as a log line says it). */
+export const stepSay = (step: string, plain: (s: string) => string = asWords): string => (Object.hasOwn(STEP_SAY, step) ? STEP_SAY[step]! : plain(step));
+
+/** The run's stages, in the order a run goes through them: the server's own closed words, one list with the live view's. */
+export const RUN_STAGES = LIVE_STAGES;
 
 /** The steps a line may name: the run's own closed steps and the run host's, as the server keeps them. */
 export const RUN_STEPS = [
@@ -205,14 +272,20 @@ export const RUN_STATUSES: readonly string[] = ["started", "done", "skipped", "f
 const widest = (list: readonly string[]): number => Math.max(...list.map((w) => w.length));
 
 /**
- * The width of the stage, step and status columns, so a host line with an eta and the host's GPUs stays within 80
- * columns. Fixed, not measured from the lines, so a line that --follow prints later lines up with the ones before it.
- * A word longer than its column (the stage "measuring stock", the step "kernel candidate tested") pushes only its own
- * line along, and those lines carry no eta or GPUs.
+ * The width of a run --watch's stage column (remote.ts), so a host line with an eta and the host's GPUs stays within 80
+ * columns. Fixed, not measured from the lines, so a line printed later lines up with the ones before it.
  */
 export const RUN_STAGE_W = 14;
-const STAGE_W = RUN_STAGE_W;
-const STEP_W = 22;
+
+/** A log line's stage, as a person reads it: the stage's phrase, or a word that is not a stage with spaces. */
+const phraseOf = (stage: string): string => stagePhrase(stage) ?? asWords(stage);
+
+/**
+ * The width of a log line's stage and status columns: the longest stage phrase and the longest closed status. Fixed, so a
+ * line that --follow prints later lines up with the ones before it, and a host line with an eta and the host's GPUs
+ * stays within 80 columns. A word longer than its column pushes only its own line along.
+ */
+const PHRASE_W = widest(RUN_STAGES.map(phraseOf));
 const STATUS_W = widest(RUN_STATUSES);
 
 /** The clock time of at_utc, as HH:MM:SS, or the placeholder when the time did not read. */
@@ -222,10 +295,10 @@ function clockTime(at_utc: string | null): string {
 
 /**
  * The one header row above a log's lines, on stdout where the times are: it names the zone once, the way runs says
- * Created (UTC). Each head sits over its column: "UTC time" (as wide as HH:MM:SS) over the time, and Stage, Step and
- * Status over theirs. The date is its own line when the day changes.
+ * Created (UTC). Each head sits over its column: "UTC time" (as wide as HH:MM:SS) over the time, and Stage and Status
+ * over theirs. The date is its own line when the day changes.
  */
-export const LOG_HEAD = `UTC time  ${"Stage".padEnd(STAGE_W)}  ${"Step".padEnd(STEP_W)}  Status`;
+export const LOG_HEAD = `UTC time  ${"Stage".padEnd(PHRASE_W)}  Status`;
 
 /** The eta part of the line: ~N min left, or null when there is no eta to show. */
 function etaText(eta_s: number | null): string | null {
@@ -238,13 +311,14 @@ function gpuText(e: RunEvent): string | null {
 }
 
 /**
- * The human line for one event: its UTC time, then stage, step and status as words in columns, then the eta and a host
- * event's GPUs. A line of a new UTC day keeps its columns under the header's: the day is said on its own line before it
- * (dayLine, followLogs says it).
+ * The human line for one event: its UTC time, then the stage's phrase (queued reads "Waiting for a GPU", kernel work
+ * "Optimizing") and the status as words in columns, then the eta and a host event's GPUs. The event's step is never on
+ * it: a step is the run's own word, kept in --json. A line of a new UTC day keeps its columns under the header's: the
+ * day is said on its own line before it (dayLine, followLogs says it).
  */
 export function eventLine(e: RunEvent): string {
   const rest = [etaText(e.eta_s), gpuText(e)].filter((x): x is string => x !== null).join(", ");
-  return `${clockTime(e.at_utc)}  ${asWords(e.stage).padEnd(STAGE_W)}  ${asWords(e.step).padEnd(STEP_W)}  ${asWords(e.status).padEnd(STATUS_W)}  ${rest}`.trimEnd();
+  return `${clockTime(e.at_utc)}  ${phraseOf(e.stage).padEnd(PHRASE_W)}  ${asWords(e.status).padEnd(STATUS_W)}  ${rest}`.trimEnd();
 }
 
 /** The line that names a new UTC day above the first line of that day, and nothing else: MM-DD. */
@@ -259,12 +333,12 @@ function readOnLine(id: string, next: string | null, follow: boolean): string {
 
 /**
  * A failure a follow waits out: RightNow not reached, RightNow busy, answering 5xx or 408 or an answer that is not
- * JSON, or RightNow asking this machine to wait. Never a sign-in, a run that is not there, a refusal, any other 4xx or
- * an outdated CLI: those end the follow at once (resumable below says with which step).
+ * JSON, or RightNow asking this machine to wait. Never a sign-in, a run that is not there, a refusal, any other 4xx, a
+ * proxy's or a firewall's refusal or an outdated CLI: those end the follow at once (resumable below says with which step).
  */
 export function passing(e: unknown): boolean {
   if (!(e instanceof CliError) || e.exit !== "network") return false;
-  return e.code === "network" || e.code === "rate_limited" || (e.code === "server" && !unreadable4xx(e));
+  return ((e.code === "network" || e.code === "server") && !unreadable4xx(e)) || e.code === "rate_limited";
 }
 
 /** The step that follows a run's log: the same read, from the cursor this one ended on. */
@@ -272,24 +346,27 @@ function followAgain(id: string, after: string | null, follow: boolean): Next {
   return nextStep(["logs"], { name: "id", value: id }, { ...(follow ? { follow: true } : {}), after: after ?? undefined });
 }
 
+/** How a call that cannot follow reads on: once, then again from its cursor at RightNow's pace, never at once. */
+const OVER_MCP = "Over MCP, read once, wait data.poll_after_s seconds, then call again with --after <data.next>.";
+
 /** The follow param, marked mcp: false the way deploy's start flag is: a tool call that never returns would hang an agent. */
 const FOLLOW_PARAM = {
   name: "follow",
   type: "boolean" as const,
   mcp: false as const,
   description:
-    "Keep reading while the run may still post: new events appear as they are posted. Stops with Ctrl-C (the run goes on). Over MCP, read once and call again with --after <data.next>.",
+    `Keep reading while the run may still post: new events appear as they are posted. Stops with Ctrl-C (the run goes on). ${OVER_MCP}`,
 };
 
 /** The one command: rightnow logs RUN [--follow] [--tail N] [--after CURSOR] [--json]. */
 export const LOGS_COMMAND: Command = {
   words: ["logs"],
-  summary: "What a run is doing, in RightNow's own words: stages, steps, statuses and how long is left. Reads only.",
+  summary: "What a run is doing. A person first reads it as its run page shows it (what it does now, each try kept or dropped, the best beside stock, the money), then its log, one line an event with its stage, status and how long is left. --json and MCP return the log's events alone, each with its step. Reads only.",
   params: [
     { name: "id", type: "string", positional: true, required: true, description: "The run id (rightnow runs --json, data.items[].id)." },
     FOLLOW_PARAM,
     { name: "tail", type: "number", description: "Show only the last N events read so far, 1 to 1000 (default 100 without --follow, all of them with --follow)." },
-    { name: "after", type: "string", description: "Start after a cursor an earlier call gave back (data.next). The cursor is opaque." },
+    { name: "after", type: "string", description: "Start after a cursor an earlier call gave back (data.next), data.poll_after_s seconds after that call. The cursor is opaque." },
   ],
   booleans: ["follow"],
   readOnly: true,
@@ -297,7 +374,7 @@ export const LOGS_COMMAND: Command = {
     only(p, ["follow", "tail", "after"]);
     const id = positional(p, 1, "run id");
     if (!ID.test(id)) throw usage("That is not a run id.", "Find it with: rightnow runs --json");
-    const tail = num(p, "tail", 1, 1000);
+    const tail = num(p, "tail", 1, TAIL_MAX);
     if (tail !== undefined && !Number.isInteger(tail)) throw usage("--tail takes a whole number from 1 to 1000.");
     const after = str(p, "after");
     if (after !== undefined && !CURSOR.test(after)) {
@@ -328,7 +405,7 @@ export async function followLogs(o: {
   const tail = o.tail ?? (o.follow ? null : 100);
   // Over MCP, --follow is refused before anything is read: a tool call that never returns would hang the agent.
   if (o.follow && io.waitCapS !== undefined) {
-    throw usage("--follow is not read over MCP.", "Over MCP, read once and call again with --after <data.next>.");
+    throw usage("--follow is not read over MCP.", OVER_MCP);
   }
   // The cursor is opaque and checked wherever it comes in: a value outside its shape is refused before any read.
   if (o.after !== null && !CURSOR.test(o.after)) {
@@ -345,11 +422,21 @@ export async function followLogs(o: {
   let next: string | null = null;
   let more = false;
   let pace: number | null | undefined;
+  // The last round stopped with pages still to read (its page bound, or the call's time over MCP).
+  let pagesLeft = false;
+  // What the result keeps: the last `tail` events, and a follow without --tail its last TAIL_MAX. Each event of a
+  // follow has gone out once as it came, so its final document never holds the whole log.
   const shown: RunEvent[] = [];
+  const keep = tail ?? TAIL_MAX;
+  // Over MCP one call ends by io.waitCapS: a read of pages that never end hands back the cursor it reached by then.
+  const mono = monoOf(clock);
+  const endBy = io.waitCapS === undefined ? null : mono() + io.waitCapS * 1000;
 
   // One round: pages of 200 until `more` is false, keeping only the last tail events. Events are never shown twice:
   // each round starts at the cursor the last one ended on. A page that names no way on (no next, or the same cursor it
-  // was asked for) ends the round too: asking it again would read the same page back, or never end. Only a whole round
+  // was asked for) ends the round too: asking it again would read the same page back, or never end. So does a page that
+  // brought no event: it is where the log ends for now, and the next read waits RightNow's pace, the follow's own at
+  // least. A page that points back to a cursor this round sent ends the read with code server. Only a whole round
   // moves the cursor and the run's members: a read that fails part way leaves them where the shown events end, so a
   // read again, or the resume line, never skips the pages read before the failure.
   const readPages = async (signal?: AbortSignal): Promise<RunEvent[]> => {
@@ -358,19 +445,37 @@ export async function followLogs(o: {
     let sawRestart = false;
     let last: EventsPage;
     let ends: string | null;
-    for (;;) {
+    let left = false;
+    // The cursors this round sent: a page that points back to one of them would read the same pages again, without end.
+    const sentHere = new Set<string | null>();
+    for (let pages = 1; ; pages++) {
       const sent = at;
+      sentHere.add(sent);
       const page = await readPage(session, id, at, signal);
       last = page;
       sawRestart = sawRestart || page.restarted;
       ends = page.next ?? sent;
-      fresh.push(...page.events);
+      // A single read shows only its last `tail` events: it keeps no more than that while it reads.
+      append(fresh, page.events, !o.follow ? tail : null);
+      // A page that says more and names a cursor this round already sent would read the same pages again. It is checked
+      // before any end of the round, a page with no event included: ending there would start the next read at that old
+      // cursor, and show its events twice.
+      if (page.more && page.next !== null && page.next !== sent && sentHere.has(page.next)) {
+        throw new CliError("server", "RightNow's log pages pointed back to a page already read, so the read stopped.", "network", "Wait a minute, then run the same command again.");
+      }
       // The cursor moves to `next` even when the page ends here, so a follow round reads on from where this one ended.
-      if (!page.more || page.next === null || page.next === sent) {
+      if (!page.more || page.next === null || page.next === sent || page.events.length === 0) {
         at = ends;
         break;
       }
       at = page.next;
+      // A round reads at most PAGES_PER_ROUND pages, and over MCP only until the call's time is up: the rest is read on
+      // from here, by the next round or the --after read.
+      if (pages >= PAGES_PER_ROUND || (endBy !== null && mono() >= endBy)) {
+        ends = at;
+        left = true;
+        break;
+      }
     }
     attempt = last.attempt;
     restarted = restarted || sawRestart;
@@ -378,12 +483,38 @@ export async function followLogs(o: {
     moreExpected = last.more_expected;
     next = ends;
     more = last.more;
-    pace = last.poll_after_s;
+    // A page that says more carries RightNow's pace 0 (read on at once). A round that ends at one with no event declined
+    // that read, so the next read waits the follow's own pace at least, never the 1 s floor.
+    pace = last.more && last.events.length === 0 && typeof last.poll_after_s === "number" ? Math.max(last.poll_after_s, FOLLOW_SLEEP_MS / 1000) : last.poll_after_s;
+    pagesLeft = left;
     cursor = at;
-    shown.push(...fresh);
-    if (tail !== null && shown.length > tail) shown.splice(0, shown.length - tail);
+    append(shown, fresh, keep);
     return fresh;
   };
+
+  /**
+   * How long an agent waits before it reads on with --after (data.poll_after_s): at once (1 s) while pages wait to be
+   * read, else RightNow's pace kept between 1 s and 5 minutes, or the follow's own when RightNow does not say. Null when
+   * the log posts nothing more, or RightNow says nothing moves any more: next is then the run's result.
+   */
+  const pollAfterS = (): number | null => {
+    if (pagesLeft) return AGENT_PACE_MIN_S;
+    if ((!moreExpected && !more) || pace === null) return null;
+    if (pace === undefined) return FOLLOW_SLEEP_MS / 1000;
+    return Math.min(AGENT_PACE_MAX_S, Math.max(AGENT_PACE_MIN_S, pace));
+  };
+
+  // A person reads the run as its page shows it first, from one read of its detail: what it does now, its tries, the best
+  // beside stock and the money. --json and MCP keep the log alone, and a detail that does not answer leaves the log. A
+  // result held back for review (or a run read that does not answer) names no gain, outputs or result, as `rightnow run`.
+  let liveSaid = false;
+  if (!io.json) {
+    const [live, review] = await Promise.all([readLive(session, id, io.signal), heldForReview(session, id, io.signal)]);
+    if (live !== null) {
+      for (const line of runLiveLines(live, { review })) io.out(line);
+      liveSaid = true;
+    }
+  }
 
   // A person reads the zone once, in a header row above the first event line, and the date on its own line before the
   // first line and whenever its UTC day is not the day of the line before it. The JSON keeps at_utc as it is.
@@ -391,7 +522,11 @@ export async function followLogs(o: {
   let lastDay: string | null = null;
   const say = (e: RunEvent): void => {
     if (!io.json) {
-      if (!headed) io.out(LOG_HEAD);
+      if (!headed) {
+        // One empty line between the run's view and its log.
+        if (liveSaid) io.out("");
+        io.out(LOG_HEAD);
+      }
       headed = true;
       const day = e.at_utc === null ? null : e.at_utc.slice(0, 10);
       if (day !== null && day !== lastDay) io.out(dimLine(dayLine(e.at_utc!), colourOn(io.tty?.out === true)));
@@ -412,9 +547,10 @@ export async function followLogs(o: {
     if (o.follow) event(io, { event: "run_restarted", attempt: attempt ?? 0 });
   };
 
-  await readPages(io.signal);
+  // The first round says its last `tail` events, and a follow without --tail every event it read.
+  const first = await readPages(io.signal);
   sayRestarted();
-  for (const e of shown) say(e);
+  for (const e of tail === null ? first : shown) say(e);
 
   const data = (): Record<string, unknown> => ({
     schema: "rightnow-logs.v1",
@@ -425,6 +561,7 @@ export async function followLogs(o: {
     more_expected: moreExpected,
     events: shown,
     next,
+    poll_after_s: pollAfterS(),
     following,
   });
 
@@ -507,10 +644,11 @@ export async function followLogs(o: {
   }
 
   // The events are already out, one line each: the text only says what comes next (and when there was nothing to show).
-  // A run that posts nothing more points to its result. One that may still post reads on from the cursor, and the step
-  // an agent gets is the --after read, which also runs over MCP, where --follow does not.
+  // A run that posts nothing more, or that RightNow says nothing moves any more (no pace to read on at), points to its
+  // result. One that may still post reads on from the cursor, and the step an agent gets is the --after read, which also
+  // runs over MCP, where --follow does not.
   const none = shown.length === 0 ? [o.after === null ? "No events yet." : "No new events."] : [];
-  if (!moreExpected && !more) {
+  if (pollAfterS() === null) {
     const result = nextStep(["run"], { name: "id", value: id });
     return { command: "logs", data: data(), text: [...none, `Next: ${nextLine(result)}`].join("\n"), next: [result] };
   }

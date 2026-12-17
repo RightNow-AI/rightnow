@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { GUIDE_SHA256, guideUrl, sha256 } from "../src/agent/check.ts";
+import { checkGuide, GUIDE_SHA256, guideUrl, sha256 } from "../src/agent/check.ts";
+import type { CliError } from "../src/core/errors.ts";
 import { GUIDE, GUIDE_URL } from "../src/agent/text.ts";
 import { listsGuide } from "../scripts/fetch-release.ts";
 import { distGuideHits } from "../scripts/scan-build.ts";
@@ -90,6 +91,121 @@ describe("rightnow guide --check", () => {
     expect(doc.data?.guide).toBe(GUIDE);
     expect(doc.data?.guide_sha256).toBe(GUIDE_SHA256);
     expect(api.seen.length).toBe(before);
+  });
+});
+
+describe("rightnow guide --check on a network that drops, is busy or inspects HTTPS", () => {
+  /** The site as a loopback stand-in: its n-th answer (from 0), or "reset" to end the connection with no answer. */
+  function site(answer: (n: number) => Response | "reset"): { env: Record<string, string>; hits: () => number; stop: () => void } {
+    let n = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(_req, srv) {
+        const a = answer(n++);
+        if (a !== "reset") return a;
+        // A connection that ends before any answer: a dropped link, as the client meets it.
+        srv.timeout(_req, 1);
+        return new Promise<Response>(() => {});
+      },
+    });
+    return { env: { RIGHTNOW_API_URL: `http://127.0.0.1:${server.port}` }, hits: () => n, stop: () => server.stop(true) };
+  }
+  const failed = (p: Promise<unknown>): Promise<CliError> => p.then(() => { throw new Error("it did not fail"); }, (e: unknown) => e as CliError);
+
+  test("an empty page is a guide that did not arrive, never a guide that differs, after one try again", async () => {
+    const s = site(() => new Response("", { status: 200 }));
+    try {
+      const e = await failed(checkGuide(s.env));
+      // As any read whose answer was not complete (server, no cause): answer_lost is a change whose answer was cut off.
+      expect([e.code, e.exit, e.data]).toEqual(["server", "network", undefined]);
+      expect(e.message).toBe("The guide did not arrive whole from RightNow's site.");
+      expect(e.hint).toContain("rightnow guide --json");
+      expect(s.hits()).toBe(2);
+    } finally {
+      s.stop();
+    }
+  });
+
+  test("a busy site (503 or 429) and a dropped connection are tried once more within the check's bound, and the guide then passes", async () => {
+    for (const first of [new Response(null, { status: 503 }), new Response(null, { status: 429, headers: { "Retry-After": "1" } }), "reset" as const]) {
+      const s = site((n) => (n === 0 ? first : new Response(GUIDE, { status: 200 })));
+      try {
+        const r = await checkGuide(s.env);
+        expect(r.same).toBe(true);
+        expect(s.hits()).toBe(2);
+      } finally {
+        s.stop();
+      }
+    }
+    // Busy every time: one try again, then the site's status, never a guide that differs.
+    const s = site(() => new Response(null, { status: 503 }));
+    try {
+      const e = await failed(checkGuide(s.env));
+      expect([e.code, e.data]).toEqual(["server", { status: 503 }]);
+      expect(s.hits()).toBe(2);
+    } finally {
+      s.stop();
+    }
+  });
+
+  test("a busy site's wait given as an HTTP date is kept: one past the check's bound is not tried again", async () => {
+    const later = new Date(Date.now() + 60_000).toUTCString();
+    const s = site(() => new Response(null, { status: 503, headers: { "Retry-After": later } }));
+    try {
+      const e = await failed(checkGuide(s.env));
+      expect([e.code, e.data]).toEqual(["server", { status: 503 }]);
+      expect(s.hits()).toBe(1);
+    } finally {
+      s.stop();
+    }
+  });
+
+  test("a proxy or a firewall that refuses the guide's page is the person's step, never a site that did not serve it", async () => {
+    const asks = site(() => new Response("<html>Proxy sign-in</html>", { status: 407, headers: { "Proxy-Authenticate": 'Basic realm="corp"', "Content-Type": "text/html" } }));
+    try {
+      const e = await failed(checkGuide(asks.env));
+      expect([e.code, e.exit, e.data]).toEqual(["network", "network", { cause: "proxy" }]);
+      expect(e.message).toBe("This network's proxy asks for its own sign-in, so the request never reached RightNow.");
+      expect(e.hint?.startsWith("Stop and tell the person")).toBe(true);
+      expect(e.hint).toContain("rightnow guide --json");
+      expect((e as CliError & { person?: string }).person).toContain("HTTPS_PROXY");
+      expect(asks.hits()).toBe(1);
+    } finally {
+      asks.stop();
+    }
+    const wall = site(() => new Response("<html>Site blocked.</html>", { status: 403, headers: { "Content-Type": "text/html" } }));
+    try {
+      const e = await failed(checkGuide(wall.env));
+      expect([e.code, e.data]).toEqual(["network", { cause: "proxy" }]);
+      expect(e.message).toBe("A proxy or firewall on the way refused the request, so it never reached RightNow.");
+      expect(e.hint).toContain("rightnow guide --json");
+      expect((e as CliError & { person?: string }).person).toContain("IT team");
+    } finally {
+      wall.stop();
+    }
+  });
+
+  test("a certificate that cannot be checked names the person's NODE_EXTRA_CA_CERTS step, and a closed port says refused", async () => {
+    const real = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw Object.assign(new TypeError("self signed certificate in certificate chain"), { code: "SELF_SIGNED_CERT_IN_CHAIN" });
+    }) as unknown as typeof fetch;
+    try {
+      const e = await failed(checkGuide({ RIGHTNOW_API_URL: "http://127.0.0.1:9" }));
+      expect([e.code, e.data]).toEqual(["network", { cause: "tls" }]);
+      expect(e.hint).toContain("they set NODE_EXTRA_CA_CERTS to the CA file their IT team gives");
+      expect(e.hint).toContain("Never set it yourself.");
+      expect(e.hint).toContain("rightnow guide --json");
+      expect((e as CliError & { person?: string }).person).toContain("NODE_EXTRA_CA_CERTS");
+    } finally {
+      globalThis.fetch = real;
+    }
+    const s = site(() => new Response(GUIDE));
+    const env = s.env;
+    s.stop();
+    const e = await failed(checkGuide(env));
+    expect([e.code, e.data]).toEqual(["network", { cause: "refused" }]);
   });
 });
 

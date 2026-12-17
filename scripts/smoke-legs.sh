@@ -58,9 +58,16 @@ venv_bin() { case "$PLATFORM" in windows-*) echo "$1/Scripts" ;; *) echo "$1/bin
 
 case "$leg" in
 installer)
-  if [ "$FROM" = packed ]; then cat scripts/install.sh | sh -s -- --version "$V" --install-dir "$T/bin"
+  # The binary carries the Bun runtime, which reads BUN_OPTIONS and BUN_BE_BUN before rightnow starts, and no compile
+  # flag turns them off: this commit's installer checks the new binary without them and names them (the website's copy
+  # may be older).
+  if [ "$FROM" = packed ]; then cat scripts/install.sh | BUN_OPTIONS="--preload ./absent-preload.ts" BUN_BE_BUN=1 sh -s -- --version "$V" --install-dir "$T/bin"
   else curl -fsSL "$SITE" | sh -s -- --version "$V" --install-dir "$T/bin"; fi | tee "$T/install.log"
   grep -q "Signature verified" "$T/install.log" || fail "the installer did not verify the signature"
+  if [ "$FROM" = packed ]; then
+    grep -qF "Installed rightnow $V to" "$T/install.log" || fail "the installer read another version with BUN_OPTIONS and BUN_BE_BUN set"
+    grep -qF "BUN_OPTIONS and BUN_BE_BUN are set in this shell" "$T/install.log" || fail "the installer did not name BUN_OPTIONS and BUN_BE_BUN"
+  fi
   grep -q "Downloading rightnow-$PLATFORM$EXE" "$T/install.log" || fail "the installer did not pick rightnow-$PLATFORM$EXE"
   # This commit's installer ends with the MCP entry, naming the binary by its full path (the website's copy may be older).
   if [ "$FROM" = packed ]; then
@@ -88,6 +95,11 @@ npm)
     retry npm install --global --prefer-online --prefix "$T/npm" "@rightnowai/cli@$V" || fail "npm did not install @rightnowai/cli@$V within 5 minutes"
   fi
   case "$PLATFORM" in windows-*) runs "$T/npm/rightnow" ;; *) runs "$T/npm/bin/rightnow" ;; esac
+  # The launcher starts the binary without the variables Bun reads before rightnow starts: with a stray preload and
+  # BUN_BE_BUN set, it is still rightnow $V.
+  case "$PLATFORM" in windows-*) npm_cmd="$T/npm/rightnow" ;; *) npm_cmd="$T/npm/bin/rightnow" ;; esac
+  got=$(BUN_OPTIONS="--preload ./absent-preload.ts" BUN_BE_BUN=1 "$npm_cmd" --version) || fail "npm's rightnow did not start with BUN_OPTIONS and BUN_BE_BUN set"
+  [ "$got" = "rightnow $V" ] || fail "with BUN_OPTIONS and BUN_BE_BUN set, npm's rightnow says '$got', not 'rightnow $V'"
   root=$(npm root --global --prefix "$T/npm")
   plat=$(cd "$root/@rightnowai/cli" && node -p "require('path').join(require('path').dirname(require.resolve('@rightnowai/cli-$PLATFORM/package.json')), 'bin', 'rightnow$EXE')")
   own "$plat"

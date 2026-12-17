@@ -1,14 +1,16 @@
 import { mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { CliError, forRun, tellPerson } from "../core/errors.ts";
+import { CliError, forRun, writeLast } from "../core/errors.ts";
+import { signedEngine, type EngineSource } from "./engine.ts";
 import type { KitFile, Manifest } from "./manifest.ts";
 import { foldersAboveSafe, privateFolder, SELF, workUnsafe, type Owner } from "./owner.ts";
 
 /**
  * The kit's own description of itself: `manifest.json`, rightnow-kit.v1 (uk-kit-manifest.v1 in a kit made before 2.0.0).
  * It is one of the signed files, so it is read only after the folder checked. The CLI reads the few members below to know
- * the kit's programs and what it was measured at; it never reads a kernel's name or entry, and nothing of it is sent.
+ * the kit's programs and what it was measured at. Its ops' names are read only to know their lines in the engine's log
+ * (kit/on.ts): never shown, and nothing of the file is sent.
  *
  * The programs are fixed here, not taken from the file: `sh serve.sh` (the engine line with the kit), `sh serve-stock.sh`
  * (the same line without it, the rollback), `python3 nvcache-warm.py <kit>` (once before traffic, when the kit has a warm
@@ -99,6 +101,15 @@ export function verifyWorkPrivate(kitId: string, env: Env = process.env, owner: 
   return cacheAboveSafe(env, owner) && workChain(kitId, env).every((p) => privateFolder(p, owner));
 }
 
+/** The loaders a kit ships, as its manifest.json and their own lines name them. An op that names none is the first's. */
+export const KIT_LOADERS = ["kitops", "kitgen"] as const;
+
+/** One op of a kit: its loader, and the names that loader may write for it (its entry, or its id). */
+export interface KitOp {
+  loader: (typeof KIT_LOADERS)[number];
+  names: string[];
+}
+
 export interface UkKit {
   optimized: boolean;
   /**
@@ -109,7 +120,12 @@ export interface UkKit {
   /** What the loads' numbers measure. The CLI reads one unit: tokens per second per user. null when the kit does not say. */
   metric: "tok_s_per_user" | null;
   /** The GPU type (sm_NN) and the engine build the kit was made on: shown, and the verify program judges by them. */
-  fit: { gpu: string; engine: string };
+  /** gpu_memory_gb: the measured GPU's memory, when the kit names it (fit.gpu_memory_gb); null when it does not. */
+  fit: { gpu: string; engine: string; gpu_memory_gb: number | null };
+  /** Where that engine build comes from, as the kit's manifest.json says it (kit/engine.ts); null when it carries neither member. */
+  engine: EngineSource | null;
+  /** The kit's ops as its loaders name them in an engine's log; null when they do not read. */
+  ops: KitOp[] | null;
   /** health: the engine's health path (a plain path, else null), so an agent can tell when the served engine is ready. */
   serve: { port: number; ready_s: number; health: string | null };
   warm: boolean;
@@ -122,6 +138,13 @@ export interface UkKit {
    * once) is verify's name for the load; `n` is the same number, kept for the 0.1 releases.
    */
   loads: { n: number; in_flight: number; stock: number | null; ours: number | null; gain: number | null }[];
+  /**
+   * The loads the kit's price was set on (the purchase spec): `figures.priced_loads`, an added member a kit
+   * made before it does not carry, in order. null when the kit names none, or names them in another shape: such a kit
+   * is read exactly as before. With them, a verify that did not measure one of them does not count as verified on this
+   * machine (kit/run.ts pricedMissing).
+   */
+  priced: number[] | null;
   /** sha256 of manifest.json, as signed: the verify program reports it, so a result from another kit is refused. */
   sha256: string;
 }
@@ -129,7 +152,7 @@ export interface UkKit {
 export const PROGRAM_FILES = { serve: "serve.sh", rollback: "serve-stock.sh", verify: "verify/verify.py", warm: "nvcache-warm.py" } as const;
 
 function bad(field: string): CliError {
-  return new CliError("kit_manifest_invalid", `The kit's own manifest.json is not one this CLI can run (${field}).`, "refused", `Nothing was run. ${tellPerson()}`);
+  return new CliError("kit_manifest_invalid", `The kit's own manifest.json is not one this CLI can run (${field}).`, "refused", writeLast("Nothing was run. Update rightnow with its installer, then run this again."));
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -162,6 +185,44 @@ function metricOf(figures: Record<string, unknown>): UkKit["metric"] {
   return null;
 }
 
+/**
+ * figures.priced_loads: a list of 1 to 64 loads (whole numbers of requests at once, 1 to 4096), each once. It is an
+ * added member: a kit that carries none, or carries it in another shape, reads as null and opens and runs as it did
+ * before, offline too, so a kit already paid for never stops opening over it. A load it names that figures.loads does
+ * not hold is kept: the verify measures only figures.loads, so it reads as missing and fails the check, never passes.
+ */
+function pricedOf(v: unknown): number[] | null {
+  if (!Array.isArray(v) || v.length < 1 || v.length > 64) return null;
+  const out: number[] = [];
+  for (const n of v) {
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 4096 || out.includes(n)) return null;
+    out.push(n);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+/** The manifest's ops, whole or not at all: one this CLI does not know makes the list not read (null), and the kit opens all the same. */
+function opsOf(v: unknown): KitOp[] | null {
+  if (!Array.isArray(v) || v.length < 1 || v.length > 1024) return null;
+  const out: KitOp[] = [];
+  for (const x of v) {
+    const loader = isObj(x) ? KIT_LOADERS.find((l) => l === (x.loader ?? KIT_LOADERS[0])) : undefined;
+    const names = isObj(x) ? [x.entry, x.id].filter((n): n is string => typeof n === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(n)) : [];
+    if (loader === undefined || names.length === 0) return null;
+    out.push({ loader, names });
+  }
+  return out;
+}
+
+/** What the manifest.json of a kit just unpacked says of its engine, before the kit is opened; null when it says nothing or does not read. */
+export function ownEngine(dir: string): EngineSource | null {
+  try {
+    return signedEngine(JSON.parse(readFileSync(join(dir, UK_MANIFEST), "utf8")));
+  } catch {
+    return null;
+  }
+}
+
 /** Read the kit's manifest.json; `files` is the signed list, already checked against the folder. */
 export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKit {
   try {
@@ -187,6 +248,13 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   if (typeof m.optimized !== "boolean") throw bad("optimized");
   const fit = m.fit;
   if (!isObj(fit) || typeof fit.gpu !== "string" || !/^sm_[0-9]{2,3}[a-z]?$/.test(fit.gpu) || typeof fit.engine !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/.test(fit.engine)) throw bad("fit");
+  // The same two members as the signed list, in the same exact shapes. The packer writes null for a member it leaves out.
+  const engine = signedEngine(m);
+  if (!engine?.image && m.engine_image !== undefined && m.engine_image !== null) throw bad("engine_image");
+  if (!engine?.wheels && m.engine_wheels !== undefined && m.engine_wheels !== null) throw bad("engine_wheels");
+  // The measured GPU's memory, when the packer names it: a whole or half GB from 1 to 4096. Absent or null: not said.
+  const memory = fit.gpu_memory_gb;
+  if (memory !== undefined && memory !== null && !(typeof memory === "number" && Number.isFinite(memory) && memory >= 1 && memory <= 4096)) throw bad("fit");
   const serve = m.serve;
   if (!isObj(serve)) throw bad("serve");
   const port = typeof serve.port === "string" && /^[0-9]{1,5}$/.test(serve.port) ? Number(serve.port) : serve.port;
@@ -209,9 +277,10 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   }
   if (loads.length > 64) throw bad("figures.loads");
   loads.sort((a, b) => a.n - b.n);
+  const priced = pricedOf(figures.priced_loads);
   const warm = m.warm !== null && m.warm !== undefined;
   for (const path of [PROGRAM_FILES.serve, PROGRAM_FILES.rollback, PROGRAM_FILES.verify, ...(warm ? [PROGRAM_FILES.warm] : [])]) {
     if (!byPath.has(path)) throw bad(`the kit has no ${path}`);
   }
-  return { optimized: m.optimized, model: modelOf(fit.model), metric: unit, fit: { gpu: fit.gpu, engine: fit.engine }, serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade, loads, verifyOut, sha256: own.sha256 };
+  return { optimized: m.optimized, model: modelOf(fit.model), metric: unit, fit: { gpu: fit.gpu, engine: fit.engine, gpu_memory_gb: typeof memory === "number" ? memory : null }, engine, ops: opsOf(m.ops), serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade, loads, priced, verifyOut, sha256: own.sha256 };
 }
