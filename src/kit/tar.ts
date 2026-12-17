@@ -1,13 +1,16 @@
 import { chmodSync, closeSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CliError, tellPerson } from "../core/errors.ts";
+import { CliError, localWriteReason, writeLast } from "../core/errors.ts";
 import { RELPATH, type Manifest } from "./manifest.ts";
+import type { KitModes } from "./pull.ts";
 
 /**
- * Unpack a kit archive into an empty folder, trusting nothing in it. Only plain files and folders at relative paths
- * inside the kit are written; a link, a device, an absolute path, `..`, a name the signed list does not hold, a size
- * or sha256 that differs, a name given twice, or a file of the list that is missing stops the unpack. File modes come
- * from the signed list, never from the archive. Reads ustar with pax (`x`, `g`) and GNU long names (`L`).
+ * Unpack a kit archive into an empty folder, trusting nothing in it. Only plain files at relative paths inside the kit,
+ * and the folders they sit in, are written; a link, a device, an absolute path, `..`, a name the signed list does not
+ * hold (a folder no listed file sits in too), a size or sha256 that differs, a name given twice, or a file of the list
+ * that is missing stops the unpack. File modes come
+ * from the signed list, never from the archive: `modes` (kit/pull.ts kitModes) says which, this user's alone unless the
+ * pull was asked to share the kit. Reads ustar with pax (`x`, `g`) and GNU long names (`L`).
  *
  * The kit packer writes the one archive a customer downloads with manifest.json first
  * and every file under one folder `kit/`; the signed list names the files without it. An archive whose first file is
@@ -19,20 +22,31 @@ const BLOCK = 512;
 const CHUNK = 1 << 20;
 
 function bad(why: string, data?: Record<string, unknown>): CliError {
-  return new CliError("kit_archive_invalid", `The kit archive is not valid: ${why}.`, "refused", `Nothing was installed. ${tellPerson()}`, { data });
+  return new CliError("kit_archive_invalid", `The kit archive is not valid: ${why}.`, "refused", writeLast("Nothing was installed. Run the same kit pull again."), { data });
 }
 
-/** The error codes of a write this machine refused: a full disk or quota, a folder this user cannot write, a path that is not a folder. */
-const DISK_CODES: ReadonlySet<string> = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "ENOTDIR", "EISDIR"]);
-
 /**
- * Is `e` this machine refusing a write (a full disk, a folder this user cannot write)? Such an error is thrown as it
- * is, never as a fault of the kit or a dropped download: running the same command again cannot help until a person
- * frees space or names another folder.
+ * Is `e` this machine refusing a write (a full disk, a folder this user cannot write)? The one rule local_write reads
+ * (core/errors.ts localWriteReason). Such an error is never a fault of the kit or a dropped download: running the same
+ * command again cannot help until a person frees space or names another folder.
  */
 export function diskError(e: unknown): boolean {
-  const code = (e as { code?: unknown } | null)?.code;
-  return typeof code === "string" && DISK_CODES.has(code);
+  return localWriteReason(e) !== null;
+}
+
+/** One write's refusal when it takes no byte: the disk is full, as the machine's own ENOSPC says it (local_write). */
+const noProgress = () => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", syscall: "write" });
+
+/**
+ * All of `buf`, written at the file's place: a write that takes only part of it (a disk that fills) is made again with
+ * what is left, and one that takes nothing is the disk full. `write` is one write, returning the bytes it took.
+ */
+export function writeAll(fd: number, buf: Uint8Array, write: (fd: number, part: Uint8Array) => number = (f, b) => writeSync(f, b)): void {
+  for (let done = 0; done < buf.length; ) {
+    const n = write(fd, done === 0 ? buf : buf.subarray(done));
+    if (!(n > 0)) throw noProgress();
+    done += n;
+  }
 }
 
 function text(b: Buffer, start: number, len: number): string {
@@ -88,8 +102,15 @@ export interface Unpacked {
   bytes: number;
 }
 
-export function unpack(archive: string, dest: string, m: Manifest): Unpacked {
+/** This user's alone (kit/pull.ts kitModes, without --shared): what `unpack` writes when it is given no modes. */
+const PRIVATE: KitModes = { folder: 0o700, file: 0o600, program: 0o700 };
+
+/** `write` is for tests only: one write of a file's bytes, returning those it took (writeAll). */
+export function unpack(archive: string, dest: string, m: Manifest, modes: KitModes = PRIVATE, write?: (fd: number, part: Uint8Array) => number): Unpacked {
   const want = new Map(m.files.map((f) => [f.path, f]));
+  // The folders the listed files sit in: the only folder entries an archive may hold. Their files make them.
+  const folders = new Set<string>();
+  for (const f of m.files) for (let i = f.path.indexOf("/"); i !== -1; i = f.path.indexOf("/", i + 1)) folders.add(f.path.slice(0, i));
   const done = new Set<string>();
   const fd = openSync(archive, "r");
   const header = Buffer.alloc(BLOCK);
@@ -149,7 +170,10 @@ export function unpack(archive: string, dest: string, m: Manifest): Unpacked {
       if (!RELPATH.test(name)) throw bad("it holds a path outside the kit");
       if (type === "5") {
         if (size !== 0) throw bad("a folder entry has a size");
-        mkdirSync(join(dest, name), { recursive: true, mode: 0o755 });
+        // Before the first file, the packer's own kit/ folder may come first. Any other folder holds a listed file, or
+        // the kit would keep a folder its list never names (one in the place of the kit's lock among them).
+        const packer = top === null && (name === "kit" || folders.has(name.replace(/^kit\//, "")));
+        if (!folders.has(name) && !packer) throw bad("it holds a folder the signed list does not name");
         continue;
       }
       if (type !== "0") throw bad("it holds a link or a special file; only plain files are allowed");
@@ -158,7 +182,7 @@ export function unpack(archive: string, dest: string, m: Manifest): Unpacked {
       if (done.has(name)) throw bad("it holds a file twice");
       if (size !== f.bytes) throw bad("a file's size differs from the signed list");
       const target = join(dest, name);
-      mkdirSync(dirname(target), { recursive: true, mode: 0o755 });
+      mkdirSync(dirname(target), { recursive: true, mode: modes.folder });
       // "wx": never follow or reuse something already at that name.
       const out = openSync(target, "wx", 0o600);
       const hash = new Bun.CryptoHasher("sha256");
@@ -168,7 +192,8 @@ export function unpack(archive: string, dest: string, m: Manifest): Unpacked {
           const n = Math.min(left, CHUNK);
           read(chunk, n);
           hash.update(chunk.subarray(0, n));
-          writeSync(out, chunk, 0, n);
+          // The bytes hashed are the bytes written, every one of them, or the machine's own refusal.
+          writeAll(out, chunk.subarray(0, n), write);
           left -= n;
         }
       } finally {
@@ -176,16 +201,22 @@ export function unpack(archive: string, dest: string, m: Manifest): Unpacked {
       }
       pos += pad(size) - size;
       if (hash.digest("hex") !== f.sha256) throw bad("a file's sha256 differs from the signed list");
-      chmodSync(target, f.executable ? 0o755 : 0o644);
+      chmodSync(target, f.executable ? modes.program : modes.file);
       done.add(name);
       bytes += size;
     }
   } catch (e) {
     if (e instanceof CliError) throw e;
-    // A full disk or a folder this user cannot write: the errno error as it is, so it reads as this machine's.
+    // A full disk or a folder this user cannot write: the errno error as it is, so it reads as this machine's, and it
+    // stays out of the kit report.
     if (diskError(e)) throw e;
-    // Any other refusal of a write or a read: the archive's sha256 already matched the signed list, so it is not the
-    // kit's fault, and `local_write` keeps it out of the kit report.
+    // A name already there (EEXIST) or one the file system cannot hold as written (EINVAL), in a folder this pull made
+    // and only it writes: a name of the signed list that cannot be written back as the list names it. The kit is at
+    // fault, so it is reported.
+    const code = (e as { code?: unknown } | null)?.code;
+    if (code === "EEXIST" || code === "EINVAL") throw bad("a file could not be written as the signed list names it");
+    // Any other refusal (a file another program holds, a path too long for this machine): the archive's sha256 already
+    // matched the signed list, so it is not the kit's fault, and `local_write` keeps it out of the kit report.
     throw bad("a file could not be written", { local_write: true });
   } finally {
     closeSync(fd);

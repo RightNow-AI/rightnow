@@ -3,6 +3,7 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { RELEASE_KIT_KEYS } from "../scripts/release-check.ts";
 import { binaryName, TARGETS } from "../scripts/targets.ts";
 
 /** An ELF64 file with one PT_INTERP and, when `needs` is not empty, a version-needs section on libc.so.6. */
@@ -88,18 +89,29 @@ export const BINARIES: Record<string, Buffer> = {
   "windows-x64": fakePe(),
 };
 
-/** A signed release of `version` in `dir`: every platform's fake binary, the notices, SHA256SUMS and its signature. */
-export function fakeRelease(dir: string, version: string): { installer: string } {
+// Keep the platform headers and append the same key table that the bundled program carries.
+for (const [target, bytes] of Object.entries(BINARIES)) {
+  BINARIES[target] = Buffer.concat([bytes, Buffer.from(JSON.stringify(RELEASE_KIT_KEYS))]);
+}
+
+/**
+ * A signed release of `version` in `dir`: every platform's fake binary, the notices, SHA256SUMS and its signature, and
+ * `extra` files (such as the agent guide or the bill of materials) written and listed after them.
+ */
+export function fakeRelease(dir: string, version: string, extra: Readonly<Record<string, string>> = {}, pins?: Record<string, string>): { installer: string } {
   const key = generateKeyPairSync("ed25519");
   const pem = key.publicKey.export({ type: "spki", format: "pem" }).toString().trimEnd();
   const der = key.publicKey.export({ type: "spki", format: "der" });
   const installer = `RELEASE_KEY_FINGERPRINT="${createHash("sha256").update(der.subarray(der.length - 32)).digest("hex")}"\n\tcat >"$1" <<'RIGHTNOW_RELEASE_KEY'\n${pem}\nRIGHTNOW_RELEASE_KEY\n`;
   const lines = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt"].map((f) => {
     const p = Object.keys(TARGETS).find((t) => binaryName(t) === f);
-    const b = p ? BINARIES[p]! : Buffer.from(`rightnow ${version}: third-party notices\n`);
+    const b = p ? (pins ? Buffer.from(JSON.stringify(pins)) : BINARIES[p]!) : Buffer.from(`rightnow ${version}: third-party notices\n`);
     writeFileSync(join(dir, f), b);
     return `${createHash("sha256").update(b).digest("hex")}  ${f}`;
-  });
+  }).concat(Object.entries(extra).map(([f, text]) => {
+    writeFileSync(join(dir, f), text);
+    return `${createHash("sha256").update(text).digest("hex")}  ${f}`;
+  }));
   const sums = Buffer.from(lines.join("\n") + "\n");
   writeFileSync(join(dir, "SHA256SUMS"), sums);
   writeFileSync(join(dir, "SHA256SUMS.sig"), sign(null, sums, key.privateKey));

@@ -1,11 +1,25 @@
+// A test's own time limit is set where its work needs it. The default (5 s) only catches a hang, and on a busy shared
+// runner a sign-in test that spawns the CLI twice can take longer than that without anything being wrong. bun resets
+// each test file to its own 5 s default, so a setDefaultTimeout here never reaches them: the suite runs with
+// `bun test --timeout 20000` (package.json's test script and CI).
+
 // The suite runs the same inside a coding agent's shell as on CI: these tests set the agent-shell variables themselves.
 delete process.env.AI_AGENT;
 delete process.env.CLAUDECODE;
+// Bun can keep using an inherited proxy for fetch after deletion. Clear its value first.
+for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]) {
+  for (const key of [name, name.toLowerCase()]) {
+    process.env[key] = "";
+    delete process.env[key];
+  }
+}
 // The host an agent runs in names a sign-in's label (core/agent.ts hostLabel): the suite runs as a plain terminal.
 delete process.env.TERM_PROGRAM;
 delete process.env.CURSOR_TRACE_ID;
 delete process.env.CODEX_SANDBOX;
 delete process.env.CODEX_SANDBOX_NETWORK_DISABLED;
+// setup agent puts the skill under CLAUDE_CONFIG_DIR when it is set: a spawned setup never reads the person's own folder.
+delete process.env.CLAUDE_CONFIG_DIR;
 // No test ever talks to RightNow's own API, and so none can reach a real sign-in page or a real browser:
 // a test that sets no API address gets one on this machine that answers nothing, and against a loopback API the CLI
 // opens no browser on any platform (auth/browser.ts openerAllowed). Every spawned CLI inherits this.

@@ -9,8 +9,10 @@ import { fakeApi, type Fake } from "./fake-api.ts";
 /**
  * A command that orders (catalog, optimize, withdraw, stop) needs a sign-in made with `rightnow login --request`. Signed
  * out, it names that sign-in in its hint, its human block and its next, with the call's --workspace, so the owner
- * approves once. Every other command keeps the plain sign-in. Commands run as the binary runs them (src/main.ts) and as
- * the MCP server runs them (callTool), against the local stand-in of the API, with no sign-in saved.
+ * approves once. Every other command keeps the plain sign-in. withdraw and stop end a run, which only the person does in
+ * their own terminal: a pipe or an agent is refused before any sign-in is read, so their sign-in step shows only in a
+ * terminal. Commands run as the binary runs them (src/main.ts) and as the MCP server runs them (callTool), against the
+ * local stand-in of the API, with no sign-in saved.
  */
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
@@ -23,7 +25,7 @@ let env: Record<string, string>;
 interface Doc {
   ok: boolean;
   error?: { code: string; hint: string | null; exit: number };
-  human?: { action: string; wait_command: string };
+  human?: { action: string; wait_command: string; link?: string };
   next?: { argv: string[]; tool: string; arguments: Record<string, unknown> }[];
 }
 
@@ -32,6 +34,37 @@ async function cli(args: string[], extra: Record<string, string> = {}) {
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const code = await p.exited;
   return { code, out, err, doc: (args.includes("--json") ? JSON.parse(out.trim()) : null) as Doc };
+}
+
+/** The result a --json command printed on a terminal's screen: the last line that reads as one JSON result. */
+function docOf(screen: string): Doc {
+  const docs = screen.split("\n").flatMap((l) => {
+    try {
+      const d = JSON.parse(l.trim()) as unknown;
+      return d !== null && typeof d === "object" && "ok" in d ? [d as Doc] : [];
+    } catch {
+      return [];
+    }
+  });
+  if (docs.length === 0) throw new Error(`No JSON result on the screen:\n${screen}`);
+  return docs[docs.length - 1]!;
+}
+
+/**
+ * The command in a real terminal (stdin, stdout and stderr one pseudo-terminal), as a person runs it, with nothing
+ * typed: signed out, it ends before any question. The screen without its escapes, and under --json the one JSON result.
+ */
+async function inTerminal(args: string[]): Promise<{ code: number; screen: string; doc: Doc }> {
+  let screen = "";
+  const p = Bun.spawn(["bun", MAIN, ...args], {
+    cwd: dir,
+    env: { ...process.env, ...env, AI_AGENT: "", CLAUDECODE: "", NO_COLOR: "1" },
+    terminal: { cols: 200, rows: 40, data: (_t, d) => void (screen += new TextDecoder().decode(d)) },
+  });
+  const code = await p.exited;
+  p.terminal?.close();
+  const clean = screen.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/\u001b\][^\u0007]*\u0007/g, "").replace(/\r/g, "");
+  return { code, screen: clean, doc: (args.includes("--json") ? docOf(clean) : null) as Doc };
 }
 
 /** A tool call with this test's environment, the way the MCP server runs one. */
@@ -86,30 +119,64 @@ describe("a command that orders, signed out", () => {
     expect(api.orders).toHaveLength(0);
   });
 
-  test("withdraw and stop do the same, and next carries the call's --workspace", async () => {
+  test("next carries the call's --workspace", async () => {
     namesRequest((await cli([...ORDER, "--workspace", "acme", "--json"])).doc, "acme");
-    namesRequest((await cli(["withdraw", ID, "--json"])).doc);
-    namesRequest((await cli(["withdraw", ID, "--workspace", "acme", "--json"])).doc, "acme");
-    namesRequest((await cli(["stop", ID, "--workspace", "acme", "--json"])).doc, "acme");
   });
 
-  test("a --workspace that is no slug is left out of every step, since login would refuse it", async () => {
-    const r = await cli(["withdraw", ID, "--workspace", "Bad Slug;x", "--json"]);
-    expect(r.code).toBe(4);
-    namesRequest(r.doc);
-    expect(r.out).not.toContain("Bad Slug");
+  test("withdraw and stop from a pipe or an agent get end_needs_person before any sign-in is read", async () => {
+    api.seen.length = 0;
+    for (const args of [["withdraw", ID, "--json"], ["withdraw", ID, "--workspace", "acme", "--json"], ["stop", ID, "--workspace", "acme", "--json"]]) {
+      for (const extra of [{}, { CLAUDECODE: "1" }] as Record<string, string>[]) {
+        const r = await cli(args, extra);
+        const label = `${args.join(" ")} ${JSON.stringify(extra)}`;
+        expect(r.code, label).toBe(3);
+        expect(r.doc.error?.code, label).toBe("end_needs_person");
+        expect(r.doc.human?.action, label).toBe("end_run");
+        // No sign-in step: nothing is read, so there is nothing to sign in for.
+        expect(r.doc.next, label).toBeUndefined();
+      }
+    }
+    expect(api.seen).toEqual([]);
   });
+
+  test("in a person's terminal withdraw names login --request, with the call's --workspace, and stop names no sign-in", async () => {
+    // The person's own withdraw (no --json: under --json it never asks, and hands over the run page before any sign-in).
+    const w = await inTerminal(["withdraw", ID, "--human"]);
+    expect(w.code).toBe(4);
+    expect(w.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request, then have the workspace owner authorize it. ");
+    const pinned = await inTerminal(["withdraw", ID, "--workspace", "acme", "--human"]);
+    expect(pinned.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request --workspace acme, then have the workspace owner authorize it. ");
+    // Signed out, nothing is asked: the sign-in comes first.
+    expect(w.screen).not.toContain("[y/N]");
+    const json = await inTerminal(["withdraw", ID, "--json"]);
+    expect(json.doc.error?.code).toBe("end_needs_person");
+    expect(JSON.stringify(json.doc)).not.toContain("login");
+    // A stop reads no sign-in: a run is stopped on its run page, which it hands over, signed in or not.
+    const s = await inTerminal(["stop", ID, "--workspace", "acme", "--json"]);
+    expect(s.code).toBe(3);
+    expect(s.doc.error?.code).toBe("end_needs_person");
+    expect(s.doc.next).toBeUndefined();
+    expect(JSON.stringify(s.doc)).not.toContain("login");
+  }, 60_000);
+
+  test("a --workspace that is no slug is left out of every step, since login would refuse it", async () => {
+    const r = await inTerminal(["withdraw", ID, "--workspace", "Bad Slug;x", "--human"]);
+    expect(r.code).toBe(4);
+    expect(r.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request, then have the workspace owner authorize it. ");
+    expect(r.screen).not.toContain("Bad Slug");
+  }, 30_000);
 
   test("a person reads the same step in one line", async () => {
     const r = await cli(["catalog", "--human"]);
     expect(r.code).toBe(4);
-    expect(r.err).toContain("\n  Run rightnow login --request, then have the workspace owner approve it.\n");
+    expect(r.err).toContain("\n  Run rightnow login --request, then have the workspace owner authorize it.\n");
     expect(r.out).toBe("");
-    const pinned = await cli(["withdraw", ID, "--workspace", "acme", "--human"]);
+    // withdraw, in the person's own terminal.
+    const pinned = await inTerminal(["withdraw", ID, "--workspace", "acme", "--human"]);
     expect(pinned.code).toBe(4);
     // A longer line wraps in the terminal: its words are read as one line.
-    expect(pinned.err.replace(/\s+/g, " ")).toContain(" Run rightnow login --request --workspace acme, then have the workspace owner approve it. ");
-  });
+    expect(pinned.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request --workspace acme, then have the workspace owner authorize it. ");
+  }, 30_000);
 
   test("runs keeps the plain sign-in, with no next", async () => {
     const r = await cli(["runs", "--json"]);
@@ -136,6 +203,16 @@ describe("over MCP", () => {
     expect(r.isError).toBe(true);
     namesRequest(r, "acme");
     namesRequest(await tool(["catalog"], {}));
+  });
+
+  test("rightnow_withdraw and rightnow_stop answer end_needs_person, never a sign-in step", async () => {
+    for (const words of [["withdraw"], ["stop"]]) {
+      const r = await tool(words, { id: ID, workspace: "acme" });
+      expect(r.isError).toBe(true);
+      expect(r.error?.code).toBe("end_needs_person");
+      expect(r.human?.action).toBe("end_run");
+      expect(r.next).toBeUndefined();
+    }
   });
 
   test("rightnow_runs keeps the plain sign-in", async () => {

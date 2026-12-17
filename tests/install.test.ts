@@ -269,10 +269,16 @@ itPosix("the last lines are full-path commands with doctor before login, and onl
 	expect(linux.status, output(linux)).toBe(0);
 	const text = output(linux);
 	const doctor = commandLine(text, "doctor");
+	const request = commandLine(text, "login --request");
 	const login = commandLine(text, "login");
 	expect(doctor.index, text).toBeGreaterThan(-1);
-	expect(login.index, text).toBeGreaterThan(doctor.index);
+	// Both sign-ins, by role: login --request asks for runs from this machine, plain login only pulls and verifies kits.
+	expect(request.index, text).toBeGreaterThan(doctor.index);
+	expect(login.index, text).toBeGreaterThan(request.index);
 	expect(doctor.file).toBe(login.file);
+	expect(request.file).toBe(login.file);
+	expect(text.slice(request.index, login.index)).toContain("only pulls and verifies kits");
+	expect(text.slice(doctor.index, request.index)).toContain("to ask for runs from this machine");
 	// A person reads these lines: no --json on them. The MCP entry follows them.
 	expect(text).not.toMatch(/' (?:doctor|login) --json$/mu);
 	expect(text.indexOf('{"mcpServers"')).toBeGreaterThan(login.index);
@@ -417,6 +423,89 @@ describe("another program named rightnow", () => {
 		for (const file of ["scripts/install.sh", "scripts/install.ps1"]) {
 			expect(readFileSync(file, "utf8")).not.toMatch(/publish\.ts|pin-release-key|sign-sums|make-release-key/u);
 		}
+	});
+});
+
+// The binary carries the Bun runtime, which reads BUN_OPTIONS and BUN_BE_BUN before rightnow starts, and no build flag
+// turns them off. The installer runs its check of the new binary without them, and names them (never their value) for
+// the lines a person runs next. The fixture answers as Bun 1.4.2 does: a missing preload stops it, BUN_BE_BUN makes it Bun.
+describe("the Bun variables of the shell that installs", () => {
+	const BUN_LIKE = [
+		"#!/bin/sh",
+		'case "$(printf \'%s\' "${BUN_BE_BUN:-}" | tr A-Z a-z)" in "" | 0 | false | no | off) ;; *) printf \'1.4.2\\n\'; exit 0 ;; esac',
+		'if [ -n "${BUN_OPTIONS:-}" ]; then printf \'error: preload not found "./absent-preload.ts"\\n\' >&2; exit 1; fi',
+		"printf 'rightnow 0.1.0 fixture\\n'",
+		"",
+	].join("\n");
+
+	it("a stray preload in BUN_OPTIONS and BUN_BE_BUN=1 neither stop the install nor change the version it reads", () => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", BUN_LIKE);
+		const result = runInstall(shippedScript, f, [], { BUN_OPTIONS: "--preload ./absent-preload.ts", BUN_BE_BUN: "1" });
+		const text = output(result);
+		expect(result.status, text).toBe(0);
+		expect(text).toContain("Installed rightnow 0.1.0 fixture to ");
+		expect(text).toContain("BUN_OPTIONS and BUN_BE_BUN are set in this shell. rightnow is built with Bun, which reads them\nbefore rightnow starts, so the lines below may not run here. Unset them first:\n\n  unset BUN_OPTIONS BUN_BE_BUN\n");
+		expect(text.indexOf("unset BUN_OPTIONS")).toBeLessThan(text.indexOf("Next, check this machine"));
+		expect(text).not.toContain("absent-preload");
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(BUN_LIKE);
+	});
+
+	it("one of them is named alone, and values Bun reads as off are not named", () => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", BUN_LIKE);
+		const one = runInstall(shippedScript, f, [], { BUN_OPTIONS: "--smol", BUN_BE_BUN: "0" });
+		expect(one.status, output(one)).toBe(0);
+		expect(output(one)).toContain("BUN_OPTIONS is set in this shell. rightnow is built with Bun, which reads it\n");
+		expect(output(one)).toContain("  unset BUN_OPTIONS\n");
+		expect(output(one)).not.toContain("BUN_BE_BUN");
+		const none = runInstall(shippedScript, f, [], { BUN_OPTIONS: "", BUN_BE_BUN: "false" });
+		expect(none.status, output(none)).toBe(0);
+		expect(output(none)).not.toContain("set in this shell");
+	});
+});
+
+// setup agent puts the skill where Claude Code reads it. The installer names it after doctor and login while no skill is
+// in Claude Code's folder, or one an older rightnow wrote; a skill of this version, or a file of the person's own, needs
+// no line. The fixture is rightnow 0.1.0.
+describe("the line for Claude Code", () => {
+	const stamped = (version: string): string => `---\nname: rightnow\n---\n<!-- written by rightnow setup agent ${version} sha256:${"0".repeat(64)} -->\n\n# RightNow\n`;
+	const install = (skill: string | null, extra: string[] = []) => {
+		const f = fixture();
+		writeMirror(f, extra.includes("windows-x64") ? "rightnow-windows-x64.exe" : "rightnow-linux-x64", f.bytes);
+		const claude = path.join(f.root, "claude-config");
+		if (skill !== null) {
+			mkdirSync(path.join(claude, "skills", "rightnow"), { recursive: true });
+			writeFileSync(path.join(claude, "skills", "rightnow", "SKILL.md"), skill);
+		}
+		const result = runInstall(shippedScript, f, extra, { CLAUDE_CONFIG_DIR: shellPath(claude) });
+		expect(result.status, output(result)).toBe(0);
+		return output(result);
+	};
+
+	it("with no skill there, it follows doctor and login, before the MCP entry", () => {
+		const text = install(null);
+		const login = /^ {2}'([^']+)' login$/mu.exec(text);
+		expect(login, text).not.toBeNull();
+		const at = text.indexOf(`Then, for Claude Code:\n\n  '${login![1]}' setup agent\n`);
+		expect(at, text).toBeGreaterThan(login!.index);
+		expect(text.indexOf('{"mcpServers"')).toBeGreaterThan(at);
+	});
+
+	it("an older skill names its version and this one; this version's, a newer one or the person's own file needs no line", () => {
+		const older = install(stamped("0.0.9"));
+		expect(older).toMatch(/^The RightNow skill for Claude Code is from rightnow 0\.0\.9\. To bring it to 0\.1\.0:\n\n {2}'[^']+' setup agent$/mu);
+		// A Windows CRLF copy is read the same.
+		expect(install(stamped("0.0.9").replace(/\n/gu, "\r\n"))).toContain("is from rightnow 0.0.9. To bring it to 0.1.0:");
+		for (const skill of [stamped("0.1.0"), stamped("0.2.0"), "---\nname: rightnow\n---\nmine\n"]) {
+			expect(install(skill)).not.toContain("setup agent");
+		}
+	});
+
+	// Run with --target windows-x64, so the fixture's shell script stands in for the .exe (as above, POSIX only).
+	itPosix("the Windows build names the PowerShell line: Git Bash's own window gives rightnow no terminal", () => {
+		const text = install(null, ["--target", "windows-x64"]);
+		expect(text).toMatch(/^Then, for Claude Code, in PowerShell:\n\n {2}& '[^']+rightnow\.exe' setup agent$/mu);
 	});
 });
 

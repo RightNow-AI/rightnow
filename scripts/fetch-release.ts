@@ -11,14 +11,17 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { binaryName, DOWNLOAD_BASE, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
+import { binaryName, BOM_FILE, DOWNLOAD_BASE, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
 
 export const RELEASE_FILES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", "SHA256SUMS", "SHA256SUMS.sig"];
 
-/** Whether a SHA256SUMS lists the agent guide (a release from 2.1.1 does). */
-export function listsGuide(sums: string): boolean {
-  return sums.split("\n").some((l) => /^[0-9a-f]{64} {2}(\S+)\r?$/.exec(l)?.[1] === GUIDE_FILE);
+/** Whether a SHA256SUMS lists `file`: the agent guide (a release from 2.1.1 does), the bill of materials (from 2.6.17). */
+export function lists(sums: string, file: string): boolean {
+  return sums.split("\n").some((l) => /^[0-9a-f]{64} {2}(\S+)\r?$/.exec(l)?.[1] === file);
 }
+
+/** Whether a SHA256SUMS lists the agent guide (a release from 2.1.1 does). */
+export const listsGuide = (sums: string): boolean => lists(sums, GUIDE_FILE);
 
 export async function fetchRelease(dist: string, version: string, base = `${DOWNLOAD_BASE}/${version}`): Promise<string[]> {
   mkdirSync(dist, { recursive: true });
@@ -32,7 +35,9 @@ export async function fetchRelease(dist: string, version: string, base = `${DOWN
   };
   for (const file of RELEASE_FILES) await get(file);
   // The release check holds every listed file to SHA256SUMS, so a listed guide is fetched too.
-  if (listsGuide(readFileSync(join(dist, "SHA256SUMS"), "utf8"))) await get(GUIDE_FILE);
+  const sums = readFileSync(join(dist, "SHA256SUMS"), "utf8");
+  if (listsGuide(sums)) await get(GUIDE_FILE);
+  if (lists(sums, BOM_FILE)) await get(BOM_FILE);
   return written;
 }
 

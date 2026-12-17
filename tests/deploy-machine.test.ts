@@ -114,7 +114,7 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
     expect(calls).toEqual(["pull --gpu h200"]);
   });
 
-  test("a GPU mismatch hint names the machine with the kit's GPU, never --gpu: the pull serves the run's one kit whatever type --gpu names", async () => {
+  test("a GPU mismatch hint names the machine with the kit's GPU, never --gpu: a kit signed for another type than --gpu is refused before it is used", async () => {
     api.kits.set("run_dmgpu2", makeKit("run_dmgpu2", stdFiles()));
     // The run lists a kit for this machine's GPU type too, as the detail of a one-job run does.
     api.detailAnswers.set("run_dmgpu2", { kits: [{ gpu_kind: "b200", state: "ready" }, { gpu_kind: "h100", state: "ready" }] });
@@ -123,11 +123,13 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
     const first = await refusal(deploy({ id: "run_dmgpu2", dir, io }, real(H100, calls), LINUX));
     expect(first.code).toBe("kit_does_not_fit");
     expect(first.hint).toBe("Nothing was started. This machine's GPU is not the one the kit was made for, so running it again here changes nothing. Run rightnow deploy run_dmgpu2 --json on a Linux machine with 1x NVIDIA B200.");
-    // This machine's own type given anyway: the pull answers with the same kit, already here, and it ends the same way.
+    // This machine's own type given anyway: RightNow still sends the run's one kit, signed for a B200, so the pull refuses
+    // it for h100 before anything is used, and names the machine the kit is for.
     const typed = await refusal(deploy({ id: "run_dmgpu2", dir, gpu: "h100", io }, real(H100, calls), LINUX));
-    expect([typed.code, typed.hint]).toEqual(["kit_does_not_fit", first.hint]);
-    expect(typed.data?.steps).toEqual([{ step: "pull", result: "skipped" }, { step: "check", result: "done" }]);
-    expect(calls).toEqual(["pull", "check", "pull --gpu h100", "check"]);
+    expect([typed.code, typed.exit]).toEqual(["kit_not_offered", "refused"]);
+    expect(typed.hint).toBe("Nothing was downloaded. This run's kit is for 1x NVIDIA B200: pull it on a Linux machine with that GPU, with rightnow kit pull run_dmgpu2.");
+    expect(typed.data).toMatchObject({ gpu: "h100", kit_gpu: "NVIDIA B200", kit_gpu_count: 1 });
+    expect(calls).toEqual(["pull", "check", "pull --gpu h100"]);
   });
 
   test("Linux with another engine build: kit_does_not_fit, and the hint names the engine to install", async () => {

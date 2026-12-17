@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { bool, parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
-import { shellQuote, type Io, type Result } from "../src/core/output.ts";
-import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
-import { DEPLOY_RECORD, deployRecord, SERVE_LOG, type StartSystem } from "../src/kit/deploy-start.ts";
+import { emitError, errorBody, shellQuote, type Io, type Result } from "../src/core/output.ts";
+import { DEPLOY_COMMAND, deploy, type DeploySteps } from "../src/kit/deploy.ts";
+import { containerFacts, DEPLOY_RECORD, deployRecord, REAL_SYSTEM, SERVE_LOG, type StartSystem } from "../src/kit/deploy-start.ts";
 import { writeHome } from "../src/kit/home.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { toolList } from "../src/mcp.ts";
@@ -44,7 +46,7 @@ function kitHome(name: string): { home: string; kit: string } {
 function steps(o: { verdict?: string; verifiedRun?: string; gpu?: string; run?: string } = {}): DeploySteps {
   return {
     pull: async () => ok({}),
-    check: async () => ok({ run_id: o.run ?? RUN, fits: { gpu: o.gpu ?? "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false }),
+    check: async () => ok({ run_id: o.run ?? RUN, order: { engine: "vllm", engine_version: "0.11.0", gpu_count: 1 }, fits: { gpu: o.gpu ?? "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false }),
     warm: async () => ok({}),
     verifyLast: async () => ok({ run_id: o.verifiedRun ?? RUN, program: { verdict: o.verdict ?? "verified" } }),
     verifyStart: async () => ok({}),
@@ -53,13 +55,17 @@ function steps(o: { verdict?: string; verifiedRun?: string; gpu?: string; run?: 
 }
 
 function system(over: Partial<StartSystem> & { free?: boolean } = {}) {
-  const calls: { spawn: { argv: string[]; cwd: string; log: string }[]; stopped: number[]; written: Record<string, string>; removed: string[] } = { spawn: [], stopped: [], written: {}, removed: [] };
+  const calls: { spawn: { argv: string[]; cwd: string; log: string }[]; stopped: number[]; written: Record<string, string>; removed: string[]; reserved: string[] } = { spawn: [], stopped: [], written: {}, removed: [], reserved: [] };
   const files: Record<string, string> = {};
+  const disk = (path: string): string | null => { try { return readFileSync(path, "utf8"); } catch { return null; } };
   const base: StartSystem = {
     platform: "linux",
     isRoot: () => false,
     portFree: async () => over.free ?? true,
-    readText: (path) => files[path] ?? (() => { try { return require("node:fs").readFileSync(path, "utf8") as string; } catch { return null; } })(),
+    readText: (path) => files[path] ?? disk(path),
+    // A record on disk is read first (a test that writes one), then the one this stand-in keeps.
+    readRecord: (path) => { const t = disk(path) ?? files[path] ?? null; return t === null ? null : { text: t }; },
+    reserve: (path, text) => { if (files[path] !== undefined || existsSync(path)) return false; calls.reserved.push(path); files[path] = text; return true; },
     serveEnv: async () => ({ MODEL: "/models/m" }),
     spawnDetached: (argv, o) => { calls.spawn.push({ argv, cwd: o.cwd, log: o.log }); return 4242; },
     proc: () => ({ start: "123456", session: 4242, cmdline: "sh serve.sh --host 127.0.0.1 --port 8001" }),
@@ -76,6 +82,54 @@ const refused = async (p: Promise<unknown>): Promise<CliError> => {
   expect(e).toBeInstanceOf(CliError);
   return e as CliError;
 };
+
+describe("after the start, while the kit deploy started still runs", () => {
+  const order = { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 1, engine: "vllm", engine_version: "0.11.0" };
+  const on = (machineGpus: number): DeploySteps => ({
+    ...steps(),
+    check: async () => ok({ run_id: RUN, order, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false, machine_gpus: machineGpus }),
+    verifyLast: async () => ok({ run_id: RUN, program: { verdict: "verified" }, posted: true, verdict: "verified" }),
+  });
+
+  test("deploy says the kit runs, on its port, with its stop line and a Roll back that stops it first: never a second start", async () => {
+    const dir = kit("runs-switch");
+    const s = system();
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, on(1), s.sys);
+    const stop = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --stop`;
+    const r = await deploy({ id: RUN, dir, io: shell }, on(1), s.sys);
+    expect(r.data).toMatchObject({ state: "ready", started: { pid: 4242, port: 8001 }, port: 8001, switch: true, health_url: "http://127.0.0.1:8001/health", rollback_line: `${stop} && rightnow kit rollback /k --run` });
+    expect((r.data as { lines: unknown }).lines).toEqual([
+      { name: "move_traffic", line: null, theirs: true },
+      { name: "stop_kit", line: stop, theirs: false },
+      { name: "roll_back", line: `${stop} && rightnow kit rollback /k --run`, theirs: false },
+    ]);
+    expect(r.text).toContain("The kit deploy started runs on this machine, on port 8001 (pid 4242).");
+    expect(r.text).toContain("stops the kit, then starts stock vllm 0.11.0 in this terminal");
+    expect(r.text).not.toMatch(/--start|Stop serving|Start beside/);
+    expect(s.calls.spawn).toHaveLength(1);
+  });
+
+  test("beside their own server, on the port it was moved to: the way back is their server, so Roll back only stops the kit", async () => {
+    const dir = kit("runs-beside");
+    const s = system();
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true, port: 8005 }, on(8), s.sys);
+    const stop = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --stop`;
+    const r = await deploy({ id: RUN, dir, io: shell }, on(8), s.sys);
+    expect(r.data).toMatchObject({ state: "ready", started: { pid: 4242, port: 8005 }, port: 8005, kit_port: 8001, switch: false, health_url: "http://127.0.0.1:8005/health", rollback_line: stop });
+    expect(r.text).toContain("point your traffic back to your own server first");
+  });
+
+  test("once it ended, or when its pid is another process's, the lines are the first start's again", async () => {
+    const dir = kit("runs-ended");
+    const s = system();
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, on(1), s.sys);
+    for (const proc of [() => null, () => ({ start: "999", session: 4242, cmdline: "other" })] as StartSystem["proc"][]) {
+      const r = await deploy({ id: RUN, dir, io: shell }, on(1), { ...s.sys, proc });
+      expect((r.data as { started?: unknown }).started).toBeUndefined();
+      expect((r.data as { lines: { name: string }[] }).lines.map((l) => l.name)).toEqual(["stop_serving", "start_kit", "move_traffic", "roll_back"]);
+    }
+  });
+});
 
 describe("deploy --start --yes", () => {
   test("from the person's shell, a verified kit starts from an argv array on 127.0.0.1, its log in the kit folder, and the pid is recorded", async () => {
@@ -105,7 +159,8 @@ describe("deploy --start --yes", () => {
     const stop = `rightnow deploy ${RUN} --dir ${shellQuote(home)} --stop`;
     expect((r.data as { stop_line: string }).stop_line).toBe(stop);
     expect(r.text).toContain(`To stop only this kit: ${stop}`);
-    expect(r.next).toEqual([{ argv: ["rightnow", "deploy", RUN, "--dir", home, "--stop", "--json"], tool: "rightnow_deploy", arguments: { id: RUN, dir: home, stop: true } }]);
+    // The stop line is said, never a next step: once traffic is on the kit, stopping it stops the person's serving.
+    expect(r.next).toBeUndefined();
     const stopped = await deploy({ id: RUN, dir: home, io: shell, stop: true }, st, s.sys);
     expect((stopped.data as { state: string }).state).toBe("stopped");
     expect(s.calls.stopped).toEqual([4242]);
@@ -199,6 +254,22 @@ describe("deploy --start --yes", () => {
       const e = await refused(deploy({ id: RUN, dir, io: shell, ...o }, steps(), system().sys));
       expect(e.exit, JSON.stringify(o)).toBe("usage");
     }
+    // --start alone names this call's line with both. The agent reads that only the person's yes types them; the person
+    // reads it plainly.
+    const s = system();
+    const e = await refused(deploy({ id: RUN, dir, model: "/models/m", gpu: "b200", port: 8123, io: shell, start: true }, steps(), s.sys));
+    const line = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --model /models/m --gpu b200 --start --yes --port 8123`;
+    expect([e.code, e.message]).toEqual(["usage", "--start needs --yes with it."]);
+    // The kit may start beside their server or in its place (a kit that needs every GPU here): the hint says neither.
+    expect(e.hint).toBe(`Type both only after the person said yes to starting the kit: ${line}`);
+    const lines: string[] = [];
+    emitError({ out: () => {}, err: (x) => lines.push(x), json: false }, "deploy", e);
+    expect(lines.join(" ").replace(/\s+/g, " ")).toContain(`Type both once you are sure: ${line}`);
+    expect(lines.join(" ")).not.toContain("the person");
+    const body = JSON.stringify(errorBody("deploy", e));
+    expect(body).toContain("after the person said yes");
+    expect(body).not.toContain("once you are sure");
+    expect(s.calls.spawn).toEqual([]);
   });
 
   test("root: nothing starts, and the line is given. Not Linux: kit_os before any step, and nothing starts", async () => {
@@ -255,6 +326,8 @@ describe("deploy --start --yes", () => {
     expect(e.code).toBe("start_failed");
     expect(e.exit).toBe("machine");
     expect(s.calls.written).toEqual({});
+    // The record reserved before the spawn goes with it.
+    expect(s.files[join(dir, deployRecord(RUN))]).toBeUndefined();
   });
 });
 
@@ -341,4 +414,619 @@ test("the MCP deploy tool has no start, yes, stop or port argument at all", () =
   const tool = tools.find((t) => t.name === "rightnow_deploy");
   expect(tool).toBeDefined();
   for (const k of ["start", "yes", "stop", "port"]) expect(Object.keys(tool!.inputSchema.properties)).not.toContain(k);
+});
+
+describe("deploy --start reads the kit's own health address and the kept verify of this model (U10, U2, U4)", () => {
+  const withServe = (serve: Record<string, unknown>): DeploySteps => ({ ...steps(), line: async (name) => ok(name === "serve" ? serve : { line: "rightnow kit rollback /k --run" }) });
+
+  test("the kit's own health path, on the port it starts on; a kit that names none says readiness is not known here", async () => {
+    const r = await deploy({ id: RUN, dir: kit("u10-path"), io: shell, start: true, yes: true, port: 9100 }, withServe({ line: "x", port: 8001, health_url: "http://127.0.0.1:8001/v1/ready", health_path: "/v1/ready" }), system().sys);
+    expect(r.data).toMatchObject({ state: "started", port: 9100, health_url: "http://127.0.0.1:9100/v1/ready", process: "started", healthy: null });
+    expect(r.text).toContain("It serves once http://127.0.0.1:9100/v1/ready answers");
+    const none = await deploy({ id: RUN, dir: kit("u10-none"), io: shell, start: true, yes: true }, withServe({ line: "x", port: 8001, health_url: null, health_path: null }), system().sys);
+    expect(none.data).toMatchObject({ state: "started", health_url: null, process: "started", healthy: null });
+    expect(none.text).toContain("This kit names no health address, so when it serves is not known here.");
+    expect(none.text).not.toContain("/health");
+  });
+
+  test("checked again right before: no kept verify of this model folder (other weights), or RightNow's verdict that differs, refuses", async () => {
+    const cases: Partial<DeploySteps>[] = [
+      { verifyLast: async () => { throw new CliError("verify_not_run", "other model", "not_found"); } },
+      { verifyLast: async () => ok({ run_id: RUN, program: { verdict: "verified" }, posted: true, verdict: "below_our_measure" }) },
+      { verifyLast: async () => ok({ run_id: RUN, program: { verdict: "verified" }, priced: { loads: [8], missing: [8] } }) },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const s = system();
+      let n = 0;
+      const st = steps();
+      const live: DeploySteps = { ...st, check: async (...a) => { n++; return st.check(...a); }, verifyLast: async (...a) => (n > 1 ? c.verifyLast!(...a) : st.verifyLast(...a)) };
+      const e = await refused(deploy({ id: RUN, dir: kit(`u2-recheck-${i}`), io: shell, start: true, yes: true }, live, s.sys));
+      expect(e.code, String(i)).toBe("start_refused");
+      expect(s.calls.spawn).toEqual([]);
+    }
+  });
+});
+
+describe("from verified to serving: root inside a container, the health address, the stop, the port, sending", () => {
+  const start = (sys: StartSystem, dir = kit(`c-${Math.random().toString(36).slice(2, 8)}`)) =>
+    deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), sys);
+
+  test("root on a host starts nothing; root inside a container starts, says so, and only on folders that are root's alone", async () => {
+    const host = system({ isRoot: () => true, inContainer: () => false });
+    expect((await refused(start(host.sys))).code).toBe("start_refused");
+    expect(host.calls.spawn).toHaveLength(0);
+    const open = system({ isRoot: () => true, inContainer: () => true, unsafeAbove: () => "/srv" });
+    const e = await refused(start(open.sys));
+    expect([e.code, e.message]).toEqual(["kit_folder_unsafe", "/srv is not root's alone, so deploy starts nothing as root."]);
+    expect(open.calls.spawn).toHaveLength(0);
+    const ok2 = system({ isRoot: () => true, inContainer: () => true, unsafeAbove: () => null, answers: async () => true, sleep: async () => {} });
+    const r = await start(ok2.sys);
+    expect((r.data as { root_in_container: boolean; healthy: boolean }).root_in_container).toBe(true);
+    expect(r.text!.split("\n")[0]).toBe("Running as root inside a container.");
+  });
+
+  test("the container is read from the machine's own facts: a marker file, the first process's cgroup, or an overlay root", () => {
+    const none = () => "";
+    expect(containerFacts(none, (p) => p === "/.dockerenv")).toBe(true);
+    expect(containerFacts(none, (p) => p === "/run/.containerenv")).toBe(true);
+    expect(containerFacts((p) => (p === "/proc/1/cgroup" ? "0::/kubepods/besteffort/pod1\n" : ""), () => false)).toBe(true);
+    expect(containerFacts((p) => (p === "/proc/self/mountinfo" ? "512 1 0:44 / / rw,relatime - overlay overlay rw\n" : ""), () => false)).toBe(true);
+    expect(containerFacts((p) => (p === "/proc/self/mountinfo" ? "25 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw\n" : ""), () => false)).toBe(false);
+    expect(containerFacts(none, () => false)).toBe(false);
+  });
+
+  test("once the engine answers, deploy says whether the kit is on, from its loader's own lines, never only that it answers", async () => {
+    // `log`: what this start's engine writes to its log (null: it writes none).
+    const said = async (log: string | null) => {
+      const dir = kit(`on-${Math.random().toString(36).slice(2, 8)}`);
+      const s = system({ answers: async () => true, sleep: async () => {}, spawnDetached: (_argv, o) => { if (log !== null) appendFileSync(o.log, log); return 4242; } });
+      const r = await start(s.sys, dir);
+      return { text: r.text ?? "", data: r.data as Record<string, unknown> };
+    };
+    const on = await said("INFO starting\nkitops loader ON | waiting for the model\n(Worker pid=7) kitops attn ON | 2 layers\n");
+    expect(on.text).toContain("The kit is on. Move your traffic to port 8001 when you are ready.");
+    expect(on.data).toMatchObject({ healthy: true, kit_on: true });
+    // Said before upgrade day: the one engine build it runs on, and what an upgrade of it does.
+    expect(on.text).toContain("It runs only on vllm 0.11.0: if vllm is upgraded on this machine the kit turns off and stock serves, at stock's speed, until vllm 0.11.0 is back.");
+    expect(on.data.engine_build).toBe("vllm 0.11.0");
+    // A loader's OFF line: stock serves, and the person is told it, with the reason in the CLI's own closed words.
+    const off = await said("kitops loader ON | waiting\nkitops loader OFF | this GPU is NVIDIA H100, the kit was made for B200\n");
+    expect(off.text).toContain("The kit is OFF on this machine, so stock is serving: the GPU.");
+    expect(off.text).toContain("Moving your traffic now gives you stock's speed, not the kit's");
+    expect(off.text).not.toContain("H100");
+    expect(off.data).toMatchObject({ kit_on: false, kit_off_why: "the GPU" });
+    // The loader's own ON line alone proves nothing, and no log at all says nothing: neither reads as on.
+    for (const log of ["kitops loader ON | waiting for the model\n", null]) {
+      const unread = await said(log);
+      expect(unread.text, String(log)).toContain("Whether the kit is on could not be read from its log yet");
+      expect(unread.text, String(log)).not.toContain("The kit is on");
+      expect(unread.data.kit_on, String(log)).toBeNull();
+    }
+  });
+
+  test("the log is appended over every start: only what this start wrote says whether the kit is on", async () => {
+    // An earlier start's lines stay in the log; this start's engine writes `now` after them.
+    const again = async (before: string, now: string) => {
+      const dir = kit(`again-${Math.random().toString(36).slice(2, 8)}`);
+      writeFileSync(join(dir, SERVE_LOG), before);
+      const s = system({ answers: async () => true, sleep: async () => {}, spawnDetached: (_argv, o) => { appendFileSync(o.log, now); return 4242; } });
+      const r = await start(s.sys, dir);
+      return { text: r.text ?? "", on: (r.data as Record<string, unknown>).kit_on };
+    };
+    // An old ON, then a new engine that says nothing yet: never on.
+    const silent = await again("kitops loader ON | waiting\nkitops attn ON | 2 layers\n", "INFO loading weights\n");
+    expect(silent.on).toBeNull();
+    expect(silent.text).not.toContain("The kit is on");
+    // An old OFF, then the new engine's ON: on, the old OFF read no more.
+    const back = await again("kitops loader OFF | this GPU is NVIDIA H100\n", "kitops loader ON | waiting\nkitops attn ON | 2 layers\n");
+    expect(back.on).toBe(true);
+    expect(back.text).toContain("The kit is on.");
+    expect(back.text).not.toContain("OFF");
+  });
+
+  test("started is said only once the health address answers; an engine that ends first is start_failed and leaves no record", async () => {
+    let asks = 0;
+    const later = system({ answers: async () => ++asks >= 3, sleep: async () => {} });
+    const r = await start(later.sys);
+    expect((r.data as { healthy: boolean }).healthy).toBe(true);
+    expect(r.text).toStartWith("✓ Started the kit's engine beside your server");
+    let alive = true;
+    const dies = system({ answers: async () => { alive = false; return false; }, sleep: async () => {}, proc: () => (alive ? { start: "123456", session: 4242, cmdline: "sh serve.sh" } : null) });
+    const e = await refused(start(dies.sys));
+    expect([e.code, e.message]).toEqual(["start_failed", "The kit's engine started, then ended before it answered."]);
+    expect(dies.calls.removed.some((p) => p.endsWith(deployRecord(RUN)))).toBe(true);
+    // What the engine started may outlive it: its process group is stopped too.
+    expect(dies.calls.stopped).toEqual([4242]);
+    // The pid taken by a new process (another start time): that process is not ours, and nothing is stopped.
+    let ours = true;
+    const reused = system({ answers: async () => { ours = false; return false; }, sleep: async () => {}, proc: () => (ours ? { start: "123456", session: 4242, cmdline: "sh serve.sh" } : { start: "999999", session: 4242, cmdline: "other" }) });
+    const r2 = await refused(start(reused.sys));
+    expect(r2.code).toBe("start_failed");
+    expect(reused.calls.stopped).toEqual([]);
+  });
+
+  test("a start's cleanup removes only its own record: one another start wrote there since stays", async () => {
+    const dir = kit("t6-own");
+    let alive = true;
+    const theirs = JSON.stringify({ pid: 5151, start: "777", boot_id: "boot-1", session: 5151, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN });
+    const s = system({
+      answers: async () => {
+        // Another start takes the record while this one waits, then this one's engine ends.
+        s.files[join(dir, deployRecord(RUN))] = theirs;
+        alive = false;
+        return false;
+      },
+      sleep: async () => {},
+      proc: (pid) => (pid === 4242 && alive ? { start: "123456", session: 4242, cmdline: "sh serve.sh" } : null),
+    });
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys));
+    expect(e.code).toBe("start_failed");
+    expect(s.files[join(dir, deployRecord(RUN))]).toBe(theirs);
+    expect(s.calls.removed).toEqual([]);
+  });
+
+  test("a second start of a kit that still runs is told so before the GPU guard reads its GPUs as busy", async () => {
+    const dir = kit("t6-gpu");
+    const first = system();
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), first.sys);
+    const busy = system({ guardGpus: () => { throw new CliError("gpu_busy", "A GPU on this machine is in use.", "machine", "x"); } });
+    Object.assign(busy.files, first.files);
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), busy.sys));
+    expect(e.code).toBe("already_started");
+    expect(busy.calls.spawn).toEqual([]);
+  });
+
+  test("a GPU in use stops the start before anything is spawned", async () => {
+    const busy = system({ guardGpus: () => { throw new CliError("gpu_busy", "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", "machine", "x"); } });
+    expect((await refused(start(busy.sys))).code).toBe("gpu_busy");
+    expect(busy.calls.spawn).toHaveLength(0);
+  });
+
+  test("the only GPU here serves: needs_free_gpu, the person's step to stop what serves, the same start line, and nothing is spawned or recorded", async () => {
+    const dir = kit("only-gpu");
+    const needs: number[] = [];
+    // gpu_busy as the guard throws it on a machine whose one GPU serves (kit/local.ts gpuGuard): none free of the one needed.
+    // The guard reads the GPUs before it answers, so it may answer later: its refusal is caught all the same.
+    const busy = system({ guardGpus: async (need) => {
+      needs.push(need);
+      throw new CliError("gpu_busy", "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", "machine",
+        "The kit needs 1 free GPU and 0 are free. Run it when enough are free, or ask the person.", { data: { free_gpus: [], busy_gpus: [0], needs: need } });
+    } });
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), busy.sys));
+    const line = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --model /models/m --start --yes`;
+    expect(needs).toEqual([1]);
+    expect([e.code, e.exit, e.message]).toEqual(["needs_free_gpu", "machine", "The kit needs 1 free GPU here, and none is free."]);
+    expect(e.data).toEqual({ free_gpus: [], busy_gpus: [0], needs: 1, run: RUN });
+    // The person typed the start in their own terminal: the line to run again is that same start, and no agent gets a step.
+    expect(e.human).toMatchObject({ action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-kit`, wait_command: line });
+    expect(e.human?.say).toBe("The kit needs 1 free GPU here, and none is free. Stop what serves on this machine's GPUs yourself, then run the same deploy line again.");
+    expect(e.next).toBeUndefined();
+    expect(busy.calls.spawn).toEqual([]);
+    expect(busy.calls.reserved).toEqual([]);
+    expect(existsSync(join(dir, deployRecord(RUN)))).toBe(false);
+    // In their terminal: what happened, their step, and the same start line, never a stop of their server.
+    const err: string[] = [];
+    expect(emitError({ out: () => {}, err: (x) => void err.push(x), json: false }, "deploy", e)).toBe(8);
+    // Read as one text: the sentence wraps within 80 columns.
+    const said = err.join("\n").replace(/\s+/g, " ");
+    expect(said).toContain("Stop what serves on this machine's GPUs yourself, then run the same deploy line again.");
+    expect(said).toContain(`Then run: ${line}`);
+    expect(said).not.toMatch(/the person|--stop|kill/);
+  });
+
+  test("a kit that needs every GPU here starts in place of what served there: its start never says beside, and the server stays untouched", async () => {
+    const order = { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 1, engine: "vllm", engine_version: "0.11.0" };
+    const all = (machineGpus: number): DeploySteps => ({ ...steps(), check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false, order, machine_gpus: machineGpus }) });
+    const answers = system({ answers: async () => true, sleep: async () => {} });
+    const r = await deploy({ id: RUN, dir: kit("in-place"), io: shell, start: true, yes: true }, all(1), answers.sys);
+    expect(r.text).toStartWith("✓ Started the kit's engine on 127.0.0.1:8001 (pid 4242), and it answers. Your server was not touched.");
+    expect(r.text).not.toContain("beside");
+    expect(answers.calls.spawn).toHaveLength(1);
+    // More GPUs here than the kit needs: beside, as before.
+    const beside = await deploy({ id: RUN, dir: kit("in-place-8"), io: shell, start: true, yes: true }, all(8), system({ answers: async () => true, sleep: async () => {} }).sys);
+    expect(beside.text).toStartWith("✓ Started the kit's engine beside your server, on 127.0.0.1:8001 (pid 4242), and it answers.");
+  });
+
+  test("--stop says stopped only once the process is gone, and says so when it is still running", async () => {
+    const dir = kit("stopwait");
+    const rec = { pid: 4242, start: "123456", boot_id: "boot-1", session: 4242, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN };
+    writeFileSync(join(dir, deployRecord(RUN)), JSON.stringify(rec));
+    const stuck = system({ sleep: async () => {} });
+    const r = await deploy({ id: RUN, dir, io: shell, stop: true }, steps(), stuck.sys);
+    expect((r.data as { state: string }).state).toBe("stopping");
+    expect(existsSync(join(dir, deployRecord(RUN)))).toBe(true);
+    let gone = false;
+    const ends = system({ sleep: async () => { gone = true; }, stopGroup: () => {}, proc: () => (gone ? null : { start: "123456", session: 4242, cmdline: "sh serve.sh" }) });
+    expect(((await deploy({ id: RUN, dir, io: shell, stop: true }, steps(), ends.sys)).data as { state: string }).state).toBe("stopped");
+  });
+
+  test("ready names the next free port when the kit's own is taken here, and every line names that one port", async () => {
+    const taken = system({ portFree: async (p) => p !== 8001 });
+    const r = await deploy({ id: RUN, dir: kit("portshift"), io: shell }, steps(), taken.sys);
+    const lines = (r.data as { lines: { name: string; line: string | null }[] }).lines;
+    expect(lines[0]!.line).toContain("--port 8002");
+    expect(r.text).toContain("(port 8002: 8001 is taken here)");
+    // The port the person says yes to, the health address and where traffic goes are the port the start line names.
+    // The kit's own port stays apart.
+    expect(r.data).toMatchObject({ port: 8002, kit_port: 8001, health_url: "http://127.0.0.1:8002/health" });
+    expect(r.text).toContain("when http://127.0.0.1:8002/health answers,");
+    expect(r.text).toContain("point your traffic at port 8002");
+    expect(r.text).not.toContain("127.0.0.1:8001");
+    // The kit's own port free: the same port everywhere, as before.
+    const free = await deploy({ id: RUN, dir: kit("portfree"), io: shell }, steps(), system().sys);
+    expect(free.data).toMatchObject({ port: 8001, kit_port: 8001, health_url: "http://127.0.0.1:8001/health" });
+    expect((free.data as { lines: { line: string }[] }).lines[0]!.line).not.toContain("--port");
+  });
+
+  test("a switch keeps the kit's own port: what holds it now is most often the server the person stops first", async () => {
+    const order = { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 2, engine: "vllm", engine_version: "0.11.0" };
+    const all = (machineGpus: number): DeploySteps => ({ ...steps(), check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false, order, machine_gpus: machineGpus }) });
+    const taken = system({ portFree: async (p) => p !== 8001 });
+    const r = await deploy({ id: RUN, dir: kit("switch-port"), io: shell }, all(2), taken.sys);
+    const lines = (r.data as { lines: { name: string; line: string | null }[] }).lines;
+    const start = lines.find((l) => l.name === "start_kit")!.line!;
+    expect(start).toEndWith("--start --yes");
+    expect(r.data).toMatchObject({ state: "ready", switch: true, port: 8001, kit_port: 8001, health_url: "http://127.0.0.1:8001/health" });
+    // Its row says the port must be free too, and the person's clients keep their port.
+    expect(r.text).toContain("runs in your own terminal, once those GPUs are free\n                  and port 8001 is free too");
+    expect(r.text).toContain("point your traffic at port 8001");
+    expect(r.text).not.toContain("8002");
+    // Those rows stay within 80 columns.
+    for (const row of (r.text ?? "").split("\n").filter((l) => /once those GPUs|is free too/.test(l))) expect(row.length).toBeLessThanOrEqual(80);
+    // Its own port free: the row names only the GPUs.
+    const free = await deploy({ id: RUN, dir: kit("switch-port-free"), io: shell }, all(2), system().sys);
+    expect(free.text).toContain("runs in your own terminal, once those GPUs are free");
+    expect(free.text).not.toContain("is free too");
+    // Beside a server on more GPUs: the start moves to the next free port, as before.
+    const beside = await deploy({ id: RUN, dir: kit("switch-port-beside"), io: shell }, all(8), system({ portFree: async (p) => p !== 8001 }).sys);
+    expect(beside.data).toMatchObject({ switch: false, port: 8002, kit_port: 8001 });
+  });
+
+  test("no free port within 100 of the kit's own: no port is proposed, and the start line asks for one", async () => {
+    const full = system({ portFree: async () => false });
+    const r = await deploy({ id: RUN, dir: kit("portfull"), io: shell }, steps(), full.sys);
+    expect(r.data).toMatchObject({ state: "ready", port: null, kit_port: 8001, health_url: null });
+    const lines = (r.data as { lines: { name: string; line: string | null }[] }).lines;
+    expect(lines[0]!.line).toEndWith("--start --yes --port <free port>");
+    expect(r.text).toContain("port 8001 is taken here, and so is every port up to 8101:");
+    expect(r.text).not.toContain("point your traffic at port 8001");
+  });
+
+  test("root on a host: ready gives the kit's walked serve line as start_here, never start_beside, and says what it does not do", async () => {
+    const host = system({ isRoot: () => true, inContainer: () => false });
+    const r = await deploy({ id: RUN, dir: kit("roothost"), io: shell }, steps(), host.sys);
+    const lines = (r.data as { lines: { name: string; line: string | null }[] }).lines;
+    const first = lines[0]!.line!;
+    expect(first).toContain(" kit serve ");
+    expect(first).not.toContain("--start");
+    expect(lines[0]!.name).toBe("start_here");
+    expect(lines.map((l) => l.name)).not.toContain("start_beside");
+    expect(r.text).toContain("check again, no --stop record");
+    // The kit's own port taken there too: the foreground line moves to the free one, and data says the same port.
+    const busy = system({ isRoot: () => true, inContainer: () => false, portFree: async (p) => p !== 8001 });
+    const moved = await deploy({ id: RUN, dir: kit("roothost-busy"), io: shell }, steps(), busy.sys);
+    expect((moved.data as { lines: { line: string }[] }).lines[0]!.line).toEndWith("--run -- --port 8002");
+    expect(moved.data).toMatchObject({ port: 8002, kit_port: 8001, health_url: "http://127.0.0.1:8002/health" });
+  });
+
+  test("readiness counts only while the child deploy started still runs: an answer after it ended is start_failed", async () => {
+    // The child is read once right after the spawn, then it is gone. Something else answers its health address.
+    let reads = 0;
+    const alive = { start: "123456", session: 4242, cmdline: "sh serve.sh" };
+    const s = system({ answers: async () => true, sleep: async () => {}, proc: (p) => (p !== 4242 ? alive : ++reads === 1 ? alive : null) });
+    const dir = kit("ready-dead");
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys));
+    expect([e.code, e.message]).toEqual(["start_failed", "The kit's engine started, then ended before it answered."]);
+    expect(s.files[join(dir, deployRecord(RUN))]).toBeUndefined();
+    // A new process that took its pid (another start time) is no child of this start either.
+    let later = 0;
+    const t = system({ answers: async () => true, sleep: async () => {}, proc: (p) => (p !== 4242 ? alive : ++later === 1 ? alive : { ...alive, start: "999999" }) });
+    expect((await refused(deploy({ id: RUN, dir: kit("ready-reused"), io: shell, start: true, yes: true }, steps(), t.sys))).code).toBe("start_failed");
+  });
+
+  test("--no-send verifies without sending, and its next line carries it", async () => {
+    const sent: boolean[] = [];
+    const s: DeploySteps = { ...steps(), verifyLast: async () => { throw new CliError("verify_not_run", "none", "not_found"); }, verifyStart: async (_d, _m, _io, _a, send) => { sent.push(send !== false); return ok({ state: "running" }); } };
+    const r = await deploy({ id: RUN, dir: kit("nosend"), io: shell, noSend: true }, s, system().sys);
+    expect(sent).toEqual([false]);
+    expect(JSON.stringify(r.next)).toContain("no-send");
+    expect(r.text).not.toContain("sends its numbers to the run when it ends");
+  });
+});
+
+describe("--no-send holds through every line deploy hands on", () => {
+  const io: Io = { out: () => {}, err: () => {}, json: true };
+  /** No step a result hands on may send: no next with post, and no --post in any line. */
+  const sendsNothing = (r: { next?: { argv: string[]; arguments: Record<string, unknown> }[]; hint?: string; data?: unknown }) => {
+    for (const n of r.next ?? []) {
+      expect(n.arguments.post).toBeUndefined();
+      expect(n.argv).not.toContain("--post");
+    }
+    expect(r.hint ?? "").not.toContain("--post");
+    expect(JSON.stringify(r.data ?? {})).not.toContain("--post");
+  };
+
+  test("no model folder found: the line that asks for it keeps --no-send", async () => {
+    const s: DeploySteps = { ...steps(), check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: null, warm: false }) };
+    const r = await deploy({ id: RUN, dir: kit("ns-model"), io, noSend: true }, s, system().sys);
+    expect((r.data as { state: string; input: { line: string } }).input.line).toContain("--no-send");
+    expect(r.text).toContain("--no-send");
+  });
+
+  test("ready with numbers not sent: no next step sends them, and the person reads the line to send them later", async () => {
+    const s: DeploySteps = { ...steps(), verifyLast: async () => ok({ run_id: RUN, program: { verdict: "verified" }, posted: false, verdict: null }) };
+    const dir = kit("ns-ready");
+    const r = await deploy({ id: RUN, dir, io, noSend: true }, s, system().sys);
+    expect(r.data).toMatchObject({ state: "ready", posted: false });
+    expect(r.next).toBeUndefined();
+    sendsNothing(r);
+    expect(r.text).toContain("Nothing was sent.");
+    expect(r.text).not.toContain("Send them:");
+    expect(r.text).toContain(`To send its numbers later: rightnow kit verify ${shellQuote(dir)} --model /models/m --last --post`);
+  });
+
+  test("the recovery lines keep it: another revision, another run's folder, a start with no verify kept", async () => {
+    const revision: DeploySteps = { ...steps(), check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/hf/snapshots/b", model_matches: "false", model: { repo: "org/m", revision: "a".repeat(40) }, warm: false }) };
+    const e1 = await refused(deploy({ id: RUN, dir: kit("ns-rev"), io, noSend: true }, revision, system().sys));
+    expect(e1.code).toBe("model_revision_differs");
+    expect(e1.hint).toContain("--no-send");
+    const other = await refused(deploy({ id: RUN, dir: kit("ns-other"), io, noSend: true }, steps({ run: "run_other99" }), system().sys));
+    expect(other.code).toBe("kit_other_run");
+    expect(other.hint).toContain("--no-send");
+    const none: DeploySteps = { ...steps(), verifyLast: async () => { throw new CliError("verify_not_run", "none", "not_found"); } };
+    const e3 = await refused(deploy({ id: RUN, dir: kit("ns-start"), io: shell, start: true, yes: true, noSend: true }, none, system().sys));
+    expect(e3.code).toBe("start_refused");
+    expect(e3.next?.[0]?.arguments).toMatchObject({ "no-send": true });
+    expect(e3.hint).toContain("--no-send");
+  });
+
+  test("the start line keeps it: run as printed with no verify kept, the line it hands on verifies without sending", async () => {
+    const dir = kit("ns-startline");
+    const r = await deploy({ id: RUN, dir, io, noSend: true }, steps(), system().sys);
+    expect(r.data).toMatchObject({ state: "ready" });
+    const line = (r.data as { lines: { name: string; line: string }[] }).lines[0]!;
+    expect(line.name).toBe("start_beside");
+    expect(line.line).toContain("--no-send");
+    // The printed line, read as the person's shell reads it (single quotes only, as shellQuote writes them).
+    const argv = (line.line.match(/(?:'[^']*'|[^\s'])+/g) ?? []).map((w) => w.replace(/'([^']*)'/g, "$1"));
+    const p = parse(argv.slice(1), new Set(DEPLOY_COMMAND.booleans));
+    expect(p.words).toEqual(["deploy", RUN]);
+    // The kept verify is gone by the time the person types it (the weights changed): the start is refused, and the
+    // verify it names sends nothing.
+    const none: DeploySteps = { ...steps(), verifyLast: async () => { throw new CliError("verify_not_run", "none", "not_found"); } };
+    const e = await refused(deploy({ id: RUN, dir: str(p, "dir"), model: str(p, "model"), io: shell, start: bool(p, "start"), yes: bool(p, "yes"), noSend: bool(p, "no-send") }, none, system().sys));
+    expect(e.code).toBe("start_refused");
+    expect(e.next?.[0]?.arguments).toMatchObject({ "no-send": true });
+    expect(e.hint).toContain("--no-send");
+    sendsNothing(e);
+    // A start typed without --yes is answered with the line that has both, and --no-send with them.
+    const both = await refused(deploy({ id: RUN, dir, io: shell, start: true, noSend: true }, steps(), system().sys));
+    expect(both.hint).toContain("--start --yes");
+    expect(both.hint).toContain("--no-send");
+    // A start that finds no model folder asks for it on the same start line, --no-send kept.
+    const noModel: DeploySteps = { ...steps(), check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: null, warm: false }) };
+    const asked = await deploy({ id: RUN, dir, io: shell, start: true, yes: true, noSend: true }, noModel, system().sys);
+    expect((asked.data as { input: { line: string } }).input.line).toContain("--start --yes");
+    expect((asked.data as { input: { line: string } }).input.line).toContain("--no-send");
+  });
+
+  test("a kept verify that could not compare, on a folder that lacks files: the verify line it names does not send", async () => {
+    const s: DeploySteps = {
+      ...steps(),
+      check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", model: { repo: "org/m", revision: "a".repeat(40) }, model_files: { missing: ["tokenizer.json"], differs: [] }, warm: false }),
+      verifyLast: async () => ok({ run_id: RUN, program: { verdict: "not_comparable" }, posted: false, verdict: null }),
+    };
+    const e = await refused(deploy({ id: RUN, dir: kit("ns-files"), io, noSend: true }, s, system().sys));
+    expect(e.code).toBe("model_files_missing");
+    expect(e.hint).toContain("--detach");
+    sendsNothing(e);
+    // Without --no-send the same line still sends when it ends.
+    const sends = await refused(deploy({ id: RUN, dir: kit("ns-files-send"), io }, s, system().sys));
+    expect(sends.hint).toContain("--post --detach");
+  });
+});
+
+describe("deploy --start starts the engine on the model folder it checked", () => {
+  test("a model folder given relative to the shell reaches the engine and the check before the start as its whole path", async () => {
+    const rel = join("tmp-test-models", "weights-rel");
+    const whole = resolve(rel);
+    const seen: string[] = [];
+    const s = system({ serveEnv: async (_k, model) => { seen.push(`serve ${model}`); return { MODEL: model }; } });
+    const base = steps();
+    const st: DeploySteps = {
+      ...base,
+      check: async (d, m) => { seen.push(`check ${m}`); return base.check(d, m); },
+      verifyLast: async (d, m, io) => { seen.push(`verify ${m}`); return base.verifyLast(d, m, io); },
+    };
+    const r = await deploy({ id: RUN, dir: kit("t7-rel"), model: rel, io: shell, start: true, yes: true }, st, s.sys);
+    expect((r.data as { state: string }).state).toBe("started");
+    expect(seen.filter((x) => x.startsWith("serve "))).toEqual([`serve ${whole}`]);
+    // The check and the kept verify read right before the start name that same whole path.
+    expect(seen.slice(-3)).toEqual([`check ${whole}`, `verify ${whole}`, `serve ${whole}`]);
+  });
+});
+
+describe("the stop record: reserved before the spawn, one live start per record, and no child left without one", () => {
+  const recordOf = (dir: string) => join(dir, deployRecord(RUN));
+
+  test("a record that cannot be written stops the child deploy just started, and nothing keeps running", async () => {
+    const dir = kit("t6-full");
+    const s = system({ writePrivate: () => { throw Object.assign(new Error("no space left"), { code: "ENOSPC", syscall: "write" }); } });
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys));
+    expect([e.code, e.exit, e.data?.reason]).toEqual(["local_write", "machine", "disk_full"]);
+    expect(e.hint).toStartWith("Nothing keeps running.");
+    expect(s.calls.spawn).toHaveLength(1);
+    expect(s.calls.stopped).toEqual([4242]);
+    expect(s.files[recordOf(dir)]).toBeUndefined();
+  });
+
+  test("a boot id that cannot be read stops the child: no engine runs that --stop could not find", async () => {
+    const dir = kit("t6-boot");
+    const s = system({ bootId: () => null });
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys));
+    expect([e.code, e.exit]).toEqual(["start_failed", "machine"]);
+    expect(s.calls.stopped).toEqual([4242]);
+    expect(s.files[recordOf(dir)]).toBeUndefined();
+  });
+
+  test("the record is reserved before the spawn: a reservation another start took first refuses, and nothing spawns", async () => {
+    const dir = kit("t6-order");
+    const order: string[] = [];
+    const s = system({
+      reserve: (path) => { order.push(`reserve ${path === recordOf(dir)}`); return true; },
+      spawnDetached: () => { order.push("spawn"); return 4242; },
+      writePrivate: (path) => { order.push(`write ${path === recordOf(dir)}`); },
+    });
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+    expect(order).toEqual(["reserve true", "spawn", "write true"]);
+    const taken = system({ reserve: () => false });
+    const e = await refused(deploy({ id: RUN, dir: kit("t6-taken"), io: shell, start: true, yes: true }, steps(), taken.sys));
+    expect([e.code, e.exit]).toEqual(["already_started", "refused"]);
+    expect(taken.calls.spawn).toEqual([]);
+  });
+
+  test("a second start while the kit deploy started for this run still runs is refused, and the first record stays", async () => {
+    const dir = kit("t6-twice");
+    const s = system();
+    await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+    const first = s.files[recordOf(dir)];
+    expect(JSON.parse(first!)).toMatchObject({ pid: 4242, run: RUN });
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true, port: 9002 }, steps(), s.sys));
+    expect([e.code, e.exit]).toEqual(["already_started", "refused"]);
+    expect(e.hint).toContain(`rightnow deploy ${RUN} --dir ${shellQuote(dir)} --stop`);
+    expect(e.data).toMatchObject({ run: RUN, pid: 4242, port: 8001 });
+    expect(s.calls.spawn).toHaveLength(1);
+    expect(s.files[recordOf(dir)]).toBe(first);
+    expect(s.calls.stopped).toEqual([]);
+    // A start still under way (its reservation names a CLI process that runs) is refused the same way.
+    const under = system();
+    const busy = kit("t6-under");
+    under.files[recordOf(busy)] = JSON.stringify({ state: "starting", run: RUN, cli_pid: 999, cli_start: "123456", boot_id: "boot-1" });
+    expect((await refused(deploy({ id: RUN, dir: busy, io: shell, start: true, yes: true }, steps(), under.sys))).code).toBe("already_started");
+    expect(under.calls.spawn).toEqual([]);
+  });
+
+  test("a record whose process ended (or another boot's) is cleared, and the start goes on", async () => {
+    for (const [name, rec] of [
+      ["t6-ended", { pid: 777, start: "old", boot_id: "boot-1", session: 777, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN }],
+      ["t6-boot2", { pid: 4242, start: "123456", boot_id: "boot-0", session: 4242, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN }],
+      ["t6-crashed", { state: "starting", run: RUN, cli_pid: 999, cli_start: "gone", boot_id: "boot-1" }],
+    ] as const) {
+      const s = system();
+      const dir = kit(name);
+      s.files[recordOf(dir)] = JSON.stringify(rec);
+      const r = await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys);
+      expect((r.data as { state: string }).state, name).toBe("started");
+      expect(JSON.parse(s.files[recordOf(dir)]!)).toMatchObject({ pid: 4242, start: "123456", boot_id: "boot-1", run: RUN });
+    }
+  });
+
+  test("a record that is not this user's own: --stop stops nothing, and --start starts nothing", async () => {
+    const dir = kit("t6-foreign");
+    const s = system({ readRecord: () => ({ foreign: true }) });
+    writeFileSync(recordOf(dir), JSON.stringify({ pid: 4242, start: "123456", boot_id: "boot-1", session: 4242, cmdline: "x", port: 8001, started_utc: "x", run: RUN }));
+    const e = await refused(deploy({ id: RUN, dir, io: shell, stop: true }, steps(), s.sys));
+    expect([e.code, e.exit]).toEqual(["kit_folder_unsafe", "refused"]);
+    expect(e.hint).toStartWith("Nothing was stopped.");
+    expect(s.calls.stopped).toEqual([]);
+    expect(s.calls.removed).toEqual([]);
+    const f = await refused(deploy({ id: RUN, dir: kit("t6-foreign-start"), io: shell, start: true, yes: true }, steps(), s.sys));
+    expect(f.code).toBe("kit_folder_unsafe");
+    expect(s.calls.spawn).toEqual([]);
+  });
+
+  test("on this machine: the record is made only where none is, private, and read back only as this user's own file", () => {
+    const dir = kit("t6-real");
+    const path = recordOf(dir);
+    expect(REAL_SYSTEM.readRecord(path)).toBeNull();
+    expect(REAL_SYSTEM.reserve(path, "{\"state\":\"starting\"}")).toBe(true);
+    expect(REAL_SYSTEM.reserve(path, "{}")).toBe(false);
+    expect(REAL_SYSTEM.readRecord(path)).toEqual({ text: "{\"state\":\"starting\"}" });
+    REAL_SYSTEM.writePrivate(path, "{\"pid\":1}", "{\"state\":\"starting\"}");
+    expect(REAL_SYSTEM.readRecord(path)).toEqual({ text: "{\"pid\":1}" });
+    // The pid is written only over this start's own reservation: a record that holds anything else, or none, stays.
+    expect(() => REAL_SYSTEM.writePrivate(path, "{\"pid\":2}", "{\"state\":\"starting\"}")).toThrow();
+    expect(REAL_SYSTEM.readRecord(path)).toEqual({ text: "{\"pid\":1}" });
+    const gone = join(dir, ".rightnow-deploy-run_gone01.json");
+    expect(() => REAL_SYSTEM.writePrivate(gone, "{\"pid\":1}", "{\"state\":\"starting\"}")).toThrow();
+    expect(existsSync(gone)).toBe(false);
+    if (process.platform !== "win32") {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      // A link is never read through, and a file other users may write is not this user's alone.
+      const link = join(dir, ".rightnow-deploy-run_link01.json");
+      symlinkSync(path, link);
+      expect(REAL_SYSTEM.readRecord(link)).toEqual({ foreign: true });
+      expect(REAL_SYSTEM.reserve(link, "{}")).toBe(false);
+      chmodSync(path, 0o620);
+      expect(REAL_SYSTEM.readRecord(path)).toEqual({ foreign: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("on this machine: a pipe put where the record goes is read as not this user's own at once, never waited on", () => {
+    const path = recordOf(kit("t6-fifo"));
+    expect(spawnSync("mkfifo", [path]).status).toBe(0);
+    // In a child of its own, so a read that waits on the pipe ends at the timeout instead of holding this file's tests.
+    const src = resolve(import.meta.dir, "../src/kit/deploy-start.ts");
+    const r = spawnSync(process.execPath, ["-e", `const { REAL_SYSTEM } = await import(${JSON.stringify(src)}); console.log(JSON.stringify(REAL_SYSTEM.readRecord(${JSON.stringify(path)})));`], { encoding: "utf8", timeout: 15_000 });
+    expect(r.signal).toBeNull();
+    expect(JSON.parse(r.stdout.trim())).toEqual({ foreign: true });
+  });
+
+  test("the same start typed again while its kit serves on that port is refused as already started, never as a taken port", async () => {
+    const s = system({ free: false });
+    const dir = kit("t6-port");
+    s.files[recordOf(dir)] = JSON.stringify({ pid: 4242, start: "123456", boot_id: "boot-1", session: 4242, cmdline: "sh serve.sh", port: 8001, started_utc: "x", run: RUN });
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys));
+    expect([e.code, e.exit]).toEqual(["already_started", "refused"]);
+    expect(e.hint).toContain(`rightnow deploy ${RUN} --dir ${shellQuote(dir)} --stop`);
+    expect(s.calls.spawn).toEqual([]);
+    // A start under way is refused the same way while the port it takes is not free yet.
+    const under = system({ free: false });
+    const busy = kit("t6-port-under");
+    under.files[recordOf(busy)] = JSON.stringify({ state: "starting", run: RUN, cli_pid: 999, cli_start: "123456", boot_id: "boot-1" });
+    expect((await refused(deploy({ id: RUN, dir: busy, io: shell, start: true, yes: true }, steps(), under.sys))).code).toBe("already_started");
+  });
+
+  test("a kit an older CLI started and recorded for the whole folder still runs: a start for that run on another port is refused", async () => {
+    const live = { pid: 4242, start: "123456", boot_id: "boot-1", session: 4242, cmdline: "sh serve.sh", port: 8001, started_utc: "x" };
+    const s = system();
+    const dir = kit("t6-legacy-start");
+    writeFileSync(join(dir, DEPLOY_RECORD), JSON.stringify({ ...live, run: RUN }));
+    const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true, port: 9002 }, steps(), s.sys));
+    expect([e.code, e.exit]).toEqual(["already_started", "refused"]);
+    expect(e.data).toMatchObject({ run: RUN, pid: 4242, port: 8001 });
+    expect(s.calls.spawn).toEqual([]);
+    // One that names another run, or whose process ended, holds nothing: the start goes on.
+    for (const [name, rec] of [["t6-legacy-other", { ...live, run: "run_other99" }], ["t6-legacy-ended", { ...live, start: "old", run: RUN }]] as const) {
+      const t = system();
+      const d = kit(name);
+      writeFileSync(join(d, DEPLOY_RECORD), JSON.stringify(rec));
+      const r = await deploy({ id: RUN, dir: d, io: shell, start: true, yes: true, port: 9002 }, steps(), t.sys);
+      expect((r.data as { state: string }).state, name).toBe("started");
+    }
+  });
+
+  test("a start whose record another start took before its pid was written stops its own engine, and leaves that record as it is", async () => {
+    const theirs = JSON.stringify({ state: "starting", run: RUN, cli_pid: 999, cli_start: "123456", boot_id: "boot-1", started_utc: "x" });
+    for (const [name, takeOver] of [["t6-took", true], ["t6-cleared", false]] as const) {
+      const dir = kit(name);
+      const path = recordOf(dir);
+      const s = system({
+        readRecord: REAL_SYSTEM.readRecord, reserve: REAL_SYSTEM.reserve, writePrivate: REAL_SYSTEM.writePrivate, remove: REAL_SYSTEM.remove,
+        // Between this start's spawn and its record write, another start clears the record, and takes it or not yet.
+        spawnDetached: (argv, o) => {
+          s.calls.spawn.push({ argv, cwd: o.cwd, log: o.log });
+          rmSync(path);
+          if (takeOver) REAL_SYSTEM.reserve(path, theirs);
+          return 4242;
+        },
+      });
+      const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), s.sys));
+      expect([e.code, e.exit], name).toEqual(["already_started", "refused"]);
+      expect(e.hint, name).toStartWith("Nothing keeps running from this start.");
+      expect(s.calls.stopped, name).toEqual([4242]);
+      if (takeOver) expect(readFileSync(path, "utf8")).toBe(theirs);
+      else expect(existsSync(path), name).toBe(false);
+    }
+  });
 });

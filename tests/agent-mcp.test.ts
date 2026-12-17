@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { COMMANDS, exampleOf, find, type Command } from "../src/commands.ts";
 import { parse, str } from "../src/core/args.ts";
@@ -315,7 +315,10 @@ describe("the MCP server never blocks (item 5)", () => {
     // The server waits for its calls before it ends: the download stopped at the cancel, not at its 60 s idle limit.
     expect(Date.now() - closed).toBeLessThan(5000);
     expect(s.seen.some((x) => x.msg.id === 21)).toBe(false);
-    expect(existsSync(join(kits, `.kit-kit_${stalls}.tar.partial`))).toBe(true);
+    // On Windows it is kept in a private folder of its own, since the kits folder may be one other users read.
+    // Its name is keyed by the archive's signed sha256, so a download of another archive is never resumed.
+    const key = (JSON.parse((api.kits.get(stalls) as { manifest: string }).manifest) as { archive: { sha256: string } }).archive.sha256.slice(0, 16);
+    expect(existsSync(join(kits, ...(process.platform === "win32" ? [`.kit-kit_${stalls}.part`] : []), `.kit-kit_${stalls}.${key}.tar.partial`))).toBe(true);
   }, 30_000);
 
   test("a client that stops reading never ends the server: a call runs on, and the server ends when stdin closes", async () => {
@@ -393,6 +396,64 @@ describe("the MCP server never blocks (item 5)", () => {
     expect(third.isError).toBe(false);
     expect(third.structuredContent.data.detached).toBe(true);
     expect((await ended(idB))?.ok).toBe(true);
+  }, 60_000);
+
+  test("a ping answers while doctor waits on the engine's own command, and doctor still reads that engine", async () => {
+    // A vllm first on PATH that answers after 3 s, as on a GPU box where the engine's import takes seconds.
+    const s = mcpServer(slowEngineFirst("doctor-slow", 3000));
+    try {
+      s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+      expect(await s.reply(1, 10_000)).toBeTruthy();
+      s.send(call(20, "rightnow_doctor", {}));
+      await Bun.sleep(300);
+      const sent = Date.now();
+      s.send({ jsonrpc: "2.0", id: 21, method: "ping" });
+      s.send(call(22, "rightnow_version", {}));
+      const ping = await s.reply(21, 10_000);
+      const version = await s.reply(22, 10_000);
+      const doctor = await s.reply(20, 30_000);
+      expect(ping?.msg.result).toEqual({});
+      expect(ping!.at - sent).toBeLessThan(1000);
+      expect(version!.at - sent).toBeLessThan(1000);
+      expect(ping!.at).toBeLessThan(doctor!.at);
+      expect(doctor?.msg.result.structuredContent.data.engine).toEqual({ name: "vllm", version: "0.11.0" });
+    } finally {
+      expect(await s.close()).toBe(0);
+    }
+  }, 60_000);
+});
+
+/**
+ * PATH with a stand-in vllm first: it notes each start in `ran` (a file in its folder), waits `ms`, then prints its
+ * version, as a GPU box's vllm does after its import. The key keeps the case this OS gives PATH.
+ */
+function slowEngineFirst(name: string, ms: number): Record<string, string> & { ran: string } {
+  const bin = join(dir, name);
+  mkdirSync(bin, { recursive: true });
+  const ran = join(bin, "ran.txt");
+  const script = join(bin, "slow-vllm.ts");
+  writeFileSync(script, `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(ran)}, "ran\\n");\nawait Bun.sleep(${ms});\nprocess.stdout.write("0.11.0\\n");\n`);
+  if (process.platform === "win32") writeFileSync(join(bin, "vllm.cmd"), `@"${process.execPath}" "${script}" %*\r\n`);
+  else {
+    writeFileSync(join(bin, "vllm"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+    chmodSync(join(bin, "vllm"), 0o755);
+  }
+  const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  return Object.assign({ [key]: `${bin}${delimiter}${process.env[key] ?? ""}` }, { ran }) as Record<string, string> & { ran: string };
+}
+
+describe("check --gpu here reads only the GPUs", () => {
+  test("no engine command runs for it: the engine has nothing to say about which GPU this is", async () => {
+    const path = slowEngineFirst("check-here", 0);
+    const { ran, ...extra } = path;
+    const r = await cli({ ...extra, RIGHTNOW_TOKEN: TOKEN }, "check", "Qwen/Qwen3-8B", "--gpu", "here", "--json");
+    // Whatever this machine's GPU (none, or one RightNow may not take), the engine's own command never ran.
+    expect(JSON.parse(r.out.trim()).command).toBe("check");
+    expect(existsSync(ran)).toBe(false);
+    // The stand-in does run when doctor reads the engine: its absence above is the GPU-only read, not a PATH miss.
+    const d = await cli(extra, "doctor", "--json");
+    expect(JSON.parse(d.out.trim()).data.engine).toEqual({ name: "vllm", version: "0.11.0" });
+    expect(existsSync(ran)).toBe(true);
   }, 60_000);
 });
 
@@ -556,6 +617,42 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     expect(tools().rightnow_kit_verify.description).not.toMatch(/[;–—]/);
   });
 
+  test("a tool that may take away what the person has is marked destructive, so the host asks first", () => {
+    const all = toolList() as { name: string; inputSchema: { properties: Record<string, unknown> }; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[];
+    // logout ends this machine's sign-in on RightNow, and login with new ends the one there was.
+    for (const name of ["rightnow_logout", "rightnow_login"]) expect(all.find((t) => t.name === name)?.annotations.destructiveHint, name).toBe(true);
+    // force replaces a file that is already at out: every tool that takes it.
+    const force = all.filter((t) => "force" in t.inputSchema.properties);
+    expect(force.length).toBeGreaterThanOrEqual(4);
+    for (const t of force) expect(t.annotations.destructiveHint, t.name).toBe(true);
+    // A tool that only reads takes nothing away.
+    for (const t of all.filter((x) => x.annotations.readOnlyHint)) expect(t.annotations.destructiveHint, t.name).toBe(false);
+  });
+
+  test("the run, update and order tools speak in argument and tool names, never a shell flag or an exit code", () => {
+    const t = tools();
+    const texts: [string, string][] = [
+      ...["rightnow_run", "rightnow_update", "rightnow_optimize", "rightnow_catalog", "rightnow_withdraw", "rightnow_stop"].map((name) => [name, t[name].description] as [string, string]),
+      ["rightnow_logs tail", t.rightnow_logs.inputSchema.properties.tail.description],
+    ];
+    for (const [name, text] of texts) {
+      expect(text, name).not.toMatch(/(^|\s|\()--[a-z]/);
+      expect(text, name).not.toMatch(/\bexit\b/i);
+      expect(text, name).not.toMatch(/[;–—]/);
+    }
+    // The sign-in an order needs is the login tool's request argument, and the tool to read first is named as a tool.
+    for (const name of ["rightnow_optimize", "rightnow_catalog", "rightnow_withdraw"]) expect(t[name].description, name).toContain("Needs a sign-in made with rightnow_login and request true.");
+    // A stop needs no sign-in: it sends nothing, and the run page is where a run is stopped.
+    expect(t.rightnow_stop.description).not.toContain("Needs a sign-in");
+    expect(t.rightnow_stop.description).toContain("This sends nothing and asks nothing");
+    expect(t.rightnow_catalog.description).toContain("Read it before rightnow_optimize.");
+    // A wait for the end says how it ended in data.outcome, which the until argument names.
+    expect(t.rightnow_run.description).toContain("data.outcome");
+    expect(t.rightnow_run.description).toContain("rightnow_deploy");
+    expect(t.rightnow_update.description).toContain("no-verify");
+    expect(t.rightnow_logs.inputSchema.properties.tail.description).toBe("Show only the last N events, 1 to 1000 (default 100).");
+  });
+
   test("warm, verify and update take allow_unread_gpus, a boolean that becomes --allow-unread-gpus", () => {
     for (const [name, words] of [["rightnow_kit_warm", ["kit", "warm"]], ["rightnow_kit_verify", ["kit", "verify"]], ["rightnow_update", ["update"]]] as const) {
       const t = tools()[name];
@@ -578,8 +675,8 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
       expect(Object.keys(tool.inputSchema.properties)).not.toContain("run");
       expect(() => argvOf(cmd, { dir: "/k", model: "/m", run: true })).toThrow("is not an argument of this tool");
     }
-    // The instructions say to ask the person first.
-    expect(String(INSTRUCTIONS)).toContain("On gpu_unread, ask the person whether an engine serves on the GPUs, and only with their yes call the same tool again with allow_unread_gpus true.");
+    // The instructions ask the person whether the GPUs are idle: only a clear yes passes the flag, and no or unsure stops.
+    expect(String(INSTRUCTIONS)).toContain('On gpu_unread, ask the person: "Are these GPUs idle, with no engine or server running on them?" Only on their clear yes, call the same tool again with allow_unread_gpus true. If they say no or are not sure, stop: nothing was started.');
   });
 
   test("kit pull needs dir over MCP, and says what the folder becomes", async () => {

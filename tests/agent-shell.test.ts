@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { installCommand } from "../src/api/client.ts";
 import { VERSION } from "../src/core/version.ts";
 import { agentShell } from "../src/core/agent.ts";
 
@@ -60,7 +61,7 @@ describe("the CLI in an agent's shell", () => {
   test("the same with --human prints the text a person reads", () => {
     const r = run(["version", "--human"], { AI_AGENT: "claude-code_test_agent" });
     expect(r.code).toBe(0);
-    expect(r.out).toBe(`rightnow ${VERSION}\n`);
+    expect(r.out).toBe(`rightnow ${VERSION}\nTo update: ${installCommand()}\n`);
     expect(() => JSON.parse(r.out)).toThrow();
   });
 
@@ -71,10 +72,10 @@ describe("the CLI in an agent's shell", () => {
     expect(JSON.parse(r.out).error.message).toBe("--human and --json do not go together.");
   });
 
-  test("with neither variable set, version prints the plain text", () => {
+  test("with neither variable set, version prints the plain text: the version, then how to update rightnow itself", () => {
     const r = run(["version"]);
     expect(r.code).toBe(0);
-    expect(r.out).toBe(`rightnow ${VERSION}\n`);
+    expect(r.out).toBe(`rightnow ${VERSION}\nTo update: ${installCommand()}\n`);
     expect(() => JSON.parse(r.out)).toThrow();
   });
 });

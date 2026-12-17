@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { importText, time } from "../src/trace/import.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { CliError } from "../src/core/errors.ts";
+import { Importer, importFile, importText, LineCutter, time } from "../src/trace/import.ts";
 
 const SECRET = "Our secret system prompt for ACME";
 
@@ -95,4 +98,108 @@ describe("trace import", () => {
     expect(time(1764756000123456)).toBe(1764756000123.456);
     expect(time("soon")).toBeNull();
   });
+
+  test("a log read from its file a part at a time gives the same trace as the whole text: CRLF lines, multibyte text and long lines across parts", async () => {
+    const lines: string[] = [];
+    for (let i = 0; i < 4000; i++) {
+      lines.push(JSON.stringify({ time: 1796292000 + i, prompt_tokens: 100 + i, completion_tokens: 10 + (i % 7), session: `sitzung-ü-${i % 13}`, prefix: `präfix ✓ ${i % 5}`, prefix_tokens: 50, messages: [{ content: "é".repeat(i % 97) + SECRET }] }));
+    }
+    lines.push(JSON.stringify({ time: 1796296001, prompt_tokens: 1, completion_tokens: 1, note: "x".repeat(300_000) }));
+    const text = lines.join("\r\n") + "\r\n";
+    const dir = mkdtempSync(join(import.meta.dir, "../tmp-test-import-"));
+    try {
+      writeFileSync(join(dir, "log.jsonl"), text);
+      const whole = importText(text, { format: "jsonl", counts: "engine", engine: "vllm" });
+      const parts = await importFile(join(dir, "log.jsonl"), { format: "jsonl", counts: "engine", engine: "vllm" });
+      expect(parts.skipped).toBe(whole.skipped);
+      expect(parts.trace.rows).toEqual(whole.trace.rows);
+      expect(parts.trace.rows.length).toBe(4001);
+      expect(JSON.stringify(parts.trace)).not.toContain("ACME");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a stop from outside ends the read between parts, and nothing is made", async () => {
+    const dir = mkdtempSync(join(import.meta.dir, "../tmp-test-import-"));
+    try {
+      writeFileSync(join(dir, "log.jsonl"), jsonl);
+      const stop = new AbortController();
+      stop.abort();
+      let e: CliError | undefined;
+      try {
+        await importFile(join(dir, "log.jsonl"), { format: "jsonl", counts: "engine", engine: "vllm" }, stop.signal);
+      } catch (x) {
+        e = x as CliError;
+      }
+      expect(e?.code).toBe("trace_stopped");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the request past 1,000,000 is refused as it is read, before the rest of the log", () => {
+    const im = new Importer({ format: "csv", counts: "engine", engine: "unknown" });
+    im.line("time,input_tokens,output_tokens");
+    for (let i = 0; i < 1_000_000; i++) im.line(`${1796292000 + (i % 60)},1,1`);
+    let e: CliError | undefined;
+    try {
+      im.line("1796292000,1,1");
+    } catch (x) {
+      e = x as CliError;
+    }
+    expect([e?.code, e?.exit]).toEqual(["trace_too_many", "refused"]);
+    expect(e?.message).toBe("The log holds more than 1,000,000 requests, the most one trace takes.");
+    // The key that matched sessions is gone with the refusal, not left in memory until it is collected.
+    expect([...(im as unknown as { salt: Buffer }).salt].every((b) => b === 0)).toBe(true);
+  }, 30000);
+
+  test("lines cut from parts are the lines of the whole text wherever the parts end: \\r\\n split between two parts, and a line past the most left out as it runs", () => {
+    const text = "a\r\nbb\n\r\n" + "x".repeat(12) + "\nccc\r\n" + "y".repeat(10) + "\r\n" + "z".repeat(11) + "\r\n\r\nd\r";
+    // The whole text's lines, each without the \r before its \n (and the text's own last \r), and null past 10.
+    const want = text.split("\n").map((l) => (l.endsWith("\r") ? l.slice(0, -1) : l)).map((l) => (l.length > 10 ? null : l));
+    expect(want.filter((l) => l === null).length).toBe(2);
+    for (let i = 0; i <= text.length; i++) {
+      for (let j = i; j <= text.length; j++) {
+        const got: (string | null)[] = [];
+        const cut = new LineCutter((l) => void got.push(l), 10);
+        for (const part of [text.slice(0, i), text.slice(i, j), text.slice(j)]) cut.push(part);
+        cut.end();
+        expect(got, `parts end at ${i} and ${j}`).toEqual(want);
+      }
+    }
+  });
+
+  test("a log exported whole on one line (about 96 MB) is read in a few seconds: that line is left out, never held whole, and the next line is read", async () => {
+    const dir = mkdtempSync(join(import.meta.dir, "../tmp-test-import-"));
+    try {
+      const whole = "[" + JSON.stringify({ time: 1796292000, input_tokens: 1, output_tokens: 1, note: "n" }).concat(",").repeat(1_450_000) + "{}]";
+      expect(whole.length).toBeGreaterThan(90_000_000);
+      writeFileSync(join(dir, "whole.jsonl"), whole + "\n" + JSON.stringify({ time: 1796292001, input_tokens: 5, output_tokens: 2 }) + "\n");
+      const t0 = Date.now();
+      const r = await importFile(join(dir, "whole.jsonl"), { format: "jsonl", counts: "engine", engine: "vllm" });
+      expect(Date.now() - t0).toBeLessThan(5000);
+      expect([r.trace.rows.length, r.skipped]).toEqual([1, 1]);
+      expect(r.trace.rows[0]!.slice(0, 4)).toEqual([0, 5, 0, 2]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  test("a long line under the most (30 MB of prompt text) is still read whole, across many parts", async () => {
+    const dir = mkdtempSync(join(import.meta.dir, "../tmp-test-import-"));
+    try {
+      const long = JSON.stringify({ time: 1796292000, input_tokens: 7, output_tokens: 3, messages: [{ content: "q".repeat(30_000_000) + SECRET }] });
+      writeFileSync(join(dir, "long.jsonl"), long + "\r\n" + JSON.stringify({ time: 1796292002, input_tokens: 5, output_tokens: 2 }));
+      const t0 = Date.now();
+      const r = await importFile(join(dir, "long.jsonl"), { format: "jsonl", counts: "engine", engine: "vllm" });
+      expect(Date.now() - t0).toBeLessThan(5000);
+      expect([r.trace.rows.length, r.skipped]).toEqual([2, 0]);
+      expect(r.trace.rows.map((row) => row.slice(0, 4))).toEqual([[0, 7, 0, 3], [2000, 5, 0, 2]]);
+      expect(JSON.stringify(r.trace)).not.toContain("ACME");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
 });
+

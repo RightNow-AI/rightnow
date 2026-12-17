@@ -1,5 +1,3 @@
-import { existsSync, writeFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
 import { bool, num, only, req, str, type Parsed } from "../core/args.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { event, fmt, shellQuote, table } from "../core/output.ts";
@@ -8,8 +6,8 @@ import { isModelId } from "../machine/hf.ts";
 import { VERSION } from "../core/version.ts";
 import { nowUtc } from "../trace/trace.ts";
 import { upstreamBase } from "../trace/record.ts";
-import { pathArg } from "../core/files.ts";
-import type { Command } from "../commands.ts";
+import { freshOut, pathArg, writeOutFile } from "../core/files.ts";
+import type { Command, Param } from "../commands.ts";
 
 /**
  * `rightnow bench`: measure the serving speed the person's engine delivers as it runs now (the baseline a run is
@@ -88,6 +86,32 @@ export function endpointWord(raw: string): "loopback" | "private" | "public" {
   return "public";
 }
 
+/**
+ * The engine's key for --api-key-env: the value of the environment variable it names, sent only to the engine at --url
+ * as its bearer and never printed. A RIGHTNOW_ variable holds RightNow's own sign-in, never an engine's key, so it is
+ * refused before anything is read or sent.
+ */
+export function engineKey(p: Parsed): { keyEnv: string | undefined; apiKey: string | undefined } {
+  const keyEnv = str(p, "api-key-env");
+  if (keyEnv === undefined) return { keyEnv, apiKey: undefined };
+  if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(keyEnv)) throw usage("--api-key-env takes the NAME of an environment variable, like ENGINE_API_KEY.");
+  if (keyEnv.startsWith("RIGHTNOW_")) throw usage("--api-key-env names the engine's own key, never a RIGHTNOW_ variable.", "Name the variable that holds the key your engine takes, like ENGINE_API_KEY.");
+  const v = process.env[keyEnv];
+  if (v === undefined || v === "") throw usage(`The environment variable --api-key-env names is not set: ${keyEnv}.`);
+  return { keyEnv, apiKey: v };
+}
+
+/**
+ * --api-key-env as detect and bench take it: a terminal flag only (mcp false). A tool call could otherwise name any
+ * variable of the person's shell and send its value to any address it names.
+ */
+export const API_KEY_ENV_PARAM: Param = {
+  name: "api-key-env",
+  type: "string",
+  mcp: false,
+  description: "The NAME of an environment variable that holds the engine's key, never a RIGHTNOW_ one. Its value is sent as the bearer token to --url only, and is never printed. A terminal flag: no tool call takes it.",
+};
+
 interface LoadResult {
   concurrency: number;
   requests: number;
@@ -134,8 +158,12 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
   const t0 = performance.now();
   let res: Response;
   try {
+    // A redirect is never followed: the key and the request go to the engine at --url and nowhere else, and never to
+    // Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
     res = await fetch(`${o.base}/v1/completions`, {
       method: "POST",
+      redirect: "error",
+      verbose: false,
       headers,
       body: JSON.stringify({
         model: o.model,
@@ -374,18 +402,20 @@ export const BENCH_COMMAND: Command = {
     { name: "output-tokens", type: "number", description: "Output tokens to ask per request, 8 to 8192 (default 256)." },
     { name: "requests", type: "number", description: "Requests per load, 1 to 10000 (default: 4 a unit of concurrency, at least 16)." },
     { name: "seconds", type: "number", description: "A cap per load in seconds, 10 to 3600 (default 120): when it runs out, no new request starts." },
-    { name: "api-key-env", type: "string", description: "The NAME of an environment variable that holds the engine's key. Its value is sent as the bearer token and is never printed." },
+    API_KEY_ENV_PARAM,
     { name: "out", type: "string", description: "Where to write the numbers (rightnow-bench.v1 JSON)." },
     { name: "force", type: "boolean", description: "Replace --out if it exists." },
   ],
   booleans: ["force"],
   readOnly: false,
   changesMachine: false,
+  // It reaches the address its call names, beyond this machine (an MCP host reads it as openWorldHint).
+  sendsOut: true,
   async run(p, io) {
     only(p, ["url", "model", "loads", "input-tokens", "output-tokens", "requests", "seconds", "api-key-env", "out", "force"]);
     const url = req(p, "url", "the engine to measure, e.g. http://127.0.0.1:8000");
     // An address given with its /v1 (as an OpenAI client takes it) is the same engine.
-    const base = upstreamBase(url).replace(/\/v1\/?$/u, "");
+    const base = upstreamBase(url, "--url").replace(/\/v1\/?$/u, "");
     const model = req(p, "model", "the name the engine serves the model under");
     if (model.length > 200 || /[\u0000-\u001f\u007f]/.test(model)) throw usage("--model takes 1 to 200 characters with no control characters.");
     const loads = parseLoads(str(p, "loads") ?? "1,8,32");
@@ -395,23 +425,10 @@ export const BENCH_COMMAND: Command = {
     const requestsN = num(p, "requests", 0, 10_000) ?? 0;
     if (!Number.isInteger(requestsN)) throw usage("--requests must be a whole number.");
     const perLoad = (c: number) => (requestsN > 0 ? requestsN : Math.max(16, 4 * c));
-    const keyEnv = str(p, "api-key-env");
-    let apiKey: string | undefined;
-    if (keyEnv !== undefined) {
-      if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(keyEnv)) throw usage("--api-key-env takes the NAME of an environment variable, like ENGINE_API_KEY.");
-      const v = process.env[keyEnv];
-      if (v === undefined || v === "") throw usage(`The environment variable --api-key-env names is not set: ${keyEnv}.`);
-      apiKey = v;
-    }
+    const { apiKey } = engineKey(p);
     const out = str(p, "out");
-    let where: string | null = null;
-    if (out !== undefined) {
-      const path = pathArg(out);
-      if (existsSync(resolve(path)) && !bool(p, "force")) {
-        throw new CliError("exists", `${basename(path)} already exists.`, "refused", "Pass --force to replace it.");
-      }
-      where = path;
-    }
+    // Checked before the first request: minutes of measuring are never lost to an --out that cannot be written.
+    const where = out === undefined ? null : freshOut(pathArg(out), bool(p, "force"));
     // On a terminal each load shows while it runs (up to --seconds), then its done line is drawn in its place.
     const live = !io.json && colourOn(io.tty?.err === true);
     if (!io.json) io.err(`${marks().going} Measuring ${model} at load${loads.length === 1 ? "" : "s"} ${loads.join(", ")}`);
@@ -450,7 +467,7 @@ export const BENCH_COMMAND: Command = {
       }
       if (io.signal?.aborted) break;
     }
-    if (where !== null) writeFileSync(where, JSON.stringify(data, null, 2), { mode: 0o644 });
+    if (where !== null) writeOutFile(where, JSON.stringify(data, null, 2), { force: bool(p, "force"), keep: { noun: "result" } });
     // One column a load and one row a number, each named in full, so six loads still fit 80 columns. The ms a token,
     // the tok/s per user and the first token ms are each load's median, the p90 row is the first token's.
     const at = (f: (l: LoadResult) => number | null) => data.loads.map(f);

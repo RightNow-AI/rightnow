@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
 import { floorOf, packWheels, platformTag, wheelFor, wheelMetadata } from "../scripts/pypi-pack.ts";
 import { TARGETS } from "../scripts/targets.ts";
+import { DESCRIPTION, KEYWORDS } from "../src/core/packages.ts";
 import { unzip, zip } from "../scripts/zip.ts";
 import { BINARIES, fakeElf, fakeMachO, fakePe, fakeRelease } from "./release-fakes.ts";
 
@@ -103,7 +104,9 @@ describe("one wheel", () => {
     expect(text(1)).toBe(meta);
     for (const line of ["Metadata-Version: 2.4", "Name: rightnow-cli", "Version: 0.1.4", "License-File: THIRD-PARTY-NOTICES.txt",
       "Classifier: License :: Other/Proprietary License", "Project-URL: Source, https://github.com/RightNow-AI/rightnow",
-      "Description-Content-Type: text/markdown"]) expect(meta.split("\n")).toContain(line);
+      "Description-Content-Type: text/markdown", `Summary: ${DESCRIPTION}`, `Keywords: ${KEYWORDS.join(",")}`,
+      "Project-URL: Homepage, https://www.rightnowai.co/docs/optimizations/cli",
+      "Project-URL: Documentation, https://www.rightnowai.co/docs/optimizations/cli"]) expect(meta.split("\n")).toContain(line);
     expect(meta).toContain("uv tool install rightnow-cli");
   });
 });

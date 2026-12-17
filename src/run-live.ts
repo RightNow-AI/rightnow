@@ -1,0 +1,381 @@
+import { rows } from "./core/style.ts";
+import { usd, utcWords } from "./one-job.ts";
+
+/**
+ * A run as its buyer watches it (optimization-run-live.v1, the `live` member of GET /optimizations/{id}/detail): what the
+ * run does now, each try kept or dropped, the best result beside stock and the target, and the money as At most, then
+ * what was charged and what came back. RightNow builds it at the server from closed words and numbers alone, and this
+ * reader keeps only those: a member not named here is dropped, and a word outside its list reads null. The lines say what
+ * the console's run page says, in a terminal: never a step code, a kernel's name or anything of how the run works inside.
+ */
+
+export const RUN_LIVE_SCHEMA = "optimization-run-live.v1";
+export const LIVE_PHASES = ["waiting", "running", "ended"] as const;
+/** The run's stages, in the order a run goes through them: RightNow's own closed words. */
+export const LIVE_STAGES = ["queued", "preparing", "measuring_stock", "kernel_work", "serving_setup", "confirming", "packaging", "done"] as const;
+/** What the run does now, as RightNow names it. A word the run page has no phrase for reads as its stage's phrase. */
+export const LIVE_NOW = ["waiting_for_gpu", "starting", "fetching_model", "preparing", "measuring_stock", "profiling", "writing_kernel", "compiling",
+  "measuring_try", "checking_answers", "repeating_result", "packing_result"] as const;
+export const LIVE_RESULTS = ["gain_confirmed", "no_gain", "ended_ours", "stopped", "cancelled", "could_not_run"] as const;
+/** Why a try was dropped, as a buyer reads it. Any other reason is no reason: the try reads dropped. */
+export const LIVE_TRY_WHY = ["not_faster", "answers_changed"] as const;
+export const LIVE_RETURN_REASONS = ["our_fault", "engine_refused", "unused"] as const;
+export const LIVE_KIT = ["for_sale", "clearing", "ready", "not_for_sale"] as const;
+/** Why a run with no gain shows stock alone: our side cut the work short, or nothing was tested. null: tested, none kept. */
+export const LIVE_NO_GAIN_WHY = ["kernel_work_cut", "nothing_judged", "answers_changed", "identity_unprovable"] as const;
+const OUTPUTS = ["identical", "near_identical"] as const;
+const TARGET_VERDICTS = ["met", "missed", "unknown"] as const;
+
+type LiveStage = (typeof LIVE_STAGES)[number];
+type LiveNow = (typeof LIVE_NOW)[number];
+type LiveResult = (typeof LIVE_RESULTS)[number];
+
+export interface RunLiveTry {
+  n: number;
+  kept: boolean;
+  why: (typeof LIVE_TRY_WHY)[number] | null;
+  /** Of a kept try: how much faster than stock the model was with it and every kept try before it, in percent. */
+  gain_pct: number | null;
+}
+
+/**
+ * Stock at the judged load and beside it the best kept so far, confirmed once the final measurement repeated it: the live
+ * view's `best`, and the run read's `result.best` (the same members, its rates on the gain's own basis).
+ */
+export interface LiveBest {
+  stock_ms_per_token: number;
+  best_ms_per_token: number | null;
+  gain_pct: number | null;
+  at_load: number;
+  outputs: (typeof OUTPUTS)[number] | null;
+  confirmed: boolean;
+}
+
+export interface RunLive {
+  phase: (typeof LIVE_PHASES)[number];
+  stage: LiveStage | null;
+  now: LiveNow | null;
+  /** The run started again because of a fault on RightNow's side, at its cost: the tries are this start's. */
+  started_again: boolean;
+  started_at: string | null;
+  ended_at: string | null;
+  /** The latest the run ends, while it runs. */
+  ends_by: string | null;
+  updated_at: string | null;
+  /** The person's target as the ask named it, in whole tenths of a millisecond. */
+  target: { metric: "ms_per_token"; value_tenths_ms: number; at_load: number } | null;
+  target_verdict: (typeof TARGET_VERDICTS)[number] | null;
+  tries: RunLiveTry[];
+  /**
+   * Stock at the judged load, and beside it the best kept so far: confirmed once the final measurement repeated it. Its
+   * two rates are not said as a pair unless the run read's result.best names them on the gain's basis (runLiveLines).
+   */
+  best: LiveBest | null;
+  /** At most (what is held), then what was charged and what came back, said together once the hold is settled. */
+  money: {
+    at_most_cents: number;
+    held_cents: number;
+    charged_cents: number | null;
+    returned_cents: number | null;
+    return_reason: (typeof LIVE_RETURN_REASONS)[number] | null;
+  } | null;
+  stop: { can: boolean; requested_at: string | null };
+  /** How the run ended, once its money is final. */
+  result: LiveResult | null;
+  no_gain_why: (typeof LIVE_NO_GAIN_WHY)[number] | null;
+  kit: (typeof LIVE_KIT)[number] | null;
+  /** Reserved for the run's second button: read when RightNow sends it, and nothing is printed for it. */
+  add_budget?: { can: boolean };
+}
+
+const MS_MAX = 1e6;
+const LOAD_MAX = 4096;
+const CENTS_MAX = 1e10;
+const TRIES_MAX = 200;
+/** The most tries a person reads one per line: the last ones, with a count of the earlier ones above them. */
+const TRIES_SHOWN = 20;
+const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/;
+
+const obj = (v: unknown): Record<string, unknown> | null => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+const oneOf = <T extends string>(v: unknown, list: readonly T[]): T | null => (typeof v === "string" && (list as readonly string[]).includes(v) ? (v as T) : null);
+const timeOf = (v: unknown): string | null => (typeof v === "string" && TIME.test(v) && !Number.isNaN(Date.parse(v)) ? v : null);
+const intIn = (v: unknown, min: number, max: number): number | null => (typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : null);
+const numIn = (v: unknown, min: number, max: number): number | null => (typeof v === "number" && Number.isFinite(v) && v >= min && v <= max ? v : null);
+const gainOf = (v: unknown): number | null => numIn(v, -100, 100_000);
+
+function readTarget(v: unknown): RunLive["target"] {
+  const t = obj(v);
+  const tenths = intIn(t?.value_tenths_ms, 1, MS_MAX * 10);
+  const load = intIn(t?.at_load, 1, LOAD_MAX);
+  return t?.metric === "ms_per_token" && tenths !== null && load !== null ? { metric: "ms_per_token", value_tenths_ms: tenths, at_load: load } : null;
+}
+
+function readTries(v: unknown): RunLiveTry[] {
+  return (Array.isArray(v) ? v : []).slice(0, TRIES_MAX).flatMap((row) => {
+    const r = obj(row);
+    const n = intIn(r?.n, 1, 1e6);
+    if (r === null || n === null || typeof r.kept !== "boolean") return [];
+    return [{ n, kept: r.kept, why: r.kept ? null : oneOf(r.why, LIVE_TRY_WHY), gain_pct: r.kept ? gainOf(r.gain_pct) : null }];
+  });
+}
+
+/** A best (the live view's, or the run read's result.best), or null when it names no stock and load. */
+export function readBest(v: unknown): LiveBest | null {
+  const b = obj(v);
+  const stock = numIn(b?.stock_ms_per_token, 0, MS_MAX);
+  const load = intIn(b?.at_load, 1, LOAD_MAX);
+  if (b === null || stock === null || load === null) return null;
+  return { stock_ms_per_token: stock, best_ms_per_token: numIn(b.best_ms_per_token, 0, MS_MAX), gain_pct: gainOf(b.gain_pct), at_load: load,
+    outputs: oneOf(b.outputs, OUTPUTS), confirmed: b.confirmed === true };
+}
+
+/**
+ * The money: At most and what is held, then what was charged and what came back. Those two are read only together and
+ * only when they make what was held: figures that do not add up are never shown as settled.
+ */
+function readMoney(v: unknown): RunLive["money"] {
+  const m = obj(v);
+  const atMost = intIn(m?.at_most_cents, 0, CENTS_MAX);
+  const held = intIn(m?.held_cents, 0, CENTS_MAX);
+  if (m === null || atMost === null || held === null) return null;
+  const charged = intIn(m.charged_cents, 0, CENTS_MAX);
+  const returned = intIn(m.returned_cents, 0, CENTS_MAX);
+  const settled = charged !== null && returned !== null && charged + returned === held;
+  return { at_most_cents: atMost, held_cents: held, charged_cents: settled ? charged : null, returned_cents: settled ? returned : null,
+    return_reason: settled ? oneOf(m.return_reason, LIVE_RETURN_REASONS) : null };
+}
+
+/** The run's live view, member by member, or null when it is not optimization-run-live.v1 or names no phase this CLI reads. */
+export function readRunLive(v: unknown): RunLive | null {
+  const o = obj(v);
+  if (o === null || o.schema !== RUN_LIVE_SCHEMA) return null;
+  const phase = oneOf(o.phase, LIVE_PHASES);
+  if (phase === null) return null;
+  const stop = obj(o.stop);
+  const budget = obj(o.add_budget);
+  return {
+    phase,
+    stage: oneOf(o.stage, LIVE_STAGES),
+    now: oneOf(o.now, LIVE_NOW),
+    started_again: o.started_again === true,
+    started_at: timeOf(o.started_at),
+    ended_at: timeOf(o.ended_at),
+    ends_by: timeOf(o.ends_by),
+    updated_at: timeOf(o.updated_at),
+    target: readTarget(o.target),
+    target_verdict: oneOf(o.target_verdict, TARGET_VERDICTS),
+    tries: readTries(o.tries),
+    best: readBest(o.best),
+    money: readMoney(o.money),
+    stop: { can: stop?.can === true, requested_at: timeOf(stop?.requested_at) },
+    result: oneOf(o.result, LIVE_RESULTS),
+    no_gain_why: oneOf(o.no_gain_why, LIVE_NO_GAIN_WHY),
+    kit: oneOf(o.kit, LIVE_KIT),
+    ...(budget !== null && typeof budget.can === "boolean" ? { add_budget: { can: budget.can } } : {}),
+  };
+}
+
+// ---- the lines: the console's run page in a terminal.
+
+/** What the run does now, as the run page says it. A word with no phrase here reads as its stage's phrase. */
+const NOW_WORDS: Readonly<Partial<Record<LiveNow, string>>> = {
+  waiting_for_gpu: "Waiting for a GPU",
+  starting: "Starting",
+  fetching_model: "Fetching the model",
+  preparing: "Preparing",
+  measuring_stock: "Measuring stock",
+  profiling: "Profiling",
+  measuring_try: "Measuring a try",
+  checking_answers: "Checking the answers",
+  repeating_result: "Repeating the result",
+  // Every run ends so, with a gain or without: it never promises a kit.
+  packing_result: "Writing up the result",
+};
+
+/** Each stage's phrase, said while nothing names what the run does now, and on each line of a run's log. */
+const STAGE_WORDS: Readonly<Record<LiveStage, string>> = {
+  queued: "Waiting for a GPU",
+  preparing: "Preparing",
+  measuring_stock: "Measuring stock",
+  kernel_work: "Optimizing",
+  serving_setup: "Optimizing",
+  confirming: "Repeating the result",
+  packaging: "Finishing",
+  done: "Finishing",
+};
+
+/** A stage's phrase, or null for a word that is not one of the run's stages. */
+export function stagePhrase(stage: string): string | null {
+  return Object.hasOwn(STAGE_WORDS, stage) ? STAGE_WORDS[stage as LiveStage] : null;
+}
+
+/** How the run ended, in one or two words. */
+const RESULT_HEAD: Readonly<Record<LiveResult, string>> = {
+  gain_confirmed: "Gain confirmed",
+  no_gain: "No gain found",
+  ended_ours: "Ended",
+  stopped: "Stopped",
+  cancelled: "Cancelled",
+  could_not_run: "Ended",
+};
+
+/** The sentence an end says beside its words (a run with no gain says why: noGainWords). */
+const RESULT_SAY: Readonly<Record<Exclude<LiveResult, "gain_confirmed" | "no_gain">, string>> = {
+  ended_ours: "This run stopped on our side.",
+  stopped: "This run was stopped.",
+  cancelled: "Cancelled before it started.",
+  could_not_run: "We could not run this model.",
+};
+
+const RETURN_WORDS: Readonly<Record<(typeof LIVE_RETURN_REASONS)[number], string>> = { our_fault: "our fault", engine_refused: "we could not run it", unused: "unused" };
+/** The outputs row of a run's result once RightNow says its tested outputs were identical (result.identical_on_tested). */
+export const OUTPUTS_IDENTICAL = "identical outputs on the tested requests";
+/** The outputs row of a run's result graded tiny. */
+export const OUTPUTS_TINY = "a tiny difference on the tested requests";
+/** What identical covers, said under an outputs row that says identical and under no other row. */
+export const IDENTICAL_MEANS = "Identical means each tested answer had the same tokens as stock and ended at the same point.";
+
+/** A block's lines with IDENTICAL_MEANS right under its outputs row, when that row says identical. */
+export function withIdenticalMeans(lines: readonly string[]): string[] {
+  return lines.flatMap((l) => (l.endsWith(`   ${OUTPUTS_IDENTICAL}`) ? [l, `  ${IDENTICAL_MEANS}`] : [l]));
+}
+
+/**
+ * Why a run found no gain, in one sentence: tested and none kept, our side cut it short, nothing was tested, the
+ * optimized version's outputs were not identical to stock's (a tested result: stock alone is its figure, and no speed
+ * is claimed of it), or stock's own outputs changed between repeated checks, so identity could not be verified.
+ */
+export function noGainWords(why: string | null): string {
+  if (why === "kernel_work_cut") return "Our side cut this run short.";
+  if (why === "answers_changed") return "The optimized version did not keep its outputs identical to stock.";
+  if (why === "identity_unprovable") return "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.";
+  if (why === "nothing_judged") return "No optimization was tested in this run.";
+  return "No faster version passed the checks.";
+}
+
+/** What the run does now, as one phrase, while it waits or runs; null once it ended. */
+export function liveNow(live: RunLive): string | null {
+  if (live.phase === "ended") return null;
+  if (live.stop.requested_at !== null) return "Stopping";
+  const now = live.now !== null ? NOW_WORDS[live.now] : undefined;
+  return now ?? (live.stage !== null ? STAGE_WORDS[live.stage] : live.phase === "waiting" ? STAGE_WORDS.queued : "Running");
+}
+
+/** A run that ended before a result by a person's act or a cancel: "cancelled" or "stopped", else null. */
+export function liveEnd(live: RunLive | null): "cancelled" | "stopped" | null {
+  return live?.result === "cancelled" || live?.result === "stopped" ? live.result : null;
+}
+
+const msWords = (ms: number): string => ms.toFixed(2);
+/** A gain as a person reads it beside stock: faster, or slower when the figure is below zero. */
+const gainWords = (pct: number): string => (pct >= 0 ? `${pct.toFixed(2)}% faster than stock` : `${(-pct).toFixed(2)}% slower than stock`);
+/** A difference in ms with at most two decimals and no trailing zero: 0.5, not 0.50. */
+const diffWords = (ms: number): string => String(Math.round(ms * 100) / 100);
+
+/**
+ * One try in the one word the run page says of it. Of a run that ended with no gain, a kept try did not repeat, or was
+ * not kept where the end is about outputs (the final candidate's, or stock's own), never a word the try did not earn.
+ */
+function tryWord(t: RunLiveTry, live: RunLive, review: boolean): string {
+  // A result under review says no gain: a kept try reads kept, with no figure.
+  if (t.kept && review) return "kept";
+  if (t.kept && live.result === "no_gain") return live.no_gain_why === "kernel_work_cut" ? "not confirmed" : live.no_gain_why === "answers_changed" || live.no_gain_why === "identity_unprovable" ? "not kept" : "did not repeat";
+  if (t.kept) return t.gain_pct !== null ? `kept, ${gainWords(t.gain_pct)}` : "kept";
+  return t.why === "not_faster" ? "not faster" : t.why === "answers_changed" ? "answers changed" : "dropped";
+}
+
+/** The tries, as the run page counts them: "3 tries, 1 kept", "shown" when the read holds only part of them. */
+function triesWords(live: RunLive, review: boolean): string {
+  const n = live.tries.length;
+  const partial = n >= TRIES_MAX || live.tries.some((t, i) => t.n !== i + 1);
+  const kept = live.tries.filter((t) => tryWord(t, live, review).startsWith("kept")).length;
+  return `${n} ${n === 1 ? "try" : "tries"}${partial ? " shown" : ""}, ${kept} kept`;
+}
+
+/**
+ * The target and how the best stands against it, as RightNow judged it: met, how many ms from it, or missed. How far
+ * from it is said only from `rated`, a best whose rates are on the gain's own basis (result.best): never worked out from
+ * rates RightNow did not put on that basis, and only when that best was measured at the target's own load: a best at 32
+ * set beside a target at 8 is two different measures, so the verdict stands as RightNow gave it, with no distance. A
+ * result under review says the target alone.
+ */
+function targetRow(live: RunLive, rated: LiveBest | null, review: boolean): string | null {
+  const t = live.target;
+  if (t === null) return null;
+  const ms = t.value_tenths_ms / 10;
+  const said = `${ms} ms a token at ${t.at_load}`;
+  if (review) return said;
+  const best = rated !== null && rated.at_load === t.at_load ? (rated.best_ms_per_token ?? null) : null;
+  if (live.target_verdict === "met") return `${said}, met`;
+  if (live.target_verdict === "missed") return best !== null && best > ms ? `${said}, ${diffWords(best - ms)} ms from target` : `${said}, missed`;
+  return said;
+}
+
+/**
+ * Stock and the best at the judged load, as rows. A pair of rates comes only from a best whose rates RightNow puts on the
+ * gain's own basis (`rated`: the run read's result.best). Any other best says its gain as RightNow gives it, beside its
+ * load, with no rate, or stock alone while nothing beats it: a rate pair from another basis can disagree with the gain.
+ */
+export function bestRows(b: LiveBest | null, rated: boolean, ended: boolean): [string, string | null][] {
+  if (b === null) return [];
+  const at = ` ms a token at ${b.at_load}`;
+  const stock: [string, string] = ["stock", `${msWords(b.stock_ms_per_token)}${at}`];
+  const key = b.confirmed ? "yours" : "yours so far";
+  const unconfirmed = ended && !b.confirmed ? ", not confirmed" : "";
+  const gain = b.gain_pct !== null ? gainWords(b.gain_pct) : null;
+  const gainAt = gain !== null ? `${gain} at ${b.at_load}${unconfirmed}` : null;
+  if (rated) return [stock, [key, b.best_ms_per_token !== null ? `${msWords(b.best_ms_per_token)}${at}${gain !== null ? `, ${gain}` : ""}${unconfirmed}` : gainAt]];
+  if (gainAt !== null) return [[key, gainAt]];
+  return b.best_ms_per_token === null ? [stock] : [];
+}
+
+/** What the run read adds to its live view's lines. */
+export interface LiveSay {
+  /** The run read's result.best: its two rates on the gain's own basis, the one source of a pair of rates. */
+  best?: LiveBest | null;
+  /** The outputs row, as the run read's result says it (remote.ts outputsWords): this view's own outputs word is never said. */
+  outputs?: string | null;
+  /** The run's result is under review: no gain, no outputs and no end of its own is said. */
+  review?: boolean;
+}
+
+/**
+ * The run as a person reads it in a terminal: aligned rows (what it does now or how it ended, when the view was written
+ * while the run goes on, the time it ends by, stock and the best so far at the judged load, the outputs the run read
+ * names, the target, then the money), the sentences the run page says, and the tries, one a line, the last TRIES_SHOWN
+ * of them.
+ */
+export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
+  const ended = live.phase === "ended";
+  const review = said.review === true;
+  const rated = said.best ?? null;
+  const m = live.money;
+  const settled = m !== null && m.charged_cents !== null && m.returned_cents !== null;
+  const pairs: [string, string | null][] = [
+    review ? ["result", null] : ended ? ["result", live.result !== null ? RESULT_HEAD[live.result] : "Settling"] : ["now", liveNow(live)],
+    // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
+    // does not read it again) never passes for what the run does later.
+    ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],
+    ["ends by", !ended && !review && live.ends_by !== null ? utcWords(live.ends_by) : null],
+    ...(review ? [] : bestRows(rated ?? live.best, rated !== null, ended)),
+    ["outputs", review ? null : said.outputs ?? null],
+    ["target", targetRow(live, rated, review)],
+    ["at most", m !== null && !settled ? usd(m.at_most_cents) : null],
+    ["charged", settled ? usd(m.charged_cents!) : null],
+    ["returned", settled ? `${usd(m.returned_cents!)}${m.return_reason !== null ? ` (${RETURN_WORDS[m.return_reason]})` : ""}` : null],
+  ];
+  const say: string[] = [
+    ...(!ended && live.started_again ? ["Started again on our side. The lost time is not charged."] : []),
+    ...(ended && live.result === null ? ["This run ended. Its money is settling."] : []),
+    ...(review ? [] : live.result === "no_gain" ? [noGainWords(live.no_gain_why)] : live.result !== null && live.result !== "gain_confirmed" ? [RESULT_SAY[live.result]] : []),
+    ...(ended && settled && m.held_cents > 0 && m.returned_cents === m.held_cents ? ["The whole amount is back on your balance."] : []),
+  ];
+  const shown = live.tries.slice(-TRIES_SHOWN);
+  const earlier = live.tries.length - shown.length;
+  const tries = live.tries.length === 0 ? [] : [
+    `  ${triesWords(live, review)}`,
+    ...(earlier > 0 ? [`    Earlier ${earlier === 1 ? "try" : "tries"} (${earlier})`] : []),
+    ...rows(shown.map((t) => [`try ${t.n}`, tryWord(t, live, review)] as const), "    "),
+  ];
+  return withIdenticalMeans([...rows(pairs), ...say.map((s) => `  ${s}`), ...tries]);
+}

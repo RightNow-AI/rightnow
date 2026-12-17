@@ -1,6 +1,6 @@
 import { USER_AGENT } from "../api/client.ts";
 import { freshen, type Session } from "../auth/session.ts";
-import { CliError } from "../core/errors.ts";
+import { CliError, reportedHint } from "../core/errors.ts";
 import { ID } from "./manifest.ts";
 
 /**
@@ -16,6 +16,18 @@ export const PULL_REPORTS = ["kit_signature_bad", "kit_key_unknown", "kit_manife
 /** Every word a report may carry: the pull refusals, and a verify program that crashed under --post. */
 export const REPORT_CODES = [...PULL_REPORTS, "kit_verify_failed"] as const;
 export type ReportCode = (typeof REPORT_CODES)[number];
+
+/**
+ * The CLI's own codes for a refused kit, each with the closed word its report carries. An archive whose sha256 matched
+ * but whose files differ from the signed list (kit_content_invalid) is told as kit_archive_invalid, the word RightNow reads.
+ */
+const REPORTED_AS: Readonly<Record<string, (typeof PULL_REPORTS)[number]>> = {
+  kit_signature_bad: "kit_signature_bad",
+  kit_key_unknown: "kit_key_unknown",
+  kit_manifest_invalid: "kit_manifest_invalid",
+  kit_archive_invalid: "kit_archive_invalid",
+  kit_content_invalid: "kit_archive_invalid",
+};
 
 /** The most a report holds back the CLI's own refusal, over both its tries. */
 export const REPORT_BOUND_MS = 3_000;
@@ -69,6 +81,8 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
         body: JSON.stringify({ code }),
         redirect: "error",
         signal: ctl.signal,
+        // The bearer never reaches Bun's request log (as every request rightnow sends: api/client.ts).
+        verbose: false,
       });
       await res.body?.cancel().catch(() => {});
       if (res.status >= 200 && res.status < 300) return "taken";
@@ -98,9 +112,10 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
  * refuses a file), since the kit RightNow delivered was not at fault.
  */
 export async function reportPullRefusal(e: unknown, session: Session, runId: string): Promise<unknown> {
-  if (!(e instanceof CliError) || !(PULL_REPORTS as readonly string[]).includes(e.code) || e.data?.local_write === true) return e;
-  const reported = await sendReport(session, runId, e.code as ReportCode);
-  return new CliError(e.code, e.message, e.exit, e.hint, { next: e.next, human: e.human, data: { ...e.data, reported } });
+  if (!(e instanceof CliError) || !Object.hasOwn(REPORTED_AS, e.code) || e.data?.local_write === true) return e;
+  const reported = await sendReport(session, runId, REPORTED_AS[e.code]!);
+  // The hint says rightnow told RightNow only when RightNow took the report: never a report that did not go.
+  return new CliError(e.code, e.message, e.exit, reported ? reportedHint(e.hint) : e.hint, { next: e.next, human: e.human, data: { ...e.data, reported } });
 }
 
 /**

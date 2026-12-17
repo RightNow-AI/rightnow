@@ -22,7 +22,7 @@
  */
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DESCRIPTION, NPM_PACKAGE, NPM_PLAIN_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DESCRIPTION, DOCS_URL, KEYWORDS, NPM_PACKAGE, NPM_PLAIN_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { packageReadme } from "./package-readme.ts";
 import { checkRelease, pinnedKey } from "./release-check.ts";
@@ -31,9 +31,9 @@ import { tgz } from "./tgz.ts";
 
 const SCOPE = "@rightnowai";
 if (NPM_PACKAGE !== `${SCOPE}/cli`) throw new Error(`npm-pack writes ${SCOPE}/cli, and src/core/packages.ts names ${NPM_PACKAGE}`);
-/** Where npm links each package: the public source, which is also its home page. */
+/** Where npm links each package: the public source as its repository, and the CLI's docs on RightNow's site as its home page. */
 const REPOSITORY = { type: "git", url: `git+${SOURCE_URL}.git` };
-const HOMEPAGE = `${SOURCE_URL}#readme`;
+const HOMEPAGE = DOCS_URL;
 const root = join(import.meta.dir, "..");
 
 const OS: Record<string, string> = { linux: "linux", darwin: "darwin", windows: "win32" };
@@ -59,6 +59,7 @@ export function mainManifest(version: string = VERSION): Record<string, unknown>
     name: `${SCOPE}/cli`,
     version,
     description: DESCRIPTION,
+    keywords: [...KEYWORDS],
     license: "UNLICENSED",
     homepage: HOMEPAGE,
     repository: REPOSITORY,
@@ -79,6 +80,7 @@ export function plainManifest(version: string = VERSION): Record<string, unknown
     name: NPM_PLAIN_PACKAGE,
     version,
     description: `${DESCRIPTION} The same command as ${SCOPE}/cli.`,
+    keywords: [...KEYWORDS],
     license: "UNLICENSED",
     homepage: HOMEPAGE,
     repository: REPOSITORY,

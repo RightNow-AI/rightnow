@@ -5,6 +5,7 @@ import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { BENCH_COMMAND, endpointWord, percentile, RANDOM_WORDS } from "../src/bench/bench.ts";
 import { shellQuote, type AgentEvent, type Io } from "../src/core/output.ts";
+import { callTool } from "../src/mcp.ts";
 import { marks } from "../src/core/style.ts";
 
 /**
@@ -233,6 +234,26 @@ describe("rightnow bench", () => {
     }
   });
 
+  test("a bad --url is named --url, the flag bench takes", async () => {
+    for (const url of ["notaurl", "ftp://127.0.0.1:8000", "http://user:pw@127.0.0.1:8000", "http://127.0.0.1:8000/?x=1"]) {
+      const e = await catchBench(["bench", "--url", url, "--model", "m"]);
+      expect(e.message, url).toStartWith("--url ");
+      expect(e.message).not.toContain("--upstream");
+    }
+  });
+
+  test("an --out in a folder that is not there is refused before the first request, never after the measure", async () => {
+    const where = mkdtempSync(join(import.meta.dir, "../tmp-test-bench-"));
+    try {
+      const up = tracked(fakeEngine());
+      const e = await catchBench(["bench", "--url", `http://127.0.0.1:${up.serve.port}`, "--model", "m", "--loads", "1", "--input-tokens", "16", "--output-tokens", "8", "--out", join(where, "missing", "b.json")]);
+      expect([e.code, e.exit, e.data]).toEqual(["out_unusable", "usage", { reason: "no_folder" }]);
+      expect(up.seen()).toBeNull();
+    } finally {
+      rmSync(where, { recursive: true, force: true });
+    }
+  });
+
   test("bad values are refused before anything runs", async () => {
     const bad: [string, string][] = [
       ["--loads", "0,8"],
@@ -251,6 +272,47 @@ describe("rightnow bench", () => {
     expect(missing.code).toBe("usage");
     expect(missing.message).toContain("RNBENCH_NOPE");
   });
+
+  test("--api-key-env never names a RIGHTNOW_ variable: refused before any request, and over MCP it is no argument", async () => {
+    const up = tracked(fakeEngine());
+    const was = process.env.RIGHTNOW_TOKEN;
+    process.env.RIGHTNOW_TOKEN = "rn_FAKE_bench_value_not_a_real_token";
+    try {
+      const e = await catchBench(["bench", "--url", `http://127.0.0.1:${up.serve.port}`, "--model", "m", "--api-key-env", "RIGHTNOW_TOKEN"]);
+      expect(e.code).toBe("usage");
+      expect(JSON.stringify({ m: e.message, h: e.hint })).not.toContain("rn_FAKE_bench_value_not_a_real_token");
+      expect(up.seen()).toBe(null);
+      const r = (await callTool(BENCH_COMMAND, { url: `http://127.0.0.1:${up.serve.port}`, model: "m", "api-key-env": "RIGHTNOW_TOKEN" })) as { isError: boolean };
+      expect(r.isError).toBe(true);
+      expect(up.seen()).toBe(null);
+    } finally {
+      if (was === undefined) delete process.env.RIGHTNOW_TOKEN;
+      else process.env.RIGHTNOW_TOKEN = was;
+    }
+  });
+
+  test("a redirect from the engine is never followed: the address it names gets no request, and the key stays with the engine", async () => {
+    const other = tracked(fakeEngine());
+    let hits = 0;
+    const hop = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        hits++;
+        return new Response(null, { status: 307, headers: { location: `http://127.0.0.1:${other.serve.port}/v1/completions` } });
+      },
+    });
+    servers.push(hop);
+    process.env.RNBENCH_TEST_KEY = SECRET;
+    try {
+      const e = await catchBench(["bench", "--url", `http://127.0.0.1:${hop.port}`, "--model", "m", "--loads", "1", "--requests", "1", "--input-tokens", "16", "--output-tokens", "8", "--seconds", "10", "--api-key-env", "RNBENCH_TEST_KEY"]);
+      expect(e.code).toBe("bench_failed");
+      expect(hits).toBeGreaterThan(0);
+      expect(other.seen()).toBe(null);
+    } finally {
+      delete process.env.RNBENCH_TEST_KEY;
+    }
+  }, 40000);
 });
 
 /** A sample IPv4 address from its four numbers (the public export holds no address written out). */

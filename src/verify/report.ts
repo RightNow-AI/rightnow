@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { CliError, forRun, tellPerson } from "../core/errors.ts";
+import { CliError, forRun, writeLast } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
 import { clean } from "../auth/session.ts";
 import { maskSecrets, type LocalKit } from "../kit/local.ts";
@@ -93,7 +93,8 @@ const MAX_OUT = 16 * 1024 * 1024;
 
 function bad(field: string): CliError {
   // The field is ours (a name from this file), never a value the program wrote.
-  return new CliError("verify_output_invalid", `The kit's verify program wrote a result this CLI cannot read (${field}).`, "machine", `Nothing was sent. The result is kept on this machine (rightnow-verify-out.v1 or uk-verify-out.v1, in rightnow/verify/<kit id> in your cache folder, or in the kit folder for a kit made before 2026-12-04). ${tellPerson()}`);
+  return new CliError("verify_output_invalid", `The kit's verify program wrote a result this CLI cannot read (${field}).`, "machine",
+    writeLast("Nothing was sent. The result is kept on this machine, in rightnow/verify/<kit id> in your cache folder. Update rightnow with its installer, then read it again with rightnow kit verify <kit folder> --last."));
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -190,7 +191,7 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
       // not there: the next place
     }
   }
-  if (!st) throw new CliError("verify_output_missing", "The kit's verify program finished without writing its result.", "machine", `Nothing was sent. ${tellPerson()}`);
+  if (!st) throw new CliError("verify_output_missing", "The kit's verify program finished without writing its result.", "machine", writeLast("Nothing was sent. Run the same verify again, on a GPU that is not serving. Stock keeps serving."));
   if (!st.isFile() || st.isSymbolicLink()) throw bad("not a file");
   if (folder === work) {
     // In a 0700 folder of this user's, only its owner matters: verify.py may write it under umask 002.

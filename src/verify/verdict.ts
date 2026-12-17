@@ -41,7 +41,7 @@ export interface Judged {
 }
 
 export const WORDS: Record<string, string> = {
-  verified: "Verified on your GPUs: the answers and the speed match what we measured.",
+  verified: "Verified on your GPUs: the answers are as sold, and every load reached at least half of the measured gain in a short check.",
   below_speed: "Below what we measured on the same GPU and engine build. We will reproduce it and fix it.",
   answers_changed: "With the kit the answers were not at the grade it was sold at. We will reproduce it and fix it.",
   ops_unused: "The engine with the kit did not use the kit's ops. We will reproduce it and fix it.",
@@ -58,7 +58,18 @@ export const WORDS: Record<string, string> = {
   driver_cache_differs: "The engine without the kit and with it did not start from the same driver cache, so their speeds are not compared and this is shown as reported.",
 };
 
-const out = (verdict: Verdict, reason: Reason, load: number | null = null): Judged => ({ verdict, reason, words: WORDS[reason === "verified" ? "verified" : reason]!, load });
+/** The share of our measured gain a load must reach, in words: "half" at the usual 0.5, else a whole percent. */
+export function shareWords(share: number): string {
+  return share === 0.5 ? "half" : `${Math.round(share * 100)}%`;
+}
+
+/** Verified words name the kit's own bar, so they stay true whatever share a kit carries. */
+export function verifiedWords(share: number): string {
+  return `Verified on your GPUs: the answers are as sold, and every load reached at least ${shareWords(share)} of the measured gain in a short check.`;
+}
+
+const out = (verdict: Verdict, reason: Reason, load: number | null = null, share = 0.5): Judged =>
+  ({ verdict, reason, words: reason === "verified" ? verifiedWords(share) : WORDS[reason]!, load });
 
 export function judge(d: Delivered, v: VerifyBody): Judged {
   if (v.kit.sha256 !== d.kit_sha256 || v.kit.kit_manifest_sha256 !== d.kit_manifest_sha256) return out("not_comparable", "other_kit");
@@ -85,5 +96,5 @@ export function judge(d: Delivered, v: VerifyBody): Judged {
     if (want === undefined) continue; // a load we did not measure is shown, never judged
     if (l.gain === null || (want > 0 && l.gain - 1 < d.share * (want - 1))) return out("below_our_measure", "below_speed", l.in_flight);
   }
-  return out("verified", "verified");
+  return out("verified", "verified", null, d.share);
 }

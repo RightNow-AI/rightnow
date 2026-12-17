@@ -2,6 +2,7 @@ import { statfsSync } from "node:fs";
 import { homedir } from "node:os";
 import { fmt } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
+import { VERSION } from "../core/version.ts";
 import { freeBytes, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
 import type { Check, Report } from "./doctor.ts";
 
@@ -207,6 +208,12 @@ function checkNote(c: Check, r: Report): string {
       return c.state === "false" ? `a kit needs ${DISK_RULE_GB} GB` : c.state === "unknown" ? "not read" : "";
     case "user":
       return c.value === "root" ? "the kit runs as root too" : "";
+    case "agent_skill":
+      return c.state === "false" ? `this is ${VERSION}, run rightnow setup agent` : "";
+    case "bun_env": {
+      const them = String(c.value).includes(" ") ? "them" : "it";
+      return `Bun reads ${them} first, unset ${them}`;
+    }
     default:
       return "";
   }

@@ -1,10 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Report } from "../src/machine/doctor.ts";
+import { bunEnvSet, cliChecks } from "../src/machine/cli-checks.ts";
+import { gradeOf, type Check, type Report } from "../src/machine/doctor.ts";
 import { hfLocal, hfRoots, isModelId } from "../src/machine/hf.ts";
 import { DISK_RULE_GB, doctorText, FIXES, readyFor, readyText, type Fix } from "../src/machine/ready.ts";
+import { commandLine, lineShell } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
+import { VERSION } from "../src/core/version.ts";
+import { skillBody } from "../src/setup/agent.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 /**
@@ -368,4 +372,97 @@ describe("free disk as doctor --for reads it", () => {
     expect(apart.disk).toMatchObject({ cache_free_gb: 50, home_free_gb: 2861.9, ok: true });
     expect(readyText(apart).split("\n")[2]).toBe("  disk      cache 50 GB free, home folder 2,861 GB free (50 GB needed)");
   });
+});
+
+// doctor's rows on rightnow itself, beside the machine's: the skill a coding agent reads, and the variables Bun reads
+// before rightnow starts. Each only when it has something to say, each a warn at most: neither stops a kit.
+describe("doctor's rows on rightnow itself", () => {
+  const graded = (c: Omit<Check, "result">): Check => ({ ...c, result: gradeOf(c, true, 0) });
+  const none = () => null;
+
+  test("a skill an older rightnow wrote warns and names setup agent; this version's passes; none, or the person's own, has no row", () => {
+    const [old] = cliChecks({}, "linux", () => ({ from: "2.4.0" }));
+    expect(old).toMatchObject({ id: "agent_skill", state: "false", value: "2.4.0" });
+    expect(old!.why).toBe(`The RightNow skill in Claude Code's folder was written by rightnow 2.4.0, and this is ${VERSION}: it may not name what this version does. To bring it up to date, in your own terminal: rightnow setup agent.`);
+    expect(graded(old!).result).toBe("warn");
+    const [current] = cliChecks({}, "linux", () => ({ from: VERSION }));
+    expect(graded(current!)).toMatchObject({ id: "agent_skill", state: "true", value: VERSION, result: "pass" });
+    expect(cliChecks({}, "linux", none)).toEqual([]);
+    expect(cliChecks({}, "linux", () => ({ from: null }))).toEqual([]);
+  });
+
+  test("a Bun variable that holds a value warns by its name, never its value, and an empty one is not named", () => {
+    const secret = "--preload ./absent-preload.ts";
+    const [one] = cliChecks({ BUN_OPTIONS: secret }, "linux", none);
+    expect(graded(one!)).toMatchObject({ id: "bun_env", state: "false", value: "BUN_OPTIONS", result: "warn" });
+    expect(one!.why).toBe("rightnow is built with Bun, which reads BUN_OPTIONS before rightnow starts. A preload BUN_OPTIONS names runs inside rightnow, and one that is not there stops every command. Unset it where you run rightnow.");
+    const [both] = cliChecks({ BUN_OPTIONS: secret, BUN_BE_BUN: "1" }, "linux", none);
+    expect(both).toMatchObject({ id: "bun_env", value: "BUN_OPTIONS BUN_BE_BUN" });
+    expect(both!.why).toContain("BUN_BE_BUN starts the rightnow binary as Bun itself. Unset them where you run rightnow.");
+    expect(JSON.stringify([one, both])).not.toContain("absent-preload");
+    // An empty BUN_OPTIONS does nothing, and Bun reads these BUN_BE_BUN values as off.
+    for (const off of ["", "0", "false", "FALSE", "no", "Off"]) expect(cliChecks({ BUN_OPTIONS: "", BUN_BE_BUN: off }, "linux", none), off).toEqual([]);
+    expect(bunEnvSet({ BUN_BE_BUN: "true" }, "linux")).toEqual(["BUN_BE_BUN"]);
+    // Windows reads a variable's name in any case, as Bun does there; elsewhere only the name as it is.
+    expect(bunEnvSet({ bun_options: "--smol" }, "win32")).toEqual(["BUN_OPTIONS"]);
+    expect(bunEnvSet({ bun_options: "--smol" }, "linux")).toEqual([]);
+  });
+
+  test("as a person reads them: the version or the names, and a short note, within 80 columns", () => {
+    const m = marks();
+    const checks = [
+      graded({ id: "os", state: "true", value: "linux", why: "Linux." }),
+      graded({ id: "user", state: "true", value: "not root", why: "Not root." }),
+      ...cliChecks({ BUN_OPTIONS: "--smol", BUN_BE_BUN: "1" }, "linux", () => ({ from: "2.4.0" })).map(graded),
+    ];
+    const lines = doctorText({ os: "linux", gpu: null, engine: null, checks, gpus: null, free_gpus: null }).split("\n");
+    // Both names are wider than the value column: the note goes on the line below, under the value.
+    expect(lines.slice(3, 6)).toEqual([
+      `  ${m.wait} agent_skill   2.4.0     this is ${VERSION}, run rightnow setup agent`,
+      `  ${m.wait} bun_env       BUN_OPTIONS BUN_BE_BUN`,
+      "                  Bun reads them first, unset them",
+    ]);
+    expect(lines.at(-1)).toBe("2 pass, 2 warn, 0 fail");
+    for (const l of lines) expect(l.length).toBeLessThanOrEqual(80);
+  });
+
+  test("through the binary: BUN_OPTIONS set where it runs, and the skill an older rightnow wrote, each read as a warn", async () => {
+    const claude = join(dir, "claude-config");
+    mkdirSync(join(claude, "skills", "rightnow"), { recursive: true });
+    writeFileSync(join(claude, "skills", "rightnow", "SKILL.md"), skillBody("2.4.0"));
+    // --smol changes nothing a test reads: the dev runtime here reads it too.
+    const r = await cli(["doctor", "--json"], { BUN_OPTIONS: "--smol", CLAUDE_CONFIG_DIR: claude });
+    expect(r.code).toBe(0);
+    const rows = r.doc.data.checks as Check[];
+    expect(rows.find((c) => c.id === "agent_skill")).toMatchObject({ state: "false", value: "2.4.0", result: "warn" });
+    expect(rows.find((c) => c.id === "bun_env")).toMatchObject({ state: "false", value: "BUN_OPTIONS", result: "warn" });
+    expect(r.out).not.toContain("--smol");
+    // Without either, neither row is there.
+    const clean = await cli(["doctor", "--json"], { BUN_OPTIONS: "", CLAUDE_CONFIG_DIR: join(dir, "claude-none") });
+    expect((clean.doc.data.checks as Check[]).filter((c) => c.id === "agent_skill" || c.id === "bun_env")).toEqual([]);
+  }, 60_000);
+
+  // The installers put the binary in a folder that may not be on PATH. The reason names setup agent by the line a
+  // finished sign-in prints: this binary's full path, in the form this machine's shell runs. This bun, under rightnow's
+  // name, stands in for the installed binary.
+  test("an installed binary names setup agent in the reason by its own path, so it runs where its folder is not on PATH", async () => {
+    const bin = join(dir, "installed", process.platform === "win32" ? "rightnow.exe" : "rightnow");
+    mkdirSync(join(dir, "installed"), { recursive: true });
+    try {
+      linkSync(process.execPath, bin);
+    } catch {
+      copyFileSync(process.execPath, bin);
+    }
+    const claude = join(dir, "claude-installed");
+    mkdirSync(join(claude, "skills", "rightnow"), { recursive: true });
+    writeFileSync(join(claude, "skills", "rightnow", "SKILL.md"), skillBody("2.4.0"));
+    const env = { ...process.env, RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "", BUN_OPTIONS: "", CLAUDE_CONFIG_DIR: claude };
+    const p = Bun.spawn([bin, MAIN, "doctor", "--json"], { cwd: dir, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const out = await new Response(p.stdout).text();
+    expect(await p.exited).toBe(0);
+    const row = (JSON.parse(out.trim()).data.checks as Check[]).find((c) => c.id === "agent_skill");
+    const line = commandLine([bin, "setup", "agent"], lineShell(process.platform, env));
+    expect(line).not.toBe("rightnow setup agent");
+    expect(row?.why).toEndWith(`To bring it up to date, in your own terminal: ${line}.`);
+  }, 60_000);
 });

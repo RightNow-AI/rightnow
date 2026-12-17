@@ -34,9 +34,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.10 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.18 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.10" or "v2.6.10".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.18" or "v2.6.18".
 #                                          Default: the newest release. A
 #                                          release older than MIN_RELEASE is
 #                                          refused unless RIGHTNOW_ALLOW_OLD=1.
@@ -110,7 +110,7 @@ DOWNLOAD_BASE_DEFAULT="https://releases.rightnowai.co/rightnow-cli"
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. A pinned --version is the
 # caller's own choice and is not held to it.
-MIN_RELEASE="2.6.10"
+MIN_RELEASE="2.6.18"
 BINARY_NAME="rightnow"
 NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 
@@ -210,7 +210,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.10" or "v2.6.10". Default: newest.
+  --version VALUE       Release to install, "2.6.18" or "v2.6.18". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, for example linux-x64. Default: detected.
@@ -245,7 +245,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.10."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.18."
 		version_req="$2"
 		shift
 		;;
@@ -984,7 +984,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.10" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.18" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -998,11 +998,11 @@ else
 		release_tag="$(resolve_latest_tag || true)"
 		if [ -z "$release_tag" ]; then
 			die "could not work out the newest release." \
-				"Check the network, or pin one: --version 2.6.10"
+				"Check the network, or pin one: --version 2.6.18"
 		fi
 		if version_below "${release_tag#v}" "$MIN_RELEASE"; then
 			die "the newest release is named as ${release_tag#v}, older than ${MIN_RELEASE}, the oldest this installer takes." \
-				"Nothing has been installed. Try again later, or report it to security@rightnowai.co."
+				"Nothing has been installed. Run this again in a few minutes, or pin a release with --version."
 		fi
 	fi
 	# No leading "v": the directory under the download base is the version.
@@ -1176,7 +1176,12 @@ chmod 755 "$staged_path" || die "could not make ${artifact} executable."
 # stdin comes from /dev/null on purpose. Under `curl | sh` the shell is
 # reading this script from stdin, so a child that read stdin would eat the
 # rest of the installer.
-if ! installed_version="$("$staged_path" --version 2>&1 </dev/null)"; then
+#
+# It runs without BUN_OPTIONS and BUN_BE_BUN, in its own subshell: the binary
+# carries the Bun runtime, which reads them before rightnow starts, and no
+# build flag turns them off. A stray preload in BUN_OPTIONS would stop it, and
+# BUN_BE_BUN would make it answer as Bun. The report below names them.
+if ! installed_version="$(unset BUN_OPTIONS BUN_BE_BUN; "$staged_path" --version 2>&1 </dev/null)"; then
 	case "$installed_version" in
 	*GLIBC_*|*GLIBCXX_*|*built\ for\ macOS*|*requires\ macOS*|*Symbol\ not\ found*|*Error\ relocating*)
 		boot_hint="This system is too old or lacks required runtime libraries. GNU Linux needs glibc 2.25 or newer; macOS needs 13.0 or newer. On Alpine, install libstdc++."
@@ -1333,12 +1338,83 @@ case ":${PATH:-}:" in
 	;;
 esac
 
+# Bun reads these before rightnow starts, and this shell still has them: the
+# check above ran without them, the lines below would not. Named, never their
+# value.
+bun_set=""
+if [ -n "${BUN_OPTIONS:-}" ]; then bun_set="BUN_OPTIONS"; fi
+# Bun reads an empty BUN_BE_BUN, 0, false, no and off (in any case) as off.
+case "$(printf '%s' "${BUN_BE_BUN:-}" | tr 'A-Z' 'a-z')" in
+"" | 0 | false | no | off) ;;
+*) bun_set="${bun_set:+${bun_set} }BUN_BE_BUN" ;;
+esac
+if [ -n "$bun_set" ]; then
+	case "$bun_set" in
+	*" "*) bun_is="BUN_OPTIONS and BUN_BE_BUN are" bun_it="them" ;;
+	*) bun_is="${bun_set} is" bun_it="it" ;;
+	esac
+	bun_unset="unset ${bun_set}"
+	if [ "$shell_name" = fish ]; then bun_unset="set -e ${bun_set}"; fi
+	say ""
+	say "${bun_is} set in this shell. rightnow is built with Bun, which reads ${bun_it}"
+	say "before rightnow starts, so the lines below may not run here. Unset ${bun_it} first:"
+	say ""
+	say "  ${bun_unset}"
+fi
+
 say ""
-say "Next, check this machine, then sign in:"
+say "Next, check this machine:"
 say ""
 say "  '${quoted_destination}' doctor"
+say ""
+# Two sign-ins, by role: the machine that asks for runs signs in with
+# --request (its owner authorizes it once), and a machine that only pulls and
+# verifies kits signs in with plain login.
+say "Then sign in to ask for runs from this machine:"
+say ""
+say "  '${quoted_destination}' login --request"
+say ""
+say "Or, on a machine that only pulls and verifies kits:"
+say ""
 say "  '${quoted_destination}' login"
 say ""
+# Claude Code reads the skill setup agent writes, in CLAUDE_CONFIG_DIR when it
+# is a full path, else in ~/.claude. With none there, or one an older rightnow
+# wrote (its stamp line names the version), the line that writes it comes next.
+# A link or a file of the person's own is left to setup agent, which keeps it.
+claude_dir="${HOME:-}/.claude"
+case "${CLAUDE_CONFIG_DIR:-}" in
+/* | [A-Za-z]:[\\/]*) claude_dir="$CLAUDE_CONFIG_DIR" ;;
+esac
+skill_dir="${claude_dir}/skills/rightnow"
+skill_file="${skill_dir}/SKILL.md"
+skill_say=""
+if [ -L "$skill_dir" ] || [ -L "$skill_file" ]; then
+	:
+elif [ ! -e "$skill_file" ]; then
+	skill_say="Then, for Claude Code"
+elif [ -f "$skill_file" ]; then
+	skill_from="$(sed -n 's/^<!-- written by rightnow setup agent \([0-9]\{1,6\}\.[0-9]\{1,6\}\.[0-9]\{1,6\}\)[ -].*-->.*$/\1/p' "$skill_file" 2>/dev/null | head -n 1)"
+	this_version="$(printf '%s\n' "$installed_version" | sed -n 's/^rightnow \([0-9]\{1,6\}\.[0-9]\{1,6\}\.[0-9]\{1,6\}\).*$/\1/p' | head -n 1)"
+	if [ -n "$skill_from" ] && [ -n "$this_version" ] && version_below "$skill_from" "$this_version"; then
+		skill_say="The RightNow skill for Claude Code is from rightnow ${skill_from}. To bring it to ${this_version}"
+	fi
+fi
+if [ -n "$skill_say" ]; then
+	if [ -n "$exe_suffix" ]; then
+		# Git Bash's own window gives a Windows program no terminal, and setup
+		# agent writes only from one: the line is PowerShell's.
+		skill_path="$(cygpath -w "$destination" 2>/dev/null || printf '%s' "$destination")"
+		say "${skill_say}, in PowerShell:"
+		say ""
+		say "  & '$(printf '%s' "$skill_path" | sed "s/'/''/g")' setup agent"
+	else
+		say "${skill_say}:"
+		say ""
+		say "  '${quoted_destination}' setup agent"
+	fi
+	say ""
+fi
 # The MCP entry names the binary by its absolute path, as the agent's host reads
 # it: a Windows path on Windows (cygpath -w, else the path as it is), then
 # escaped for JSON.

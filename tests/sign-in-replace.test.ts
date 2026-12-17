@@ -4,7 +4,8 @@ import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { BrowserEnded, startBrowser, type StopSignal, type Stops } from "../src/auth/browser.ts";
-import { poll, start, type Clock } from "../src/auth/login.ts";
+import { poll, start, type Clock, type Polled, type Started } from "../src/auth/login.ts";
+import { signOut } from "../src/auth/session.ts";
 import { store, type BrowserPending, type Credentials, type DevicePending, type Vault } from "../src/auth/store.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
@@ -57,7 +58,8 @@ async function relay(target: string, self: string, req: Request, u: URL, body: s
  * first answer is held until the other terminal polls (10 s at most), so that terminal reads invalid_grant before the
  * sign-in is saved: the closest the race gets.
  */
-function redeemOnce(target: string) {
+/** `lagMs`: how long after the second terminal is refused the first one's answer is let through (a slow save). */
+function redeemOnce(target: string, lagMs = 0) {
   const redeemed = new Set<string>();
   const seen = { refused: 0 };
   let release: () => void = () => {};
@@ -73,7 +75,7 @@ function redeemOnce(target: string) {
       const code = String((JSON.parse(body ?? "{}") as { device_code?: unknown }).device_code);
       if (redeemed.has(code)) {
         seen.refused++;
-        release();
+        setTimeout(() => release(), lagMs);
         return Response.json({ error: "invalid_grant" }, { status: 400 });
       }
       redeemed.add(code);
@@ -153,6 +155,42 @@ function saveThenAnswer(target: string, config: string, word: string) {
   });
   self = `http://127.0.0.1:${server.port}`;
   return { url: self, seen, arm: () => (armed = true), stop: () => server.stop(true) };
+}
+
+/**
+ * Another terminal saves a sign-in of another workspace a moment after this one saved its own: on the revoke of the
+ * sign-in this one replaced (`watch`), this stand-in writes that other sign-in's record into the folder, as that
+ * terminal's save would, then passes the revoke on. GET /me with its access token names that workspace (globex); every
+ * other call is the fake's.
+ */
+function saveOnRevoke(target: string, config: string) {
+  const seen = { saved: null as Credentials | null };
+  let watch = "";
+  let self = "";
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const u = new URL(req.url);
+      const body = req.method === "GET" ? undefined : await req.text();
+      const auth = req.headers.get("authorization");
+      if (u.pathname === "/me" && seen.saved !== null && auth === `Bearer ${seen.saved.access_token}`) {
+        return Response.json({ workspace: { id: "ws_globex", name: "Globex", slug: "globex" }, scope: "optimizations" });
+      }
+      if (u.pathname === "/token/revoke" && watch !== "" && (JSON.parse(body ?? "{}") as { token?: unknown }).token === watch) {
+        watch = "";
+        const theirs: Credentials = { api: self, access_token: "at_" + "g".repeat(40), refresh_token: "rt_" + "h".repeat(40), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_globex", name: "Globex" } };
+        // The record a file sign-in is, written whole and renamed into place: no wait on the folder's checks.
+        const path = store.credentialsPath(envFor(self, config));
+        fs.writeFileSync(`${path}.test.tmp`, JSON.stringify({ api: theirs.api, expires_utc: theirs.expires_utc, workspace: theirs.workspace, keychain: false, access_token: theirs.access_token, refresh_token: theirs.refresh_token }));
+        fs.renameSync(`${path}.test.tmp`, path);
+        seen.saved = theirs;
+      }
+      return (await relay(target, self, req, u, body)).answer();
+    },
+  });
+  self = `http://127.0.0.1:${server.port}`;
+  return { url: self, seen, watch: (token: string) => (watch = token), stop: () => server.stop(true) };
 }
 
 /** A server slow to answer a revoke: each one is held `holdMs` before it reaches the fake. The rest passes through. */
@@ -351,6 +389,26 @@ describe("a slow revoke of the replaced sign-in", () => {
 });
 
 describe("two terminals waiting on one code", () => {
+  test("a first terminal whose save lands two seconds after the second is refused: both still exit 0, signed in", async () => {
+    const proxy = redeemOnce(api.url, 2_000);
+    try {
+      const first = await cli(proxy.url, "config-two-lag", "login", "--json");
+      expect(first.doc.data).toMatchObject({ state: "pending" });
+      const a = cli(proxy.url, "config-two-lag", "login", "--wait", "20", "--json");
+      const b = cli(proxy.url, "config-two-lag", "login", "--wait", "20", "--json");
+      await Bun.sleep(1_500);
+      api.approve();
+      const [ra, rb] = await Promise.all([a, b]);
+      expect(proxy.seen.refused).toBe(1);
+      for (const r of [ra, rb]) {
+        expect(r.code).toBe(0);
+        expect(r.doc.data).toMatchObject({ state: "signed_in", workspace: { id: "ws_test01" } });
+      }
+    } finally {
+      proxy.stop();
+    }
+  }, 30_000);
+
   test("the one the server answers second reads the sign-in the first saved: both exit 0, signed in", async () => {
     const proxy = redeemOnce(api.url);
     try {
@@ -451,17 +509,19 @@ describe("two terminals waiting on one code", () => {
     const code = "dc_" + "x".repeat(20);
     const mine: Credentials = { api: api.url, access_token: "at_" + "m".repeat(40), refresh_token: "rt_" + "n".repeat(40), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Test" } };
     expect(await store.write(mine, env, vault, code)).toBe("keychain");
-    // The entry names the code by its hash beside the tokens: one more member, which a reader of the tokens ignores.
-    const entry = box.get(api.url)!;
-    expect(JSON.parse(entry)).toEqual({ access_token: mine.access_token, refresh_token: mine.refresh_token, redeemed_sha256: createHash("sha256").update(code).digest("hex") });
+    // The entry (this folder's own, O4) names the code by its hash beside the tokens and their workspace: members
+    // a reader of the tokens ignores.
+    const name = store.entryName(env)!;
+    const entry = box.get(name)!;
+    expect(JSON.parse(entry)).toEqual({ access_token: mine.access_token, refresh_token: mine.refresh_token, workspace_id: "ws_test01", redeemed_sha256: createHash("sha256").update(code).digest("hex") });
     expect(entry).not.toContain(code);
     expect(await store.readRedeemed(code, env, vault)).toEqual(mine);
     // A third sign-in on this machine has saved its keychain entry and not yet its file: its tokens sit under this
     // code's file for a moment, and are never this code's answer.
     const third = otherSignIn(api.url);
-    box.set(api.url, JSON.stringify({ access_token: third.access_token, refresh_token: third.refresh_token }));
+    box.set(name, JSON.stringify({ access_token: third.access_token, refresh_token: third.refresh_token, workspace_id: "ws_test01" }));
     expect(await store.readRedeemed(code, env, vault)).toBeNull();
-    box.set(api.url, entry);
+    box.set(name, entry);
     expect(await store.readRedeemed(code, env, vault)).toEqual(mine);
   });
 
@@ -521,8 +581,171 @@ describe("two terminals waiting on one code", () => {
   }, 40_000);
 });
 
+describe("a code the server calls redeemed: the look for another terminal's sign-in", () => {
+  /** A stand-in whose every poll of a code answers invalid_grant (a code refused outright); the fake answers the rest. */
+  function refuseCodes(target: string) {
+    let self = "";
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        const body = req.method === "GET" ? undefined : await req.text();
+        if (u.pathname === "/device/token") return Response.json({ error: "invalid_grant" }, { status: 400 });
+        return (await relay(target, self, req, u, body)).answer();
+      },
+    });
+    self = `http://127.0.0.1:${server.port}`;
+    return { url: self, stop: () => server.stop(true) };
+  }
+
+  /** A clock whose sleeps pass at once and are counted: the look's own steps show in `slept`. */
+  const stepClock = () => {
+    let t = Date.now();
+    const slept: number[] = [];
+    const clock: Clock = { now: () => t, sleep: async (ms) => void (slept.push(ms), (t += ms)) };
+    return { clock, slept, total: () => slept.reduce((a, b) => a + b, 0) };
+  };
+
+  test("with no other poll of the code in flight it is said after a second: no 5 s look for a sign-in that cannot come", async () => {
+    const proxy = refuseCodes(api.url);
+    try {
+      const env = envFor(proxy.url, "config-refused-now");
+      const started = await start(proxy.url, env, "testbox", Date.now());
+      const c = stepClock();
+      const began = Date.now();
+      const err = await poll(proxy.url, env, { ...started, fresh: false }, 10, c.clock).then(() => null, (e: unknown) => e as { code?: string });
+      expect(err?.code).toBe("server");
+      // The short look alone, in its 100 ms steps: a terminal with no mark this one can read gets that moment to save.
+      expect(c.total()).toBe(1_000);
+      expect(c.slept.every((ms) => ms === 100)).toBe(true);
+      expect(Date.now() - began).toBeLessThan(3_000);
+      // Its own poll's mark went with its poll, and so did the code's record.
+      expect(store.pollsElsewhere(started.pending.device_code, env)).toBe(false);
+      expect(store.readPending(env)).toBeNull();
+      expect(fs.readdirSync(join(dir, "config-refused-now")).filter((f) => f.endsWith(".mark"))).toEqual([]);
+    } finally {
+      proxy.stop();
+    }
+  }, 20_000);
+
+  test("a terminal that leaves no mark (an older rightnow, another container) still hands its sign-in over: its save lands 500 ms into the look", async () => {
+    const proxy = refuseCodes(api.url);
+    try {
+      const env = envFor(proxy.url, "config-refused-unmarked");
+      const started = await start(proxy.url, env, "testbox", Date.now());
+      const code = started.pending.device_code;
+      const theirs: Credentials = { api: proxy.url, access_token: "at_" + "v".repeat(40), refresh_token: "rt_" + "y".repeat(40), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Test" } };
+      expect(store.pollsElsewhere(code, env)).toBe(false);
+      let t = Date.now();
+      const began = t;
+      const clock: Clock = {
+        now: () => t,
+        sleep: async (ms) => {
+          t += ms;
+          if (t - began === 500) await store.write(theirs, env, null, code);
+        },
+      };
+      const r = await poll(proxy.url, env, { ...started, fresh: false }, 10, clock);
+      expect(r.state).toBe("signed_in");
+      expect(r.state === "signed_in" ? r.creds.access_token : null).toBe(theirs.access_token);
+      expect(t - began).toBe(500);
+    } finally {
+      proxy.stop();
+    }
+  }, 20_000);
+
+  test("a mark a crashed poll left is no poll in flight: the look stays the short one, the code reads as used by that sign-in, and the next save sweeps the file", async () => {
+    const proxy = refuseCodes(api.url);
+    try {
+      const env = envFor(proxy.url, "config-refused-crashed");
+      const folder = join(dir, "config-refused-crashed");
+      const started = await start(proxy.url, env, "testbox", Date.now());
+      const code = started.pending.device_code;
+      const marksLeft = () => fs.readdirSync(folder).filter((f) => f.endsWith(".mark"));
+      // The other terminal's own mark, under the pid of a process that is gone.
+      const gone = Bun.spawnSync(["bun", "--version"]).pid;
+      const unmark = store.markPoll(code, env);
+      const live = marksLeft()[0]!;
+      const dead = live.replace(`.${process.pid}.`, `.${gone}.`);
+      fs.renameSync(join(folder, live), join(folder, dead));
+      unmark();
+      expect(marksLeft()).toEqual([dead]);
+      expect(store.pollsElsewhere(code, env)).toBe(false);
+      const c = stepClock();
+      const err = await poll(proxy.url, env, { ...started, fresh: false }, 10, c.clock).then(() => null, (e: unknown) => e as { code?: string; message?: string });
+      // The crashed poll may have redeemed the code before its save: said as such, never "the server refused the sign-in".
+      expect(err).toMatchObject({ code: "code_expired", message: "This sign-in's code was used by a sign-in on this machine that did not finish, so it cannot sign in." });
+      expect(c.total()).toBe(1_000);
+      await store.write({ api: proxy.url, access_token: "at_" + "z".repeat(40), refresh_token: "rt_" + "q".repeat(40), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Test" } }, env);
+      expect(marksLeft()).toEqual([]);
+    } finally {
+      proxy.stop();
+    }
+  }, 20_000);
+
+  test("while another terminal's poll of the same code is in flight, it looks up to 5 s, then says so", async () => {
+    const proxy = refuseCodes(api.url);
+    try {
+      const env = envFor(proxy.url, "config-refused-look");
+      const started = await start(proxy.url, env, "testbox", Date.now());
+      // The other terminal's poll of this code: sent, its save not landed yet. A poll of another code is no such poll.
+      const unmark = store.markPoll(started.pending.device_code, env);
+      const unmarkOther = store.markPoll("dc_another_code_0123456789", env);
+      try {
+        expect(store.pollsElsewhere(started.pending.device_code, env)).toBe(true);
+        const c = stepClock();
+        const err = await poll(proxy.url, env, { ...started, fresh: false }, 10, c.clock).then(() => null, (e: unknown) => e as { code?: string });
+        expect(err?.code).toBe("server");
+        // The whole look, in its 100 ms steps.
+        expect(c.total()).toBeGreaterThanOrEqual(5_000);
+        expect(c.slept.every((ms) => ms === 100)).toBe(true);
+      } finally {
+        unmark();
+        unmarkOther();
+      }
+      expect(store.pollsElsewhere(started.pending.device_code, env)).toBe(false);
+      expect(store.pollsElsewhere("dc_another_code_0123456789", env)).toBe(false);
+    } finally {
+      proxy.stop();
+    }
+  }, 20_000);
+
+  test("while another terminal's poll is in flight, it reads that terminal's sign-in once its save lands, and ends the look there", async () => {
+    const proxy = refuseCodes(api.url);
+    try {
+      const env = envFor(proxy.url, "config-refused-saved");
+      const started = await start(proxy.url, env, "testbox", Date.now());
+      const code = started.pending.device_code;
+      const theirs: Credentials = { api: proxy.url, access_token: "at_" + "t".repeat(40), refresh_token: "rt_" + "u".repeat(40), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Test" } };
+      const unmark = store.markPoll(code, env);
+      let t = Date.now();
+      const slept: number[] = [];
+      // Two steps into the look, the other terminal's save lands (redeemed with this very code), then its mark goes.
+      const clock: Clock = {
+        now: () => t,
+        sleep: async (ms) => {
+          slept.push(ms);
+          t += ms;
+          if (slept.length === 2) {
+            await store.write(theirs, env, null, code);
+            unmark();
+          }
+        },
+      };
+      const r = await poll(proxy.url, env, { ...started, fresh: false }, 10, clock);
+      expect(r.state).toBe("signed_in");
+      expect(r.state === "signed_in" ? r.creds.access_token : null).toBe(theirs.access_token);
+      // The look ended once the sign-in read: no longer than the steps it took.
+      expect(slept.length).toBeLessThanOrEqual(3);
+    } finally {
+      proxy.stop();
+    }
+  }, 20_000);
+});
+
 describe("a browser page another call watches", () => {
-  test("a code's wait never writes over or clears it: the watcher is never answered by that code's sign-in", async () => {
+  test("a code's wait never writes over or clears it, and that code's approval is no sign-in here: the watcher still waits", async () => {
     const config = "config-page-kept";
     const env = envFor(api.url, config);
     // This terminal's code came first; a browser page opened since, and another call watches it.
@@ -533,13 +756,21 @@ describe("a browser page another call watches", () => {
     store.writePending(page, env);
     const watcher = cli(api.url, config, "login", "--wait", "4", "--json");
     await Bun.sleep(1_000);
-    // The code is approved after one slow_down: neither the longer interval nor the sign-in touches the page's record.
+    // The code is approved after one slow_down: neither the longer interval nor the approval touches the page's record.
     api.slowDownOnce = true;
     api.approve();
     let skew = 0;
     const clock: Clock = { now: () => Date.now() + skew, sleep: async (ms) => void (skew += ms) };
-    const r = await poll(api.url, env, { ...started, fresh: false }, 60, clock);
-    expect(r.state).toBe("signed_in");
+    const revokedBefore = api.revoked.length;
+    const err = await poll(api.url, env, { ...started, fresh: false }, 60, clock).then(
+      () => null,
+      (e: unknown) => e as { code?: string; message?: string },
+    );
+    // The page started after this code replaced it: the code's pair is ended at once, and nothing here is saved.
+    expect(err?.code).toBe("signed_out");
+    expect(err?.message).toContain("replaced this sign-in");
+    expect(api.revoked.slice(revokedBefore)).toHaveLength(1);
+    expect(await store.read(env)).toBeNull();
     expect(store.readPending(env)).toEqual(page);
     // The page was never answered: the call watching it still waits on it, never signed in by this code.
     const w = await watcher;
@@ -547,6 +778,263 @@ describe("a browser page another call watches", () => {
     expect(w.doc.data).toMatchObject({ state: "pending", method: "browser", link: page.link });
     store.clearPending(env);
   }, 30_000);
+});
+
+describe("an Allow that lands after a newer sign-in or a sign-out", () => {
+  /** Press Allow on a browser page, as the console does: where the listener sends the browser then. */
+  async function allow(link: string): Promise<string | null> {
+    api.authorizeHandle = link.slice(link.indexOf("#") + 1);
+    try {
+      const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
+      const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
+      return res.headers.get("location");
+    } finally {
+      api.authorizeHandle = null;
+    }
+  }
+  const failure = (e: unknown) => e as { code?: string; message?: string };
+
+  test("an older page allowed after a login --new page was allowed saves nothing: the newer sign-in stays saved, never revoked", async () => {
+    const env = envFor(api.url, "config-allow-older-page");
+    const older = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), standInStops().stops);
+    const olderEnds = older.wait().then(() => null, failure);
+    // login --new in another window: the older page's record goes, and the new page's keeper writes its own.
+    store.clearPending(env);
+    const newer = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), standInStops().stops);
+    const newerEnds = newer.wait();
+    expect(await allow(newer.link)).toBe("/done");
+    const kept = await newerEnds;
+    expect((await store.read(env))?.refresh_token).toBe(kept.refresh_token);
+    const revokedBefore = api.revoked.length;
+    const exchangesBefore = api.tokenExchanges;
+    // The forgotten tab of the first page: the person presses Allow there too.
+    expect(await allow(older.link)).toBe("/replaced");
+    const err = await olderEnds;
+    expect(err?.code).toBe("signed_out");
+    expect(err?.message).toContain("replaced this sign-in");
+    expect(api.tokenExchanges).toBe(exchangesBefore + 1);
+    // The older page's pair is ended at once, and only that one: the newer sign-in stays saved and live.
+    const revoked = api.revoked.slice(revokedBefore);
+    expect(revoked).toHaveLength(1);
+    expect(revoked[0]).not.toBe(kept.refresh_token);
+    expect((await store.read(env))?.refresh_token).toBe(kept.refresh_token);
+    expect(api.revoked).not.toContain(kept.refresh_token);
+  }, 20_000);
+
+  test("a page allowed after a logout saves nothing: the machine stays signed out", async () => {
+    const env = envFor(api.url, "config-allow-after-logout");
+    await store.write(otherSignIn(api.url), env);
+    const page = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), standInStops().stops);
+    const ends = page.wait().then(() => null, failure);
+    expect(await signOut(env)).toBe(true);
+    expect(store.readPending(env)).toBeNull();
+    const revokedBefore = api.revoked.length;
+    expect(await allow(page.link)).toBe("/replaced");
+    expect((await ends)?.code).toBe("signed_out");
+    expect(await store.read(env)).toBeNull();
+    expect(api.revoked.slice(revokedBefore)).toHaveLength(1);
+  }, 20_000);
+
+  test("a code approved after a logout saves nothing: the machine stays signed out", async () => {
+    const env = envFor(api.url, "config-code-after-logout");
+    await store.write(otherSignIn(api.url), env);
+    const started = await start(api.url, env, "testbox", Date.now());
+    expect(await signOut(env)).toBe(true);
+    api.approve();
+    const revokedBefore = api.revoked.length;
+    const err = await poll(api.url, env, { ...started, fresh: false }, 5).then(() => null, failure);
+    expect(err?.code).toBe("signed_out");
+    expect(err?.message).toContain("replaced this sign-in");
+    expect(await store.read(env)).toBeNull();
+    expect(api.revoked.slice(revokedBefore)).toHaveLength(1);
+  }, 20_000);
+
+  /**
+   * The next sign-in save here takes 600 ms, as a keychain save on Windows can (whoami, icacls), and `begin` (a new
+   * sign-in another window starts) starts as that save begins.
+   */
+  function duringSave<T>(begin: () => Promise<T>) {
+    const write = store.write.bind(store);
+    let started: Promise<T> | null = null;
+    const spy = spyOn(store, "write").mockImplementation(async (...a: Parameters<typeof store.write>) => {
+      if (started === null) {
+        started = begin();
+        started.catch(() => {});
+        await Bun.sleep(600);
+      }
+      return write(...a);
+    });
+    return { started: (): Promise<T> => started!, restore: () => spy.mockRestore() };
+  }
+
+  /**
+   * A sign-out in another window that lands as the next pending record is written: at once when the config folder's
+   * lock is free then (the sign-in and the record go before the write), else once that lock is free, as a sign-out
+   * takes it. `done` settles once it has run.
+   */
+  function signOutAtNextWrite(env: Record<string, string>) {
+    const write = store.writePending.bind(store);
+    const lock = join(env.RIGHTNOW_CONFIG_DIR!, "settle.lock");
+    let done: Promise<unknown> = Promise.resolve();
+    let armed = true;
+    const spy = spyOn(store, "writePending").mockImplementation((p, e) => {
+      if (armed) {
+        armed = false;
+        let free = false;
+        try {
+          fs.closeSync(fs.openSync(lock, "wx"));
+          free = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        }
+        if (free) {
+          rmSync(store.credentialsPath(env), { force: true });
+          store.clearPending(env);
+          rmSync(lock, { force: true });
+        } else {
+          done = signOut(env);
+        }
+      }
+      write(p, e);
+    });
+    return { done: () => done, restore: () => spy.mockRestore() };
+  }
+
+  test("a page started while an older code's sign-in is saved keeps its record: its Allow signs in, never revoked as replaced", async () => {
+    const env = envFor(api.url, "config-page-during-save");
+    const older = await start(api.url, env, "testbox", Date.now());
+    api.approve();
+    // Another window starts a browser sign-in while the older code's sign-in is saved.
+    const newer = duringSave(() => startBrowser(api.url, env, "optimizations", "testbox", Date.now(), standInStops().stops));
+    let first: Polled;
+    try {
+      first = await poll(api.url, env, { ...older, fresh: false }, 5);
+    } finally {
+      newer.restore();
+    }
+    expect(first.state).toBe("signed_in");
+    const page = await newer.started();
+    // The older save cleared only its own record: the page's is still there.
+    expect(store.readPending(env)).toMatchObject({ method: "browser", link: page.link });
+    const ends = page.wait();
+    expect(await allow(page.link)).toBe("/done");
+    const kept = await ends;
+    expect((await store.read(env))?.refresh_token).toBe(kept.refresh_token);
+    expect(api.revoked).not.toContain(kept.refresh_token);
+  }, 20_000);
+
+  test("a code started while an older code's sign-in is saved keeps its record: its approval signs in, never revoked as replaced", async () => {
+    const env = envFor(api.url, "config-code-during-save");
+    const older = await start(api.url, env, "testbox", Date.now());
+    api.approve();
+    // Another window starts a sign-in pinned to a workspace (a code of its own) while the older one is saved.
+    const newer = duringSave(() => start(api.url, env, "testbox", Date.now(), "optimizations", undefined, "acme"));
+    try {
+      expect((await poll(api.url, env, { ...older, fresh: false }, 5)).state).toBe("signed_in");
+    } finally {
+      newer.restore();
+    }
+    const second = await newer.started();
+    expect(second.fresh).toBe(true);
+    expect(store.readPending(env)).toMatchObject({ device_code: second.pending.device_code });
+    api.approve();
+    const r = await poll(api.url, env, { ...second, fresh: false }, 5, undefined, undefined, { workspace: "acme" });
+    expect(r.state).toBe("signed_in");
+    const kept = r.state === "signed_in" ? r.creds : null;
+    expect((await store.read(env))?.refresh_token).toBe(kept!.refresh_token);
+    expect(api.revoked).not.toContain(kept!.refresh_token);
+    expect(store.readPending(env)).toBeNull();
+  }, 20_000);
+
+  test("a slow_down rewrite never brings back a code's record a sign-out cleared: the code's late approval saves nothing", async () => {
+    const env = envFor(api.url, "config-slow-down-after-logout");
+    await store.write(otherSignIn(api.url), env);
+    const started = await start(api.url, env, "testbox", Date.now());
+    const out = signOutAtNextWrite(env);
+    let err: { code?: string; message?: string } | null;
+    try {
+      api.slowDownOnce = true;
+      api.approve();
+      // The wait between two polls lasts until the sign-out has run.
+      const clock: Clock = { now: () => Date.now(), sleep: async () => void (await out.done()) };
+      err = await poll(api.url, env, { ...started, fresh: false }, 60, clock).then(() => null, failure);
+    } finally {
+      out.restore();
+    }
+    expect(err?.code).toBe("signed_out");
+    expect(err?.message).toContain("replaced this sign-in");
+    expect(await store.read(env)).toBeNull();
+    expect(store.readPending(env)).toBeNull();
+  }, 20_000);
+
+  test("a rewrite of why a code is kept never brings back its record a sign-out cleared: its late approval saves nothing", async () => {
+    const env = envFor(api.url, "config-why-after-logout");
+    await store.write(otherSignIn(api.url), env);
+    await start(api.url, env, "testbox", Date.now());
+    const out = signOutAtNextWrite(env);
+    let again: Started;
+    try {
+      // The same code picked up again, now shown because the browser could not start: its record says so.
+      again = await start(api.url, env, "testbox", Date.now(), "optimizations", "fallback");
+      await out.done();
+    } finally {
+      out.restore();
+    }
+    expect(again.fresh).toBe(false);
+    expect(store.readPending(env)).toBeNull();
+    api.approve();
+    const err = await poll(api.url, env, again, 5).then(() => null, failure);
+    expect(err?.code).toBe("signed_out");
+    expect(await store.read(env)).toBeNull();
+  }, 20_000);
+
+  test("a code approved after a newer page was allowed saves nothing: that page's sign-in stays saved, never revoked", async () => {
+    const env = envFor(api.url, "config-code-after-page");
+    const started = await start(api.url, env, "testbox", Date.now());
+    // A browser sign-in started since in another window: its record replaces the code's, and it is allowed first.
+    const page = await startBrowser(api.url, env, "optimizations", "testbox", Date.now(), standInStops().stops);
+    const pageEnds = page.wait();
+    expect(await allow(page.link)).toBe("/done");
+    const kept = await pageEnds;
+    api.approve();
+    const revokedBefore = api.revoked.length;
+    const err = await poll(api.url, env, { ...started, fresh: false }, 5).then(() => null, failure);
+    expect(err?.code).toBe("signed_out");
+    expect((await store.read(env))?.refresh_token).toBe(kept.refresh_token);
+    const revoked = api.revoked.slice(revokedBefore);
+    expect(revoked).toHaveLength(1);
+    expect(revoked[0]).not.toBe(kept.refresh_token);
+  }, 20_000);
+});
+
+describe("login --workspace when another terminal saves a sign-in right after this one", () => {
+  test("that sign-in, of another workspace, is reported and never revoked or deleted: only a pair this call issued is ended", async () => {
+    const config = "config-pin-other-call";
+    const proxy = saveOnRevoke(api.url, config);
+    try {
+      const env = envFor(proxy.url, config);
+      // The sign-in here before: this call's sign-in replaces it, and its revoke is the moment the other terminal saves.
+      const before: Credentials = { api: proxy.url, access_token: "at_" + "w".repeat(40), refresh_token: "rt_" + "x".repeat(40), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Test" } };
+      await store.write(before, env);
+      proxy.watch(before.refresh_token);
+      api.meSlug = "acme";
+      expect((await cli(proxy.url, config, "login", "--new", "--device", "--workspace", "acme", "--json")).doc.data).toMatchObject({ state: "pending" });
+      api.approve();
+      const r = await cli(proxy.url, config, "login", "--new", "--device", "--workspace", "acme", "--wait", "10", "--json");
+      const theirs = proxy.seen.saved;
+      expect(theirs).not.toBeNull();
+      // The machine is signed in to another workspace now, and the call says so.
+      expect(r.code).toBe(4);
+      expect(r.doc.error?.code).toBe("other_workspace");
+      // That sign-in is not this call's: it stays saved, and RightNow was never asked to end it.
+      expect(await saved(proxy.url, config)).toEqual(theirs);
+      expect(api.revoked).not.toContain(theirs!.refresh_token);
+      expect(api.revoked).toContain(before.refresh_token);
+    } finally {
+      api.meSlug = undefined;
+      proxy.stop();
+    }
+  }, 40_000);
 });
 
 describe("a pair this machine could not save", () => {

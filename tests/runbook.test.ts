@@ -5,10 +5,11 @@ import { fakeApi, type Fake } from "./fake-api.ts";
 import { servesKits } from "../src/core/agent.ts";
 
 /**
- * The first real run, rehearsed: the exact commands an agent runs, in order (withdraw the old order, read the catalog,
- * check the ask, ask for the optimization, follow the run to its kit), each one's JSON answer handing on the next
- * command of the runbook, and a settling run never asking the person for payment. Commands run as the binary runs them
- * (src/main.ts) against the local stand-in of the API; nothing is written outside a temp dir and nothing leaves 127.0.0.1.
+ * The first real run, rehearsed: the exact commands an agent runs, in order (hand the person the old order's page to
+ * withdraw it there, read the catalog, check the ask, ask for the optimization, follow the run to its kit), each one's
+ * JSON answer handing on the next command of the runbook, and a settling run never asking the person for payment.
+ * Commands run as the binary runs them (src/main.ts) against the local stand-in of the API; nothing is written outside a
+ * temp dir and nothing leaves 127.0.0.1.
  */
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
@@ -40,6 +41,8 @@ beforeAll(() => {
   dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
   api = fakeApi();
   api.tokens.add(TOKEN);
+  // The token here may order: stop and withdraw read that first (S3), as RightNow names it for a sign-in made with --request.
+  api.meScope = "optimizations optimizations:request";
   env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "" };
 });
 afterAll(() => {
@@ -53,12 +56,17 @@ afterAll(() => {
 describe("the first real run, rehearsed against the fake API", () => {
   test("each answer hands the agent the runbook's next command, and a settling run never asks for payment", async () => {
     try {
-      // 1. The old order is withdrawn, and the stand-in saw the withdrawal for that id.
-      const wd = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["withdraw", ORDER_ID, "--json"]);
-      expect(wd.code).toBe(0);
-      expect(wd.doc.ok).toBe(true);
+      // 1. The old order: only the person withdraws it, on its run page. The agent, in its own shell, gets
+      // end_needs_person and the human block with that page to show them, and the stand-in sees no withdrawal.
+      const wd = await cli({ RIGHTNOW_TOKEN: TOKEN, CLAUDECODE: "1" }, ["withdraw", ORDER_ID, "--json"]);
+      expect(wd.code).toBe(3);
+      expect(wd.doc.ok).toBe(false);
       expect(wd.doc.command).toBe("withdraw");
-      expect(api.withdrawals).toEqual([ORDER_ID]);
+      expect(wd.doc.error?.code).toBe("end_needs_person");
+      expect(wd.doc.human).toMatchObject({ action: "end_run", run: ORDER_ID, link: `https://www.rightnowai.co/dashboard/optimizations/${ORDER_ID}` });
+      expect(wd.doc.human?.say).toContain("Press Withdraw on the run's page");
+      expect(api.withdrawals).toEqual([]);
+      expect(api.seen).toEqual([]);
 
       // 2. The catalog names the GPU the ask is about.
       const cat = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["catalog", "--json"]);
@@ -76,8 +84,7 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(ck.doc.ok).toBe(true);
       expect(ck.doc.command).toBe("check");
       expect(ck.doc.data).toEqual({ model: "Qwen/Qwen3-4B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null,
-        quote: { run_cents: 100000, kit_cents: 100000, kit_less_run_cents: 0, run_minutes: 120 }, unquoted: null, gain_state: "measured",
-        step: { code: "pay_run", who: "owner", until_utc: null } });
+        unquoted: null, gain_state: "measured", step: { code: "pay_run", who: "owner", until_utc: null }, at_most_cents: 100000 });
       expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--json"]);
 
       // 4. The ask goes out exactly as the last answer named it, under an idempotency key, and the person is handed the pay step.

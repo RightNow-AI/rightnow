@@ -19,7 +19,7 @@ import { VERSION } from "../src/core/version.ts";
 import { compareVersions } from "./bump.ts";
 import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate, PLACEHOLDERS } from "./agent-prompt.ts";
 import { GUIDE, GUIDE_URL, START_PROMPT } from "../src/agent/text.ts";
-import { HUMAN_ACTIONS } from "../src/core/output.ts";
+import { HUMAN_ACTIONS, MCP_CALL_WAIT_S } from "../src/core/output.ts";
 import { binaryName, DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, TARGETS } from "./targets.ts";
 
 interface CatalogParam {
@@ -70,7 +70,8 @@ function commandOf(c: Command): CatalogCommand {
     name: c.words.join(" "),
     words: [...c.words],
     summary: c.summary,
-    mcp_tool: toolName(c),
+    // A command that runs only in the person's own terminal (setup agent) is no tool the server serves: none is named.
+    mcp_tool: c.shellOnly ? null : toolName(c),
     read_only: c.readOnly,
     changes_machine: c.changesMachine === true,
     params: c.params.map(paramOf),
@@ -104,16 +105,17 @@ const EXIT_MEANINGS: Record<number, string> = {
   [EXIT.payment]: "a payment is needed, and only the person makes it.",
   [EXIT.network]: "RightNow could not be reached, or a wait reached its time limit.",
   [EXIT.machine]: "a step on this machine failed (a kit step, the GPU, the engine).",
+  [EXIT.ended]: "the run ended before a result, with nothing failed: it was not paid in time, or it was withdrawn, declined, stopped or cancelled. Or RightNow says nothing moves on it any more and the run read does not say how it ended (data.outcome still).",
   [EXIT.stopped]: "stopped from outside with Ctrl-C while it followed or waited, never the run itself.",
 };
 
 const JSON_FLAG = [
   "--json prints exactly one JSON document on stdout: {ok, command, data, human, next} or {ok:false, command, error:{code, message, hint, exit, retry_safe, data}, human, next}.",
-  `human, when there is one, is a step only the person takes: action (${HUMAN_ACTIONS.join(", ")}), link (a page on https://www.rightnowai.co), code (a sign-in code, only for approve_terminal) and wait_command (the command the agent runs next to wait for it). Show the person the link and the code. Never take the step for them. A pay block's wait_command is always the one wait line, rightnow run RUN --wait --until done --json, and the wait in next beside it is the same line.`,
+  `human, when there is one, is a step only the person takes: action (${HUMAN_ACTIONS.join(", ")}), link (a page on https://www.rightnowai.co), code (a sign-in code, only for approve_terminal) and wait_command (the command the agent runs next to wait for it). Show the person the link and the code. Never take the step for them. A pay block's wait_command is always the one wait line, rightnow run RUN --wait --until done --json (with the same --timeout when the wait that returned it had one, and over MCP only a timeout past ${MCP_CALL_WAIT_S} s), and the wait in next beside it is the same line. A free_gpus block's wait_command is the same deploy line that met it: run it again only once the person says what serves on those GPUs is stopped, never in a loop.`,
   "next, when there is one, lists the commands to run next: argv to run as it is, and tool and arguments for the MCP server. Read human first, then error, then next.",
   "error.code is one of the codes in errors. error.retry_safe is true when running the same command again, unchanged, can help with no step by the person. error.data is there only for some codes, such as retry_after_s for rate_limited.",
-  "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download (kit pull and update), recording (trace record), watching (trace metrics), bench_load (bench), sign_in_waits (login), run_move and run_waits_on_person (run --watch), run_log and run_restarted (logs --follow), and reconnecting and reconnected (logs --follow and run --watch, while RightNow is lost and once it answers again). stdout holds the result only.",
-  "The exit code is 0 when ok is true, with these exceptions: rightnow run --wait --until done exits by data.outcome, 0 for kit_ready or verified, 3 for no_gain, 1 for failed, 6 for payment, 7 for timeout and 130 for stopped, and ok stays true. rightnow run --watch exits 0 when its kit is ready or verified, 3 when it ends with no gain and 1 when it fails. rightnow deploy exits 3 when data.state is not_verified (the verify did not pass on this machine), and ok stays true. And run --watch, run --wait or logs --follow stopped with Ctrl-C (never the run) exits 130 (stopped) after its one document, with data.following false or data.stopped true, and a wait until done with data.outcome stopped.",
+  "Under --json, stderr carries zero or more JSON lines {event, ...} while a command runs: started and running (a kit step), download and download_stalled (kit pull and update), recording and record_full (trace record, once it holds the most one trace takes), watching (trace metrics), bench_load (bench), sign_in_waits (login), run_move (run --watch), run_waits_on_person (run --watch, and run --wait once at its start when the run already waits on the person), run_log and run_restarted (logs --follow), and reconnecting and reconnected (logs --follow and run --watch, while RightNow is lost and once it answers again). stdout holds the result only.",
+  "The exit code is 0 when ok is true, with these exceptions: rightnow run --wait --until done exits by data.outcome, 0 for kit_ready or verified, 3 for no_gain, 1 for failed, 9 for ended (it was not paid in time, or it was withdrawn, declined, stopped or cancelled) or still (RightNow says nothing moves on it any more and the run read does not say how it ended), 6 for payment, 7 for timeout and 130 for stopped, and ok stays true. rightnow run --watch exits 0 when its kit is ready or verified, 3 when it ends with no gain, 1 when it fails and 9 when it ended before a result. rightnow deploy exits 3 when data.state is not_verified (the verify did not pass on this machine), and ok stays true. rightnow kit verify, also with --last, exits 3 when the result does not count as verified on this machine (its next then lists no rightnow_kit_serve), and ok stays true. rightnow withdraw exits 3 when the person answers no to the question in their own terminal, with data.withdrawn false, and ok stays true. rightnow stop never stops a run: it asks nothing, sends nothing and ends with end_needs_person and the run page, where only the person stops it. And run --watch, run --wait or logs --follow stopped with Ctrl-C (never the run) exits 130 (stopped) after its one document, with data.following false or data.stopped true, and a wait until done with data.outcome stopped.",
   "In a coding agent's shell (AI_AGENT or CLAUDECODE=1 set) every command answers as if --json were given (the bare --version stays one text line, which the installers read). --human prints the text instead.",
 ].join(" ");
 

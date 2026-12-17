@@ -1,21 +1,26 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, relative } from "node:path";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { spread } from "../src/api/client.ts";
 import { toCredentials, type Session } from "../src/auth/session.ts";
-import { CliError, EXIT, forRun, OPTIMIZATIONS_PAGE, runPage, tellPerson } from "../src/core/errors.ts";
+import { CliError, EXIT, forRun, OPTIMIZATIONS_PAGE, reportedHint, reportTo, runPage, SUPPORT_PAGE, supportPage, writeLast } from "../src/core/errors.ts";
 import { homeFolder, pathArg } from "../src/core/files.ts";
 import { emit, emitError, event, mcpEntry, nextStep, personHint, selfBin, shellQuote, type AgentEvent, type Io } from "../src/core/output.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { marks } from "../src/core/style.ts";
-import { DETACH_OUT, DETACH_RECORD, gpuGuard, LOCK, logTail, maskSecrets, modelFolder, openKit, processStart, writeDetached } from "../src/kit/local.ts";
-import { doctor, gradeOf, readNvidia, runLocal, smOf } from "../src/machine/doctor.ts";
+import * as local from "../src/kit/local.ts";
+import { DETACH_OUT, DETACH_RECORD, gpuGuard, LOCK, logTail, maskSecrets, modelFolder, openKit, processStart, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
+import { doctor, gradeOf, readGpus, readNvidia, runLocal, smOf } from "../src/machine/doctor.ts";
+import { gpuHere, readCatalog } from "../src/remote.ts";
 import { parse } from "../src/core/args.ts";
 import { RECORD_COMMAND } from "../src/trace/record.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { writeHome } from "../src/kit/home.ts";
-import { checkKit, fits, onJournal, serverKit, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
+import { deployRecord, REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
+import { checkKit, fits, KIT_COMMANDS, onJournal, serverKit, stepCommand, VERIFY_POST_MS, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 /** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
 const VERIFY_OUT = "uk-verify-out.v1";
@@ -34,6 +39,37 @@ function capture(json: boolean, onEvent?: (e: AgentEvent) => void): Io & { outs:
   const errs: string[] = [];
   return { out: (s) => outs.push(s), err: (s) => errs.push(s), json, outs, errs, ...(onEvent ? { onEvent } : {}) };
 }
+
+/**
+ * nvidia-smi as a fake that answers as the real one does: `--query-gpu` gives each field asked, in the order asked, one
+ * line a GPU, and a field the driver does not know refuses the whole query. The plain call prints the CUDA version in
+ * its header, and `--query-compute-apps` the compute processes. Any other program answers nothing.
+ */
+function nvidiaSmi(gpus: Record<string, string>[], o: { cuda?: string; apps?: string } = {}) {
+  return (argv: string[]): { ok: boolean; out: string } => {
+    if (argv[0] !== "nvidia-smi") return { ok: false, out: "" };
+    if (argv.length === 1) return { ok: true, out: `| NVIDIA-SMI 580.65.06    Driver Version: 580.65.06    CUDA Version: ${o.cuda ?? "13.0"} |\n` };
+    const fields = /^--query-gpu=(.+)$/.exec(argv[1] ?? "")?.[1]?.split(",");
+    if (fields) {
+      const unknown = fields.find((f) => gpus.some((g) => !(f in g)));
+      if (unknown !== undefined) return { ok: false, out: `Field "${unknown}" is not a valid field to query.\n` };
+      return { ok: true, out: gpus.map((g) => fields.map((f) => g[f]).join(", ")).join("\n") + "\n" };
+    }
+    if (argv[1]?.startsWith("--query-compute-apps=")) return { ok: true, out: o.apps ?? "" };
+    return { ok: false, out: "" };
+  };
+}
+
+/** One GPU as nvidia-smi names its fields (memory in MiB). A driver that does not know compute_cap leaves it out. */
+const nvGpu = (name: string, index: number, o: { uuid?: string; used?: number; cap?: string; mib?: number; driver?: string } = {}): Record<string, string> => ({
+  name,
+  "memory.total": String(o.mib ?? 183359),
+  driver_version: o.driver ?? "580.65.06",
+  index: String(index),
+  uuid: o.uuid ?? `GPU-${index}`,
+  "memory.used": String(o.used ?? 0),
+  ...(o.cap === undefined ? {} : { compute_cap: o.cap }),
+});
 
 describe("the shapes every command shares", () => {
   test("a result prints its next steps beside data under --json, and only when it has some", () => {
@@ -76,9 +112,12 @@ describe("the shapes every command shares", () => {
     for (const [code, entry] of Object.entries(ERRORS)) {
       expect(entry.say, code).toBeTruthy();
       expect(entry.say, code).not.toMatch(/[;\u2013\u2014]/);
-      expect(entry.say, code).not.toMatch(/--json|\bdata\.|\bhuman\.|\bthe person\b|coming soon/);
+      expect(entry.say, code).not.toMatch(/--json|\bdata\.|\bhuman\.|\bthe person\b/);
+      // Coming soon is said of one thing only, where it will live: Deploy on RightNow GPUs (not_open_yet, below).
+      if (code !== "not_open_yet") expect(entry.say, code).not.toMatch(/coming soon/i);
       expect(entry.say.endsWith("."), code).toBe(true);
     }
+    expect(ERRORS.not_open_yet.say).toBe("Deploy on RightNow GPUs is coming soon. Deploy on this machine instead.");
     // A hint that names data.* or the person gives way to the code's sentence in a terminal. --json keeps the hint.
     const agent = new CliError("kit_not_ready", "The kit is not ready yet.", "refused", "Wait on the run: `rightnow run run_x --wait --json`, then read data.kit_state.");
     expect(personHint(agent)).toBe(ERRORS.kit_not_ready.say);
@@ -91,9 +130,10 @@ describe("the shapes every command shares", () => {
     // A plain hint stays, without the agent's --json. No hint at all: the code's sentence.
     expect(personHint(new CliError("gpu_busy", "x", "machine", "Run it on free GPUs: CUDA_VISIBLE_DEVICES=1 rightnow kit verify /k --model /m --json"))).toBe("Run it on free GPUs: CUDA_VISIBLE_DEVICES=1 rightnow kit verify /k --model /m");
     expect(personHint(new CliError("kit_not_found", "x", "not_found"))).toBe(ERRORS.kit_not_found.say);
-    // A fault that is RightNow's to fix asks the person to report it on the run's page.
-    // Too long for one line, it wraps before the run's page, which stays whole.
-    expect(personHint(new CliError("kit_archive_invalid", "x", "refused", `Nothing was installed. ${tellPerson("run_abc123")}`))).toBe(`Nothing was installed. Report run run_abc123 to RightNow\n(${runPage("run_abc123")}).`);
+    // A fault that may be RightNow's names its own step first, then, last, where a person may write about it.
+    // Too long for one line, it wraps before the support page, which stays whole.
+    expect(personHint(new CliError("kit_archive_invalid", "x", "refused", writeLast("Nothing was installed. Run the same kit pull again.", "run_abc123"))))
+      .toBe(`Nothing was installed. Run the same kit pull again. To write to RightNow\nabout it: ${supportPage("run_abc123")}`);
   });
 
   test("a long hint wraps within 80 columns at spaces, keeps its words, and never breaks a URL or a command", () => {
@@ -113,12 +153,12 @@ describe("the shapes every command shares", () => {
     }
     // The line breaks after a sentence or a comma where that takes no more lines.
     expect(printed(new CliError("other_workspace", "x", "auth"))).toEqual(["  This machine is signed in to another workspace.", "  Run rightnow login --new to sign in to the right one."]);
-    expect(printed(new CliError("insufficient_scope", "x", "auth"))).toEqual(["  Run rightnow login --request, then have the workspace owner approve it."]);
+    expect(printed(new CliError("insufficient_scope", "x", "auth"))).toEqual(["  Run rightnow login --request, then have the workspace owner authorize it."]);
     expect(printed(new CliError("local_write", "x", "machine"))).toEqual(["  Free disk space, or choose a folder you can write,", "  then run the same command again."]);
     expect(printed(new CliError("gpu_unread", "x", "machine"))).toEqual([
       "  This machine's GPU use could not be read,",
-      "  so RightNow cannot tell if an engine is serving on them.",
-      "  Check nvidia-smi, or pass --allow-unread-gpus to start anyway.",
+      "  so RightNow cannot tell if an engine is serving on them. Check nvidia-smi.",
+      "  Pass --allow-unread-gpus only when no engine or server runs on them.",
     ]);
     // A command stays on one line, with its placeholder of two words.
     expect(printed(new CliError("verify_invalid", "x", "refused"))).toEqual(["  Update rightnow with its installer, then send the kept", "  numbers with rightnow kit verify <kit folder> --last --post."]);
@@ -129,18 +169,18 @@ describe("the shapes every command shares", () => {
     expect(personHint(new CliError("trace_empty", "x", "refused", empty))).toBe("Each line needs time, input_tokens and output_tokens\n(see rightnow trace import --help).");
     const engine = "Check --url (the engine's address, like http://127.0.0.1:8000) and that the engine runs.";
     expect(personHint(new CliError("detect_failed", "x", "refused", engine))).toBe("Check --url (the engine's address, like http://127.0.0.1:8000)\nand that the engine runs.");
-    const outdated = `Update the CLI the way it was installed, then run this again. If it is current, report it to RightNow (${OPTIMIZATIONS_PAGE}).`;
+    const outdated = writeLast("Update the CLI the way it was installed, then run this again.");
     expect(personHint(new CliError("cli_outdated", "x", "refused", outdated))).toBe(
-      `Update the CLI the way it was installed, then run this again.\nIf it is current, report it to RightNow\n(${OPTIMIZATIONS_PAGE}).`,
+      `Update the CLI the way it was installed, then run this again.\nTo write to RightNow about it: ${SUPPORT_PAGE}`,
     );
     // A command longer than a line stands whole on its own line, with the NAME=value before it.
     const command = "CUDA_VISIBLE_DEVICES=1 rightnow kit verify /srv/kits/kit-abc123 --model /srv/models/qwen3-8b-instruct";
     expect(personHint(new CliError("gpu_busy", "x", "machine", `Run it on free GPUs, the ones no engine serves on: ${command} --json`))).toBe(`Run it on free GPUs, the ones no engine serves on:\n${command}`);
     // A line of 78 or less, and every line of a list that already fits, stay as they are.
-    expect(personHint(new CliError("trace_limit", "x", "refused"))).toBe("This workspace already holds the 10 traces it can take, so nothing was sent.\nReport it to RightNow on the run's page.");
+    expect(personHint(new CliError("trace_limit", "x", "refused"))).toBe("This workspace holds the 10 traces it can take, so nothing was sent.\nA trace is optional: the run measures without one.");
     // --json keeps the hint on one line, word for word.
     const j = capture(true);
-    const long = new CliError("kit_step_failed", "x", "machine", "Read the program's log at /srv/kits/kit-abc123/.rightnow-verify.log. If it is not yours to fix, report it to RightNow on the run's page.");
+    const long = new CliError("kit_step_failed", "x", "machine", writeLast("Its log: /srv/kits/kit-abc123/.rightnow-verify.log. Read it and fix what is on this machine. rightnow kit rollback gives the stock line meanwhile.", "run_abc123"));
     emitError(j, "kit verify", long);
     expect(JSON.parse(j.outs[0]!).error.hint).toBe(long.hint);
   });
@@ -177,7 +217,7 @@ describe("the shapes every command shares", () => {
     expect(personHint(usageError("Run `rightnow runs --json` for your runs (data.items[].id)."), "run")).toBe("Find it with: rightnow runs");
     expect(personHint(new CliError("not_found", "x", "not_found", "Check the run id: `rightnow runs --json` lists yours (data.items[].id)."))).toBe("Find your runs with: rightnow runs");
     expect(personHint(new CliError("request_not_open", "x", "refused", "Nothing changed. Show the person the order's state: rightnow run run_abc123 --json."))).toBe("See where it stands: rightnow run run_abc123");
-    const row = new CliError("trace_invalid", "Row 4: cached_tokens is more than input_tokens.", "refused", "A trace holds numbers only: see contracts/rightnow-trace.v1.schema.json.");
+    const row = new CliError("trace_invalid", "Row 4: cached_tokens is more than input_tokens.", "refused", "A trace holds numbers and a few fixed words (timings, token counts, the kind of serving engine), never a prompt or an output: see contracts/rightnow-trace.v1.schema.json.");
     // Any of trace import, metrics or record may have made it, so the sentence names none of them.
     expect(personHint(row)).toBe("Make the trace again, or fix that row.");
     expect(personHint(new CliError("trace_invalid", 'The trace has no "schema".', "refused", row.hint))).toBe("Make the trace again, or fix the file.");
@@ -194,7 +234,8 @@ describe("the shapes every command shares", () => {
 
   test("the MCP entry names this binary by its full path when it is the installed one, else the rightnow command", () => {
     expect(mcpEntry("/home/u/.local/bin/rightnow")).toEqual({ mcpServers: { rightnow: { command: "/home/u/.local/bin/rightnow", args: ["mcp"] } } });
-    expect(mcpEntry("/usr/lib/node_modules/rightnow-cli/bin/rightnow")).toEqual({ mcpServers: { rightnow: { command: "rightnow", args: ["mcp"] } } });
+    // npm's command on Linux and macOS; on Windows cmd starts it (tests/command-lines.test.ts).
+    expect(mcpEntry("/usr/lib/node_modules/rightnow-cli/bin/rightnow", "linux")).toEqual({ mcpServers: { rightnow: { command: "rightnow", args: ["mcp"] } } });
     expect(Object.keys(mcpEntry("/x/rightnow").mcpServers.rightnow)).toEqual(["command", "args"]);
   });
 
@@ -254,13 +295,28 @@ describe("the shapes every command shares", () => {
     expect(code).toBe("usage");
   });
 
-  test("a fault that is RightNow's to fix asks the agent to stop and the person to report it", () => {
-    expect(tellPerson("run_abc123")).toBe(`Stop and tell the person: report run run_abc123 to RightNow (${runPage("run_abc123")}).`);
+  test("a fault that may be RightNow's names a self-serve step first, and the support page only as its last sentence", () => {
+    // The run's page stays under the Optimizations page.
     expect(runPage("run_abc123")).toBe("https://www.rightnowai.co/dashboard/optimizations/run_abc123");
-    // With no run known, the Optimizations page itself, never the hosted models' support page.
-    expect(tellPerson()).toBe(`Stop and tell the person: report it to RightNow (${OPTIMIZATIONS_PAGE}).`);
     expect(OPTIMIZATIONS_PAGE).toBe("https://www.rightnowai.co/dashboard/optimizations");
-    expect(tellPerson()).not.toContain("support");
+    // The one place a person writes to RightNow: the support page, with the run's id when there is one.
+    expect(SUPPORT_PAGE).toBe("https://www.rightnowai.co/dashboard/support");
+    expect(reportTo("run_abc123")).toBe("To write to RightNow about it: https://www.rightnowai.co/dashboard/support?run=run_abc123");
+    expect(reportTo()).toBe("To write to RightNow about it: https://www.rightnowai.co/dashboard/support");
+    // The step comes first, the support page last, never in its place, and nobody is told to stop and report.
+    const hint = writeLast("Run the same kit pull again.", "run_abc123");
+    expect(hint).toBe(`Run the same kit pull again. ${reportTo("run_abc123")}`);
+    expect(hint).not.toMatch(/stop and tell the person|report (?:it|run)/i);
+    // A report rightnow made by itself is said only where it was made, before the last sentence.
+    expect(reportedHint(hint)).toBe(`Run the same kit pull again. rightnow told RightNow about it by itself. ${reportTo("run_abc123")}`);
+    expect(reportedHint("Pull it again.")).toBe("Pull it again. rightnow told RightNow about it by itself.");
+  });
+
+  test("no code's sentence for a person sends them to RightNow: each names a step they take now", () => {
+    for (const [code, entry] of Object.entries(ERRORS)) {
+      expect(entry.say, code).not.toMatch(/report (?:it|this|run)\b|tell RightNow|contact|we will tell you|request access/i);
+      expect(entry.next, code).not.toMatch(/report (?:it|run) to RightNow/i);
+    }
   });
 });
 
@@ -269,6 +325,7 @@ describe("the shapes every command shares", () => {
 const keys = testKeys.keys;
 const linux = process.platform === "linux";
 const io: Io = { out: () => {}, err: () => {}, json: true };
+const terminal: Io = { ...io, json: false };
 /** A Linux machine with one B200 whose use was read: not in use. */
 const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
 const MAC: Report = { ...B200, os: "darwin", gpu: null, engine: null };
@@ -310,7 +367,7 @@ function uk(run: string, over: Record<string, unknown> = {}, fitOver: Record<str
   return Buffer.from(JSON.stringify(out));
 }
 
-interface KitOpts { uk?: Buffer; warm?: boolean; verify?: string; serve?: string; out?: Record<string, unknown>; dir?: string }
+interface KitOpts { uk?: Buffer; warm?: boolean; verify?: string; serve?: string; out?: Record<string, unknown>; dir?: string; gpuCount?: number }
 
 const lines = (...l: string[]) => Buffer.from(l.join("\n") + "\n");
 
@@ -325,7 +382,7 @@ async function kit(run: string, o: KitOpts = {}): Promise<string> {
     { path: "verify/out.json", data: Buffer.from(JSON.stringify(o.out ?? measured(sha(manifest)))) },
     ...(o.warm ? [{ path: "nvcache-warm.py", data: lines("print('warm')") }] : []),
   ];
-  api.kits.set(run, makeKit(run, files));
+  api.kits.set(run, makeKit(run, files, { gpuCount: o.gpuCount }));
   return (await pullKit({ session, id: run, dir: o.dir ?? join(root, run), keys })).kit_dir;
 }
 
@@ -418,15 +475,45 @@ describe("kit check names the model and its local weights, and the unit of the k
     expect((home.data as { model_folder: string }).model_folder).toBe(realpathSync(snapshot(REV)));
   });
 
-  test("--model on another snapshot does not match; a plain folder cannot be told; none found asks for --model", async () => {
+  test("--model on another snapshot does not match; a plain folder cannot be told; none found names the line that gets it", async () => {
     const d = await kit("run_model02", { uk: uk("run_model02", {}, { model: pinned }) });
     const deps = { keys, machine: () => B200, env: {} };
     expect((await checkKit(d, { model: snapshot(OTHER) }, deps)).data).toMatchObject({ model_from: "flag", model_matches: "false" });
     expect((await checkKit(d, { model }, deps)).data).toMatchObject({ model_folder: realpathSync(model), model_matches: "unknown" });
     const none = await checkKit(d, {}, deps);
-    expect(none.data).toMatchObject({ model_folder: null, model_from: null, model_matches: "unknown" });
-    expect(none.text!.split("\n")).toContain("  weights        not found here, pass --model <its local snapshot folder>");
+    expect(none.data).toMatchObject({ model_folder: null, model_from: null, model_matches: "unknown", download_line: `hf download Qwen/Qwen3-4B --revision ${REV}` });
+    expect(none.text!.split("\n")).toEqual(expect.arrayContaining([
+      `  weights        not found here. This kit needs Qwen/Qwen3-4B at revision ${REV}.`,
+      "                 RightNow does not download the weights. This line does, and",
+      "                 prints the folder to pass with --model:",
+      `                 hf download Qwen/Qwen3-4B --revision ${REV}`,
+    ]));
+    // The download line is the person's to run: never a next step.
+    expect(none.next?.some((n) => n.argv.includes("hf"))).toBeFalsy();
     expect((await failure(checkKit(d, { model: join(root, "nope") }, deps)))?.code).toBe("model_folder_missing");
+    // A kit that pins no revision names no line, and asks for the folder as before.
+    const unpinned = await checkKit(await kit("run_model08"), {}, deps);
+    expect(unpinned.text!.split("\n")).toContain("  weights        not found here, pass --model <its local snapshot folder>");
+    expect((unpinned.data as Record<string, unknown>).download_line).toBeUndefined();
+  });
+
+  test("a folder of another revision gets no warm or verify: the line that gets the pinned one, then this check on its folder", async () => {
+    const d = await kit("run_model09", { uk: uk("run_model09", { warm: true }, { model: pinned }), warm: true });
+    const r = await checkKit(d, { model: snapshot(OTHER) }, { keys, machine: () => B200, env: {} });
+    expect(r.data).toMatchObject({ model_matches: "false", download_line: `hf download Qwen/Qwen3-4B --revision ${REV}` });
+    const lines = r.text!.split("\n");
+    expect(lines).toEqual(expect.arrayContaining([
+      "                 that folder is another revision than the one the kit pins",
+      "                 get the pinned one with this line (it prints its folder):",
+      `                 hf download Qwen/Qwen3-4B --revision ${REV}`,
+    ]));
+    expect(lines.at(-1)).toBe(`Next: rightnow kit check ${shellQuote((r.data as { kit_dir: string }).kit_dir)} --model <folder of revision ${REV}>`);
+    // Nothing an agent could run as it is: no warm, no verify, and the download stays the person's.
+    expect(r.next?.map((n) => n.tool)).toEqual(["rightnow_kit_check"]);
+    expect(r.next?.[0]?.arguments.model).toBe(`<folder of revision ${REV}>`);
+    const io2 = capture(true);
+    emit(io2, r);
+    expect(JSON.parse(io2.outs[0]!).next).toBeUndefined();
   });
 
   test("MODEL that is not a folder here (a repo id) is said, not refused; an explicit --model that is not one is refused", async () => {
@@ -469,8 +556,8 @@ describe("kit check names the model and its local weights, and the unit of the k
     const figures = JSON.parse(ukManifest("x").toString()).figures;
     const unsaid = await kit("run_metric02", { uk: uk("run_metric02", { figures: { ...figures, metric: undefined } }) });
     expect(((await checkKit(unsaid, {}, { keys, machine: () => B200, env: {} })).data as { metric: unknown }).metric).toBeNull();
-    const other = await kit("run_metric03", { uk: uk("run_metric03", { figures: { ...figures, metric: "joules_per_token" } }) });
-    expect((await failure(checkKit(other, {}, { keys, machine: () => B200, env: {} })))?.code).toBe("kit_manifest_invalid");
+    // A kit measured in a unit this CLI cannot show is refused by the pull itself, so it never lands.
+    expect((await failure(kit("run_metric03", { uk: uk("run_metric03", { figures: { ...figures, metric: "joules_per_token" } }) })))?.code).toBe("kit_manifest_invalid");
   });
 
   test("figures.metric_id names the unit, and figures.metric beside it is a phrase the CLI does not read", async () => {
@@ -478,12 +565,39 @@ describe("kit check names the model and its local weights, and the unit of the k
     const metric = async (run: string, f: Record<string, unknown>) => ((await checkKit(await kit(run, { uk: uk(run, { figures: { ...figures, ...f } }) }), {}, { keys, machine: () => B200, env: {} })).data as { metric: unknown }).metric;
     expect(await metric("run_metric04", { metric_id: "tok_s_per_user", metric: "output tokens per second per user" })).toBe("tok_s_per_user");
     expect(await metric("run_metric05", { metric: "output tokens per second per user" })).toBeNull();
-    const other = await kit("run_metric06", { uk: uk("run_metric06", { figures: { ...figures, metric_id: "joules_per_token", metric: "joules" } }) });
-    expect((await failure(checkKit(other, {}, { keys, machine: () => B200, env: {} })))?.code).toBe("kit_manifest_invalid");
+    // A kit measured in a unit this CLI cannot show is refused by the pull itself, so it never lands.
+    expect((await failure(kit("run_metric06", { uk: uk("run_metric06", { figures: { ...figures, metric_id: "joules_per_token", metric: "joules" } }) })))?.code).toBe("kit_manifest_invalid");
   });
 });
 
 describe("kit serve and rollback run the engine only for a person", () => {
+  test("while the kit deploy started holds the port, rollback and serve start nothing and give the one line that stops it first", async () => {
+    const home = join(root, "run_held01");
+    const d = await kit("run_held01", { dir: home });
+    const k = await openKit(d, keys);
+    const port = k.uk.serve.port;
+    const rec = (over: Record<string, unknown>) => ({ text: JSON.stringify({ pid: 4242, start: "77", boot_id: "boot-1", port, run: "run_held01", state: "started", ...over }) });
+    const at = (record: { text: string } | null): StartSystem => ({
+      ...REAL_SYSTEM, readRecord: (p) => (p === join(home, deployRecord("run_held01")) ? record : null),
+      proc: () => ({ start: "77", session: 4242, cmdline: "sh serve.sh" }), bootId: () => "boot-1",
+    });
+    const run = (name: "serve" | "rollback", system: StartSystem, extra?: string[]) =>
+      failure(stepCommand(d, name, { model, io: terminal, run: true, extra }, { keys, machine: () => B200, env: {}, platform: "linux", system, timeoutMs: 1 }));
+    for (const name of ["rollback", "serve"] as const) {
+      const e = await run(name, at(rec({})));
+      expect(e).toMatchObject({ code: "already_started", exit: "refused", data: { run: "run_held01", pid: 4242, port } });
+      expect(e?.hint).toContain(`rightnow deploy run_held01 --dir ${shellQuote(home)} --stop && rightnow kit ${name} `);
+      expect(e?.hint).toContain("nothing was stopped");
+      // On a screen the whole line stands on one line, so it is copied and run as it is.
+      const whole = personHint(e!).split("\n").filter((l) => l.includes("--stop"));
+      expect(whole).toEqual([e!.hint!.slice(e!.hint!.indexOf("rightnow deploy"))]);
+    }
+    // Another port asked for, a kit deploy started on another port, or no record: left to the engine, as before.
+    for (const e of [await run("rollback", at(rec({})), ["--port", "8123"]), await run("rollback", at(rec({ port: 8123 }))), await run("rollback", at(null))]) {
+      expect(e?.code).not.toBe("already_started");
+    }
+  });
+
   test("--run with --json is refused before anything is read", async () => {
     const e = await failure(serverKit("serve", join(homedir(), "no-such-kit"), { io, run: true }, { keys }));
     expect(e?.code).toBe("usage");
@@ -560,6 +674,18 @@ describe("each step says what to run next, as a command line and as the MCP tool
     expect((await checkKit(plain, {}, { ...deps, machine: () => MAC })).next).toBeUndefined();
   });
 
+  test("kit check on another GPU names no warm or verify: a verify there would never count", async () => {
+    const H100: Report = { ...B200, gpu: { ...B200.gpu!, name: "NVIDIA H100 80GB HBM3" } };
+    for (const o of [{ warm: true }, {}]) {
+      const r = await checkKit(await kit(o.warm ? "run_next08" : "run_next09", o), { model }, { ...deps, machine: () => H100 });
+      expect((r.data as { fits: { gpu: string } }).fits.gpu).toBe("false");
+      expect(r.next).toBeUndefined();
+      const lines = r.text!.split("\n");
+      expect(lines.at(-1)).toBe("Next: on a Linux machine with 1x NVIDIA B200, rightnow kit check <kit folder>");
+      expect(lines.some((l) => /^ {2}serve /.test(l))).toBe(false);
+    }
+  });
+
   test.skipIf(!linux)("kit warm on a kit with no warm step runs nothing and gives verify next", async () => {
     const d = await kit("run_next03");
     const r = await warmKit(d, { model, io }, deps);
@@ -594,39 +720,87 @@ describe("each step says what to run next, as a command line and as the MCP tool
     const d = await kit("run_next04");
     const k = await openKit(d, keys);
     copyFileSync(join(k.dir, "verify", "out.json"), join(ensureVerifyWork(k.manifest.kit_id), VERIFY_OUT));
+    // As a verify of this model's folder leaves it: the folder it measured is kept beside the result.
+    writeVerifyModel(ensureVerifyWork(k.manifest.kit_id), realpathSync(model));
     const withApi = { ...deps, session: async () => session };
     const r = await verifyKit(d, { model, post: false, last: true }, io, withApi);
     expect((r.data as Verified).program.verdict).toBe("verified");
     expect(r.next?.map((n) => n.tool)).toEqual(["rightnow_kit_verify", "rightnow_kit_serve"]);
-    expect(r.next?.[0]?.arguments).toEqual({ dir: k.dir, last: true, post: true });
+    // The send names the folder the kept numbers measured, so it stays bound to those weights.
+    expect(r.next?.[0]?.arguments).toEqual({ dir: k.dir, model: realpathSync(model), last: true, post: true });
     expect(r.next?.[1]?.argv).toEqual(["rightnow", "kit", "serve", k.dir, "--model", realpathSync(model), "--json"]);
-    expect(r.text).toContain(`rightnow kit verify ${shellQuote(k.dir)} --last --post`);
-    expect(r.text).toContain(`Serve it: rightnow kit serve ${shellQuote(k.dir)} --model`);
+    expect(r.text).toContain(`rightnow kit verify ${shellQuote(k.dir)} --model ${shellQuote(realpathSync(model))} --last --post`);
+    expect(r.text).toContain(`Start serving in this terminal:\n  ${shellQuote(selfBin())} kit serve ${shellQuote(k.dir)} --model ${shellQuote(realpathSync(model))} --run`);
     const posted = await verifyKit(d, { post: true, last: true }, io, withApi);
     expect(posted.next?.map((n) => n.tool)).toEqual(["rightnow_kit_serve"]);
-    expect(posted.next?.[0]?.arguments).toMatchObject({ model: "<model folder>" });
+    // With no --model and no MODEL, the serve line names the folder the kept numbers measured, never a folder to fill in.
+    expect(posted.next?.[0]?.arguments).toMatchObject({ model: realpathSync(model) });
   });
 
-  test("a fault that is RightNow's to fix says to stop and have the person report the run", async () => {
-    const e = forRun(new CliError("kit_archive_invalid", "x", "refused", `Nothing was installed. ${tellPerson()}`), "run_abc123") as CliError;
-    expect(e.hint).toBe(`Nothing was installed. Stop and tell the person: report run run_abc123 to RightNow (${runPage("run_abc123")}).`);
+  test("a fault found with no run at hand names the run's support page once the run is known", async () => {
+    const e = forRun(new CliError("kit_archive_invalid", "x", "refused", writeLast("Nothing was installed. Run the same kit pull again.")), "run_abc123") as CliError;
+    expect(e.hint).toBe(`Nothing was installed. Run the same kit pull again. ${reportTo("run_abc123")}`);
     expect(e.code).toBe("kit_archive_invalid");
-    expect(tellPerson("run_abc123", "If it repeats")).toBe(`If it repeats, stop and tell the person: report run run_abc123 to RightNow (${runPage("run_abc123")}).`);
+    // A hint that already names a run keeps it.
+    const named = new CliError("kit_archive_invalid", "x", "refused", writeLast("Run the same kit pull again.", "run_other1"));
+    expect(forRun(named, "run_abc123")).toBe(named);
     // A hint that is the person's own to act on is left as it is.
     const own = new CliError("usage", "x", "usage", "Give the folder.");
     expect(forRun(own, "run_abc123")).toBe(own);
   });
 });
 
+describe("a kit made for two GPUs", () => {
+  const two: Report = { ...B200, gpu: { ...B200.gpu!, count: 2 }, gpus: [0, 1].map((index) => ({ index, busy: false, memory_used_mib: 0 })) };
+  const unread: Report = { ...B200, gpu: null, gpus: null };
+  const deps = (machine: Report) => ({ keys, machine: () => machine, env: {}, platform: "linux" });
+
+  for (const step of ["warm", "verify"] as const) {
+    test(`kit ${step} refuses one idle GPU before starting and accepts two`, async () => {
+      const dir = await kit(`run_count_${step}`, { warm: true, gpuCount: 2 });
+      const run = (machine: Report, allowUnread = false) => step === "warm"
+        ? warmKit(dir, { model, io, allowUnread }, deps(machine))
+        : verifyKit(dir, { model, post: false, last: false, allowUnread }, io, deps(machine));
+      const reached = new Error("Reached the kit program");
+      const runner = spyOn(local, "runStep").mockRejectedValue(reached);
+      try {
+        for (const allow of [false, true]) {
+          const e = await failure(run(B200, allow));
+          expect(e?.code).toBe("kit_does_not_fit");
+          expect(e?.exit).toBe("machine");
+          expect(EXIT[e!.exit]).toBe(8);
+          expect(e?.message).toContain("at least 2 GPUs");
+          expect(e?.message).toContain("this machine has 1");
+        }
+        expect((await failure(run({ ...B200, gpus: null }, true)))?.code).toBe("kit_does_not_fit");
+        expect((await failure(run(unread)))?.code).toBe("gpu_unread");
+        expect(runner).not.toHaveBeenCalled();
+        await expect(run(two)).rejects.toBe(reached);
+        await expect(run(unread, true)).rejects.toBe(reached);
+      } finally {
+        runner.mockRestore();
+      }
+    });
+  }
+
+  test("kit verify --detach refuses one GPU and --last still reads the kept result", async () => {
+    const dir = await kit("run_count_last", { gpuCount: 2 });
+    const k = await openKit(dir, keys);
+    copyFileSync(join(k.dir, "verify", "out.json"), join(ensureVerifyWork(k.manifest.kit_id), VERIFY_OUT));
+    const e = await failure(verifyKit(dir, { model, post: false, last: false, detach: true }, io, deps(B200)));
+    expect(e?.code).toBe("kit_does_not_fit");
+    expect(e?.message).toContain("at least 2 GPUs");
+    expect(e?.data).toMatchObject({ fits: { gpu: "false" } });
+    expect(existsSync(join(ensureVerifyWork(k.manifest.kit_id), DETACH_RECORD))).toBe(false);
+    const result = await verifyKit(dir, { post: false, last: true }, io, deps(B200));
+    expect((result.data as Verified).program.verdict).toBe("verified");
+    expect(result.next?.some((n) => n.tool === "rightnow_kit_serve")).toBe(false);
+  });
+});
+
 describe("a GPU in use is told from a free one before warm or verify", () => {
   type Ran = { ok: boolean; out: string };
-  const nvidia = (argv: string[]): Ran => {
-    const k = argv.join(" ");
-    if (k.startsWith("nvidia-smi --query-gpu=name")) return { ok: true, out: "NVIDIA B200, 183359, 580.65.06\nNVIDIA B200, 183359, 580.65.06\n" };
-    if (k.startsWith("nvidia-smi --query-gpu=index,uuid,memory.used")) return { ok: true, out: "0, GPU-a, 40000\n1, GPU-b, 200\n" };
-    if (k.startsWith("nvidia-smi --query-compute-apps")) return { ok: true, out: "GPU-a, 1234\n" };
-    return { ok: false, out: "" };
-  };
+  const nvidia = nvidiaSmi([nvGpu("NVIDIA B200", 0, { uuid: "GPU-a", used: 40000 }), nvGpu("NVIDIA B200", 1, { uuid: "GPU-b", used: 200 })], { apps: "GPU-a, 1234\n" });
   const again = nextStep(["kit", "verify"], { name: "dir", value: "/kits/kit-a" }, { model: "/m" });
   const refused = (f: () => void): CliError | null => {
     try {
@@ -637,8 +811,15 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     return null;
   };
 
-  test("doctor reads each GPU's use by index, and no GPU id or process id reaches the report", () => {
-    const r = doctor(nvidia);
+  test("the GPU guard counts every GPU, busy or idle", () => {
+    expect(refused(() => gpuGuard(B200, 2, {}, again))?.code).toBe("kit_does_not_fit");
+    const busy = { ...B200, gpus: [{ index: 0, memory_used_mib: 40000, busy: true }] };
+    expect(refused(() => gpuGuard(busy, 2, {}, again))?.code).toBe("kit_does_not_fit");
+    expect(refused(() => gpuGuard(busy, 1, {}, again))?.code).toBe("gpu_busy");
+  });
+
+  test("doctor reads each GPU's use by index, and no GPU id or process id reaches the report", async () => {
+    const r = await doctor(nvidia);
     expect(r.gpus).toEqual([{ index: 0, memory_used_mib: 40000, busy: true }, { index: 1, memory_used_mib: 200, busy: false }]);
     expect(r.free_gpus).toEqual([1]);
     expect(JSON.stringify(r)).not.toContain("GPU-a");
@@ -646,8 +827,8 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     expect(r.checks.find((c) => c.id === "gpu")?.why).toContain("In use (it may be serving): GPU 0.");
   });
 
-  test("an engine is not started on a GPU in use: the free ones are named, with the line to run on them", () => {
-    const m = doctor(nvidia);
+  test("an engine is not started on a GPU in use: the free ones are named, with the line to run on them", async () => {
+    const m = await doctor(nvidia);
     const e = refused(() => gpuGuard(m, 1, {}, again));
     expect(e?.code).toBe("gpu_busy");
     expect(e?.exit).toBe("machine");
@@ -667,9 +848,31 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     expect(refused(() => gpuGuard(m, 1, {}, again, true))?.code).toBe("gpu_busy");
   });
 
+  test("GPUs chosen by their UUID are matched to the cards read here; a choice that matches none reads as unread", async () => {
+    const m = await doctor(nvidia);
+    // Card 0 is busy, card 1 free: NVIDIA's own ids name them as well as their index does.
+    expect(refused(() => gpuGuard(m, 1, { CUDA_VISIBLE_DEVICES: "GPU-a" }, again))?.code).toBe("gpu_busy");
+    expect(refused(() => gpuGuard(m, 1, { CUDA_VISIBLE_DEVICES: " GPU-b " }, again))).toBeNull();
+    expect(refused(() => gpuGuard(m, 1, { CUDA_VISIBLE_DEVICES: "1,GPU-a" }, again))?.code).toBe("gpu_busy");
+    // A UUID, a MIG instance or an index this machine does not show: which card it is cannot be told.
+    for (const listed of ["GPU-zzz", "MIG-1a2b", "7", "1,GPU-zzz"]) {
+      const e = refused(() => gpuGuard(m, 1, { CUDA_VISIBLE_DEVICES: listed }, again));
+      expect(e?.code, listed).toBe("gpu_unread");
+      expect(e?.data, listed).toEqual({ needs: 1 });
+      expect(e?.hint, listed).toContain("--allow-unread-gpus");
+      // The refused choice is never echoed.
+      expect(`${e?.message} ${e?.hint}`, listed).not.toContain(listed.split(",").at(-1)!);
+      expect(refused(() => gpuGuard(m, 1, { CUDA_VISIBLE_DEVICES: listed }, again, true)), listed).toBeNull();
+    }
+    // The UUIDs stay in memory: a copy of the report, as a JSON round trip makes, keeps none of them.
+    const copy: Report = JSON.parse(JSON.stringify(m));
+    expect(refused(() => gpuGuard(copy, 1, { CUDA_VISIBLE_DEVICES: "GPU-b" }, again))?.code).toBe("gpu_unread");
+    expect(refused(() => gpuGuard(copy, 1, { CUDA_VISIBLE_DEVICES: "1" }, again))).toBeNull();
+  });
+
   test("gpu_unread is a machine refusal a person reads in plain words", () => {
     expect(ERRORS.gpu_unread.exit).toBe("machine");
-    expect(ERRORS.gpu_unread.say).toBe("This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them. Check nvidia-smi, or pass --allow-unread-gpus to start anyway.");
+    expect(ERRORS.gpu_unread.say).toBe("This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them. Check nvidia-smi. Pass --allow-unread-gpus only when no engine or server runs on them.");
     expect(ERRORS.gpu_unread.next).toContain("allow_unread_gpus");
   });
 
@@ -697,14 +900,14 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     }
   });
 
-  test("on AMD, the memory in use decides, and HIP_VISIBLE_DEVICES names the GPUs", () => {
+  test("on AMD, the memory in use decides, and HIP_VISIBLE_DEVICES names the GPUs", async () => {
     const amd = (argv: string[]): Ran => {
       const k = argv.join(" ");
       if (k.startsWith("rocm-smi --showproductname")) return { ok: true, out: JSON.stringify({ card0: { "Card Series": "MI355X", "VRAM Total Memory (B)": String(288 * 1024 ** 3) }, card1: { "Card Series": "MI355X" }, system: { "Driver version": "6.12.12" } }) };
       if (k === "rocm-smi --showmeminfo vram --json") return { ok: true, out: JSON.stringify({ card1: { "VRAM Total Used Memory (B)": String(10 * 1024 ** 2) }, card0: { "VRAM Total Used Memory (B)": String(200 * 1024 ** 3) } }) };
       return { ok: false, out: "" };
     };
-    const m = doctor(amd);
+    const m = await doctor(amd);
     expect(m.gpus?.map((g) => [g.index, g.busy])).toEqual([[0, true], [1, false]]);
     expect(refused(() => gpuGuard(m, 1, {}, again))?.hint).toContain("HIP_VISIBLE_DEVICES=1 rightnow kit verify");
     expect(refused(() => gpuGuard(m, 1, { HIP_VISIBLE_DEVICES: "1" }, again))).toBeNull();
@@ -737,6 +940,23 @@ describe("kit verify --last reads a kept result only when one was written and no
     expect(busy?.hint).toContain(join(k.dir, ".rightnow-verify.log"));
     rmSync(join(work, LOCK));
     expect(((await verifyKit(d, { post: false, last: true }, io, deps)).data as Verified).program.verdict).toBe("verified");
+  });
+
+  test("it ends with exit 0 only when the result counts as verified here, else 3, so `kit verify && kit serve` never serves a kit that did not pass", async () => {
+    const exits: Record<string, unknown> = {};
+    for (const [i, verdict] of (["verified", "below_our_measure", "not_comparable", "failed"] as const).entries()) {
+      const run = `run_exit0${i}`;
+      const d = await kit(run, { out: measured(sha(uk(run)), { verdict }) });
+      const k = await openKit(d, keys);
+      copyFileSync(join(k.dir, "verify", "out.json"), join(ensureVerifyWork(k.manifest.kit_id), VERIFY_OUT));
+      const r = await verifyKit(d, { post: false, last: true }, io, { keys, machine: () => B200, env: {} });
+      exits[verdict] = r.exit ?? "ok";
+      expect((r.data as Verified).program.verdict).toBe(verdict);
+      // The exit and the serve step say the same thing.
+      expect((r.next ?? []).some((n) => n.tool === "rightnow_kit_serve")).toBe(verdict === "verified" && r.exit === undefined && (r.data as { verified_folder: string | null }).verified_folder !== null);
+    }
+    expect(exits).toEqual({ verified: "ok", below_our_measure: "refused", not_comparable: "refused", failed: "refused" });
+    expect(EXIT.refused).toBe(3);
   });
 });
 
@@ -780,6 +1000,22 @@ describe("measured numbers are never lost to a post that fails, or measured wher
     }
   });
 
+  test("a refused post's send line names the model folder the kept numbers measured, so it stays bound to those weights", async () => {
+    const d = await kept("run_post05");
+    const k = await openKit(d, keys);
+    writeVerifyModel(ensureVerifyWork(k.manifest.kit_id), realpathSync(model));
+    const api2 = refusingApi();
+    try {
+      const deps = { keys, machine: () => B200, env: {}, session: async () => api2.session };
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, deps));
+      expect(e?.code).toBe("verify_invalid");
+      expect(e?.hint).toContain(`Send them later without measuring again: rightnow kit verify ${shellQuote(d)} --model ${shellQuote(realpathSync(model))} --last --post --json.`);
+      expect(e?.next?.[0]?.arguments).toEqual({ dir: d, model: realpathSync(model), last: true, post: true });
+    } finally {
+      api2.stop();
+    }
+  });
+
   test("a post the server does not answer yet (410) says to send the kept numbers later, never to measure again", async () => {
     const d = await kept("run_post03");
     const api2 = refusingApi(410);
@@ -787,13 +1023,187 @@ describe("measured numbers are never lost to a post that fails, or measured wher
       const deps = { keys, machine: () => B200, env: {}, session: async () => api2.session };
       const e = await failure(verifyCommand(d, { post: true, last: true }, io, deps));
       expect(e?.code).toBe("not_open");
-      expect(e?.hint?.startsWith("Nothing was sent. The measured numbers are kept.")).toBe(true);
+      // The post left and RightNow refused it: nothing was recorded, which "Nothing was sent" did not say.
+      expect(e?.hint?.startsWith("RightNow did not record them. The measured numbers are kept.")).toBe(true);
       expect(e?.hint).not.toContain("same command again");
-      expect(e?.hint?.endsWith("Optimizations are not open yet: tell the person, and send them once they are.")).toBe(true);
+      expect(e?.hint?.endsWith("RightNow Optimizations are not open yet: tell the person, and send them once they open.")).toBe(true);
       expect(e?.next?.[0]?.arguments).toEqual({ dir: d, last: true, post: true });
       expect(api2.posts()).toBe(1);
     } finally {
       api2.stop();
+    }
+  });
+
+  test("numbers whose answer was cut, or a proxy's own 503 answered, may have reached RightNow: sent once, never 'Nothing was sent'; a proxy's refusal reached nothing", async () => {
+    // Each POST answered as `answer` says, once its head is in; counted.
+    const { createServer } = await import("node:net");
+    const front = async (answer: (s: import("node:net").Socket) => void) => {
+      let posts = 0;
+      const open = new Set<import("node:net").Socket>();
+      const server = createServer((s) => {
+        open.add(s);
+        s.on("close", () => open.delete(s));
+        s.on("error", () => {});
+        let head = "";
+        s.on("data", (b) => {
+          if (head.includes("\r\n\r\n")) return;
+          head += b.toString("latin1");
+          if (!head.includes("\r\n\r\n")) return;
+          posts++;
+          answer(s);
+        });
+      });
+      await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+      const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      return { deps: { keys, machine: () => B200, env: {}, session: async () => ({ ...session, base }) }, posts: () => posts, stop: () => { for (const s of open) s.destroy(); server.close(); } };
+    };
+    const d = await kept("run_post06");
+    const send = { dir: d, last: true, post: true };
+    // The answer began, then its connection ended: RightNow got the numbers.
+    const cut = await front((s) => s.write('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"verd', () => setTimeout(() => s.destroy(), 50)));
+    try {
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, cut.deps));
+      expect(cut.posts()).toBe(1);
+      expect([e?.code, e?.data]).toEqual(["network", { cause: "answer_lost" }]);
+      expect(e?.hint).toContain("The numbers may have reached RightNow, and its answer did not arrive.");
+      expect(e?.hint).not.toContain("Nothing was sent");
+      expect(e?.next?.[0]?.arguments).toEqual(send);
+    } finally {
+      cut.stop();
+    }
+    // A proxy's own 503 page after it passed the send on: the numbers carry their key, so they are sent again as on any
+    // busy answer, and RightNow records them once whatever reached it. Past the tries, they may have reached RightNow.
+    const busy = await front((s) => s.end("HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 21\r\nConnection: close\r\n\r\n<html>upstream</html>"));
+    const draw = spread.draw;
+    spread.draw = () => 0;
+    try {
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, busy.deps));
+      expect(busy.posts()).toBe(4);
+      expect(e?.code).toBe("server");
+      expect(e?.hint).toContain("The numbers may have reached RightNow, and its answer held no verdict.");
+      expect(e?.hint).not.toContain("Nothing was");
+      expect(e?.hint).not.toContain("did not record");
+    } finally {
+      spread.draw = draw;
+      busy.stop();
+    }
+    // A proxy or firewall that refused the send: it never reached RightNow, and the step is the person's.
+    const wall = await front((s) => s.end("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: 26\r\nConnection: close\r\n\r\n<html>Site blocked.</html>"));
+    try {
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, wall.deps));
+      expect([e?.code, e?.data]).toEqual(["network", { cause: "proxy" }]);
+      expect(e?.hint?.startsWith("Nothing reached RightNow. The measured numbers are kept.")).toBe(true);
+      expect(e?.hint).toContain("tell the person, and send them once it lets https://www.rightnowai.co through.");
+      expect(e?.hint).not.toContain("may have reached");
+    } finally {
+      wall.stop();
+    }
+  });
+
+  test("the numbers carry a key of their own bytes, the same on every send, so a send again after a lost answer is recorded once", async () => {
+    const d = await kept("run_post10");
+    const deps = { keys, machine: () => B200, env: {}, session: async () => session };
+    const at = api.seen.length;
+    await verifyCommand(d, { post: true, last: true }, io, deps);
+    await verifyCommand(d, { post: true, last: true }, io, deps);
+    const sent = api.seen.slice(at).filter((x) => x.method === "POST" && x.path === "/optimizations/run_post10/verify");
+    expect(sent).toHaveLength(2);
+    for (const x of sent) {
+      expect(x.body).not.toBeNull();
+      // "v", then the sha256 of the exact bytes RightNow received, in base64url with no padding: 44 characters.
+      expect(x.key).toBe("v" + createHash("sha256").update(x.body!, "utf8").digest("base64url"));
+      expect(x.key).toMatch(/^v[A-Za-z0-9_-]{43}$/);
+    }
+    expect(sent[1]!.key).toBe(sent[0]!.key);
+  });
+
+  test("numbers RightNow already holds other numbers for under their key are measured again, never sent the same", async () => {
+    const d = await kept("run_post11");
+    const api2 = refusingApi(422, "idempotency_key_reused");
+    try {
+      const deps = { keys, machine: () => B200, env: {}, session: async () => api2.session };
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, deps));
+      expect([e?.code, e?.exit]).toEqual(["idempotency_key_reused", "refused"]);
+      expect(e?.message).toBe("RightNow already holds other numbers sent with this key, so it did not record these.");
+      expect(e?.hint).toBe(`RightNow did not record them: it already holds other numbers sent with the same key, and these same numbers sent again get the same answer. They are kept here. Show them: rightnow kit verify ${shellQuote(d)} --last --json. Measure again on a GPU that is not serving, then send the new numbers: rightnow kit verify ${shellQuote(d)} --model <model folder> --post --json.`);
+      expect(e?.hint).not.toContain("without measuring again");
+      expect(e?.next).toEqual([{ argv: ["rightnow", "kit", "verify", d, "--model", "<model folder>", "--post", "--json"], tool: "rightnow_kit_verify", arguments: { dir: d, model: "<model folder>", post: true } }]);
+      expect(api2.posts()).toBe(1);
+    } finally {
+      api2.stop();
+    }
+  });
+
+  test("numbers that never left this machine say Nothing was sent", async () => {
+    const d = await kept("run_post07");
+    const closed = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null) });
+    const base = `http://127.0.0.1:${closed.port}`;
+    closed.stop(true);
+    const deps = { keys, machine: () => B200, env: {}, session: async () => ({ ...session, base }) };
+    const e = await failure(verifyCommand(d, { post: true, last: true }, io, deps));
+    expect([e?.code, e?.data]).toEqual(["network", { cause: "refused" }]);
+    expect(e?.hint?.startsWith("Nothing was sent. The measured numbers are kept.")).toBe(true);
+  });
+
+  test("a slow send ends on the verify's own bound, under the site's 55 s, so the site's later 503 never reads as nothing recorded", async () => {
+    // RightNow's site waits 55 s for the API, then answers its own 503 not_available_yet (Retry-After 10), after the API
+    // may have taken the numbers. The verify's own bound ends first: one send, and it may have reached RightNow.
+    expect(VERIFY_POST_MS).toBeLessThan(55_000);
+    const d = await kept("run_post08");
+    let posts = 0;
+    const site = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async (req) => {
+        if (req.method === "POST" && new URL(req.url).pathname.endsWith("/verify")) posts++;
+        await Bun.sleep(1_500);
+        return Response.json({ error: { code: "not_available_yet", message: "This is not available yet. Try again later." } }, { status: 503, headers: { "Retry-After": "10" } });
+      },
+    });
+    try {
+      const deps = { keys, machine: () => B200, env: {}, session: async () => ({ ...session, base: `http://127.0.0.1:${site.port}` }), postMs: 300 };
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, deps));
+      expect(posts).toBe(1);
+      expect([e?.code, e?.data]).toEqual(["network", { cause: "timeout" }]);
+      expect(e?.hint).toContain("The numbers may have reached RightNow, and its answer did not arrive.");
+      expect(e?.hint).not.toContain("did not record");
+      expect(e?.hint).not.toContain("Nothing was");
+    } finally {
+      site.stop(true);
+    }
+  }, 30_000);
+
+  test("a proxy that asks for its own sign-in keeps its step for the agent and the person, beside the line that sends the kept numbers", async () => {
+    const d = await kept("run_post09");
+    const send = `rightnow kit verify ${shellQuote(d)} --last --post`;
+    const proxy = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("<html>Proxy sign-in</html>", { status: 407, headers: { "Proxy-Authenticate": 'Basic realm="corp"', "Content-Type": "text/html" } }) });
+    try {
+      const deps = { keys, machine: () => B200, env: {}, session: async () => ({ ...session, base: `http://127.0.0.1:${proxy.port}` }) };
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, deps));
+      expect([e?.code, e?.data]).toEqual(["network", { cause: "proxy" }]);
+      expect(e?.hint?.startsWith("Nothing reached RightNow. The measured numbers are kept.")).toBe(true);
+      expect(e?.hint).toContain("HTTPS_PROXY (http://user:password@proxy:port)");
+      expect(e?.hint).toContain("Never set it yourself.");
+      // The person reads the proxy's own step, then the line that sends the kept numbers, never one that measures again.
+      // Read with its wrapping folded back into one line.
+      const person = personHint(e!).replace(/\s+/g, " ");
+      expect(person).toContain("Put them in HTTPS_PROXY (http://user:password@proxy:port)");
+      expect(person).toContain(`Then send the measured numbers without measuring again: ${send}.`);
+      expect(person).not.toContain("--json");
+      expect(person).not.toContain("Then run the command again");
+    } finally {
+      proxy.stop(true);
+    }
+    const wall = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("<html>Site blocked.</html>", { status: 403, headers: { "Content-Type": "text/html" } }) });
+    try {
+      const deps = { keys, machine: () => B200, env: {}, session: async () => ({ ...session, base: `http://127.0.0.1:${wall.port}` }) };
+      const e = await failure(verifyCommand(d, { post: true, last: true }, io, deps));
+      expect(e?.hint).not.toContain("HTTPS_PROXY");
+      const person = personHint(e!).replace(/\s+/g, " ");
+      expect(person).toContain("Ask your IT team to let https://www.rightnowai.co through it");
+      expect(person).toContain(`Then send the measured numbers without measuring again: ${send}.`);
+    } finally {
+      wall.stop(true);
     }
   });
 
@@ -861,6 +1271,23 @@ describe("a long step says it runs, can be stopped from outside, and a failure c
     const unread = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpus: null }), env: {} });
     expect((unread.data as { free_gpus: unknown }).free_gpus).toBeNull();
     expect(unread.text!.split("\n")).toContain(`  verify         needs ${need} free GPU${need === 1 ? "" : "s"}, up to ${minutes} min`);
+  });
+
+  test("kit check says how many GPUs this machine has, so deploy can tell a kit that needs every one of them", async () => {
+    const d = await kit("run_gpus02");
+    for (const count of [1, 8]) {
+      const r = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpu: { ...B200.gpu!, count } }), env: {} });
+      expect((r.data as { machine_gpus: unknown }).machine_gpus).toBe(count);
+    }
+    // No GPU read here: none is said.
+    const none = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpu: null, gpus: null }), env: {} });
+    expect((none.data as { machine_gpus: unknown }).machine_gpus).toBeNull();
+  });
+
+  test("kit verify's summary says where to go when too few GPUs here are free: deploy names what to stop first", () => {
+    const verify = KIT_COMMANDS.find((c) => c.words.join(" ") === "kit verify")!;
+    expect(verify.summary).toContain("Use a GPU that is not serving.");
+    expect(verify.summary).toContain("When too few GPUs here are free, rightnow deploy RUN says what to stop first (needs_free_gpu).");
   });
 
   test("a verify in the background starts only on Linux, and --detach with --last is refused", async () => {
@@ -958,51 +1385,135 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
     expect(fits(order(), on("NVIDIA B200", null), "sm_100").gpu).toBe("true");
     expect(fits(order(), on("NVIDIA B200 SXM6 180GB", "sm_100"), null).gpu).toBe("false");
     expect(fits(order(), on("NVIDIA B200", "sm_100")).gpu).toBe("true");
-    // A letter after the kit's digits must match exactly: a compute capability carries none, so the name decides.
-    expect(fits(order(), on("NVIDIA B200 SXM6 180GB", "sm_100"), "sm_100a").gpu).toBe("false");
-    expect(fits(order(), on("NVIDIA B200", "sm_100"), "sm_100a").gpu).toBe("true");
+    // A letter after the kit's digits is the target's own suffix: the digits decide, whatever the card's name says.
+    expect(fits(order(), on("NVIDIA B200 SXM6 180GB", "sm_100"), "sm_100a").gpu).toBe("true");
+    expect(fits(order(), on("NVIDIA B200", "sm_90"), "sm_100a").gpu).toBe("false");
+    // The measured card's memory, when the kit names it, decides between cards of one type: within a tenth of it.
+    expect(fits(order(), on("NVIDIA B200", "sm_100"), "sm_100", 180).gpu).toBe("true");
+    expect(fits(order(), { ...on("NVIDIA B200", "sm_100"), gpu: { ...on("NVIDIA B200", "sm_100").gpu!, memory_gb: 141 } }, "sm_100", 180).gpu).toBe("false");
     // Not Linux, or no GPU read: as before.
     expect(fits(order(), { ...on("NVIDIA B200", "sm_100"), os: "darwin" }, "sm_100").gpu).toBe("false");
     expect(fits(order(), { ...B200, gpu: null }, "sm_100").gpu).toBe("unknown");
   });
 
-  test("nvidia-smi's compute capability is read as the GPU type, and a driver without it is asked again without it", () => {
+  test("nvidia-smi's compute capability is read as the GPU type, and a driver without it is asked again without it", async () => {
     expect([smOf("10.0"), smOf("9.0"), smOf("12.1"), smOf(" 8.6 "), smOf("[N/A]"), smOf(undefined), smOf("100.0")]).toEqual(["sm_100", "sm_90", "sm_121", "sm_86", null, null, null]);
     const asked: string[] = [];
-    const withCap = (argv: string[]) => {
+    const noting = (smi: (argv: string[]) => { ok: boolean; out: string }) => (argv: string[]) => {
       asked.push(argv.join(" "));
-      if (argv[1] === "--query-gpu=name,memory.total,driver_version,compute_cap") return { ok: true, out: "NVIDIA B200 SXM6 180GB, 183359, 580.65.06, 10.0\n" };
-      return { ok: argv.length === 1, out: "CUDA Version: 13.0" };
+      return smi(argv);
     };
-    expect(readNvidia(withCap)).toMatchObject({ name: "NVIDIA B200 SXM6 180GB", count: 1, sm: "sm_100", runtime: "13.0" });
+    const withCap = noting(nvidiaSmi([nvGpu("NVIDIA B200 SXM6 180GB", 0, { cap: "10.0" })]));
+    expect(await readNvidia(withCap)).toMatchObject({ name: "NVIDIA B200 SXM6 180GB", count: 1, sm: "sm_100", runtime: "13.0" });
     expect(asked.filter((a) => a.includes("--query-gpu"))).toHaveLength(1);
     asked.length = 0;
-    const oldDriver = (argv: string[]) => {
-      asked.push(argv.join(" "));
-      if (argv[1]?.includes("compute_cap")) return { ok: false, out: "Field \"compute_cap\" is not a valid field to query." };
-      if (argv[1] === "--query-gpu=name,memory.total,driver_version") return { ok: true, out: "NVIDIA B200, 183359, 535.10.01\n" };
-      return { ok: false, out: "" };
-    };
-    expect(readNvidia(oldDriver)).toMatchObject({ name: "NVIDIA B200", count: 1, driver: "535.10.01", sm: null });
-    expect(asked.filter((a) => a.includes("--query-gpu"))).toEqual(["nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap --format=csv,noheader,nounits", "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits"]);
+    const oldDriver = noting(nvidiaSmi([nvGpu("NVIDIA B200", 0, { driver: "535.10.01" })]));
+    expect(await readNvidia(oldDriver)).toMatchObject({ name: "NVIDIA B200", count: 1, driver: "535.10.01", sm: null });
+    expect(asked.filter((a) => a.includes("--query-gpu"))).toEqual([
+      "nvidia-smi --query-gpu=name,memory.total,driver_version,index,uuid,memory.used,compute_cap --format=csv,noheader,nounits",
+      "nvidia-smi --query-gpu=name,memory.total,driver_version,index,uuid,memory.used --format=csv,noheader,nounits",
+    ]);
   });
 
-  test("a query that ran out of time is not asked again, and a machine of mixed GPU types names no type", () => {
+  test("a query that ran out of time is not asked again, and a machine of mixed GPU types names no type", async () => {
     const asked: string[] = [];
     const hung = (argv: string[]) => {
       asked.push(argv.join(" "));
       return { ok: false, out: "", timedOut: true };
     };
-    expect(readNvidia(hung)).toBeNull();
+    expect(await readNvidia(hung)).toBeNull();
     expect(asked.filter((a) => a.includes("--query-gpu"))).toHaveLength(1);
-    const mixed = (argv: string[]) => argv[1]?.includes("compute_cap")
-      ? { ok: true, out: "NVIDIA B200, 183359, 580.65.06, 10.0\nNVIDIA H100 80GB HBM3, 81559, 580.65.06, 9.0\n" }
-      : { ok: argv.length === 1, out: "CUDA Version: 13.0" };
-    expect(readNvidia(mixed)).toMatchObject({ name: "NVIDIA B200", count: 2, sm: null });
-    const same = (argv: string[]) => argv[1]?.includes("compute_cap")
-      ? { ok: true, out: "NVIDIA B200, 183359, 580.65.06, 10.0\nNVIDIA B200, 183359, 580.65.06, 10.0\n" }
-      : { ok: argv.length === 1, out: "CUDA Version: 13.0" };
-    expect(readNvidia(same)).toMatchObject({ count: 2, sm: "sm_100" });
+    const mixed = nvidiaSmi([nvGpu("NVIDIA B200", 0, { cap: "10.0" }), nvGpu("NVIDIA H100 80GB HBM3", 1, { cap: "9.0", mib: 81559 })]);
+    expect(await readNvidia(mixed)).toMatchObject({ name: "NVIDIA B200", count: 2, sm: null, mixed: true });
+    // The same compute capability under two names (H100 and H200 are both sm_90) is two types too.
+    const twoNames = nvidiaSmi([nvGpu("NVIDIA H100 80GB HBM3", 0, { cap: "9.0", mib: 81559 }), nvGpu("NVIDIA H200", 1, { cap: "9.0", mib: 143771 })]);
+    expect(await readNvidia(twoNames)).toMatchObject({ count: 2, sm: "sm_90", mixed: true });
+    const same = nvidiaSmi([nvGpu("NVIDIA B200", 0, { cap: "10.0" }), nvGpu("NVIDIA B200", 1, { cap: "10.0" })]);
+    expect(await readNvidia(same)).toMatchObject({ count: 2, sm: "sm_100" });
+    expect("mixed" in (await readNvidia(same))!).toBe(false);
+  });
+
+  test("doctor asks nvidia-smi what each GPU is and how much of it is in use in one --query-gpu read", async () => {
+    const asked: string[] = [];
+    const smi = nvidiaSmi([nvGpu("NVIDIA B200", 0, { cap: "10.0", uuid: "GPU-a", used: 40000 }), nvGpu("NVIDIA B200", 1, { cap: "10.0", uuid: "GPU-b" })], { apps: "GPU-a, 1234\n" });
+    const r = await doctor((argv) => {
+      asked.push(argv.join(" "));
+      return smi(argv);
+    });
+    expect(r.gpu).toMatchObject({ name: "NVIDIA B200", count: 2, sm: "sm_100", runtime: "13.0" });
+    expect(r.gpus).toEqual([{ index: 0, memory_used_mib: 40000, busy: true }, { index: 1, memory_used_mib: 0, busy: false }]);
+    const smiCalls = asked.filter((a) => a.startsWith("nvidia-smi"));
+    expect(smiCalls.filter((a) => a.includes("--query-gpu"))).toHaveLength(1);
+    // That read, the header with the CUDA version, and the compute processes: nothing is asked twice.
+    expect(smiCalls).toHaveLength(3);
+    expect(new Set(smiCalls).size).toBe(3);
+  });
+
+  test("doctor reads the GPUs, the engine, systemd and the disk at the same time, not one after another", async () => {
+    let running = 0;
+    let most = 0;
+    const smi = nvidiaSmi([nvGpu("NVIDIA B200", 0, { cap: "10.0" })]);
+    // Every program answers after a while, as a real one does: the engine's own command longest.
+    const slow = async (argv: string[]) => {
+      running++;
+      most = Math.max(most, running);
+      await Bun.sleep(argv[0] === "vllm" ? 300 : 100);
+      running--;
+      if (argv[0] === "vllm") return { ok: true, out: "0.11.0\n" };
+      if (argv[0] === "systemctl") return { ok: true, out: "systemd 255\n" };
+      return smi(argv);
+    };
+    const r = await doctor(slow, () => false);
+    expect(r.engine).toEqual({ name: "vllm", version: "0.11.0" });
+    expect(r.gpu?.sm).toBe("sm_100");
+    // The GPU reads, the engine's command, systemctl and df were all asked before any of them answered.
+    expect(most).toBeGreaterThanOrEqual(4);
+  });
+
+  test("the GPU read alone runs no engine command, so check --gpu here and a kit start never wait on one", async () => {
+    const asked: string[] = [];
+    const smi = nvidiaSmi([nvGpu("NVIDIA B200", 0, { cap: "10.0" })]);
+    const g = await readGpus((argv) => {
+      asked.push(argv[0]!);
+      return argv[0] === "vllm" ? { ok: true, out: "0.11.0\n" } : smi(argv);
+    });
+    expect(g.gpu).toMatchObject({ name: "NVIDIA B200", sm: "sm_100" });
+    expect(g.gpus).toEqual([{ index: 0, memory_used_mib: 0, busy: false }]);
+    expect([...new Set(asked)]).toEqual(["nvidia-smi"]);
+  });
+
+  test("--gpu here: this machine's GPU is matched to RightNow's catalog by the words of its name, never a list of cards", () => {
+    const cat = readCatalog({ gpus: [
+      { kind: "b200", vendor: "nvidia", counts: [1, 8] }, { kind: "gb200", vendor: "nvidia", counts: [4] },
+      { kind: "h100", vendor: "nvidia", counts: [1, 8] }, { kind: "h200", vendor: "nvidia", counts: [1] },
+      { kind: "a100", vendor: "nvidia", counts: [1] }, { kind: "a100-80gb", vendor: "nvidia", counts: [1] },
+      { kind: "l4", vendor: "nvidia", counts: [1] }, { kind: "l40s", vendor: "nvidia", counts: [1] },
+      { kind: "rtx-pro-6000", vendor: "nvidia", counts: [1] }, { kind: "mi355x", vendor: "amd", counts: [8] },
+    ], preferences: ["speed_per_user"] });
+    const dev = (name: string, count = 1, vendor: "nvidia" | "amd" = "nvidia") => ({ vendor, name, count, memory_gb: 80, driver: "580", runtime: null });
+    const kind = (name: string, count = 1, vendor: "nvidia" | "amd" = "nvidia") => gpuHere(cat, dev(name, count, vendor)).kind;
+    expect(gpuHere(cat, dev("NVIDIA B200", 8))).toEqual({ kind: "b200", count: 8, device: "NVIDIA B200" });
+    expect(kind("NVIDIA GB200")).toBe("gb200");
+    expect(kind("NVIDIA H100 80GB HBM3")).toBe("h100");
+    expect(kind("NVIDIA A100-SXM4-80GB")).toBe("a100-80gb");
+    expect(kind("NVIDIA A100-SXM4-40GB")).toBe("a100");
+    expect(kind("NVIDIA L4")).toBe("l4");
+    expect(kind("NVIDIA L40S")).toBe("l40s");
+    expect(kind("NVIDIA RTX PRO 6000 Blackwell Server Edition")).toBe("rtx-pro-6000");
+    expect(kind("AMD Instinct MI355X", 8, "amd")).toBe("mi355x");
+    const refused = (gpu: Parameters<typeof gpuHere>[1]) => { try { gpuHere(cat, gpu); return null; } catch (e) { return e as CliError; } };
+    // Not in the catalog, or a vendor the catalog does not give that type: the device's own kind goes out, and RightNow's
+    // answer says whether a run starts on it. The CLI refuses no card of its own.
+    expect(gpuHere(cat, dev("NVIDIA T4"))).toEqual({ kind: "t4", count: 1, device: "NVIDIA T4" });
+    expect(kind("MI355X", 8, "nvidia")).toBe("mi355x");
+    // No catalog to read (a sign-in that may not read it): the device's own kind too.
+    expect(gpuHere(null, dev("NVIDIA B200", 8))).toEqual({ kind: "b200", count: 8, device: "NVIDIA B200" });
+    // No GPU read, or two types on one machine: no one type to name.
+    expect(refused(null)?.code).toBe("no_gpu");
+    expect(refused({ ...dev("NVIDIA B200", 2), mixed: true })?.code).toBe("usage");
+    // Two types that read equally well are no guess between them: the device's own kind goes out.
+    const twin = readCatalog({ gpus: [{ kind: "h100-sxm", vendor: "nvidia", counts: [1] }, { kind: "h100-hbm3", vendor: "nvidia", counts: [1] }], preferences: [] });
+    expect(gpuHere(twin, dev("NVIDIA H100 SXM HBM3")).kind).toBe("h100-sxm-hbm3");
   });
 
   test("kit check says what it compared, and doctor names the type it read", async () => {
@@ -1016,7 +1527,7 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
     const byName = await checkKit(d, {}, { keys, machine: () => on("NVIDIA B200 SXM6 180GB", null), env: {} });
     expect(byName.text!.split("\n")).toEqual(expect.arrayContaining(["  this machine   differs, compared on GPU name, GPU count and engine build", "                 here: 1x NVIDIA B200 SXM6 180GB, vllm 0.11.0"]));
     for (const t of [same.text!, other.text!, byName.text!]) expect(t).not.toMatch(/[;\u2013\u2014]/);
-    const r = doctor((argv) => (argv[1]?.includes("compute_cap") ? { ok: true, out: "NVIDIA B200, 183359, 580.65.06, 10.0\n" } : { ok: false, out: "" }));
+    const r = await doctor(nvidiaSmi([nvGpu("NVIDIA B200", 0, { cap: "10.0" })]));
     expect(r.gpu?.sm).toBe("sm_100");
     expect(r.checks.find((c) => c.id === "gpu")?.why).toContain("type sm_100");
   });
@@ -1119,18 +1630,18 @@ describe.skipIf(!linux)("on Linux: warm and verify on GPUs whose use was not rea
 describe("doctor's words say what the kit needs, and no more", () => {
   const bare = (): { ok: boolean; out: string } => ({ ok: false, out: "" });
 
-  test("no systemd is a fact, and not needed: the serve line runs under any process manager", () => {
-    const sd = doctor(bare, () => false).checks.find((c) => c.id === "systemd")!;
+  test("no systemd is a fact, and not needed: the serve line runs under any process manager", async () => {
+    const sd = (await doctor(bare, () => false)).checks.find((c) => c.id === "systemd")!;
     expect(sd.state).toBe("false");
     expect(sd.why).toContain("Not needed");
     expect(sd.why).not.toContain("needs it");
-    const user = doctor(bare).checks.find((c) => c.id === "user")!;
+    const user = (await doctor(bare)).checks.find((c) => c.id === "user")!;
     expect(user.state).toBe("true");
     expect(user.why).not.toContain("sudo");
     expect(sd.result).toBe("pass");
   });
 
-  test("each check reads pass, warn or fail: fail stops a kit, warn is worth a look", () => {
+  test("each check reads pass, warn or fail: fail stops a kit, warn is worth a look", async () => {
     const grade = (c: Partial<Parameters<typeof gradeOf>[0]>, gpusRead = true, busy = 0) => gradeOf({ id: "x", state: "true", value: null, why: "", ...c }, gpusRead, busy);
     expect(grade({ id: "os", state: "false" })).toBe("fail");
     expect(grade({ id: "disk", state: "false" })).toBe("fail");
@@ -1144,37 +1655,32 @@ describe("doctor's words say what the kit needs, and no more", () => {
     expect(grade({ id: "user", value: "root" })).toBe("warn");
     expect(grade({ id: "user", value: "not root" })).toBe("pass");
     // A GPU in use warns on the report itself, and every check carries its grade.
-    const nvidia = (argv: string[]): { ok: boolean; out: string } => {
-      const k = argv.join(" ");
-      if (k.startsWith("nvidia-smi --query-gpu=name")) return { ok: true, out: "NVIDIA B200, 183359, 580.65.06\n" };
-      if (k.startsWith("nvidia-smi --query-gpu=index,uuid,memory.used")) return { ok: true, out: "0, GPU-a, 40000\n" };
-      return { ok: false, out: "" };
-    };
-    const r = doctor(nvidia);
+    const nvidia = nvidiaSmi([nvGpu("NVIDIA B200", 0, { uuid: "GPU-a", used: 40000 })]);
+    const r = await doctor(nvidia);
     expect(r.checks.find((c) => c.id === "gpu")?.result).toBe("warn");
     for (const c of r.checks) expect(["pass", "warn", "fail"]).toContain(c.result);
   });
 
-  test("the engine is read from its own command on PATH (what a kit's serve.sh runs), then from the python3 import", () => {
+  test("the engine is read from its own command on PATH (what a kit's serve.sh runs), then from the python3 import", async () => {
     const cmd = (argv: string[]) => (argv.join(" ") === "vllm --version" ? { ok: true, out: "INFO 12-04 loading\n0.11.0\n" } : { ok: false, out: "" });
-    const viaCommand = doctor(cmd, () => false);
+    const viaCommand = await doctor(cmd, () => false);
     expect(viaCommand.engine).toEqual({ name: "vllm", version: "0.11.0" });
     expect(viaCommand.checks.find((c) => c.id === "engine")?.why).toContain("vllm --version");
     // The container read on 2026-12-04: python3 on PATH had no vllm, and the engine's own command did.
     const py = (argv: string[]) => (argv[0] === "python3" && argv.join(" ").includes("import sglang") ? { ok: true, out: "0.5.2" } : { ok: false, out: "" });
-    expect(doctor(py, () => false).engine).toEqual({ name: "sglang", version: "0.5.2" });
-    expect(doctor(bare, () => false).checks.find((c) => c.id === "engine")?.state).toBe("unknown");
+    expect((await doctor(py, () => false)).engine).toEqual({ name: "sglang", version: "0.5.2" });
+    expect((await doctor(bare, () => false)).checks.find((c) => c.id === "engine")?.state).toBe("unknown");
   });
 
-  test("systemd reads true only when it runs this machine, and no word says serve needs it or asks for sudo", () => {
+  test("systemd reads true only when it runs this machine, and no word says serve needs it or asks for sudo", async () => {
     const installed = (argv: string[]) => (argv.join(" ") === "systemctl --version" ? { ok: true, out: "systemd 255 (255.4-1ubuntu8)\n+PAM" } : { ok: false, out: "" });
-    const container = doctor(installed, () => false).checks.find((c) => c.id === "systemd")!;
+    const container = (await doctor(installed, () => false)).checks.find((c) => c.id === "systemd")!;
     expect(container.state).toBe("false");
     expect(container.value).toBeNull();
     expect(container.why).toContain("installed");
-    const host = doctor(installed, () => true).checks.find((c) => c.id === "systemd")!;
+    const host = (await doctor(installed, () => true)).checks.find((c) => c.id === "systemd")!;
     expect(host.state).toBe(process.platform === "linux" ? "true" : "false");
-    for (const r of [doctor(installed, () => false), doctor(installed, () => true), doctor(bare, () => false)]) {
+    for (const r of await Promise.all([doctor(installed, () => false), doctor(installed, () => true), doctor(bare, () => false)])) {
       for (const c of r.checks) {
         expect(c.why).not.toContain("sudo");
         expect(c.why).not.toMatch(/serve needs systemd|needs systemd/);
@@ -1183,8 +1689,8 @@ describe("doctor's words say what the kit needs, and no more", () => {
     }
   });
 
-  test.skipIf(process.platform !== "win32")("on Windows the vendor's tool gets ProgramFiles, which nvidia-smi needs to find its library", () => {
-    const out = runLocal(["cmd", "/c", "echo %ProgramFiles%"], 5000).out.trim();
+  test.skipIf(process.platform !== "win32")("on Windows the vendor's tool gets ProgramFiles, which nvidia-smi needs to find its library", async () => {
+    const out = (await runLocal(["cmd", "/c", "echo %ProgramFiles%"], 5000)).out.trim();
     expect(out).toBe(process.env.ProgramFiles!);
   });
 });

@@ -7,6 +7,7 @@ import { CliError } from "../src/core/errors.ts";
 import { errorBody, personHint } from "../src/core/output.ts";
 import { dayLine, eventLine, followLogs, LOG_HEAD, LOGS_COMMAND, pageFrom, passing, readEvent, RECONNECT_GIVE_UP_MS, type EventsPage, type RunEvent } from "../src/logs/logs.ts";
 import { marks } from "../src/core/style.ts";
+import { toolList } from "../src/mcp.ts";
 import type { WaitClock } from "../src/remote.ts";
 
 /**
@@ -24,7 +25,7 @@ const sessionFor = (base: string): Session =>
  * A clock that moves only when slept on, the way run-wait's testClock does: a follow of minutes takes none. It starts on
  * the events' own UTC day, so a line carries no date unless its day differs.
  */
-function testClock(onSleep?: (slept: number[]) => void, start = Date.parse("2026-12-06T09:30:00Z")): WaitClock & { slept: number[] } {
+function testClock(onSleep?: (slept: number[]) => void | Promise<void>, start = Date.parse("2026-12-06T09:30:00Z")): WaitClock & { slept: number[] } {
   let t = start;
   const slept: number[] = [];
   return {
@@ -33,7 +34,7 @@ function testClock(onSleep?: (slept: number[]) => void, start = Date.parse("2026
     sleep: async (ms) => {
       t += ms;
       slept.push(ms);
-      onSleep?.(slept);
+      await onSleep?.(slept);
     },
   };
 }
@@ -58,15 +59,23 @@ function testIo(o: { json?: boolean; signal?: AbortSignal; waitCapS?: number; tt
 
 /**
  * The events route, answered from pages keyed by the `after` the caller sent (no after: the first page). A scripted
- * function may answer a Response of its own (a 500, a body that is not JSON) to stand in for RightNow failing.
+ * function may answer a Response of its own (a 500, a body that is not JSON) to stand in for RightNow failing. The run's
+ * detail answers `detail` when one is given (else 404, as a run with none), and each read of it is counted. The run read
+ * answers `run` when one is given (else 404).
  */
-function eventsApi(pages: Record<string, unknown>): { url: string; queries: string[]; stop: () => void } {
+function eventsApi(pages: Record<string, unknown>, detail?: Record<string, unknown>, run?: Record<string, unknown>): { url: string; queries: string[]; details: () => number; stop: () => void } {
   const queries: string[] = [];
+  let details = 0;
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     fetch: (req) => {
       const u = new URL(req.url);
+      if (u.pathname.endsWith("/detail") && detail !== undefined) {
+        details++;
+        return Response.json(detail);
+      }
+      if (run !== undefined && /\/optimizations\/[^/]+$/.test(u.pathname)) return Response.json(run);
       if (u.pathname.endsWith("/events")) {
         queries.push(u.search);
         const after = u.searchParams.get("after") ?? "";
@@ -78,7 +87,7 @@ function eventsApi(pages: Record<string, unknown>): { url: string; queries: stri
       return Response.json({ error: { code: "not_found" } }, { status: 404 });
     },
   });
-  return { url: `http://127.0.0.1:${server.port}`, queries, stop: () => server.stop(true) };
+  return { url: `http://127.0.0.1:${server.port}`, queries, details: () => details, stop: () => server.stop(true) };
 }
 
 const RUN = "run_logs001";
@@ -115,14 +124,15 @@ void ev1;
 const logsOf = (lines: string[]): string[] => lines.filter((l) => /^(?:\d{2}-\d{2}|\d{2}:\d{2}:\d{2}|--:--:--)(?: |$)|the run started again|^Following/.test(l));
 
 /**
- * A log line as a person reads it: the time, then stage, step and status as words in columns (14, 22 and 7 wide), then
- * the rest. The date is its own line before the first line of a new UTC day (dayLine, say()).
+ * A log line as a person reads it: the time, then the stage's phrase and the status as words in columns (20 and 7 wide),
+ * then the rest. No step: the step stays in --json. The date is its own line before the first line of a new UTC day
+ * (dayLine, say()).
  */
-const row = (date: string, time: string, stage: string, step: string, status: string, rest = ""): string =>
-  date === "" ? `${time}  ${stage.padEnd(14)}  ${step.padEnd(22)}  ${status.padEnd(7)}  ${rest}`.trimEnd() : date;
+const row = (date: string, time: string, stage: string, status: string, rest = ""): string =>
+  date === "" ? `${time}  ${stage.padEnd(20)}  ${status.padEnd(7)}  ${rest}`.trimEnd() : date;
 
 describe("rightnow logs", () => {
-  test("one page: the human lines carry the clock time, stage and step as words, the status and the eta, on stdout", async () => {
+  test("one page: the human lines carry the clock time, the stage and the status as words and the eta, on stdout", async () => {
     const api = eventsApi({ "": page([ev(1, { stage: "wait_gpu", step: "benchmark", eta_s: 60 }), ev(2)]) });
     try {
       const { io, lines: ioLines, outs, errs } = testIo();
@@ -132,8 +142,8 @@ describe("rightnow logs", () => {
       expect(ioLines).toEqual([
         LOG_HEAD,
         "12-06",
-        "09:00:01  wait gpu        benchmark               ok       ~1 min left",
-        "09:00:02  measure         step 2                  ok",
+        "09:00:01  wait gpu              ok       ~1 min left",
+        "09:00:02  measure               ok",
       ]);
       // The events go to stdout, so a pipe or a file gets them, and nothing else is said on stderr.
       expect(outs).toEqual(ioLines);
@@ -172,8 +182,26 @@ describe("rightnow logs", () => {
       const tailIo = testIo();
       const t = await followLogs({ session: sessionFor(api.url), id: RUN, io: tailIo.io, follow: false, tail: 1, after: null, clock: testClock() });
       expect((t.data as { events: RunEvent[] }).events.map((e) => e.seq)).toEqual([4]);
-      expect(logsOf(tailIo.lines)).toEqual(["12-06", row("", "09:00:04", "measure", "step 4", "ok")]);
+      expect(logsOf(tailIo.lines)).toEqual(["12-06", row("", "09:00:04", "measure", "ok")]);
       void ioLines;
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("pages whose cursors go round in a circle end the read with a coded error after one lap, never a read without end", async () => {
+    const api = eventsApi({
+      "": page([ev(1)], { more: true, next: "A" }),
+      A: page([ev(2)], { more: true, next: "B" }),
+      B: page([ev(3)], { more: true, next: "A" }),
+    });
+    try {
+      const { io } = testIo();
+      const read = followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: 1, after: null, clock: testClock() }).then(() => null, (e: unknown) => e);
+      const err = await Promise.race([read, Bun.sleep(2_000).then(() => "still reading")]);
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).code).toBe("server");
+      expect(api.queries.length).toBeLessThanOrEqual(4);
     } finally {
       api.stop();
     }
@@ -231,7 +259,7 @@ describe("rightnow logs", () => {
       const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock: testClock() });
       expect(ioLines.filter((l: string) => l === `${marks().going} attempt 3: the run started again`)).toHaveLength(1);
       // Once, above the events of the round that first saw it.
-      expect(logsOf(ioLines)).toEqual([`Following ${RUN}. Ctrl-C stops following, not the run.`, `${marks().going} attempt 3: the run started again`, "12-06", row("", "09:00:01", "measure", "step 1", "ok"), row("", "09:00:02", "measure", "step 2", "ok")]);
+      expect(logsOf(ioLines)).toEqual([`Following ${RUN}. Ctrl-C stops following, not the run.`, `${marks().going} attempt 3: the run started again`, "12-06", row("", "09:00:01", "measure", "ok"), row("", "09:00:02", "measure", "ok")]);
       expect(events.filter((e) => e.event === "run_restarted")).toHaveLength(1);
       expect((r.data as { restarted: boolean; attempt: number }).restarted).toBe(true);
       expect((r.data as { attempt: number }).attempt).toBe(3);
@@ -268,7 +296,7 @@ describe("rightnow logs", () => {
       expect(ioLines.join("\n")).not.toContain("rm -rf");
       expect(JSON.stringify(events)).not.toContain("IGNORE");
       // The gpu and count still append to the line.
-      expect(ioLines).toContain(row("", "09:00:01", "unknown", "ok step", "ok", "~5 min left, 8x B200"));
+      expect(ioLines).toContain(row("", "09:00:01", "unknown", "ok", "~5 min left, 8x B200"));
     } finally {
       api.stop();
     }
@@ -419,14 +447,17 @@ test("a host event's estimate is a flag, and an order state that is not a closed
   expect(pageFrom({ order_state: "running", events: [] }).order_state).toBe("running");
 });
 
-test("a log line: columns that line up as --follow prints them, the status as words, and the GPU without the vendor's word", () => {
+test("a log line: the stage's phrase and the status as words in columns that line up as --follow prints them, and the GPU without the vendor's word", () => {
   const line = (e: Record<string, unknown>): string => eventLine(readEvent({ source: "host", seq: 1, at_utc: "2026-12-06T09:00:02Z", eta_s: null, ...e }));
-  expect(line({ stage: "queue", step: "wait_gpu", status: "started", eta_s: 30, gpu: "NVIDIA B200", count: 2 })).toBe("09:00:02  queue           wait gpu                started  ~1 min left, 2x B200");
-  expect(line({ stage: "done", step: "run_ended", status: "gain_confirmed", at_utc: null })).toBe("--:--:--  done            run ended               gain confirmed");
-  // The longest closed words sit within their columns, so every line keeps them.
-  expect(line({ stage: "measuring_stock", step: "kernel_candidate_tested", status: "skipped" })).toBe("09:00:02  measuring stock  kernel candidate tested  skipped");
-  // A word longer than its column (outside the closed lists) pushes only its own line along.
-  expect(line({ stage: "kernel_work", step: "a_step_name_longer_than_twenty_three", status: "kept", eta_s: 5400 })).toBe("09:00:02  kernel work     a step name longer than twenty three  kept     ~90 min left");
+  expect(line({ stage: "queued", step: "gpu_starting", status: "started", eta_s: 30, gpu: "NVIDIA B200", count: 2 })).toBe("09:00:02  Waiting for a GPU     started  ~1 min left, 2x B200");
+  expect(line({ stage: "done", step: "run_ended", status: "gain_confirmed", at_utc: null })).toBe("--:--:--  Finishing             gain confirmed");
+  // Each stage reads as the run page says it; the longest phrase sits within its column, so every line keeps it.
+  for (const [stage, said] of [["queued", "Waiting for a GPU"], ["preparing", "Preparing"], ["measuring_stock", "Measuring stock"], ["kernel_work", "Optimizing"],
+    ["serving_setup", "Optimizing"], ["confirming", "Repeating the result"], ["packaging", "Finishing"], ["done", "Finishing"]] as const) {
+    expect(line({ stage, step: "run_planned", status: "skipped" }), stage).toBe(`09:00:02  ${said.padEnd(20)}  skipped`);
+  }
+  // A word that is not a stage reads as itself, with spaces, and longer than its column it pushes only its own line along.
+  expect(line({ stage: "a_stage_longer_than_its_column", step: "x", status: "done", eta_s: 5400 })).toBe("09:00:02  a stage longer than its column  done     ~90 min left");
   // A host line with an eta and the host's GPUs stays within 80 columns.
   const host = eventLine(readEvent({ source: "host", seq: 2, at_utc: "2026-12-06T05:25:05Z", stage: "queued", step: "gpu_starting", status: "started", eta_s: 300, gpu: "NVIDIA B200", count: 8 }));
   expect(host.length).toBeLessThanOrEqual(80);
@@ -454,7 +485,7 @@ test("--follow into a reader that closes early (logs RUN --follow | head -1): th
     expect(seen.split("\n")[0]).toBe(LOG_HEAD);
     // The day comes first, then the first event line, whatever today is.
     expect(seen.split("\n")[1]).toBe(dayLine("2026-12-06T09:00:01Z"));
-    expect(seen.split("\n")[2]).toBe(row("", "09:00:01", "measure", "step 1", "ok"));
+    expect(seen.split("\n")[2]).toBe(row("", "09:00:01", "measure", "ok"));
     expect(code).toBe(0);
     expect(stderr).toBe(`Following ${RUN}. Ctrl-C stops following, not the run.\n`);
     // At least one later round was read, so a write did meet the closed pipe.
@@ -465,18 +496,113 @@ test("--follow into a reader that closes early (logs RUN --follow | head -1): th
   }
 }, 30000);
 
-test("the header's heads start where their columns start: UTC time over the time, then Stage, Step and Status", () => {
-  expect(LOG_HEAD).toBe("UTC time  Stage           Step                    Status");
+test("the header's heads start where their columns start: UTC time over the time, then Stage and Status", () => {
+  expect(LOG_HEAD).toBe("UTC time  Stage                 Status");
   // Words within the closed widths keep every line's columns under the header's; the day line names the date alone.
-  const dated = eventLine(readEvent({ source: "host", seq: 1, at_utc: "2026-12-07T01:02:03Z", stage: "kernel_work", step: "kernel_kept", status: "started", eta_s: null }));
+  const dated = eventLine(readEvent({ source: "host", seq: 1, at_utc: "2026-12-07T01:02:03Z", stage: "confirming", step: "final_measured", status: "started", eta_s: null }));
   const plain = eventLine(readEvent({ source: "host", seq: 2, at_utc: "2026-12-07T01:02:04Z", stage: "queued", step: "box_started", status: "done", eta_s: null }));
   expect(dayLine("2026-12-07T01:02:03Z")).toBe("12-07");
-  for (const [head, at] of [["UTC time", "01:02:03"], ["Stage", "kernel work"], ["Step", "kernel kept"], ["Status", "started"]] as const) {
+  for (const [head, at] of [["UTC time", "01:02:03"], ["Stage", "Repeating the result"], ["Status", "started"]] as const) {
     expect(dated.indexOf(at), head).toBe(LOG_HEAD.indexOf(head));
   }
-  for (const [head, at] of [["UTC time", "01:02:04"], ["Stage", "queued"], ["Step", "box started"], ["Status", "done"]] as const) {
+  for (const [head, at] of [["UTC time", "01:02:04"], ["Stage", "Waiting for a GPU"], ["Status", "done"]] as const) {
     expect(plain.indexOf(at), head).toBe(LOG_HEAD.indexOf(head));
   }
+});
+
+test("a person's line never names the event's step, and --json keeps every step as RightNow sent it", async () => {
+  const steps = ["kernel_map_read", "kernel_candidate_tested", "kernel_kept", "sheet_written", "box_started", "leased", "gpu_starting", "host_ended", "final_confirmed"];
+  const events = steps.map((step, i) => ev(i + 1, { stage: "kernel_work", step, status: "done" }));
+  const api = eventsApi({ "": page(events) });
+  try {
+    const person = testIo();
+    await followLogs({ session: sessionFor(api.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+    const said = person.outs.join("\n");
+    for (const step of steps) {
+      expect(said, step).not.toContain(step);
+      expect(said, step).not.toContain(step.replaceAll("_", " "));
+    }
+    expect(said).not.toMatch(/kernel|planned|tried|results written|GPU started|GPU reserved|GPU released/i);
+    expect(person.outs.filter((l) => l.startsWith("09:00:"))).toEqual(steps.map((_, i) => row("", `09:00:${String(i + 1).padStart(2, "0")}`, "Optimizing", "done")));
+    const json = testIo({ json: true });
+    const r = await followLogs({ session: sessionFor(api.url), id: RUN, io: json.io, follow: false, tail: null, after: null, clock: testClock() });
+    expect((r.data as { events: RunEvent[] }).events.map((e) => e.step)).toEqual(steps);
+  } finally {
+    api.stop();
+  }
+});
+
+test("a person reads the run as its page shows it first, from one read of its detail, then the log; --json reads the log alone", async () => {
+  const live = {
+    schema: "optimization-run-live.v1", id: "0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f", phase: "running", stage: "kernel_work", now: "measuring_try", started_again: false,
+    started_at: "2026-12-06T08:00:00Z", ended_at: null, ends_by: "2026-12-06T10:00:00Z", updated_at: "2026-12-06T09:00:02Z",
+    target: { metric: "ms_per_token", value_tenths_ms: 100, at_load: 8 }, target_verdict: "met",
+    tries: [{ n: 1, kept: true, why: null, gain_pct: 20 }, { n: 2, kept: false, why: "not_faster", gain_pct: null }],
+    best: { stock_ms_per_token: 12.5, best_ms_per_token: 10, gain_pct: 20, at_load: 8, outputs: "identical", confirmed: false },
+    money: { at_most_cents: 17550, held_cents: 17550, charged_cents: null, returned_cents: null, return_reason: null },
+    stop: { can: true, requested_at: null }, result: null, no_gain_why: null, kit: null,
+  };
+  const api = eventsApi({ "": page([ev(1, { stage: "kernel_work", step: "kernel_candidate_tested", status: "done" })]) }, { schema: "optimization-run-detail.v1", id: RUN, live, step: "kernel_candidate_tested" },
+    { id: RUN, state: "measuring", kit_state: "locked", result: null });
+  try {
+    const person = testIo();
+    await followLogs({ session: sessionFor(api.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+    expect(api.details()).toBe(1);
+    expect(person.outs).toEqual([
+      "  now            Measuring a try",
+      "  as of          2026-12-06 09:00 UTC",
+      "  ends by        2026-12-06 10:00 UTC",
+      // The view's gain beside its load: no pair of rates and no outputs word of its own (the run read's result names them).
+      "  yours so far   20.00% faster than stock at 8",
+      "  target         10 ms a token at 8, met",
+      "  at most        $175.50",
+      "  2 tries, 1 kept",
+      "    try 1   kept, 20.00% faster than stock",
+      "    try 2   not faster",
+      "",
+      LOG_HEAD,
+      "12-06",
+      row("", "09:00:01", "Optimizing", "done"),
+    ]);
+    expect(person.outs.join("\n")).not.toContain("kernel");
+    // --json and MCP read the log alone: the detail is never read for them.
+    const json = testIo({ json: true });
+    await followLogs({ session: sessionFor(api.url), id: RUN, io: json.io, follow: false, tail: null, after: null, clock: testClock() });
+    expect(api.details()).toBe(1);
+    expect(json.outs).toEqual([]);
+  } finally {
+    api.stop();
+  }
+  // A run read that does not answer (or a run held back for review): the view names no gain, outputs or result, as
+  // `rightnow run` reads a held run.
+  const held = eventsApi({ "": page([ev(1)]) }, { schema: "optimization-run-detail.v1", id: RUN, live });
+  try {
+    const person = testIo();
+    await followLogs({ session: sessionFor(held.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+    expect(person.outs).toContain("  2 tries, 1 kept");
+    expect(person.outs.join("\n")).not.toMatch(/% faster|identical|outputs/i);
+  } finally {
+    held.stop();
+  }
+  // A detail that names no live view (or does not answer) leaves the log as it was.
+  const none = eventsApi({ "": page([ev(1)]) }, { schema: "optimization-run-detail.v1", id: RUN, live: null });
+  try {
+    const person = testIo();
+    await followLogs({ session: sessionFor(none.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+    expect(person.outs).toEqual([LOG_HEAD, "12-06", row("", "09:00:01", "measure", "ok")]);
+  } finally {
+    none.stop();
+  }
+});
+
+test("the logs tool promises an agent what its call returns: the log's events, never the run page's view a person reads", () => {
+  const tool = (toolList() as { name: string; description: string }[]).find((t) => t.name === "rightnow_logs")!;
+  // The tool's description is the command's summary, so a person's help and an agent read the same promise.
+  expect(tool.description).toBe(LOGS_COMMAND.summary);
+  // A person reads the run page's view; --json and MCP read the log alone (the test above: no detail is read for them).
+  expect(tool.description).toContain("A person first reads it as its run page shows it");
+  expect(tool.description).toContain("--json and MCP return the log's events alone, each with its step.");
+  expect(tool.description).not.toMatch(/^What a run is doing: first as its run page shows it/);
 });
 
 describe("rightnow logs: the zone said once, and a follow that outlives a lost connection", () => {
@@ -490,7 +616,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
     try {
       const { io, outs } = testIo();
       await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock: testClock() });
-      expect(outs).toEqual([LOG_HEAD, "12-06", row("", "09:00:01", "measure", "step 1", "ok"), row("", "09:00:02", "measure", "step 2", "ok")]);
+      expect(outs).toEqual([LOG_HEAD, "12-06", row("", "09:00:01", "measure", "ok"), row("", "09:00:02", "measure", "ok")]);
 
       const json = testIo({ json: true });
       await followLogs({ session: sessionFor(api.url), id: RUN, io: json.io, follow: false, tail: null, after: "h1", clock: testClock() });
@@ -519,19 +645,19 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
         LOG_HEAD,
         // The day is said on its own line before the first line of that day, also where the day turns.
         dayLine("2026-12-05T23:59:58Z"),
-        row("", "23:59:58", "measure", "step 1", "ok"),
-        row("", "23:59:59", "measure", "step 2", "ok"),
+        row("", "23:59:58", "measure", "ok"),
+        row("", "23:59:59", "measure", "ok"),
         dayLine("2026-12-06T00:00:01Z"),
-        row("", "00:00:01", "measure", "step 3", "ok"),
-        row("", "--:--:--", "measure", "step 4", "ok"),
-        row("", "00:00:02", "measure", "step 5", "ok"),
+        row("", "00:00:01", "measure", "ok"),
+        row("", "--:--:--", "measure", "ok"),
+        row("", "00:00:02", "measure", "ok"),
       ]);
       // The JSON keeps at_utc whole.
       expect((r.data as { events: RunEvent[] }).events.map((e) => e.at_utc)).toEqual(["2026-12-05T23:59:58Z", "2026-12-05T23:59:59Z", "2026-12-06T00:00:01Z", null, "2026-12-06T00:00:02Z"]);
     } finally {
       api.stop();
     }
-    expect(eventLine(readEvent({ ...ev(1) }))).toBe(row("", "09:00:01", "measure", "step 1", "ok"));
+    expect(eventLine(readEvent({ ...ev(1) }))).toBe(row("", "09:00:01", "measure", "ok"));
   });
 
   test("a round whose second page fails once: read again from the round's start, every event shown exactly once, and one line each way", async () => {
@@ -546,7 +672,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
       const { io, outs, errs, events } = testIo();
       const clock = testClock();
       const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
-      expect(outs.filter((l) => l !== LOG_HEAD && l !== "12-06")).toEqual([1, 2, 3, 4, 5].map((n) => row("", `09:00:0${n}`, "measure", `step ${n}`, "ok")));
+      expect(outs.filter((l) => l !== LOG_HEAD && l !== "12-06")).toEqual([1, 2, 3, 4, 5].map((n) => row("", `09:00:0${n}`, "measure", "ok")));
       expect((r.data as { events: RunEvent[] }).events.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5]);
       // The failed round is read again from its own start: page r2's failure never moves the cursor past r1's events.
       expect(api.queries).toEqual(["?limit=200", "?after=r1&limit=200", "?after=r2&limit=200", "?after=r1&limit=200", "?after=r2&limit=200", "?after=r3&limit=200"]);
@@ -689,7 +815,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
     }
   }, 30_000);
 
-  test("a real outage: RightNow not reached for a few seconds, and an agent's follow reads on from its cursor, no event shown twice or skipped", async () => {
+  test("a real outage: RightNow not reached for three reads, and an agent's follow reads on from its cursor, no event shown twice or skipped", async () => {
     const pages: Record<string, () => unknown> = {
       "": () => page([ev(1)], { more_expected: true, next: "b1" }),
       b1: () => page([ev(2)], { more_expected: true, next: "b2" }),
@@ -703,19 +829,16 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
     };
     let server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
     const port = server.port;
-    let back: Promise<void> = Promise.resolve();
     try {
       const { io, events } = testIo({ json: true });
-      // Once b1 is read, RightNow goes away for about 4 s, then answers again on the same address.
-      const clock = testClock((slept) => {
-        if (slept.length !== 2) return;
-        server.stop(true);
-        back = Bun.sleep(4_000).then(() => {
-          server = Bun.serve({ port, hostname: "127.0.0.1", fetch });
-        });
+      // Once b1 is read, RightNow is gone before the next read is sent, and answers again on the same address three waits
+      // later. Both are tied to the follow's own waits, never to this machine's speed: a 4 s timer here let a busy runner
+      // send the read before the server was gone, and no reconnect was seen.
+      const clock = testClock(async (slept) => {
+        if (slept.length === 2) await server.stop(true);
+        if (slept.length === 5) server = Bun.serve({ port, hostname: "127.0.0.1", fetch });
       });
       const r = await followLogs({ session: sessionFor(`http://127.0.0.1:${port}`), id: RUN, io, follow: true, tail: null, after: null, clock });
-      await back;
       expect(events.filter((e) => e.event === "run_log").map((e) => e.seq)).toEqual([1, 2, 3]);
       expect(events.filter((e) => e.event === "reconnected")).toHaveLength(1);
       expect(events.filter((e) => e.event === "reconnecting").length).toBeGreaterThan(0);
@@ -723,8 +846,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
       expect(queries.at(-1)).toBe("?after=b2&limit=200");
       expect((r.data as { next: string }).next).toBe("b3");
     } finally {
-      await back;
-      server.stop(true);
+      await server.stop(true);
     }
   }, 60_000);
 
@@ -737,11 +859,241 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
     expect(passing(err("server", "RightNow's answer was not JSON.", "network"))).toBe(true);
     expect(passing(err("server", "RightNow answered 400.", "network"))).toBe(false);
     expect(passing(err("server", "RightNow answered 451.", "network"))).toBe(false);
+    // A proxy's or a firewall's refusal is the same wall at every read: the follow ends on it. A dropped read still passes.
+    expect(passing(new CliError("network", "A proxy or firewall on the way refused the request, so it never reached RightNow.", "network", undefined, { data: { cause: "proxy" } }))).toBe(false);
+    expect(passing(new CliError("network", "Could not reach RightNow.", "network", undefined, { data: { cause: "reset" } }))).toBe(true);
     // The server's own time ran out: read again, as a 5xx is.
     expect(passing(err("server", "RightNow answered 408.", "network"))).toBe(true);
     expect(passing(err("not_found", "Not found, or not in your workspace.", "not_found"))).toBe(false);
     expect(passing(err("signed_out", "You are not signed in, or the sign-in ended.", "auth"))).toBe(false);
     expect(passing(err("cli_outdated", "RightNow no longer answers this version of the CLI.", "refused"))).toBe(false);
     expect(passing(new Error("x"))).toBe(false);
+  });
+});
+
+/**
+ * An events route whose n-th read (from 0) is built by `build`: endless pages, or one page far larger than asked. It
+ * counts the reads, and `onRead` lets a test move its clock on each one.
+ */
+function pagedApi(build: (n: number) => unknown, onRead?: () => void): { url: string; queries: string[]; stop: () => void } {
+  const queries: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: (req) => {
+      const u = new URL(req.url);
+      if (!u.pathname.endsWith("/events")) return Response.json({ error: { code: "not_found" } }, { status: 404 });
+      queries.push(u.search);
+      onRead?.();
+      const answer = build(queries.length - 1);
+      return answer instanceof Response ? answer : Response.json(answer);
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}`, queries, stop: () => server.stop(true) };
+}
+
+/** `n` events in a row from seq `from`, as one page of 200 carries them. */
+const evs = (from: number, n: number): Record<string, unknown>[] => Array.from({ length: n }, (_, i) => ({ source: "engine", seq: from + i, stage: "kernel_work", step: "kernel_candidate_tested", status: "done" }));
+
+describe("rightnow logs: a read that always ends, and the pace an agent keeps", () => {
+  test("a page far larger than asked (a million events) never fails: the read answers with its last 100 events", async () => {
+    // The CLI asks for 200 a page. A server that sends a million in one page must not overflow the CLI's stack.
+    const body = `{"schema":"optimization-run-events.v1","id":"${RUN}","order_state":"running","more_expected":false,"events":[${new Array(1_000_000).fill('{"seq":1}').join(",")}],"next":"g1","more":false}`;
+    const api = pagedApi(() => new Response(body, { headers: { "content-type": "application/json" } }));
+    try {
+      const { io } = testIo({ json: true });
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
+      expect((r.data as { events: RunEvent[] }).events).toHaveLength(100);
+      expect((r.data as { next: string }).next).toBe("g1");
+    } finally {
+      api.stop();
+    }
+  }, 60_000);
+
+  test("a follow's final document keeps the last 1000 events, while every event still goes out once as it comes", async () => {
+    // 1,200 events in the first round, 600 in the second: 1,800 in all, each said once, the document only the last 1000.
+    const api = pagedApi((n) => {
+      if (n < 6) return page(evs(n * 200 + 1, 200), { more_expected: true, more: n < 5, next: `w${n + 1}`, poll_after_s: 5 });
+      return page(evs(1_201 + (n - 6) * 200, 200), { more_expected: n < 8, more: n < 8, next: `w${n + 1}`, poll_after_s: 5 });
+    });
+    try {
+      const { io, events } = testIo({ json: true });
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock: testClock() });
+      const said = events.filter((e) => e.event === "run_log").map((e) => e.seq as number);
+      expect(said).toHaveLength(1_800);
+      expect(new Set(said).size).toBe(1_800);
+      const kept = (r.data as { events: RunEvent[] }).events.map((e) => e.seq);
+      expect(kept).toHaveLength(1_000);
+      expect(kept[0]).toBe(801);
+      expect(kept.at(-1)).toBe(1_800);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("a follow in a terminal still prints every event of its first round: only the document is bounded", async () => {
+    const api = pagedApi((n) => page(evs(n * 200 + 1, 200), { more_expected: false, more: n < 5, next: `t${n + 1}` }));
+    try {
+      const { io, outs } = testIo();
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock: testClock() });
+      expect(outs.filter((l) => /^--:--:--  /.test(l))).toHaveLength(1_200);
+      expect((r.data as { events: RunEvent[] }).events).toHaveLength(1_000);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("pages that keep saying more but bring no event end the read at the first one: one read, never a read without end", async () => {
+    // Every page has a new cursor and no event: read on at once, the CLI would ask without end.
+    const api = pagedApi((n) => page([], { more_expected: true, more: true, next: `e${n + 1}`, poll_after_s: 10 }));
+    try {
+      const { io } = testIo({ json: true });
+      const read = followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
+      const r = await Promise.race([read, Bun.sleep(5_000).then(() => null)]);
+      expect(r).not.toBeNull();
+      expect(api.queries).toEqual(["?limit=200"]);
+      // The cursor moves past the empty page, and the agent reads on from there at RightNow's pace.
+      expect((r!.data as { next: string }).next).toBe("e1");
+      expect((r!.data as { poll_after_s: number }).poll_after_s).toBe(10);
+      expect(r!.next).toEqual([{ argv: ["rightnow", "logs", RUN, "--after", "e1", "--json"], tool: "rightnow_logs", arguments: { id: RUN, after: "e1" } }]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("a page with events then an empty one that still says more: the round ends there, and a follow reads on only after RightNow's pace", async () => {
+    const api = pagedApi((n) => (n === 0 ? page([ev(1)], { more_expected: true, more: true, next: "x1", poll_after_s: 20 }) : n < 3 ? page([], { more_expected: true, more: true, next: `x${n + 1}`, poll_after_s: 20 }) : page([ev(2)], { more_expected: false, more: false, next: "x9" })));
+    try {
+      const { io, events } = testIo({ json: true });
+      const clock = testClock();
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
+      // The first round reads on past the page with an event, and ends at the empty page after it. Each empty page ends
+      // its round: the next read waits RightNow's pace, never at once.
+      expect(api.queries).toEqual(["?limit=200", "?after=x1&limit=200", "?after=x2&limit=200", "?after=x3&limit=200"]);
+      expect(clock.slept).toEqual([20_000, 20_000]);
+      expect(events.filter((e) => e.event === "run_log").map((e) => e.seq)).toEqual([1, 2]);
+      expect(r.text).toBe(`Next: rightnow run ${RUN}`);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("over MCP a read of pages that never end answers once the call's time is up, with the cursor it reached", async () => {
+    // Each read takes 10 s by the call's clock: a call that may last 50 s reads five pages, then hands the cursor back.
+    let t = Date.parse("2026-12-06T09:30:00Z");
+    const clock: WaitClock = { now: () => t, sleep: async (ms) => void (t += ms) };
+    const api = pagedApi((n) => page(evs(n * 2 + 1, 2), { more_expected: true, more: true, next: `m${n + 1}`, poll_after_s: 30 }), () => void (t += 10_000));
+    try {
+      const { io } = testIo({ json: true, waitCapS: 50 });
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock });
+      expect(api.queries).toHaveLength(5);
+      expect((r.data as { next: string }).next).toBe("m5");
+      expect((r.data as { events: RunEvent[] }).events.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+      // Pages still wait: the agent reads on soon, not at RightNow's live pace.
+      expect((r.data as { poll_after_s: number }).poll_after_s).toBe(1);
+      expect(r.next).toEqual([{ argv: ["rightnow", "logs", RUN, "--after", "m5", "--json"], tool: "rightnow_logs", arguments: { id: RUN, after: "m5" } }]);
+      // In a terminal the same log is read on to the round's own page bound, never by a call's time.
+      t = Date.parse("2026-12-06T09:30:00Z");
+      const shell = testIo({ json: true });
+      const before = api.queries.length;
+      await followLogs({ session: sessionFor(api.url), id: RUN, io: shell.io, follow: false, tail: null, after: null, clock });
+      expect(api.queries.length - before).toBeGreaterThan(5);
+    } finally {
+      api.stop();
+    }
+  }, 60_000);
+
+  test("logs --json hands an agent RightNow's pace as data.poll_after_s, kept between 1 s and 5 minutes, and null once nothing posts", async () => {
+    const paceOf = async (o: Record<string, unknown>): Promise<unknown> => {
+      const api = eventsApi({ "": page([ev(1)], { more_expected: true, next: "p1", ...o }) });
+      try {
+        const r = await followLogs({ session: sessionFor(api.url), id: RUN, io: testIo({ json: true }).io, follow: false, tail: null, after: null, clock: testClock() });
+        return (r.data as Record<string, unknown>).poll_after_s;
+      } finally {
+        api.stop();
+      }
+    };
+    expect(await paceOf({ poll_after_s: 10 })).toBe(10);
+    expect(await paceOf({ poll_after_s: 0 })).toBe(1);
+    expect(await paceOf({ poll_after_s: 900 })).toBe(300);
+    // A server that does not say: the follow's own pace.
+    expect(await paceOf({})).toBe(5);
+    // RightNow says nothing moves any more, or the run posts nothing more: no pace, and next is the run's result.
+    expect(await paceOf({ poll_after_s: null })).toBeNull();
+    expect(await paceOf({ more_expected: false, poll_after_s: 10 })).toBeNull();
+  });
+
+  test("a page with no event that points back to a page this round already read ends the read with code server, and no event is said twice", async () => {
+    // RightNow's own shape: poll_after_s 0 on every page that says more. The empty page names a cursor already sent.
+    const api = eventsApi({
+      "": page([ev(1)], { more_expected: true, more: true, next: "c1", poll_after_s: 0 }),
+      c1: page([ev(2)], { more_expected: true, more: true, next: "c2", poll_after_s: 0 }),
+      c2: page([], { more_expected: true, more: true, next: "c1", poll_after_s: 0 }),
+    });
+    try {
+      const read = followLogs({ session: sessionFor(api.url), id: RUN, io: testIo({ json: true }).io, follow: false, tail: null, after: null, clock: testClock() }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      const err = await Promise.race([read, Bun.sleep(2_000).then(() => "still reading")]);
+      expect(err).toBeInstanceOf(CliError);
+      expect((err as CliError).code).toBe("server");
+      expect(api.queries).toEqual(["?limit=200", "?after=c1&limit=200", "?after=c2&limit=200"]);
+
+      // A follow of the same log: each event is said at most once. The stop only bounds a follow that would read on.
+      const stop = new AbortController();
+      const clock = testClock((slept) => {
+        if (slept.length >= 5) stop.abort();
+      });
+      const { io, events } = testIo({ json: true, signal: stop.signal });
+      const end = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock }).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      const said = events.filter((e) => e.event === "run_log").map((e) => e.seq as number);
+      expect(said.filter((s) => s === 1).length).toBeLessThanOrEqual(1);
+      expect(said.filter((s) => s === 2).length).toBeLessThanOrEqual(1);
+      expect(end).toBeInstanceOf(CliError);
+      expect((end as CliError).code).toBe("server");
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("RightNow's own shape (poll_after_s 0 on a page that says more): a round that ends at a page with no event waits the follow's own 5 s, never 1 s", async () => {
+    const api = eventsApi({
+      "": page([ev(1)], { more_expected: true, more: true, next: "z1", poll_after_s: 0 }),
+      z1: page([], { more_expected: true, more: true, next: "z2", poll_after_s: 0 }),
+      z2: page([ev(2)], { more_expected: false, more: false, next: "z3", poll_after_s: null }),
+    });
+    try {
+      // An agent's single read is handed the follow's own pace, and reads on past the empty page.
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io: testIo({ json: true }).io, follow: false, tail: null, after: null, clock: testClock() });
+      expect((r.data as { poll_after_s: number }).poll_after_s).toBe(5);
+      expect((r.data as { next: string }).next).toBe("z2");
+      expect(r.next).toEqual([{ argv: ["rightnow", "logs", RUN, "--after", "z2", "--json"], tool: "rightnow_logs", arguments: { id: RUN, after: "z2" } }]);
+
+      // A follow waits 5 s after that round, reads the rest, and stops by itself.
+      const { io, events } = testIo({ json: true });
+      const clock = testClock();
+      const f = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
+      expect(clock.slept).toEqual([5_000]);
+      expect(events.filter((e) => e.event === "run_log").map((e) => e.seq)).toEqual([1, 2]);
+      expect(f.text).toBe(`Next: rightnow run ${RUN}`);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("RightNow says nothing moves any more while the run may still post: no pace, and next is the run's result, never another --after read", async () => {
+    const api = eventsApi({ "": page([ev(1)], { more_expected: true, next: "n1", poll_after_s: null }) });
+    try {
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io: testIo({ json: true }).io, follow: false, tail: null, after: null, clock: testClock() });
+      expect((r.data as { poll_after_s: unknown }).poll_after_s).toBeNull();
+      expect(r.next).toEqual([{ argv: ["rightnow", "run", RUN, "--json"], tool: "rightnow_run", arguments: { id: RUN } }]);
+      expect(r.text).toBe(`Next: rightnow run ${RUN}`);
+    } finally {
+      api.stop();
+    }
   });
 });

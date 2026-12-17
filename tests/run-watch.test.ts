@@ -140,6 +140,26 @@ describe("rightnow run RUN --watch", () => {
     }
   });
 
+  test("a run its live view says was cancelled before it started ends the watch as cancelled (9), with the run page's words for it", async () => {
+    const session = sessionFor(api.url);
+    const id = "run_watch010";
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked" });
+    api.liveAnswers.set(id, { schema: "optimization-run-live.v1", phase: "ended", result: "cancelled", tries: [], stop: { can: false, requested_at: null },
+      money: { at_most_cents: 9000, held_cents: 9000, charged_cents: 0, returned_cents: 9000, return_reason: "unused" } });
+    try {
+      const first = await readRun(session, id);
+      const r = await watchRun({ session, id, first, io: ioFor(), clock: testClock(() => api.runAnswers.set(id, { state: "failed", kit_state: "locked" })), env: {}, platform: "linux" });
+      expect(r.exit).toBe("ended");
+      expect(r.data).toMatchObject({ outcome: "ended", run_cancelled: true });
+      expect(r.text).toMatch(/^ {2}result +Cancelled$/m);
+      expect(r.text).toMatch(/^ {2}returned +\$90\.00 \(unused\)$/m);
+      expect(r.text).not.toMatch(/failed/);
+    } finally {
+      api.runAnswers.delete(id);
+      api.liveAnswers.delete(id);
+    }
+  });
+
   test("Ctrl-C stops following, never the run, and names the line that follows it again", async () => {
     const id = "run_watch005";
     api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
@@ -373,13 +393,14 @@ describe("the run's stages in a watch", () => {
     ev("kernel_work", "fused_gemm_xyz", "started", 520),
   ];
   const late = [...early, ev("kernel_work", "kernel_kept", "done", 2000), ev("packaging", "kit_built", "done", 2100), ev("done", "run_ended", "done", 2200)];
+  // Each stage by its page's phrase, never its code: kernel work reads Optimizing, and packaging and done, which share
+  // Finishing, are one line.
   const tree = [
-    "  ✓ queued          1x B200",
-    "  ✓ preparing       2 min",
-    "  ✓ measuring stock",
-    "  ✓ kernel work     25 min",
-    "  ✓ packaging",
-    "  ✓ done",
+    "  ✓ Waiting for a GPU     1x B200",
+    "  ✓ Preparing             2 min",
+    "  ✓ Measuring stock",
+    "  ✓ Optimizing            25 min",
+    "  ✓ Finishing             1 min 40 s",
   ];
 
   test("a terminal draws a tree of finished stages under the run's line, in the server's order, with how long each took", async () => {
@@ -404,10 +425,11 @@ describe("the run's stages in a watch", () => {
       ...tree.slice(3),
       "✓ confirmed, kit ready",
     ]);
-    // Nothing off the closed lists reaches a line, the live one included.
+    // Nothing off the closed lists reaches a line, the live one included, and no stage or step code does either.
     for (const text of [...io.lines, ...t.writes, r.text!]) {
       expect(text).not.toContain("secret");
       expect(text).not.toContain("gemm");
+      expect(text).not.toMatch(/kernel work|kernel tried|kernel_|leased|GPU reserved|fetching_weights|kit_built|run_ended|\bqueued\b/);
     }
     expect(r.exit).toBe("ok");
     api.eventsAnswers.delete(id);
@@ -441,12 +463,13 @@ describe("the run's stages in a watch", () => {
     });
     await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
     const frames = t.writes.filter((w) => w.length > 4);
-    // The stage under way, its step and what is left, behind a spinner frame, never the step that is off the list.
-    expect(frames.some((w) => /kernel work +kernel candidate tested  ~35 min left/.test(w))).toBe(true);
+    // The stage under way by its phrase and what is left, behind a spinner frame, never a step's own word.
+    expect(frames.some((w) => /Optimizing +~35 min left/.test(w))).toBe(true);
+    expect(frames.some((w) => /kernel/.test(w))).toBe(false);
     expect(frames.every((w) => w.startsWith("\r\u001b[2K"))).toBe(true);
     expect(new Set(frames.map((w) => w.match(/[\u2800-\u28ff]/)?.[0]).filter(Boolean)).size).toBeGreaterThan(1);
     // No going line stays in a terminal that has the live line: the tree holds finished stages only.
-    expect(io.lines.some((l) => l.includes("○ kernel work"))).toBe(false);
+    expect(io.lines.some((l) => l.includes("○ Optimizing"))).toBe(false);
     // Each line that stays comes after the live line was erased, and the last thing sent to the terminal erases it.
     timeline.forEach((entry, i) => {
       if (!entry.startsWith("err:") || i === 0) return;
@@ -478,9 +501,9 @@ describe("the run's stages in a watch", () => {
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "○ measuring, kit not ready",
       ...tree.slice(0, 3),
-      "  ○ kernel work     kernel candidate tested  ~35 min left",
-      "  ○ kernel work     kernel measured  failed",
-      "  ✗ kernel work     kernel measured  6 min 40 s",
+      "  ○ Optimizing            ~35 min left",
+      "  ○ Optimizing            failed",
+      "  ✗ Optimizing            6 min 40 s",
       "✗ failed, kit none",
     ]);
     expect(r.exit).toBe("failed");
@@ -503,15 +526,15 @@ describe("the run's stages in a watch", () => {
     await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
     expect(io.lines).toEqual([]);
     expect(io.outs.filter((l) => l.includes("    ✓ "))).toEqual([
-      "09:00:00 UTC    ✓ queued          1x B200",
-      "09:03:00 UTC    ✓ preparing       2 min",
-      "09:06:40 UTC    ✓ measuring stock",
-      "09:33:20 UTC    ✓ kernel work     25 min",
-      "09:35:00 UTC    ✓ packaging",
-      "09:36:40 UTC    ✓ done",
+      "09:00:00 UTC    ✓ Waiting for a GPU     1x B200",
+      "09:03:00 UTC    ✓ Preparing             2 min",
+      "09:06:40 UTC    ✓ Measuring stock",
+      "09:33:20 UTC    ✓ Optimizing            25 min",
+      "09:36:40 UTC    ✓ Finishing             1 min 40 s",
     ]);
-    // The stage under way said once, with its own step, and the off-list step never.
-    expect(io.outs.filter((l) => l.includes("○ kernel work"))).toEqual(["09:08:20 UTC    ○ kernel work     kernel candidate tested  ~35 min left"]);
+    // The stage under way said once, by its phrase, and no step's word, on the list or off it.
+    expect(io.outs.filter((l) => l.includes("○ Optimizing"))).toEqual(["09:08:20 UTC    ○ Optimizing            ~35 min left"]);
+    expect(io.outs.join("\n")).not.toMatch(/kernel|gemm/);
     api.eventsAnswers.delete(id);
   });
 
@@ -655,7 +678,7 @@ describe("the run's stages in a watch", () => {
       expect(keptAt).toBeGreaterThan(backAt);
       expect(movedAt).toBeGreaterThan(keptAt);
       expect(io.lines.filter((l) => /^○ measuring, kit not ready, /.test(l))).toHaveLength(1);
-      expect(io.lines.slice(-3)).toEqual([...tree.slice(4), "✓ confirmed, kit ready"]);
+      expect(io.lines.slice(-2)).toEqual([...tree.slice(4), "✓ confirmed, kit ready"]);
     } finally {
       proxy.stop(true);
       api.eventsAnswers.delete(id);
@@ -756,12 +779,12 @@ describe("the run's stages in a watch", () => {
     expect(list.add(read(ev("queued", "leased", "done", 0)))).toBe(true);
     expect(list.add(read(ev("queued", "leased", "done", 0)))).toBe(false);
     expect(list.finished(false)).toEqual([]);
-    expect(list.going()!.line).toBe("  ○ queued          leased  done");
+    expect(list.going()!.line).toBe("  ○ Waiting for a GPU     done");
     expect(list.going()).toBe(null);
     list.add(read(ev("nope", "x", "done", 5), ev("preparing", "model_checked", "started", 30)));
-    expect(list.finished(false).map((f) => f.line)).toEqual(["  ✓ queued"]);
-    expect(list.live("⠋", Date.parse(at(90)))).toBe("  ⠋ preparing       model checked  1 min");
-    expect(list.finished(true).map((f) => f.line)).toEqual(["  ✓ preparing"]);
+    expect(list.finished(false).map((f) => f.line)).toEqual(["  ✓ Waiting for a GPU"]);
+    expect(list.live("⠋", Date.parse(at(90)))).toBe("  ⠋ Preparing             1 min");
+    expect(list.finished(true).map((f) => f.line)).toEqual(["  ✓ Preparing"]);
     expect(list.live("⠋", Date.parse(at(90)))).toBe(null);
   });
 
@@ -770,14 +793,14 @@ describe("the run's stages in a watch", () => {
     list.add([ev("kernel_work", "kernel_candidate_tested", "started", 0, { eta_s: 1800 })].map(readEvent));
     const t0 = Date.parse(at(0));
     const min = 60_000;
-    expect(list.live("⠋", t0)).toBe("  ⠋ kernel work     kernel candidate tested  ~30 min left  0 s");
-    expect(list.live("⠋", t0 + 25 * min)).toBe("  ⠋ kernel work     kernel candidate tested  ~5 min left  25 min");
-    expect(list.live("⠋", t0 + 29.5 * min)).toBe("  ⠋ kernel work     kernel candidate tested  under a minute left  29 min 30 s");
-    expect(list.live("⠋", t0 + 45 * min)).toBe("  ⠋ kernel work     kernel candidate tested  45 min");
+    expect(list.live("⠋", t0)).toBe("  ⠋ Optimizing            ~30 min left  0 s");
+    expect(list.live("⠋", t0 + 25 * min)).toBe("  ⠋ Optimizing            ~5 min left  25 min");
+    expect(list.live("⠋", t0 + 29.5 * min)).toBe("  ⠋ Optimizing            under a minute left  29 min 30 s");
+    expect(list.live("⠋", t0 + 45 * min)).toBe("  ⠋ Optimizing            45 min");
     // A clock behind the server's counts no time gone.
-    expect(list.live("⠋", t0 - 5 * min)).toBe("  ⠋ kernel work     kernel candidate tested  ~30 min left  0 s");
+    expect(list.live("⠋", t0 - 5 * min)).toBe("  ⠋ Optimizing            ~30 min left  0 s");
     // The line that stays carries its own time, so it keeps the estimate as the step sent it.
-    expect(list.going()!.line).toBe("  ○ kernel work     kernel candidate tested  ~30 min left");
+    expect(list.going()!.line).toBe("  ○ Optimizing            ~30 min left");
   });
 });
 

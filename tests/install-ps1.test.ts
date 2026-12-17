@@ -298,6 +298,14 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(at(`& '${exe}' login`)).toBeGreaterThan(at(`& '${exe}' doctor`));
 		expect(at(`"${exe}" doctor`)).toBeGreaterThan(-1);
 		expect(at(`"${exe}" login`)).toBeGreaterThan(at(`"${exe}" doctor`));
+		// Both sign-ins, by role, in each shell: login --request asks for runs from this machine, plain login only pulls
+		// and verifies kits.
+		for (const lead of [`& '${exe}'`, `"${exe}"`]) {
+			expect(at(`${lead} login --request`), lead).toBeGreaterThan(at(`${lead} doctor`));
+			expect(at(`${lead} login`), lead).toBeGreaterThan(at(`${lead} login --request`));
+		}
+		expect(out.stdout).toContain("to ask for runs from this machine");
+		expect(out.stdout).toContain("only pulls and verifies kits");
 		// A person reads these lines: no --json on them, and the MCP entry comes after them.
 		expect(out.stdout).not.toMatch(/ (?:doctor|login) --json\s*$/mu);
 		expect(lines.findIndex((line) => line.startsWith('{"mcpServers"'))).toBeGreaterThan(at(`"${exe}" login`));
@@ -375,6 +383,77 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(allowedOld.stdout).toContain("has no SHA256SUMS");
 	});
 
+	// The binary carries the Bun runtime, which reads BUN_OPTIONS and BUN_BE_BUN before rightnow starts, and no build
+	// flag turns them off. The installer runs its check of the new binary without them, and names them (never their value)
+	// for the lines a person runs next. This fake answers as Bun 1.4.2 does: BUN_BE_BUN makes it Bun, a preload stops it.
+	itWin("a stray preload in BUN_OPTIONS and BUN_BE_BUN=1 neither stop the install nor change the version it reads", () => {
+		const dir = scratch();
+		const bunExe = path.join(dir, "bunlike.exe");
+		const source =
+			'public static class P { public static int Main(string[] a) { string be = System.Environment.GetEnvironmentVariable("BUN_BE_BUN"); if (be != null && be != "" && be != "0") { System.Console.WriteLine("1.4.2"); return 0; } if (!string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("BUN_OPTIONS"))) { System.Console.Error.WriteLine("error: preload not found"); return 1; } System.Console.WriteLine("rightnow 0.1.0 fixture"); return 0; } }';
+		const built = run(powershell!, ["-Command", `Add-Type -TypeDefinition '${source}' -OutputAssembly '${bunExe}' -OutputType ConsoleApplication`]);
+		expect(built.status, built.stdout + built.stderr).toBe(0);
+		const m = mirror();
+		const exe = readFileSync(bunExe);
+		const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+		const mirrorDir = m.url.replace(/^file:\/\/\//u, "");
+		const sums = Buffer.from(`${sha(exe)}  rightnow-windows-x64.exe\n${sha(notices)}  THIRD-PARTY-NOTICES.txt\n`);
+		writeFileSync(path.join(mirrorDir, "rightnow-windows-x64.exe"), exe);
+		writeFileSync(path.join(mirrorDir, "SHA256SUMS"), sums);
+		writeFileSync(path.join(mirrorDir, "SHA256SUMS.sig"), cryptoSign(null, sums, keys.privateKey));
+		const out = run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { BUN_OPTIONS: "--preload ./absent-preload.ts", BUN_BE_BUN: "1" });
+		const text = out.stdout.replace(/\r\n/gu, "\n");
+		expect(out.status, text + out.stderr).toBe(0);
+		expect(text).toContain("Installed rightnow 0.1.0 fixture to ");
+		expect(text).toContain("BUN_OPTIONS and BUN_BE_BUN are set in this window. rightnow is built with Bun, which reads them\nbefore rightnow starts, so the lines below may not run here. Unset them first:\n\n  Remove-Item Env:BUN_OPTIONS, Env:BUN_BE_BUN\n");
+		expect(text.indexOf("Remove-Item Env:BUN_OPTIONS")).toBeLessThan(text.indexOf("Next, check this machine"));
+		expect(text).not.toContain("absent-preload");
+		// Values Bun reads as off are not named.
+		const off = run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { BUN_OPTIONS: "", BUN_BE_BUN: "0" });
+		expect(off.status, off.stdout + off.stderr).toBe(0);
+		expect(off.stdout).not.toContain("set in this window");
+		// Two names that differ only in case reach PowerShell when it starts from Cygwin or MSYS, or from a script that
+		// passes both Path and PATH. Windows PowerShell 5.1 cannot read ProcessStartInfo.EnvironmentVariables then, so the
+		// check of the new binary must start it without that list, and still without the two Bun names. node:child_process
+		// keeps one of two such names; Bun.spawnSync passes both, as Cygwin and MSYS do.
+		const dup = Bun.spawnSync([powershell!, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], {
+			env: { ...process.env, rn_dup_probe: "1", RN_DUP_PROBE: "2", BUN_OPTIONS: "--preload ./absent-preload.ts", BUN_BE_BUN: "1" },
+			timeout: 120_000,
+		});
+		const dupText = dup.stdout.toString() + dup.stderr.toString();
+		expect(dup.exitCode, dupText).toBe(0);
+		expect(dupText).toContain("Installed rightnow 0.1.0 fixture");
+		// The window still holds both after the check, so the report still names them.
+		expect(dupText).toContain("Remove-Item Env:BUN_OPTIONS, Env:BUN_BE_BUN");
+	});
+
+	// setup agent puts the skill where Claude Code reads it (CLAUDE_CONFIG_DIR when it is a full path, else
+	// %USERPROFILE%\.claude). The installer names it after doctor and login while no skill is there, or one an older
+	// rightnow wrote; a skill of this version, or a file of the person's own, needs no line. The fake is rightnow 0.1.0.
+	itWin("the line for Claude Code follows doctor and login while no skill, or an older one, is in Claude Code's folder", () => {
+		const stamped = (version: string): string => `---\nname: rightnow\n---\n<!-- written by rightnow setup agent ${version} sha256:${"0".repeat(64)} -->\n\n# RightNow\n`;
+		const withSkill = (skill: string | null, moved = false) => {
+			const m = mirror();
+			const home = scratch();
+			const claude = moved ? path.join(home, "moved-claude") : path.join(home, ".claude");
+			if (skill !== null) {
+				mkdirSync(path.join(claude, "skills", "rightnow"), { recursive: true });
+				writeFileSync(path.join(claude, "skills", "rightnow", "SKILL.md"), skill);
+			}
+			const out = run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { USERPROFILE: home, ...(moved ? { CLAUDE_CONFIG_DIR: claude } : {}) });
+			expect(out.status, out.stdout + out.stderr).toBe(0);
+			return { text: out.stdout.replace(/\r\n/gu, "\n"), exe: path.join(m.install, "rightnow.exe") };
+		};
+		const fresh = withSkill(null);
+		const line = `Then, for Claude Code, in PowerShell:\n\n  & '${fresh.exe}' setup agent\n`;
+		expect(fresh.text).toContain(line);
+		expect(fresh.text.indexOf(line)).toBeGreaterThan(fresh.text.indexOf(`"${fresh.exe}" login`));
+		expect(fresh.text.indexOf('{"mcpServers"')).toBeGreaterThan(fresh.text.indexOf(line));
+		const older = withSkill(stamped("0.0.9").replace(/\n/gu, "\r\n"), true);
+		expect(older.text).toContain(`The RightNow skill for Claude Code is from rightnow 0.0.9. To bring it to 0.1.0, in PowerShell:\n\n  & '${older.exe}' setup agent\n`);
+		for (const skill of [stamped("0.1.0"), "---\nname: rightnow\n---\nmine\n"]) expect(withSkill(skill).text).not.toContain("setup agent");
+	});
+
 	itWin("in Constrained Language Mode it says why, installs nothing and leaves nothing in the window", () => {
 		const m = mirror();
 		const script = [
@@ -426,6 +505,23 @@ describe("test-pinned installer, refusals before any download (Windows PowerShel
 		expect(out.stdout).toContain("this window has an alias named like a step of this installer (Fail)");
 		expect(out.stdout).toContain("caught=rightnow install did not finish");
 		expect(existsSync(path.join(root, "bin"))).toBe(false);
+	});
+});
+
+describe("a proxy gets no Windows sign-in unless you ask (Windows PowerShell 5.1)", () => {
+	// The handler the installer's one client is built on, run as the installer defines it. A proxy found by automatic
+	// discovery must not receive this window's Windows sign-in; RIGHTNOW_PROXY_WINDOWS_SIGNIN=1 opts in.
+	const source = readFileSync(path.resolve("scripts/install.ps1"), "utf8");
+	const start = source.indexOf("\tfunction New-RnHandler {");
+	const end = source.indexOf("\n\t}\n", start);
+	const fn = source.slice(start, end + 3);
+	const probe = `${fn}\n$h = New-RnHandler\nif (($h.PSObject.Properties['DefaultProxyCredentials'] -and $null -ne $h.DefaultProxyCredentials) -or ($null -ne $h.Proxy -and $null -ne $h.Proxy.Credentials)) { 'sign-in' } else { 'none' }`;
+	itWin("without the variable the handler carries no credential, with it the proxy gets the sign-in", () => {
+		expect(start).toBeGreaterThan(-1);
+		const plain = run(powershell!, ["-Command", probe], { RIGHTNOW_PROXY_WINDOWS_SIGNIN: "" });
+		expect(plain.stdout.trim()).toBe("none");
+		const asked = run(powershell!, ["-Command", probe], { RIGHTNOW_PROXY_WINDOWS_SIGNIN: "1" });
+		expect(asked.stdout.trim()).toBe("sign-in");
 	});
 });
 

@@ -1,4 +1,5 @@
 import { basename, join, resolve } from "node:path";
+import { installCommand } from "../api/client.ts";
 import { authed, clean, current, type Session } from "../auth/session.ts";
 import type { Command } from "../commands.ts";
 import { bool, only, str } from "../core/args.ts";
@@ -8,13 +9,15 @@ import { pathArg, positional } from "../core/files.ts";
 import { pay, runUntilDone } from "../core/human.ts";
 import { nextLine, nextStep, selfBin, shellQuote, type Human, type Io, type Next } from "../core/output.ts";
 import { doctor, type Report } from "../machine/doctor.ts";
+import { installSteps } from "./engine.ts";
 import { homeKit, locate, writeHome } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
-import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, gpuGuard, modelFolder, openKit, readDetached, requireLinux, runStep, verifyOutTime, writeDetached, type Detached, type LocalKit } from "./local.ts";
+import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, gpuGuard, kitOpensOnce, modelFolder, openKit, readDetached, requireLinux, runStep, verifyOutTime, verifyUnfinished, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
-import { downloadEvents, pullKit } from "./pull.ts";
-import { ALLOW_UNREAD_PARAM, fits, verifyCommand, verifyKit, type KitDeps, type Verified } from "./run.ts";
+import { downloadEvents, pullKit, shareLines, SHARED_PARAM } from "./pull.ts";
+import { ALLOW_UNREAD_PARAM, countsVerified, engineLines, fits, loadWords, verifyCommand, verifyKit, type KitDeps, type Verified } from "./run.ts";
 import { verifyWork } from "./uk.ts";
+import { requireModelFiles } from "./weights.ts";
 
 /**
  * `rightnow update`: one command takes the newest kit of the run being served. It downloads it beside the kit in use,
@@ -33,7 +36,7 @@ const REASON_WORDS: Record<Reason, string> = {
   model_revision: "made for a new revision of the model",
   engine_version: "made for a new engine version",
   gpu: "made for another GPU type",
-  kernels: "faster kernels, same model and engine",
+  kernels: "new kernels, same model and engine, its gain here measured by its verify",
   unknown: "a newer kit",
 };
 
@@ -78,6 +81,14 @@ export interface Updated {
    */
   new_kit?: { kit_id: string; dir: string };
   /**
+   * verifying only: where the new kit's verify is, as kit verify --last reads it. phase is checking (before its program
+   * starts), measuring or finishing (its result is read). seconds is how long it has run, and limit_s its time limit
+   * (null when the kit names none). All three are left out when that verify's record does not read.
+   */
+  phase?: DetachPhase;
+  seconds?: number;
+  limit_s?: number | null;
+  /**
    * switched only: the new kit's warm step. "warmed", "no_warm_step", or "skipped_gpu_busy" (under --no-verify a GPU it
    * would run on was in use, so no engine was started beside the one serving).
    */
@@ -87,6 +98,11 @@ export interface Updated {
    * the kit in use. It carries --model when the model's folder is known.
    */
   serve: string[];
+  /**
+   * switched only: other users of this machine read the kit before and cannot read the new one, so an engine that runs as
+   * another user would not start on it. The exact lines that let them, for the person to run.
+   */
+  share_lines?: string[];
   /** Set when the serve line has no --model: the environment names the process manager must set (MODEL). */
   serve_env?: string[];
   /** available only: whether the newer kit can be taken now (it is paid). */
@@ -113,6 +129,8 @@ export interface UpdateOptions {
   allowUnread?: boolean;
   /** The new kit's verify starts in the background in a shell too, as over MCP (--detach). */
   detach?: boolean;
+  /** Other users of this machine may read the new kit (--shared, kit/pull.ts PullOptions). */
+  shared?: boolean;
 }
 
 const q = shellQuote;
@@ -165,7 +183,9 @@ async function readVerify(kit: LocalKit, o: UpdateOptions, io: Io, d: KitDeps, a
   if (r?.by !== "update") return null;
   const end = detachedEnd(id);
   const kept = verifyOutTime(kit);
-  if (kept !== null && kept >= r.started_ms && end?.crashed !== true) {
+  // A result left beside a verify that never said it finished (its CLI was killed hard) counts for nothing: read as a
+  // verify that was stopped, once, so the same update starts a new one.
+  if (kept !== null && kept >= r.started_ms && end?.crashed !== true && !verifyUnfinished(id)) {
     let v: Verified;
     try {
       v = await verifyCommand(kit.dir, { model: o.model, post: o.post, last: true }, io, d, kit);
@@ -190,7 +210,12 @@ async function readVerify(kit: LocalKit, o: UpdateOptions, io: Io, d: KitDeps, a
     `Nothing was switched: kit ${inUse} stays in use. Its output: ${join(verifyWork(id), DETACH_OUT)}. Its program's log: ${join(kit.dir, ".rightnow-verify.log")}. The same update starts a new verify: ${nextLine(restart)}.${anyway}`, { next: [restart] });
 }
 
-export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDeps = {}): Promise<Updated> {
+/** `rightnow update`: each kit it reads is hashed once for every step it takes (kitOpensOnce). */
+export function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDeps = {}): Promise<Updated> {
+  return kitOpensOnce(() => updateOnce(dir, o, io, d));
+}
+
+async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promise<Updated> {
   const keys = d.keys ?? KIT_KEYS;
   const env = d.env ?? process.env;
   const loc = locate(dir);
@@ -204,9 +229,9 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
   // Off Linux only --check runs. A kit is switched, warmed, verified and served on the Linux machine with the GPUs, so a
   // home file, a switch or a serve line written here would name a kit this machine cannot run. Refused before RightNow is
   // asked or a file is written, as the other kit steps refuse.
-  const machine: Report | null = o.check ? null : (d.machine ?? doctor)();
+  const machine: Report | null = o.check ? null : await (d.machine ?? doctor)();
   // --check runs anywhere, and says off Linux that the update runs on the Linux machine: no serve line, nothing next.
-  const linux = machine !== null || (d.machine ? d.machine().os : d.platform ?? process.platform) === "linux";
+  const linux = machine !== null || (d.machine ? (await d.machine()).os : d.platform ?? process.platform) === "linux";
   if (machine) {
     requireLinux(run, machine.os, "A kit is updated only on the Linux machine that serves it.",
       `Nothing was changed. On the Linux machine that serves the kit, run rightnow update <kit folder> --json. From this machine, --check only says whether a newer kit exists: rightnow update ${q(resolve(pathArg(dir)))} --check --json`);
@@ -240,20 +265,33 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
     return { ...base, state: "available", current: ref(cur), previous: null, ready_to_take: ready, ...(ready ? {} : { run_page: runPage(run) }) };
   }
   if (newest.state !== "ready") {
-    throw new CliError("kit_not_paid", `A newer kit of this run is built (${REASON_WORDS[newest.reason]}). It opens once it is paid${newest.state === "payment_pending" ? " and the payment has cleared" : ""}.`, "payment", `Nothing was changed here. Buy it on the run's page (${runPage(run)}), then run rightnow update again.`, { data: { run_page: runPage(run) }, human: pay(run), next: [runUntilDone(run)] });
+    // A kit whose payment clears is nothing the person can do: no pay block, the one wait line (as client.ts ownersStep).
+    const clearing = newest.state === "payment_pending";
+    throw new CliError("kit_not_paid", `A newer kit of this run is built (${REASON_WORDS[newest.reason]}). It opens once it is paid${clearing ? " and the payment has cleared" : ""}.`, "payment",
+      clearing ? `Nothing was changed here. The payment's state is on ${runPage(run)}. Run rightnow update again once it has cleared.` : `Nothing was changed here. Buy it on the run's page (${runPage(run)}), then run rightnow update again.`,
+      { data: { run_page: runPage(run) }, ...(clearing ? {} : { human: pay(run) }), next: [runUntilDone(run)] });
   }
 
   // The new kit is warmed and verified here, and served here after: this machine was read as Linux above.
-  const here = machine ?? (d.machine ?? doctor)();
+  const here = machine ?? (await (d.machine ?? doctor)());
+  // A kit is switched to only on the GPU it was made for, read here, as deploy --start starts one: --no-verify too. A GPU
+  // that was not read cannot be matched, so nothing is downloaded for it.
+  if (!here.gpu) {
+    throw new CliError("no_gpu", "No GPU was read on this machine, so the newer kit cannot be matched to its GPU.", "machine",
+      `Nothing was downloaded or switched: kit ${cur.manifest.kit_id} stays in use. Run rightnow doctor --json here: nvidia-smi or rocm-smi must answer. Then run rightnow update again.`);
+  }
 
-  const pulled = await pullKit({ session, id: run, dir: loc.home, keys, signal: io.signal, progress: downloadEvents(io) });
+  const pulled = await pullKit({ session, id: run, dir: loc.home, keys, signal: io.signal, progress: downloadEvents(io), ...(o.shared ? { shared: true } : {}) });
   if (pulled.kit_id !== newest.kit_id) throw new CliError("kit_not_newest", "The server sent another kit than the newest one it listed.", "network", "Nothing was switched. Run `rightnow update` again.");
   const next = await openKit(pulled.kit_dir, keys);
   const o2 = next.manifest.order;
-  const f = fits(o2, here, next.uk.fit.gpu);
-  if (f.gpu === "false" || f.engine === "false") {
-    const what = f.gpu === "false" ? "GPU" : "engine";
-    throw new CliError("kit_does_not_fit", `The new kit is made for ${o2.gpu_count}x ${o2.gpu_name} with ${o2.engine} ${o2.engine_version}. This machine's ${what} differs.`, "machine", `Nothing was switched. The new kit is in ${next.dir}. Make this machine's ${what} match, then run rightnow update again.`);
+  const f = fits(o2, here, next.uk.fit.gpu, next.uk.fit.gpu_memory_gb);
+  if (f.gpu !== "true" || f.engine === "false") {
+    const what = f.gpu !== "true" ? "GPU" : "engine";
+    const install = engineLines(next, f, here);
+    const steps = installSteps(install);
+    throw new CliError("kit_does_not_fit", `The new kit is made for ${o2.gpu_count}x ${o2.gpu_name} with ${o2.engine} ${o2.engine_version}. This machine's ${what} differs.`, "machine",
+      `Nothing was switched. The new kit is in ${next.dir}. ${install ? `Get its engine with ${install.engine_install.join(" or ")} then` : `Make this machine's ${what} match, then`} run rightnow update again${install ? " where that engine runs" : ""}.`, install ? { data: { ...install }, ...(steps.length > 0 ? { next: steps } : {}) } : {});
   }
 
   // Over MCP one tool call cannot wait for a verify (it can take hours), so it starts in the background as kit verify's
@@ -262,8 +300,16 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
   // ended is read once, and the home switches only once it reads verified. A shell waits for its verify here, unless
   // --detach starts it the same way (an agent's shell cuts a command off long before a verify ends).
   const background = o.verify && (io.waitCapS !== undefined || o.detach === true);
-  const verifying = (): Updated => ({ ...base, state: "verifying", current: ref(cur), previous: before, new_kit: ref(next) });
-  const again = (post: boolean) => nextStep(["update"], { name: "dir", value: resolve(pathArg(dir)) }, { model: model ?? "<model folder>", "no-verify": o.verify ? undefined : true, post: post || undefined, detach: o.detach || undefined });
+  // With where that verify is, read from its own record, as kit verify --last says it: an agent sees it move between calls.
+  const verifying = (): Updated => {
+    const r = readDetached(next.manifest.kit_id);
+    // A record with no start time (an older one, or one cut before its stamp) names no seconds rather than about 1.8e9.
+    const seconds = r !== null && r.started_ms > 0 ? { seconds: Math.max(0, Math.round((Date.now() - r.started_ms) / 1000)) } : {};
+    const at = r === null ? {} : { phase: detachedPhase(next), ...seconds, limit_s: r.limit_s };
+    return { ...base, state: "verifying", current: ref(cur), previous: before, new_kit: ref(next), ...at };
+  };
+  // The model's folder only when it is known: without it the verify finds the weights itself, so the line runs as it is.
+  const again = (post: boolean) => nextStep(["update"], { name: "dir", value: resolve(pathArg(dir)) }, { model, "no-verify": o.verify ? undefined : true, post: post || undefined, detach: o.detach || undefined, shared: o.shared || undefined });
   let v: Verified | null = null;
   let postFailed = false;
   if (background) {
@@ -287,6 +333,8 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
         warm = "skipped_gpu_busy";
       }
     }
+    // Before the warm starts an engine: a model folder that lacks files of the new kit's list could not be verified.
+    if (o.verify) requireModelFiles(next, modelFolder(o.model, env, next.uk.model));
     if (warm === "warmed") {
       if (!io.json) io.err("Warming the new kit (once, before traffic)...");
       await runStep(next, "warm", { io, model: modelFolder(o.model, env, next.uk.model), env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs });
@@ -300,14 +348,24 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
       v = await verifyCommand(next.dir, { model: o.model, post: o.post, last: false, allowUnread: o.allowUnread }, io, d);
     }
   }
-  if (v && v.program.verdict !== "verified") {
+  // Switched only on a verify that counts here (kit/run.ts countsVerified): the kit's program said verified, it measured
+  // every load the kit was priced on, and RightNow's verdict on the numbers sent, when there is one, says the same.
+  const counts = v ? countsVerified(v) : null;
+  if (v && counts && !counts.ok) {
     const unsent = postFailed ? ` They were not sent: sending them failed when its verify ended. Send them, without measuring again: ${nextLine(sendNext(next.dir))}` : "";
-    throw new CliError("update_not_verified", `The new kit did not pass its verify on this machine (${v.program.verdict.replace(/_/g, " ")}). Nothing was switched: the kit in use stays.`, "failed", `Its numbers: rightnow kit verify ${q(next.dir)} --last${unsent}`, postFailed ? { next: [sendNext(next.dir)] } : {});
+    const why = counts.why === "priced_load_missing"
+      ? `it did not measure ${loadWords(v.priced?.missing ?? [])} requests at once, a load the kit was priced on`
+      : counts.why === "server_differs" ? `RightNow read its numbers as ${String(v.verdict).replace(/_/g, " ")}`
+      : counts.why === "gpu_differs" ? "this machine's GPU is not read as the one it was made for" : v.program.verdict.replace(/_/g, " ");
+    throw new CliError("update_not_verified", `The new kit did not pass its verify on this machine (${why}). Nothing was switched: the kit in use stays.`, "failed", `Its numbers: rightnow kit verify ${q(next.dir)} --last${unsent}`, postFailed ? { next: [sendNext(next.dir)] } : {});
   }
   writeHome(loc.home, { run_id: run, current: basename(next.dir), previous: basename(cur.dir) });
+  // A kit pulled before kits were private was readable by every user, and this one is not unless --shared.
+  const share = shareLines(cur.dir).length === 0 ? shareLines(next.dir) : [];
   return {
     ...base,
     ...serve(loc.home),
+    ...(linux && share.length > 0 ? { share_lines: share } : {}),
     state: "switched",
     current: ref(next),
     previous: ref(cur),
@@ -323,9 +381,12 @@ function gainWords(g: number | null): string {
 }
 
 /** What to run next: take a newer kit that is ready, from the folder the serve line names, with the model when known. */
-/** A newer kit that is built but not paid: the person buys it on the run's page, then the agent waits on the run. */
+/**
+ * A newer kit that is built but not paid: the person buys it on the run's page, then the agent waits on the run. One
+ * whose payment clears is nothing the person can do: no block, only the wait.
+ */
 export function updateHuman(u: Updated): Human | undefined {
-  return u.state === "available" && u.ready_to_take === false ? pay(u.run_id) : undefined;
+  return u.state === "available" && u.ready_to_take === false && u.newest?.state !== "payment_pending" ? pay(u.run_id) : undefined;
 }
 
 /**
@@ -372,7 +433,7 @@ export function updateText(u: Updated, verified: boolean, detach = false): strin
       return [
         `The new kit ${u.new_kit!.kit_id} of run ${u.run_id} is being verified on this machine, in the background. Nothing was switched: kit ${u.current.kit_id} stays in use.`,
         `  Run the same update again every minute or so to read it. It switches only once the verify passes: ${nextLine(updateNext(u, { detach, json: false })[0]!)}`,
-        `  Its progress: rightnow kit verify ${q(u.new_kit!.dir)} --last`,
+        `  Its progress: rightnow kit verify ${q(u.new_kit!.dir)} --last${u.seconds !== undefined ? ` (it has run ${u.seconds} s${typeof u.limit_s === "number" ? ` of at most ${u.limit_s} s` : ""})` : ""}`,
       ].join("\n");
     case "switched_back":
       return `Switched back to kit ${u.current.kit_id}. It takes effect when the engine restarts:\n  ${serve}\n  To take kit ${u.previous!.kit_id} again: rightnow update ${q(u.home)} --back`;
@@ -382,6 +443,7 @@ export function updateText(u: Updated, verified: boolean, detach = false): strin
         verified ? `  It passed its verify on this machine${u.verify?.posted ? " and the numbers were sent" : ""}. Its numbers: rightnow kit verify ${q(u.current.dir)} --last` : "  It was not verified on this machine (--no-verify).",
         ...(u.verify?.post_failed ? [`  Its numbers were not sent: sending them failed when its verify ended. Send them, without measuring again: ${nextLine(sendNext(u.current.dir))}`] : []),
         ...(u.warm === "skipped_gpu_busy" ? [`  It was not warmed: a GPU it would run on is in use (it may be serving). Warm it once, on a GPU that is not in use: ${warmLine(u)}`] : []),
+        ...(u.share_lines ? [`  Other users of this machine could read the kit before, and cannot read this one. If your engine runs as another user, run this before its restart:`, ...u.share_lines.map((l) => `    ${l}`)] : []),
         `  The switch takes effect when the engine restarts. Serve the kit home, so every later update is a restart:`,
         `  ${serve}`,
         `  One step back: ${back}`,
@@ -407,13 +469,18 @@ export function updateCommand(d: KitDeps = {}): Command {
       { name: "post", type: "boolean", description: "Send the new kit's verify numbers (rightnow-verify.v1) to the run." },
       { name: "detach", type: "boolean", description: "Linux only. Warm the new kit if it has a warm step, then start its verify in the background and answer data.state verifying. Run the same line again to read it. Over MCP the verify always starts this way." },
       ALLOW_UNREAD_PARAM,
+      SHARED_PARAM,
     ],
-    booleans: ["check", "back", "no-verify", "post", "detach", ALLOW_UNREAD_PARAM.name],
+    booleans: ["check", "back", "no-verify", "post", "detach", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name],
     readOnly: false,
     changesMachine: true,
     async run(p, io) {
-      only(p, ["model", "check", "back", "no-verify", "post", "detach", ALLOW_UNREAD_PARAM.name]);
-      const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"), verify: !bool(p, "no-verify"), post: bool(p, "post"), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), detach: bool(p, "detach") };
+      only(p, ["model", "check", "back", "no-verify", "post", "detach", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name]);
+      // `rightnow update` alone may be meant for rightnow itself: the kit folder's example, then the line that does that.
+      if (p.words[1] === undefined) {
+        throw usage("Name the kit folder you serve.", `Like this: rightnow update /srv/kits/kit-<kit id> --model <model folder>. To update rightnow itself, run: ${installCommand()}`);
+      }
+      const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"), verify: !bool(p, "no-verify"), post: bool(p, "post"), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), detach: bool(p, "detach"), shared: bool(p, SHARED_PARAM.name) };
       if (o.check && o.back) throw usage("--check and --back do not go together.");
       if (o.post && !o.verify) throw usage("--post sends the verify's numbers, so it needs the verify (drop --no-verify).");
       if (o.detach && !o.verify) throw usage("--detach runs the new kit's verify in the background, so it needs the verify (drop --no-verify).");

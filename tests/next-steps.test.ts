@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { CliError } from "../src/core/errors.ts";
 import { errorBody, nextStep, resultBody, shellQuote, type Io, type Result } from "../src/core/output.ts";
-import { openKit } from "../src/kit/local.ts";
+import { openKit, writeVerifyModel } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyKit, warmKit } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
@@ -19,7 +19,7 @@ import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type 
  */
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
-const PLACEHOLDER = /^<[a-z ]+>$/;
+const PLACEHOLDER = /^<[a-z][a-z0-9 ]*>$/;
 const keys = testKeys.keys;
 const linux = process.platform === "linux";
 const io: Io = { out: () => {}, err: () => {}, json: true };
@@ -125,16 +125,19 @@ describe("next holds only steps an agent runs as they are", () => {
     expect(r.text).toContain(`Next: rightnow kit verify ${shellQuote(d)} --model <model folder>`);
   });
 
-  test("kit verify --last --post, no model's folder known: the serve step waits for the folder, so no next", async () => {
+  test("kit verify --last --post, no model's folder known: no serve line names a folder to fill in, so no next", async () => {
     const d = await pulled("run_steps03");
     const k = await openKit(d, keys);
     copyFileSync(join(k.dir, "verify", "out.json"), join(ensureVerifyWork(k.manifest.kit_id), k.uk.verifyOut));
     const r = await verifyKit(d, { post: true, last: true }, io, { ...deps, session: async () => session });
-    expect(r.next?.map((n) => n.tool)).toEqual(["rightnow_kit_serve"]);
+    // The kept result names no folder, so the step is a verify of the folder to be served, with that folder to fill in.
+    expect(r.next?.map((n) => n.tool)).toEqual(["rightnow_kit_verify"]);
+    expect((r.data as { serve_withheld: string }).serve_withheld).toBe("folder_unknown");
     expect(body(r).next).toBeUndefined();
-    // With the model's folder known, the same step runs as it is.
+    // With the model's folder known, the same step runs as it is: the kept result names that folder, as a verify of it leaves it.
     const model = join(root, "model");
     mkdirSync(model, { recursive: true });
+    writeVerifyModel(ensureVerifyWork(k.manifest.kit_id), realpathSync(model));
     const known = await verifyKit(d, { model, post: true, last: true }, io, { ...deps, session: async () => session });
     expect((body(known).next as { tool: string }[]).map((n) => n.tool)).toEqual(["rightnow_kit_serve"]);
   });

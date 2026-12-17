@@ -85,9 +85,10 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     expect(INSTRUCTIONS).toContain("while data.state is verifying");
     expect(INSTRUCTIONS).not.toContain("until data.state reads ready");
     expect(INSTRUCTIONS).not.toContain("exit 8");
-    // Asked of the person first: an order, a withdraw, a measure of their engine and a deploy on their GPUs.
+    // Asked of the person first: an order, a measure of their engine and a deploy on their GPUs. Ending a run is theirs
+    // alone: the withdraw and stop tools hand them the run page.
     expect(INSTRUCTIONS).toContain("Only after their yes, call rightnow_optimize");
-    expect(INSTRUCTIONS).toContain("rightnow_withdraw ends an order that has not started, only with their yes");
+    expect(INSTRUCTIONS).toContain("Only the person ends a run: rightnow_withdraw and rightnow_stop send nothing from here");
     expect(INSTRUCTIONS).toContain("Never quote a price or promise a speed-up.");
     expect(INSTRUCTIONS).not.toMatch(/[;–—`]/);
   });
@@ -95,13 +96,20 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
   test("the first sign-in is already one that may order when the person wants to order, so the owner approves once", () => {
     // The sign-in sentence comes before the order's: an agent that follows it alone must not make a plain sign-in first.
     const first = INSTRUCTIONS.slice(0, INSTRUCTIONS.indexOf("To order:"));
-    expect(first).toContain("Only if it fails, call rightnow_login, with request:true when the person wants to order");
+    // Its first call is the sign-in that may order, made before anything else: a read-only whoami that succeeds never
+    // leaves a plain sign-in in place for a check that then needs a second approval.
+    expect(first).toContain("When the person wants to order, the first call is rightnow_login {request:true}");
+    expect(first.indexOf("rightnow_login {request:true}")).toBeLessThan(first.indexOf("rightnow_doctor"));
+    expect(first).not.toContain("Only if it fails, call rightnow_login, with request:true");
     // After signed_out the calls that ask RightNow for something sign in again with request:true. A check, the runs and
     // the kit keep the plain sign-in: a sign-in asks only for what its call needs.
-    expect(first).toContain("with request:true when that call was rightnow_catalog, rightnow_optimize, rightnow_withdraw or rightnow_stop");
+    expect(first).toContain("with request:true when that call was rightnow_catalog or rightnow_optimize.");
+    // withdraw and stop over MCP answer end_needs_person before any sign-in is read, so they never ask for one.
+    expect(first).not.toContain("rightnow_withdraw");
+    expect(first).not.toContain("rightnow_stop");
     expect(first).not.toContain("rightnow_catalog, rightnow_check, rightnow_runs and the kit tools included");
-    // Yours today goes with what it was measured on and with, as the guide sends it.
-    expect(INSTRUCTIONS).toContain("yours-today with today-gpu (KIND:N, the GPUs it ran on), engine and engine-version");
+    // Yours today goes with what it was measured on and with, as the guide sends it, in its own flags: never the kit's engine.
+    expect(INSTRUCTIONS).toContain("yours-today with today-gpu (KIND:N, the GPUs it ran on), today-engine and today-engine-version");
     // A bench call answers only after every load ran: the instructions say it can outlast one call's wait, and what to do.
     expect(INSTRUCTIONS).toContain("One bench call runs every load before it answers (up to seconds each, 120 by default), which can take minutes");
     const bench = tools().rightnow_bench!.inputSchema.properties;
@@ -181,7 +189,7 @@ describe("trace calls an agent can finish over MCP (G15)", () => {
   test("the instructions make a trace only with the person's yes, send it before the run starts, and keep the agent off the dry run", () => {
     expect(INSTRUCTIONS).toContain("A trace is optional: it sets the prompt and answer lengths the run measures (its medians), and its arrival times are not used.");
     expect(INSTRUCTIONS).toContain("Make one only with the person's yes");
-    expect(INSTRUCTIONS).toContain("before the run starts, while the order is quoted or paid");
+    expect(INSTRUCTIONS).toContain("Send it with rightnow_trace_upload before the run starts.");
     expect(INSTRUCTIONS).toContain("never the dry run of rightnow_trace_upload");
     const upload = tools().rightnow_trace_upload!;
     expect(upload.inputSchema.properties["dry-run"]!.description).toContain("data.body");

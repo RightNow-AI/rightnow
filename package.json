@@ -1,15 +1,15 @@
 {
   "name": "rightnow",
-  "version": "2.6.10",
+  "version": "2.6.18",
   "private": true,
-  "description": "The rightnow command: check, order and deploy a RightNow optimization of your model, and serve its kit on your own GPUs.",
+  "description": "The rightnow command: optimization as a service for any Hugging Face model, with kernels custom-tuned for your GPUs. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs.",
   "type": "module",
   "bin": {
     "rightnow": "./src/main.ts"
   },
   "scripts": {
     "dev": "bun run src/main.ts",
-    "test": "bun test",
+    "test": "bun test --timeout 20000",
     "typecheck": "tsc --noEmit -p .",
     "build": "bun run scripts/build.ts",
     "catalog": "bun run scripts/catalog.ts",

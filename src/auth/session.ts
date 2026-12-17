@@ -1,9 +1,11 @@
+import { existsSync } from "node:fs";
 import { apiBase, call, type Answer, type Call } from "../api/client.ts";
 import { SIGN_IN_HINT } from "../core/codes.ts";
-import { CliError, tellPerson } from "../core/errors.ts";
+import { CliError, writeLast } from "../core/errors.ts";
 import { signIn } from "../core/human.ts";
+import { nextLine, nextStep, type Human, type Next } from "../core/output.ts";
 import { marks } from "../core/style.ts";
-import { configDir, osVault, store, type Credentials, type Vault } from "./store.ts";
+import { configDir, keychainUnread, osVault, SAVE_HELD_MS, store, type Credentials, type Vault } from "./store.ts";
 
 /**
  * A signed-in session: the saved tokens, bound to the API address they came from. A token is sent only to that
@@ -22,12 +24,17 @@ export interface Session {
   env: Env;
   /** RIGHTNOW_TOKEN: used as given, never refreshed or saved, and never replaced by a sign-in here (a security rule). */
   fixed: boolean;
+  /** The keychain the sign-in is read from and saved to: the OS keychain when not given (tests pass their own). */
+  vault?: Vault | null;
 }
+
+/** The keychain a session reads and saves its sign-in with. */
+const vaultOf = (s: Session): Vault | null => (s.vault === undefined ? osVault(s.env) : s.vault);
 
 const TOKEN = /^[\x21-\x7e]{16,4096}$/;
 
-/** The hint after a sign-in that failed on the server's side: start again, and a person looks if it repeats. */
-export const SIGN_IN_AGAIN = `${SIGN_IN_HINT} ${tellPerson(null, "If it repeats")}`;
+/** The hint after a sign-in that failed on the server's side: start again, and update rightnow if it repeats. */
+export const SIGN_IN_AGAIN = writeLast(`${SIGN_IN_HINT} If it repeats, update rightnow with its installer.`);
 
 /** Server-chosen text shown in a terminal never carries control characters (no escape sequences). */
 export function clean(s: string, max = 120): string {
@@ -59,21 +66,306 @@ export function toCredentials(base: string, body: unknown, now = Date.now()): Cr
   };
 }
 
-export async function current(env: Env = process.env): Promise<Session> {
+export async function current(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<Session> {
   const base = apiBase(env);
   const t = env.RIGHTNOW_TOKEN;
   if (t !== undefined && t !== "") {
     if (!TOKEN.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN is not a token.", "usage", "Unset RIGHTNOW_TOKEN, or set a current one. Nothing was sent.");
     return { base, env, fixed: true, creds: { api: base, access_token: t, refresh_token: "", expires_utc: "9999-12-31T00:00:00Z", workspace: { id: "", name: "" } } };
   }
-  const creds = await store.read(env);
-  if (!creds || typeof creds.access_token !== "string" || typeof creds.refresh_token !== "string") {
-    throw new CliError("signed_out", "You are not signed in.", "auth", SIGN_IN_HINT, { human: signIn() });
+  await settleLegacy(env, vault);
+  // One read decides: a file that is there but does not read, or tokens a keychain this read could not reach, is never
+  // told as no sign-in at all.
+  const read = await store.readOr(env, vault);
+  if ("miss" in read) {
+    if (read.miss === "keychain_unread") throw keychainUnread();
+    const message = read.miss === "unreadable" ? "The sign-in saved on this machine could not be read, so it was not used." : "You are not signed in.";
+    throw new CliError("signed_out", message, "auth", SIGN_IN_HINT, { human: signIn() });
   }
+  const creds = read.creds;
   if (creds.api !== base) {
     throw new CliError("other_api", "The saved sign-in belongs to another RightNow address, so it is not sent here.", "auth", "Unset RIGHTNOW_API_URL, or sign in for this address: run `rightnow login --json`.");
   }
-  return { base, creds, env, fixed: false };
+  return { base, creds, env, fixed: false, vault };
+}
+
+export { keychainUnread } from "./store.ts";
+
+/**
+ * A call that has RightNow issue a pair (a refresh spends its refresh token, a device poll redeems its code): how long
+ * each send waits for its answer, and the pause before the one repeat after a lost answer. RightNow answers a repeat
+ * from the same client within 30 s of the first send with the pair it issued then, so both sends and the pause fit in
+ * that window (12 + 2 + 12 s). A test may set them.
+ */
+export const ISSUE = { timeoutMs: 12_000, againMs: 2_000 };
+
+/** A gateway on the way that lost RightNow's answer: a bad one from it (502), or none in time (504). */
+const LOST_STATUS = [502, 504] as const;
+
+/** A send whose answer was lost on the way: its connection broke, its time ran out, or its answer was cut off. */
+const lostOnTheWay = (e: unknown): boolean =>
+  e instanceof CliError && e.code === "network" && (e.data?.cause === "reset" || e.data?.cause === "timeout" || e.data?.cause === "answer_lost");
+
+/**
+ * A call that issues a pair, sent at most twice: once more with the very same body, ISSUE.againMs later, when the first
+ * answer was lost on the way (lostOnTheWay, a 502 or a 504), as RightNow may have issued the pair already. Its repeat
+ * gets that same pair, or, where RightNow cannot answer a repeat, the answer a spent token or code gets. `lost` is told
+ * before the repeat leaves. Any other answer or error of the first send is the call's.
+ */
+export async function issue<T>(base: string, c: Call, pause: (ms: number) => Promise<unknown> = (ms) => Bun.sleep(ms), lost?: () => void): Promise<Answer<T>> {
+  const once: Call = { ...c, timeoutMs: ISSUE.timeoutMs };
+  try {
+    const first = await call<T>(base, { ...once, pass: [...(c.pass ?? []), ...LOST_STATUS] });
+    if (!(LOST_STATUS as readonly number[]).includes(first.status) || c.pass?.includes(first.status)) return first;
+  } catch (e) {
+    if (!lostOnTheWay(e)) throw e;
+  }
+  lost?.();
+  await pause(ISSUE.againMs);
+  return call<T>(base, once);
+}
+
+/** The workspace id RightNow names in an answer (GET /me, a refresh), or null. */
+function workspaceIdOf(body: unknown): string | null {
+  const ws = (body as { workspace?: { id?: unknown } } | null)?.workspace;
+  return typeof ws?.id === "string" && ws.id !== "" ? ws.id : null;
+}
+
+/**
+ * A sign-in an older CLI saved in the keychain names its tokens by the address alone, so another config folder of this
+ * OS user may have written them last (O4). They are this folder's only once RightNow names, for them, the
+ * workspace this folder's file names: GET /me while the access token works, else a refresh, whose answer names it too
+ * (and is held through a stop, as every refresh is). The same workspace: the pair moves to this folder's own entry, and
+ * the entry an older CLI reads stays, kept in step (store.settleLegacy). Another workspace: this folder's record goes,
+ * so it reads as signed out, and the entry stays for the folder it belongs to, with the pair the refresh rotated put
+ * back there. A sign-in RightNow no longer takes goes the same way, but never on the refusal alone: another command may
+ * be moving this same sign-in (its refresh spent the token a moment before this one, and it saves the new pair a moment
+ * after), so the record and the entry are read again for ADOPT_WAIT_MS first, as rotate() does, and a sign-in moved
+ * meanwhile is read anew. The whole settle holds the config folder's settle lock (store.lockSettle), so two commands
+ * of this CLI never move the same sign-in at once. The tokens go only to the address the record names, and only when
+ * that is this call's own address. A network failure leaves everything as it is and throws: the next command tries
+ * again.
+ */
+export async function settleLegacy(env: Env, vault: Vault | null = osVault(env)): Promise<void> {
+  if ((await store.readLegacy(env, vault)) === null) return;
+  // Strict: a move never runs beside a refresh or a sign-out another command holds the lock for.
+  const release = await store.lockSettle(env, { strict: true });
+  try {
+    await settleHeld(env, vault);
+  } finally {
+    release();
+  }
+}
+
+/** settleLegacy's own steps, while its caller holds the settle lock. */
+async function settleHeld(env: Env, vault: Vault | null): Promise<void> {
+  for (let tries = 0; tries < 2; tries++) {
+    const old = await store.readLegacy(env, vault);
+    if (old === null || old.api !== apiBase(env)) return;
+    // A pair this CLI wrote there for another workspace than this record names is another folder's moved sign-in
+    // (store.entryWorkspace): this folder's record goes, and nothing is sent. Proving it here would spend that folder's
+    // refresh token, and the folder that moved it would then send a spent one, which RightNow reads as a stolen token.
+    const named = await store.entryWorkspace(old, env, vault);
+    if (named !== null && named !== old.workspace.id) {
+      if (await store.settleLegacy(old, null, null, env, vault)) return;
+      continue;
+    }
+    const base = old.api;
+    const me = await call<unknown>(base, { method: "GET", path: "/me", token: old.access_token, timeoutMs: 15_000, pass: [401], signInStep: true });
+    if (me.status === 200) {
+      const mine = workspaceIdOf(me.body) === old.workspace.id ? old : null;
+      if (await store.settleLegacy(old, mine, null, env, vault)) return;
+      continue;
+    }
+    if (errorCode(me.body) === "token_expired") {
+      const release = holdStops(env);
+      try {
+        // A lost answer is sent once more with the same token (issue): RightNow may already have rotated it.
+        const r = await issue<unknown>(base, { method: "POST", path: "/token/refresh", body: { refresh_token: old.refresh_token, client_id: CLIENT_ID }, pass: [400, 401] });
+        if (r.status === 200) {
+          const rotated = toCredentials(base, r.body);
+          const mine = rotated.workspace.id === old.workspace.id ? rotated : null;
+          const back = mine === null ? rotated : null;
+          const settled = await store.settleLegacy(old, mine, back, env, vault).catch(async (e: unknown) => {
+            // A rotated pair this machine could not save is held nowhere: it is ended on RightNow too.
+            if (mine !== null) await revoke(base, mine.refresh_token);
+            throw e;
+          });
+          if (settled) return;
+          // Something wrote the record or the entry meanwhile: a pair rotated here is held nowhere, so it is ended.
+          await revoke(base, rotated.refresh_token);
+          continue;
+        }
+      } finally {
+        release();
+      }
+    }
+    // RightNow refused the pair: a refresh token another command spent a moment ago reads the same as a sign-in that
+    // ended. Only a record that still holds the refused pair once the look ends goes, and store.settleLegacy reads it
+    // once more right before.
+    if (await movedMeanwhile(old, env, vault)) continue;
+    if (await store.settleLegacy(old, null, null, env, vault)) return;
+  }
+}
+
+/**
+ * What stands beside a moved sign-in in the entry named by the address alone, once proveUnnamed looked: nothing to
+ * prove ("none", or a pair it took as this folder's own), another workspace's sign-in ("theirs": this folder's own pair
+ * goes on), or a pair RightNow could not name ("unproved": this folder's own refresh token is not sent).
+ */
+type Beside = "none" | "theirs" | "unproved";
+
+/**
+ * What a call already knows of one refresh token of this folder, before proveUnnamed looks: RightNow still takes it
+ * (`current`: its access token answered token_expired, so the pair is the one RightNow holds now), or it does not (its
+ * access token answered unauthorized, or the refresh itself was refused).
+ */
+interface Known {
+  refresh: string;
+  current: boolean;
+}
+
+/**
+ * Whether RightNow still takes this folder's own pair, by its access token (GET /me): 200, or 401 token_expired (an
+ * access token RightNow knows and that only ended), proves its refresh token is the current one. Any other 401 says it
+ * is not: the pair was rotated away, or revoked. A 403 (account_held, forbidden) proves nothing either way, so it is
+ * thrown as it is, as is a network failure.
+ */
+async function ownCurrent(base: string, accessToken: string): Promise<boolean> {
+  const me = await call<unknown>(base, { method: "GET", path: "/me", token: accessToken, timeoutMs: 15_000, pass: [401], signInStep: true });
+  return me.status === 200 || errorCode(me.body) === "token_expired";
+}
+
+/**
+ * A moved sign-in's entry named by the address alone may hold another pair than this folder's own, naming no workspace
+ * (store.readUnnamed): an older CLI wrote it there. It may be this sign-in, rotated by an older CLI that read it there:
+ * this folder's own refresh token is then spent, and sent again it reads as a stolen token, so RightNow ends the
+ * session. Or it is another folder's sign-in, or one that ended long ago. This folder's own pair is asked about first:
+ * while RightNow still takes it (ownCurrent, or `known` when the call already holds that answer, with no call sent),
+ * its refresh token is not spent, so it is refreshed as it is and the pair beside it is never taken ("none"). Only when
+ * RightNow no longer takes it (unauthorized, or a refused refresh) is the pair beside it proved: GET /me with it, and
+ * nothing else is sent. RightNow names this record's workspace, and the pair is taken as this folder's own
+ * (store.adoptUnnamed); it names another one, and the pair is that folder's; anything else (its access token ended or is
+ * gone, a 403, or RightNow did not say which workspace), and the pair stays unproved. A network failure throws. It holds
+ * the settle lock, so a logout or a move under way here ends first.
+ */
+async function proveUnnamed(env: Env, vault: Vault | null, known?: Known): Promise<Beside> {
+  if ((await store.readUnnamed(env, vault).catch(() => null)) === null) return "none";
+  const release = await store.lockSettle(env);
+  try {
+    for (let tries = 0; tries < 2; tries++) {
+      const u = await store.readUnnamed(env, vault);
+      if (u === null || u.pair.api !== apiBase(env)) return "none";
+      const ours = known !== undefined && known.refresh === u.own ? known.current : u.ownAccess !== null && (await ownCurrent(u.pair.api, u.ownAccess));
+      if (ours) return "none";
+      const me = await call<unknown>(u.pair.api, { method: "GET", path: "/me", token: u.pair.access_token, timeoutMs: 15_000, pass: [401, 403], signInStep: true });
+      const named = me.status === 200 ? workspaceIdOf(me.body) : null;
+      if (named === null) return "unproved";
+      if (named !== u.pair.workspace.id) return "theirs";
+      if (await store.adoptUnnamed(u.pair, u.own, env, vault)) return "none";
+    }
+    return (await store.readUnnamed(env, vault)) === null ? "none" : "unproved";
+  } finally {
+    release();
+  }
+}
+
+/** A moved sign-in whose own refresh token was held back: proveUnnamed could not name the pair an older CLI wrote beside it. */
+const heldBack = (): CliError =>
+  new CliError("signed_out", "The sign-in here was not refreshed: an older rightnow CLI saved another sign-in beside it, and RightNow could not say which workspace that one is in.", "auth",
+    `Nothing was sent or deleted. ${SIGN_IN_HINT}`, { human: signIn() });
+
+/**
+ * Whether an older CLI's keychain sign-in (`old`, as readLegacy read it) moved within ADOPT_WAIT_MS: another command
+ * settled it (its record names an entry of its own now, or is gone), or a newer pair was written to its entry.
+ */
+async function movedMeanwhile(old: Credentials, env: Env, vault: Vault | null): Promise<boolean> {
+  const until = Date.now() + ADOPT_WAIT_MS;
+  for (;;) {
+    const now = await store.readLegacy(env, vault).catch(() => null);
+    if (now === null || now.api !== old.api || now.workspace.id !== old.workspace.id || now.refresh_token !== old.refresh_token) return true;
+    if (Date.now() >= until) return false;
+    await Bun.sleep(ADOPT_STEP_MS);
+  }
+}
+
+/**
+ * Sign out here (logout): the sign-in is ended on RightNow when it answers, and deleted here whatever it answers. True:
+ * RightNow ended it. False: it did not (not reached, or the sign-in is another address's), so the console's Signed-in
+ * terminals page ends it. "unreadable": a sign-in file was here but did not read (zero-filled, cut short), so nothing
+ * could be sent to end it: it is deleted, and the console's page ends the session (true instead when the keychain tokens
+ * it left, store.orphan, were ended on RightNow). Null: nothing was signed in here. A
+ * sign-in whose tokens a keychain holds that this session cannot read is never read as none: nothing is deleted, and
+ * keychain_unread is thrown, so its tokens never stay behind with no record that names them.
+ *
+ * An older CLI's keychain sign-in is ended on RightNow only once it is proved this folder's own (settleLegacy): its
+ * entry, named by the address alone, may hold another config folder's sign-in (O4). One that could not be proved
+ * (RightNow not reached) is sent nowhere, and still leaves this machine: its entry goes with its record
+ * (store.clearLegacy), and the answer is false, so the person ends the session in the console. Never "nothing to do"
+ * over tokens still saved here. A sign-in moved from that entry takes it along too (store.clear with logout). All of
+ * it holds the settle lock, so a settle under way in another command ends first and this logout reads what it saved.
+ */
+export async function signOut(env: Env, vault: Vault | null = osVault(env)): Promise<boolean | "unreadable" | null> {
+  // Strict: a sign-out never runs beside a refresh, whose save would bring the sign-in back after the clear. A folder
+  // that is not there holds no sign-in to keep apart.
+  const release = existsSync(configDir(env)) ? await store.lockSettle(env, { strict: true }) : () => {};
+  try {
+    if ((await store.readLegacy(env, vault).catch(() => null)) !== null) await settleHeld(env, vault).catch(() => {});
+    const unproved = await store.readLegacy(env, vault).catch(() => null);
+    if (unproved !== null) {
+      await store.clearLegacy(unproved, env, vault);
+      return false;
+    }
+    // One read decides: a keychain that refuses this read is never read again and then cleared as if it were none.
+    const read = await store.readOr(env, vault);
+    if ("miss" in read) {
+      if (read.miss === "keychain_unread") throw keychainUnread();
+      // A record that no longer reads may still have left its tokens in the keychain, named for this folder there
+      // (store.orphan): that sign-in is ended on RightNow too, so a damaged record never leaves a live session behind.
+      const orphan = read.miss === "unreadable" ? await store.orphan(env, vault).catch(() => null) : null;
+      const ended = orphan !== null && (await endOnServer(env, orphan));
+      await clearAfter(env, vault, ended);
+      return ended ? true : read.miss === "unreadable" ? "unreadable" : null;
+    }
+    const revoked = await endOnServer(env, read.creds);
+    await clearAfter(env, vault, revoked);
+    return revoked;
+  } finally {
+    release();
+  }
+}
+
+/** End a sign-in on RightNow (POST /token/revoke) when it is this address's: true once RightNow answered. */
+async function endOnServer(env: Env, creds: Credentials): Promise<boolean> {
+  try {
+    const base = apiBase(env);
+    if (creds.api !== base) return false;
+    await call(base, { method: "POST", path: "/token/revoke", body: { token: creds.refresh_token }, timeoutMs: 10_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The sign-out's clear here, after its session was ended on RightNow or not (`revoked`). A clear this machine refused (a
+ * record another program holds, a folder in its place) is said as it is, with error.data.revoked, so a session already
+ * ended is never reported as one that may still work.
+ */
+async function clearAfter(env: Env, vault: Vault | null, revoked: boolean): Promise<void> {
+  try {
+    await store.clear(env, vault, true);
+  } catch (e) {
+    if (!(e instanceof CliError)) throw e;
+    const said = revoked ? "The session ended on the server. " : "";
+    throw new CliError(e.code, e.message, e.exit, `${said}${e.hint ?? ""}`.trim(), { data: { ...e.data, revoked } });
+  }
+}
+
+/** The error code of an API answer: a plain string, or an error object's code. */
+function errorCode(body: unknown): string {
+  const e = (body as { error?: unknown } | null)?.error;
+  return typeof e === "string" ? e : typeof (e as { code?: unknown } | undefined)?.code === "string" ? (e as { code: string }).code : "";
 }
 
 /** How long the revoke of a replaced sign-in may take: the bound a kit report has too. */
@@ -92,8 +384,59 @@ export async function revokeReplaced(base: string, old: Credentials | null, now:
 }
 
 /** Revoke one refresh token on RightNow, best effort and bounded short (REVOKE_BOUND_MS). Any failure is ignored. */
-async function revoke(base: string, token: string): Promise<void> {
+export async function revoke(base: string, token: string): Promise<void> {
   await call(base, { method: "POST", path: "/token/revoke", body: { token }, timeoutMs: REVOKE_BOUND_MS, retry: false }).catch(() => {});
+}
+
+/**
+ * Why a pair the server just issued is not let in, before anything is saved (login --workspace): the Allow or the code
+ * came from another workspace than the one asked for, or RightNow did not say which. The pair is then revoked, and the
+ * sign-in saved here stays as it was (S1).
+ */
+export type Refusal = "other_workspace" | "workspace_unverified";
+
+/** A check of a pair the server just issued, run before it is saved: null lets it in. */
+export type Admit = (creds: Credentials) => Promise<Refusal | null>;
+
+/**
+ * The sign-in hint for a sign-in of this scope and workspace: SIGN_IN_HINT's own lines, with --request and --workspace
+ * kept, so the next sign-in asks for the same permission once and lands in the same workspace (rules 5 and 6).
+ */
+export function signInHint(request: boolean, workspace?: string | null): string {
+  if (!request && !workspace) return SIGN_IN_HINT;
+  return SIGN_IN_HINT.replaceAll("rightnow login --json", `rightnow login${request ? " --request" : ""}${workspace ? ` --workspace ${workspace}` : ""} --json`);
+}
+
+/**
+ * A pair this call refused before it was saved (Admit): what happened, and the sign-in to run again with the same
+ * scope and workspace. The sign-in saved here stays as it was. `retry` is that sign-in's own line.
+ */
+export function refusedPair(why: Refusal, retry: Next): CliError {
+  const line = nextLine(retry, true);
+  const person = nextLine(retry);
+  if (why === "other_workspace") {
+    return Object.assign(new CliError("other_workspace", "That sign-in is in another workspace than --workspace names, so it was ended and not saved. The sign-in here stays as it was.", "auth",
+      `Nothing was sent. Stop and tell the person: the owner authorized it in another workspace. With their yes, run ${line} and have the owner of the right workspace authorize it.`,
+      { next: [retry] }), { person: `That sign-in was in another workspace, so it was not kept. Run ${person} and authorize it in the right one.` });
+  }
+  return Object.assign(new CliError("workspace_unverified", "RightNow did not say which workspace that sign-in is in, so it was ended and not saved. The sign-in here stays as it was.", "auth",
+    `Nothing was sent. Run ${line} again later.`, { next: [retry] }), { person: `The workspace could not be checked, so that sign-in was not kept. Run ${person} again later.` });
+}
+
+/**
+ * A sign-in that ended with none: turned down, or expired before the Allow. Its hint, its next and the person's line
+ * all name the same sign-in again (`retry`), with its scope and workspace kept, so the owner is asked for the same
+ * permission once more and nothing else (rules 5 and 6).
+ */
+export function endedSignIn(code: "access_denied" | "code_expired", message: string, request: boolean, workspace: string | null | undefined, retry: Next, human?: Human): CliError {
+  const hint = signInHint(request, workspace);
+  const line = nextLine(retry);
+  if (code === "access_denied") {
+    return Object.assign(new CliError("access_denied", message, "auth", `Ask the person before you start again. ${hint}`, { next: [retry] }),
+      { person: `The sign-in was turned down. Run ${line} to start again.` });
+  }
+  return Object.assign(new CliError("code_expired", message, "auth", hint, { next: [retry], ...(human ? { human } : {}) }),
+    { person: `Run ${line} for a new sign-in, and authorize it before it expires.` });
 }
 
 /**
@@ -115,6 +458,66 @@ export async function saveIssued(base: string, creds: Credentials, env: Env, han
   }
 }
 
+/**
+ * A code or a page approved after a newer sign-in on this machine replaced it (`login --new`, another sign-in started
+ * since) or a sign-out ended it: its pair was revoked at once, and nothing here was saved or ended.
+ */
+export const replacedSignIn = (): CliError =>
+  new CliError("signed_out", "A newer sign-in on this machine, or a sign-out, replaced this sign-in, so it was ended and not saved.", "auth",
+    "Nothing here changed. Run `rightnow whoami --json` to see the sign-in this machine holds now.");
+
+/**
+ * Save a pair a code or a page just issued (`handle`: what it was redeemed with), only while this sign-in's own pending
+ * record still names it (`ours`): under the config folder's settle lock, held strictly, so the look and the save are
+ * one step that a `login --new`, a sign-out or another sign-in started since never lands between. A record that names
+ * it no more means a newer sign-in or a sign-out won: the pair is revoked at once, nothing is saved, nothing else is
+ * revoked, and the answer is `saved: false`. Saved, `clear` ends the record (still under the lock) while `ours` still
+ * holds: every pending record and rewrite of one is written under this same lock (store.putPending), so a newer
+ * sign-in started during the save (on Windows it takes up to a second) writes its record after this clear, never
+ * before it, and a record written without the lock (an older CLI's) is never this sign-in's to clear. The sign-in this
+ * one replaced (`old`, null when none) is handed back, for the caller to revoke once it may wait on RightNow. A lock
+ * that does not come in time, a pending record that cannot be read (another program holds it open), or a save that
+ * fails, revokes the pair too (saveIssued), and the error goes on.
+ */
+export async function saveIfOurs(base: string, creds: Credentials, env: Env, handle: string, ours: () => boolean, clear: () => void): Promise<{ saved: true; old: Credentials | null } | { saved: false }> {
+  let unlock: () => void;
+  try {
+    unlock = await store.lockSettle(env, { strict: true });
+  } catch (e) {
+    await revoke(base, creds.refresh_token);
+    throw e;
+  }
+  try {
+    // A pending record another program holds open past a read's wait (file_in_use) cannot be looked at: nothing is
+    // saved, so the pair, held nowhere, is revoked before that error goes on.
+    let mine: boolean;
+    try {
+      mine = ours();
+    } catch (e) {
+      await revoke(base, creds.refresh_token);
+      throw e;
+    }
+    if (!mine) {
+      await revoke(base, creds.refresh_token);
+      return { saved: false };
+    }
+    // A record that no longer reads may have left its keychain tokens behind (store.orphan): they are the sign-in this
+    // one replaces, ended on RightNow like any other.
+    const old = (await store.read(env).catch(() => null)) ?? (await store.orphan(env).catch(() => null));
+    await saveIssued(base, creds, env, handle);
+    // Saved: a pending record held open now only stays behind, and the next login sweeps or answers it. The sign-in
+    // this one replaced still goes back to the caller, to be ended on RightNow.
+    try {
+      if (ours()) clear();
+    } catch {
+      // the record stays behind
+    }
+    return { saved: true, old };
+  } finally {
+    unlock();
+  }
+}
+
 /** A refused RIGHTNOW_TOKEN: a sign-in here would not replace it, so the hint never sends the agent to `rightnow login`. */
 function fixedRefused(code: "signed_out" | "token_expired" | "forbidden"): CliError {
   return new CliError(code, "RIGHTNOW_TOKEN was refused: it expired, was revoked, or is not this workspace's.", "auth", "Unset RIGHTNOW_TOKEN (or set a current one). `rightnow login` does not replace it.");
@@ -126,15 +529,55 @@ function fixedRefused(code: "signed_out" | "token_expired" | "forbidden"): CliEr
  * waits for the first one instead of spending a token the server has just rotated. `refused` settles once the server
  * refused the token: from then on no rotated token is in flight, so a waiter whose call stops may leave.
  */
-interface Flight {
+interface Flight extends Turn {
   done: Promise<Credentials>;
   refused: Promise<void>;
   /** Each waiter's signal, null for one that never stops. */
   signals: (AbortSignal | null)[];
 }
 
+/** Where one refresh stands against the CLI's end: whether its request left, and whether the CLI is ending. */
+interface Turn {
+  /** When the refresh request was sent (Date.now()), null while it waits for the lock or reads the sign-in again. */
+  sentAt: number | null;
+  /** The CLI is ending (refreshesSettled): a refresh not sent yet gives up, and nothing of it is spent. */
+  leaving: boolean;
+}
+
 /** The refreshes under way, by config folder, address and the refresh token they spend. */
 const refreshing = new Map<string, Flight>();
+
+/**
+ * How long the CLI waits, at most, for a refresh it already sent before it ends, counted from the send: past a refresh's
+ * two sends (12 s each, 2 s apart) and the save after it. A wait for another command's lock before the send is never
+ * counted.
+ */
+export const REFRESH_SETTLE_MS = 45_000;
+
+/**
+ * Every refresh this process already sent, answered and saved (or failed), or `boundMs` passed since its send. The CLI
+ * awaits it before it exits: a call may stop waiting on a refresh (a wait whose time ran out mid-refresh), but the
+ * refresh goes on, and an exit before its save would leave the rotated pair held nowhere and the spent one saved. A
+ * refresh not sent yet (waiting for another command's lock) gives up here instead, and sends nothing: an exit then costs
+ * nothing, and it is never cut off halfway once it is sent late.
+ */
+export async function refreshesSettled(boundMs: number = REFRESH_SETTLE_MS): Promise<void> {
+  const now = Date.now();
+  const sent: Promise<void>[] = [];
+  for (const f of refreshing.values()) {
+    f.leaving = true;
+    if (f.sentAt !== null) sent.push(within(f.done, f.sentAt + boundMs - now));
+  }
+  await Promise.all(sent);
+}
+
+/** `p` settled, or `ms` passed (at once when none is left). Never throws. */
+async function within(p: Promise<unknown>, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([p.then(() => {}, () => {}), new Promise<void>((done) => (timer = setTimeout(done, ms)))]);
+  clearTimeout(timer);
+}
 
 /**
  * How long a refused refresh looks for the pair another process saved, before it calls the sign-in ended. The server
@@ -149,26 +592,54 @@ const ending = (c: Credentials): boolean => Date.parse(c.expires_utc) - Date.now
 /** The call stopped (Ctrl-C, the end of a call over MCP) while its refresh had not been answered: nothing was deleted. */
 const stopped = (): CliError => new CliError("network", "The call stopped before the sign-in was refreshed.", "network", "Nothing was deleted. Run the same command again.");
 
-async function refresh(s: Session, signal?: AbortSignal): Promise<void> {
+/**
+ * The sign-in saved here now, as store.read reads it: this folder's own entry, or the newer pair a moved sign-in's
+ * address-only entry holds (another config folder that moved the same sign-in rotated it there). With `settle`, a
+ * record an older CLI saved meanwhile is proved and moved first (settleLegacy): an older CLI still running here reads
+ * the address-only entry, and when it refreshes, it saves its record over this folder's, so the pair it rotated to is
+ * read as this folder's own, never the spent one a session holds. So is a pair an older CLI rotated a moved sign-in to
+ * in the address-only entry, once RightNow names this workspace for it (proveUnnamed, with what the caller knows of the
+ * refresh token it held: `known`). A settle or a proof that fails (RightNow not reached) reads as no newer pair.
+ */
+async function savedNow(env: Env, vault: Vault | null, settle: boolean, known?: Known): Promise<Credentials | null> {
+  if (settle) {
+    await settleLegacy(env, vault).catch(() => {});
+    await proveUnnamed(env, vault, known).catch(() => {});
+  }
+  return store.read(env, vault);
+}
+
+/**
+ * `expired`: the call came here because RightNow answered token_expired for this session's access token. That answer
+ * already says RightNow still takes this pair, so proveUnnamed sends nothing to learn it again.
+ */
+async function refresh(s: Session, signal?: AbortSignal, expired = false): Promise<void> {
   if (s.fixed) throw fixedRefused("token_expired");
   // Another command may have refreshed since this session read the sign-in (a run --wait or --watch holds one session
   // for hours). The refresh token held here is then spent: sent again past the server's grace it reads as a stolen
   // token, and the server ends the sign-in everywhere. The pair saved since is taken instead, and spent only when its
   // own access token is at its end too. Only a pair of this same workspace: a session never moves to the sign-in of
-  // another workspace saved here meanwhile.
-  const saved = await store.read(s.env);
+  // another workspace saved here meanwhile. An older CLI may have spent it too, through the address-only entry a moved
+  // sign-in keeps in step: while RightNow still takes this folder's own pair, that is never so and the pair there is not
+  // looked at; once it does not, the pair there is proved first, and while RightNow cannot name it, this folder's own
+  // refresh token is never sent (proveUnnamed). A proof RightNow did not answer throws, and nothing is sent.
+  const vault = vaultOf(s);
+  await settleLegacy(s.env, vault).catch(() => {});
+  const beside = await proveUnnamed(s.env, vault, expired ? { refresh: s.creds.refresh_token, current: true } : undefined);
+  const saved = await store.read(s.env, vault);
   if (saved !== null && saved.api === s.base && saved.workspace.id === s.creds.workspace.id && saved.refresh_token !== s.creds.refresh_token) {
     s.creds = saved;
     if (!ending(saved)) return;
   }
+  if (beside === "unproved") throw heldBack();
   if (signal?.aborted) throw stopped();
   const used = s.creds.refresh_token;
   const key = `${configDir(s.env)}\n${s.base}\n${used}`;
   let flight = refreshing.get(key);
   if (flight === undefined) {
     let onRefused = (): void => {};
-    const f: Flight = { done: Promise.resolve(s.creds), refused: new Promise<void>((done) => (onRefused = done)), signals: [] };
-    f.done = rotate(s.base, s.env, used, s.creds.workspace.id, onRefused, () => f.signals.every((x) => x !== null && x.aborted)).finally(() => refreshing.delete(key));
+    const f: Flight = { done: Promise.resolve(s.creds), refused: new Promise<void>((done) => (onRefused = done)), signals: [], sentAt: null, leaving: false };
+    f.done = rotate(s.base, s.env, vaultOf(s), used, s.creds.workspace, onRefused, () => f.signals.every((x) => x !== null && x.aborted), f).finally(() => refreshing.delete(key));
     f.done.catch(() => {}); // every waiter may have left: the answer is still read here
     refreshing.set(key, f);
     flight = f;
@@ -272,43 +743,146 @@ export function holdStops(env: Env): () => void {
   };
 }
 
+/** RightNow answered a refresh with a pair of another workspace: that pair was ended, and nothing here was saved. */
+const otherWorkspaceRefresh = (): CliError =>
+  new CliError("signed_out", "RightNow renewed this sign-in for another workspace, so the new sign-in was ended and not saved.", "auth", SIGN_IN_HINT, { human: signIn() });
+
 /**
- * Spend `used` once and save the new pair; or, when the server refuses it, the pair another process saved for it. The
- * look for that pair ends early, deleting nothing, once every call waiting on it has stopped (`gone`). A stop that
- * arrives while the refresh is sent is held until the new pair is saved, or revoked when it could not be (holdStops,
- * saveIssued).
+ * The sign-in here changed while a refresh ran: nothing was deleted. Signed in to another workspace of this same address
+ * meanwhile (`now`): other_workspace, with no sign-in block, since this machine is signed in and a sign-in would only
+ * bring back the question. The workspace this command began in (`was`) and the one this machine is signed in to now are
+ * named only in error.data: a workspace's name is text a person typed, so the CLI's own message and hint say them in
+ * fixed words. Signed out, or anything else: signed_out, with the sign-in to run.
  */
-async function rotate(base: string, env: Env, used: string, workspaceId: string, refused: () => void, gone: () => boolean): Promise<Credentials> {
+function changedHere(was: { id: string; name: string }, now: Credentials | null, base: string): CliError {
+  if (now !== null && now.api === base && now.workspace.id !== was.id) {
+    return new CliError("other_workspace", "This machine was signed in to another workspace while this command ran.", "auth",
+      "Nothing was sent. Stop and tell the person: what this command followed is in the workspace this command began in (error.data.workspace), which this machine left. Only with their yes, run `rightnow login --new --request --json` and have the owner of that workspace press Authorize, then run the same command again.",
+      { next: [nextStep(["login"], null, { new: true, request: true })], data: { workspace: { id: was.id, name: was.name }, signed_in_to: { id: now.workspace.id, name: now.workspace.name } } });
+  }
+  return new CliError("signed_out", "The sign-in on this machine changed while this command ran.", "auth", SIGN_IN_HINT, { human: signIn() });
+}
+
+/**
+ * Spend `used` once and save the new pair, only over the sign-in that held `used`; or, when the server refuses it, the
+ * pair another process saved for it. The look for that pair ends early, deleting nothing, once every call waiting on it
+ * has stopped (`gone`). A stop that arrives while the refresh is sent is held until the new pair is saved, or revoked
+ * when it could not be or the sign-in here changed meanwhile (holdStops, saveIssued).
+ *
+ * The refresh holds the config folder's settle lock, strictly (store.lockSettle), from before the sign-in is read again
+ * until the new pair is saved: two rightnow processes never spend the same refresh token, however slow a save is (each
+ * save on Windows runs whoami and icacls). The one that waited reads the pair the other saved and takes it, sending
+ * nothing. A lock that does not come in time ends this call, never the sign-in. A refused refresh deletes nothing: the
+ * sign-in saved here stays until a new sign-in or a sign-out replaces it.
+ *
+ * The request waits 12 s for its answer. A 429 or 503 is never sent again (it ends the call with nothing spent). An
+ * answer lost on the way (the connection broke, the time ran out, the answer was cut off, a 502 or a 504) is sent once
+ * more with the same token 2 s later (issue), as RightNow may have rotated it already and answers that repeat with the
+ * same pair. So the lock is held for two sends at most (26 s) and the save, well short of the age past which another
+ * command takes a lock over. The folder
+ * is made ready before the token is spent (store.prepareSave), so after the answer only the write and the rename
+ * remain. `turn` says when it left; once the CLI is ending (refreshesSettled), a refresh not sent yet stops waiting
+ * for the lock and sends nothing.
+ */
+async function rotate(base: string, env: Env, vault: Vault | null, used: string, workspace: { id: string; name: string }, refused: () => void, gone: () => boolean, turn: Turn): Promise<Credentials> {
+  const workspaceId = workspace.id;
+  // A pair saved here since this session read its own: same address, same workspace, not the one that held `used`.
+  const theirs = (c: Credentials | null): Credentials | null =>
+    c !== null && c.api === base && c.workspace.id === workspaceId && c.refresh_token !== used ? c : null;
+  // Before the stops are held: a stop while this waits for the lock has spent nothing.
+  const unlock = await store.lockSettle(env, { strict: true, giveUp: () => turn.leaving });
   const release = holdStops(env);
   try {
-    const r = await call<unknown>(base, { method: "POST", path: "/token/refresh", body: { refresh_token: used, client_id: CLIENT_ID }, pass: [400, 401] });
+    // Under the lock no other rightnow process refreshes this sign-in. The pair another one saved before this took the
+    // lock is taken as it is, and nothing is sent.
+    const before = await store.read(env, vault);
+    const newer = theirs(before);
+    if (newer !== null) return newer;
+    if (before === null || before.api !== base || before.refresh_token !== used) throw changedHere(workspace, before, base);
+    if (turn.leaving) throw stopped();
+    // The folder is made ready, and the record checked replaceable, before the token is spent: a record that cannot be
+    // saved refuses the refresh here, with nothing sent, and after the answer only the write and the rename remain.
+    store.prepareSave(env);
+    turn.sentAt = Date.now();
+    const r = await issue<unknown>(base, { method: "POST", path: "/token/refresh", body: { refresh_token: used, client_id: CLIENT_ID }, retry: false, pass: [400, 401] });
     if (r.status === 200) {
       const creds = toCredentials(base, r.body);
-      await saveIssued(base, creds, env);
-      return creds;
+      // A refresh renews this sign-in's own workspace, never another one: an answer that names another is ended and
+      // never saved.
+      if (creds.workspace.id !== workspaceId) {
+        await revoke(base, creds.refresh_token);
+        throw otherWorkspaceRefresh();
+      }
+      // The rotated pair replaces only the sign-in this refresh spent. A command that holds its session for hours (run
+      // --wait, run --watch) can refresh while the person signs in again (login --new, --request, another workspace) or
+      // signs out: written over that, it would undo the sign-out, or leave the newer pair live on RightNow and held
+      // nowhere. A refresh carries no redeemed handle, so the refresh token it spent names the sign-in (a pair is
+      // refreshed only near its end, an hour after the login that waited on its handle, so the record's redeemed mark
+      // is not carried). Another rightnow process waits for the lock; an older CLI or a sign-in saved by hand does not,
+      // so the sign-in is read once more right before the save.
+      // The new pair is held only in memory until it is saved, so a record another program holds open (a backup, sync
+      // or scan tool) is read again for as long as the save itself waits for one (SAVE_HELD_MS): a hold that passes
+      // never costs the pair. One still held past that is said as it is, never as a sign-in that changed, and the
+      // rotated pair, held nowhere, is revoked.
+      let now: Credentials | null = null;
+      const answered = Date.now();
+      for (;;) {
+        try {
+          now = await store.read(env, vault);
+          break;
+        } catch (e) {
+          if (!(e instanceof CliError && e.code === "file_in_use")) break;
+          if (Date.now() - answered < SAVE_HELD_MS) continue;
+          await revoke(base, creds.refresh_token);
+          throw e;
+        }
+      }
+      if (now !== null && now.api === base && now.refresh_token === used) {
+        await endOwnBeforeAdopted(base, env, vault, used, creds);
+        await saveIssued(base, creds, env, undefined, vault);
+        return creds;
+      }
+      // The sign-in here changed while the server answered. It stays as it is, nothing is deleted, and the rotated
+      // pair, held nowhere, is revoked on RightNow (best effort, bounded short). The command goes on with the newer
+      // sign-in only when it is of this address and workspace.
+      await revoke(base, creds.refresh_token);
+      const later = theirs(now);
+      if (later !== null) return later;
+      throw changedHere(workspace, now, base);
     }
   } finally {
+    store.endPrepared();
+    unlock();
     release();
   }
   refused();
-  // Another rightnow process may have refreshed first: its new pair, for this same address and workspace, can land a
-  // moment after this refusal.
-  const theirs = (c: Credentials | null): Credentials | null =>
-    c !== null && c.api === base && c.workspace.id === workspaceId && c.refresh_token !== used ? c : null;
+  // An older CLI, or another config folder that moved the same sign-in, may have refreshed first: its new pair, for
+  // this same address and workspace, can land a moment after this refusal. RightNow refused `used`, so the pair an
+  // older CLI wrote beside a moved sign-in is proved at once (savedNow).
   const until = Date.now() + ADOPT_WAIT_MS;
-  for (;;) {
-    const again = theirs(await store.read(env));
+  for (let look = 0; ; look++) {
+    const again = theirs(await savedNow(env, vault, look === 0, { refresh: used, current: false }));
     if (again !== null) return again;
     if (gone()) throw stopped();
     if (Date.now() >= until) break;
     await Bun.sleep(ADOPT_STEP_MS);
   }
-  // Read once more right before anything goes: only the sign-in that spent `used` is deleted, never a newer one (of
-  // this workspace or another), and never a sign-in still waiting in a browser or on a code.
-  const last = await store.read(env);
-  if (theirs(last) !== null) return last as Credentials;
-  if (last !== null && last.api === base && last.refresh_token === used) await store.clearCredentials(env);
+  // Nothing is deleted: a refusal may be another process's refresh still on its way, and a sign-in that did end is
+  // replaced by the next sign-in here.
   throw new CliError("signed_out", "The sign-in has ended.", "auth", SIGN_IN_HINT, { human: signIn() });
+}
+
+/**
+ * A moved sign-in may refresh the pair it read in the entry named by the address alone (store.read takes that one when
+ * it ends later), and the save writes the rotated pair over this folder's own entry. When that entry holds another pair
+ * than the one spent (`used`), and RightNow still takes it (ownCurrent), it is another sign-in of this workspace that
+ * would be left live on RightNow and held nowhere: it is revoked first. A pair RightNow no longer takes was rotated into
+ * the one spent here, and is left as it is. Best effort: nothing here stops the save.
+ */
+async function endOwnBeforeAdopted(base: string, env: Env, vault: Vault | null, used: string, creds: Credentials): Promise<void> {
+  const own = await store.ownEntryPair(env, vault).catch(() => null);
+  if (own === null || own.refresh_token === used || own.refresh_token === creds.refresh_token) return;
+  if (await ownCurrent(base, own.access_token).catch(() => false)) await revoke(base, own.refresh_token);
 }
 
 /**
@@ -321,20 +895,66 @@ export async function freshen(s: Session, signal?: AbortSignal): Promise<void> {
   if (!s.fixed && ending(s.creds)) await refresh(s, signal);
 }
 
-/** One API call as the signed-in workspace. */
-export async function authed<T>(s: Session, c: Omit<Call, "token">): Promise<Answer<T>> {
+/**
+ * A 401 that reads as signed out, while the pair this session holds may only have been refreshed by another rightnow
+ * process: the server swaps the access token at once, so the one held here stops working a moment before that process
+ * saves the new pair (S8). The saved pair is read again, for ADOPT_WAIT_MS at most, and taken once it is of this
+ * address and workspace and is not the pair this session held (savedNow: a pair an older CLI still running rotated to
+ * is read too, once proved). The refresh token this session held is never sent here, so one already spent is never
+ * sent again. False when no such pair lands: the sign-in did end.
+ */
+async function adoptSaved(s: Session, signal?: AbortSignal): Promise<boolean> {
+  const until = Date.now() + ADOPT_WAIT_MS;
+  // RightNow just refused this session's access token as unknown: its refresh token is not the current one.
+  const known: Known = { refresh: s.creds.refresh_token, current: false };
+  for (let look = 0; ; look++) {
+    const saved = await savedNow(s.env, vaultOf(s), look === 0, known).catch(() => null);
+    if (saved !== null && saved.api === s.base && saved.workspace.id === s.creds.workspace.id && saved.refresh_token !== s.creds.refresh_token) {
+      s.creds = saved;
+      return true;
+    }
+    if (signal?.aborted || Date.now() >= until) return false;
+    await Bun.sleep(ADOPT_STEP_MS);
+  }
+}
+
+/**
+ * One API call as the signed-in workspace. `go`, when given, runs right before each send, the one after a renewed or
+ * taken-up pair included, and throws to send nothing more: a call stopped from outside while the sign-in is renewed
+ * (seconds) or while another process's pair is waited on (up to ADOPT_WAIT_MS) never sends its request again.
+ */
+export async function authed<T>(s: Session, c: Omit<Call, "token">, go?: () => void): Promise<Answer<T>> {
   await freshen(s, c.signal);
+  go?.();
   try {
-    return await call<T>(s.base, { ...c, token: s.creds.access_token });
+    return await call<T>(s.base, { ...c, token: s.creds.access_token, beforeSend: go });
   } catch (e) {
     if (!(e instanceof CliError) || e.exit !== "auth") throw e;
-    // A token that may not order is not a refused token: it is one made without that scope.
+    // A token that may not order is not a refused token: it is one made without that scope. The order it already
+    // stored, when RightNow names it (data.order_id, checked by toError), stays with the refusal.
     if (s.fixed && e.code === "insufficient_scope") {
-      throw new CliError("insufficient_scope", "RIGHTNOW_TOKEN may not ask RightNow for an optimization.", "auth", "Unset RIGHTNOW_TOKEN and run `rightnow login --request --json`, or set a token from a sign-in made that way.");
+      throw new CliError("insufficient_scope", "RIGHTNOW_TOKEN may not ask RightNow for an optimization.", "auth", "Unset RIGHTNOW_TOKEN and run `rightnow login --request --json`, or set a token from a sign-in made that way.",
+        e.data ? { data: e.data } : {});
     }
     if (s.fixed) throw fixedRefused(e.code === "token_expired" || e.code === "forbidden" ? e.code : "signed_out");
+    // Another process's refresh, not a sign-out: the call goes again once, with the pair it saved.
+    if (e.code === "signed_out" && (await adoptSaved(s, c.signal))) {
+      await freshen(s, c.signal);
+      go?.();
+      return call<T>(s.base, { ...c, token: s.creds.access_token, beforeSend: go });
+    }
+    // Not another process's refresh: the sign-in this session held was ended. When the person signed this machine in
+    // to another workspace of this address meanwhile (login --new or --request ends the sign-in it replaces at once),
+    // that is said as it is, naming both workspaces, with no sign-in block: this machine is signed in.
+    if (e.code === "signed_out") {
+      const saved = await store.read(s.env, vaultOf(s)).catch(() => null);
+      if (saved !== null && saved.api === s.base && saved.workspace.id !== s.creds.workspace.id) throw changedHere(s.creds.workspace, saved, s.base);
+      throw e;
+    }
     if (e.code !== "token_expired") throw e;
-    await refresh(s, c.signal);
-    return call<T>(s.base, { ...c, token: s.creds.access_token });
+    // RightNow knows this access token and says only that it ended: the pair is the current one (proveUnnamed).
+    await refresh(s, c.signal, true);
+    go?.();
+    return call<T>(s.base, { ...c, token: s.creds.access_token, beforeSend: go });
   }
 }

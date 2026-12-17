@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import type { Io } from "../src/core/output.ts";
@@ -89,6 +89,10 @@ test("pull, check, serve, verify --post, rollback, update, serve the new kit, --
   const model = join(dir, "model");
   mkdirSync(model);
   const deps = { keys, machine: () => B200, session: async () => session, stopAfterMs: 700 };
+  // Upgrade day is only an upgrade away from a kit that ran here: a first --run on a machine with another vllm refuses,
+  // with the install lines, as before (the buyer paid for the kit, never for stock).
+  const upgraded: Report = { ...B200, engine: { name: "vllm", version: "0.12.0" } };
+  await expect(stepCommand(pulled.kit_dir, "serve", { io: terminal, model, run: true }, { ...deps, machine: () => upgraded })).rejects.toMatchObject({ code: "kit_does_not_fit" });
   const served = await stepCommand(pulled.kit_dir, "serve", { io: terminal, model }, deps);
   expect(served.run?.stopped).toBe(true);
   const state = () => readFileSync(join(pulled.kit_dir, "../state"), "utf8").trim();
@@ -101,6 +105,26 @@ test("pull, check, serve, verify --post, rollback, update, serve the new kit, --
   expect(stored.loads[0]!.ours.tok_s_per_user).toBe(98);
   await stepCommand(pulled.kit_dir, "rollback", { io: terminal, model }, deps);
   expect(state()).toBe("stock");
+
+  // Upgrade day: this machine's vLLM moved on, after the kit was verified here. The person's own line (--run, their
+  // process manager's) keeps their server up as stock and says so, with the way back to the kit; asked only for the
+  // line, serve still refuses with it, and another engine altogether (its stock program cannot run there) refuses too.
+  const said: string[] = [];
+  writeFileSync(join(pulled.kit_dir, "../state"), "none");
+  const kept = await stepCommand(pulled.kit_dir, "serve", { io: { ...terminal, err: (s) => void said.push(s) }, model, run: true }, { ...deps, machine: () => upgraded });
+  expect(state()).toBe("stock");
+  expect(kept.stock).toBe(true);
+  expect(kept.kitOn).toEqual({ on: false, why: "the engine build" });
+  expect(said.join("\n")).toContain("The kit is OFF on this machine: its engine is now vllm 0.12.0, and the kit runs only on vllm 0.11.0. Stock serves on this same line, at stock's speed.");
+  expect(said.join("\n")).toContain("To turn the kit on again, get vllm 0.11.0 back, then restart this line");
+  // The process manager restarts the line again: the record the kit ran here is still there, so stock serves again.
+  writeFileSync(join(pulled.kit_dir, "../state"), "none");
+  const again = await stepCommand(pulled.kit_dir, "serve", { io: terminal, model, run: true }, { ...deps, machine: () => upgraded });
+  expect(state()).toBe("stock");
+  expect(again.stock).toBe(true);
+  await expect(stepCommand(pulled.kit_dir, "serve", { io: terminal, model, run: false }, { ...deps, machine: () => upgraded })).rejects.toMatchObject({ code: "kit_does_not_fit" });
+  const sglang: Report = { ...B200, engine: { name: "sglang", version: "0.5.0" } };
+  await expect(stepCommand(pulled.kit_dir, "serve", { io: terminal, model, run: true }, { ...deps, machine: () => sglang })).rejects.toMatchObject({ code: "kit_does_not_fit" });
 
   // The run's next kit. `rightnow update` sets up the kit home on the kit in use, then takes the newer one beside it,
   // verifies it on this machine and posts the numbers before it names it; serving the home serves the new kit.

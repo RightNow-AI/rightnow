@@ -42,6 +42,11 @@ WHEEL_DIST = "rightnow_cli"
 # An unpinned pip, pipx or uv line takes the highest version, and PyPI's rightnow-cli holds an older project's 1.0.0.
 FIRST_REGISTRY_VERSION = (2, 0, 0)
 SOURCE = "https://github.com/RightNow-AI/rightnow"
+# The CLI's docs page on RightNow's site: every package's home page, and the wheel's Homepage and Documentation links.
+DOCS = "https://www.rightnowai.co/docs/optimizations/cli"
+# A listing keyword: one plain lower-case word or hyphenated phrase (src/core/packages.ts KEYWORDS), at most 20 of them.
+KEYWORD = re.compile(r"[a-z0-9][a-z0-9-]{0,49}")
+MAX_KEYWORDS = 20
 
 # Every platform a release ships: the npm package's os, cpu and libc, and the wheel tags that fit it.
 PLATFORMS = {
@@ -56,9 +61,9 @@ PLATFORMS = {
 FILES = ["bin/", "THIRD-PARTY-NOTICES.txt"]
 METADATA_FIELDS = {
     "Metadata-Version", "Name", "Version", "Summary", "Project-URL", "License-File", "Classifier", "Requires-Python",
-    "Description-Content-Type",
+    "Description-Content-Type", "Keywords",
 }
-URL_PREFIXES = (SOURCE, "https://www.npmjs.com/package/" + NPM_SCOPE + "/cli", "https://releases.rightnowai.co/rightnow-cli/")
+URL_PREFIXES = (DOCS, SOURCE, "https://www.npmjs.com/package/" + NPM_SCOPE + "/cli", "https://releases.rightnowai.co/rightnow-cli/")
 
 
 class Refused(Exception):
@@ -83,8 +88,14 @@ def tarball_name(name, version):
 
 # ---- the signed release --------------------------------------------------------------------------------------------
 
+# Files a signed SHA256SUMS may also list beside the binaries and the notices: the agent guide (from 2.1.1) and the bill
+# of materials (from 2.6.17). The packages carry neither: each one is only held to the list as signed.
+LISTED_WHEN_SENT = {"agent-guide.md", "rightnow-cli.cdx.json"}
+
+
 def read_sums(sums_bytes):
-    """The signed SHA256SUMS as a name -> sha256 map, holding exactly one binary per known platform and the notices."""
+    """The signed SHA256SUMS as a name -> sha256 map: exactly one binary per known platform and the notices, and the
+    agent guide (from 2.1.1) and the bill of materials (from 2.6.17) when it lists them, as release-check.ts reads it."""
     sums = {}
     for line in sums_bytes.decode("utf-8").splitlines():
         m = re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line)
@@ -92,8 +103,9 @@ def read_sums(sums_bytes):
             raise Refused("SHA256SUMS: a line that is not one sha256 and one new name: " + json.dumps(line))
         sums[m.group(2)] = m.group(1)
     want = {binary_name(p) for p in PLATFORMS} | {"THIRD-PARTY-NOTICES.txt"}
-    if set(sums) != want:
-        raise Refused("SHA256SUMS names " + ", ".join(sorted(set(sums) ^ want)) + " unlike the platforms this checker knows")
+    odd = (want - set(sums)) | (set(sums) - want - LISTED_WHEN_SENT)
+    if odd:
+        raise Refused("SHA256SUMS names " + ", ".join(sorted(odd)) + " unlike the platforms this checker knows")
     return sums
 
 
@@ -186,8 +198,15 @@ def check_common_manifest(label, pj, name, version):
         raise Refused(label + ": package.json names " + str(pj.get("name")) + "@" + str(pj.get("version")))
     if pj.get("license") != "UNLICENSED" or pj.get("files") != FILES or not isinstance(pj.get("description"), str):
         raise Refused(label + ": package.json's license, files or description is not the packer's")
-    if pj.get("homepage") != SOURCE + "#readme" or pj.get("repository") != {"type": "git", "url": "git+" + SOURCE + ".git"}:
-        raise Refused(label + ": package.json's homepage or repository is not " + SOURCE)
+    if pj.get("homepage") != DOCS or pj.get("repository") != {"type": "git", "url": "git+" + SOURCE + ".git"}:
+        raise Refused(label + ": package.json's homepage is not " + DOCS + " or its repository is not " + SOURCE)
+
+
+def check_keywords(label, words):
+    """The listing's keywords: plain words only, so a package can carry no link, markup or text of another kind there."""
+    if not isinstance(words, list) or not 1 <= len(words) <= MAX_KEYWORDS or len(set(words)) != len(words) \
+            or not all(isinstance(w, str) and KEYWORD.fullmatch(w) for w in words):
+        raise Refused(label + ": its keywords are not the packer's plain words")
 
 
 def parse_package_json(label, body):
@@ -231,10 +250,11 @@ def check_main_tgz(data, version, notices, launcher, key_der):
         "bin/rightnow.js": 0o755, "bin/release-key.pem": 0o644,
     })
     pj = parse_package_json(name, files["package.json"])
-    allowed = {"name", "version", "description", "license", "homepage", "repository", "bin", "files", "engines", "optionalDependencies"}
+    allowed = {"name", "version", "description", "keywords", "license", "homepage", "repository", "bin", "files", "engines", "optionalDependencies"}
     if set(pj) != allowed:
         raise Refused(name + ": package.json has members " + ", ".join(sorted(set(pj) ^ allowed)) + " beyond or short of the packer's (no scripts, no dependencies)")
     check_common_manifest(name, pj, name, version)
+    check_keywords(name, pj["keywords"])
     if pj["bin"] != {"rightnow": "bin/rightnow.js"} or pj["engines"] != {"node": ">=18"}:
         raise Refused(name + ": package.json's bin or engines is not the packer's")
     want = {NPM_SCOPE + "/cli-" + p: version for p in PLATFORMS}
@@ -261,10 +281,11 @@ def check_plain_tgz(data, version, notices, readme_of_main):
         "package.json": 0o644, "README.md": 0o644, "THIRD-PARTY-NOTICES.txt": 0o644, "bin/rightnow.js": 0o755,
     })
     pj = parse_package_json(name, files["package.json"])
-    allowed = {"name", "version", "description", "license", "homepage", "repository", "bin", "files", "engines", "dependencies"}
+    allowed = {"name", "version", "description", "keywords", "license", "homepage", "repository", "bin", "files", "engines", "dependencies"}
     if set(pj) != allowed:
         raise Refused(name + ": package.json has members " + ", ".join(sorted(set(pj) ^ allowed)) + " beyond or short of the packer's (no scripts, no other dependencies)")
     check_common_manifest(name, pj, name, version)
+    check_keywords(name, pj["keywords"])
     if pj["bin"] != {"rightnow": "bin/rightnow.js"} or pj["engines"] != {"node": ">=18"}:
         raise Refused(name + ": package.json's bin or engines is not the packer's")
     if pj["dependencies"] != {NPM_SCOPE + "/cli": version}:
@@ -366,6 +387,10 @@ def check_metadata(file, body, version):
         raise Refused(file + ": METADATA does not name " + PYPI_NAME + " " + version + " in Metadata 2.4")
     if fields.get("License-File") != ["THIRD-PARTY-NOTICES.txt"]:
         raise Refused(file + ": METADATA's License-File is not the notices")
+    if "Keywords" in fields:
+        if len(fields["Keywords"]) != 1:
+            raise Refused(file + ": METADATA has more than one Keywords line")
+        check_keywords(file, fields["Keywords"][0].split(","))
     for url in fields.get("Project-URL", []):
         target = url.split(", ", 1)[-1]
         if not target.startswith(URL_PREFIXES):

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
-import { ctrlC, main, STOPPED_EXIT, type Interrupts } from "../src/main.ts";
+import { ctrlC, main, STOPPED_EXIT, stoppedHere, type Interrupts } from "../src/main.ts";
+import { CliError } from "../src/core/errors.ts";
 import { WAIT_ENDED } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
@@ -138,6 +139,42 @@ describe("Ctrl-C on a follow or a wait", () => {
     }
   });
 
+  test("optimize --wait: the first press stops waiting for Start, never asks again, exit 130 with data.stopped", async () => {
+    const WS = "5b0c1d2e-3f4a-4b5c-8d9e-0f1a2b3c4d5e";
+    const START = `https://www.rightnowai.co/dashboard/${WS}/optimizations/new`;
+    api.orderAnswer = { status: 409, body: { error: { code: "start_open", message: "start", data: { start_url: START } } } };
+    api.checkAnswer = { status: 200, body: { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null, unquoted: null, gain_state: "measured", step: null, start_open: true, start_url: START, model_public: true } };
+    try {
+      const asked = api.orders.length;
+      const r = await stopped(["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1", "--wait", "--timeout", "120", "--json"], 600);
+      expect(r.code).toBe(130);
+      expect(r.ms).toBeLessThan(10_000);
+      const doc = JSON.parse(r.out.trim()) as { data: Record<string, unknown> };
+      expect(doc.data).toMatchObject({ stopped: true, start_open: true });
+      expect(doc.data.id).toBeUndefined();
+      // One ask went out, the one before the wait: the press asked nothing more.
+      expect(api.orders.length - asked).toBe(1);
+    } finally {
+      api.orderAnswer = null;
+      api.checkAnswer = null;
+    }
+  }, 30_000);
+
+  test("an order stopped before its handoff never claims a run", () => {
+    const argv = ["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--wait", "--json"];
+    const unsent = stoppedHere("optimize", argv, new CliError("call_cancelled", "The call was cancelled before its request was sent. Nothing was sent.", "stopped"));
+    expect(unsent.data).toEqual({ stopped: true, asked: false });
+    expect(unsent.text).toContain("Nothing was asked.");
+    const sent = stoppedHere("optimize", argv, new Error("aborted"));
+    expect(sent.data).toEqual({ stopped: true });
+    for (const r of [unsent, sent]) {
+      expect(r.text).not.toMatch(/run keeps going|The run /);
+      expect(r.text).toContain("Next: rightnow optimize Qwen/Qwen3-8B --gpu b200 --wait");
+    }
+    // A follow keeps its own words: that run exists.
+    expect(stoppedHere("run", ["run", "run_x", "--watch"], new Error("aborted")).text).toContain("The run keeps going on RightNow.");
+  });
+
   test("a second press ends the CLI at once with 130, and only a follow or a wait gets a handler", () => {
     const it = interrupts();
     const io: Io = { out: () => {}, err: () => {}, json: false };
@@ -155,6 +192,8 @@ describe("Ctrl-C on a follow or a wait", () => {
     // and trace record (which holds it until the trace is written) keep their own.
     expect(ctrlC({ ...io }, ["run"], new Map([["wait", true]]), interrupts().sig)).not.toBeNull();
     expect(ctrlC({ ...io }, ["logs"], new Map([["follow", true]]), interrupts().sig)).not.toBeNull();
+    expect(ctrlC({ ...io }, ["optimize"], new Map([["wait", true]]), interrupts().sig)).not.toBeNull();
+    expect(ctrlC({ ...io }, ["optimize"], new Map(), interrupts().sig)).toBeNull();
     for (const [words, flags] of [[["run"], []], [["logs"], []], [["runs"], []], [["kit", "verify"], ["wait"]], [["kit", "serve"], []], [["update"], []], [["trace", "record"], []], [["login"], ["wait"]]] as const) {
       const quiet = interrupts();
       expect(ctrlC({ ...io }, words, new Map(flags.map((f) => [f, true])), quiet.sig), words.join(" ")).toBeNull();

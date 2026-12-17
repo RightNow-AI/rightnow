@@ -4,6 +4,7 @@ import { CliError } from "../src/core/errors.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { resultBody } from "../src/core/output.ts";
 import { DETECT_COMMAND, runDetect, type DetectData } from "../src/detect/detect.ts";
+import { callTool, toolList } from "../src/mcp.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
 import type { Report } from "../src/machine/doctor.ts";
@@ -143,6 +144,14 @@ describe("rightnow detect", () => {
       expect(d.kv_cache_used).toBe(null);
     } finally {
       f.stop();
+    }
+  });
+
+  test("a bad --url is named --url, the flag detect takes", async () => {
+    for (const url of ["notaurl", "ftp://127.0.0.1"]) {
+      const e = await catchDetect(["detect", "--url", url], fakeReport);
+      expect([e.code, e.message.startsWith("--url ")], url).toEqual(["usage", true]);
+      expect(e.message).not.toContain("--upstream");
     }
   });
 
@@ -460,6 +469,71 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
     }
     const none = await read({ "/metrics": { body: VLLM_METRICS } });
     expect(none.d.hf_repo).toBe(null);
+  });
+
+  test("a tool call never names a variable to send: detect and bench take no api-key-env over MCP, and say they reach out", async () => {
+    const tools = toolList() as { name: string; inputSchema: { properties: Record<string, unknown> }; annotations: { readOnlyHint: boolean; openWorldHint: boolean } }[];
+    for (const name of ["rightnow_detect", "rightnow_bench"]) {
+      const tool = tools.find((t) => t.name === name)!;
+      expect(Object.keys(tool.inputSchema.properties), name).not.toContain("api-key-env");
+      // Each reaches the address its call names, beyond this machine.
+      expect(tool.annotations.openWorldHint, name).toBe(true);
+    }
+    expect(tools.find((t) => t.name === "rightnow_detect")!.annotations.readOnlyHint).toBe(true);
+    // It reads from the engine's address, so its words say what it never sends, and to whom: RightNow.
+    const said = (tools.find((t) => t.name === "rightnow_detect") as unknown as { description: string }).description;
+    expect(said).toContain("Reads only, and sends nothing to RightNow.");
+    expect(said).not.toMatch(/sends nothing\./);
+    // The terminal keeps the flag.
+    expect(DETECT_COMMAND.params.map((p) => p.name)).toContain("api-key-env");
+  });
+
+  test("a tool call that names RightNow's sign-in variable is refused, and the engine receives nothing", async () => {
+    const was = process.env.RIGHTNOW_TOKEN;
+    process.env.RIGHTNOW_TOKEN = "rn_FAKE_probe_value_not_a_real_token";
+    const f = fakeEngine({ "/v1/models": { body: JSON.stringify({ data: [{ id: "org/one" }] }) }, "/metrics": { body: VLLM_METRICS } });
+    try {
+      const r = (await callTool(DETECT_COMMAND, { url: `http://127.0.0.1:${f.serve.port}`, "api-key-env": "RIGHTNOW_TOKEN" })) as { isError: boolean; structuredContent: { error: { code: string } } };
+      expect(r.isError).toBe(true);
+      expect(r.structuredContent.error.code).toBe("usage");
+      expect(f.seen).toEqual([]);
+      expect(JSON.stringify(r)).not.toContain("rn_FAKE_probe_value_not_a_real_token");
+    } finally {
+      if (was === undefined) delete process.env.RIGHTNOW_TOKEN;
+      else process.env.RIGHTNOW_TOKEN = was;
+      f.stop();
+    }
+  });
+
+  test("over MCP, a detect that reads nothing names the key's flag as a shell line, never as a tool argument", async () => {
+    const f = fakeEngine({});
+    try {
+      const r = (await callTool(DETECT_COMMAND, { url: `http://127.0.0.1:${f.serve.port}` })) as { isError: boolean; structuredContent: { error: { code: string; hint: string } } };
+      expect(r.isError).toBe(true);
+      expect(r.structuredContent.error.code).toBe("detect_failed");
+      expect(r.structuredContent.error.hint).toContain("in a shell");
+      expect(r.structuredContent.error.hint).toContain("rightnow detect --url URL --api-key-env NAME");
+    } finally {
+      f.stop();
+    }
+  });
+
+  test("in a shell, --api-key-env never names a RIGHTNOW_ variable: refused before any page is read", async () => {
+    const was = process.env.RIGHTNOW_TOKEN;
+    process.env.RIGHTNOW_TOKEN = "rn_FAKE_shell_value_not_a_real_token";
+    const f = fakeEngine({ "/v1/models": { body: JSON.stringify({ data: [{ id: "org/one" }] }) } });
+    try {
+      for (const name of ["RIGHTNOW_TOKEN", "RIGHTNOW_ANYTHING"]) {
+        const e = await catchDetect(["detect", "--url", `http://127.0.0.1:${f.serve.port}`, "--api-key-env", name], fakeReport);
+        expect(e.code, name).toBe("usage");
+        expect(JSON.stringify({ m: e.message, h: e.hint }), name).not.toContain("rn_FAKE_shell_value_not_a_real_token");
+      }
+      expect(f.seen).toEqual([]);
+    } finally {
+      if (was === undefined) delete process.env.RIGHTNOW_TOKEN;
+      else process.env.RIGHTNOW_TOKEN = was;
+      f.stop();
+    }
   });
 
   test("a detect that reads nothing names --api-key-env only when no key was given", async () => {

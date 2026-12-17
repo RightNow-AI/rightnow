@@ -26,12 +26,12 @@ afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, f
 
 type Packed = { dist: string; installer: string; launcher: string };
 
-/** A fake signed release, packed for npm and PyPI exactly as a release is. */
-function packed(): Packed {
+/** A fake signed release, packed for npm and PyPI exactly as a release is; `extra` files are listed in its SHA256SUMS too. */
+function packed(extra: Readonly<Record<string, string>> = {}): Packed {
   mkdirSync(join(ROOT, "tmp"), { recursive: true });
   const dist = mkdtempSync(join(ROOT, "tmp", "verify-"));
   dirs.push(dist);
-  const { installer } = fakeRelease(dist, V);
+  const { installer } = fakeRelease(dist, V, extra);
   packRelease(dist, installer, { version: V, pypi: true });
   packWheels(dist, installer, V);
   writeFileSync(join(dist, "install.sh"), installer);
@@ -92,6 +92,18 @@ describe.skipIf(!python)("verify-packages.py", () => {
       const r = py(["check", "--dist", ".", "--version", v, "--digest", "0".repeat(64), "--sums", "x", "--sig", "x", "--installer", "x", "--launcher", "x"]);
       refused(r, `${v} is below 2.0.0, the first version the registries take`);
     }
+  }, 60_000);
+
+  it("passes a release whose signed list also names the agent guide and the bill of materials, and refuses one naming another file", () => {
+    const listed = packed({ "agent-guide.md": "# guide\n", "rightnow-cli.cdx.json": "{}\n" });
+    const r = check(listed, manifest(listed));
+    expect([r.status, r.err]).toEqual([0, ""]);
+    // A name the checker does not know is refused before anything else is read of the list: an extra file is never
+    // taken as a package's.
+    const other = join(listed.dist, "SHA256SUMS.other");
+    writeFileSync(other, readFileSync(join(listed.dist, "SHA256SUMS"), "utf8") + `${"0".repeat(64)}  install.sh\n`);
+    refused(py(["check", "--dist", listed.dist, "--version", V, "--digest", manifest(listed), "--sums", other,
+      "--sig", join(listed.dist, "SHA256SUMS.sig"), "--installer", listed.installer, "--launcher", listed.launcher]), "SHA256SUMS names install.sh unlike the platforms this checker knows");
   }, 60_000);
 
   it("passes every package a signed release packs into, and names each one", () => {
@@ -169,6 +181,28 @@ describe.skipIf(!python)("verify-packages.py", () => {
       const pj = entries.find((e) => e.path === "package.json")!;
       pj.bytes = json({ ...JSON.parse(pj.bytes.toString()), exports: { ".": "./bin/rightnow.js" } });
     })), "@rightnowai/cli: package.json has members exports beyond");
+  }, 60_000);
+
+  it("refuses a keyword that is not a plain word, in a package and in a wheel, and a home page other than the CLI's docs", () => {
+    const pjEdit = (change: (m: Record<string, unknown>) => void) => (entries: { path: string; bytes: Buffer }[]) => {
+      const pj = entries.find((e) => e.path === "package.json")!;
+      const m = JSON.parse(pj.bytes.toString());
+      change(m);
+      pj.bytes = json(m);
+    };
+    const p = packed();
+    refused(check(p, editTgz(p, "@rightnowai/cli", pjEdit((m) => { m.keywords = ["gpu", "https://example.com"]; }))),
+      "@rightnowai/cli: its keywords are not the packer's plain words");
+    const q = packed();
+    refused(check(q, editTgz(q, "rightnow-cli", pjEdit((m) => { m.keywords = "gpu"; }))), "rightnow-cli: its keywords are not the packer's plain words");
+    const r = packed();
+    refused(check(r, editTgz(r, "@rightnowai/cli-linux-x64", pjEdit((m) => { m.homepage = "https://example.com"; }))),
+      "@rightnowai/cli-linux-x64: package.json's homepage is not https://www.rightnowai.co/docs/optimizations/cli");
+    const s = packed();
+    refused(check(s, editWheel(s, "win_amd64", (entries) => {
+      const meta = entries.find((e) => e.path.endsWith("/METADATA"))!;
+      meta.bytes = Buffer.from(Buffer.from(meta.bytes).toString().replace(/^Keywords: .*$/m, "Keywords: gpu,<a href=x>"));
+    })), "its keywords are not the packer's plain words");
   }, 60_000);
 
   it("refuses a binary with one changed byte, in an npm package and in a wheel", () => {

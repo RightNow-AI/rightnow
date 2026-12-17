@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { authed, current, toCredentials } from "../src/auth/session.ts";
-import { store } from "../src/auth/store.ts";
+import { setOwnerRead, store } from "../src/auth/store.ts";
 import { CliError, describeUnexpected, EXIT } from "../src/core/errors.ts";
 import { errorBody } from "../src/core/output.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -25,8 +25,12 @@ let api: Fake;
 beforeAll(() => {
   dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
   api = fakeApi();
+  // These tests stand in for Windows' answer about a folder's owner through the program that reads it (PowerShell), so
+  // the owner is read that way here. The read the CLI makes first, in its own process, is tested in sign-in-store.
+  setOwnerRead("powershell");
 });
 afterAll(() => {
+  setOwnerRead();
   api.stop();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -388,7 +392,7 @@ describe("the sign-in's folder is this user's alone", () => {
 });
 
 describe("a pair the server issued that this machine refuses to save", () => {
-  test.if(process.platform === "win32")("a refreshed pair refused by a named folder another user owns is revoked once, and the error is local_write", async () => {
+  test.if(process.platform === "win32")("a refresh in a named folder another user owns is refused before it is sent, as local_write, and nothing is spent or revoked", async () => {
     const config = join(dir, "config-refresh-theirs");
     const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: config, RIGHTNOW_KEYCHAIN: "off" };
     // A sign-in from the fake, its access token at its end, saved while the folder was this user's.
@@ -418,11 +422,10 @@ describe("a pair the server issued that this machine refuses to save", () => {
     expect(thrown).toBeInstanceOf(CliError);
     expect((thrown as CliError).code).toBe("local_write");
     expect((thrown as CliError).message).toBe("The sign-in's folder belongs to another user, so the sign-in was not saved.");
-    // The server rotated the token; the pair it issued, held nowhere here, is ended there at once, and only that one.
-    expect(api.refreshes).toBe(refreshes + 1);
-    const revoked = api.revoked.slice(revokedBefore);
-    expect(revoked).toHaveLength(1);
-    expect(revoked[0]).not.toBe(creds.refresh_token);
+    // The folder is checked before the refresh token is spent, so the token is never sent and nothing is revoked:
+    // the sign-in saved here still works once the folder is this user's again.
+    expect(api.refreshes).toBe(refreshes);
+    expect(api.revoked.slice(revokedBefore)).toEqual([]);
     expect(readFileSync(join(config, "credentials.json"), "utf8")).toBe(saved);
   }, 30_000);
 });
@@ -438,11 +441,12 @@ describe("a sign-in kept in the keychain", () => {
       delete: async (name: string) => held.delete(name),
     };
     const creds = { api: api.url, access_token: "at_test_0123456789abcdef", refresh_token: "rt_test_0123456789abcdef", expires_utc: "2030-01-01T00:00:00Z", workspace: { id: "ws_test", name: "Test" } };
-    // The record that points to the keychain cannot take its name once (a refused rename): a second try would work.
+    // The record that points to the keychain cannot take its name once (a refused rename no wait changes, as a read-only
+    // disk answers; Windows' EACCES may be another program holding the record, and is waited out): a second try would work.
     const realRename = fs.renameSync;
     let renames = 0;
     const once = spyOn(fs, "renameSync").mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
-      if (renames++ === 0) throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES", syscall: "rename" });
+      if (renames++ === 0) throw Object.assign(new Error("EROFS: read-only file system, rename"), { code: "EROFS", syscall: "rename" });
       realRename(from, to);
     }) as never);
     let thrown: unknown;

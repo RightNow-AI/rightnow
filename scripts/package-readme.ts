@@ -5,11 +5,12 @@
  *
  *   bun run scripts/package-readme.ts [--version <x.y.z>] [--pypi]
  *
- * The install lines come in the order of the docs: the signed installer first, then uv and pipx for a Python
+ * It opens with the one product in the words RightNow's site says it (no price, gain, model or card name), and the CLI's
+ * docs page. The install lines come in the order of the docs: the signed installer first, then uv and pipx for a Python
  * environment or a GPU container, then npm. Only the installer path is called signature-checked: pip checks no
  * signature at install, so the PyPI lines say what a wheel carries and how to check its attestation.
  */
-import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DOCS_URL, NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, versionArg } from "./targets.ts";
 
 export type ReadmeOptions = { version: string; /** PyPI is one of this release's channels. */ pypi: boolean };
@@ -19,8 +20,13 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
   const lines = [
     "# rightnow",
     "",
-    "The RightNow CLI: check, order and deploy a RightNow optimization of your model, and serve its kit on your own",
-    "GPUs, from a terminal or a coding agent. The command is `rightnow`.",
+    "The RightNow CLI. Optimization as a service for any Hugging Face model, with kernels custom-tuned for your GPUs.",
+    "Every speed-up is measured beside the stock engine. You buy the kit after the result, and it runs on your own GPUs.",
+    "",
+    "From a terminal or a coding agent: check a model, ask for the run, follow it, then pull, verify and serve the kit",
+    "on your own GPUs. The command is `rightnow`.",
+    "",
+    `The guide: ${DOCS_URL}`,
     "",
     "## Install",
     "",
@@ -73,6 +79,7 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
     "",
     "## Links",
     "",
+    `- Docs: ${DOCS_URL}`,
     `- Source: ${SOURCE_URL}`,
     `- Signed downloads: ${DOWNLOAD_BASE}/${version}/SHA256SUMS and SHA256SUMS.sig`,
     `- npm: https://www.npmjs.com/package/${NPM_PLAIN_PACKAGE} (also ${NPM_PACKAGE})`,

@@ -1,18 +1,24 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dlopen, FFIType, ptr } from "bun:ffi";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { current, toCredentials, type Session } from "../src/auth/session.ts";
 import { store } from "../src/auth/store.ts";
+import { createHome, locate, readHome, writeHome } from "../src/kit/home.ts";
 import { KIT_KEYS, verifyManifest } from "../src/kit/keys.ts";
 import { openKit } from "../src/kit/local.ts";
-import { archiveUrl, downloadEvents, pullKit, MANIFEST_FILE } from "../src/kit/pull.ts";
+import type { Owner } from "../src/kit/owner.ts";
+import { archiveUrl, asideName, downloadEvents, pullKit, MANIFEST_FILE, shareLines, gpuNamed } from "../src/kit/pull.ts";
+import { parse } from "../src/core/args.ts";
+import { kitPullCommand } from "../src/remote.ts";
 import type { Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
-import type { Manifest } from "../src/kit/manifest.ts";
+import { checkManifest, type Manifest } from "../src/kit/manifest.ts";
 import { reportPullRefusal, reportsSettled, sendReport } from "../src/kit/report.ts";
 import { unpack } from "../src/kit/tar.ts";
-import { CliError } from "../src/core/errors.ts";
-import { fakeApi, makeKit, paxEntry, stdFiles, tarEntry, testKeys, type Fake } from "./fake-api.ts";
+import { CliError, EXIT } from "../src/core/errors.ts";
+import { fakeApi, makeKit, paxEntry, stdFiles, tarEntry, tarOf, testKeys, type Fake, type KitFixture } from "./fake-api.ts";
 
 /** kit pull in process, with a test key passed as a parameter (there is no other way to add one). */
 
@@ -27,7 +33,11 @@ async function signedIn(config: string): Promise<Session> {
   await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
   api.approve();
   const t = await (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: { "content-type": "application/json" } })).json();
-  return { base: api.url, creds: toCredentials(api.url, t), env, fixed: false };
+  // Saved as the CLI saves it: a real session is always read from the store, and a refresh saves only over the
+  // sign-in it spent (session.ts rotate).
+  const creds = toCredentials(api.url, t);
+  await store.write(creds, env);
+  return { base: api.url, creds, env, fixed: false };
 }
 
 beforeAll(async () => {
@@ -49,6 +59,10 @@ const hasPython3 = (() => {
   }
 })();
 const out = (name: string) => join(dir, name);
+/** Where a pull keeps its download until it is whole: the folder, and on Windows a private one of its own in it. */
+const heldIn = (where: string, id: string) => (process.platform === "win32" ? join(out(where), `.kit-kit_${id}.part`) : out(where));
+/** The download's own name for run `id`'s kit: keyed by its archive's signed sha256. */
+const partialOf = (id: string) => `.kit-kit_${id}.${(JSON.parse((api.kits.get(id) as KitFixture).manifest) as Manifest).archive.sha256.slice(0, 16)}.tar.partial`;
 async function refused(id: string, where: string) {
   try {
     await pullKit({ session, id, dir: out(where), keys });
@@ -59,6 +73,19 @@ async function refused(id: string, where: string) {
 }
 
 describe("kit pull", () => {
+  test("a fresh pull reads the kit's own manifest.json as every kit step does: one this CLI cannot run never lands, and the next pull says the same", async () => {
+    // Signed and whole, but its manifest.json names programs the kit does not hold (no serve-stock.sh, no verify.py).
+    const files = stdFiles().filter((f) => f.path !== "serve-stock.sh" && f.path !== "verify/verify.py");
+    api.kits.set("run_prog01", makeKit("run_prog01", files));
+    const before = api.reports.length;
+    expect(await refused("run_prog01", "prog")).toBe("kit_manifest_invalid");
+    // Nothing of it is in place: no kit folder, no download kept, no unpack folder.
+    expect(existsSync(out("prog")) ? readdirSync(out("prog")).filter((n) => !n.startsWith(".pull")) : []).toEqual([]);
+    // The second pull reads the same, never "pulled" once and refused after.
+    expect(await refused("run_prog01", "prog")).toBe("kit_manifest_invalid");
+    expect(api.reports.length - before).toBeGreaterThan(0);
+  });
+
   test("checks the signature, every file and unpacks into kit-<id>", async () => {
     api.kits.set("run_good01", makeKit("run_good01", stdFiles()));
     const k = await pullKit({ session, id: "run_good01", dir: out("good"), keys });
@@ -67,12 +94,122 @@ describe("kit pull", () => {
     expect(readFileSync(join(k.kit_dir, "serve.sh"), "utf8")).toContain("echo serve");
     expect(readFileSync(join(k.kit_dir, MANIFEST_FILE), "utf8")).toBe((api.kits.get("run_good01") as { manifest: string }).manifest);
     if (process.platform !== "win32") {
-      expect(statSync(join(k.kit_dir, "serve.sh")).mode & 0o777).toBe(0o755);
-      expect(statSync(join(k.kit_dir, "ops/op_0001.cubin")).mode & 0o777).toBe(0o644);
+      // Private by default (O5): this user's alone, a program keeping its run permission.
+      expect(statSync(k.kit_dir).mode & 0o777).toBe(0o700);
+      expect(statSync(join(k.kit_dir, "serve.sh")).mode & 0o777).toBe(0o700);
+      expect(statSync(join(k.kit_dir, "ops")).mode & 0o777).toBe(0o700);
+      expect(statSync(join(k.kit_dir, "ops/op_0001.cubin")).mode & 0o777).toBe(0o600);
+      expect(statSync(join(k.kit_dir, MANIFEST_FILE)).mode & 0o777).toBe(0o600);
+      expect(statSync(out("good")).mode & 0o777).toBe(0o700);
     }
     expect(readdirSync(out("good")).sort()).toEqual(["kit-kit_run_good01"]);
     const again = await pullKit({ session, id: "run_good01", dir: out("good"), keys });
     expect(again.already).toBe(true);
+  });
+
+  test.skipIf(process.platform === "win32")("--shared leaves the kit readable by other users, as a pull did before; the default never does, whatever the umask", async () => {
+    api.kits.set("run_shar01", makeKit("run_shar01", stdFiles()));
+    const k = await pullKit({ session, id: "run_shar01", dir: out("shared"), keys, shared: true });
+    expect(statSync(k.kit_dir).mode & 0o777).toBe(0o755);
+    expect(statSync(join(k.kit_dir, "serve.sh")).mode & 0o777).toBe(0o755);
+    expect(statSync(join(k.kit_dir, "ops/op_0001.cubin")).mode & 0o777).toBe(0o644);
+    expect((await openKit(k.kit_dir, keys)).manifest.run_id).toBe("run_shar01");
+    const before = process.umask(0);
+    try {
+      api.kits.set("run_priv01", makeKit("run_priv01", stdFiles()));
+      const p = await pullKit({ session, id: "run_priv01", dir: out("private"), keys });
+      expect(statSync(p.kit_dir).mode & 0o077).toBe(0);
+      expect(statSync(join(p.kit_dir, "verify")).mode & 0o077).toBe(0);
+      expect(statSync(join(p.kit_dir, "verify/verify.py")).mode & 0o077).toBe(0);
+    } finally {
+      process.umask(before);
+    }
+  });
+
+  /** Whether only this user may read `path`: by its mode, and on Windows by an access list whose every entry is this user's (Get-Acl's SDDL, never a localized name). */
+  function privateHere(path: string): boolean {
+    if (process.platform !== "win32") return (statSync(path).mode & 0o077) === 0;
+    const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+    const me = /"(S-1-[0-9-]+)"/.exec(Bun.spawnSync([join(system, "whoami.exe"), "/user", "/fo", "csv", "/nh"]).stdout.toString())![1]!;
+    const p = Bun.spawnSync([join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RN_ACL_OF).Sddl"], { env: { ...process.env, RN_ACL_OF: path } });
+    const dacl = /D:[A-Z]*((?:\([^()]*\))*)/.exec(p.stdout.toString().trim());
+    if (dacl === null) throw new Error(`no access list read for ${path}`);
+    const sids = dacl[1]!.slice(1, -1).split(")(").map((ace) => ace.split(";")[5]);
+    return sids.length > 0 && sids.every((x) => x === me);
+  }
+  /** A folder other users of this machine read: on Windows with an entry for Everyone that what it holds inherits. */
+  function openFolder(path: string): string {
+    mkdirSync(path, { recursive: true });
+    if (process.platform === "win32") Bun.spawnSync([join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"), path, "/grant", "*S-1-1-0:(OI)(CI)RX", "/q"]);
+    else chmodSync(path, 0o755);
+    return path;
+  }
+  const pullCli = (flags: string[]) => {
+    const pull = kitPullCommand({ keys, session: async () => session });
+    return pull.run(parse(["kit", "pull", ...flags], new Set(pull.booleans)), { out: () => {}, err: () => {}, json: true });
+  };
+
+  test("a kit pulled into a folder other users read is this user's alone, its download too; --shared leaves it to the folder", async () => {
+    const open = openFolder(out("open-to-all"));
+    expect(privateHere(open)).toBe(false);
+    api.kits.set("run_own001", makeKit("run_own001", stdFiles()));
+    // Stopped after its first bytes, the download stays for the next pull, and no other user reads it.
+    let parts = 0;
+    const writeChunk = (fd: number, part: Uint8Array): number => {
+      if (parts++ > 0) throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+      writeSync(fd, part.subarray(0, 1000));
+      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+    };
+    expect((await pullKit({ session, id: "run_own001", dir: open, keys, writeChunk }).catch((x) => x)).code).toBe("local_write");
+    const held = join(heldIn("open-to-all", "run_own001"), partialOf("run_own001"));
+    expect(statSync(held).size).toBeGreaterThan(0);
+    expect(privateHere(held)).toBe(true);
+    const own = (await pullCli(["run_own001", "--dir", open])).data as { kit_dir: string };
+    for (const path of [own.kit_dir, join(own.kit_dir, "ops"), join(own.kit_dir, "ops", "op_0001.cubin"), join(own.kit_dir, MANIFEST_FILE)]) expect(privateHere(path), path).toBe(true);
+    api.kits.set("run_own002", makeKit("run_own002", stdFiles()));
+    const shared = (await pullCli(["run_own002", "--dir", open, "--shared"])).data as { kit_dir: string };
+    for (const path of [shared.kit_dir, join(shared.kit_dir, "ops", "op_0001.cubin")]) expect(privateHere(path), path).toBe(false);
+    // Nothing of a download stays, the folder keeps the access it had, and both kits open.
+    expect(readdirSync(open).sort()).toEqual(["kit-kit_run_own001", "kit-kit_run_own002", "rightnow-kit.json"]);
+    expect(privateHere(open)).toBe(false);
+    for (const k of [own, shared]) expect((await openKit(k.kit_dir, keys)).files).toBe(5);
+  }, 60_000);
+
+  test("a folder the pull makes is this user's alone, and with --shared it is not", async () => {
+    api.kits.set("run_own003", makeKit("run_own003", stdFiles()));
+    api.kits.set("run_own004", makeKit("run_own004", stdFiles()));
+    const open = openFolder(out("makes"));
+    await pullCli(["run_own003", "--dir", join(open, "own", "deep")]);
+    await pullCli(["run_own004", "--dir", join(open, "shared", "deep"), "--shared"]);
+    expect(privateHere(join(open, "own"))).toBe(true);
+    expect(privateHere(join(open, "own", "deep"))).toBe(true);
+    expect(privateHere(join(open, "shared"))).toBe(false);
+    expect(privateHere(join(open, "shared", "deep"))).toBe(false);
+  }, 60_000);
+
+  test.skipIf(process.platform !== "win32")("a link left where the download goes is refused, and what it names keeps its access", async () => {
+    const open = openFolder(out("linked"));
+    const other = openFolder(out("other-folder"));
+    symlinkSync(other, join(open, ".kit-kit_run_own005.part"), "junction");
+    api.kits.set("run_own005", makeKit("run_own005", stdFiles()));
+    expect(await refused("run_own005", "linked")).toBe("kit_folder_unsafe");
+    expect(privateHere(other)).toBe(false);
+    expect(readdirSync(other)).toEqual([]);
+  }, 60_000);
+
+  test.skipIf(process.platform === "win32")("--shared on a kit already here changes nothing and gives the exact lines", async () => {
+    api.kits.set("run_own006", makeKit("run_own006", stdFiles()));
+    const first = (await pullCli(["run_own006", "--dir", out("later")])).data as { kit_dir: string };
+    const again = await pullCli(["run_own006", "--dir", out("later"), "--shared"]);
+    expect(privateHere(first.kit_dir)).toBe(true);
+    const lines = shareLines(first.kit_dir);
+    expect(lines).toEqual([`chmod a+rx ${out("later")}`, `chmod -R a+rX ${first.kit_dir}`]);
+    for (const l of lines) expect(again.text).toContain(l);
+    for (const l of lines) expect(Bun.spawnSync(["sh", "-c", l]).exitCode).toBe(0);
+    expect(shareLines(first.kit_dir)).toEqual([]);
+    expect(statSync(join(first.kit_dir, "ops/op_0001.cubin")).mode & 0o777).toBe(0o644);
+    expect((await openKit(first.kit_dir, keys)).files).toBe(5);
+    expect((await pullCli(["run_own006", "--dir", out("later"), "--shared"])).text).not.toContain("chmod");
   });
 
   test("a dropped download resumes with Range", async () => {
@@ -81,7 +218,7 @@ describe("kit pull", () => {
     const k = await pullKit({ session, id: "run_drop01", dir: out("drop"), keys, idleMs: 300 });
     expect(k.files).toBe(5);
     expect(api.archiveHits - before).toBe(2);
-    expect(api.seen.filter((x) => x.path === "/archive/run_drop01").map((x) => x.range)).toEqual([null, "bytes=100000-"]);
+    expect(api.seen.filter((x) => x.path === "/archive/run_drop01").map((x) => x.range)).toEqual(["bytes=0-", "bytes=100000-"]);
   });
 
   test("a changed manifest fails the signature and nothing is downloaded", async () => {
@@ -163,18 +300,47 @@ describe("kit pull", () => {
     expect((await pullKit({ session, id: "run_exp001", dir: out("exp"), keys })).files).toBe(5);
   });
 
-  test("a full disk stops the pull at once with the machine's own error, and the next pull resumes once there is room", async () => {
-    api.kits.set("run_disk01", makeKit("run_disk01", stdFiles()));
+  test("a disk that fills up during the download is local_write: the folder, the bytes kept and the resume, and the next pull resumes", async () => {
+    // The first answer stops after 1000 bytes (dropped, then resumed); the disk is full by the resume's first part.
+    api.kits.set("run_disk01", { ...makeKit("run_disk01", stdFiles()), dropAfter: 1000 });
     const full = Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC", errno: -28, syscall: "write" });
+    let written = 0;
+    const writeChunk = (fd: number, part: Uint8Array) => {
+      if (written >= 1000) throw full;
+      const n = writeSync(fd, part);
+      written += n;
+      return n;
+    };
     const before = api.archiveHits;
-    const e = await pullKit({ session, id: "run_disk01", dir: out("disk"), keys, writeChunk: () => { throw full; } }).catch((x) => x);
-    expect(e).toBe(full);
-    // One request: a full disk is not a dropped download, so it is not tried again.
-    expect(api.archiveHits - before).toBe(1);
-    expect(existsSync(join(out("disk"), ".kit-kit_run_disk01.tar.partial"))).toBe(true);
+    const reports = api.reports.length;
+    const e = await pullKit({ session, id: "run_disk01", dir: out("disk"), keys, idleMs: 300, backoffMs: 1, writeChunk }).catch((x) => x);
+    expect(e).toBeInstanceOf(CliError);
+    expect([e.code, EXIT[(e as CliError).exit], e.message]).toEqual(["local_write", 8, "The disk filled up during the kit download."]);
+    expect(e.data).toEqual({ reason: "disk_full" });
+    expect(e.hint).toStartWith(`1 kB of `);
+    expect(e.hint).toContain(` is kept in ${heldIn("disk", "run_disk01")}, and the next pull resumes from it. Free disk space there (`);
+    expect(e.hint).toEndWith("still to come, and room to unpack it), then run the same command again.");
+    expect(e.hint).not.toContain("Nothing was kept");
+    // The dropped answer and the resume: a full disk is not a dropped download, so it is not tried again, nor reported.
+    expect(api.archiveHits - before).toBe(2);
+    expect(api.reports.length).toBe(reports);
+    const partial = join(heldIn("disk", "run_disk01"), partialOf("run_disk01"));
+    expect(statSync(partial).size).toBe(1000);
     const k = await pullKit({ session, id: "run_disk01", dir: out("disk"), keys });
     expect(k.files).toBe(5);
     expect(readdirSync(out("disk"))).toEqual(["kit-kit_run_disk01"]);
+  });
+
+  test("a download folder this user cannot write is local_write not_writable, naming the folder", async () => {
+    api.kits.set("run_open01", makeKit("run_open01", stdFiles()));
+    const denied = Object.assign(new Error("EACCES: permission denied, open"), { code: "EACCES", errno: -13, syscall: "open" });
+    const before = api.archiveHits;
+    const e = await pullKit({ session, id: "run_open01", dir: out("open"), keys, openPartial: () => { throw denied; } }).catch((x) => x);
+    expect(e).toBeInstanceOf(CliError);
+    expect([e.code, EXIT[(e as CliError).exit], e.message]).toEqual(["local_write", 8, "This user cannot write the kit's download folder."]);
+    expect(e.data).toEqual({ reason: "not_writable" });
+    expect(e.hint).toBe(`Choose a folder this user can write, or make ${heldIn("open", "run_open01")} writable, then run the same command again.`);
+    expect(api.archiveHits - before).toBe(1);
   });
 
   test("a download host this machine cannot reach is named, and no resume is promised", async () => {
@@ -295,6 +461,441 @@ describe("kit pull", () => {
     expect((await pullKit({ session, id: "run_chg001", dir: out("chg"), keys })).already).toBe(true);
   });
 
+  test("a kit in place with the same signed list whose signature no longer verifies is never already here as it is: its files are checked against RightNow's signature, which takes its place (O12)", async () => {
+    api.kits.set("run_sig001", makeKit("run_sig001", stdFiles()));
+    const first = await pullKit({ session, id: "run_sig001", dir: out("sig"), keys });
+    const sig = join(first.kit_dir, ".rightnow-signature.json");
+    writeFileSync(sig, JSON.stringify({ key_id: "rn-kit-test", signature: Buffer.alloc(64, 1).toString("base64") }));
+    expect(await openKit(first.kit_dir, keys).then(() => "ok", (e) => e.code)).toBe("kit_signature_bad");
+    const hits = api.archiveHits;
+    const again = await pullKit({ session, id: "run_sig001", dir: out("sig"), keys });
+    expect([again.already, again.moved_aside]).toEqual([true, null]);
+    expect(api.archiveHits).toBe(hits);
+    expect(JSON.parse(readFileSync(sig, "utf8")).signature).toBe((api.kits.get("run_sig001") as KitFixture).signature);
+    expect((await openKit(again.kit_dir, keys)).manifest.run_id).toBe("run_sig001");
+    expect(readdirSync(out("sig"))).toEqual(["kit-kit_run_sig001"]);
+    // A kit whose files changed too is pulled again, and the changed folder moved aside.
+    writeFileSync(sig, JSON.stringify({ key_id: "rn-kit-test", signature: Buffer.alloc(64, 1).toString("base64") }));
+    appendFileSync(join(first.kit_dir, "serve.sh"), "x");
+    const third = await pullKit({ session, id: "run_sig001", dir: out("sig"), keys });
+    expect(third.already).toBe(false);
+    expect(third.moved_aside).not.toBeNull();
+    expect(api.archiveHits).toBe(hits + 1);
+    expect((await openKit(third.kit_dir, keys)).manifest.run_id).toBe("run_sig001");
+  });
+
+  test.skipIf(process.platform === "win32" || root)("a kit in place that other users can change is refused (kit_folder_unsafe), never already here and never replaced", async () => {
+    api.kits.set("run_uns001", makeKit("run_uns001", stdFiles()));
+    const first = await pullKit({ session, id: "run_uns001", dir: out("unsafe"), keys });
+    chmodSync(join(first.kit_dir, "ops"), 0o777);
+    try {
+      const e = await pullKit({ session, id: "run_uns001", dir: out("unsafe"), keys }).catch((x) => x);
+      expect(e).toBeInstanceOf(CliError);
+      expect(e.code).toBe("kit_folder_unsafe");
+      expect(readdirSync(out("unsafe"))).toEqual(["kit-kit_run_uns001"]);
+    } finally {
+      chmodSync(join(first.kit_dir, "ops"), 0o700);
+    }
+  });
+
+  /**
+   * This process as user 1000 whose every folder and file is its own and private, except `at`, seen with `mode` (and
+   * group `gid`), and with `myGroup` as its own primary group: a real chown is not possible in a test.
+   */
+  const seenAs = (at: string, mode: number, gid = 1000, myGroup = 1000): Owner => ({
+    uid: 1000,
+    gid: myGroup,
+    lstat: (p) => {
+      const s = lstatSync(p);
+      const own = p === at;
+      return { uid: 1000, gid: own ? gid : 1000, mode: (s.mode & 0o170000) | (own ? mode : s.isDirectory() ? 0o700 : 0o600), size: s.size, isFile: () => s.isFile(), isDirectory: () => s.isDirectory(), isSymbolicLink: () => s.isSymbolicLink() };
+    },
+  });
+
+  test("a --dir another account can change, or one in a folder it can change, is refused before anything is locked or downloaded", async () => {
+    api.kits.set("run_dir001", makeKit("run_dir001", stdFiles()));
+    mkdirSync(out("dir-unsafe"), { recursive: true, mode: 0o700 });
+    const at = realpathSync(out("dir-unsafe"));
+    const hits = api.archiveHits;
+    const pull = (owner: Owner) => pullKit({ session, id: "run_dir001", dir: at, keys, owner }).then(() => "pulled", (e) => (e as CliError).code);
+    expect(await pull(seenAs(at, 0o777))).toBe("kit_folder_unsafe");
+    expect(await pull(seenAs(dirname(at), 0o777))).toBe("kit_folder_unsafe");
+    // Group-writable, by the user's own primary group that other users share (numbered unlike the user).
+    expect(await pull(seenAs(at, 0o770, 100, 100))).toBe("kit_folder_unsafe");
+    expect(api.archiveHits).toBe(hits);
+    expect(readdirSync(at)).toEqual([]);
+    const e: CliError = await pullKit({ session, id: "run_dir001", dir: at, keys, owner: seenAs(at, 0o777) }).then(() => { throw new Error("pulled"); }, (x) => x);
+    expect(e.message).toBe("The folder to pull the kit into, or a folder above it, belongs to another user, or other users can change it, so nothing was downloaded.");
+    expect(e.hint).not.toContain(at);
+    // Sticky like /tmp (only an entry's owner may rename it), or group-writable by the user's private group: pulled.
+    expect(await pull(seenAs(at, 0o1777))).toBe("pulled");
+    rmSync(join(at, "kit-kit_run_dir001"), { recursive: true, force: true });
+    expect(await pull(seenAs(at, 0o770))).toBe("pulled");
+  });
+
+  test.skipIf(process.platform === "win32")("on this machine: a --dir others can write is refused before anything downloads; a sticky one is not", async () => {
+    api.kits.set("run_dir002", makeKit("run_dir002", stdFiles()));
+    const at = out("dir-777");
+    mkdirSync(at, { recursive: true });
+    const hits = api.archiveHits;
+    try {
+      chmodSync(at, 0o777);
+      expect(await refused("run_dir002", "dir-777")).toBe("kit_folder_unsafe");
+      expect(api.archiveHits).toBe(hits);
+      expect(readdirSync(at)).toEqual([]);
+      chmodSync(at, 0o1777);
+      expect((await pullKit({ session, id: "run_dir002", dir: at, keys })).files).toBe(5);
+    } finally {
+      chmodSync(at, 0o700);
+    }
+  });
+
+  test("a second name of another file where the download goes is refused, and that file is never written", async () => {
+    api.kits.set("run_lnk001", makeKit("run_lnk001", stdFiles()));
+    const held = heldIn("lnk", "run_lnk001");
+    mkdirSync(held, { recursive: true, mode: 0o700 });
+    const theirs = join(dir, "lnk-their-file.txt");
+    writeFileSync(theirs, "a file of the buyer's own");
+    linkSync(theirs, join(held, partialOf("run_lnk001")));
+    const hits = api.archiveHits;
+    const e = await pullKit({ session, id: "run_lnk001", dir: out("lnk"), keys }).catch((x) => x);
+    expect(e).toBeInstanceOf(CliError);
+    expect((e as CliError).code).toBe("kit_folder_unsafe");
+    expect((e as CliError).hint).toBe(`Remove ${join(held, partialOf("run_lnk001"))}, then run the same kit pull again.`);
+    expect(readFileSync(theirs, "utf8")).toBe("a file of the buyer's own");
+    expect(api.archiveHits).toBe(hits);
+    expect(readdirSync(out("lnk")).filter((n) => n.startsWith("kit-"))).toEqual([]);
+  });
+
+  test.skipIf(process.platform === "win32")("a link where the download goes is refused, and what it names is never truncated or written", async () => {
+    api.kits.set("run_lnk002", makeKit("run_lnk002", stdFiles()));
+    mkdirSync(out("symlnk"), { recursive: true, mode: 0o700 });
+    const theirs = join(dir, "symlnk-their-file.txt");
+    for (const body of ["", "x"]) {
+      writeFileSync(theirs, body);
+      chmodSync(theirs, 0o666);
+      const link = join(out("symlnk"), partialOf("run_lnk002"));
+      rmSync(link, { force: true });
+      symlinkSync(theirs, link);
+      const hits = api.archiveHits;
+      expect(await refused("run_lnk002", "symlnk")).toBe("kit_folder_unsafe");
+      expect(readFileSync(theirs, "utf8")).toBe(body);
+      expect(api.archiveHits).toBe(hits);
+    }
+  });
+
+  test("a write the disk takes only part of, on the last part, is local_write: what was written is kept for the resume, and nothing is reported", async () => {
+    const k = makeKit("run_short1", stdFiles());
+    api.kits.set("run_short1", k);
+    const total = k.archive.length;
+    let written = 0;
+    let full = false;
+    // The disk fills within the archive's last part: that write takes all but its last 10 bytes, the next takes none.
+    const writeChunk = (fd: number, part: Uint8Array) => {
+      if (full) return 0;
+      const last = written + part.length === total;
+      const n = writeSync(fd, last ? part.subarray(0, Math.max(0, part.length - 10)) : part);
+      written += n;
+      full = last;
+      return n;
+    };
+    const reports = api.reports.length;
+    const e = await pullKit({ session, id: "run_short1", dir: out("short"), keys, writeChunk }).catch((x) => x);
+    expect(e).toBeInstanceOf(CliError);
+    expect([(e as CliError).code, (e as CliError).data]).toEqual(["local_write", { reason: "disk_full" }]);
+    expect(api.reports.length).toBe(reports);
+    const partial = join(heldIn("short", "run_short1"), partialOf("run_short1"));
+    expect(statSync(partial).size).toBe(written);
+    expect(written).toBeLessThan(total);
+    expect(readdirSync(out("short")).filter((n) => n.startsWith("kit-"))).toEqual([]);
+    // Once there is room, the next pull resumes from the bytes the file really holds.
+    const before = api.seen.length;
+    expect((await pullKit({ session, id: "run_short1", dir: out("short"), keys })).files).toBe(5);
+    expect(api.seen.slice(before).filter((x) => x.path === "/archive/run_short1").map((x) => x.range)).toEqual([`bytes=${written}-`]);
+  });
+
+  test("an unpack whose write the disk takes only part of fails with the machine's full disk, never as a kit that checked out", () => {
+    const k = makeKit("run_short2", stdFiles());
+    mkdirSync(out("short2"), { recursive: true, mode: 0o700 });
+    const tar = join(out("short2"), "kit.tar");
+    writeFileSync(tar, k.archive);
+    let writes = 0;
+    const write = (fd: number, part: Uint8Array) => (writes++ === 0 ? writeSync(fd, part.subarray(0, Math.ceil(part.length / 2))) : 0);
+    let e: unknown = null;
+    try {
+      unpack(tar, join(out("short2"), "kit"), JSON.parse(k.manifest) as Manifest, undefined, write);
+    } catch (x) {
+      e = x;
+    }
+    expect(e).not.toBeInstanceOf(CliError);
+    expect((e as { code?: string } | null)?.code).toBe("ENOSPC");
+    expect(writes).toBe(2);
+  });
+
+  test("a kit that changed stays in place until its new download is whole: a download that fails leaves it as it was", async () => {
+    const k = makeKit("run_mend01", stdFiles());
+    api.kits.set("run_mend01", k);
+    const first = await pullKit({ session, id: "run_mend01", dir: out("mend"), keys });
+    appendFileSync(join(first.kit_dir, "serve.sh"), "x");
+    api.kits.set("run_mend01", { ...k, status: 400 });
+    expect(await refused("run_mend01", "mend")).toBe("kit_url_expired");
+    expect(readdirSync(out("mend")).filter((n) => !n.startsWith("."))).toEqual(["kit-kit_run_mend01"]);
+    expect(readFileSync(join(first.kit_dir, "serve.sh"), "utf8")).toEndWith("x");
+    // Once the download works, the new kit takes its place and the changed one is kept aside.
+    api.kits.set("run_mend01", k);
+    const again = await pullKit({ session, id: "run_mend01", dir: out("mend"), keys });
+    expect(again.moved_aside).not.toBeNull();
+    expect(readFileSync(join(again.moved_aside!, "serve.sh"), "utf8")).toEndWith("x");
+    expect((await openKit(again.kit_dir, keys)).manifest.run_id).toBe("run_mend01");
+  });
+
+  test("two pulls of two runs into one folder: the kit home made first is never replaced, and the other pull reads what it names", async () => {
+    api.kits.set("run_hom001", makeKit("run_hom001", stdFiles()));
+    api.kits.set("run_hom002", makeKit("run_hom002", stdFiles()));
+    const folder = out("homes");
+    const both = (await Promise.all([pullCli(["run_hom001", "--dir", folder]), pullCli(["run_hom002", "--dir", folder])])).map((r) => r.data as { home: string | null; run_id: string });
+    expect(both.filter((d) => d.home === folder)).toHaveLength(1);
+    expect(both.filter((d) => d.home === null)).toHaveLength(1);
+    const won = readHome(folder)!;
+    expect(won.run_id).toBe(both.find((d) => d.home === folder)!.run_id);
+    // In one process the two pulls never run between reading the folder and making its home, so the race is made here:
+    // a home that appears after this pull found none is kept, and it is what this pull reads.
+    expect(createHome(folder, { run_id: "run_hom003", current: "kit-kit_run_hom003", previous: null })).toEqual(won);
+    expect(readHome(folder)).toEqual(won);
+    expect(readdirSync(folder).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  /**
+   * Windows only: open `path` as most programs do (a virus scanner, an indexer, a viewer), sharing read and write but not
+   * delete, so nothing removes or moves it, or a folder that holds it, until the returned close runs.
+   */
+  function holdOpen(path: string): () => void {
+    const k = dlopen("kernel32.dll", {
+      CreateFileW: { args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.ptr },
+      CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
+    });
+    const wide = Buffer.from(`${path}\0`, "utf16le");
+    // GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    const h = k.symbols.CreateFileW(ptr(wide), 0x80000000, 0x1 | 0x2, null, 3, 0x80, null);
+    if (h === null || Number(h) === -1) throw new Error(`could not open ${path}`);
+    return () => {
+      k.symbols.CloseHandle(h);
+      k.close();
+    };
+  }
+
+  test("--dir that names a file, or a path through one, is a usage error that names no path, and nothing is downloaded", async () => {
+    api.kits.set("run_dirf01", makeKit("run_dirf01", stdFiles()));
+    mkdirSync(out("dirfile"), { recursive: true });
+    const file = join(out("dirfile"), "notes.txt");
+    writeFileSync(file, "a file of the buyer's own");
+    const hits = api.archiveHits;
+    for (const at of [file, join(file, "kits")]) {
+      const e = await pullKit({ session, id: "run_dirf01", dir: at, keys }).catch((x) => x);
+      expect(e).toBeInstanceOf(CliError);
+      expect([e.code, e.exit, e.message]).toEqual(["usage", "usage", "--dir names a file, not a folder."]);
+      expect(`${e.message} ${e.hint}`).not.toContain(out("dirfile"));
+    }
+    expect(api.archiveHits).toBe(hits);
+    expect(readFileSync(file, "utf8")).toBe("a file of the buyer's own");
+  });
+
+  test("a kit whose files are past 260 characters checks, and a pull finds it in place; on Windows a --dir too deep for its access list is refused before anything is made or downloaded", async () => {
+    // Deep enough that every file of the kit is past what Windows programs read by default.
+    const deep = join(out("long"), "d".repeat(100), "e".repeat(100));
+    api.kits.set("run_long01", makeKit("run_long01", stdFiles()));
+    const hits = api.archiveHits;
+    if (process.platform === "win32") {
+      const e = await pullKit({ session, id: "run_long01", dir: deep, keys }).catch((x) => x);
+      expect(e).toBeInstanceOf(CliError);
+      expect([e.code, e.exit, e.message]).toEqual(["usage", "usage", "--dir is too deep on Windows: the folders the kit is downloaded and unpacked in would be 260 characters or more."]);
+      expect(e.hint).toMatch(/^Nothing was downloaded\. Run the same kit pull with a full --dir path of at most \d+ characters, such as C:\\kits\.$/);
+      expect(api.archiveHits).toBe(hits);
+      expect(existsSync(out("long"))).toBe(false);
+      // A kit pulled where it fits, and moved deeper by hand.
+      await pullKit({ session, id: "run_long01", dir: out("long-short"), keys });
+      mkdirSync(dirname(deep), { recursive: true });
+      renameSync(out("long-short"), deep);
+    } else {
+      expect((await pullKit({ session, id: "run_long01", dir: deep, keys })).files).toBe(5);
+    }
+    const kit = join(deep, "kit-kit_run_long01");
+    expect(join(kit, "ops", "op_0001.cubin").length).toBeGreaterThan(260);
+    expect((await openKit(kit, keys)).files).toBe(5);
+    expect((await pullKit({ session, id: "run_long01", dir: deep, keys })).already).toBe(true);
+    expect(readdirSync(deep)).toEqual(["kit-kit_run_long01"]);
+  });
+
+  test("two mends of one kit in the same second each keep the changed folder under a name of its own", async () => {
+    api.kits.set("run_twice1", makeKit("run_twice1", stdFiles()));
+    const first = await pullKit({ session, id: "run_twice1", dir: out("twice"), keys });
+    // Earlier mends this second and the next ones left their folders under the names a mend named by the second takes.
+    const now = Date.now();
+    for (let s = 0; s <= 5; s++) {
+      const taken = `${first.kit_dir}.changed-${new Date(now + s * 1000).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z")}`;
+      mkdirSync(taken);
+      writeFileSync(join(taken, "serve.sh"), "an earlier mend");
+    }
+    const aside: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      appendFileSync(join(first.kit_dir, "serve.sh"), "x");
+      const again = await pullKit({ session, id: "run_twice1", dir: out("twice"), keys });
+      expect(again.moved_aside).not.toBeNull();
+      aside.push(again.moved_aside!);
+      expect(readFileSync(join(again.moved_aside!, "serve.sh"), "utf8")).toEndWith("x");
+    }
+    expect(new Set(aside).size).toBe(2);
+    expect((await openKit(first.kit_dir, keys)).files).toBe(5);
+  });
+
+  test("a kit that changed is moved aside under a free name: the time to the millisecond, then -2, -3 while that name is taken", () => {
+    mkdirSync(out("aside"), { recursive: true });
+    const final = join(out("aside"), "kit-kit_aside1");
+    const at = new Date("2026-12-14T10:20:30.456Z");
+    const first = `${final}.changed-20261214T102030456Z`;
+    expect(asideName(final, at)).toBe(first);
+    mkdirSync(first);
+    expect(asideName(final, at)).toBe(`${first}-2`);
+    // A file under the next name takes it as much as a folder does.
+    writeFileSync(`${first}-2`, "an earlier mend");
+    expect(asideName(final, at)).toBe(`${first}-3`);
+  });
+
+  test("a download whose host sends more than the signed size leaves nothing behind", async () => {
+    const k = makeKit("run_more01", stdFiles());
+    api.kits.set("run_more01", { ...k, archive: Buffer.concat([k.archive, Buffer.alloc(4096, 1)]) });
+    const e = await pullKit({ session, id: "run_more01", dir: out("more"), keys }).catch((x) => x);
+    expect([e?.code, e?.message]).toEqual(["kit_archive_invalid", "The kit archive is larger than its signed size."]);
+    expect(readdirSync(out("more"))).toEqual([]);
+  });
+
+  test("a download another archive left under the kit's name is never resumed nor reported, and goes once the kit is in place", async () => {
+    api.kits.set("run_old001", makeKit("run_old001", stdFiles()));
+    const held = heldIn("oldpart", "run_old001");
+    mkdirSync(held, { recursive: true, mode: 0o700 });
+    // As rightnow 2.6.14 named a download, holding bytes of some other archive.
+    writeFileSync(join(held, ".kit-kit_run_old001.tar.partial"), Buffer.alloc(1000, 9), { mode: 0o600 });
+    const reports = api.reports.length;
+    const before = api.seen.length;
+    const k = await pullKit({ session, id: "run_old001", dir: out("oldpart"), keys });
+    expect([k.already, k.files]).toEqual([false, 5]);
+    expect(api.seen.slice(before).filter((x) => x.path === "/archive/run_old001").map((x) => x.range)).toEqual(["bytes=0-"]);
+    expect(api.reports.length).toBe(reports);
+    expect(readdirSync(out("oldpart"))).toEqual(["kit-kit_run_old001"]);
+  });
+
+  test("what a pull stopped hard left beside its kit (the download, the unpack folder, a lock whose pull is gone) goes with the next pull; a live pull's lock keeps it", async () => {
+    api.kits.set("run_left01", makeKit("run_left01", stdFiles()));
+    const k = await pullKit({ session, id: "run_left01", dir: out("left"), keys });
+    const plant = (lock: string) => {
+      mkdirSync(heldIn("left", "run_left01"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(heldIn("left", "run_left01"), partialOf("run_left01")), Buffer.alloc(1000, 7), { mode: 0o600 });
+      mkdirSync(join(out("left"), ".kit-kit_run_left01.tmp", "ops"), { recursive: true });
+      writeFileSync(join(out("left"), ".kit-kit_run_left01.pull.lock"), lock);
+    };
+    // A pull that is still running: nothing of it is touched, and the kit in place is still the answer.
+    const live = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"]);
+    try {
+      plant(String(live.pid));
+      expect((await pullKit({ session, id: "run_left01", dir: out("left"), keys })).already).toBe(true);
+      expect(readdirSync(out("left")).length).toBeGreaterThan(1);
+    } finally {
+      live.kill();
+      await live.exited;
+    }
+    // Its pull is gone now: the next pull that finds the kit in place leaves only the kit.
+    plant("99999999 1");
+    expect((await pullKit({ session, id: "run_left01", dir: out("left"), keys })).already).toBe(true);
+    expect(readdirSync(out("left"))).toEqual(["kit-kit_run_left01"]);
+    expect((await openKit(k.kit_dir, keys)).files).toBe(5);
+  });
+
+  test.skipIf(process.platform !== "win32")("a download folder made before the pull that holds a second name of another file is refused before that file's access changes", async () => {
+    api.kits.set("run_pre001", makeKit("run_pre001", stdFiles()));
+    const held = heldIn("premade", "run_pre001");
+    mkdirSync(held, { recursive: true });
+    const victims = openFolder(out("victims"));
+    const theirs = join(victims, "theirs.txt");
+    writeFileSync(theirs, "a file other users read");
+    linkSync(theirs, join(held, "notes.txt"));
+    expect(privateHere(theirs)).toBe(false);
+    const hits = api.archiveHits;
+    expect(await refused("run_pre001", "premade")).toBe("kit_folder_unsafe");
+    expect(privateHere(theirs)).toBe(false);
+    expect(readFileSync(theirs, "utf8")).toBe("a file other users read");
+    expect(api.archiveHits).toBe(hits);
+  }, 60_000);
+
+  test.skipIf(process.platform !== "win32")("a program that holds the download open as the pull ends: the kit is in place and checks at once, and the next pull removes the download", async () => {
+    api.kits.set("run_scan01", makeKit("run_scan01", stdFiles()));
+    let close: (() => void) | null = null;
+    // A scanner opens the download the moment its first bytes land, and holds it past the end of the pull.
+    const progress = (done: number) => {
+      if (close !== null || done === 0) return;
+      const name = readdirSync(heldIn("scan", "run_scan01")).find((n) => n.endsWith(".tar.partial"))!;
+      close = holdOpen(join(heldIn("scan", "run_scan01"), name));
+    };
+    try {
+      const t = Date.now();
+      const k = await pullKit({ session, id: "run_scan01", dir: out("scan"), keys, progress, heldMs: 10_000 });
+      // The kit is in place: a download still held is left for the next pull, never waited on.
+      expect(Date.now() - t).toBeLessThan(5_000);
+      expect(close).not.toBeNull();
+      expect([k.already, k.files]).toEqual([false, 5]);
+      expect((await openKit(k.kit_dir, keys)).files).toBe(5);
+    } finally {
+      (close as (() => void) | null)?.();
+    }
+    expect((await pullKit({ session, id: "run_scan01", dir: out("scan"), keys })).already).toBe(true);
+    expect(readdirSync(out("scan"))).toEqual(["kit-kit_run_scan01"]);
+  }, 60_000);
+
+  test.skipIf(process.platform !== "win32")("a kit that changed, with a terminal open in its folder: kit_in_use, the kit stays as it was, and the next pull downloads nothing again", async () => {
+    api.kits.set("run_cwd001", makeKit("run_cwd001", stdFiles()));
+    const first = await pullKit({ session, id: "run_cwd001", dir: out("cwd"), keys });
+    appendFileSync(join(first.kit_dir, "serve.sh"), "x");
+    const terminal = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60000)"], { cwd: join(first.kit_dir, "ops") });
+    try {
+      await Bun.sleep(200);
+      const hits = api.archiveHits;
+      const e = await pullKit({ session, id: "run_cwd001", dir: out("cwd"), keys, heldMs: 300 }).catch((x) => x);
+      expect(e).toBeInstanceOf(CliError);
+      expect([e.code, EXIT[(e as CliError).exit]]).toEqual(["kit_in_use", 8]);
+      expect(e.message).toBe("A program on this machine is using the kit folder, so the kit that changed could not be moved aside.");
+      expect(e.hint).toStartWith("The download is kept, so nothing is downloaded again.");
+      expect(api.archiveHits - hits).toBe(1);
+      expect(readFileSync(join(first.kit_dir, "serve.sh"), "utf8")).toEndWith("x");
+      expect(readdirSync(out("cwd")).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      terminal.kill();
+      await terminal.exited;
+    }
+    const hits = api.archiveHits;
+    const again = await pullKit({ session, id: "run_cwd001", dir: out("cwd"), keys });
+    expect(again.moved_aside).not.toBeNull();
+    expect(api.archiveHits).toBe(hits);
+    expect((await openKit(again.kit_dir, keys)).files).toBe(5);
+  }, 60_000);
+
+  test.skipIf(process.platform !== "win32")("a mend run from inside the kit folder is refused before anything downloads, naming where to run it", async () => {
+    api.kits.set("run_cwd002", makeKit("run_cwd002", stdFiles()));
+    const first = await pullKit({ session, id: "run_cwd002", dir: out("cwd2"), keys });
+    appendFileSync(join(first.kit_dir, "serve.sh"), "x");
+    const was = process.cwd();
+    const hits = api.archiveHits;
+    let e: unknown = null;
+    process.chdir(join(first.kit_dir, "ops"));
+    try {
+      e = await pullKit({ session, id: "run_cwd002", dir: out("cwd2"), keys }).catch((x) => x);
+    } finally {
+      process.chdir(was);
+    }
+    expect(e).toBeInstanceOf(CliError);
+    expect([(e as CliError).code, (e as CliError).hint]).toEqual(["kit_in_use", "Nothing was downloaded. Run the same kit pull from another folder, such as the folder above."]);
+    expect(api.archiveHits).toBe(hits);
+    expect((await pullKit({ session, id: "run_cwd002", dir: out("cwd2"), keys })).moved_aside).not.toBeNull();
+  }, 60_000);
+
   const files = stdFiles();
   const good = files.map((x) => tarEntry(x.path, x.data));
   const cases: [string, Buffer[]][] = [
@@ -316,7 +917,8 @@ describe("kit pull", () => {
     test(`an archive with ${what} is refused and leaves nothing`, async () => {
       const id = `run_bad${String(i).padStart(3, "0")}`;
       api.kits.set(id, makeKit(id, files, { entries }));
-      expect(await refused(id, `bad${i}`)).toBe("kit_archive_invalid");
+      // Its sha256 is the signed one, so the same pull would get the same archive: not one to run again now.
+      expect(await refused(id, `bad${i}`)).toBe("kit_content_invalid");
       expect(readdirSync(out(`bad${i}`))).toEqual([]);
       expect(existsSync(join(dir, "evil.sh"))).toBe(false);
       expect(existsSync(join(dir, "escape"))).toBe(false);
@@ -467,11 +1069,14 @@ describe("a refused kit is told to RightNow", () => {
     expect(e.code).toBe("kit_signature_bad");
     expect(e.exit).toBe("refused");
     expect(e.data).toEqual({ reported: true });
-    // The same refusal when RightNow refuses the report: only `reported` differs.
+    // The hint says rightnow told RightNow only because RightNow took the report, before the support page, last.
+    expect(e.hint).toBe("Nothing of the kit was used. Pull the kit again later. rightnow told RightNow about it by itself. To write to RightNow about it: https://www.rightnowai.co/dashboard/support?run=run_rep001");
+    // The same refusal when RightNow refuses the report: `reported` differs, and the hint claims no report.
     api.reportAnswers.push(422);
     tampered("run_rep002");
     const again = await pullError("run_rep002", "rep2");
-    expect([again.code, again.exit, again.message, again.hint?.replaceAll("run_rep002", "run_rep001")]).toEqual([e.code, e.exit, e.message, e.hint]);
+    expect([again.code, again.exit, again.message]).toEqual([e.code, e.exit, e.message]);
+    expect(again.hint).toBe("Nothing of the kit was used. Pull the kit again later. To write to RightNow about it: https://www.rightnowai.co/dashboard/support?run=run_rep002");
     expect(again.data).toEqual({ reported: false });
   });
 
@@ -608,5 +1213,243 @@ describe("a refused kit is told to RightNow", () => {
     expect(saved!.refresh_token).not.toBe(used);
     expect(saved!.access_token).toBe(s.creds.access_token);
     expect(reportsOf("run_rep016")).toEqual([]);
+  });
+});
+
+describe("--gpu read against the signed list's GPU name", () => {
+  test("a kind matches when each of its parts is a whole word of the name, whatever the name adds", () => {
+    expect(gpuNamed("NVIDIA B200", "b200")).toBe(true);
+    expect(gpuNamed("NVIDIA H100 80GB HBM3", "h100")).toBe(true);
+    expect(gpuNamed("NVIDIA A100-SXM4-80GB", "a100-80gb")).toBe(true);
+    expect(gpuNamed("NVIDIA RTX PRO 6000 Blackwell Server Edition", "rtx-pro-6000")).toBe(true);
+    expect(gpuNamed("AMD Instinct MI355X", "mi355x")).toBe(true);
+  });
+  test("a kind that is only part of a word, or a part the name lacks, never matches", () => {
+    expect(gpuNamed("NVIDIA B200", "b20")).toBe(false);
+    expect(gpuNamed("NVIDIA GB200", "b200")).toBe(false);
+    expect(gpuNamed("NVIDIA H200", "h20")).toBe(false);
+    expect(gpuNamed("NVIDIA A100 40GB", "a100-80gb")).toBe(false);
+    expect(gpuNamed("NVIDIA B200", "")).toBe(false);
+  });
+});
+
+describe("a kit in place under its own name that a pull mends (its list changed, or its key)", () => {
+  /** A second signing key: RightNow's next key, or the one a later CLI pins alone. */
+  const next = (() => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    return { id: "rn-kit-b", raw: publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64"), privateKey };
+  })();
+  const signedNext = (k: KitFixture): KitFixture => ({ ...k, key_id: next.id, signature: sign(null, Buffer.from(k.manifest, "utf8"), next.privateKey).toString("base64") });
+  const onlyNext = { [next.id]: next.raw };
+  const both = { ...keys, ...onlyNext };
+  const listIn = (kitDir: string) => join(kitDir, MANIFEST_FILE);
+
+  test("a hidden signed list an editor changed, or one deleted: kit check says pull again, and that pull mends it", async () => {
+    for (const [i, spoil] of ([(p: string) => appendFileSync(p, "\n"), (p: string) => rmSync(p)] as const).entries()) {
+      const id = `run_lst00${i}`;
+      api.kits.set(id, makeKit(id, stdFiles()));
+      const first = await pullKit({ session, id, dir: out(`lst${i}`), keys });
+      spoil(listIn(first.kit_dir));
+      expect(await openKit(first.kit_dir, keys).then(() => "ok", (e) => e.code)).toBe(i === 0 ? "kit_signature_bad" : "kit_not_found");
+      const again = await pullKit({ session, id, dir: out(`lst${i}`), keys });
+      expect(again.already).toBe(false);
+      expect(again.moved_aside).not.toBeNull();
+      expect((await openKit(again.kit_dir, keys)).manifest.run_id).toBe(id);
+      expect((await pullKit({ session, id, dir: out(`lst${i}`), keys })).already).toBe(true);
+    }
+  });
+
+  test("RightNow signs the list of the same kit again: the kit in place is pulled again under it, and the one before kept aside", async () => {
+    api.kits.set("run_lst010", makeKit("run_lst010", stdFiles()));
+    const first = await pullKit({ session, id: "run_lst010", dir: out("lst10"), keys });
+    const before = readFileSync(listIn(first.kit_dir), "utf8");
+    api.kits.set("run_lst010", makeKit("run_lst010", stdFiles(), { purchaseId: "pur_lst010" }));
+    const again = await pullKit({ session, id: "run_lst010", dir: out("lst10"), keys });
+    expect([again.already, again.kit_dir]).toEqual([false, first.kit_dir]);
+    expect(readFileSync(listIn(again.kit_dir), "utf8")).toBe((api.kits.get("run_lst010") as KitFixture).manifest);
+    expect(readFileSync(listIn(again.moved_aside!), "utf8")).toBe(before);
+  });
+
+  test("a folder under this kit's name that holds another run's kit, whose own list verifies, is never touched", async () => {
+    api.kits.set("run_lsta01", makeKit("run_lsta01", stdFiles()));
+    api.kits.set("run_lstb01", makeKit("run_lstb01", stdFiles()));
+    const a = await pullKit({ session, id: "run_lsta01", dir: out("lst20"), keys });
+    renameSync(a.kit_dir, join(out("lst20"), "kit-kit_run_lstb01"));
+    const hits = api.archiveHits;
+    const e = await pullKit({ session, id: "run_lstb01", dir: out("lst20"), keys }).catch((x) => x);
+    expect([e.code, e.exit]).toEqual(["exists", "refused"]);
+    expect(api.archiveHits).toBe(hits);
+    expect(readdirSync(out("lst20"))).toEqual(["kit-kit_run_lstb01"]);
+  });
+
+  test("a kit pulled under a key this CLI no longer pins: kit check says pull again, and that pull takes RightNow's new signature with nothing downloaded or moved aside", async () => {
+    const id = "run_key010";
+    api.kits.set(id, makeKit(id, stdFiles()));
+    const first = await pullKit({ session, id, dir: out("key10"), keys });
+    api.kits.set(id, signedNext(api.kits.get(id) as KitFixture));
+    const e = await openKit(first.kit_dir, onlyNext).catch((x) => x);
+    expect(e.code).toBe("kit_key_unknown");
+    expect(e.hint).toContain("Pull it again: rightnow kit pull <run id> --dir <folder> --json.");
+    const hits = api.archiveHits;
+    const again = await pullKit({ session, id, dir: out("key10"), keys: onlyNext });
+    expect([again.already, again.moved_aside]).toEqual([true, null]);
+    expect(api.archiveHits).toBe(hits);
+    expect(JSON.parse(readFileSync(join(first.kit_dir, ".rightnow-signature.json"), "utf8")).key_id).toBe(next.id);
+    expect((await openKit(first.kit_dir, onlyNext)).manifest.run_id).toBe(id);
+    expect(readdirSync(out("key10"))).toEqual([`kit-kit_${id}`]);
+  });
+
+  test("while both keys are pinned, a pull that finds the kit in place keeps the signature RightNow sends now, so a later CLI that pins only the new key opens it", async () => {
+    const id = "run_key011";
+    api.kits.set(id, makeKit(id, stdFiles()));
+    const first = await pullKit({ session, id, dir: out("key11"), keys: both });
+    api.kits.set(id, signedNext(api.kits.get(id) as KitFixture));
+    const hits = api.archiveHits;
+    expect((await pullKit({ session, id, dir: out("key11"), keys: both })).already).toBe(true);
+    expect(api.archiveHits).toBe(hits);
+    expect((await openKit(first.kit_dir, onlyNext)).manifest.run_id).toBe(id);
+    expect(readdirSync(out("key11"))).toEqual([`kit-kit_${id}`]);
+  });
+});
+
+describe("names a signed list may hold: each one a pull can write back as the one file it names", () => {
+  const listWith = (paths: string[]) => ({
+    schema: "rightnow-kit-manifest.v1", run_id: "run_nam001", kit_id: "kit_run_nam001", created_utc: "2026-12-03T22:00:00Z",
+    order: { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 1, engine: "vllm", engine_version: "0.11.0" },
+    archive: { format: "tar", sha256: "a".repeat(64), bytes: 1000 },
+    files: paths.map((path) => ({ path, sha256: "b".repeat(64), bytes: 1, executable: false })),
+  });
+  const check = (paths: string[]) => {
+    try {
+      checkManifest(listWith(paths));
+      return "ok";
+    } catch (e) {
+      return (e as CliError).code;
+    }
+  };
+
+  test("a part ending in a dot, a device name, the CLI's own names in any case, an empty part, a final slash, and a file that is also a folder are refused", () => {
+    for (const bad of [["a."], ["a./b"], ["nul"], ["AUX.py"], ["sub/com1.txt"], ["lpt9"], [".Rightnow-manifest.json"], [".RIGHTNOW-lock/x"], ["a//b.bin"], ["notes/"], ["ops", "ops/x"], ["OPS", "ops/x"], ["a/b", "a/b/c/d"]]) {
+      expect([bad, check(bad)]).toEqual([bad, "kit_manifest_invalid"]);
+    }
+  });
+
+  test("ordinary names stay: dots inside a name, a hidden file, a device name inside a longer word, and .rightnow- below the top", () => {
+    for (const good of [["console.log"], ["ops/op_0001.cubin"], [".hidden/x"], ["a.b/c"], ["nul_x"], ["auxiliary.py"], ["sub/.rightnow-notes"], ["ops/a", "ops/b/c"]]) {
+      expect([good, check(good)]).toEqual([good, "ok"]);
+    }
+  });
+
+  test("such a list is refused before anything is downloaded, and RightNow is told", async () => {
+    const files = [...stdFiles(), { path: "a/b.bin", data: Buffer.from("x") }, { path: "a//b.bin", data: Buffer.from("x") }];
+    api.kits.set("run_nam002", makeKit("run_nam002", files));
+    const hits = api.archiveHits;
+    const e = await pullKit({ session, id: "run_nam002", dir: out("nam2"), keys }).catch((x) => x);
+    expect(e.code).toBe("kit_manifest_invalid");
+    expect(e.data?.reported).toBe(true);
+    expect(api.archiveHits).toBe(hits);
+    expect(api.reports.filter((r) => r.id === "run_nam002").map((r) => r.body)).toEqual(['{"code":"kit_manifest_invalid"}']);
+  });
+
+  test("an unpack that cannot write a listed name back is the kit's fault, reported, never this machine's", async () => {
+    // A list no pull takes today, given to unpack directly: the second name lands on the first file.
+    const a = Buffer.from("x");
+    const m = { ...listWith([]), files: [{ path: "a/b.bin", sha256: createHash("sha256").update(a).digest("hex"), bytes: 1, executable: false }, { path: "a//b.bin", sha256: createHash("sha256").update(a).digest("hex"), bytes: 1, executable: false }] } as unknown as Manifest;
+    mkdirSync(out("nam3"), { recursive: true });
+    const tar = join(out("nam3"), "kit.tar");
+    writeFileSync(tar, tarOf([tarEntry("a/b.bin", a), tarEntry("a//b.bin", a)]));
+    let e: unknown = null;
+    try {
+      unpack(tar, join(out("nam3"), "kit"), m);
+    } catch (x) {
+      e = x;
+    }
+    expect(e).toBeInstanceOf(CliError);
+    expect([(e as CliError).code, (e as CliError).data?.local_write]).toEqual(["kit_archive_invalid", undefined]);
+    const told = await reportPullRefusal(e, session, "run_nam003");
+    expect((told as CliError).data?.reported).toBe(true);
+  });
+
+  test("an unpack this machine refuses for another reason (a file another program holds, a path too long) is not the kit's fault and is not reported", async () => {
+    const k = makeKit("run_nam004", stdFiles());
+    mkdirSync(out("nam4"), { recursive: true });
+    const tar = join(out("nam4"), "kit.tar");
+    writeFileSync(tar, k.archive);
+    const refusedWith = (code: string): unknown => {
+      const write = () => {
+        throw Object.assign(new Error(`${code}: refused, write`), { code, syscall: "write" });
+      };
+      try {
+        unpack(tar, join(out("nam4"), code.toLowerCase()), JSON.parse(k.manifest) as Manifest, undefined, write);
+      } catch (x) {
+        return x;
+      }
+      return null;
+    };
+    const before = api.reports.length;
+    for (const code of ["EBUSY", "ENAMETOOLONG"]) {
+      const e = refusedWith(code);
+      expect(e).toBeInstanceOf(CliError);
+      expect([(e as CliError).code, (e as CliError).data?.local_write]).toEqual(["kit_archive_invalid", true]);
+      expect(await reportPullRefusal(e, session, "run_nam004")).toBe(e);
+    }
+    expect(api.reports.length).toBe(before);
+    // A name the file system cannot hold as the signed list names it (EINVAL, as EEXIST above) stays the kit's fault.
+    const inval = refusedWith("EINVAL");
+    expect([(inval as CliError).code, (inval as CliError).data?.local_write]).toEqual(["kit_archive_invalid", undefined]);
+    expect(((await reportPullRefusal(inval, session, "run_nam004")) as CliError).data?.reported).toBe(true);
+  });
+});
+
+describe("folder entries of a kit archive", () => {
+  const files = stdFiles();
+  const folder = (name: string) => tarEntry(name, Buffer.alloc(0), "5");
+
+  test("a folder for the kit's own lock, or one the signed list does not name, is refused and leaves nothing", async () => {
+    for (const [i, extra] of [".rightnow-lock/", ".rightnow-manifest.json/", "extra/", "ops/inner/"].entries()) {
+      const id = `run_fld00${i}`;
+      api.kits.set(id, makeKit(id, files, { entries: [...files.map((x) => tarEntry(x.path, x.data)), folder(extra)] }));
+      const e = await pullKit({ session, id, dir: out(`fld${i}`), keys }).catch((x) => x);
+      expect(e).toBeInstanceOf(CliError);
+      // A fault of the archive RightNow delivered: refused, and RightNow is told.
+      expect([extra, e.message, e.data?.reported]).toEqual([extra, "The kit archive is not valid: it holds a folder the signed list does not name.", true]);
+      expect(readdirSync(out(`fld${i}`))).toEqual([]);
+    }
+  });
+
+  test("the folders the listed files sit in may come as entries, the packer's kit/ folder first too, and the kit holds nothing more", async () => {
+    const entries = [folder("kit/"), tarEntry("kit/manifest.json", files[0]!.data), folder("kit/ops/"), folder("kit/verify/"), ...files.slice(1).map((x) => tarEntry(`kit/${x.path}`, x.data))];
+    api.kits.set("run_fld010", makeKit("run_fld010", files, { entries }));
+    const k = await pullKit({ session, id: "run_fld010", dir: out("fld10"), keys });
+    expect(readdirSync(k.kit_dir).sort()).toEqual([".rightnow-manifest.json", ".rightnow-signature.json", "manifest.json", "ops", "serve-stock.sh", "serve.sh", "verify"]);
+    api.kits.set("run_fld011", makeKit("run_fld011", files, { entries: [folder("ops/"), ...files.map((x) => tarEntry(x.path, x.data))] }));
+    expect((await pullKit({ session, id: "run_fld011", dir: out("fld11"), keys })).files).toBe(files.length);
+  });
+});
+
+describe("a kit home file that does not read", () => {
+  test("given the kit folder beside it, it reads as none; given the home, the refusal says to give the kit folder or delete the file", () => {
+    const home = out("home-bad");
+    const kitDir = join(home, "kit-kit_run_hbad01");
+    mkdirSync(kitDir, { recursive: true });
+    writeFileSync(join(kitDir, MANIFEST_FILE), "{}");
+    // What an unclean stop can leave: the name, with zeros where the text was.
+    writeFileSync(join(home, "rightnow-kit.json"), Buffer.alloc(120, 0));
+    expect(locate(kitDir)).toEqual({ home, current: kitDir, file: null, homeRun: null });
+    const e = (() => {
+      try {
+        locate(home);
+      } catch (x) {
+        return x as CliError;
+      }
+      return null;
+    })();
+    expect(e?.code).toBe("kit_home_invalid");
+    expect(e?.hint).toContain("rightnow update with that kit folder writes the file again");
+    expect(e?.hint).toContain(`Or delete ${join(home, "rightnow-kit.json")}.`);
+    // update writes a whole one in its place.
+    writeHome(home, { run_id: "run_hbad01", current: "kit-kit_run_hbad01", previous: null });
+    expect(readHome(home)?.current).toBe("kit-kit_run_hbad01");
+    expect(readdirSync(home).sort()).toEqual(["kit-kit_run_hbad01", "rightnow-kit.json"]);
   });
 });

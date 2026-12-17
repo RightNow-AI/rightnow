@@ -35,10 +35,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.10'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.10
+#   $env:RIGHTNOW_VERSION = '2.6.18'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.18
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.10" or "v2.6.10".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.18" or "v2.6.18".
 #                                           Default: the newest release. A
 #                                           release older than MIN_RELEASE is
 #                                           refused unless RIGHTNOW_ALLOW_OLD=1.
@@ -50,6 +50,9 @@
 #                                           an explicit file:/// mirror. Skips
 #                                           the version lookup.
 #   RIGHTNOW_ADD_TO_PATH=1    -AddToPath    Add the folder to your user PATH.
+#   RIGHTNOW_PROXY_WINDOWS_SIGNIN=1         Send your Windows sign-in to a
+#                                           company proxy that asks for one.
+#                                           Off by default.
 #
 # RIGHTNOW_ALLOW_UNSIGNED=1 is the one escape hatch, and it has no parameter on
 # purpose: it lets an install go on when the source serves no SHA256SUMS.sig.
@@ -130,7 +133,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. A pinned -Version is the
 	# caller's own choice and is not held to it.
-	$MIN_RELEASE = '2.6.10'
+	$MIN_RELEASE = '2.6.18'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -331,16 +334,17 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# Held in a table so the functions below share one client without a
 	# script-scope variable, which `irm | iex` would leave in your window.
 	$state = @{ Client = $null }
-	function Get-HttpClient {
-		if ($null -eq $state.Client) {
-			Add-Type -AssemblyName System.Net.Http
-			$handler = New-Object System.Net.Http.HttpClientHandler
-			# Redirects are followed by hand below, so every hop is held to HTTPS.
-			$handler.AllowAutoRedirect = $false
-			# A company proxy that asks for a sign-in gets this window's Windows
-			# sign-in, as a browser on this machine would. It goes to the proxy
-			# only: the release server is never sent a credential. If this runtime
-			# will not take it, the client keeps its default proxy handling.
+	# The client's handler. Redirects are followed by hand below, so every hop is
+	# held to HTTPS. The system proxy is used with no credential: a proxy found by
+	# automatic discovery could otherwise take this window's Windows sign-in. A
+	# company proxy that asks for a sign-in gets it only when you set
+	# RIGHTNOW_PROXY_WINDOWS_SIGNIN=1, and then only the proxy: the release server
+	# is never sent a credential.
+	function New-RnHandler {
+		Add-Type -AssemblyName System.Net.Http
+		$handler = New-Object System.Net.Http.HttpClientHandler
+		$handler.AllowAutoRedirect = $false
+		if ($env:RIGHTNOW_PROXY_WINDOWS_SIGNIN -eq '1') {
 			try {
 				if ($handler.PSObject.Properties['DefaultProxyCredentials']) {
 					$handler.DefaultProxyCredentials = [System.Net.CredentialCache]::DefaultCredentials
@@ -351,6 +355,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 					$handler.UseProxy = $true
 				}
 			} catch { }
+		}
+		return $handler
+	}
+
+	function Get-HttpClient {
+		if ($null -eq $state.Client) {
+			$handler = New-RnHandler
 			$client = New-Object System.Net.Http.HttpClient $handler
 			$client.Timeout = [TimeSpan]::FromMinutes(15)
 			$client.DefaultRequestHeaders.UserAgent.ParseAdd('rightnow-install-ps1/1')
@@ -458,7 +469,15 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		return , $decoded
 	}
 
-	# Runs $Exe --version with no stdin and returns @(exitCode, output).
+	# Runs $Exe --version with no stdin and returns @(exitCode, output). It runs
+	# without BUN_OPTIONS and BUN_BE_BUN: the binary carries the Bun runtime,
+	# which reads them before rightnow starts, and no build flag turns them off.
+	# A stray preload in BUN_OPTIONS would stop it, and BUN_BE_BUN would make it
+	# answer as Bun. They leave this process only for the moment of the start,
+	# and come back after it; the report names them. It never reads
+	# $info.EnvironmentVariables: Windows PowerShell 5.1 cannot build that list
+	# when the window holds two names that differ only in case (PowerShell
+	# started from Cygwin or MSYS, or given both Path and PATH).
 	function Invoke-Version([string]$Exe) {
 		$info = New-Object System.Diagnostics.ProcessStartInfo
 		$info.FileName = $Exe
@@ -468,7 +487,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		$info.RedirectStandardError = $true
 		$info.RedirectStandardInput = $true
 		$info.CreateNoWindow = $true
-		$process = [System.Diagnostics.Process]::Start($info)
+		$bunKept = @{}
+		foreach ($bunName in @('BUN_OPTIONS', 'BUN_BE_BUN')) {
+			$bunValue = [Environment]::GetEnvironmentVariable($bunName, 'Process')
+			if ($null -ne $bunValue) { $bunKept[$bunName] = $bunValue; [Environment]::SetEnvironmentVariable($bunName, $null, 'Process') }
+		}
+		try { $process = [System.Diagnostics.Process]::Start($info) }
+		finally { foreach ($bunName in @($bunKept.Keys)) { [Environment]::SetEnvironmentVariable($bunName, $bunKept[$bunName], 'Process') } }
 		try {
 			$process.StandardInput.Close()
 			$errTask = $process.StandardError.ReadToEndAsync()
@@ -560,17 +585,17 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.10'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.18'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.10.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.18.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
 				Fail "the newest release is named as $releaseVersion, older than $MIN_RELEASE, the oldest this installer takes." @(
-					'Nothing has been installed. Try again later, or report it to security@rightnowai.co.')
+					'Nothing has been installed. Run this again in a few minutes, or pin a release with -Version.')
 			}
 			# An old release can carry what a later one fixed: below the floor only on purpose.
 			if ($belowFloor -and $env:RIGHTNOW_ALLOW_OLD -ne '1') {
@@ -829,17 +854,77 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		# PowerShell runs a quoted path only after &. cmd takes no single quotes, so its line (which Git Bash
 		# runs too) has double quotes, which a Windows path never holds.
 		$psPath = $destination.Replace("'", "''")
+		# Bun reads these before rightnow starts, and this window still has
+		# them: the check above ran without them, the lines below would not.
+		# Named, never their value.
+		# Bun reads an empty BUN_BE_BUN, 0, false, no and off (in any case) as off.
+		$bunSet = @(@('BUN_OPTIONS', 'BUN_BE_BUN') | Where-Object {
+			$bunValue = [string][Environment]::GetEnvironmentVariable($_)
+			if ($_ -eq 'BUN_BE_BUN') { $bunValue -notmatch '^(|0|false|no|off)$' } else { $bunValue -ne '' }
+		})
+		if ($bunSet.Count -gt 0) {
+			$bunIt = if ($bunSet.Count -gt 1) { 'them' } else { 'it' }
+			Say ''
+			Say ((($bunSet -join ' and ') + $(if ($bunSet.Count -gt 1) { ' are' } else { ' is' })) + " set in this window. rightnow is built with Bun, which reads $bunIt")
+			Say "before rightnow starts, so the lines below may not run here. Unset $bunIt first:"
+			Say ''
+			Say ('  Remove-Item ' + (($bunSet | ForEach-Object { "Env:$_" }) -join ', '))
+		}
 		Say ''
-		Say 'Next, check this machine, then sign in. In PowerShell:'
+		Say 'Next, check this machine. In PowerShell:'
 		Say ''
 		Say "  & '$psPath' doctor"
+		Say ''
+		# Two sign-ins, by role: the machine that asks for runs signs in with
+		# --request (its owner authorizes it once), and a machine that only pulls
+		# and verifies kits signs in with plain login.
+		Say 'Then sign in to ask for runs from this machine:'
+		Say ''
+		Say "  & '$psPath' login --request"
+		Say ''
+		Say 'Or, on a machine that only pulls and verifies kits:'
+		Say ''
 		Say "  & '$psPath' login"
 		Say ''
-		Say 'In cmd or Git Bash:'
+		Say 'In cmd or Git Bash, the same lines:'
 		Say ''
 		Say "  `"$destination`" doctor"
+		Say "  `"$destination`" login --request"
 		Say "  `"$destination`" login"
 		Say ''
+		# Claude Code reads the skill setup agent writes, in CLAUDE_CONFIG_DIR
+		# when it is a full path, else in %USERPROFILE%\.claude. With none
+		# there, or one an older rightnow wrote (its stamp line names the
+		# version), the line that writes it comes next. A link or a file of the
+		# person's own is left to setup agent, which keeps it.
+		$skillSay = ''
+		try {
+			$claudeDir = ''
+			if ($env:CLAUDE_CONFIG_DIR -and [IO.Path]::IsPathRooted($env:CLAUDE_CONFIG_DIR)) { $claudeDir = $env:CLAUDE_CONFIG_DIR }
+			elseif ($env:USERPROFILE) { $claudeDir = Join-Path $env:USERPROFILE '.claude' }
+			if ($claudeDir) {
+				$skillDir = Join-Path (Join-Path $claudeDir 'skills') 'rightnow'
+				$skillFile = Join-Path $skillDir 'SKILL.md'
+				$skillDirItem = Get-Item -LiteralPath $skillDir -Force -ErrorAction SilentlyContinue
+				$skillItem = Get-Item -LiteralPath $skillFile -Force -ErrorAction SilentlyContinue
+				$skillLinked = ($skillDirItem -and ($skillDirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) -or ($skillItem -and ($skillItem.Attributes -band [IO.FileAttributes]::ReparsePoint))
+				if ($skillLinked) { }
+				elseif (-not $skillItem) { $skillSay = 'Then, for Claude Code' }
+				elseif (-not $skillItem.PSIsContainer) {
+					$skillFrom = [regex]::Match([IO.File]::ReadAllText($skillFile), '(?m)^<!-- written by rightnow setup agent ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})[ -].*-->')
+					$thisVersion = [regex]::Match($installedVersion, '^rightnow ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})')
+					if ($skillFrom.Success -and $thisVersion.Success -and ([version]$skillFrom.Groups[1].Value -lt [version]$thisVersion.Groups[1].Value)) {
+						$skillSay = "The RightNow skill for Claude Code is from rightnow $($skillFrom.Groups[1].Value). To bring it to $($thisVersion.Groups[1].Value)"
+					}
+				}
+			}
+		} catch { $skillSay = '' }
+		if ($skillSay) {
+			Say "$skillSay, in PowerShell:"
+			Say ''
+			Say "  & '$psPath' setup agent"
+			Say ''
+		}
 		# The MCP entry names the binary by its absolute path, escaped for JSON,
 		# with its members in a fixed order.
 		$mcpPath = $destination.Replace('\', '\\').Replace('"', '\"')
