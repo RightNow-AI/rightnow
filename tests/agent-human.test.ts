@@ -147,12 +147,12 @@ describe("the human block's shape", () => {
     const a = capture(true);
     emit(a, { command: "login", data: { state: "pending" }, human, next });
     const body = JSON.parse(a.outs[0]!);
-    expect(Object.keys(body)).toEqual(["ok", "command", "data", "human", "next"]);
+    expect(Object.keys(body)).toEqual(["ok", "command", "schema", "exit", "data", "human", "next"]);
     expect(body.human).toEqual(human);
     const b = capture(true);
     emitError(b, "whoami", new CliError("signed_out", "You are not signed in.", "auth", "Sign in.", { human: signIn() }));
     const err = JSON.parse(b.outs[0]!);
-    expect(Object.keys(err)).toEqual(["ok", "command", "error", "human"]);
+    expect(Object.keys(err)).toEqual(["ok", "command", "schema", "exit", "error", "human"]);
     expect(err.human).toEqual(signIn());
     const c = capture(true);
     emitError(c, "kit check", new CliError("kit_not_found", "That folder is not a kit folder.", "not_found"));
@@ -289,7 +289,7 @@ describe("sign-in through the binary", () => {
     let reply: { result: { structuredContent: { data: Record<string, unknown> } } } | undefined;
     for await (const chunk of p.stdout) {
       buf += new TextDecoder().decode(chunk);
-      reply = buf.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === 2);
+      reply = buf.split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === 2);
       if (reply) break;
     }
     p.stdin.end();

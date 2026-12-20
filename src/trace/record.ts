@@ -371,7 +371,7 @@ export const RECORD_COMMAND: Command = {
   params: [
     { name: "upstream", type: "string", required: true, description: "The engine to record, e.g. http://127.0.0.1:8000." },
     { name: "listen", type: "string", description: "Where to listen, loopback only (default 127.0.0.1:8001)." },
-    { name: "seconds", type: "number", description: "Accept requests for 10 to 86400 seconds (default 3600). Allow up to 10 more seconds for replies." },
+    { name: "seconds", type: "number", numeric: { minimum: 10, maximum: 86_400, default: 3_600 }, description: "Accept requests for 10 to 86400 seconds (default 3600). Allow up to 10 more seconds for replies." },
     { name: "out", type: "string", required: true, description: "Where to write the trace (rightnow-trace.v1 JSON)." },
     { name: "force", type: "boolean", description: "Replace --out if it exists." },
   ],

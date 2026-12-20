@@ -1,17 +1,21 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { installExample } from "../src/api/client.ts";
+import { DEFAULT_API, installExample } from "../src/api/client.ts";
 import { store } from "../src/auth/store.ts";
+import { RESULT_SCHEMA } from "../src/core/output.ts";
 import { VERSION } from "../src/core/version.ts";
-import { handle, toolList } from "../src/mcp.ts";
+import { COMMANDS, commandHelp, find, helpText, versionData } from "../src/commands.ts";
+import { handle, planView, toolList } from "../src/mcp.ts";
 import { fakeApi } from "./fake-api.ts";
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
 let dir = "";
 
 beforeAll(() => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const tmp = join(import.meta.dir, "../tmp");
+  mkdirSync(tmp, { recursive: true });
+  dir = mkdtempSync(join(tmp, "cli-"));
   writeFileSync(
     join(dir, "log.jsonl"),
     [
@@ -23,15 +27,46 @@ beforeAll(() => {
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 function run(...args: string[]) {
-  const p = Bun.spawnSync(["bun", MAIN, ...args], { cwd: dir, env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawnSync(["bun", "--no-env-file", MAIN, ...args], { cwd: dir, env: { ...process.env,
+    RIGHTNOW_API_URL: "http://127.0.0.1:9", RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "" }, stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
 }
 
 describe("the command line", () => {
-  test("--json prints exactly one document", () => {
+  test("kit pull help separates the access host from the download host", () => {
+    const r = run("kit", "pull", "--help", "--human");
+    expect(r.code).toBe(0);
+    const words = r.out.replace(/\s+/g, " ");
+    expect(words).toContain("HTTPS on port 443 to www.rightnowai.co for access and storage.googleapis.com for the kit");
+    expect(words).toContain("Keep the download link private.");
+    expect(words).not.toMatch(/\*\.|[?&]X-Goog-/i);
+  });
+
+  test("version reports only the release platform family and built-in API contract", () => {
+    for (const [os, arch, target] of [
+      ["linux", "x64", "linux-x64"], ["linux", "arm64", "linux-arm64"],
+      ["darwin", "x64", "darwin-x64"], ["darwin", "arm64", "darwin-arm64"],
+      ["win32", "x64", "windows-x64"], ["win32", "arm64", "windows-x64"],
+      ["linux", "ia32", null], ["win32", "other", null], ["other", "x64", null],
+    ] as const) {
+      expect(versionData(os, arch)).toEqual({ version: VERSION, target, api_contract: "v1", commit: null, build_utc: null });
+    }
+    expect(new URL(DEFAULT_API).pathname).toBe("/api/cli/" + versionData().api_contract);
+  });
+
+  test("version --json prints one document shared by --version and all MCP modes", async () => {
     const r = run("version", "--json");
     expect(r.code).toBe(0);
-    expect(JSON.parse(r.out)).toEqual({ ok: true, command: "version", data: { version: VERSION } });
+    expect(r.err).toBe("");
+    const receipt = JSON.parse(r.out);
+    expect(receipt).toEqual({ ok: true, command: "version", schema: RESULT_SCHEMA, exit: 0, data: versionData() });
+    expect(run("--version", "--json")).toEqual(r);
+    for (const registry of [COMMANDS, [find(["version"])!.cmd], planView()]) {
+      const msg = await handle({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "rightnow_version", arguments: {} } }, {}, registry);
+      expect(msg).toMatchObject({ result: { isError: false, structuredContent: receipt,
+        content: [{ type: "text", text: JSON.stringify(receipt) }] } });
+    }
   });
 
   test("version tells a person how to update rightnow itself; the bare --version stays the one line installers read", () => {
@@ -59,8 +94,8 @@ describe("the command line", () => {
       "  Preview: rightnow check --dry-run ORG/NAME --gpu KIND --count N",
       "  Keep --dry-run to preview offline. Nothing is sent. Each preview starts fresh.",
       "  Account: rightnow whoami --json",
-      "  If signed out, use rightnow login to check or resume.",
-      "  For a new run or the catalog, use rightnow login --request if needed.",
+      "  If signed out, use rightnow login for the catalog, checks and run status.",
+      "  For a direct order, ask before using rightnow login --request.",
       "  Use the workspace ID and slug from whoami for ID and SLUG.",
       "  Online:",
       "rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N",
@@ -87,7 +122,7 @@ describe("the command line", () => {
     expect(group("Runs:")).toEqual(["runs", "run", "logs", "withdraw", "stop"]);
     expect(group("Kits:")).toEqual(["kit", "update"]);
     expect(group("Onboarding:")).toEqual(["setup"]);
-    expect(group("Configuration:")).toEqual(["login", "whoami", "logout", "guide", "completion", "mcp", "version"]);
+    expect(group("Configuration:")).toEqual(["login", "whoami", "logout", "profile", "guide", "completion", "mcp", "version"]);
     // --human is the way back to text in a coding agent's shell, and the variables a person may set are named.
     expect(lines.slice(lines.indexOf("Options:"))).toEqual([
       "Options:",
@@ -100,6 +135,15 @@ describe("the command line", () => {
       "  NO_COLOR=1                No colour.",
       "  RIGHTNOW_NO_BROWSER=1     Use a device code for sign-in.",
       "  RIGHTNOW_CONFIG_DIR=PATH  The sign-in's folder (full path), one per workspace.",
+      "  RIGHTNOW_PROFILE=NAME     Keep this local profile for follow-up commands.",
+      "  RIGHTNOW_TOKEN            Overrides the saved sign-in. Keep it private.",
+      "  RIGHTNOW_KEYCHAIN=off     Store the sign-in in a private file.",
+      "  HTTPS_PROXY               Use your network's HTTPS proxy.",
+      "  NO_PROXY                  Comma-separated hosts that skip the proxy.",
+      "  NODE_EXTRA_CA_CERTS       File of extra CA certificates for HTTPS.",
+      "  XDG_CACHE_HOME            Private cache for kit checks on Linux.",
+      "  RIGHTNOW_MODEL_DIR        Kit model folder when --model is omitted.",
+      "  MODEL                     Used only if RIGHTNOW_MODEL_DIR is also unset.",
     ]);
     // One short line each: no paragraph on the first screen.
     for (const l of lines.filter((x) => x.startsWith("  "))) expect(l.length, l).toBeLessThanOrEqual(80);
@@ -111,6 +155,33 @@ describe("the command line", () => {
     // --json keeps its shape: every command in the catalog's order.
     const doc = JSON.parse(run("--json").out);
     expect(doc.data.commands[0].words).not.toEqual(["doctor"]);
+  });
+
+  test("operator help keeps environment names readable at narrow widths and out of JSON", () => {
+    for (const columns of [32, 40, 52, 80]) {
+      const environment = helpText(columns, false).split("Environment:\n")[1]!;
+      expect(environment.replace(/\s+/g, " ")).toContain("RIGHTNOW_TOKEN Overrides the saved sign-in.");
+      expect(environment).not.toContain("RIGHTNOW_API_URL");
+      for (const line of environment.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
+    }
+    const json = JSON.parse(run("--help", "--json").out);
+    expect(Object.keys(json.data).sort()).toEqual(["commands", "mcp", "version"]);
+  });
+
+  test("deploy help separates interactive start from a verified kit under a process manager", () => {
+    const deploy = find(["deploy"])!.cmd;
+    for (const columns of [32, 40, 80]) {
+      const text = commandHelp(deploy, columns).replace(/\s+/g, " ");
+      expect(text).toContain("--start requires your own terminal, even with --yes.");
+      expect(text).toContain("process manager");
+      expect(text).toContain("verified kit and model folders");
+      expect(text).toContain("rightnow kit serve KIT_DIR --run --model MODEL_DIR");
+      expect(text.split("Example:").at(-1)).not.toContain("--run");
+    }
+    const json = JSON.parse(run("deploy", "--help", "--json").out);
+    expect(json.command).toBe("help");
+    expect(json.data.commands[0].words).toEqual(["deploy"]);
+    expect(json.data.commands[0].params.some((p: { name: string }) => p.name === "run")).toBe(false);
   });
 
   test("a group's help: Usage, its line, its commands in step order, then where one command's help is", () => {
@@ -128,7 +199,7 @@ describe("the command line", () => {
       "  warm      Run the kit's warm step once, before traffic.",
       "  verify    Run the kit's verify: the engine without the kit, then with it.",
       "  serve     Run the engine with the kit, in the foreground.",
-      "  rollback  Run the engine as before the kit, in the foreground.",
+      "  rollback  Run the stock engine in the foreground without the kit.",
       "  manifest  Print a Kubernetes Deployment and Service for the kit.",
       "",
       "Help on one: rightnow kit pull --help",
@@ -149,7 +220,7 @@ describe("the command line", () => {
 
   test("a group of one command typed alone runs it: rightnow setup answers as rightnow setup agent does", async () => {
     const api = fakeApi();
-    const home = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
+    const home = mkdtempSync(join(dir, "setup-"));
     const TOKEN = "at_" + "h3s1e2t3".repeat(6);
     api.tokens.add(TOKEN);
     const env: Record<string, string> = {};
@@ -157,7 +228,7 @@ describe("the command line", () => {
     Object.assign(env, { HOME: home, USERPROFILE: home, RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(home, "config"), RIGHTNOW_KEYCHAIN: "off" });
     // A spawned CLI that reads this process's fake API: spawnSync would hold the API from answering.
     const cli = async (...args: string[]) => {
-      const p = Bun.spawn(["bun", MAIN, ...args], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
+      const p = Bun.spawn(["bun", "--no-env-file", MAIN, ...args], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       return { code, out, err };
     };
@@ -216,6 +287,11 @@ describe("the command line", () => {
       "                               rightnow whoami --json",
       "                             The browser link can use a different ID.",
       "                             With --workspace, both must match.",
+      "  --save-resume NAME         Save this read for 30 days or until sign-out.",
+      "                             Keep both workspace values and all checks.",
+      "                             Use your own terminal without --wait or --watch.",
+      "  --resume NAME              Read the saved run once from the same profile.",
+      "                             Use this instead of a run ID in your own terminal.",
       "  --revision COMMIT          Check the original model commit on this run.",
       "                             Use all 40 lowercase hexadecimal characters.",
       "                             Keep this option when resuming.",
@@ -225,6 +301,7 @@ describe("the command line", () => {
       "                             A changed or missing run page stops this read.",
       "  --run-settings VALUE       Keep this value when you resume. It checks the",
       "                             settings already seen on this run.",
+      "  --profile PROFILE          Match the name set in RIGHTNOW_PROFILE.",
       "  --json                     One JSON document on stdout, for agents.",
       "  -h, --help                 Show this message and exit.",
       "",
@@ -284,7 +361,7 @@ describe("the command line", () => {
         } else expect(l.length, `${name}: ${l}`).toBeLessThanOrEqual(80);
         expect(l, name).not.toMatch(/[;–—`]|\bdata\.|\bhuman\.|\bthe person\b/u);
         if (l.trim() === "rightnow whoami --json") {
-          expect(["check", "optimize", "run", "runs", "logs", "trace upload", "kit pull", "deploy"]).toContain(name);
+          expect(["check", "optimize", "run", "runs", "logs", "trace upload", "kit pull", "deploy", "profile save"]).toContain(name);
           expect(lines.some((row) => row.trimStart().startsWith("--workspace-id ID ")), name).toBe(true);
         } else if (name === "withdraw" && l.includes("--json") && l !== json) {
           expect(l).toContain("Agents, pipes and --json only return the run page.");
@@ -304,6 +381,15 @@ describe("the command line", () => {
     // No row stops in the middle of a sentence: each ends where a sentence or a clause ends.
     for (const l of options) expect(l.trimEnd(), l).toMatch(/[.,:)]$/);
     expect(run("--help").out).toMatch(/^ {2}guide {2,}Print the prompt to paste into a coding agent\.$/m);
+  });
+
+  test("catalog help requires ordinary sign-in in both terminal and structured output", () => {
+    for (const args of [["catalog", "--help"], ["catalog", "--help", "--json"]]) {
+      const help = run(...args);
+      expect(help.code).toBe(0);
+      expect(help.out).toContain("ordinary sign-in");
+      expect(help.out).not.toContain("--request");
+    }
   });
 
   test("a mistake's second line moves the person on, and --json keeps the agent's hint", () => {
@@ -358,7 +444,7 @@ describe("the command line", () => {
     expect(JSON.parse(r.out)).toEqual({ mcpServers: { rightnow: entry } });
     expect(r.out.trim().split("\n").length).toBe(1);
     const j = run("mcp", "--config", "--json");
-    expect(JSON.parse(j.out)).toEqual({ ok: true, command: "mcp", data: { mcpServers: { rightnow: entry } } });
+    expect(JSON.parse(j.out)).toEqual({ ok: true, command: "mcp", schema: RESULT_SCHEMA, exit: 0, data: { mcpServers: { rightnow: entry } } });
     const version = { ...entry, args: [...entry.args, "--version-only"] };
     for (const args of [["mcp", "--version-only", "--config"], ["--version-only", "mcp", "--config=true"]]) {
       expect(JSON.parse(run(...args).out)).toEqual({ mcpServers: { rightnow: version } });
@@ -377,6 +463,9 @@ describe("the command line", () => {
       "",
       "  Serve these commands to a coding agent over MCP.",
       "  Your host starts it over stdio. The tool list comes in one reply.",
+      "  In full mode, look for guide steps in your host's resources.",
+      "  Prompts include rightnow_plan, rightnow_continue and rightnow_review_kit.",
+      "  Choosing a prompt grants no permission to act.",
       "  Multiple installs? Use this CLI's full path in place of rightnow.",
       "",
       "If the list is cut off, find a guide topic offline.",
@@ -409,9 +498,11 @@ describe("the command line", () => {
     expect(JSON.parse(run("mcp", "--help", "--json").out)).toEqual({
       ok: true,
       command: "mcp",
+      schema: RESULT_SCHEMA,
+      exit: 0,
       data: {
         name: "mcp",
-        summary: "Serve these commands as tools to a coding agent over MCP (stdio).",
+        summary: "Serve these commands as tools to a coding agent over MCP (stdio). Full mode also offers guide steps and prompts to plan, check a run or review a saved kit result.",
         flags: [
           { name: "config", description: "Print the MCP entry for an agent's host, then exit. Starts no server. It names this binary by its full path, or from npm the rightnow command (on Windows through cmd). Use --human to put mcpServers at the top level. With --json or automatic JSON output in an agent shell, read data.mcpServers. Codex config.toml needs TOML. Do not paste this JSON there." },
           { name: "version-only", description: "Offer only rightnow_version. Use it to check the connection without signing in." },

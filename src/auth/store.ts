@@ -5,9 +5,10 @@ import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsy
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { childEnv } from "../core/child.ts";
-import { END_SESSION_URL } from "../core/codes.ts";
+import { ERRORS } from "../core/codes.ts";
 import { CliError, localWriteReason } from "../core/errors.ts";
 import { heldAnswer, whileHeld } from "../core/held.ts";
+import { activeProfile } from "../profiles/context.ts";
 import { ownerSid, processStarted } from "./winsec.ts";
 
 /**
@@ -101,7 +102,13 @@ const SERVICE = "rightnow-cli";
  * below) still finds its entry.
  */
 const ENTRY_ID = /^[0-9a-f]{16}$/;
-const entryName = (api: string, id: string): string => `${api}#${id}`;
+function entryName(api: string, id: string): string {
+  const profile = activeProfile();
+  if (!profile) return `${api}#${id}`;
+  // A copied keychain pointer must not select any other profile's entry,
+  // even for two local profiles of the same API workspace.
+  return "profile#" + createHash("sha256").update(JSON.stringify([profile.storeNamespace, api, id])).digest("hex");
+}
 
 export function osVault(env: Env): Vault | null {
   if (env.RIGHTNOW_KEYCHAIN === "off" || typeof Bun === "undefined" || !Bun.secrets) return null;
@@ -127,9 +134,11 @@ function profileFolder(v: string | undefined, leaf: "Local" | "Roaming"): string
 }
 
 /** Whether RIGHTNOW_CONFIG_DIR names the sign-in's folder: then the CLI never picks or moves one itself. */
-const named = (env: Env): boolean => Boolean(env.RIGHTNOW_CONFIG_DIR);
+const named = (env: Env): boolean => Boolean(activeProfile() || env.RIGHTNOW_CONFIG_DIR);
 
 export function configDir(env: Env = process.env): string {
+  const profile = activeProfile();
+  if (profile) return profile.configDir;
   const dir = env.RIGHTNOW_CONFIG_DIR;
   if (dir) {
     // Never relative: the folder the command runs in is often a git repo, where the sign-in could be committed.
@@ -163,6 +172,7 @@ const notSaved = (message: string): CliError => new CliError("local_write", mess
  * the sign-in's folder that refused it, named in the hint so the person knows which folder to fix.
  */
 function lockRefused(e: unknown, dir?: string): CliError {
+  if (activeProfile()) return profileUnavailable();
   const code = (e as NodeJS.ErrnoException | null)?.code;
   if (code === "ENOSPC" || code === "EDQUOT") return new CliError("local_write", "The disk is full, so the sign-in could not be changed.", "machine", "Free disk space, then run the same command again.", { data: { reason: "disk_full" } });
   if (dir === undefined) return notSaved("This user cannot write to the sign-in's folder, so the sign-in was not changed.");
@@ -181,6 +191,7 @@ export const SAVE_HELD_MS = 10_000;
 
 /** A sign-in record another program holds open (a backup, sync or scan tool) past the wait: file_in_use, nothing changed. */
 function recordInUse(path: string, what: "read" | "saved" | "deleted", step = "Nothing was deleted."): CliError {
+  if (activeProfile()) path = "the selected profile's sign-in record";
   return new CliError("file_in_use", `Another program on this machine holds the sign-in's record open, so it could not be ${what}.`, "machine",
     `${step} Run the same command again in a few seconds. If it repeats, close the program that holds ${path} (a backup, sync or scan tool), or let it finish first.`);
 }
@@ -191,18 +202,21 @@ function recordInUse(path: string, what: "read" | "saved" | "deleted", step = "N
  * still holds open. Both are said, as the CLI cannot tell them apart. file_in_use, nothing deleted.
  */
 function recordUnread(path: string): CliError {
+  if (activeProfile()) path = "the selected profile's sign-in record";
   return new CliError("file_in_use", "The sign-in's record could not be read: this user may not read it, or another program on this machine holds it open.", "machine",
     `Nothing was deleted. Run the same command again in a few seconds. If it repeats, give this user back the right to read ${path}, or close the program that holds it (a backup, sync or scan tool).`);
 }
 
 /** A sign-in record Windows keeps read-only: it cannot be replaced, so the sign-in could not be renewed or saved. */
 function readOnlyRecord(path: string, step = "Nothing was sent or deleted."): CliError {
+  if (activeProfile()) return profileUnavailable();
   return new CliError("local_write", "The sign-in's record is read-only, so the sign-in could not be saved.", "machine",
     `${step} Make it writable with attrib -R "${path}", then run the same command again.`, { data: { reason: "not_writable" } });
 }
 
 /** A folder, or anything but a file, where a sign-in record or its lock goes: the CLI leaves it as it is. */
 function notAFile(path: string, step = "Nothing was sent or deleted."): CliError {
+  if (activeProfile()) return profileUnavailable();
   return new CliError("local_write", "A folder or another item that is not a file stands where the sign-in keeps a file, so the CLI left it as it is.", "machine",
     `${step} Move ${path} out of the way, then run the same command again.`, { data: { reason: "not_writable" } });
 }
@@ -394,6 +408,60 @@ export function ownerOnlyFolder(dir: string): boolean {
   return sid !== null && makePrivateWindows(resolve(dir), sid, "kit");
 }
 
+// Look up the Windows identity once per profile operation. Do not cache
+// permissions, owners or access lists. Each read checks the actual path.
+const profileIdentity = new AsyncLocalStorage<string | null>();
+export function withProfilePathChecks<T>(work: () => T): T {
+  return process.platform === "win32" ? profileIdentity.run(currentUserSid(), work) : work();
+}
+
+/** Other users may read a shared parent, but must not be able to replace
+ * the collection inside it. Never modify permissions on a supplied parent. */
+export function safeProfileParent(path: string): boolean {
+  if (process.platform !== "win32") return false;
+  const identity = profileIdentity.getStore();
+  const sid = identity === undefined ? currentUserSid() : identity;
+  if (!sid) return false;
+  const trusted = new Set([...userNames(sid), ...MACHINE_OWNERS]);
+  const owner = folderOwner(path);
+  if (!owner || !trusted.has(owner)) return false;
+  const permissions = readDacl(path);
+  if (!permissions?.aces.length) return false;
+  return permissions.aces.every(a => {
+    if (a.type === "D" || a.flags.match(/../g)?.includes("IO") || trusted.has(a.sid)) return true;
+    if (a.type !== "A") return false;
+    // Read, execute, synchronize and read control only. Unknown forms fail closed.
+    if (/^0x[0-9a-f]{1,8}$/i.test(a.rights)) return (Number(a.rights) & ~0xa01200a9) === 0;
+    return /^(?:GR|GX|FR|FX|RC)+$/.test(a.rights);
+  });
+}
+
+/** Read an existing profile path without changing it. Only the two roots
+ * need protected ACLs. Their direct children may inherit owner-only access. */
+export function ownerOnlyProfilePath(path: string, directory: boolean, protectedRoot = false): boolean {
+  try {
+    const at = resolve(path);
+    const st = lstatSync(at);
+    if (st.isSymbolicLink() || (directory ? !st.isDirectory() : !st.isFile() || st.nlink !== 1)) return false;
+    if (process.platform !== "win32") return st.uid === process.getuid?.() && (st.mode & 0o777) === (directory ? 0o700 : 0o600);
+    const identity = profileIdentity.getStore();
+    const sid = identity === undefined ? currentUserSid() : identity;
+    if (sid === null) return false;
+    const me = userNames(sid);
+    const owner = folderOwner(at);
+    if (owner === null || !me.has(owner)) return false;
+    const dacl = readDacl(at);
+    if (!dacl || (protectedRoot && !dacl.protected)) return false;
+    if (!ownerOnly({ protected: true, aces: dacl.aces }, me)) return false;
+    return !directory || dacl.aces.some(a => a.rights === "FA" && a.flags.includes("OI") && a.flags.includes("CI") && !a.flags.includes("NP"));
+  } catch { return false; }
+}
+
+function profileUnavailable(): CliError {
+  return new CliError("profile_unavailable", "The selected profile's sign-in could not be used safely.", "machine",
+    "Check the profile and its folder permissions. Keep the original profile selected.");
+}
+
 /** Whether a process with this pid still runs (EPERM: it runs as another user). */
 function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -529,6 +597,12 @@ function onlyRecords(dir: string): boolean {
  * after the CLI took it. The default folder sits in this user's own profile, where no other user makes one.
  */
 function ensureDir(dir: string, named: boolean): void {
+  if (activeProfile()) {
+    // Profile creation is the only operation that can make these folders.
+    // Never recreate a removed selection or repair shared permissions here.
+    if (dir !== activeProfile()!.configDir || !ownerOnlyProfilePath(dir, true) || !onlyRecords(dir)) throw profileUnavailable();
+    return;
+  }
   let made = false;
   try {
     if (!existsSync(dir)) {
@@ -606,7 +680,7 @@ function savePrivate(path: string, body: string | Buffer, named: boolean, onlyNe
   const dir = dirname(path);
   // A folder store.prepareSave made ready less than a minute ago is not checked again: after a refresh or a code is
   // answered, only the write, its sync and the rename remain.
-  if (prepared === null || prepared.dir !== dir || Date.now() >= prepared.until) ensureDir(dir, named);
+  if (activeProfile() || prepared === null || prepared.dir !== dir || Date.now() >= prepared.until) ensureDir(dir, named);
   if (notPlainFile(path)) throw notAFile(path, "The sign-in was not saved.");
   const tmp = `${path}.${process.pid}.tmp`;
   let fd: number | null = null;
@@ -728,20 +802,30 @@ function moveOldRecords(env: Env): void {
  * EBUSY is said as a holder for sure; EPERM or EACCES names this user's right to read it too (recordUnread).
  */
 function readPrivate<T>(path: string): T | null {
-  if (!existsSync(path)) return null;
+  const profile = activeProfile();
+  if (profile) {
+    if (dirname(path) !== profile.configDir || !ownerOnlyProfilePath(profile.configDir, true)) throw profileUnavailable();
+    let present: boolean;
+    try { present = !!lstatSync(path, { throwIfNoEntry: false }); } catch { throw profileUnavailable(); }
+    if (!present) return null;
+    if (!ownerOnlyProfilePath(path, false)) throw profileUnavailable();
+  } else if (!existsSync(path)) return null;
   let text: string;
   try {
-    if (process.platform !== "win32" && lstatSync(path).isFile() && (statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600); // close it before use
+    if (!profile && process.platform !== "win32" && lstatSync(path).isFile() && (statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600); // close it before use
     text = whileHeld(() => readFileSync(path, "utf8"), READ_HELD_MS);
   } catch (e) {
     if (heldAnswer(e)) throw (e as NodeJS.ErrnoException).code === "EBUSY" ? recordInUse(path, "read") : recordUnread(path);
     return null;
   }
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    return null;
+  let value: T;
+  try { value = JSON.parse(text) as T; } catch { return null; }
+  if (profile && path === join(profile.configDir, "credentials.json")) {
+    const saved = value as Saved;
+    if (saved?.workspace?.id !== profile.workspaceId || saved.migrated_from_legacy !== undefined ||
+        (saved.keychain && (typeof saved.keychain_id !== "string" || !ENTRY_ID.test(saved.keychain_id)))) throw profileUnavailable();
   }
+  return value;
 }
 
 /** The settle lock's body, or null: never an error, as a lock read decides only whose it is. */
@@ -893,12 +977,11 @@ type Loaded = { saved: Saved; creds: Credentials; entry: Redeemed | null };
 
 /**
  * The tokens of a sign-in the OS keychain holds, which this session could not read (locked, or none here, such as over
- * SSH): nothing is sent, saved or deleted over them, so they never stay live with no record that names them. A sign-in
- * here comes only after the old session is ended in the console.
+ * SSH): nothing is sent, saved or deleted over them. A separate sign-in must use its own folder.
  */
 export const keychainUnread = (): CliError =>
-  new CliError("keychain_unread", "The sign-in saved here keeps its tokens in the OS keychain, and the keychain could not be read, so nothing was sent or deleted.", "auth",
-    `Unlock the keychain, or run the command in the session where you signed in, then run it again. To sign in here instead, first end the old session in the console, in Settings, Security, Signed-in terminals (${END_SESSION_URL}), then run \`rightnow login --json\`.`);
+  new CliError("keychain_unread", "This session could not read the OS keychain. The saved sign-in is unchanged.", "auth",
+    ERRORS.keychain_unread.next);
 
 async function load(env: Env, vault: Vault | null): Promise<Loaded | null> {
   const r = await loadOr(env, vault);
@@ -975,7 +1058,11 @@ async function putBack(vault: Vault, name: string, prior: string | null, env: En
  * place, never a second entry beside it. It is kept in the keychain, never as a file beside the record: a CLI of 2.6.14
  * or before refuses to save in a sign-in folder that holds any file it does not know.
  */
-const folderEntry = (env: Env): string => `folder#${createHash("sha256").update(resolve(configDir(env))).digest("hex").slice(0, 32)}`;
+const folderEntry = (env: Env): string => {
+  const profile = activeProfile();
+  const namespace = profile ? profile.storeNamespace : resolve(configDir(env));
+  return `folder#${createHash("sha256").update(namespace).digest("hex").slice(0, 32)}`;
+};
 
 /** The entry folderEntry names: its address, id and name, or null (none, no keychain, one that does not read). Never an error. */
 async function noted(env: Env, vault: Vault | null): Promise<{ api: string; id: string; name: string } | null> {
@@ -1049,6 +1136,8 @@ export const store = {
    * holds the pair this process saw there (lastOwn).
    */
   async write(c: Credentials, env: Env = process.env, vault: Vault | null = osVault(env), handle?: string, from?: Credentials): Promise<"keychain" | "file"> {
+    const profile = activeProfile();
+    if (profile && (from !== undefined || c.workspace.id !== profile.workspaceId)) throw profileUnavailable();
     const redeemed: Redeemed = handle !== undefined ? { redeemed_sha256: handleHash(handle) } : {};
     const meta = { api: c.api, expires_utc: c.expires_utc, workspace: c.workspace, ...redeemed };
     const path = credentialsPath(env);
@@ -1205,6 +1294,7 @@ export const store = {
    * only to be proved (session.ts settleLegacy), never as a sign-in: null for any other record (O4).
    */
   async readLegacy(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<Credentials | null> {
+    if (activeProfile()) return null;
     const s = readPrivate<Saved>(credentialsPath(env));
     if (!s || typeof s.api !== "string" || s.keychain !== true || s.keychain_id !== undefined || !vault) return null;
     if (typeof s.workspace?.id !== "string" || typeof s.expires_utc !== "string") return null;
@@ -1232,7 +1322,7 @@ export const store = {
    * writes a record), so the pair proved here is saved as a new record, never revoked.
    */
   async settleLegacy(read: Credentials, mine: Credentials | null, back: Credentials | null, env: Env = process.env, vault: Vault | null = osVault(env)): Promise<boolean> {
-    if (!vault) return false;
+    if (activeProfile() || !vault) return false;
     const s = readPrivate<Saved>(credentialsPath(env));
     const held = await entryAt(vault, read.api);
     // The entry still holds the pair that was proved: nothing wrote it meanwhile.
@@ -1261,7 +1351,7 @@ export const store = {
    * pair RightNow named it for (a moved sign-in kept in step, sharedBody).
    */
   async entryWorkspace(read: Credentials, env: Env = process.env, vault: Vault | null = osVault(env)): Promise<string | null> {
-    if (!vault) return null;
+    if (activeProfile() || !vault) return null;
     const held = await entryAt(vault, read.api);
     return held !== null && held.refresh_token === read.refresh_token && typeof held.workspace_id === "string" ? held.workspace_id : null;
   },
@@ -1324,6 +1414,7 @@ export const store = {
    * written there since is not the one read, and stays.
    */
   async clearLegacy(read: Credentials, env: Env = process.env, vault: Vault | null = osVault(env)): Promise<void> {
+    if (activeProfile()) return;
     if (vault) {
       try {
         const held = await entryAt(vault, read.api);

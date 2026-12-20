@@ -15,6 +15,9 @@ import { fakeApi, type Fake } from "./fake-api.ts";
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
 const TOKEN = "at_" + "c4l5l6s7".repeat(6);
+const workspace = { id: "ws_test01", name: "Test", slug: "studio" };
+// A direct submission takes the slug. The API ID travels with a checked request's digest.
+const selectors = { workspace: workspace.slug };
 let dir = "";
 let api: Fake;
 
@@ -22,6 +25,7 @@ beforeAll(() => {
   dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
   api = fakeApi();
   api.tokens.add(TOKEN);
+  api.meSlug = workspace.slug;
 });
 afterAll(() => {
   api.stop();
@@ -267,19 +271,35 @@ async function traceFile(name: string): Promise<string> {
 /** How many trace uploads to this run reached the stand-in, refused or taken. */
 const tracePuts = (run: string) => api.seen.filter((x) => x.method === "PUT" && x.path === `/optimizations/${run}/trace`).length;
 
+// Let the workspace read succeed. Expire just this synthetic pair at its first submission
+// so the renewal still tests the in-flight order, not a failure before it could be sent.
+function expireOnOrder(token: string) {
+  const previous = api.expired;
+  api.expired = new class extends Set<string> {
+    override has(value: string) {
+      const request = api.seen.at(-1);
+      if (value === token && request?.method === "POST" && request.path === "/optimizations") this.add(value);
+      return super.has(value);
+    }
+  }(previous);
+  return () => { api.expired = previous; };
+}
+
 test("a slow sign-in renewal saves the new pair but cannot retry Start after the wait", async () => {
   const pair = await devicePair();
   const saved = { RIGHTNOW_CONFIG_DIR: join(dir, "config-late-start"), RIGHTNOW_KEYCHAIN: "off" };
   await store.write({ api: api.url, access_token: pair.access_token, refresh_token: pair.refresh_token,
     expires_utc: inAnHour(), workspace: { id: "ws_test01", name: "Test" } }, saved);
-  api.expired.add(pair.access_token);
+  const restore = expireOnOrder(pair.access_token);
   const s = mcpServer({ RIGHTNOW_API_URL: api.url, ...saved, RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" });
   try {
     const attempts = () => api.seen.filter(r => r.method === "POST" && r.path === "/optimizations").length;
     const before = attempts(), orders = api.orders.length;
     api.refreshDelayMs = 1250;
-    s.send(call(1, "rightnow_optimize", { model: "example/synthetic", gpu: "sample", count: 1, wait: true, timeout: 1 }));
+    const sent = api.seen.length;
+    s.send(call(1, "rightnow_optimize", { model: "example/synthetic", gpu: "sample", count: 1, wait: true, timeout: 1, ...selectors }));
     const result = (await s.reply(1, 10_000))?.msg.result.structuredContent;
+    expect(api.seen.slice(sent, sent + 2).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
     expect(attempts() - before).toBe(1);
     expect(api.orders).toHaveLength(orders);
     const after = await store.read(saved);
@@ -289,6 +309,7 @@ test("a slow sign-in renewal saves the new pair but cannot retry Start after the
     expect(result.human).toBeUndefined();
     expect(result.error.hint).not.toMatch(/login|run the same command again/i);
   } finally {
+    restore();
     api.refreshDelayMs = 0;
     expect(await s.close()).toBe(0);
   }
@@ -312,7 +333,7 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
     writeFileSync(log, [0, 1].map((i) => JSON.stringify({ time: `2026-12-13T00:00:0${i}Z`, prompt_tokens: 100 + i, completion_tokens: 40 })).join("\n") + "\n");
     const trace = join(dir, "cancel-trace.json");
     const s = mcpServer({ RIGHTNOW_API_URL: api.url, ...saved, RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" });
-    const order = { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1 };
+    const order = { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, ...selectors };
     try {
       s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
       expect(await s.reply(1, 15_000)).toBeTruthy();
@@ -362,9 +383,11 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
 
       // The refreshes the cancelled calls made were kept: the sign-in still orders, once.
       api.refreshDelayMs = 0;
+      const sent = api.seen.length;
       s.send(call(30, "rightnow_optimize", order));
       const ordered = await s.reply(30, 20_000);
       expect(ordered?.msg.result.isError).toBe(false);
+      expect(api.seen.slice(sent, sent + 2).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
       expect(api.orders).toHaveLength(1);
     } finally {
       api.refreshDelayMs = 0;
@@ -402,16 +425,23 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       expect(api.traces.has("run_late01")).toBe(false);
       expect(s.seen.some((x) => x.msg.id === 20)).toBe(false);
 
-      // An order that names two GPU candidates: its ask is the call's first request, so nothing is read before it.
-      await endedEarly();
+      // A two-GPU comparison: the workspace read succeeds, then the submission hears token_expired.
       api.orders.length = 0;
       const was = api.refreshes;
-      s.send(call(30, "rightnow_optimize", { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1" }));
-      expect(await until(() => (api.refreshes > was ? true : undefined), 10_000)).toBe(true);
-      s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 30 } });
-      await Bun.sleep(4500);
-      expect(api.orders).toEqual([]);
-      expect(s.seen.some((x) => x.msg.id === 30)).toBe(false);
+      const start = api.seen.length;
+      const restore = expireOnOrder((await store.read(saved))!.access_token);
+      try {
+        s.send(call(30, "rightnow_optimize", { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1", ...selectors }));
+        expect(await until(() => (api.refreshes > was ? true : undefined), 10_000)).toBe(true);
+        s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 30 } });
+        await Bun.sleep(4500);
+        const sent = api.seen.slice(start).filter(r => r.path === "/me" || r.path === "/optimizations");
+        expect(sent.map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
+        expect(api.orders).toEqual([]);
+        expect(s.seen.some((x) => x.msg.id === 30)).toBe(false);
+      } finally {
+        restore();
+      }
     } finally {
       api.refreshDelayMs = 0;
       expect(await s.close()).toBe(0);
@@ -450,11 +480,15 @@ describe("a call cancelled during a pause never sends its request again", () => 
   // RightNow answers a changing request 429 or 503 with Retry-After: the CLI pauses, then sends it again. A cancel that
   // lands during the pause must stop that resend, or an order is made for a host that got no answer.
   const busy = (status: number) => {
-    const seen = { post: 0, put: 0 };
+    const seen = { post: 0, put: 0, me: 0 };
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch(req) {
+        if (req.method === "GET" && new URL(req.url).pathname === "/me") {
+          seen.me += 1;
+          return Response.json({ workspace, scope: "optimizations:request" });
+        }
         if (req.method === "POST") seen.post += 1;
         if (req.method === "PUT") seen.put += 1;
         if (req.method === "GET") return Response.json({ error: "not_found", message: "Not found." }, { status: 404 });
@@ -470,8 +504,9 @@ describe("a call cancelled during a pause never sends its request again", () => 
       const stop = new AbortController();
       setTimeout(() => stop.abort(), 300);
       const env = { RIGHTNOW_API_URL: b.url, RIGHTNOW_TOKEN: TOKEN, RIGHTNOW_CONFIG_DIR: join(dir, "config-pause-order") };
-      const r = (await withEnv(env, () => callTool(find(["optimize"])!.cmd, { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1" }, { signal: stop.signal }))) as any;
+      const r = (await withEnv(env, () => callTool(find(["optimize"])!.cmd, { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1", ...selectors }, { signal: stop.signal }))) as any;
       await Bun.sleep(2500);
+      expect(b.seen.me).toBe(1);
       expect(b.seen.post).toBe(1);
       expect(r.structuredContent.error).toMatchObject(status === 429
         ? { code: "call_cancelled", exit: 130, retry_safe: false }
@@ -745,7 +780,7 @@ describe("a later sign-in call over MCP waits for the Allow (item 64)", () => {
 });
 
 describe("arguments speak in the tool's own words (item 67)", () => {
-  const tools = () => toolList() as { name: string; inputSchema: { properties: Record<string, { description: string }> } }[];
+  const tools = () => toolList() as { name: string; description: string; inputSchema: { properties: Record<string, { description: string }> } }[];
 
   test("a negative number or one with an exponent is refused by its argument's name, and a range by the tool's word", async () => {
     const run = find(["run"])!.cmd;
@@ -762,8 +797,9 @@ describe("arguments speak in the tool's own words (item 67)", () => {
     expect(tail.structuredContent.error.message).toBe("tail must be between 1 and 1000.");
   });
 
-  test("no argument of any tool names a shell flag, a shell command line or an exit code", () => {
+  test("tool summaries and arguments do not suggest shell flags, shell command lines or exit codes", () => {
     for (const t of tools()) {
+      expect(t.description, t.name).not.toMatch(/--[a-z]|\brightnow [a-z]|\bexit [0-9]/);
       for (const [name, p] of Object.entries(t.inputSchema.properties)) {
         const at = `${t.name}.${name}`;
         expect(p.description, at).not.toMatch(/(^|[\s(`{])--[a-z]/);
@@ -773,8 +809,14 @@ describe("arguments speak in the tool's own words (item 67)", () => {
       }
     }
     const by = Object.fromEntries(tools().map((t) => [t.name, t.inputSchema.properties]));
+    const deploy = tools().find(t => t.name === "rightnow_deploy")!;
+    expect(deploy.description).toContain('"no-send":true');
+    expect(deploy.description).toContain("never starts or stops a service");
+    for (const name of ["start", "stop", "yes", "port"]) expect(deploy.inputSchema.properties).not.toHaveProperty(name);
     expect(by.rightnow_run!["status-only"]!.description).toContain("data.review_required true. No outcome, wait, link, payment or kit action.");
-    expect(by.rightnow_update!["no-verify"]!.description).toContain("unless allow_unread_gpus true.");
+    const skip = by.rightnow_update!["no-verify"]!.description;
+    expect(skip).toContain("must already have passed its own verification on the same unchanged model folder");
+    expect(skip).toMatch(/gpu_unread,? unless (?:you use )?allow_unread_gpus true\./);
     expect(by.rightnow_withdraw!.id!.description).toBe("The run's id (rightnow_runs, data.items[].id).");
     const local = by.rightnow_deploy!["no-send"]!.description;
     expect(local).toContain("Keep new measurements and error reports here.");
@@ -787,7 +829,9 @@ describe("arguments speak in the tool's own words (item 67)", () => {
     expect(by.rightnow_optimize!.gpu!.description).toContain("as rightnow_catalog names it");
     expect(by.rightnow_kit_check!.dir!.description).toBe("The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).");
     // The shell keeps its own words.
-    expect(find(["update"])!.cmd.params.find((p) => p.name === "no-verify")!.description).toContain("unless --allow-unread-gpus.");
+    const shell = find(["update"])!.cmd.params.find((p) => p.name === "no-verify")!.description;
+    expect(shell).toMatch(/gpu_unread,? unless (?:you use )?--allow-unread-gpus\./);
+    expect(shell).not.toContain("allow_unread_gpus");
   });
 });
 
@@ -822,7 +866,7 @@ describe("a runs list stays small (item 70)", () => {
       api.runListMore.length = 0;
     }
     const tool = (toolList() as { name: string; inputSchema: { properties: Record<string, { type: string; enum?: string[] }> } }[]).find((t) => t.name === "rightnow_runs")!;
-    expect(tool.inputSchema.properties.limit!.type).toBe("number");
+    expect(tool.inputSchema.properties.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 100, default: 50 });
     expect(tool.inputSchema.properties.state!.enum).toContain("measuring");
   }, 60_000);
 });

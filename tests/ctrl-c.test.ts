@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
@@ -64,7 +64,9 @@ async function stopped(argv: string[], pressMs: number, base?: string) {
 }
 
 beforeAll(() => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const tmp = join(import.meta.dir, "../tmp");
+  mkdirSync(tmp, { recursive: true });
+  dir = mkdtempSync(join(tmp, "ctrl-c-"));
   api = fakeApi();
   api.tokens.add(TOKEN);
 });
@@ -146,30 +148,90 @@ describe("Ctrl-C on a follow or a wait", () => {
     }
   });
 
+  test("interrupting the workspace read sends no model and never offers a second submission", async () => {
+    const requests: string[] = [];
+    const slow = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch(req) {
+        requests.push(req.method + " " + new URL(req.url).pathname);
+        return new Promise<Response>(done => {
+          const timer = setTimeout(() => done(Response.json({ workspace: { id: "ws_test01", slug: "studio" } })), 8_000);
+          req.signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            done(new Response(null, { status: 499 }));
+          }, { once: true });
+        });
+      },
+    });
+    try {
+      for (const wait of [[], ["--wait"]]) {
+        requests.length = 0;
+        const r = await stopped(["optimize", "example/private-fixture", "--workspace", "studio",
+          "--gpu", "sample", "--count", "1", ...wait, "--json"], 300, "http://127.0.0.1:" + slow.port);
+        expect(r.code).toBe(130);
+        expect(r.ms).toBeLessThan(4_000);
+        expect(requests).toEqual(["GET /me"]);
+        const doc = JSON.parse(r.out);
+        expect(doc).toMatchObject({ ok: true, data: { asked: false, stopped: true } });
+        expect(doc.next).toBeUndefined();
+        expect(doc.human).toBeUndefined();
+        expect(doc.data.id).toBeUndefined();
+        expect(r.out + r.err).not.toContain("example/private-fixture");
+      }
+    } finally {
+      slow.stop(true);
+    }
+  }, 15_000);
+
   test("optimize --wait: the first press stops waiting for Start, never asks again, exit 130 with data.stopped", async () => {
+    const previous = api.meSlug;
+    api.meSlug = "studio";
     const WS = "5b0c1d2e-3f4a-4b5c-8d9e-0f1a2b3c4d5e";
     const START = `https://www.rightnowai.co/dashboard/${WS}/optimizations/new`;
     api.orderAnswer = { status: 409, body: { error: { code: "start_open", message: "start", data: { start_url: START } } } };
     api.checkAnswer = { status: 200, body: { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null, unquoted: null, gain_state: "measured", step: null, start_open: true, start_url: START, model_public: true } };
     try {
       const asked = api.orders.length;
-      const r = await stopped(["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1", "--wait", "--timeout", "120", "--json"], 600);
+      const before = api.seen.length;
+      const r = await stopped(["optimize", "Qwen/Qwen3-8B", "--workspace", "studio", "--gpu", "b200", "--count", "1", "--wait", "--timeout", "120", "--json"], 600);
       expect(r.code).toBe(130);
       expect(r.ms).toBeLessThan(10_000);
       const doc = JSON.parse(r.out.trim()) as { data: Record<string, unknown> };
       expect(doc.data).toMatchObject({ stopped: true, start_open: true, started: null });
       expect(doc.data.start_url).toBeUndefined();
       expect(doc).not.toHaveProperty("human");
-      // The unpinned fixed token names no API workspace, even though the separate console ID is known.
-      expect(doc).not.toHaveProperty("next");
+      // The confirmed API workspace scopes a separate lookup. It cannot identify the run.
+      expect(doc.data).toMatchObject({ start_unconfirmed: true, lookup_requires_permission: true });
+      expect(doc).toMatchObject({ next: [{ tool: "rightnow_runs", arguments: { workspace: "studio", "workspace-id": "ws_test01" } }] });
+      expect(JSON.stringify(doc)).not.toContain(WS);
+      expect(api.seen.slice(before).map(c => c.path)).toEqual(["/me", "/optimizations", "/me", "/check"]);
       expect(doc.data.id).toBeUndefined();
       // One ask went out, the one before the wait: the press asked nothing more.
       expect(api.orders.length - asked).toBe(1);
     } finally {
+      api.meSlug = previous;
       api.orderAnswer = null;
       api.checkAnswer = null;
     }
   }, 30_000);
+
+  test("Ctrl-C before displaying a checked Start page never suggests a second order or a lookup", () => {
+    const out: string[] = [];
+    const io: Io = { json: true, out: line => out.push(line), err: () => {} };
+    const sig = interrupts();
+    const handler = ctrlC(io, ["optimize"], new Map<string, unknown>([["start-only", true], ["start-sha256", "a".repeat(64)]]), sig.sig)!;
+    try {
+      sig.press();
+      expect(stoppedHere("optimize", null, io.order).text).toContain("No Start page was shown");
+      sig.press();
+      expect(out).toHaveLength(1);
+      expect(sig.exits).toEqual([130]);
+      const doc = JSON.parse(out[0]!);
+      expect(doc.data).toEqual({ stopped: true, asked: false });
+      expect(doc.next).toBeUndefined();
+      expect(doc.human).toBeUndefined();
+    } finally { handler.off(); }
+  });
 
   test("an order stopped before its handoff never claims a run", () => {
     const unsent = stoppedHere("optimize", new CliError("call_cancelled", "The call was cancelled before its request was sent. Nothing was sent.", "stopped"));
@@ -271,7 +333,7 @@ describe("Ctrl-C on a follow or a wait", () => {
   test.skipIf(process.platform === "win32")("a real SIGINT to the binary: the stop block on stdout and exit 130", async () => {
     const id = "run_ctrlc005";
     api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
-    const p = Bun.spawn(["bun", MAIN, "run", id, "--watch", "--human"], {
+    const p = Bun.spawn(["bun", "--no-env-file", MAIN, "run", id, "--watch", "--human"], {
       cwd: dir,
       env: { ...process.env, RIGHTNOW_API_URL: api.url, RIGHTNOW_TOKEN: TOKEN, RIGHTNOW_CONFIG_DIR: join(dir, "config-spawn"), RIGHTNOW_KEYCHAIN: "off" },
       stdin: "ignore",

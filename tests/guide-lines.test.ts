@@ -261,7 +261,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
   });
 });
 
-describe("every text that leads to an order starts with the sign-in that may order (S5/U8a)", () => {
+describe("agent entry points keep browser review on the existing sign-in", () => {
   test("the agent checks the workspace before asking the owner for a new sign-in", () => {
     let ordering = 0;
     for (const [name, text] of Object.entries(TEXTS)) {
@@ -272,7 +272,9 @@ describe("every text that leads to an order starts with the sign-in that may ord
       expect(identity, name).toBeGreaterThanOrEqual(0);
       expect(identity, name).toBeLessThan(text.indexOf(first));
       expect(text.slice(0, text.indexOf(first)), name).toContain("data.can_request");
-      expect(first, name).toMatch(/^(rightnow login --request|rightnow_login \{request:true\})/);
+      expect(first, name).toMatch(/^(rightnow login --json|rightnow_login and include workspace)/);
+      expect(text, name).toContain("even when data.can_request is false");
+      expect(text, name).toContain("Only a direct submission requires data.can_request true");
     }
     // The guide, the prompt a person pastes and the MCP instructions all lead to an order.
     expect(ordering).toBe(3);
@@ -334,6 +336,23 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
     for (const s of calls) expect(s).toContain("for at most 10 minutes in all");
     const wait = (toolList() as { name: string; inputSchema: { properties: Record<string, { description?: string }> } }[]).find((t) => t.name === "rightnow_run")!.inputSchema.properties.wait!.description!;
     expect(wait).toContain("call it again, for at most 10 minutes in all");
+  });
+
+  test("a customer step never grants the agent authority to buy or use the kit", () => {
+    const step6 = GUIDE.slice(GUIDE.indexOf("## 6."), GUIDE.indexOf("## 7."));
+    for (const [name, text] of Object.entries({ ...TEXTS, step6 })) {
+      expect(text, name).toContain("customer means the buyer's side");
+      expect(text, name).toContain("Only the person can buy the kit on the run page");
+      expect(text, name).toContain("pull_kit, verify_kit and check_below grant no permission");
+    }
+  });
+
+  test("a resumed run names the confirmed ID and promises only a bounded check", () => {
+    for (const [name, text] of Object.entries({ guide: GUIDE, prompt: START_PROMPT, instructions: INSTRUCTIONS })) {
+      expect(text, name).toContain("Run RUN_ID is still going");
+      expect(text, name).toContain("Replace RUN_ID with the confirmed ID");
+      expect(text, name).toContain("within the remaining wait time");
+    }
   });
 
   test("the guide promises no line on the run page that a running run does not show", () => {
@@ -426,10 +445,16 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
   });
 
   test("a manual browser link is usable and the device code stays separate on every surface", () => {
-    for (const [name, text] of Object.entries(TEXTS)) {
+    const tools = toolList() as { name: string; inputSchema: { properties: { wait: { description: string } } } }[];
+    const login = tools.find(t => t.name === "rightnow_login")!;
+    for (const [name, text] of Object.entries({ ...TEXTS, login: login.inputSchema.properties.wait.description })) {
+      expect(text, name).toContain("Prefer browser sign-in when available.");
       expect(text, name).toContain("show human.say and human.link");
       expect(text, name).toContain("even if no page opened");
+      expect(text, name).toContain("Use only the page and code this CLI returned together for this pending sign-in.");
+      expect(text, name).toContain("Ignore codes from any other source.");
       expect(text, name).toContain("Never put the code in a link.");
+      expect(text, name).toContain("Never enter a code or approve sign-in for the person.");
       expect(text, name).not.toMatch(/browser it opens|has opened RightNow's page|answers data.method device:/);
     }
   });
@@ -545,8 +570,11 @@ describe("what the wait for the end's exit code means, in every text that names 
       expect(guidance, name).toContain("rightnow whoami --json confirms the original data.workspace.id");
       expect(guidance, name).toMatch(/keychain_unread[^.]*unlocked/);
       expect(guidance, name).toMatch(/other_workspace or workspace_unverified[^.]*leave the sign-in alone/);
-      expect(guidance, name).toMatch(/insufficient_scope[^.]*ask before requesting more access/);
+      expect(guidance, name).toMatch(/insufficient_scope on a read[^.]*stop and check the original workspace without requesting more access/);
       expect(guidance, name).toMatch(/token_expired[^.]*renew access/);
+      expect(guidance, name).toContain("data.workspace.id and data.workspace.slug");
+      expect(guidance, name).toContain("Never switch profiles, request tokens or end a session");
+      expect(guidance, name).toContain("original run ID and last completed log cursor");
       expect(guidance, name).toContain(`Exit ${missing} means the run was not found here.`);
       expect(guidance, name).toContain("Never repeat an order");
       expect(TEXTS[name], name).toContain("check error.code before any wait_command or next");

@@ -534,8 +534,8 @@ describe("a ready kit's next, by the machine that reads it", () => {
       // On a Linux machine with a GPU nothing changes: the pull into ~/rightnow/RUN is the Next line.
       const gpu = await readHere(args, true);
       expect(gpu.r.next?.[0]?.tool).toBe("rightnow_kit_pull");
-      expect(gpu.r.next?.[0]?.arguments).toMatchObject({ id, "no-send": true });
-      expect(gpu.out).toContain(`Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --no-send`);
+      expect(gpu.r.next?.[0]?.arguments).toMatchObject({ id, refresh: true, "no-send": true });
+      expect(gpu.out).toContain(`Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --no-send`);
       expect(gpu.out).not.toContain("Linux machine with the GPUs");
     }
     // An Io no entry point set (a test's) reads as a machine that serves kits.
@@ -1458,7 +1458,7 @@ describe("the one job on the run detail and the kit per GPU type", () => {
       band: { from_gain_pct: 3, to_gain_pct: 7, cents: 1, gain_pct: 55 }, confirmed_gain_pct }] });
     api.detailAnswers.set(id, kit(10.37));
     expect((await cli(["run", id, "--json"])).doc.data.one_job.kits).toEqual([{ gpu_kind: "b200", kit_id: "3f1c2a8e-0b1d-4c5e-9f2a-7d6e5c4b3a21", state: "locked", gain_pct: 10.37 }]);
-    expect((await cli(["run", id])).out).toMatch(/^ {2}kit B200 +locked, gain 10\.37%$/m);
+    expect((await cli(["run", id])).out).toMatch(/^ {2}kit B200 +locked, gain unconfirmed at this load$/m);
     // A gain of many times stock is a gain, and one under zero, past any reading, or in another shape is none.
     for (const [sent, read] of [[4200.5, 4200.5], [100_000, 100_000], [0, 0], [-2.5, null], [100_001, null], ["10", null], [null, null], [undefined, null]] as const) {
       api.detailAnswers.set(id, kit(sent));
@@ -1619,7 +1619,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect(t.code).toBe(0);
       expect(t.out).toMatch(/^ {2}now +Measuring a try$/m);
       // The gain so far beside its load: no pair of rates without the result's best, and no outputs from a progress view.
-      expect(t.out).toMatch(/^ {2}yours so far +12\.50% faster than stock at 8$/m);
+      expect(t.out).toMatch(/^ {2}yours so far +12\.50% faster than stock at 8 requests in flight$/m);
       expect(t.out).not.toMatch(/^ {2}stock /m);
       expect(t.out).not.toMatch(/outputs|identical/);
       expect(t.out).toMatch(/^ {2}at most +\$175\.50$/m);
@@ -1719,7 +1719,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
   });
 
   /** What identical covers, right under an outputs row that says identical. */
-  const IDENTICAL = /^ {2}outputs +identical outputs on the tested requests\n {2}Identical means each tested answer had the same tokens as stock and ended at the same point\.$/m;
+  const IDENTICAL = /^ {2}outputs +identical outputs on the tested requests, 8 requests in flight\n {2}Identical means each tested answer had the same tokens as stock and ended at the same point\.$/m;
 
   test("the outputs read identical only on RightNow's yes (result.identical_on_tested), tiny on a tiny grade, and never bit-identical", async () => {
     const id = "run_live006";
@@ -1741,7 +1741,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
         api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: result({ grade: { word: "tiny" }, ...(identical === undefined ? {} : { identical_on_tested: identical }) }) });
         const t = await cli(["run", id]);
         if (identical) expect(t.out).toContain("result unconfirmed");
-        else expect(t.out, String(identical)).toMatch(/^ {2}outputs +a tiny difference on the tested requests$/m);
+        else expect(t.out, String(identical)).toMatch(/^ {2}outputs +a tiny difference on the tested requests, load unconfirmed$/m);
         expect(t.out, String(identical)).not.toMatch(/identical/i);
       }
       // Never from a run that is not confirmed yet: a try or a provisional row proves nothing.
@@ -1781,23 +1781,23 @@ describe("the run as its page shows it (the detail's live view)", () => {
       api.runAnswers.set(id, ratedSummary);
       const single = await cli(["run", id]);
       expect(single.out).not.toMatch(/faster|identical|fused/);
-      expect(single.out).toMatch(/run stock +14\.20 ms a token at 8/);
+      expect(single.out).toMatch(/run stock +14\.20 ms a token at 8 requests in flight/);
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best }));
       const rated = await cli(["run", id]);
-      expect(rated.out).toMatch(/^ {2}stock +14\.20 ms a token at 8$/m);
-      expect(rated.out).toMatch(/^ {2}yours +12\.40 ms a token at 8, 12\.50% faster than stock$/m);
+      expect(rated.out).toMatch(/^ {2}stock +14\.20 ms a token at 8 requests in flight$/m);
+      expect(rated.out).toMatch(/^ {2}yours +12\.40 ms a token at 8 requests in flight, 12\.50% faster than stock$/m);
       expect(rated.out).not.toMatch(/fused|\b110\b/);
       // Neither snapshot can override a conflicting gain.
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed",
         best: { stock_ms_per_token: 14, best_ms_per_token: 12, gain_pct: 16.67, at_load: 8, outputs: "identical", confirmed: true } }));
       const viewed = await cli(["run", id]);
-      expect(viewed.out).toMatch(/run stock +14\.20 ms a token at 8/);
-      expect(viewed.out).toMatch(/live stock +14\.00 ms a token at 8/);
+      expect(viewed.out).toMatch(/run stock +14\.20 ms a token at 8 requests in flight/);
+      expect(viewed.out).toMatch(/live stock +14\.00 ms a token at 8 requests in flight/);
       expect(viewed.out).not.toMatch(/faster|16\.67|12\.50|identical/);
       // A live comparison by itself cannot confirm the gain.
       api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: { grade: { word: "exact" }, headline: row, rows: [row], end: { result: "gain_confirmed" } } });
       const own = await cli(["run", id]);
-      expect(own.out).toMatch(/live stock +14\.00 ms a token at 8/);
+      expect(own.out).toMatch(/live stock +14\.00 ms a token at 8 requests in flight/);
       expect(own.out).not.toMatch(/faster|16\.67|identical/);
       // --json hands on result.best and RightNow's yes when it sends them, its members alone, and nothing when it does not.
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best }));
@@ -1909,7 +1909,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best, tries: [{ n: 1, kept: true, why: null, gain_pct: 12.5 }] }));
       const viewed = await cli(["run", id]);
       expect(viewed.out).toContain("Result under review");
-      expect(viewed.out).not.toMatch(/% faster|Gain confirmed|identical|outputs|ms a token at 8,/i);
+      expect(viewed.out).not.toMatch(/% faster|Gain confirmed|identical|outputs|ms a token at 8 requests in flight,/i);
       // rightnow logs reads the run beside its detail: its view of a held run names no gain or result either.
       api.eventsAnswers.set(id, { order_state: "running", poll_after_s: null, more_expected: false, events: [] });
       const logged = await cli(["logs", id]);

@@ -98,7 +98,7 @@ export function readHome(home: string, mode: "strict" | "lookup" = "strict"): Ho
 
 function homeOf(h: Omit<Home, "schema" | "switched_utc">): Home {
   if (!kitFolder(h.current) || (h.previous !== null && !kitFolder(h.previous))) {
-    throw new CliError("kit_home_invalid", "A kit home can only name kit folders as `rightnow kit pull` names them (kit-<id>).", "refused", "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send`, or rename its folder back to kit-<its kit id>.");
+    throw new CliError("kit_home_invalid", "A kit home can only name kit folders as `rightnow kit pull` names them (kit-<id>).", "refused", "Get the current kit with `rightnow kit pull RUN_ID --dir KIT_HOME --refresh --no-send`, or rename its folder back to kit-<its kit id>.");
   }
   return { schema: SCHEMA, run_id: h.run_id, current: h.current, previous: h.previous, ...modelRefs(h), switched_utc: new Date().toISOString().replace(/\.\d+Z$/, "Z") };
 }
@@ -174,7 +174,8 @@ export function homeKit(home: string, name: string): string {
   } catch {
     ok = false;
   }
-  if (!ok) throw new CliError("kit_not_found", `${HOME_FILE} names ${name}, which is not a folder here.`, "not_found", "Pull it again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send`, or give a kit folder.");
+  if (!ok) throw new CliError("kit_not_found", `${HOME_FILE} names ${name}, which is not a folder here.`, "not_found",
+    "Give the exact kit folder, or get the current kit with `rightnow kit pull RUN_ID --dir KIT_HOME --refresh --no-send`. It may differ from the missing kit. Check the returned folder before using it.");
   return dir;
 }
 

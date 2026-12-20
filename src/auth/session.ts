@@ -3,10 +3,11 @@ import { apiBase, call, type Answer, type Call } from "../api/client.ts";
 import { END_SESSION_URL, ERRORS, SIGN_IN_HINT } from "../core/codes.ts";
 import { CliError, isWorkspaceMismatch, writeLast } from "../core/errors.ts";
 import { checkReadWorkspace } from "../core/read-workspace.ts";
-import { signIn, signInStep } from "../core/human.ts";
+import { accessRecoveryWords, signIn, signInStep } from "../core/human.ts";
 import { humanLoginLine, nextLine, type Next } from "../core/output.ts";
 import { marks } from "../core/style.ts";
 import { configDir, keychainUnread, osVault, SAVE_HELD_MS, store, type Credentials, type Vault } from "./store.ts";
+import { forgetRunReferences } from "../profiles/run-record.ts";
 
 /**
  * A signed-in session: the saved tokens, bound to the API address they came from. A token is sent only to that
@@ -330,6 +331,7 @@ export async function signOut(env: Env, vault: Vault | null = osVault(env)): Pro
     const unproved = await store.readLegacy(env, vault).catch(() => null);
     if (unproved !== null) {
       await store.clearLegacy(unproved, env, vault);
+      forgetRunReferences(unproved.api, env);
       return false;
     }
     // One read decides: a keychain that refuses this read is never read again and then cleared as if it were none.
@@ -341,10 +343,12 @@ export async function signOut(env: Env, vault: Vault | null = osVault(env)): Pro
       const orphan = read.miss === "unreadable" ? await store.orphan(env, vault).catch(() => null) : null;
       const requested = orphan !== null && (await endOnServer(env, orphan));
       await clearAfter(env, vault, requested);
+      forgetRunReferences(orphan?.api, env);
       return requested ? true : read.miss === "unreadable" ? "unreadable" : null;
     }
     const requested = await endOnServer(env, read.creds);
     await clearAfter(env, vault, requested);
+    forgetRunReferences(read.creds.api, env);
     return requested;
   } finally {
     release();
@@ -442,9 +446,8 @@ export function refusedPair(why: Refusal): CliError {
   const reason = why === "other_workspace"
     ? "That sign-in was for another workspace."
     : "RightNow could not confirm the workspace for that sign-in.";
-  return Object.assign(new CliError(why, reason + " The new sign-in was not saved.", "auth",
-    ERRORS[why].next + " Ask before starting a new sign-in."),
-    { person: "Check the original workspace before you continue." });
+  return Object.assign(new CliError(why, reason + " The new sign-in was not saved.", "auth", ERRORS[why].next),
+    { person: accessRecoveryWords(why) });
 }
 
 /**
@@ -481,6 +484,12 @@ export async function saveIssued(base: string, creds: Credentials, env: Env, han
     const now = await store.read(env, vault).catch(() => null);
     if (before !== null && now?.refresh_token !== before.refresh_token) await revokeReplaced(base, before, creds);
     throw e;
+  }
+  // Only a committed replacement clears names. A refresh of this sign-in
+  // keeps them. A local cleanup error must never revoke a saved sign-in or
+  // skip settling the pending login. Unsafe indexes still refuse every read.
+  if (handle !== undefined || (before && (before.api !== base || before.workspace.id !== creds.workspace.id))) {
+    try { forgetRunReferences(before?.api ?? base, env); } catch {}
   }
 }
 
@@ -546,6 +555,7 @@ export async function saveIfOurs(base: string, creds: Credentials, env: Env, han
 
 /** A refused RIGHTNOW_TOKEN: a sign-in here would not replace it, so the hint never sends the agent to `rightnow login`. */
 function fixedRefused(code: "signed_out" | "token_expired" | "forbidden"): CliError {
+  if (code === "token_expired") return new CliError(code, "RIGHTNOW_TOKEN expired.", "auth", ERRORS.token_expired.next);
   return new CliError(code, "RIGHTNOW_TOKEN was refused: it expired, was revoked, or is not this workspace's.", "auth", "Unset RIGHTNOW_TOKEN (or set a current one). `rightnow login` does not replace it.");
 }
 
@@ -970,7 +980,7 @@ export async function authed<T>(s: Session, c: Omit<Call, "token">, go?: () => v
     go?.();
     // Check the very sign-in used for this read, including on the second attempt.
     // The lookup carries no run ID or cursor. Do not re-enter authed from /me.
-    if (c.method === "GET" && (c.path === "/optimizations" || A_RUN.test(c.path))) {
+    if (c.method === "GET" && (c.path === "/optimizations" || c.path.startsWith("/optimizations?") || A_RUN.test(c.path))) {
       for (;;) {
         const identity = s.creds;
         const checked = checkReadWorkspace(identity, async () => {
@@ -1015,7 +1025,7 @@ export async function authed<T>(s: Session, c: Omit<Call, "token">, go?: () => v
         "Nothing was downloaded. Ask an owner of this workspace to check kit access.", { data: e.data });
     }
     // The wait a person is told of reads the run, and a key may not: no next step names it.
-    if (key && e.code === "kit_not_ready") {
+    if (key && e.code === "kit_not_ready" && e.data?.kit_lock !== "sale_not_open") {
       throw new CliError(e.code, e.message, e.exit, "Nothing was downloaded. Run the same kit pull again in a few minutes. An owner of the workspace can see on the run's page whether it has ended.", e.data ? { data: e.data } : {});
     }
     // The end of a run with no kit is read on its page: the run read itself is closed to a key.

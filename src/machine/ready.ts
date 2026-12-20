@@ -5,7 +5,7 @@ import { marks, rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
-import type { Check, Report } from "./doctor.ts";
+import { DISK_GUIDE, DISK_RULE_GB, type Check, type Report } from "./doctor.ts";
 
 /**
  * `rightnow doctor --for <org/name>`: is this machine ready to run a kit of that model, read here alone. No network:
@@ -15,15 +15,14 @@ import type { Check, Report } from "./doctor.ts";
 
 type Env = Record<string, string | undefined>;
 
-/** The disk rule: at least this much free on the disk of the Hugging Face cache and on the home folder's disk. */
-export const DISK_RULE_GB = 50;
-export const DISK_RULE = `At least ${DISK_RULE_GB} GB free on the disk of the Hugging Face cache and on the disk of the home folder.`;
+export { DISK_RULE_GB };
+export const DISK_RULE = `This check covers the home disk and the Hugging Face cache. ${DISK_GUIDE}`;
 
 export const VERDICTS = ["ready", "fix_first"] as const;
 export type ReadyVerdict = (typeof VERDICTS)[number];
 
 /** What to fix first, in the order it is fixed: each one only once the ones before it hold. */
-export const FIXES = ["not_linux", "no_gpu", "weights_missing", "weights_incomplete", "no_engine", "disk_low", "no_free_gpu"] as const;
+export const FIXES = ["not_linux", "no_gpu", "weights_missing", "weights_incomplete", "no_python", "no_engine", "disk_low", "no_free_gpu"] as const;
 export type Fix = (typeof FIXES)[number];
 
 export interface ReadyFor {
@@ -58,21 +57,25 @@ export interface ReadyDeps {
 }
 
 const gb = (bytes: number | null) => (bytes === null ? null : Math.round((bytes / 1024 ** 3) * 10) / 10);
+// Never round a disk just below the guide up to a pass. Weight sizes use normal rounding.
+const freeGb = (bytes: number | null) => bytes === null ? null : Math.floor(bytes / 1024 ** 3 * 10) / 10;
 
 function sayFor(fix: Fix, id: string): string {
   switch (fix) {
     case "not_linux":
       return "Run this on the Linux machine with the GPUs. A kit runs only there.";
     case "no_gpu":
-      return "No NVIDIA or AMD GPU was read here. Check that nvidia-smi or rocm-smi runs on this machine.";
+      return "No NVIDIA or AMD GPU was read here. Check that nvidia-smi, amd-smi or rocm-smi runs on this machine.";
     case "weights_missing":
       return `The weights of ${id} are not in the Hugging Face cache on this machine. Download them here first, for example with: hf download ${id}`;
     case "weights_incomplete":
       return `The weights of ${id} in the Hugging Face cache are not complete. Run the same download again to finish them.`;
+    case "no_python":
+      return "Kit warm and verify need Python 3. Check that python3 --version runs in the kit environment.";
     case "no_engine":
       return "No vllm or sglang runs from PATH here. Install the engine and version the run's order names.";
     case "disk_low":
-      return `Free some disk room first. ${DISK_RULE}`;
+      return DISK_RULE;
     case "no_free_gpu":
       return "Every GPU here is in use. Free the GPUs a kit step needs, then run this again.";
   }
@@ -84,15 +87,16 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   const statfs = d.statfs ?? ((p: string) => statfsSync(p));
   const w = hfLocal(id, env);
   const cacheFolder = hfRoots(env).find((x) => x.from === w.from)?.path ?? hfRoots(env)[0]!.path;
-  const cacheFree = gb(freeBytes(cacheFolder, statfs));
-  const homeFree = gb(freeBytes(d.home ?? homedir(), statfs));
-  const read = [cacheFree, homeFree].filter((x): x is number => x !== null);
-  const diskOk = read.length === 0 ? null : read.every((x) => x >= DISK_RULE_GB);
+  const cacheFree = freeGb(freeBytes(cacheFolder, statfs));
+  const homeFree = freeGb(freeBytes(d.home ?? homedir(), statfs));
+  const low = [cacheFree, homeFree].some(x => x !== null && x < DISK_RULE_GB);
+  const diskOk = low ? false : cacheFree === null || homeFree === null ? null : true;
   const fixes: Fix[] = [];
   if (r.os !== "linux") fixes.push("not_linux");
   if (!r.gpu) fixes.push("no_gpu");
   if (!w.found || (!w.config && w.safetensors === 0)) fixes.push("weights_missing");
   else if (!w.config || w.safetensors === 0 || w.missing_shards > 0 || w.dangling > 0 || w.incomplete) fixes.push("weights_incomplete");
+  if (r.os === "linux" && !r.checks.some(c => c.id === "python3" && c.state === "true")) fixes.push("no_python");
   if (!r.engine) fixes.push("no_engine");
   if (diskOk === false) fixes.push("disk_low");
   if (r.gpu && Array.isArray(r.free_gpus) && r.free_gpus.length === 0) fixes.push("no_free_gpu");
@@ -131,15 +135,17 @@ function fixWords(fix: Fix, id: string): { why: string; next: string } {
     case "not_linux":
       return { why: "a kit runs on Linux only", next: `run rightnow doctor --for ${id} on the Linux machine with the GPUs` };
     case "no_gpu":
-      return { why: "no NVIDIA or AMD GPU was read", next: "check that nvidia-smi or rocm-smi runs on this machine" };
+      return { why: "no NVIDIA or AMD GPU was read", next: "check that nvidia-smi, amd-smi or rocm-smi runs on this machine" };
     case "weights_missing":
       return { why: "its weights are not on this machine", next: `hf download ${id}` };
     case "weights_incomplete":
       return { why: "its weights here are not complete", next: `hf download ${id}` };
+    case "no_python":
+      return { why: "Python 3 could not be confirmed", next: "check that python3 --version runs in the kit environment" };
     case "no_engine":
       return { why: "no vllm or sglang runs from PATH", next: "install the engine and version the run's order names" };
     case "disk_low":
-      return { why: `less than ${DISK_RULE_GB} GB free`, next: "free some disk room, then run this again" };
+      return { why: `less than ${DISK_RULE_GB} GB free`, next: "check free space on the drives for your kit and model" };
     case "no_free_gpu":
       return { why: "every GPU here is in use", next: "free the GPUs a kit step needs, then run this again" };
   }
@@ -164,8 +170,8 @@ export function readyText(f: ReadyFor): string {
     cache === null && home === null
       ? "not read"
       : cache !== null && home !== null && gbText(cache) === gbText(home)
-        ? `${gbText(cache)} GB free for the cache and the home folder (${DISK_RULE_GB} GB needed)`
-        : `cache ${cache === null ? "not read" : `${gbText(cache)} GB free`}, home folder ${home === null ? "not read" : `${gbText(home)} GB free`} (${DISK_RULE_GB} GB needed)`;
+        ? `${gbText(cache)} GB free for the cache and the home folder (${DISK_RULE_GB} GB guide)`
+        : `cache ${cache === null ? "not read" : `${gbText(cache)} GB free`}, home folder ${home === null ? "not read" : `${gbText(home)} GB free`} (${DISK_RULE_GB} GB guide)`;
   const fix = f.fix_first === null ? null : fixWords(f.fix_first, f.model);
   return [
     fix === null ? `${m.done} Ready for ${f.model}` : `${m.wait} Not ready for ${f.model}: ${fix.why}.`,
@@ -203,10 +209,12 @@ function checkNote(c: Check, r: Report): string {
     case "engine":
       if (c.state !== "true") return "no vllm or sglang on PATH";
       return c.why.startsWith("Read from the python3") ? "from python3, its command is not on PATH" : "";
+    case "python3":
+      return c.state === "true" ? "" : c.state === "false" ? "kit warm and verify need Python 3 on PATH" : "check python3 --version";
     case "systemd":
       return c.state === "true" ? "" : "not needed";
     case "disk":
-      return c.state === "false" ? `a kit needs ${DISK_RULE_GB} GB` : c.state === "unknown" ? "not read" : "";
+      return c.state === "unknown" ? "home disk not read" : "home disk only";
     case "user":
       return c.value === "root" ? "the kit runs as root too" : "";
     case "agent_skill":
@@ -238,7 +246,7 @@ function checkValue(c: Check, r: Report, room: number): string {
     const count = `${r.gpu.count}x `;
     return count.length + r.gpu.name.length <= room ? `${count}${r.gpu.name}` : `${count}${r.gpu.name.slice(0, Math.max(1, room - count.length - 3))}...`;
   }
-  // The value is whole GB, rounded: a disk that failed the rule with 49.6 GB reads "under 50 GB free", never "50 GB free".
+  // A rounded 50 alone cannot distinguish 49.6 from 50.
   if (c.id === "disk" && typeof c.value === "number") return c.state === "false" && c.value >= DISK_RULE_GB ? `under ${DISK_RULE_GB} GB free` : `${fmt(c.value)} GB free`;
   if (c.id === "systemd") return c.state === "true" ? "running" : "-";
   if (c.id === "os" && typeof c.value === "string") return OS_NAMES.get(c.value) ?? c.value;
@@ -273,5 +281,6 @@ export function doctorText(r: Report): string {
     else pairs.push([keys[i]!, value], ["", note]);
   });
   const count = (g: Check["result"]) => r.checks.filter((c) => c.result === g).length;
-  return ["This machine  (read here, nothing sent)", ...rows(pairs), `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
+  const guide = r.checks.some(c => c.id === "disk") ? [DISK_GUIDE] : [];
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...guide, `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

@@ -12,6 +12,7 @@ import { checkedRunModelHash, checkedRunPageHash, checkedWorkspaceId, humanReadL
  * agent can parse it; without it, a short human text. Progress goes to stderr only: a person's lines in a terminal,
  * and under --json zero or more JSON lines {event, ...} (event() below).
  */
+export const RESULT_SCHEMA = "rightnow-cli-result.v1";
 
 /** One step an agent can take next: the exact command line, and the same step as the MCP tool call (null when the step has no tool form, as a --watch does not: watch is not an MCP flag). */
 export interface Next {
@@ -156,8 +157,8 @@ export interface Result {
   /** Lines a person reads after the human block, in a terminal only: never in --json or over MCP. */
   tail?: string[];
   /**
-   * The exit code of a result that is no failure and not done either (`run --wait --until done`, whose data.outcome
-   * names why). Absent: 0. The JSON document is the same, and ok stays true.
+   * A successful read may still need the caller to stop. The CLI and MCP report
+   * the same numeric exit (default 0) while ok stays true.
    */
   exit?: ExitName;
 }
@@ -176,7 +177,7 @@ export interface Io {
   /** Stops a long step from outside (an MCP cancel): it ends as if the person pressed Ctrl-C. */
   signal?: AbortSignal;
   /** Local interruption state, never an argument. An ID is recorded only from an acknowledged submission. */
-  order?: "preparing" | "submitting" | "rate_limited" | "checking" | { id: string; state?: string; scope?: RunScope };
+  order?: "preparing" | "submitting" | "rate_limited" | "registering" | "checking" | { id: string; state?: string; scope?: RunScope };
   /** Takes the progress events instead of stderr (the MCP server turns them into progress notifications). */
   onEvent?: (e: AgentEvent) => void;
   /** The most seconds one call may wait for something to move. Set by the MCP server in code, never by an argument. */
@@ -241,19 +242,22 @@ function nextMember(steps: Next[] | undefined): { next?: Next[] } {
   return ready.length ? { next: ready } : {};
 }
 
+const resultExit = (r: Result) => EXIT[r.exit ?? "ok"];
+
 /** A result as one JSON document: what --json prints, and what an MCP tool call returns. */
 export function resultBody(r: Result): Record<string, unknown> {
   const untrusted = untrustedPaths({ data: r.data });
-  return { ok: true, command: r.command, data: r.data, ...(untrusted.length ? { untrusted } : {}), ...(r.human ? { human: r.human } : {}), ...nextMember(r.next) };
+  return { ok: true, command: r.command, schema: RESULT_SCHEMA, exit: resultExit(r), data: r.data,
+    ...(untrusted.length ? { untrusted } : {}), ...(r.human ? { human: r.human } : {}), ...nextMember(r.next) };
 }
 
-/** A failure as one JSON document: what --json prints, and what an MCP tool call returns. */
 /**
  * A network stop whose step is the person's: a proxy or a firewall refused it, or this machine could not check the
  * certificate. The same command again meets the same wall, so it is never retry safe, whatever its code says.
  */
 const personsWall = (e: CliError): boolean => e.exit === "network" && (e.data?.cause === "proxy" || e.data?.cause === "tls");
 
+/** A failure as one JSON document: what --json prints, and what an MCP tool call returns. */
 export function errorBody(command: string, e: CliError, options?: { retry?: false }): Record<string, unknown> {
   // After a confirmed submission only the scoped run read can be repeated.
   const recorded = command === "optimize" && typeof e.data?.order_id === "string";
@@ -267,7 +271,8 @@ export function errorBody(command: string, e: CliError, options?: { retry?: fals
     retrySafe(e.code) && !recorded && !personsWall(e) && !uncertain && !report;
   const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: safe, ...(e.data ? { data: e.data } : {}) };
   const untrusted = untrustedPaths({ error: { data: e.data } });
-  return { ok: false, command, error, ...(untrusted.length ? { untrusted } : {}), ...(e.human ? { human: e.human } : {}), ...nextMember(e.next) };
+  return { ok: false, command, schema: RESULT_SCHEMA, exit: error.exit, error,
+    ...(untrusted.length ? { untrusted } : {}), ...(e.human ? { human: e.human } : {}), ...nextMember(e.next) };
 }
 
 export function emit(io: Io, r: Result): number {
@@ -283,7 +288,7 @@ export function emit(io: Io, r: Result): number {
     const help = r.command === "help" || (r.command === "mcp" && text.startsWith("Usage:"));
     io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(text, colourOn(tty)));
   }
-  return EXIT[r.exit ?? "ok"];
+  return resultExit(r);
 }
 
 /** Words only an agent reads: a hint that still holds one after personHint's rewording speaks to an agent. */

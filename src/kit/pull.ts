@@ -2,7 +2,7 @@ import { createHash, type Hash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { open as openAsync } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { causeOf, isLoopback, USER_AGENT } from "../api/client.ts";
+import { answeredNo, causeOf, isLoopback, USER_AGENT } from "../api/client.ts";
 import { sleep } from "../core/clock.ts";
 import { CliError, forRun, localWriteReason, usage, writeLast } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
@@ -173,6 +173,8 @@ export interface Pulled {
   files: number;
   bytes: number;
   already: boolean;
+  /** True only when this command used a checked local copy without consulting RightNow. */
+  local_only?: true;
   /** A kit folder found changed since it was pulled is moved here, and the kit is downloaded again in its place. */
   moved_aside: string | null;
   order: Manifest["order"];
@@ -999,15 +1001,86 @@ const MANIFEST_MAX = 64 * 1024 * 1024;
 export const kitAnswerMax = (chars: number): number => 6 * chars + (1 << 20);
 const KIT_ANSWER_MAX = kitAnswerMax(MANIFEST_MAX);
 
+const notFolder = () => usage("--dir names a file, not a folder.", "Give --dir the path of a folder, or of a new folder to make. No part of it may be a file.");
+
+function preparePullFolder(dir: string, shared: boolean | undefined, owner: Owner): void {
+  let made: string | undefined;
+  try {
+    made = mkdirSync(dir, { recursive: true, mode: kitModes(shared).folder });
+  } catch (e) {
+    const code = (e as { code?: string }).code;
+    if (code === "EEXIST" || code === "ENOTDIR") throw notFolder();
+    throw e;
+  }
+  if (made !== undefined && !shared) ownFolder(made);
+  if (!foldersAboveSafe(realpathSync(dir), owner)) throw pullFolderUnsafe();
+}
+
+/** For an ordinary kit pull only. Explicit workspace, profile, update, deploy,
+ * server-key and refresh requests must obtain their own server answer. */
+export async function reuseOrPull(
+  o: Pick<PullOptions, "dir" | "id" | "shared" | "keys" | "gpu" | "signal">,
+  request: () => Promise<Pulled>,
+): Promise<Pulled> {
+  if (!ID.test(o.id)) throw usage("That is not a run id.");
+  if (o.signal?.aborted) throw pullStopped();
+  const dir = resolve(pathArg(o.dir));
+  // For a new directory which may exceed the Windows limit, only the signed
+  // answer can give the exact kit ID length. Keep the no-write check below.
+  if (process.platform === "win32" && !o.shared && !existsSync(dir) &&
+      partFolder(dir, "x".repeat(64)).length > WINDOWS_PATH_MAX) return request();
+  preparePullFolder(dir, o.shared, SELF);
+  const { localKitForRun, withRunPullLock } = await import("./local.ts");
+  const checked = async (): Promise<Pulled | null> => {
+    if (o.signal?.aborted) throw pullStopped();
+    const kit = await localKitForRun(dir, o.id, o.keys, o.signal);
+    if (o.signal?.aborted) throw pullStopped();
+    if (!kit) return null;
+    const m = kit.manifest;
+    if (o.gpu !== undefined && !gpuNamed(m.order.gpu_name, o.gpu)) {
+      throw new CliError("kit_not_offered", "The checked local kit is for a different GPU type.", "refused",
+        `Nothing was downloaded. The kit in this folder needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review --gpu and --dir, or add --refresh to ask RightNow for this run's current kit.`,
+        { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });
+    }
+    return { kit_dir: kit.dir, kit_id: m.kit_id, run_id: m.run_id, order: m.order, files: kit.files,
+      bytes: kit.bytes, already: true, moved_aside: null, local_only: true };
+  };
+  let entered = false;
+  try {
+    return await withRunPullLock(dir, o.id, async () => {
+      entered = true;
+      return (await checked()) ?? request();
+    }, o.signal);
+  } catch (e) {
+    // A mounted kit can be readable but its parent cannot take a lock.
+    // Only a fully checked local answer is possible there. Never retry a request.
+    if (!entered && ["EROFS", "EACCES", "EPERM"].includes((e as NodeJS.ErrnoException).code ?? "")) {
+      const copy = await checked();
+      if (copy) return copy;
+    }
+    throw e;
+  }
+}
+
 async function pullChecked(o: PullOptions): Promise<Pulled> {
   const answerMs = o.answerMs ?? 30_000;
   if (o.signal?.aborted) throw pullStopped();
+  const path = `/optimizations/${o.id}/kit`;
   const r = await authed<Partial<KitAnswer>>(o.session, {
-    method: "GET", path: `/optimizations/${o.id}/kit`, signal: o.signal, timeoutMs: answerMs,
+    method: "GET", path, signal: o.signal, timeoutMs: answerMs,
     large: { idleMs: answerMs, maxBytes: KIT_ANSWER_MAX },
   }).catch((e: unknown) => {
     // A read cancelled in flight returns a network error with no transport cause.
     if (o.signal?.aborted && e instanceof CliError && e.code === "network" && !e.data) throw pullStopped();
+    // Only the kit read, never a sign-in refresh. Keep the original error's wait, retry policy and route.
+    if (!o.existingOnly && !o.checkUpdate && e instanceof CliError && e.code === "rate_limited" && answeredNo(e, path)) {
+      e.message = [
+        "Too many kit download requests. Your kit and access are unchanged.",
+        "For a fleet, ask before sharing the kit.",
+        "Pull once into a private image or a protected shared volume.",
+        "Verify a local copy on each node. Reuse it for restarts.",
+      ].join("\n");
+    }
     throw e;
   });
   const a = r.body ?? {};
@@ -1043,7 +1116,6 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
 
   const dir = resolve(pathArg(o.dir));
   // A --dir that names a file, or a path through one: nothing is made, locked or downloaded.
-  const notFolder = () => usage("--dir names a file, not a folder.", "Give --dir the path of a folder, or of a new folder to make. No part of it may be a file.");
   let there: Stats | null = null;
   try {
     there = statSync(dir);
@@ -1078,25 +1150,12 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
   };
   if (!existsSync(join(final, MANIFEST_FILE))) tooDeep();
   const modes = kitModes(o.shared);
-  // A folder the pull makes is private too; one already there keeps its own modes (the kit folder in it is private).
-  let made: string | undefined;
-  try {
-    made = mkdirSync(dir, { recursive: true, mode: modes.folder });
-  } catch (e) {
-    const code = (e as { code?: string }).code;
-    if (code === "EEXIST" || code === "ENOTDIR") throw notFolder();
-    throw e;
-  }
-  if (made !== undefined && !o.shared) ownFolder(made);
-  // A folder another account can write, or a folder above it, lets that account rename the kit away or put a link where
-  // the download is written, and a kit there could never run (openKit checks the same folders): refused before anything
-  // is locked or downloaded.
-  if (!foldersAboveSafe(realpathSync(dir), o.owner ?? SELF)) throw pullFolderUnsafe();
+  preparePullFolder(dir, o.shared, o.owner ?? SELF);
   // Loaded here: local.ts reads this file's names, so a static import would be a cycle.
   const { openKit, withPullLock } = await import("./local.ts");
   const base = { kit_dir: final, kit_id: m.kit_id, run_id: m.run_id, order: m.order };
   const heldMs = o.heldMs ?? HELD_MS;
-  // A kit whose outer signed list does not name the source takes RightNow's answer on every pull. A corrected
+  // A kit whose outer signed list does not name the source takes RightNow's answer on a download or --refresh. A corrected
   // answer replaces the one kept before. Never a reason to fail the pull: a folder this user cannot write stays as it is.
   const learn = async (): Promise<void> => {
     if (saysEngine(m)) return;

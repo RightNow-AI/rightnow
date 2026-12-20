@@ -5,7 +5,7 @@ import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdirSync, 
 import { join, resolve } from "node:path";
 import { bool, parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
-import { emit, emitError, errorBody, type Io, type Result } from "../src/core/output.ts";
+import { RESULT_SCHEMA, emit, emitError, errorBody, type Io, type Result } from "../src/core/output.ts";
 import { pathWord } from "./path-word.ts";
 import { DEPLOY_COMMAND, deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { containerFacts, DEPLOY_RECORD, deployRecord, openServeLog, REAL_SYSTEM, selectionOf, SERVE_LOG, type StartSystem } from "../src/kit/deploy-start.ts";
@@ -1104,7 +1104,7 @@ describe("from verified to serving: root inside a container, the health address,
       const out: string[] = [];
       expect(emit({ ...shell, json, out: (line) => void out.push(line) }, r)).toBe(7);
       expect(out).toHaveLength(1);
-      if (json) expect(JSON.parse(out[0]!)).toEqual({ ok: true, command: "deploy", data: pending });
+      if (json) expect(JSON.parse(out[0]!)).toEqual({ ok: true, command: "deploy", schema: RESULT_SCHEMA, exit: 7, data: pending });
       else {
         expect(out[0]).toContain("still running");
         expect(out[0]).toContain("Wait before starting stock");

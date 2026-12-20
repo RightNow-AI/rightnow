@@ -1,8 +1,11 @@
 #!/usr/bin/env bun
 import { upgradeAdvice } from "./api/client.ts";
 import { refreshesSettled } from "./auth/session.ts";
-import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, withUsage } from "./commands.ts";
+import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
+import { applyProfile } from "./profiles/profiles.ts";
+import { checkResumeTerminal } from "./profiles/run-resume.ts";
+import { runWithProfile } from "./profiles/invoke.ts";
 import { asked, beforeEnd, bool, flagShown, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed } from "./core/args.ts";
 import { CliError, describeUnexpected, EXIT, isRunMismatch, usage } from "./core/errors.ts";
 import { forOrder } from "./core/human.ts";
@@ -12,6 +15,7 @@ import { DETACHED_ENV } from "./kit/local.ts";
 import { ID } from "./kit/manifest.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
+import { stoppedBeforeStart } from "./start-return.ts";
 import { afterDocument, appendDocument, waitForOutput, writeDocument, writeLogPage } from "./core/stdout.ts";
 
 /** `rightnow mcp --help` and `rightnow help mcp`: the same Usage, Options and Example shape as every command's help. --json keeps its own document. */
@@ -44,7 +48,8 @@ function otherName(word: string): { person: string; command?: string } | undefin
   if (["ls", "list", "status", "ps"].includes(word)) return { person: "Did you mean: " + localExample("rightnow runs"), command: "runs" };
   if (["auth", "signin", "sign-in"].includes(word)) return { person: "Did you mean: rightnow login", command: "login" };
   // A person looking for profiles can read the local help before making an account call.
-  if (["profile", "profiles", "config", "context", "contexts", "workspace", "workspaces"].includes(word)) return { person: "Try " + localExample("rightnow whoami --help") };
+  if (["profiles", "context", "contexts"].includes(word)) return { person: "Try " + localExample("rightnow profile --help") };
+  if (["config", "workspace", "workspaces"].includes(word)) return { person: "Try " + localExample("rightnow whoami --help") };
   return undefined;
 }
 
@@ -137,7 +142,7 @@ function notACommand(words: readonly string[], helpRequest = false, options: rea
   const list = group.map((c) => `rightnow ${c.words.join(" ")}`).join(", ");
   const subs = groupInOrder(head!).map((c) => c.words.slice(1).join(" "));
   const close = second === undefined ? undefined : near(second, subs);
-  const shown = second === undefined ? null : wordShown(second);
+  const shown = second === undefined || head === "profile" ? null : wordShown(second);
   const person = close ? `Did you mean: rightnow ${head} ${close}` : `Commands: ${subs.join(", ")}\n${localHelp(head!)}`;
   return meant(close === undefined ? undefined : `${head} ${close}`, `The ${head} commands: ${list}. Help on one: ${list.split(", ")[0]} --help`,
     second === undefined ? `rightnow ${head} needs one more word.` : shown === null ? `A word given is not a ${head} command.` : `"${shown}" is not a ${head} command.`, person);
@@ -272,7 +277,7 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
   if (!order && !follows && !bench && !traceRead && !kitOperation) return null;
   const stop = new AbortController();
   io.signal = stop.signal;
-  if (order) io.order = flags.has("start-sha256") ? "checking" : "preparing";
+  if (order) io.order = flags.get("start-only") === true ? "registering" : flags.has("start-sha256") ? "checking" : "preparing";
   let forced = false;
   let writing: AbortController | undefined;
   const leave = (): void => {
@@ -318,23 +323,24 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
 export function stoppedHere(command: string, e: unknown, order?: Io["order"], io?: Pick<Io, "entry" | "json">): Result {
   const m = marks();
   if (command === "optimize") {
+    if (order === "registering") return stoppedBeforeStart();
     if (typeof order === "object") {
       const id = order.id;
       const state = order.state;
       const detail = state ? " Last state: " + state.replaceAll("_", " ") + "." : "";
       const next = nextStep(["run"], { name: "id", value: id }, { "status-only": true, ...order.scope });
-      return { command, data: { stopped: true, id, ...(state ? { run_state: state } : {}), review_required: true },
+      return { command, exit: "stopped", data: { stopped: true, id, ...(state ? { run_state: state } : {}), review_required: true },
         text: `Run ${id} was recorded.${detail} Stopped waiting. Do not submit again.\n${humanWaitLine(nextLine(next, true), io)}`, next: [next] };
     }
     if (order === "rate_limited") {
-      return { command, data: { stopped: true, asked: false },
+      return { command, exit: "stopped", data: { stopped: true, asked: false },
         text: `${m.going} Stopped waiting after a rate limit. RightNow did not accept this request.` };
     }
     const unsent = order === "preparing" || (order === undefined && e instanceof CliError && e.code === "call_cancelled");
     const said = unsent ? "Stopped waiting. No order was submitted." : "Stopped waiting. Do not submit again. Confirm the original workspace and run ID.";
-    return { command, data: { stopped: true, ...(unsent ? { asked: false } : { started: null, start_unconfirmed: true }) }, text: `${m.going} ${said}` };
+    return { command, exit: "stopped", data: { stopped: true, ...(unsent ? { asked: false } : { started: null, start_unconfirmed: true }) }, text: `${m.going} ${said}` };
   }
-  return { command, data: { stopped: true }, text: `${m.going} Stopped. No stop request was sent.` };
+  return { command, exit: "stopped", data: { stopped: true }, text: `${m.going} Stopped. No stop request was sent.` };
 }
 
 /**
@@ -397,7 +403,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       const p = parse(head, new Set(OWN_FLAGS));
       // --version=1 or --json=maybe is refused, never read as given.
       for (const n of OWN_FLAGS) bool(p, n);
-      if (bool(p, "version")) return emit(io, { command: "version", data: { version: VERSION }, text: `rightnow ${VERSION}` });
+      if (bool(p, "version")) return emit(io, { command: "version", data: versionData(), text: `rightnow ${VERSION}` });
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
     }
@@ -503,11 +509,13 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       if (name === "runs" && ID.test(stray)) throw singleRunHelp();
       if (name === "guide" && asked(head, "plan")) throw planningHelp(name, head, usage("The planning prompt takes no extra words."));
       // The word is quoted back only when it reads as a word (args.ts wordShown): a key pasted there never is.
-      const shown = wordShown(stray);
+      const shown = found.cmd.words[0] === "profile" ? null : wordShown(stray);
       throw Object.assign(usage(shown === null ? `A word given is not an argument of rightnow ${name}.` : `"${shown}" is not an argument of rightnow ${name}.`, `Run \`rightnow ${name} --help\` for what it takes.`), {
         person: localHelp(name),
       });
     }
+    if (name === "run") checkResumeTerminal(parsed, io);
+    const profile = applyProfile(parsed, found.cmd);
     stop = ctrlC(io, found.cmd.words, parsed.flags, interrupts);
     let pipeExit: number | undefined;
     if (redirected && !json) {
@@ -528,7 +536,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
         };
       }
     }
-    const result = await found.cmd.run(parsed, io);
+    const result = await runWithProfile(profile, io, () => found.cmd.run(parsed!, io));
     if (pipeExit !== undefined) {
       // A stopped watch cannot put its recovery line in the blocked pipe. A closed reader exits quietly.
       const resume = result.next?.[0];
@@ -542,7 +550,8 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     }
     if (stop?.forced()) return STOPPED_EXIT;
     // Keep an actual kit selection, recorded worker or report receipt on a late Ctrl-C.
-    const code = emit(io, result);
+    const interrupted = stop?.stopped() && !stop.keepDelivered;
+    const code = emit(io, interrupted ? { ...result, exit: "stopped" } : result);
     return stop?.stopped() && !stop.keepDelivered ? STOPPED_EXIT : code;
   } catch (e) {
     if (stop?.forced()) return STOPPED_EXIT;

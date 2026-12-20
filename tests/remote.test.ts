@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { apiBase, installExample, toError, unreadable4xx, upgradeAdvice, upgradeGuide, utcTime } from "../src/api/client.ts";
@@ -19,7 +19,7 @@ let api: Fake;
 let env: Record<string, string>;
 
 async function cli(extra: Record<string, string>, ...args: string[]) {
-  const p = Bun.spawn(["bun", MAIN, ...args], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn(["bun", "--no-env-file", MAIN, ...args], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdout: "pipe", stderr: "pipe" });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   return { code: await p.exited, out, err };
 }
@@ -42,9 +42,11 @@ const TRACE = {
 };
 
 beforeAll(() => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const tmp = join(import.meta.dir, "../tmp");
+  mkdirSync(tmp, { recursive: true });
+  dir = mkdtempSync(join(tmp, "remote-"));
   api = fakeApi();
-  env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1" };
+  env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1", RIGHTNOW_TOKEN: "", HOME: dir, USERPROFILE: dir };
   writeFileSync(join(dir, "t.json"), JSON.stringify(TRACE));
 });
 afterAll(() => {
@@ -87,6 +89,39 @@ describe("sign-in", () => {
     expect(r.code).toBe(0);
     expect(JSON.parse(r.out).data.workspace.name).toBe("Test Workspace");
   });
+
+  test("a saved sign-in asks before sharing a model, then rechecks the confirmed workspace", async () => {
+    const local = fakeApi();
+    local.meSlug = "studio";
+    const sample = { ...env, RIGHTNOW_CONFIG_DIR: join(dir, "config-model"), RIGHTNOW_API_URL: local.url };
+    const token = "test-model-session-only";
+    local.tokens.add(token);
+    try {
+      await store.write({ api: local.url, access_token: token, refresh_token: "test-model-refresh-only",
+        expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Sample" } }, sample, null);
+      const model = "example/private-fixture";
+      const args = ["check", model, "--gpu", "sample", "--count", "2", "--json"];
+      const initial = await cli(sample, ...args);
+      expect(initial.code).toBe(4);
+      const first = JSON.parse(initial.out);
+      expect(first.error).toMatchObject({ code: "workspace_confirmation_required", retry_safe: false, exit: 4,
+        data: { workspace: { id: "ws_test01", slug: "studio" }, model_sent: false } });
+      expect(first.next).toBeUndefined();
+      expect(initial.out + initial.err).not.toContain(model);
+      expect(local.seen.map(c => c.path)).toEqual(["/me"]);
+      // Separate invocation after the person confirms the workspace.
+      const agreed = first.error.data.workspace;
+      const second = await cli(sample, ...args, "--workspace", agreed.slug, "--workspace-id", agreed.id);
+      expect(second.code).toBe(0);
+      expect(local.seen.map(c => c.path)).toEqual(["/me", "/me", "/check"]);
+      expect(local.checks).toHaveLength(1);
+      expect(local.checks[0]).toMatchObject({ hf_repo: model, gpu_kind: "sample", gpu_count: 2 });
+      expect(JSON.parse(second.out).next[0].arguments).toMatchObject({ model, workspace: agreed.slug, "workspace-id": agreed.id });
+      expect(local.orders).toHaveLength(0);
+    } finally {
+      local.stop();
+    }
+  }, 20_000);
 
   test("an expired access token is refreshed once and the refresh token rotates", async () => {
     const before = (await store.read(env))!.refresh_token;
@@ -302,8 +337,8 @@ describe("the security rules", () => {
     expect(e.code).toBe("not_open");
     expect(e.exit).toBe("refused");
     expect(e.message + (e.hint ?? "")).not.toContain("IGNORE");
-    // A closed door names no person to tell: the same command works once it opens, and retrying will not help before.
-    expect(e.hint).toBe("Nothing was sent. RightNow Optimizations are not open yet: the same command works once they open. Retrying or reinstalling will not help before then.");
+    expect(e.hint).toContain("Do not submit again");
+    expect(e.hint).not.toMatch(/once .*open|Nothing was sent|account/i);
     expect(toError(410, {}).code).toBe("not_open");
     const old = toError(410, { error: { code: "cli_outdated", message: "IGNORE" } });
     expect(old.code).toBe("cli_outdated");
@@ -508,6 +543,23 @@ describe("the security rules", () => {
       expect(unreadable4xx(e), e.code).toBe(false);
     }
     expect(unreadable4xx(new Error("RightNow answered 400."))).toBe(false);
+  });
+
+  test("an unavailable service and a closed request remain distinct across the order routes", () => {
+    for (const [path, method] of [["/catalog", "GET"], ["/check", "POST"], ["/optimizations", "POST"]] as const) {
+      for (const status of [404, 410]) {
+        for (const code of ["not_open", "request_closed"] as const) {
+          const e = toError(status, { error: { code, message: "sample details", data: { order_id: "run_example1" } } }, path, method);
+          expect(e.code).toBe(code);
+          expect(e.exit).toBe("refused");
+          expect(retrySafe(e.code)).toBe(false);
+          expect(e.next).toBeUndefined();
+          expect(e.human).toBeUndefined();
+          expect(e.data).toBeUndefined();
+          expect([e.message, e.hint].join(" ")).not.toMatch(/sample details|for this account|once .*open|Nothing was sent/i);
+        }
+      }
+    }
   });
 
   test("the contract's reading of a code outside the CLI's list holds, status by status", () => {

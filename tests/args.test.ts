@@ -25,7 +25,7 @@ interface Doc {
 
 /** The command as a script runs it: no terminal, stdin closed. A command still running after `ms` is killed (code null). */
 async function cli(args: string[], extra: Record<string, string> = {}, ms = 20_000) {
-  const p = Bun.spawn(["bun", MAIN, ...args], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn(["bun", "--no-env-file", MAIN, ...args], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const timer = setTimeout(() => p.kill(), ms);
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   await p.exited;
@@ -41,6 +41,7 @@ async function cli(args: string[], extra: Record<string, string> = {}, ms = 20_0
 }
 
 const signedIn = { RIGHTNOW_TOKEN: TOKEN };
+const workspace = ["--workspace", "acme", "--workspace-id", "ws_test01"];
 
 /** A bench file as rightnow bench --out writes it, with `pad` spaces after its last brace. */
 function benchFile(name: string, pad = 0): string {
@@ -51,8 +52,11 @@ function benchFile(name: string, pad = 0): string {
 }
 
 beforeAll(() => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const tmp = join(import.meta.dir, "../tmp");
+  mkdirSync(tmp, { recursive: true });
+  dir = mkdtempSync(join(tmp, "args-"));
   api = fakeApi();
+  api.meSlug = "acme";
   api.tokens.add(TOKEN);
   env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" };
 });
@@ -64,17 +68,12 @@ afterAll(() => {
 describe("words after --", () => {
   test("a flag after -- never changes what an order does: it is refused, and nothing is ordered", async () => {
     api.orders.length = 0;
-    api.meSlug = "acme";
-    try {
-      const r = await cli(["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--json", "--", "--workspace", "globex"], signedIn);
-      expect(r.code).toBe(2);
-      expect(r.doc?.error?.code).toBe("usage");
-      // The words after -- are never quoted back.
-      expect(r.out + r.err).not.toContain("globex");
-      expect(api.orders).toEqual([]);
-    } finally {
-      api.meSlug = undefined;
-    }
+    const r = await cli(["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--json", "--", "--workspace", "globex"], signedIn);
+    expect(r.code).toBe(2);
+    expect(r.doc?.error?.code).toBe("usage");
+    // The words after -- are never quoted back.
+    expect(r.out + r.err).not.toContain("globex");
+    expect(api.orders).toEqual([]);
   });
 
   test("--help after -- shows no help and runs nothing: stop and version refuse it at once", async () => {
@@ -166,7 +165,13 @@ describe("the global flags, help, --version and mcp", () => {
 
   test("a flag and its value before the command word are read as such: --gpu b200 check runs the check", async () => {
     api.checks.length = 0;
-    const r = await cli(["--gpu", "b200", "check", "org/model-7B", "--count", "1", "--json"], signedIn);
+    const args = ["--gpu", "b200", "check", "org/model-7B", "--count", "1", "--json"];
+    // Model a local script even when Bun itself is running inside CI.
+    const unscoped = await cli(args, { ...signedIn, CI: "false" });
+    expect(unscoped.code).toBe(4);
+    expect(unscoped.doc?.error?.code).toBe("workspace_confirmation_required");
+    expect(api.checks).toEqual([]);
+    const r = await cli([...args, ...workspace], signedIn);
     expect(r.doc?.command).toBe("check");
     expect(r.code).toBe(0);
     expect(api.checks).toHaveLength(1);
@@ -250,9 +255,12 @@ describe("--yours-today", () => {
 
   test("a file larger than any bench file is refused before it is read", async () => {
     api.checks.length = 0;
-    const small = await cli(["check", "org/model-7B", "--gpu", "b200", "--count", "1", "--yours-today", benchFile("small.json"), "--today-engine", "vllm", "--today-engine-version", "0.11.0", "--json"], signedIn);
+    const check = ["check", "org/model-7B", "--gpu", "b200", "--count", "1", ...workspace,
+      "--today-engine", "vllm", "--today-engine-version", "0.11.0", "--json", "--yours-today"];
+    const small = await cli([...check, benchFile("small.json")], signedIn);
     expect(small.code).toBe(0);
-    const big = await cli(["check", "org/model-7B", "--gpu", "b200", "--count", "1", "--yours-today", benchFile("big.json", 2 * 1024 * 1024), "--today-engine", "vllm", "--today-engine-version", "0.11.0", "--json"], signedIn);
+    expect(api.checks).toHaveLength(1);
+    const big = await cli([...check, benchFile("big.json", 2 * 1024 * 1024)], signedIn);
     expect(big.code).toBe(2);
     expect(big.doc?.error?.code).toBe("usage");
     expect(api.checks).toHaveLength(1);

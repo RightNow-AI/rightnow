@@ -7,24 +7,26 @@ import { createServer, type AddressInfo } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, parse, sep } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
+import { ERRORS } from "../src/core/codes.ts";
 import { CliError } from "../src/core/errors.ts";
 import { errorBody, nextStep, selfBin, shellQuote, type Io, type Result } from "../src/core/output.ts";
 import { pathWord } from "./path-word.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { HOME_FILE, writeHome } from "../src/kit/home.ts";
-import { DETACH_CLAIM, DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, kitHashing, kitOpensOnce, LOCK, lockHeld, modelPrint, openKit, processStart, readDetached, readVerifyModel, readVerifyPosted, runStep, servesElsewhere, snapshotRevision, stepEnv, VERIFY_ATTEMPT, VERIFY_MODEL, VERIFY_POSTED, verifyOutSha, withLock, withPullLock, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
+import { DETACH_CLAIM, DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, detachedPhase, kitHashing, kitOpensOnce, LOCK, lockHeld, logTail, maskSecrets, modelPrint, openKit, processStart, programLimitS, readDetached, readVerifyModel, readVerifyPosted, resolveModel, runStep, servesElsewhere, shownOutput, snapshotRevision, stepEnv, VERIFY_ATTEMPT, VERIFY_MODEL, VERIFY_POSTED, verifyOutSha, withLock, withPullLock, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
 import type { Entry, Owner } from "../src/kit/owner.ts";
 import { LOG_MAX, readLog } from "../src/kit/on.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "../src/kit/pull.ts";
 import { ensureVerifyWork, verifyWork, verifyWorkPrivate, type KitOp } from "../src/kit/uk.ts";
+import { modelListPaths } from "../src/kit/weights.ts";
 /** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
 const VERIFY_OUT = "uk-verify-out.v1";
 import { checkKit, countsVerified, fits, lineHome, modelMatches, serverKit, stepCommand, verifiedModelRef, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { buildVerify, readVerifyOut } from "../src/verify/report.ts";
 import { spawnSync } from "node:child_process";
-import { KIT_CACHE_DIR, kubeManifest, kubeRefusal, readyProbe } from "../src/kit/kube.ts";
+import { KIT_CACHE_DIR, POD_CACHE, POD_DIR, kubeManifest, kubeRefusal, readyProbe } from "../src/kit/kube.ts";
 import { fakeApi, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 import { encode, samplePlan, sampleReport, withPlan } from "./verify-sample.ts";
 
@@ -51,7 +53,9 @@ let session: Session;
 const cacheEnv = { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
 
 beforeAll(async () => {
-  root = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const tmp = join(import.meta.dir, "../tmp");
+  mkdirSync(tmp, { recursive: true });
+  root = mkdtempSync(join(tmp, "kit-local-"));
   process.env.XDG_CACHE_HOME = join(root, "cache");
   process.env.LOCALAPPDATA = join(root, "cache");
   model = join(root, "model");
@@ -108,6 +112,14 @@ function kitDir(name: string, s: Programs = {}): string {
   writeFileSync(join(dir, MANIFEST_FILE), manifest, { mode: 0o644 });
   writeFileSync(join(dir, SIGNATURE_FILE), JSON.stringify({ key_id: "rn-kit-test", signature: sign(null, Buffer.from(manifest), testKeys.privateKey).toString("base64") }), { mode: 0o644 });
   return dir;
+}
+
+/** The kit's own verify that passed on `folder`, as it leaves its result here: an optimized kit serves only after one. */
+async function verifiedHere(dir: string, folder = model): Promise<void> {
+  const kit = await openKit(dir, keys);
+  const work = ensureVerifyWork(kit.manifest.kit_id);
+  writeVerifyModel(work, realpathSync(folder), modelListPaths(kit), Date.now() - 1000, {}, kit);
+  writeFileSync(join(work, kit.uk.verifyOut), JSON.stringify(measured(kit.uk.sha256)));
 }
 
 /**
@@ -263,14 +275,15 @@ describe("kit check: the folder against its signed list and its own manifest.jso
     expect(await code(openKit(d, keys, sharedPrimary(at(above, { mode: 0o40770, gid: SHARED_GROUP }))))).toBe("kit_folder_unsafe");
     expect(await code(openKit(d, keys, sharedPrimary(at(above, { mode: 0o40750, gid: SHARED_GROUP }))))).toBe("ok");
     expect(await code(openKit(d, keys, sharedPrimary(at(above, { mode: 0o41770, gid: SHARED_GROUP }))))).toBe("ok");
-    // The refusal names no path.
-    let message = "";
-    try {
-      await openKit(d, keys, at(above, { mode: 0o40777 }));
-    } catch (e) {
-      message = (e as Error).message;
-    }
-    expect(message).not.toContain(root);
+    // Point to persistent storage without echoing the unsafe path or suggesting a bare pull.
+    const failure = await openKit(d, keys, at(above, { mode: 0o40777 })).catch((e: CliError) => e);
+    if (!(failure instanceof CliError)) throw new Error("Expected the parent folder to be refused");
+    expect(failure.message).not.toContain(root);
+    expect(failure.hint).not.toContain(root);
+    expect(failure.hint).not.toMatch(/\/tmp\b|rightnow kit pull RUN_ID/);
+    expect(failure.hint).toContain("persistent private folder");
+    expect(failure.hint).toContain("account that serves the kit");
+    for (const flag of ["--dir", "--workspace", "--workspace-id", "--gpu", "--no-send"]) expect(failure.hint).toContain(flag);
   });
 
   test.skipIf(!posix)("on this machine: a folder above the kit others can write is refused, a sticky one is not", async () => {
@@ -319,6 +332,88 @@ describe("kit check: the folder against its signed list and its own manifest.jso
     expect(why).toContain("Bearer ***");
     for (const leak of ["sk-live-1234", "abc.def", "\u001b"]) expect(why).not.toContain(leak);
     rmSync(work, { recursive: true, force: true });
+  });
+
+  test("a failing program's last lines never show a token, a signed link or a link's password, also when a long line arrives in pieces", () => {
+    const signed = `https://storage.example.test/kits/kit.tar?X-Goog-Credential=svc%40example&X-Goog-Signature=${"5e1f".repeat(300)}`;
+    const token = `hf_${"Qz7".repeat(12)}`;
+    const planted = ["5e1f5e1f", "X-Goog-Signature", "X-Goog-Credential", token, "pa55word", "rncli_abcdefgh1234"];
+    const lines = [`download failed: GET ${signed} 403`, `login as ${token} refused`, "proxy http://svc:pa55word@proxy.example.test:3128 refused", "RIGHTNOW_TOKEN=rncli_abcdefgh1234", "model did not load"];
+    // Whole, then one byte run at a time: a pipe cuts a long line anywhere, in the middle of a signature too.
+    for (const size of [1 << 20, 7, 64, 801, 1024]) {
+      const tail = logTail();
+      const bytes = Buffer.from(lines.join("\n") + "\n");
+      for (let i = 0; i < bytes.length; i += size) tail.add(bytes.subarray(i, i + size));
+      const shown = tail.lines().join("\n");
+      for (const leak of planted) expect(shown, `pieces of ${size}`).not.toContain(leak);
+      expect(shown).toContain("download failed: GET https://storage.example.test/kits/kit.tar?***");
+      expect(shown).toContain("model did not load");
+    }
+  });
+
+  test("masks see through a terminal's colours, name no scheme needed for a signature, and leave ordinary names alone", () => {
+    const token = `hf_${"Qz7".repeat(12)}`;
+    const cases: [string, string][] = [
+      [`\u001b[31m${token}\u001b[0m`, "***"],
+      [`\u001b[1;32mhttps://a.example/k.tar?sig=5e1f\u001b[0m done`, "https://a.example/k.tar?*** done"],
+      [`hf_Qz7Qz7Qz7\u001b[0mQz7Qz7Qz7Qz7`, "***"],
+      ["Max retries exceeded with url: /kits/kit.tar?X-Goog-Signature=5e1f5e1f (Caused by x)", "Max retries exceeded with url: /kits/kit.tar?*** (Caused by x)"],
+      ["postgres://svc:pa55word@db.example:5432/x", "postgres://***@db.example:5432/x"],
+      [`cache/${token}/blob`, "cache/***/blob"],
+      ["['vllm', 'serve', '--api-key', 'sk-live-1', '--port', '8000']", "['vllm', 'serve', '--api-key', ***, '--port', '8000']"],
+      ['args: ["--hf-token", "abc def", "--dtype", "auto"]', 'args: ["--hf-token", ***, "--dtype", "auto"]'],
+      ["OPENAI_API_KEY=sk-live-2 VLLM_API_KEY='a b' PORT=8000", "OPENAI_API_KEY=*** VLLM_API_KEY=*** PORT=8000"],
+      ["my_openai_api_key: sk-live-3", "my_openai_api_key: ***"],
+      ["AWS_SECRET_ACCESS_KEY=abc/def DB_PASSWORD=x WANDB_TOKEN=y", "AWS_SECRET_ACCESS_KEY=*** DB_PASSWORD=*** WANDB_TOKEN=***"],
+      ["Authorization: Basic c3ZjOnBhNTV3b3Jk", "Authorization: Basic ***"],
+      ["{'authorization': 'Basic c3ZjOnBhNTV3b3Jk'}", "{'authorization': 'Basic ***'}"],
+    ];
+    for (const [line, want] of cases) expect(maskSecrets(line)).toBe(want);
+    // Nothing to hide: the line comes back byte for byte, its colours too.
+    for (const line of ["pip install hf_transfer hf_xethighperformance", "\u001b[32mINFO\u001b[0m 8 tok/s", "ready?", "what? a = b", "git@github.com:x/y", "a://b", "eos_token='</s>' pad_token_id=0", "max_num_batched_tokens=8192", "Basic example of a key", "MAX_TOKENS=8192", "loss: 0.1 @ step 3", "https://docs.example/a/b#c"]) {
+      expect(maskSecrets(line)).toBe(line);
+    }
+    // A hostile line costs no more than its length.
+    for (const line of ["https://".repeat(2000), "a.".repeat(8000), "?".repeat(16000), `\u001b[${"0;".repeat(8000)}`, "x://".repeat(4000) + "@", "a_".repeat(8000), "A_".repeat(8000) + "TOKEN", "'--token', ".repeat(1600)]) {
+      const t = performance.now();
+      maskSecrets(line);
+      expect(performance.now() - t).toBeLessThan(1500);
+    }
+  });
+
+  test("output shown as it runs is the program's own bytes, but for a line with a secret, and each pipe keeps its own line", () => {
+    const signed = `https://storage.example.test/kits/kit.tar?X-Goog-Signature=${"5e1f".repeat(300)}`;
+    const plain = Buffer.from("loading 10%\rloading 100%\r\n\u001b[32mgut gelöst ✓\u001b[0m\n\nlast line, no newline");
+    for (const size of [1, 3, 7, 4096]) {
+      const s = shownOutput();
+      const got: Buffer[] = [];
+      for (let i = 0; i < plain.length; i += size) got.push(s.show(plain.subarray(i, i + size)));
+      got.push(s.end());
+      expect(Buffer.concat(got).equals(plain), `pieces of ${size}`).toBe(true);
+    }
+    for (const size of [1, 13, 800, 5000]) {
+      const s = shownOutput();
+      const bytes = Buffer.from(`GET ${signed} 403\nnext\n`);
+      let got = "";
+      for (let i = 0; i < bytes.length; i += size) got += s.show(bytes.subarray(i, i + size)).toString();
+      expect(got + s.end().toString()).toBe("GET https://storage.example.test/kits/kit.tar?*** 403\nnext\n");
+    }
+    // Half a line is never shown before its end: it can be half a key.
+    const half = shownOutput();
+    expect(half.show(Buffer.from("--api-key ")).length).toBe(0);
+    expect(half.show(Buffer.from("sk-live-123\n")).toString()).toBe("--api-key ***\n");
+    // A line past the longest shown is cut once, and its rest never appears.
+    const long = shownOutput();
+    const shown = long.show(Buffer.from("y".repeat(16_380) + " hf_" + "Qz7".repeat(5000) + "\nnext\n")).toString();
+    expect(shown).not.toContain("Qz7Qz7");
+    expect(shown.endsWith("next\n")).toBe(true);
+    // The other pipe's line end never ends this one's line.
+    const tail = logTail();
+    tail.add(Buffer.from(`GET ${signed.slice(0, 900)}`), "out");
+    tail.add(Buffer.from("a warning\n"), "err");
+    tail.add(Buffer.from(`${signed.slice(900)} 403\n`), "out");
+    expect(tail.lines().join("\n")).not.toContain("5e1f");
+    expect(tail.lines()).toContain("a warning");
   });
 
   test("a kit that names the public ids (rightnow-kit.v1, rightnow-verify-out.v1) opens, and verify reads the file it names", async () => {
@@ -440,9 +535,33 @@ describe("the verify body: checked numbers only", () => {
 });
 
 describe("the programs' environment", () => {
+  test("model directory precedence is explicit, namespaced, then legacy, with no fallback for invalid input", () => {
+    const preferred = join(root, "preferred"), legacy = join(root, "legacy");
+    mkdirSync(preferred);
+    mkdirSync(legacy);
+    const alias = join(root, "selected via alias");
+    symlinkSync(preferred, alias, process.platform === "win32" ? "junction" : "dir");
+    const env = { RIGHTNOW_MODEL_DIR: preferred, MODEL: legacy };
+    expect(resolveModel(model, env)).toEqual({ folder: realpathSync(model), from: "flag" });
+    expect(resolveModel(undefined, env)).toEqual({ folder: realpathSync(preferred), from: "env" });
+    expect(resolveModel(undefined, { MODEL: legacy })).toEqual({ folder: realpathSync(legacy), from: "env" });
+    expect(() => resolveModel("~otheruser", env)).toThrow("A path that starts with ~ and a user name is not read.");
+    for (const settings of [{ RIGHTNOW_MODEL_DIR: alias, MODEL: legacy }, { MODEL: alias }]) {
+      expect(resolveModel(undefined, settings)).toEqual({ folder: realpathSync(preferred), from: "env" });
+    }
+    for (const bad of ["", " ", join(root, "missing")]) {
+      expect(() => resolveModel(bad, env)).toThrow(CliError);
+      expect(() => resolveModel(undefined, { ...env, RIGHTNOW_MODEL_DIR: bad })).toThrow(CliError);
+      expect(() => resolveModel(undefined, { MODEL: bad })).toThrow(CliError);
+      expect(resolveModel(model, { RIGHTNOW_MODEL_DIR: bad, MODEL: bad }).from).toBe("flag");
+    }
+  });
+
   test("only the allow list, MODEL and the kit's names; the verify knobs only for verify", async () => {
     const k = await openKit(kitDir("run_env01"), keys);
     const env = { PATH: "/bin", OPENAI_API_KEY: "x", HF_TOKEN: "hf_x", VERIFY_SECONDS: "10", VERIFY_READY_S: "60; rm -rf /" };
+    const shell = { ...env, RIGHTNOW_MODEL_DIR: "ignored", MODEL: "also ignored" };
+    expect(stepEnv(shell, k, "serve", "/m")).toEqual(stepEnv(env, k, "serve", "/m"));
     expect(Object.keys(stepEnv(env, k, "serve", "/m")).sort()).toEqual(["MODEL", "PATH", "RIGHTNOW_KIT_DIR", "RIGHTNOW_KIT_ID", "RIGHTNOW_RUN_ID", "RIGHTNOW_STEP"]);
     expect(stepEnv(env, k, "verify", "/m")).toMatchObject({ MODEL: "/m", VERIFY_SECONDS: "10" });
     expect(stepEnv(env, k, "verify", "/m").VERIFY_READY_S).toBeUndefined();
@@ -459,9 +578,10 @@ describe("the programs' environment", () => {
   });
 
   test.skipIf(!linux)("under --json, serve runs nothing and gives the exact line", async () => {
-    const r = await stepCommand(kitDir("run_env04"), "serve", { io, model, extra: ["--max-model-len", "8192"] }, { keys, machine: () => B200, env: {} });
+    // An optimized kit's own program takes only where it listens after the double dash.
+    const r = await stepCommand(kitDir("run_env04"), "serve", { io, model, extra: ["--host", "0.0.0.0", "--port", "8123"] }, { keys, machine: () => B200, env: {} });
     expect(r.run).toBeNull();
-    expect(r.argv).toEqual(["sh", "serve.sh", "--max-model-len", "8192"]);
+    expect(r.argv).toEqual(["sh", "serve.sh", "--host", "0.0.0.0", "--port", "8123"]);
     expect(existsSync(join(r.kit.dir, ".rightnow-serve.log"))).toBe(false);
   });
 
@@ -777,6 +897,8 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
 
   test("serve runs the engine line in the foreground from the kit folder, with a clean environment, until it is stopped", async () => {
     const d = kitDir("run_step01", { serve: 'env | sort > "$RIGHTNOW_KIT_DIR/../env.out"; pwd > "$RIGHTNOW_KIT_DIR/../pwd.out"; echo "$@" > "$RIGHTNOW_KIT_DIR/../args.out"; echo started; sleep 30 & echo $! > "$RIGHTNOW_KIT_DIR/../engine.pid"; wait' });
+    // An optimized kit serves only after its own verify passed on the model folder.
+    await verifiedHere(d);
     const r = await stepCommand(d, "serve", { io: terminal, model, extra: ["--port", "8001"] }, { keys, machine: () => B200, env: { PATH: process.env.PATH, HOME: "/tmp", RIGHTNOW_TOKEN: "secret-token", AWS_SECRET_ACCESS_KEY: "x" }, stopAfterMs: 2500 });
     // 2.5 s: on a busy CI runner the script's first lines took longer than 0.8 s, and the stop came before pwd.out.
     expect(r.run).toMatchObject({ exit_code: 0, stopped: true });
@@ -829,6 +951,22 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
     expect(err?.code).toBe("kit_step_failed");
     expect(err?.data?.log_tail).toContain("boom-line");
     expect(Buffer.byteLength(err!.data!.log_tail.join("\n"))).toBeLessThanOrEqual(4096);
+  });
+
+  test("what a failing program prints is shown with no secret in it, and its log file keeps every byte", async () => {
+    const signed = "https://storage.example.test/kits/kit.tar?X-Goog-Signature=5e1f5e1f5e1f";
+    const token = `hf_${"Qz7".repeat(12)}`;
+    const d = kitDir("run_step18", { verify: `import sys\nprint("GET ${signed} 403", flush=True)\nprint("as ${token}", file=sys.stderr, flush=True)\nprint("via http://svc:pa55word@proxy.example:3128", flush=True)\nsys.stdout.write("plain end")\nsys.exit(3)` });
+    const told: string[] = [];
+    const person: Io = { ...io, json: false, out: (s) => void told.push(s), err: (s) => void told.push(s) };
+    const e = await code(verifyCommand(d, { model, post: false, last: false }, person, { keys, machine: () => B200 }));
+    expect(e).toBe("kit_step_failed");
+    const all = told.join("\n");
+    for (const leak of ["5e1f", token, "pa55word"]) expect(all).not.toContain(leak);
+    expect(all).toContain("GET https://storage.example.test/kits/kit.tar?*** 403");
+    expect(all).toContain("via http://***@proxy.example:3128");
+    expect(all).toContain("plain end");
+    expect(readFileSync(join(d, ".rightnow-verify.log"), "utf8")).toContain(signed);
   });
 
   test("verify past its limit is stopped with everything it started", async () => {
@@ -933,6 +1071,7 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
 
   test("two programs at once on one kit: the second is refused", async () => {
     const d = kitDir("run_step04", { serve: "sleep 5" });
+    await verifiedHere(d);
     const deps = { keys, machine: () => B200, stopAfterMs: 1000 };
     const [a, b] = await Promise.all([code(stepCommand(d, "serve", { io: terminal, model }, deps)), Bun.sleep(300).then(() => code(stepCommand(d, "serve", { io: terminal, model }, deps)))]);
     expect([a, b].sort()).toEqual(["kit_busy", "ok"]);
@@ -975,11 +1114,22 @@ describe.skipIf(!linux)("a verify started in the background (kit verify --detach
    */
   const hupHandled = async (pid: number) => {
     for (let i = 0; i < 100; i++) {
-      const status = readFileSync(`/proc/${pid}/status`, "utf8");
+      let status: string;
+      try { status = readFileSync(`/proc/${pid}/status`, "utf8"); } catch { return false; }
       if ([...status.matchAll(/^Sig(?:Cgt|Ign):\s*([0-9a-f]+)$/gm)].some((m) => (BigInt(`0x${m[1]}`) & 1n) === 1n)) return true;
       await Bun.sleep(50);
     }
     return false;
+  };
+  // Read parent, group, session and start ticks together. A reused PID cannot answer for this launch.
+  const leader = (pid: number, parent: number, start: string | null): boolean => {
+    if (!start || pid <= 1 || !Number.isSafeInteger(pid)) return false;
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return fields[0] !== "Z" && fields[0] !== "X" && Number(fields[1]) === parent &&
+        Number(fields[2]) === pid && Number(fields[3]) === pid && fields[19] === start;
+    } catch { return false; }
   };
   /** Until the record names no live process: the CLI wrote its last line, then exits. */
   const gone = async (kitId: string) => {
@@ -996,8 +1146,15 @@ describe.skipIf(!linux)("a verify started in the background (kit verify --detach
   const heldProgram = `import os, shutil, time
 from pathlib import Path
 release = Path(os.environ["VERIFY_WORK"], "allow-test-finish")
+ready = release.with_name("test-ready")
+pending = release.with_name(f"test-ready-{os.getpid()}")
+pending.write_text(str(os.getpid()))
+pending.replace(ready)
+probe = release.with_name("test-after-hangup")
 until = time.monotonic() + 40
 while not release.exists():
+    if probe.exists():
+        probe.replace(release.with_name(f"test-continued-{os.getpid()}"))
     if time.monotonic() >= until:
         raise TimeoutError("Test did not release the verifier")
     time.sleep(0.02)
@@ -1028,8 +1185,10 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`;
 
   test("it returns at once, runs in a session of its own that a hangup does not stop, and --last reads it running, then its result", async () => {
     const d = kitDir("run_det001", { verify: heldProgram });
-    const work = verifyWork("kit_run_det001");
-    await whileHeld("kit_run_det001", d, async (start) => {
+    const kit = await openKit(d, keys);
+    const id = kit.manifest.kit_id;
+    const work = verifyWork(id);
+    await whileHeld(id, d, async (start) => {
       const started = Date.now();
       const r = await start();
       expect(Date.now() - started).toBeLessThan(3_000);
@@ -1037,24 +1196,54 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`;
       expect(data).toMatchObject({ detached: true, state: "running" });
       expect(data.out).toBe(join(work, DETACH_OUT));
       expect(r.next?.[0]).toMatchObject({ tool: "rightnow_kit_verify", arguments: { last: true } });
-      // Its own session: the session id in /proc is its own pid. Its record sits beside the work folder's lock.
-      const stat = readFileSync(`/proc/${data.pid}/stat`, "utf8");
-      expect(Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[3])).toBe(data.pid);
       expect(existsSync(join(work, DETACH_RECORD))).toBe(true);
       expect(statSync(join(work, DETACH_OUT)).mode & 0o777).toBe(0o600);
-      // A hangup to its whole group does not stop it. The CLI takes the hangup over when its main starts, which on a busy
-      // runner can come after the runtime's own handler shows: it has written its first line once its main runs.
-      for (let i = 0; i < 200 && statSync(join(work, DETACH_OUT)).size === 0; i++) await Bun.sleep(50);
+      const worker = readDetached(id);
+      const sameWorker = () => worker && worker.pid === data.pid && detachedAlive(worker) && leader(data.pid, process.pid, worker.start);
+      const fail = (stage: string): never => {
+        // Never print the subprocess output, paths or the log. The wrapper may have died without a final reply.
+        const end = detachedEnd(id);
+        const code = end?.code && Object.hasOwn(ERRORS, end.code) ? end.code : end?.ok ? "ok" : "unknown";
+        let exit: number | null = null;
+        try {
+          const last = JSON.parse(readFileSync(data.out, "utf8").trimEnd().split("\n").at(-1)!);
+          if (typeof last?.ok === "boolean" && Number.isInteger(last.exit) && last.exit >= 0 && last.exit <= 255) exit = last.exit;
+        } catch { /* No complete reply. */ }
+        throw new Error(`Detached verify: ${stage} (code ${code}, reported exit ${exit ?? "unknown"}, signal ${end?.signal ?? "unknown"})`);
+      };
+      // Share the original polling budget across the wrapper, verifier and post-signal acknowledgement.
+      let polls = 200;
+      const waitFor = async (stage: string, ready: () => boolean) => {
+        while (!ready()) {
+          if (!sameWorker() || polls-- <= 0) fail(stage);
+          await Bun.sleep(50);
+        }
+        if (!sameWorker()) fail(stage);
+      };
+      // The wrapper's first event precedes spawn. Test its own handler then, without hitting a child mid-spawn.
+      await waitFor("wrapper startup", () => detachedPhase(kit) === "measuring");
       expect(statSync(join(work, DETACH_OUT)).size).toBeGreaterThan(0);
-      expect(await hupHandled(data.pid)).toBe(true);
+      if (!await hupHandled(data.pid) || !sameWorker()) fail("wrapper handler");
+      process.kill(data.pid, "SIGHUP");
+
+      // Only target the group once the held Python program has entered its own session.
+      const ready = join(work, "test-ready");
+      await waitFor("verifier startup", () => existsSync(ready));
+      const python = Number(readFileSync(ready, "utf8"));
+      const born = processStart(python);
+      if (!leader(python, data.pid, born) || !sameWorker()) fail("verifier session");
+      const continued = join(work, "test-continued-" + python);
+      expect(existsSync(continued)).toBe(false);
       process.kill(-data.pid, "SIGHUP");
+      writeFileSync(join(work, "test-after-hangup"), "", { flag: "wx" });
       await Bun.sleep(300);
-      expect(alive(data.pid)).toBe(true);
+      await waitFor("verifier acknowledgement", () => existsSync(continued));
+      if (!leader(python, data.pid, born)) fail("verifier identity after hangup");
       const running = await verifyKit(d, { post: false, last: true }, io, { keys, machine: () => B200 });
-      expect(running.data).toMatchObject({ state: "running", pid: data.pid, limit_s: data.limit_s });
-      expect(["checking", "measuring", "finishing"]).toContain((running.data as { phase: string }).phase);
+      expect(running.data).toMatchObject({ state: "running", phase: "measuring", pid: data.pid, limit_s: data.limit_s });
       // A second one of the same kit is refused while it runs.
       expect(await code(start())).toBe("kit_busy");
+      if (!sameWorker() || !leader(python, data.pid, born)) fail("identity after second start");
     });
     const done = await verifyKit(d, { post: false, last: true }, io, { keys, machine: () => B200 });
     expect((done.data as { program: { verdict: string } }).program.verdict).toBe("verified");
@@ -1429,7 +1618,7 @@ describe("what a verify says of the kit's ops: an optimized kit is never read as
     expect(exactSold).toContain("? Yes:");
     expect(exactSold).not.toContain("agreed");
     const exact = (await keptWith("run_par04", {})).text!.split("\n")[0];
-    expect(exact).toBe("Do our kernels change the answers on your GPUs? No: with the kit the engine answered exactly as stock (sold exact), 8 of 8 check prompts the same.");
+    expect(exact).toBe("Do our kernels change the answers on your GPUs? No: with the kit the engine answered exactly as stock (sold exact), 8 of 8 check prompts the same. The load for this answer check is unconfirmed.");
   });
 
   test("a stock kit keeps its own words: it holds no optimized op", async () => {
@@ -1458,7 +1647,9 @@ describe("a check says what its program knew, and never that an engine did not s
     const k = await openKit(d, keys);
     const work = ensureVerifyWork(k.manifest.kit_id);
     writeVerifyModel(work, realpathSync(model), null, Date.now() - 5000, {}, k);
-    writeFileSync(join(work, VERIFY_OUT), JSON.stringify(measured(k.uk.sha256, over)));
+    writeFileSync(join(work, VERIFY_OUT), JSON.stringify(measured(k.uk.sha256, {
+      kit: { run, manifest_sha256: k.uk.sha256 }, ...over,
+    })));
     return verifyKit(d, { post: false, last: true }, io, { keys, machine: () => B200, env: {} });
   };
   const question = (r: Result) => r.text!.split("\n").find((l) => l.startsWith("Do our kernels"))!.replace("Do our kernels change the answers on your GPUs? ", "");
@@ -1482,7 +1673,7 @@ describe("a check says what its program knew, and never that an engine did not s
   });
 
   const time = "Not judged: the check ran out of time before it had measured both. This says nothing against the kit. Run it again with nothing else on this GPU.";
-  const differently = "Yes: with several requests at once the engine answered differently with the kit than without it. We will reproduce it and fix it.";
+  const differently = "Yes. The answers changed with the kit during the load check. We will reproduce it and fix it.";
   const rows: [string, Record<string, unknown>, string][] = [
     ["out of time in the kit's side", { ...gone, stopped: "time" }, time],
     ["out of time in stock's side", { ...gone, stopped: "time", stock: null }, time],
@@ -1490,14 +1681,14 @@ describe("a check says what its program knew, and never that an engine did not s
     ["an answer changed, and then the time ran out", { verdict: "failed", stopped: "time", loads: [], ours: { ...base.ours, under_load: "changed" } }, differently],
     ["an answer changed with several at once", { verdict: "failed", ours: { ...base.ours, under_load: "changed" } }, differently],
     ["a check prompt changed", { verdict: "failed", engaged: null, ours: { ...base.ours, parity: { grade: "differs", prompts: 8, same: 7 }, under_load: "same" } }, "Yes: with the kit the engine answered differently (sold exact), 7 of 8 check prompts the same. We will reproduce it and fix it."],
-    ["stock changed with several at once", { verdict: "not_comparable", stock: { ...base.stock, under_load: "changed" } }, "Not comparable: with several requests at once the engine without the kit does not answer as stock did where we measured, so its answers are not the yardstick here."],
+    ["stock changed with several at once", { verdict: "not_comparable", stock: { ...base.stock, under_load: "changed" } }, "Not comparable. Stock gave different answers during the load check."],
     ["the cache was not confirmed", { ...gone, stopped: "cache" }, "Not judged: the check could not confirm how the engine used its cache, so it stopped. This says nothing against the kit. Run it again."],
     ["it starts without the kit and not with it", { ...gone, verdict: "failed", stopped: "start", ours: down }, "The engine with the kit did not start here. We will reproduce it and fix it. Keep stock serving until then."],
     ["the engine does not start even without the kit", { ...gone, stopped: "start", stock: down }, "Not judged: the engine did not start here even without the kit. Get it serving without the kit first, then verify."],
     ["the engine with the kit went first and did not start", { ...gone, stopped: "start", stock: null, ours: down }, "Not judged: the check stopped before it had tried the engine without the kit. Run it again."],
     ["the kit's side was never begun", { ...gone, stopped: "start" }, "Not judged: the check stopped before it had tried the engine with the kit. Run it again."],
-    ["it did not compare several at once", { verdict: "not_comparable", ours: { ...base.ours, under_load: null } }, "Not judged: the check did not compare the answers with several requests at once. This says nothing against the kit. Run it again."],
-    ["whole, as sold", {}, "No: with the kit the engine answered exactly as stock (sold exact), 8 of 8 check prompts the same."],
+    ["it did not compare several at once", { verdict: "not_comparable", ours: { ...base.ours, under_load: null } }, "Not judged. The answer comparison at the tested load is incomplete. Run the check again."],
+    ["whole, as sold", {}, "No: with the kit the engine answered exactly as stock (sold exact), 8 of 8 check prompts the same. Checked with 1 and 32 requests in flight."],
   ];
   rows.forEach(([name, over, line], i) => {
     test(`a person reads of ${name}`, async () => {
@@ -1599,6 +1790,26 @@ describe("the serve line after a verify names the folder that verify measured", 
     expect(lineHome(home, second)).toBe(home);
   });
 
+  test("service previews keep the checked folder across a different default and reject changed files", async () => {
+    const run = "run_service_line";
+    const folder = weights("service kit's verified model");
+    const { dir } = await keptOn(run, folder);
+    // Linux is the target of this local preview only. No kit program runs.
+    const local = { ...deps({ MODEL: weights("another revision") }), platform: "linux" };
+    for (const action of ["serve", "rollback"] as const) {
+      const preview = await serverKit(action, dir, { model: folder, io }, local);
+      const line = [selfBin(), "kit", action, dir, "--model", folder, "--run"].map(shellQuote).join(" ");
+      expect(preview.data).toMatchObject({ kit_dir: dir, env: { MODEL: folder }, ran: false, line });
+      expect(preview.text).toContain(line);
+      if (action === "rollback") expect(preview.text).toContain("Engine command for reference only. It skips the kit checks.");
+      else expect(preview.data).not.toHaveProperty("engine_line");
+    }
+    writeFileSync(join(dir, "verify", "loads.json"), "{}");
+    for (const action of ["serve", "rollback"] as const) {
+      await expect(serverKit(action, dir, { model: folder, io }, local)).rejects.toMatchObject({ code: "kit_changed" });
+    }
+  });
+
   test.skipIf(!linux)("serve and stock previews preserve an explicit child and its measured folder", async () => {
     const run = "run_srv88";
     const folder = weights("served kit's selected revision");
@@ -1695,6 +1906,11 @@ describe("the serve line after a verify names the folder that verify measured", 
     expect(e).toMatchObject({ code: "verify_not_run", exit: "not_found", data: { reason: "unfinished" } });
     expect(e.next?.map((n) => n.tool)).toEqual(["rightnow_kit_verify"]);
     expect(e.next?.[0]?.arguments).toEqual({ dir, model: folder });
+    const missing = join(root, "missing-choice");
+    const retry = await verifyKit(d, { post: false, last: true }, io, deps({ RIGHTNOW_MODEL_DIR: missing, MODEL: folder })).catch((x: unknown) => x);
+    if (!(retry instanceof CliError)) throw new Error("The older pass was reused");
+    expect(retry).toMatchObject({ code: "verify_not_run", data: { reason: "unfinished" } });
+    expect(retry.next?.[0]?.arguments).toEqual({ dir, model: "<model folder>" });
     let sends = 0;
     const posting = { ...deps(), session: async () => { sends++; return session; } };
     await expect(verifyKit(d, { model: folder, post: true, last: true }, io, posting)).rejects.toMatchObject({
@@ -1741,6 +1957,38 @@ describe("the serve line after a verify names the folder that verify measured", 
     expect(r.text).toContain(`Verified with ${a}. Serve with these same weights.`);
     // The send names the same folder.
     expect(r.next?.find((n) => n.arguments.post === true)?.arguments.model).toBe(a);
+  });
+
+  test("check identifies the chosen source and a saved result cannot silently replace an invalid selection", async () => {
+    const a = weights("preferred-saved"), b = weights("legacy-saved");
+    const { d } = await keptOn("run_model_input", a);
+    const env = { RIGHTNOW_MODEL_DIR: a, MODEL: b };
+    const check = await checkKit(d, {}, deps(env));
+    expect(check.data).toMatchObject({ model_folder: a, model_from: "env", model_env: "folder" });
+    expect(check.text).toContain("RIGHTNOW_MODEL_DIR");
+    expect((await checkKit(d, {}, deps({ MODEL: b }))).text).toContain("MODEL");
+    for (const action of ["serve", "rollback"] as const) {
+      const preview = await serverKit(action, d, { io }, { ...deps(env), platform: "linux" });
+      expect(preview.data).toMatchObject({ ran: false, env: { MODEL: a }, model_from: "env" });
+      expect(preview.data).not.toHaveProperty("env.RIGHTNOW_MODEL_DIR");
+      const explicit = await serverKit(action, d, { model: a, io }, {
+        ...deps({ RIGHTNOW_MODEL_DIR: b, MODEL: b }), platform: "linux",
+      });
+      expect(explicit.data).toMatchObject({ ran: false, env: { MODEL: a }, model_from: "flag" });
+    }
+    const last = (value: string, model?: string) => verifyKit(d, { post: false, last: true, model }, io,
+      deps({ RIGHTNOW_MODEL_DIR: value, MODEL: a }));
+    expect(serveOf(await verifyKit(d, { post: false, last: true }, io, deps(env)))?.arguments.model).toBe(a);
+    for (const wrong of [b, "", join(root, "no-selected-folder")]) {
+      const saved = await last(wrong);
+      expect(serveOf(saved)).toBeUndefined();
+      expect(saved.data).toMatchObject({ verified_folder: a, serve_withheld: "other_folder", posted: false });
+      expect(serveOf(await last(wrong, a))?.arguments.model).toBe(a);
+    }
+    const missing = await checkKit(d, {}, deps({ RIGHTNOW_MODEL_DIR: join(root, "invalid-choice"), MODEL: a }));
+    expect(missing.data).toMatchObject({ model_folder: null, model_env: "not_a_folder" });
+    expect(missing.text).toContain("RIGHTNOW_MODEL_DIR");
+    expect(missing.text).not.toContain("invalid-choice");
   });
 
   test("MODEL naming another folder withholds the serve line and says which folder was verified", async () => {
@@ -2676,7 +2924,7 @@ describe.skipIf(!linux)("a verify that wrote a passing result and then did not f
   }, 30_000);
 });
 
-describe("a command hashes each kit's files once", () => {
+describe("each open checks the signed files, reusing only reliable file identities", () => {
   /** Every file kit opens hash while `fn` runs, by its name in the kit, in order. */
   async function hashedBy(fn: () => Promise<unknown>): Promise<{ result: unknown; hashed: string[] }> {
     const hashed: string[] = [];
@@ -2705,7 +2953,7 @@ describe("a command hashes each kit's files once", () => {
     expect(moved.text).not.toContain("a new run");
   });
 
-  test("inside one command a kit opened again is checked again, and only a file that changed is hashed again; each open outside one hashes all", async () => {
+  test("repeat opens recheck every file on Windows and reuse unchanged hashes on POSIX only within this command", async () => {
     const d = kitDir("run_once01");
     const inside = await hashedBy(() => kitOpensOnce(async () => {
       await openKit(d, keys);
@@ -2713,7 +2961,7 @@ describe("a command hashes each kit's files once", () => {
       return checkKit(d, {}, { keys, machine: () => B200 });
     }));
     expect((inside.result as Result).command).toBe("kit check");
-    expect(inside.hashed.length).toBe(7);
+    expect(inside.hashed.length).toBe(process.platform === "win32" ? 21 : 7);
     expect(new Set(inside.hashed).size).toBe(7);
     const outside = await hashedBy(async () => {
       await openKit(d, keys);
@@ -2734,12 +2982,14 @@ describe("a command hashes each kit's files once", () => {
     expect(r.hashed.filter((n) => n === "op_0001.cubin").length).toBe(2);
   });
 
-  test("deploy opens its kit for each step it takes, and hashes its files once for all of them", async () => {
+  test("deploy reopens the kit at each step and rechecks all bytes on Windows", async () => {
     const d = kitDir("run_once03");
+    let reads = 0;
+    const read = () => { reads++; return openKit(d, keys); };
     const ok = (data: Record<string, unknown>): Result => ({ command: "x", data, text: "" });
     // Each step opens the kit whole, as the kit commands deploy runs do.
     const opened = async <T>(v: T): Promise<T> => {
-      await openKit(d, keys);
+      await read();
       return v;
     };
     const steps: DeploySteps = {
@@ -2747,7 +2997,7 @@ describe("a command hashes each kit's files once", () => {
       check: async () => opened(ok({ run_id: "run_once03", fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: model, warm: true })),
       warm: async () => opened(ok({ warmed: true })),
       verifyLast: async () => {
-        await openKit(d, keys);
+        await read();
         throw new CliError("verify_not_run", "No verify result is kept for this kit yet.", "not_found");
       },
       verifyStart: async () => opened(ok({ state: "running" })),
@@ -2756,7 +3006,8 @@ describe("a command hashes each kit's files once", () => {
     const linuxGpu: StartSystem = { ...REAL_SYSTEM, platform: "linux", gpuPresent: () => true };
     const r = await hashedBy(() => deploy({ id: "run_once03", dir: d, io }, withBackground(steps), linuxGpu));
     expect((r.result as Result).data).toMatchObject({ state: "verifying" });
-    expect(r.hashed.length).toBe(7);
+    expect(reads).toBeGreaterThan(1);
+    expect(r.hashed.length).toBe(process.platform === "win32" ? 7 * reads : 7);
   });
 
   test("kit verify --last with no verify kept says so after the kit's own manifest.json alone is hashed, with the same next step", async () => {
@@ -2784,14 +3035,29 @@ describe("kit manifest: a Deployment that is ready only while the kit is ON (goa
     expect(c.command[5]).toContain(kit.manifest_sha256);
     expect(c.command.slice(6)).toEqual(["--host", "0.0.0.0", "--port", "8000"]);
     expect(c.volumeMounts).toEqual([{ name: "kit", mountPath: "/kit", readOnly: true }, { name: "model", mountPath: "/model", readOnly: true }]);
-    expect(c.env).toContainEqual({ name: "KIT_CACHE", value: KIT_CACHE_DIR });
-    expect(c.env).toContainEqual({ name: "KITOPS_MARKER", value: `${KIT_CACHE_DIR}/kitops-marker.txt` });
+    // An optimized kit's pod serves its own checked copy in its own /tmp: the cache and the markers are the copy's.
+    expect(c.env).toContainEqual({ name: "RIGHTNOW_POD_DIR", value: POD_DIR });
+    expect(c.env).toContainEqual({ name: "KIT_CACHE", value: POD_CACHE });
+    expect(c.env).toContainEqual({ name: "KITOPS_MARKER", value: `${POD_CACHE}/kitops-marker.txt` });
     expect(c.env).toContainEqual({ name: "HF_HUB_OFFLINE", value: "1" });
     expect(c.resources.limits["nvidia.com/gpu"]).toBe(kit.manifest.order.gpu_count);
     expect(dep!.spec.strategy).toEqual({ type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } });
-    expect(dep!.spec.progressDeadlineSeconds).toBe(kit.uk.serve.ready_s + 300);
-    // The engine starting is health; the pod taking traffic is the kit's own word.
-    expect(c.startupProbe.httpGet).toEqual({ path: "/health", port: 8000 });
+    // The pod verifies the kit before it serves: the rollout's deadline and the startup budget hold the copy and the verify's limit.
+    const verifyS = 300 + programLimitS(kit, "verify")!;
+    expect(dep!.spec.progressDeadlineSeconds).toBe(Math.ceil(kit.uk.serve.ready_s + verifyS) + 300);
+    expect(c.startupProbe.failureThreshold).toBe(Math.ceil((kit.uk.serve.ready_s + verifyS) / 10) + 1);
+    // The engine starting is the server's own process (the pod's mark) answering health; the pod taking traffic is the kit's own word.
+    expect(c.startupProbe.httpGet).toBeUndefined();
+    expect(c.startupProbe.exec.command[2]).toStartWith('[ -f "${RIGHTNOW_POD_DIR:?}/serving" ] || exit 1\n');
+    expect(c.startupProbe.exec.command[2]).toContain("http://127.0.0.1:8000/health");
+    // A non-root user with no added rights and no token of the cluster's API.
+    expect(dep!.spec.template.spec.automountServiceAccountToken).toBe(false);
+    expect(dep!.spec.template.spec.securityContext).toEqual({ runAsNonRoot: true, seccompProfile: { type: "RuntimeDefault" } });
+    expect(c.securityContext).toEqual({ allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } });
+    expect(c.command[5]).toContain('CLI = "/usr/local/bin/rightnow"');
+    expect(k.yaml).toContain("# The image must hold the signed rightnow CLI at /usr/local/bin/rightnow");
+    expect(k.yaml).toContain("# A pod whose verify does not pass serves nothing, and its log says why. Nothing falls back to stock.");
+    expect(k.yaml).toContain("# The Service does not limit who reaches the engine.");
     expect(c.readinessProbe.exec.command).toEqual(["sh", "-c", k.probe]);
     expect(svc!.spec.selector).toEqual(dep!.spec.selector.matchLabels);
     expect(k.rollback).toContain(`kubectl rollout undo deployment/${k.name}`);
@@ -2801,7 +3067,8 @@ describe("kit manifest: a Deployment that is ready only while the kit is ON (goa
     expect(k.yaml).toContain("# Not walked on a GPU yet");
     // The cache folder, markers included, lives on the container's own disk: no volume holds it, so a restart starts with none.
     expect(c.volumeMounts.some((v: { mountPath: string }) => KIT_CACHE_DIR.startsWith(v.mountPath))).toBe(false);
-    expect(k.yaml).not.toMatch(/token|secret|password/i);
+    // No secret: the one "token" word is the pod refusing the cluster's own API token.
+    expect(k.yaml.replace('automountServiceAccountToken: false', "")).not.toMatch(/token|secret|password/i);
     // One pod: no disruption budget (it would hold a drain for ever), and the note says how to serve through one.
     expect(docs(k.yaml)).toHaveLength(2);
     expect(k.yaml).toContain("# One pod: a node drained for maintenance takes it down.");
@@ -2817,25 +3084,48 @@ describe("kit manifest: a Deployment that is ready only while the kit is ON (goa
     expect(kubeRefusal({ image: IMAGE, namespace: "a".repeat(64) })).toContain("--namespace");
     expect(kubeRefusal({ image: IMAGE, replicas: 0 })).toContain("--replicas");
     expect(kubeRefusal({ image: IMAGE, name: "kit-one", namespace: "serving", replicas: 2 })).toBeNull();
+    // The CLI's path in the image is a plain absolute path: never a word a shell reads, never one that climbs out.
+    for (const cli of ["rightnow", "/usr/local/bin/../rightnow", "/opt/rightnow cli", "/opt/$HOME/rightnow", "/opt/rightnow;id", "/.rightnow", ""]) {
+      expect(kubeRefusal({ image: IMAGE, cli }), cli).toContain("--cli");
+    }
+    expect(kubeRefusal({ image: IMAGE, cli: "/opt/rightnow-2.6.20/bin/rightnow" })).toBeNull();
   });
 
   // The probe as the pod runs it, against marker files and a health address here.
   const sh = ["sh", "bash"].find((s) => spawnSync(s, ["-c", "exit 0"]).status === 0);
-  test.skipIf(!sh)("a locally signed kit starts once and the same pod refuses a changed mounted file", async () => {
+  // The pod's own process as it starts an optimized kit: a stand-in for the image's CLI verifies the copy, then serves it.
+  test.skipIf(!sh || !posix)("a locally signed kit starts once and the same pod refuses a changed mounted file", async () => {
     const kit = await openKit(kitDir("run_kube03"), keys);
-    const [dep] = docs(kubeManifest(kit, { image: IMAGE }).yaml);
+    const cli = join(root, "pod-cli");
+    writeFileSync(cli, ['#!/bin/sh', 'case "$1 $2" in',
+      '"kit verify") [ "$4" = --model ] && [ "$6" = --no-send ] && [ -f "$3/serve.sh" ] && exit 0 ;;',
+      '"kit serve") cd "$3" && shift 7 && exec sh ./serve.sh "$@" ;;',
+      'esac', 'exit 9', ''].join("\n"));
+    chmodSync(cli, 0o755);
+    const [dep] = docs(kubeManifest(kit, { image: IMAGE, cli }).yaml);
     const [python, ...args] = dep!.spec.template.spec.containers[0].command;
-    const cache = join(root, "pod-cache");
-    const start = () => spawnSync(posix ? python : "python", args, {
-      cwd: kit.dir, timeout: 8_000, encoding: "utf8",
-      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, KIT_CACHE: cache,
-        KITOPS_MARKER: join(cache, "ops"), KITGEN_MARKER: join(cache, "gen") },
-    });
+    let pods = 0;
+    const start = () => {
+      const pod = join(mkdtempSync(join(root, "pod-")), "rightnow");
+      pods++;
+      const r = spawnSync(python!, args, {
+        cwd: kit.dir, timeout: 8_000, encoding: "utf8",
+        env: { PATH: process.env.PATH, MODEL: join(root, "pod-model"), RIGHTNOW_POD_DIR: pod,
+          KITOPS_MARKER: join(pod, "kit/cache/ops"), KITGEN_MARKER: join(pod, "kit/cache/gen") },
+      });
+      return { ...r, pod };
+    };
     const ready = start();
     expect(ready.error).toBeUndefined();
-    expect(ready.stderr).toBe("");
+    expect(ready.stderr).toContain(`rightnow: the verify of kit ${kit.manifest_sha256} ended after`);
+    expect(ready.stderr).not.toContain(join(root, "pod-model"));
     expect(ready.stdout.trim()).toBe("serving");
     expect(ready.status).toBe(0);
+    // The served kit is the pod's private copy, byte for byte the checked one, and the server's start was marked.
+    expect(readFileSync(join(ready.pod, "kit", "serve.sh"))).toEqual(readFileSync(join(kit.dir, "serve.sh")));
+    expect(statSync(ready.pod).mode & 0o777).toBe(0o700);
+    expect(existsSync(join(ready.pod, "serving"))).toBe(true);
+    expect(pods).toBe(1);
     writeFileSync(join(kit.dir, "ops/op_0001.cubin"), Buffer.alloc(50_000, 4));
     const changed = start();
     expect(changed.status).not.toBe(0);

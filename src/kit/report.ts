@@ -1,4 +1,4 @@
-import { retryAfterS, USER_AGENT } from "../api/client.ts";
+import { checkedApiBase, retryAfterS, USER_AGENT } from "../api/client.ts";
 import { sleep } from "../core/clock.ts";
 import { freshen, isKitKey, type Session } from "../auth/session.ts";
 import { CliError, reportedHint } from "../core/errors.ts";
@@ -72,6 +72,10 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
       if (!s || stopped()) return "final";
       // A kit key downloads and does nothing else: its report would only be refused.
       if (isKitKey(s)) return "final";
+      // Reports use their own fetch. Validate the session destination before
+      // refreshing and keep that same checked address through the send.
+      let base: string;
+      try { base = checkedApiBase(s.base); } catch { return "final"; }
       const r = freshen(s).then(
         () => true,
         () => false,
@@ -79,7 +83,7 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
       refreshing.add(r);
       const fresh = await r.finally(() => refreshing.delete(r));
       if (!fresh || stopped()) return "final";
-      const res = await fetch(`${s.base}/optimizations/${runId}/kit/report`, {
+      const res = await fetch(`${base}/optimizations/${runId}/kit/report`, {
         method: "POST",
         headers: { "User-Agent": USER_AGENT, Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${s.creds.access_token}` },
         body: JSON.stringify({ code }),
@@ -140,5 +144,6 @@ export async function reportPullRefusal(e: unknown, session: Session, runId: str
  */
 export function verifyCrashed(code: string | null | undefined, data?: Record<string, unknown>): boolean {
   if (code === "kit_step_timeout") return true;
-  return code === "kit_step_failed" && Array.isArray(data?.log_tail);
+  // The program ran and ended so when its log goes with the error (a private kit's carries no log_tail).
+  return code === "kit_step_failed" && (Array.isArray(data?.log_tail) || typeof data?.log === "string");
 }

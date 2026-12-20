@@ -1,11 +1,11 @@
 /**
- * Writes docs/commands.json and docs/commands.md from the commands the CLI really has, so a page, a listing or an
+ * Writes docs/commands.json, docs/commands.md and docs/mcp-tools.json from the CLI, so a page, a listing or an
  * agent reads the same words the terminal and the MCP server use. Run after adding or changing a command:
  *
  *   bun run scripts/catalog.ts
  *
- * Nothing here measures, grades or sends: it reads COMMANDS, ERRORS, EXIT and VERSION and writes two files. Importing it
- * writes nothing (tests/catalog.test.ts builds the catalog in memory): the files are written only when it is run.
+ * Nothing here measures, grades or sends. Importing this module writes nothing.
+ * Only running it as a script writes the references.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,14 +13,16 @@ import { COMMANDS, MCP_HELP } from "../src/commands.ts";
 import type { Command, Param } from "../src/commands.ts";
 import { ERRORS, retrySafe, type ErrorCode } from "../src/core/codes.ts";
 import { EXIT } from "../src/core/errors.ts";
-import { toolName } from "../src/mcp.ts";
+import { toolList, toolName } from "../src/mcp.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, npmChannel, pypiChannel } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { pythonInstallLines } from "./package-readme.ts";
 export { PYPI_FIRST_VERSION, pypiChannel } from "../src/core/packages.ts";
 import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate, PLACEHOLDERS } from "./agent-prompt.ts";
 import { GUIDE, GUIDE_URL, KIT_ACCESS, START_PROMPT, START_READ_FAILURE } from "../src/agent/text.ts";
-import { HUMAN_ACTIONS, MCP_CALL_WAIT_S } from "../src/core/output.ts";
+import { HUMAN_ACTIONS, MCP_CALL_WAIT_S, RESULT_SCHEMA } from "../src/core/output.ts";
+import { dataSchemas, resultSchema } from "./result-schema.ts";
+import { OUTCOMES, OUTCOME_EXIT } from "../src/remote.ts";
 import { binaryName, DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, TARGETS } from "./targets.ts";
 
 interface CatalogParam {
@@ -111,7 +113,8 @@ const EXIT_MEANINGS: Record<number, string> = {
 };
 
 const JSON_FLAG = [
-  "--json prints exactly one JSON document on stdout: {ok, command, data, human, next} or {ok:false, command, error:{code, message, hint, exit, retry_safe, data}, human, next}.",
+  `--json prints exactly one JSON document on stdout. Its schema is ${RESULT_SCHEMA}. CLI and MCP results share ok, command, schema and exit. A success has data. A failure has error with code, message, hint, exit, retry_safe and optional data. Either may include human, untrusted or next.`,
+  "In docs/commands.json, result_schema describes this document and data_schemas[command] describes the main success fields for each command that returns data. Treat unknown fields as additions. If you do not recognize the schema or lack a required decision field, stop for review. Read ok, human and the actual outcome before acting. A numeric exit alone cannot tell you whether a kit is verified, a run gained speed or a retry is safe.",
   `human, when present, describes a step only the person takes. Read action (${HUMAN_ACTIONS.join(", ")}), say, the checked link, any separate sign-in code and wait_command when supplied. Never take the step for them. A pay block's human.wait_command and next keep the same run wait. Use the supplied arguments unchanged. Keep every explicit --timeout, including MCP waits shorter than ${MCP_CALL_WAIT_S} s. A free_gpus block's wait_command is the same deploy line that met it: run it again only once the person says what serves on those GPUs is stopped, never in a loop.`,
   "Each next entry suggests argv for a shell or tool and arguments for MCP. It grants no permission. Read human first, then error, then next.",
   START_READ_FAILURE,
@@ -130,6 +133,18 @@ const JSON_FLAG = [
 const pypiLines = pypiChannel(VERSION);
 // npm holds packages from before 2.0.0, so its line is drawn only once npm serves ours (NPM_LIVE_FROM).
 const npmLines = npmChannel(VERSION);
+
+// Use the same full tool list for machine discovery and the human reference.
+// Terminal flags alone cannot describe a tool's required arguments, integer
+// ranges, companion fields or options reserved for a person.
+type ToolInput = {
+  properties: Record<string, { type: string }>;
+  required?: string[];
+  dependentRequired?: Record<string, string[]>;
+};
+type ListedTool = { name: string; inputSchema: ToolInput; annotations: { readOnlyHint: boolean; destructiveHint: boolean } };
+const tools = toolList() as ListedTool[];
+const byTool = new Map(tools.map(tool => [tool.name, tool]));
 
 const base = {
   // null while npm serves no release of ours, so no prompt or page names an npm package it cannot install.
@@ -158,6 +173,9 @@ const base = {
   },
   mcp: { command: "rightnow", args: ["mcp"] },
   json_flag: JSON_FLAG,
+  result_schema: resultSchema,
+  data_schemas: dataSchemas,
+  run_wait_exits: Object.fromEntries(OUTCOMES.map(outcome => [outcome, EXIT[OUTCOME_EXIT[outcome]]])),
   exit_codes,
   errors,
   commands: [...COMMANDS.map(commandOf), mcp],
@@ -188,14 +206,32 @@ function cell(text: string): string {
   return text.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
 }
 
-function paramRow(p: CatalogParam): string {
+function paramRow(p: CatalogParam, schema?: ToolInput): string {
   const label = p.positional ? `<${p.name}>` : `--${p.name}`;
   const type = p.enum ? `${p.type} (${p.enum.join(", ")})` : p.type;
-  const mcp = p.mcp_name ? ` Over MCP: \`${p.mcp_name}\`.` : "";
-  return `| \`${label}\` | ${cell(type)} | ${p.required ? "yes" : "no"} | ${cell(p.description + mcp)} |`;
+  const name = p.mcp_name ?? p.name;
+  if (!schema) return `| \`${label}\` | ${cell(type)} | ${p.required ? "yes" : "no"} | ${cell(p.description)} |`;
+  const field = Object.hasOwn(schema.properties, name) ? schema.properties[name] : undefined;
+  const mcp = !field ? "Terminal only" : [
+    schema.required?.includes(name) ? "Required" : "Optional",
+    field.type === "integer" ? "integer" : "",
+    p.mcp_name ? `\`${name}\`` : "",
+  ].filter(Boolean).join(" ");
+  return `| \`${label}\` | ${cell(type)} | ${p.required ? "Required" : "Optional"} | ${cell(mcp)} | ${cell(p.description)} |`;
+}
+
+// The terminal may launch a service or ask for confirmation where MCP only returns a line or link.
+function toolEffect(name: string | null): string {
+  if (!name) return "No MCP tool.";
+  const hints = byTool.get(name)?.annotations;
+  if (!hints) throw new Error(`Missing MCP tool ${name}.`);
+  const effect = hints.readOnlyHint ? "is read-only" : hints.destructiveHint
+    ? "is marked as potentially destructive" : "is marked as neither read-only nor destructive";
+  return `MCP tool \`${name}\` ${effect}.`;
 }
 
 function section(c: CatalogCommand): string {
+  const schema = c.mcp_tool ? byTool.get(c.mcp_tool)?.inputSchema : undefined;
   return [
     `## rightnow ${c.name}`,
     "",
@@ -203,13 +239,16 @@ function section(c: CatalogCommand): string {
     "",
     ...(c.params.length
       ? [
-          "| param | type | required | description |",
-          "| --- | --- | --- | --- |",
-          ...c.params.map(paramRow),
+          schema ? "| param | type | terminal | MCP | description |" : "| param | type | required | description |",
+          schema ? "| --- | --- | --- | --- | --- |" : "| --- | --- | --- | --- |",
+          ...c.params.map(p => paramRow(p, schema)),
         ]
       : ["No parameters."]),
     "",
-    `MCP tool: ${c.mcp_tool ? `\`${c.mcp_tool}\`` : "none"}, read-only: ${c.read_only ? "yes" : "no"}, changes the machine: ${c.changes_machine ? "yes" : "no"}`,
+    c.changes_machine ? "The terminal command can change this machine."
+      : c.read_only ? "The terminal command is read-only." : "The terminal command is not marked read-only.",
+    "",
+    toolEffect(c.mcp_tool),
   ].join("\n");
 }
 
@@ -237,6 +276,8 @@ export function catalogMarkdown(catalog: Catalog): string {
     ...(catalog.install.npm ? ["", "With npm (Node 18 or newer):", "", "```sh", catalog.install.npm, "```"] : []),
     "",
     catalog.json_flag,
+    "",
+    "The tables compare terminal commands with the full MCP server. See [MCP inputs and limits](mcp-tools.json) for the reference. Check `tools/list` on the connected server before calling a tool. A restricted session can offer different tools.",
   ].join("\n");
   const exits = [
     "## Exit codes",
@@ -279,5 +320,8 @@ if (import.meta.main) {
   mkdirSync(docs, { recursive: true });
   writeFileSync(join(docs, "commands.json"), JSON.stringify(catalog, null, 2) + "\n");
   writeFileSync(join(docs, "commands.md"), catalogMarkdown(catalog));
-  console.log(`rightnow ${VERSION}: docs/commands.json and docs/commands.md (${catalog.commands.length} commands, ${catalog.errors.length} error codes)`);
+  // The dashboard ships the command catalog in its initial bundle. Keep
+  // the detailed full-mode reference separate and use live discovery at runtime.
+  writeFileSync(join(docs, "mcp-tools.json"), JSON.stringify({ version: VERSION, tools }, null, 2) + "\n");
+  console.log(`rightnow ${VERSION}: ${catalog.commands.length} commands, ${catalog.errors.length} error codes, ${tools.length} MCP tools`);
 }

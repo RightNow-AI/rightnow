@@ -10,7 +10,7 @@ import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
 import { commandLine, humanLines, humanWaitLine, lineShell, mcpEntry, nextLine, nextStep, personHint, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
 import { colourOn, marks, paintLines, rows, type Marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
-import { ACCESS_RECOVERY, CHECK_ACCESS, CHECK_CONSENT, CLI_PATH, KIT_CONSENT, MEASURE_CONSENT, NEVER, READ_CONSENT, READ_SCOPE, RUN_CONSENT, RUN_STATUS, SERVICE_CONSENT, START_REVIEW, START_STEPS } from "../agent/text.ts";
+import { ACCESS_RECOVERY, CHECK_ACCESS, CHECK_CONSENT, CLI_PATH, KIT_CONSENT, LOCAL_GUIDE, MEASURE_CONSENT, NEVER, READ_CONSENT, READ_SCOPE, RUN_CONSENT, RUN_STATUS, SERVICE_CONSENT, START_REVIEW, START_STEPS } from "../agent/text.ts";
 import type { Command } from "../commands.ts";
 
 /**
@@ -43,6 +43,8 @@ import type { Command } from "../commands.ts";
 export const TARGETS = ["claude"] as const;
 const SETUP_TARGETS = [...TARGETS, "codex"] as const;
 export const SETUP_TARGET_HINT = "Correct only the value of --target. Stop if your agent is not listed.";
+export const CLAUDE_PLAN_PREVIEW = "rightnow mcp --config --plan-only --human";
+export const CLAUDE_PLAN_HINT = "Preview Claude Code planning settings locally. No sign-in or settings change. Keep the CLI path private.\n" + CLAUDE_PLAN_PREVIEW;
 export type Target = (typeof TARGETS)[number];
 
 /** What happened to the skill, as a closed word. */
@@ -308,7 +310,7 @@ export function skillBody(version: string = VERSION, bin: string = selfBin()): s
     "",
     `Use the rightnow CLI with --json on every command. ${byPath}`,
     "",
-    "1. Run `rightnow guide --json` and follow data.guide. " + READ_CONSENT + " With permission, run `rightnow whoami --json` first. Check the workspace and reuse a matching sign-in. " + CHECK_ACCESS + " Only ask for missing run access when the person asked to prepare a run. " + MEASURE_CONSENT + " " + CHECK_CONSENT + " " + RUN_CONSENT + " " + START_STEPS + " " + START_REVIEW,
+    "1. " + LOCAL_GUIDE + " " + READ_CONSENT + " With permission, run `rightnow whoami --json` first. Check the workspace and reuse a matching sign-in. " + CHECK_ACCESS + " Ask for extra access only for a direct submission the person approved, never for browser review. " + MEASURE_CONSENT + " " + CHECK_CONSENT + " " + RUN_CONSENT + " " + START_STEPS + " " + START_REVIEW,
     "2. " + READ_SCOPE + " Once the run ID and workspace are confirmed, run `rightnow run RUN --workspace-id WORKSPACE_ID --workspace SLUG --wait --until done --json` as a background task. When ok is false, read error.code and its hint first: an exit code names an outcome only when data.outcome is set. Match data.outcome to this wait, 0 kit_ready or verified, 3 no_gain, 1 failed, 9 ended or still (report the result without a kit for data.kit_not_taken and show the run page for still, then stop), 6 payment (show the human block once per step. Only the person presses Start or pays. For payment_pending or kit_clearing, wait without requesting a second payment), 130 stopped means the wait stopped. The run can continue, 7 timeout or network trouble. Resume only the same confirmed run. Wait error.data.retry_after_s seconds first when it is set, else sleep 60 first if it ended in under 60 seconds. " + ACCESS_RECOVERY + " With no background task, wait at most 10 minutes in all: run `rightnow run RUN --workspace-id WORKSPACE_ID --workspace SLUG --wait --until done --timeout 300 --json` at most twice, then end your turn with the run page link.",
     RUN_STATUS,
     "3. Tell the person the outcome in one line, and the run page link. Only when the kit is ready, follow the guide from step 7. " + KIT_CONSENT + " " + SERVICE_CONSENT,
@@ -759,9 +761,11 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
   }
   const sys = deps.sys ?? REAL_SETUP;
   const plan = bool(p, "dry-run");
-  const codexTarget = str(p, "target") === "codex";
+  const requested = str(p, "target");
+  const codexTarget = requested === "codex";
   // A mistyped local preview must never fall through to a skill install or account lookup.
   if (p.flags.has("plan-only") && (!codexTarget || !bool(p, "plan-only"))) {
+    if (requested === "claude") throw usage("Claude Code setup does not accept --plan-only.", CLAUDE_PLAN_HINT);
     throw usage("Use --target codex --plan-only to preview local planning.");
   }
   if (codexTarget) {

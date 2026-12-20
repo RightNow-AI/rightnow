@@ -1,26 +1,22 @@
-// POSIX sh installer tests. The installer refuses every install while it
-// carries no pinned release key; a test-local copy pinned to a test key
-// proves the rest of the chain still works end to end.
+// Offline installer tests. Only a temporary copy is pinned to the fixture's
+// disposable test key. Test downloads return local data or fail immediately.
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
 
 const shell = process.platform === "win32" ? "C:/Program Files/Git/bin/sh.exe" : "sh";
 
-// The whole file runs POSIX sh; on Windows there is no sh on PATH by default.
-const itPosix = it.skipIf(process.platform === "win32");
-
 // openssl must be able to do Ed25519 the same way the script probes it:
 // a self-contained round trip. The signature cases are skipped when it cannot.
 const opensslRoundTrip = (): boolean => {
-	if (process.platform === "win32") return false;
+	const openssl = process.platform === "win32" ? "C:/Program Files/Git/mingw64/bin/openssl.exe" : "openssl";
 	const dir = mkdtempSync(path.join(tmpdir(), "rightnow-openssl-probe-"));
 	try {
 		const run = (args: string[]): boolean =>
-			spawnSync("openssl", args, { encoding: "utf8", timeout: 15_000 }).status === 0;
+			spawnSync(openssl, args, { encoding: "utf8", timeout: 15_000, windowsHide: true }).status === 0;
 		const msg = path.join(dir, "msg");
 		writeFileSync(msg, "probe");
 		if (!run(["genpkey", "-algorithm", "ed25519", "-out", `${dir}/probe.pem`])) return false;
@@ -31,14 +27,19 @@ const opensslRoundTrip = (): boolean => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 };
-const hasEd25519 = process.platform === "win32" ? false : opensslRoundTrip();
+const hasEd25519 = opensslRoundTrip();
 const itSigns = it.skipIf(!hasEd25519);
+// Creating native file links may require Windows privileges. The other
+// cases, including the named pipe, run in Git Bash without elevation.
+const itPosix = it.skipIf(process.platform === "win32" || !hasEd25519);
 
 const roots: string[] = [];
 // The wrapper runs with the fixture as its cwd, so the shipped script is
 // named by the absolute path captured at load time (bun test runs from the
 // repository root).
 const shippedScript = path.resolve("scripts/install.sh");
+const floor = /^MIN_RELEASE="([^"]+)"$/mu.exec(readFileSync(shippedScript, "utf8"))![1]!;
+const program = (version: string): string => "#!/bin/sh\nprintf 'rightnow " + version + "\\n'\n";
 const shellPath = (value: string): string =>
 	value.replaceAll("\\", "/").replace(/^([A-Za-z]):/u, (_, drive: string) => `/${drive.toLowerCase()}`);
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
@@ -56,13 +57,13 @@ const fixture = (): Fixture => {
 	const mirror = path.join(root, "mirror");
 	const install = path.join(root, "installed");
 	for (const directory of [mirror, install, path.join(root, "home"), path.join(root, "temp")]) mkdirSync(directory);
-	const bytes = "#!/bin/sh\nprintf 'rightnow 0.1.0 fixture\\n'\n";
+	const bytes = program(floor);
 	return { root, mirror, install, bytes };
 };
 
 const cleanedEnv = (root: string): NodeJS.ProcessEnv => {
 	const env: NodeJS.ProcessEnv = { ...process.env };
-	for (const key of Object.keys(env)) if (/^RIGHTNOW_/iu.test(key)) delete env[key];
+	for (const key of Object.keys(env)) if (/^(?:RIGHTNOW_|CLAUDE_CONFIG_DIR$|BUN_OPTIONS$|BUN_BE_BUN$)/iu.test(key)) delete env[key];
 	env.HOME = shellPath(path.join(root, "home"));
 	env.TEMP = env.TMP = path.join(root, "temp");
 	env.TMPDIR = shellPath(path.join(root, "temp"));
@@ -90,6 +91,17 @@ const writeMirror = (f: Fixture, artifact: string, bytes: string, sums?: string)
 	writeFileSync(path.join(f.mirror, "SHA256SUMS"), sums ?? `${createHash("sha256").update(bytes).digest("hex")}  ${artifact}\n`);
 };
 
+const testKey = generateKeyPairSync("ed25519");
+const pem = testKey.publicKey.export({ type: "spki", format: "pem" }).toString();
+const der = testKey.publicKey.export({ type: "spki", format: "der" });
+const fingerprint = createHash("sha256").update(der.subarray(-32)).digest("hex");
+
+const signSums = (f: Fixture): string => {
+	const sums = readFileSync(path.join(f.mirror, "SHA256SUMS"));
+	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), cryptoSign(null, sums, testKey.privateKey));
+	return pinnedScript(f.root, pem, fingerprint);
+};
+
 // Runs the script with the artifact, SHA256SUMS and SHA256SUMS.sig it needs,
 // against a file:/// mirror, forced to linux-x64 so no uname is involved.
 const runInstall = (script: string, f: Fixture, extra: string[] = [], envExtra: Record<string, string> = {}): ReturnType<typeof spawnSync> => {
@@ -97,7 +109,7 @@ const runInstall = (script: string, f: Fixture, extra: string[] = [], envExtra: 
 	const wrapper = path.join(f.root, "run.sh");
 	writeFileSync(
 		wrapper,
-		[`set -- --target linux-x64 --base-url ${quote(localUrl)} --install-dir installed ${extra.map(quote).join(" ")}`, `. ${quote(shellPath(script))}`].join("\n"),
+		["curl() { return 22; }", `set -- --target linux-x64 --base-url ${quote(localUrl)} --install-dir installed ${extra.map(quote).join(" ")}`, `. ${quote(shellPath(script))}`].join("\n"),
 	);
 	return spawnSync(shell, [shellPath(wrapper)], { cwd: f.root, env: { ...cleanedEnv(f.root), ...envExtra }, encoding: "utf8", windowsHide: true, timeout: 30_000 });
 };
@@ -112,17 +124,18 @@ afterEach(() => {
 	}
 });
 
-itPosix("as shipped, the installer pins a release key and says so when a chosen mirror serves no signature", () => {
+itSigns("as shipped, the installer pins a release key and refuses an unsigned local mirror", () => {
 	expect(readFileSync(shippedScript, "utf8")).toMatch(/^RELEASE_KEY_FINGERPRINT="[0-9a-f]{64}"$/mu);
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
 	const result = runInstall(shippedScript, f);
-	expect(result.status, output(result)).toBe(0);
-	expect(output(result)).toContain("the release signature was NOT checked");
-	expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+	expect(result.status, output(result)).toBe(1);
+	expect(output(result)).toContain("SHA256SUMS.sig could not be downloaded");
+	expect(output(result)).not.toContain("signature was NOT checked");
+	expect(readdirSync(f.install)).toEqual([]);
 });
 
-itPosix("target help explains the local version check and a build that cannot run keeps the old copy", () => {
+itSigns("target help explains the local version check and a build that cannot run keeps the old copy", () => {
 	const f = fixture();
 	const help = runInstall(shippedScript, f, ["--help"]);
 	expect(help.status, output(help)).toBe(0);
@@ -130,7 +143,7 @@ itPosix("target help explains the local version check and a build that cannot ru
 	const installed = path.join(f.install, "rightnow");
 	writeFileSync(installed, f.bytes, { mode: 0o755 });
 	writeMirror(f, "rightnow-linux-x64", "#!/bin/sh\nexit 126\n");
-	const failed = runInstall(shippedScript, f);
+	const failed = runInstall(signSums(f), f, ["--version", floor]);
 	expect(failed.status, output(failed)).toBe(1);
 	expect(output(failed)).toContain("will not run here");
 	expect(output(failed)).toContain("Nothing has been replaced.");
@@ -141,19 +154,19 @@ itPosix("target help explains the local version check and a build that cannot ru
 // Windows (Git Bash, MSYS2, Cygwin): the release file and the installed one carry .exe, an upgrade steps the old one
 // aside before the new one takes its name (Windows will not overwrite a running program), and the PATH advice adds the
 // PowerShell line. Run here with --target windows-x64, so the fixture's shell script stands in for the .exe.
-itPosix("the Windows build installs as rightnow.exe, and an upgrade swaps it in and leaves nothing behind", () => {
+itSigns("the Windows build installs as rightnow.exe, and an upgrade swaps it in and leaves nothing behind", () => {
 	const f = fixture();
 	writeMirror(f, "rightnow-windows-x64.exe", f.bytes);
-	const first = runInstall(shippedScript, f, ["--target", "windows-x64"]);
+	const first = runInstall(signSums(f), f, ["--target", "windows-x64"]);
 	expect(first.status, output(first)).toBe(0);
 	expect(output(first)).toContain("Downloading rightnow-windows-x64.exe");
 	expect(output(first)).toContain("[Environment]::SetEnvironmentVariable('Path'");
 	expect(readFileSync(path.join(f.install, "rightnow.exe"), "utf8")).toBe(f.bytes);
 	expect(existsSync(path.join(f.install, "rightnow"))).toBe(false);
 
-	const newer = f.bytes.replace("fixture", "fixture newer");
+	const newer = program("999.0.0");
 	writeMirror(f, "rightnow-windows-x64.exe", newer);
-	const second = runInstall(shippedScript, f, ["--target", "windows-x64"]);
+	const second = runInstall(signSums(f), f, ["--target", "windows-x64", "--version", "999.0.0"]);
 	expect(second.status, output(second)).toBe(0);
 	expect(output(second)).toContain("Upgrading the rightnow CLI");
 	expect(readFileSync(path.join(f.install, "rightnow.exe"), "utf8")).toBe(newer);
@@ -177,28 +190,30 @@ itSigns("as shipped, the installer refuses a release signed by any other key", (
 // answers like LibreSSL. Skipped where Homebrew's openssl@3 sits at a path the
 // installer also tries, because that one would verify for real.
 const homebrewOpenssl = ["/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"].some((p) => existsSync(p));
-const itNoVerifier = it.skipIf(process.platform === "win32" || homebrewOpenssl);
+const itNoVerifier = it.skipIf(homebrewOpenssl);
 
-const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, libressl = true): ReturnType<typeof spawnSync> => {
-	const bin = path.join(f.root, "fakebin");
-	mkdirSync(bin);
-	writeFileSync(path.join(bin, "curl"), '#!/bin/sh\nfor a; do url="$a"; done\nprintf "%s\\n" "$url" >>"$FAKE_MIRROR/../fetched"\nf="$FAKE_MIRROR/${url##*/}"\n[ -f "$f" ] || exit 22\ncat "$f"\n');
-	chmodSync(path.join(bin, "curl"), 0o755);
-	if (libressl) {
-		writeFileSync(path.join(bin, "openssl"), '#!/bin/sh\ncase "$1" in version) echo "LibreSSL 3.3.6" ;; *) exit 1 ;; esac\n');
-		chmodSync(path.join(bin, "openssl"), 0o755);
-	}
+const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, options: {
+	official?: boolean; libressl?: boolean; script?: string; args?: string[];
+} = {}): ReturnType<typeof spawnSync> => {
 	const wrapper = path.join(f.root, "run.sh");
-	writeFileSync(wrapper, [`set -- --target linux-x64 --base-url https://mirror.example.test/rightnow-cli/0.1.0 --install-dir installed`, `. ${quote(shellPath(shippedScript))}`].join("\n"));
-	const env = { ...cleanedEnv(f.root), PATH: `${bin}:${process.env.PATH ?? ""}`, FAKE_MIRROR: f.mirror, ...envExtra };
-	return spawnSync(shell, [wrapper], { cwd: f.root, env, encoding: "utf8", timeout: 30_000 });
+	const source = options.official ? "" : "--base-url https://mirror.example.test/rightnow-cli";
+	// Define the downloader in the shell itself, so no platform's PATH
+	// handling can cause a test to fetch from a real release host.
+	writeFileSync(wrapper, [
+		'curl() { for a; do url="$a"; done; printf "%s\\n" "$url" >>fetched; f="mirror/${url##*/}"; [ -f "$f" ] || return 22; cat "$f"; }',
+		options.libressl ? 'openssl() { case "$1" in version) echo "LibreSSL 3.3.6" ;; *) return 1 ;; esac; }' : "",
+		`set -- --target linux-x64 ${source} --install-dir installed ${(options.args ?? []).map(quote).join(" ")}`,
+		`. ${quote(shellPath(options.script ?? shippedScript))}`,
+	].join("\n"));
+	const env = { ...cleanedEnv(f.root), ...envExtra };
+	return spawnSync(shell, [shellPath(wrapper)], { cwd: f.root, env, encoding: "utf8", windowsHide: true, timeout: 30_000 });
 };
 
 itNoVerifier("over HTTPS, an openssl that cannot verify Ed25519 stops the install (fails closed)", () => {
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
 	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
-	const result = runHttpsInstall(f);
+	const result = runHttpsInstall(f, {}, { libressl: true });
 	expect(result.status, output(result)).toBe(1);
 	expect(output(result)).toContain("The release signature cannot be checked here: no openssl here can verify Ed25519");
 	expect(output(result)).toContain("LibreSSL 3.3.6");
@@ -208,11 +223,12 @@ itNoVerifier("over HTTPS, an openssl that cannot verify Ed25519 stops the instal
 	expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
 });
 
-itNoVerifier("over HTTPS, RIGHTNOW_ALLOW_UNSIGNED=1 installs without the signature check and says so", () => {
+itNoVerifier("only the default release source can use the deliberate exception on a machine without a verifier", () => {
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
 	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
-	const result = runHttpsInstall(f, { RIGHTNOW_ALLOW_UNSIGNED: "1" });
+	writeFileSync(path.join(f.mirror, "latest"), floor + "\n");
+	const result = runHttpsInstall(f, { RIGHTNOW_ALLOW_UNSIGNED: "1" }, { official: true, libressl: true });
 	expect(result.status, output(result)).toBe(0);
 	expect(output(result)).toContain("RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked");
 	expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
@@ -222,47 +238,220 @@ itNoVerifier("over HTTPS, RIGHTNOW_ALLOW_UNSIGNED=1 installs without the signatu
 itSigns("an HTTPS mirror that serves no signature is refused like a release", () => {
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
-	const result = runHttpsInstall(f, {}, false);
+	const result = runHttpsInstall(f);
 	expect(result.status, output(result)).toBe(1);
 	expect(output(result)).toContain("SHA256SUMS.sig could not be downloaded");
 	expect(readdirSync(f.install)).toEqual([]);
 });
 
-describe("test-pinned installer over a file:/// mirror", () => {
-	const testKey = hasEd25519
-		? (() => {
-				const pair = generateKeyPairSync("ed25519");
-				const pem = pair.publicKey.export({ type: "spki", format: "pem" }).toString();
-				const der = pair.publicKey.export({ type: "spki", format: "der" }) as Buffer;
-				const fingerprint = createHash("sha256").update(der.subarray(der.length - 32)).digest("hex");
-				return { pem, fingerprint, privateKey: pair.privateKey };
-			})()
-		: null;
-
-	const signSums = (f: Fixture, sumsBytes: string): string => {
-		if (!testKey) throw new Error("no test key");
-		const sig = cryptoSign(null, Buffer.from(sumsBytes, "utf8"), testKey.privateKey);
-		writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), sig);
-		return pinnedScript(f.root, testKey.pem, testKey.fingerprint);
+describe("mirror release selection", () => {
+	const artifact = "rightnow-linux-x64";
+	const notices = "THIRD-PARTY-NOTICES.txt";
+	const old = "#!/bin/sh\nprintf 'old launcher ran' >old-ran\nexit 1\n";
+	const prepare = (f: Fixture, body = f.bytes) => {
+		const sum = (text: string, name: string) => createHash("sha256").update(text).digest("hex") + "  " + name + "\n";
+		writeMirror(f, artifact, body, sum(body, artifact) + sum("new notices", notices));
+		writeFileSync(path.join(f.mirror, notices), "new notices");
+		return signSums(f);
+	};
+	const previous = (f: Fixture) => {
+		writeFileSync(path.join(f.install, "rightnow"), old, { mode: 0o755 });
+		writeFileSync(path.join(f.install, notices), "old notices");
+	};
+	const unchanged = (f: Fixture) => {
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(old);
+		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe("old notices");
+		expect(existsSync(path.join(f.root, "old-ran"))).toBe(false);
+		expect(readdirSync(f.install).sort()).toEqual([notices, "rightnow"].sort());
 	};
 
+	it("refuses the unsigned override for explicit file and HTTPS sources before transfer", () => {
+		const f = fixture();
+		const script = prepare(f);
+		const env = { RIGHTNOW_ALLOW_UNSIGNED: "1" };
+		for (const result of [
+			runInstall(script, f, [], env), runHttpsInstall(f, env, { script }),
+			runHttpsInstall(f, { ...env, RIGHTNOW_INSTALL_BASE_URL: "https://releases.rightnowai.co/rightnow-cli/" + floor }, { official: true, script }),
+		]) {
+			expect(result.status, output(result)).toBe(1);
+			expect(output(result)).toContain("Unset RIGHTNOW_ALLOW_UNSIGNED");
+			expect(output(result)).not.toContain("Downloading");
+		}
+		expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+		expect(readdirSync(f.install)).toEqual([]);
+	});
+
+	it("refuses malformed and old mirror pins before any download", () => {
+		const f = fixture();
+		for (const pin of ["vv" + floor, "V" + floor, "01.0.0", "3.03.0", "4.0.00", "1000000.0.0", "9.0.0-a-b",
+			"9.0.0-" + "b".repeat(21), "9.0.0\n9", "0.0.1", floor + "-rc.1"]) {
+			const result = runHttpsInstall(f, {}, { args: ["--version", pin] });
+			expect(result.status, output(result)).toBe(1);
+			expect(output(result)).toMatch(/not a version|is older than/u);
+		}
+		expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+		expect(readdirSync(f.install)).toEqual([]);
+	}, 30_000);
+
+	itSigns("the default signed latest still upgrades in one step and preserves the official version policy", () => {
+		const f = fixture();
+		previous(f);
+		writeFileSync(path.join(f.mirror, "latest"), floor + "\n");
+		const result = runHttpsInstall(f, {}, { official: true, script: prepare(f) });
+		expect(result.status, output(result)).toBe(0);
+		expect(output(result)).toContain("Looking up the newest release.");
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe("new notices");
+		expect(existsSync(path.join(f.root, "old-ran"))).toBe(false);
+		for (const pin of [floor + "-rc.1", "0999.0.0"]) {
+			const pinned = runHttpsInstall(f, {}, { official: true, script: prepare(f, program(pin)), args: ["--version", "v" + pin] });
+			expect(pinned.status, output(pinned)).toBe(0);
+		}
+	}, 30_000);
+
+	itSigns("an unpinned signed mirror can install cleanly and reinstall identical bytes only", () => {
+		const f = fixture();
+		const script = prepare(f);
+		const env = { RIGHTNOW_INSTALL_BASE_URL: "file://" + encodeURI(shellPath(f.mirror)) + "/" };
+		const clean = runHttpsInstall(f, env, { official: true, script });
+		expect(clean.status, output(clean)).toBe(0);
+		expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+		const again = runHttpsInstall(f, {}, { script });
+		expect(again.status, output(again)).toBe(0);
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+		previous(f);
+		const different = runInstall(script, f, [], { RIGHTNOW_ALLOW_OLD: "1" });
+		expect(different.status, output(different)).toBe(1);
+		expect(output(different)).toContain("requires an exact version");
+		unchanged(f);
+		const exact = runHttpsInstall(f, { RIGHTNOW_VERSION: "v" + floor }, { script });
+		expect(exact.status, output(exact)).toBe(0);
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe("new notices");
+		expect(existsSync(path.join(f.root, "old-ran"))).toBe(false);
+	}, 40_000);
+
+	for (const version of ["0.0.1", floor + "-rc.1"]) {
+		itSigns("an old signed mirror needs an exact pin and the explicit opt-in for " + version, () => {
+			const f = fixture();
+			const script = prepare(f, program(version));
+			const env = { RIGHTNOW_ALLOW_OLD: "1" };
+			for (const result of [runInstall(script, f), runInstall(script, f, [], env)]) {
+				expect(result.status, output(result)).toBe(1);
+				expect(output(result)).toContain("is older than");
+			}
+			const mismatch = runInstall(script, f, ["--version", floor], env);
+			expect(mismatch.status, output(mismatch)).toBe(1);
+			expect(output(mismatch)).toContain("not rightnow " + floor);
+			expect(readdirSync(f.install)).toEqual([]);
+			const exact = runInstall(script, f, ["--version", "v" + version], env);
+			expect(exact.status, output(exact)).toBe(0);
+			expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(program(version));
+		}, 40_000);
+	}
+
+	itSigns("checks the whole suffix and accepts a six-digit version and a 20-character suffix", () => {
+		const f = fixture();
+		previous(f);
+		const version = "999999.0.123456-Rc." + "1".repeat(17);
+		const script = prepare(f, program(version).replace("\\n", "\\r\\n"));
+		const mismatch = runInstall(script, f, ["--version", version.toLowerCase()]);
+		expect(mismatch.status, output(mismatch)).toBe(1);
+		expect(output(mismatch)).toContain("not rightnow " + version.toLowerCase());
+		unchanged(f);
+		const exact = runInstall(script, f, ["--version", version]);
+		expect(exact.status, output(exact)).toBe(0);
+		expect(output(exact)).toContain("Installed rightnow " + version + " to ");
+	}, 20_000);
+
+	itSigns("a signed executable still needs one strictly formed version line", () => {
+		const f = fixture();
+		previous(f);
+		for (const line of ["9.0.0", "rightnow v9.0.0", "rightnow 9.01.0", "rightnow 9.0.1234567",
+			"rightnow 9.0.0-", "rightnow 9.0.0-a-b", "rightnow 9.0.0 extra", "rightnow 9.0.0\\nmore",
+			"rightnow 9.0.0\\n", "rightnow 9.0.0\\000"]) {
+			const script = prepare(f, "#!/bin/sh\nprintf '" + line + "\\n'\n");
+			const bad = runInstall(script, f);
+			expect(bad.status, output(bad)).toBe(1);
+			expect(output(bad)).toContain("did not report a valid RightNow version");
+			unchanged(f);
+		}
+	}, 60_000);
+
+	itSigns("a mirror requires the version on stdout alone and empty stderr", () => {
+		const f = fixture();
+		previous(f);
+		for (const body of [
+			f.bytes.trimEnd() + " >&2\n",
+			f.bytes + "printf 'extra diagnostic' >&2\n",
+			f.bytes.replace("\\n'", "'") + "printf '\\n' >&2\n",
+		]) {
+			const bad = runInstall(prepare(f, body), f, ["--version", floor]);
+			expect(bad.status, output(bad)).toBe(1);
+			expect(output(bad)).toContain("did not report a valid RightNow version");
+			expect(output(bad)).not.toContain("extra diagnostic");
+			unchanged(f);
+		}
+	}, 30_000);
+
+	itSigns("checks both signed hashes before running the new file or replacing old notices", () => {
+		const f = fixture();
+		previous(f);
+		for (const file of [artifact, notices]) {
+			const script = prepare(f, f.bytes.replace("#!/bin/sh\n", "#!/bin/sh\n: >new-ran\n"));
+			writeFileSync(path.join(f.mirror, file), "#!/bin/sh\n: >new-ran\n");
+			const bad = runInstall(script, f, ["--version", floor]);
+			expect(bad.status, output(bad)).toBe(1);
+			expect(output(bad)).toContain("checksum mismatch on " + file);
+			expect(existsSync(path.join(f.root, "new-ran"))).toBe(false);
+			unchanged(f);
+		}
+	}, 20_000);
+
+	for (const linked of [true, false]) {
+		const check = linked ? itPosix : itSigns;
+		check("never reads or replaces a " + (linked ? "link" : "named pipe") + ", even with a matching pin", () => {
+			const f = fixture();
+			const script = prepare(f);
+			const dest = path.join(f.install, "rightnow");
+			const target = path.join(f.root, "untouched");
+			// Git Bash and the native Windows filesystem have different
+			// representations for a FIFO. Ask the installer shell about it.
+			const pipe = (cmd: string) => spawnSync(shell, ["-c", cmd], {
+				cwd: f.root, env: cleanedEnv(f.root), timeout: 5_000, windowsHide: true,
+			}).status;
+			writeFileSync(target, f.bytes);
+			if (linked) symlinkSync(target, dest);
+			else expect(pipe("mkfifo installed/rightnow && test -p installed/rightnow")).toBe(0);
+			for (const args of [[], ["--version", floor]]) {
+				const bad = runInstall(script, f, args);
+				expect(bad.status, output(bad)).toBe(1);
+				expect(output(bad)).toContain("must be a regular file");
+				if (linked) expect(lstatSync(dest).isSymbolicLink()).toBe(true);
+				else expect(pipe("test -p installed/rightnow")).toBe(0);
+				expect(readFileSync(target, "utf8")).toBe(f.bytes);
+				expect(existsSync(path.join(f.install, notices))).toBe(false);
+			}
+		}, 40_000);
+	}
+});
+
+describe("test-pinned installer over a file:/// mirror", () => {
 	itSigns("installs a signed artifact and replaces nothing on a checksum mismatch", () => {
-		if (!testKey) return;
 		// install
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", f.bytes);
-		const sums = readFileSync(path.join(f.mirror, "SHA256SUMS"), "utf8");
-		const script = signSums(f, sums);
+		const script = signSums(f);
 		const result = runInstall(script, f);
 		expect(result.status, output(result)).toBe(0);
 		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
-		expect(output(result)).toContain(`Signature verified. SHA256SUMS was signed by release key ${testKey.fingerprint}`);
+		expect(output(result)).toContain(`Signature verified. SHA256SUMS was signed by release key ${fingerprint}`);
 		expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
 
 		// tamper: SHA256SUMS changed after signing
 		const f2 = fixture();
 		writeMirror(f2, "rightnow-linux-x64", f2.bytes);
-		signSums(f2, readFileSync(path.join(f2.mirror, "SHA256SUMS"), "utf8"));
+		signSums(f2);
 		writeFileSync(path.join(f2.mirror, "SHA256SUMS"), `deadbeef  rightnow-linux-x64\n`);
 		writeFileSync(path.join(f2.install, "rightnow"), "previous binary");
 		const result2 = runInstall(path.join(f2.root, "install-pinned.sh"), f2);
@@ -274,14 +463,14 @@ describe("test-pinned installer over a file:/// mirror", () => {
 
 // The report ends with lines a person or an agent pastes as they are: the full path, doctor before login. They run
 // before PATH is set. A Windows or macOS build says it cannot run kit steps, so nobody serves a kit from it.
-itPosix("the last lines are full-path commands with doctor before login, and only a Linux build runs kit steps", () => {
+itSigns("the last lines are full-path commands with doctor before login, and only a Linux build runs kit steps", () => {
 	const commandLine = (text: string, words: string): { index: number; file: string } => {
 		const match = new RegExp(`^ {2}'([^']+)' ${words}$`, "mu").exec(text);
 		return { index: match?.index ?? -1, file: match?.[1] ?? "" };
 	};
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
-	const linux = runInstall(shippedScript, f);
+	const linux = runInstall(signSums(f), f);
 	expect(linux.status, output(linux)).toBe(0);
 	const text = output(linux);
 	const doctor = commandLine(text, "doctor");
@@ -298,15 +487,16 @@ itPosix("the last lines are full-path commands with doctor before login, and onl
 	// A person reads these lines: no --json on them. The MCP entry follows them.
 	expect(text).not.toMatch(/' (?:doctor|login) --json$/mu);
 	expect(text.indexOf('{"mcpServers"')).toBeGreaterThan(login.index);
-	expect(doctor.file.endsWith("/installed/rightnow")).toBe(true);
-	expect(readFileSync(doctor.file, "utf8")).toBe(f.bytes);
+	const installed = path.join(f.install, "rightnow");
+	expect(doctor.file).toBe(shellPath(installed));
+	expect(readFileSync(installed, "utf8")).toBe(f.bytes);
 	expect(text).not.toContain("cannot run kit steps");
 	expect(text.slice(text.indexOf("Installed "))).not.toMatch(/[;–—]/u);
 
 	for (const [target, artifact] of [["windows-x64", "rightnow-windows-x64.exe"], ["darwin-arm64", "rightnow-darwin-arm64"]]) {
 		const g = fixture();
 		writeMirror(g, artifact!, g.bytes);
-		const other = runInstall(shippedScript, g, ["--target", target!]);
+		const other = runInstall(signSums(g), g, ["--target", target!]);
 		expect(other.status, output(other)).toBe(0);
 		expect(output(other)).toContain("This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.");
 		expect(commandLine(output(other), "doctor").index).toBeGreaterThan(-1);
@@ -315,10 +505,10 @@ itPosix("the last lines are full-path commands with doctor before login, and onl
 
 // A coding agent runs the binary as an MCP server: the report prints the entry for its settings, with the binary's
 // absolute path as JSON, and one line when the folder is not on PATH (the entry works anyway).
-itPosix("it ends with the MCP entry for a coding agent, naming the installed binary by its full path, as JSON that parses", () => {
+itSigns("it ends with the MCP entry for a coding agent, naming the installed binary by its full path, as JSON that parses", () => {
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
-	const run = runInstall(shippedScript, f);
+	const run = runInstall(signSums(f), f);
 	expect(run.status, output(run)).toBe(0);
 	const text = output(run);
 	const doctor = new RegExp(`^ {2}'([^']+)' doctor$`, "mu").exec(text);
@@ -337,19 +527,19 @@ itPosix("it ends with the MCP entry for a coding agent, naming the installed bin
 	const folder = path.posix.dirname(doctor![1]!);
 	expect(text).toContain(`${folder} is not on your PATH: the entry names the full path, so it works anyway.`);
 	// Installed again with the folder on PATH, the entry stays and the line goes.
-	const onPath = runInstall(shippedScript, f, [], { PATH: `${folder}:${process.env.PATH ?? ""}` });
+	const onPath = runInstall(signSums(f), f, [], { PATH: f.install + path.delimiter + (process.env.PATH ?? "") });
 	expect(onPath.status, output(onPath)).toBe(0);
 	expect(output(onPath)).toContain(entries[0]!);
 	expect(output(onPath)).not.toContain("the entry names the full path, so it works anyway.");
 });
 
 describe("the release floor", () => {
-	itPosix("a pinned release older than the floor is refused before anything is downloaded", () => {
+	it("a pinned release older than the floor is refused before anything is downloaded", () => {
 		const f = fixture();
-		const run = spawnSync(shell, [shippedScript, "--version", "0.1.2", "--install-dir", shellPath(f.install)], { cwd: f.root, env: cleanedEnv(f.root), encoding: "utf8", timeout: 60_000 });
+		const run = runHttpsInstall(f, {}, { official: true, args: ["--version", "0.1.2"] });
 		expect(run.status).toBe(1);
 		expect(run.stderr).toContain("0.1.2 is older than");
-		expect(run.stderr).not.toContain("Downloading");
+		expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
 		expect(readdirSync(f.install)).toEqual([]);
 	});
 
@@ -373,11 +563,11 @@ describe("another program named rightnow", () => {
 	};
 
 	for (const [name, older] of [["its bash wrapper", OLDER_WRAPPER], ["a pip launcher of it", OLDER_PIP]] as const) {
-		it(`${name} at the install path is set aside beside it, unchanged, and the new binary takes the name`, () => {
+		itSigns(`${name} at the install path is set aside beside it, unchanged, and the new binary takes the name`, () => {
 			const f = fixture();
 			writeMirror(f, "rightnow-linux-x64", f.bytes);
 			writeFileSync(path.join(f.install, "rightnow"), older);
-			const result = runInstall(shippedScript, f, [], pathEnv(f));
+			const result = runInstall(signSums(f), f, ["--version", floor], pathEnv(f));
 			expect(result.status, output(result)).toBe(0);
 			expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
 			expect(readFileSync(path.join(f.install, "rightnow.older"), "utf8")).toBe(older);
@@ -386,12 +576,12 @@ describe("another program named rightnow", () => {
 		});
 	}
 
-	it("a second install keeps the first set-aside copy and names a new one", () => {
+	itSigns("a second install keeps the first set-aside copy and names a new one", () => {
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", f.bytes);
 		writeFileSync(path.join(f.install, "rightnow.older"), "kept from before\n");
 		writeFileSync(path.join(f.install, "rightnow"), OLDER_WRAPPER);
-		const result = runInstall(shippedScript, f, [], pathEnv(f));
+		const result = runInstall(signSums(f), f, ["--version", floor], pathEnv(f));
 		expect(result.status, output(result)).toBe(0);
 		expect(readFileSync(path.join(f.install, "rightnow.older"), "utf8")).toBe("kept from before\n");
 		const named = readdirSync(f.install).filter((n) => /^rightnow\.older\.\d+$/u.test(n));
@@ -399,25 +589,25 @@ describe("another program named rightnow", () => {
 		expect(readFileSync(path.join(f.install, named[0]!), "utf8")).toBe(OLDER_WRAPPER);
 	});
 
-	it("an earlier rightnow of ours, or any other file, is replaced as before and nothing is set aside", () => {
+	itSigns("an earlier rightnow of ours, or any other file, is replaced as before and nothing is set aside", () => {
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", f.bytes);
 		writeFileSync(path.join(f.install, "rightnow"), "#!/bin/sh\nprintf 'rightnow 0.0.9\\n'\n");
-		const result = runInstall(shippedScript, f, [], pathEnv(f));
+		const result = runInstall(signSums(f), f, ["--version", floor], pathEnv(f));
 		expect(result.status, output(result)).toBe(0);
 		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
 		expect(readdirSync(f.install).filter((n) => n.includes("older"))).toEqual([]);
 		expect(output(result)).not.toContain("older program");
 	});
 
-	it("an older program's launcher earlier on PATH is named with how to fix it, and left as it is", () => {
+	itSigns("an older program's launcher earlier on PATH is named with how to fix it, and left as it is", () => {
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", f.bytes);
 		const earlier = path.join(f.root, "earlier");
 		mkdirSync(earlier);
 		writeFileSync(path.join(earlier, "rightnow"), OLDER_PIP);
 		chmodSync(path.join(earlier, "rightnow"), 0o755);
-		const result = runInstall(shippedScript, f, [], pathEnv(f, earlier));
+		const result = runInstall(signSums(f), f, [], pathEnv(f, earlier));
 		expect(result.status, output(result)).toBe(0);
 		expect(output(result)).toContain("Another rightnow comes first on your PATH:");
 		expect(output(result)).toContain("It is an older, unrelated program (the Python package rightnow-cli 1.x).");
@@ -428,7 +618,7 @@ describe("another program named rightnow", () => {
 		expect(readFileSync(path.join(earlier, "rightnow"), "utf8")).toBe(OLDER_PIP);
 	});
 
-	it("any other rightnow earlier on PATH is named, and left as it is", () => {
+	itSigns("any other rightnow earlier on PATH is named, and left as it is", () => {
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", f.bytes);
 		const earlier = path.join(f.root, "earlier");
@@ -436,7 +626,7 @@ describe("another program named rightnow", () => {
 		const other = "#!/bin/sh\necho other\n";
 		writeFileSync(path.join(earlier, "rightnow"), other);
 		chmodSync(path.join(earlier, "rightnow"), 0o755);
-		const result = runInstall(shippedScript, f, [], pathEnv(f, earlier));
+		const result = runInstall(signSums(f), f, [], pathEnv(f, earlier));
 		expect(result.status, output(result)).toBe(0);
 		expect(output(result)).toContain("Another rightnow comes first on your PATH:");
 		expect(output(result)).toContain("Typing rightnow runs that one, not this one.");
@@ -459,32 +649,32 @@ describe("the Bun variables of the shell that installs", () => {
 		"#!/bin/sh",
 		'case "$(printf \'%s\' "${BUN_BE_BUN:-}" | tr A-Z a-z)" in "" | 0 | false | no | off) ;; *) printf \'1.4.2\\n\'; exit 0 ;; esac',
 		'if [ -n "${BUN_OPTIONS:-}" ]; then printf \'error: preload not found "./absent-preload.ts"\\n\' >&2; exit 1; fi',
-		"printf 'rightnow 0.1.0 fixture\\n'",
+		`printf 'rightnow ${floor}\\n'`,
 		"",
 	].join("\n");
 
-	it("a stray preload in BUN_OPTIONS and BUN_BE_BUN=1 neither stop the install nor change the version it reads", () => {
+	itSigns("a stray preload in BUN_OPTIONS and BUN_BE_BUN=1 neither stop the install nor change the version it reads", () => {
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", BUN_LIKE);
-		const result = runInstall(shippedScript, f, [], { BUN_OPTIONS: "--preload ./absent-preload.ts", BUN_BE_BUN: "1" });
+		const result = runInstall(signSums(f), f, [], { BUN_OPTIONS: "--preload ./absent-preload.ts", BUN_BE_BUN: "1" });
 		const text = output(result);
 		expect(result.status, text).toBe(0);
-		expect(text).toContain("Installed rightnow 0.1.0 fixture to ");
+		expect(text).toContain(`Installed rightnow ${floor} to `);
 		expect(text).toContain("BUN_OPTIONS and BUN_BE_BUN are set in this shell. rightnow is built with Bun, which reads them\nbefore rightnow starts, so the lines below may not run here. Unset them first:\n\n  unset BUN_OPTIONS BUN_BE_BUN\n");
 		expect(text.indexOf("unset BUN_OPTIONS")).toBeLessThan(text.indexOf("Next, check this machine"));
 		expect(text).not.toContain("absent-preload");
 		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(BUN_LIKE);
 	});
 
-	it("one of them is named alone, and values Bun reads as off are not named", () => {
+	itSigns("one of them is named alone, and values Bun reads as off are not named", () => {
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", BUN_LIKE);
-		const one = runInstall(shippedScript, f, [], { BUN_OPTIONS: "--smol", BUN_BE_BUN: "0" });
+		const one = runInstall(signSums(f), f, [], { BUN_OPTIONS: "--smol", BUN_BE_BUN: "0" });
 		expect(one.status, output(one)).toBe(0);
 		expect(output(one)).toContain("BUN_OPTIONS is set in this shell. rightnow is built with Bun, which reads it\n");
 		expect(output(one)).toContain("  unset BUN_OPTIONS\n");
 		expect(output(one)).not.toContain("BUN_BE_BUN");
-		const none = runInstall(shippedScript, f, [], { BUN_OPTIONS: "", BUN_BE_BUN: "false" });
+		const none = runInstall(signSums(f), f, [], { BUN_OPTIONS: "", BUN_BE_BUN: "false" });
 		expect(none.status, output(none)).toBe(0);
 		expect(output(none)).not.toContain("set in this shell");
 	});
@@ -492,7 +682,7 @@ describe("the Bun variables of the shell that installs", () => {
 
 // setup agent puts the skill where Claude Code reads it. The installer names it after doctor and login while no skill is
 // in Claude Code's folder, or one an older rightnow wrote; a skill of this version, or a file of the person's own, needs
-// no line. The fixture is rightnow 0.1.0.
+// no line. The fixture uses the current release floor.
 describe("the line for Claude Code", () => {
 	const stamped = (version: string): string => `---\nname: rightnow\n---\n<!-- written by rightnow setup agent ${version} sha256:${"0".repeat(64)} -->\n\n# RightNow\n`;
 	const install = (skill: string | null, extra: string[] = []) => {
@@ -503,12 +693,12 @@ describe("the line for Claude Code", () => {
 			mkdirSync(path.join(claude, "skills", "rightnow"), { recursive: true });
 			writeFileSync(path.join(claude, "skills", "rightnow", "SKILL.md"), skill);
 		}
-		const result = runInstall(shippedScript, f, extra, { CLAUDE_CONFIG_DIR: shellPath(claude) });
+		const result = runInstall(signSums(f), f, extra, { CLAUDE_CONFIG_DIR: shellPath(claude) });
 		expect(result.status, output(result)).toBe(0);
 		return output(result);
 	};
 
-	it("with no skill there, it follows doctor and login, before the MCP entry", () => {
+	itSigns("with no skill there, it follows doctor and login, before the MCP entry", () => {
 		const text = install(null);
 		const login = /^ {2}'([^']+)' login$/mu.exec(text);
 		expect(login, text).not.toBeNull();
@@ -521,29 +711,30 @@ describe("the line for Claude Code", () => {
 		expect(text.indexOf('{"mcpServers"')).toBeGreaterThan(at);
 	});
 
-	it("an older skill names its version and this one; this version's, a newer one or the person's own file needs no line", () => {
+	itSigns("an older skill names its version and this one; this version's, a newer one or the person's own file needs no line", () => {
 		const older = install(stamped("0.0.9"));
 		expect(older).toContain("checks your sign-in with RightNow");
-		expect(older).toMatch(/^The RightNow skill for Claude Code is from rightnow 0\.0\.9\. To bring it to 0\.1\.0:\n\n {2}'[^']+' setup agent$/mu);
+		expect(older).toContain(`The RightNow skill for Claude Code is from rightnow 0.0.9. To bring it to ${floor}:\n\n`);
+		expect(older).toMatch(/^ {2}'[^']+' setup agent$/mu);
 		// A Windows CRLF copy is read the same.
-		expect(install(stamped("0.0.9").replace(/\n/gu, "\r\n"))).toContain("is from rightnow 0.0.9. To bring it to 0.1.0:");
-		for (const skill of [stamped("0.1.0"), stamped("0.2.0"), "---\nname: rightnow\n---\nmine\n"]) {
+		expect(install(stamped("0.0.9").replace(/\n/gu, "\r\n"))).toContain(`is from rightnow 0.0.9. To bring it to ${floor}:`);
+		for (const skill of [stamped(floor), stamped("999.0.0"), "---\nname: rightnow\n---\nmine\n"]) {
 			expect(install(skill)).not.toMatch(/setup agent|can write the skill/u);
 		}
 	});
 
-	// Run with --target windows-x64, so the fixture's shell script stands in for the .exe (as above, POSIX only).
-	itPosix("the Windows build names the PowerShell line: Git Bash's own window gives rightnow no terminal", () => {
+	// Run with --target windows-x64, so the fixture's shell script stands in for the .exe.
+	itSigns("the Windows build names the PowerShell line: Git Bash's own window gives rightnow no terminal", () => {
 		const folder = "O’Neil ‘tools’ ‚v2‛";
 		const text = install(null, ["--target", "windows-x64", "--install-dir", folder]);
 		const entry = text.split("\n").find((line) => line.trim().startsWith('{"mcpServers"'));
 		const exe = JSON.parse(entry!).mcpServers.rightnow.command as string;
-		expect(exe).toEndWith(`/${folder}/rightnow.exe`);
+		expect(shellPath(exe)).toEndWith(`/${folder}/rightnow.exe`);
 		expect(text).toContain(`/${folder}/rightnow.exe' doctor`);
 		expect(text).toContain(`/${folder}/rightnow.exe' mcp --config --version-only --human`);
 		const ps = exe.replace(/['\u2018-\u201b]/gu, "$&$&");
 		expect(text).toContain(`Then, for Claude Code, in PowerShell:\n\n  & '${ps}' setup agent\n`);
-		expect(text).toContain(`+ ';${path.posix.dirname(ps)}', 'User')`);
+		expect(text).toContain(`+ ';${path.dirname(ps)}', 'User')`);
 		expect(text).toContain("run this line in PowerShell.");
 	});
 });
@@ -551,13 +742,15 @@ describe("the line for Claude Code", () => {
 if (!existsSync(shippedScript)) throw new Error("run bun test from the repository root");
 
 describe("a company network in the way", () => {
-	it("names the two addresses to allow and the other way to install, and installs nothing", () => {
+	it("separates installer and kit hosts, names the alternative, and installs nothing", () => {
 		const f = fixture();
-		const env = { ...cleanedEnv(f.root), https_proxy: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", RIGHTNOW_INSTALL_DIR: shellPath(f.install) };
+		// A missing fake file simulates a blocked download without network access.
 		for (const args of [[], ["--version", "999.0.0"]]) {
-			const r = spawnSync(shell, [shippedScript.replaceAll("\\", "/"), ...args], { cwd: f.root, encoding: "utf8", env, timeout: 60_000 });
+			const r = runHttpsInstall(f, {}, { official: true, args });
 			expect(r.status).toBe(1);
-			expect(r.stderr).toContain("must allow releases.rightnowai.co and www.rightnowai.co.");
+			expect(r.stderr).toContain("Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443.");
+			expect(r.stderr).toContain("Kit downloads use storage.googleapis.com.");
+			expect(r.stderr).not.toMatch(/\*\.|[?&]X-Goog-/i);
 			expect(r.stderr).toContain("npm i -g rightnow-cli");
 			expect(readdirSync(f.install)).toEqual([]);
 		}

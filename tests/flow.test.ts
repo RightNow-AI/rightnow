@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import type { Io } from "../src/core/output.ts";
@@ -13,9 +13,10 @@ import { fakeApi, makeKit, sampleOp, sha, testKeys, ukManifest, type Fake, type 
 import { withPlan } from "./verify-sample.ts";
 
 /**
- * The whole customer road after the run, chained in one test against the fake API: pull the paid kit, check it, serve
- * it, verify it and post the numbers, roll it back, then take the run's next kit with `rightnow update` (verified here
- * and posted before it is switched to), serve it through the kit home, and go back with `--back`. tests/road.test.ts
+ * The whole customer road after the run, chained in one test against the fake API: pull the paid kit, check it, verify
+ * it and post the numbers (it serves only after that), serve it, roll it back, then take the run's next kit with
+ * `rightnow update` (verified here and posted before it is switched to), serve it through the kit home, and go back
+ * with `--back`. tests/road.test.ts
  * runs the road before the kit (sign-in, runs, trace) through the CLI's own entry. Each piece has its own tests; this
  * one proves the pieces fit
  * (the folder pull leaves is the folder the programs accept, the posted body is what the server stores). The kit is in
@@ -82,7 +83,7 @@ afterAll(() => {
 });
 
 // The whole road in one test: many steps and processes, so the 5 s default is too short on a busy CI runner.
-test("pull, check, serve, verify --post, rollback, update, serve the new kit, --back", async () => {
+test("pull, check, verify --post, serve, rollback, update, serve the new kit, --back", async () => {
   const pulled = await pullKit({ session, id: "run_flow01", dir: join(dir, "kits"), keys });
   const kit = await openKit(pulled.kit_dir, keys);
   expect(kit.manifest.run_id).toBe("run_flow01");
@@ -95,12 +96,15 @@ test("pull, check, serve, verify --post, rollback, update, serve the new kit, --
   // with the install lines, as before (the buyer paid for the kit, never for stock).
   const upgraded: Report = { ...B200, engine: { name: "vllm", version: "0.12.0" } };
   await expect(stepCommand(pulled.kit_dir, "serve", { io: terminal, model, run: true }, { ...deps, machine: () => upgraded })).rejects.toMatchObject({ code: "kit_does_not_fit" });
+  // A first use starts nothing: an optimized kit serves only after its own verify passed on this model folder.
+  await expect(stepCommand(pulled.kit_dir, "serve", { io: terminal, model }, deps)).rejects.toMatchObject({ code: "start_refused", data: { reason: "not_verified" } });
+  expect(existsSync(join(pulled.kit_dir, "../state"))).toBe(false);
+  const v = await verifyCommand(pulled.kit_dir, { model, post: true, last: false }, io, deps);
+  expect(v.verdict).toBe("verified");
   const served = await stepCommand(pulled.kit_dir, "serve", { io: terminal, model }, deps);
   expect(served.run?.stopped).toBe(true);
   const state = () => readFileSync(join(pulled.kit_dir, "../state"), "utf8").trim();
   expect(state()).toBe("serving kit_run_flow01");
-  const v = await verifyCommand(pulled.kit_dir, { model, post: true, last: false }, io, deps);
-  expect(v.verdict).toBe("verified");
   const stored = api.verifies.get("run_flow01") as { kit: { sha256: string; kit_manifest_sha256: string }; loads: { ours: { tok_s_per_user: number } }[] };
   expect(stored.kit.sha256).toBe(kit.manifest.archive.sha256);
   expect(stored.kit.kit_manifest_sha256).toBe(sha(UK));

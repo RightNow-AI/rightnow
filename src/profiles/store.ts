@@ -1,0 +1,201 @@
+import { createHash } from "node:crypto";
+import {
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { configDir, ownerOnlyFolder, ownerOnlyProfilePath, safeProfileParent, withProfilePathChecks } from "../auth/store.ts";
+import { CliError, usage } from "../core/errors.ts";
+import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
+import { activeProfile, withProfile, type ProfileContext } from "./context.ts";
+
+/** A local selection is never an authentication result. No host, token or kit
+ * path is configurable here. Only this module reads the profile's local name. */
+export interface Profile {
+  name: string;
+  workspace: string;
+  workspace_id: string;
+  environment: string | null;
+}
+
+type Env = Record<string, string | undefined>;
+const SCHEMA = "rightnow-profile.v1";
+const FILE = "profile.json";
+const LABEL = /^[a-z][a-z0-9_-]{0,31}$/;
+const directoryName = (name: string) => createHash("sha256").update(SCHEMA + "\0" + name).digest("hex");
+const unavailable = () => new CliError("profile_unavailable", "The local profile could not be read safely.", "machine",
+  "Check the profile folder and its permissions. Keep the original profile selected.");
+const missing = () => new CliError("profile_not_found", "No local profile has that name.", "not_found",
+  "Check the spelling with rightnow profile list in your terminal.");
+const exists = () => new CliError("profile_exists", "That profile already exists.", "refused",
+  "Check it with rightnow profile show or save a separate profile under a new name.");
+
+function checkName(name: string): void {
+  if (!LABEL.test(name)) throw usage("Start a profile name with a lowercase letter. Use up to 32 lowercase letters, digits, underscores or dashes.");
+}
+
+function valid(p: Profile): boolean {
+  return typeof p.name === "string" && LABEL.test(p.name) && typeof p.workspace === "string" && SLUG.test(p.workspace) &&
+    !!checkedWorkspaceId(p.workspace_id) && (p.environment === null || (typeof p.environment === "string" && LABEL.test(p.environment)));
+}
+
+function encode(p: Profile): string {
+  return JSON.stringify({ schema: SCHEMA, name: p.name, workspace: p.workspace, workspace_id: p.workspace_id, environment: p.environment }) + "\n";
+}
+
+function local<T>(work: () => T): T {
+  try {
+    // A nested invocation must resolve names from the original collection,
+    // never create a collection inside the prior profile's sign-in folder.
+    return withProfile(undefined, () => withProfilePathChecks(work));
+  } catch (e) {
+    if (e instanceof CliError && ["profile_unavailable", "profile_not_found", "profile_exists"].includes(e.code)) throw e;
+    // Filesystem errors include paths. Never relay one to a user or agent.
+    throw unavailable();
+  }
+}
+
+function folder(path: string, kind: "parent" | "root" | "child" = "root"): boolean {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return false;
+  if (!st.isDirectory() || st.isSymbolicLink() ||
+    (process.platform === "win32" ? (kind === "parent" ? !safeProfileParent(path) : !ownerOnlyProfilePath(path, true, kind === "root"))
+      : st.uid !== process.getuid!() || (st.mode & (kind === "parent" ? 0o022 : 0o077)) !== 0)) {
+    throw unavailable();
+  }
+  return true;
+}
+
+export function privateCollection(env: Env, create: boolean, kind: "profiles" | "resumes"): string | undefined {
+  const config = configDir(env);
+  if (!isAbsolute(config) || (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(config))) throw unavailable();
+  // Keep the sign-in folder free of unrelated files. Distinct config folders,
+  // even siblings, get independent profiles. No name is part of a path.
+  const normalized = resolve(config);
+  const parent = dirname(normalized);
+  if (normalized === parent) throw unavailable();
+  // A selected profile already owns a protected directory. Keep the run
+  // index beside its auth directory, never inside the sign-in store.
+  if (kind === "resumes" && activeProfile()) {
+    if (!folder(parent) || !folder(normalized, "child")) throw unavailable();
+    return parent;
+  }
+  if (!create && !lstatSync(parent, { throwIfNoEntry: false })) return undefined;
+  if (create && !folder(parent, "parent")) {
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    if (!folder(parent, "parent")) throw unavailable();
+  }
+  // Expand Windows short names before choosing the collection. Its sign-in
+  // folder may not exist yet. Never follow a link at that final component.
+  let namespace = normalized;
+  if (process.platform === "win32") {
+    const info = lstatSync(normalized, { throwIfNoEntry: false });
+    if (info?.isSymbolicLink()) throw unavailable();
+    namespace = (info ? realpathSync.native(normalized) : join(realpathSync.native(parent), basename(normalized))).toLowerCase();
+  }
+  const path = join(parent, "rightnow-" + kind + "-" + directoryName(namespace).slice(0, 32));
+  if (!create && kind === "resumes" && !lstatSync(path, { throwIfNoEntry: false })) return undefined;
+  if (!create && !folder(parent, "parent")) return undefined;
+  if (!folder(path)) {
+    if (!create) return undefined;
+    // Only the new profile folder belongs to us. Never change the permissions
+    // of the existing config folder or a folder supplied by someone else.
+    const made = mkdirSync(path, { recursive: true, mode: 0o700 });
+    if (made && !ownerOnlyFolder(path)) throw unavailable();
+    if (!folder(path)) throw unavailable();
+  }
+  return path;
+}
+
+const root = (env: Env, create: boolean) => privateCollection(env, create, "profiles");
+
+function paths(dir: string) {
+  return { configDir: join(dir, "auth"), cacheDir: join(dir, "cache"), kitDir: join(dir, "kits") };
+}
+
+function read(base: string, key: string): Profile {
+  const dir = join(base, key);
+  if (!folder(dir)) throw missing();
+  for (const path of Object.values(paths(dir))) if (!folder(path, "child")) throw unavailable();
+  const file = join(dir, FILE);
+  const info = lstatSync(file);
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 1024 ||
+      (process.platform === "win32" ? !ownerOnlyProfilePath(file, false)
+        : info.uid !== process.getuid!() || (info.mode & 0o077) !== 0)) throw unavailable();
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) throw unavailable();
+    const buffer = Buffer.alloc(info.size + 1);
+    if (readSync(fd, buffer, 0, buffer.length, 0) !== info.size) throw unavailable();
+    const body = buffer.toString("utf8", 0, info.size);
+    const p = JSON.parse(body);
+    // Reject extra and repeated fields, including any caller-supplied paths.
+    if (!p || !valid(p) || encode(p) !== body || directoryName(p.name) !== key) throw unavailable();
+    return { name: p.name, workspace: p.workspace, workspace_id: p.workspace_id, environment: p.environment };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Publish a complete private folder once. Never replace an existing sign-in,
+ * even if another terminal wins the same name during a concurrent save. */
+export function saveProfile(profile: Profile, env: Env = process.env): void {
+  checkName(profile.name);
+  if (!valid(profile)) throw usage("Check the workspace slug, API workspace ID and optional environment label.");
+  local(() => {
+    const base = root(env, true)!;
+    const target = join(base, directoryName(profile.name));
+    if (folder(target)) throw exists();
+    const stage = mkdtempSync(join(base, ".new-"));
+    const file = join(stage, FILE);
+    const children = Object.values(paths(stage));
+    try {
+      if (!ownerOnlyFolder(stage) || !folder(stage)) throw unavailable();
+      for (const child of children) mkdirSync(child, { mode: 0o700 });
+      const fd = openSync(file, "wx", 0o600);
+      try {
+        writeFileSync(fd, encode(profile));
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        renameSync(stage, target);
+      } catch (e) {
+        if (folder(target)) throw exists();
+        throw e;
+      }
+    } catch (e) {
+      // Remove only the entries this invocation staged. Never walk a tree.
+      try { unlinkSync(file); } catch {}
+      for (const child of children) { try { rmdirSync(child); } catch {} }
+      try { rmdirSync(stage); } catch {}
+      throw e;
+    }
+  });
+}
+
+export function listProfiles(env: Env = process.env): Profile[] {
+  return local(() => {
+    const base = root(env, false);
+    if (!base) return [];
+    return readdirSync(base).filter(s => /^[0-9a-f]{64}$/.test(s)).map(key => read(base, key))
+      .sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1);
+  });
+}
+
+export function loadProfile(name: string, env: Env = process.env): { profile: Profile; context: ProfileContext } {
+  checkName(name);
+  return local(() => {
+    const base = root(env, false);
+    if (!base) throw missing();
+    const key = directoryName(name);
+    const profile = read(base, key);
+    if (profile.name !== name) throw unavailable();
+    const context = Object.freeze({ ...paths(join(base, key)), storeNamespace: basename(base) + "/" + key,
+      workspace: profile.workspace, workspaceId: profile.workspace_id,
+      tokenOverride: !!env.RIGHTNOW_TOKEN });
+    return { profile, context };
+  });
+}

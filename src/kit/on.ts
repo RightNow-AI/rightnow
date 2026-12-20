@@ -268,7 +268,11 @@ export interface KitWatch {
  * wrote before it answered is read, so no request's text is ever in it. Past `limitMs` (the time the kit's own verify gives
  * an engine to get ready) it says once that nothing was read, and looks no more. It never stops or holds the engine.
  */
-export function watchKit(url: string, log: string, say: (k: KitOn, answered: boolean) => void, o: { ops: readonly KitOp[] | null; limitMs: number; everyMs?: number }): KitWatch {
+export function watchKit(url: string, log: string, say: (k: KitOn, answered: boolean) => void, o: {
+  ops: readonly KitOp[] | null; limitMs: number; everyMs?: number;
+  /** The new foreground child must still match its selected private folder. */
+  beforeReady?: () => boolean;
+}): KitWatch {
   const deadline = performance.now() + o.limitMs;
   const controller = new AbortController();
   let over = false;
@@ -282,6 +286,7 @@ export function watchKit(url: string, log: string, say: (k: KitOn, answered: boo
     const up = answered && left > 0;
     if (up || left <= 0) {
       over = true;
+      if (up && o.beforeReady?.() === false) return;
       found = up ? readLog(log, o.ops) : { on: null, why: null };
       if (lost && found.on === true) found = { on: null, why: null };
       say(found, up);

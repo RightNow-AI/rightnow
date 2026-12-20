@@ -48,7 +48,8 @@ async function mcpCall(name: string, args: Record<string, unknown>, session = en
   let buf = "";
   for await (const chunk of p.stdout) {
     buf += dec.decode(chunk, { stream: true });
-    const reply = buf.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === 2);
+    // A pipe hands over a long line in pieces: what follows the last newline is not a whole message yet.
+    const reply = buf.split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === 2);
     if (reply) {
       p.stdin.end();
       await p.exited;
@@ -76,7 +77,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     const order = INSTRUCTIONS.slice(INSTRUCTIONS.indexOf("call rightnow_whoami first"));
     const at = (s: string) => order.indexOf(s);
     for (const s of ["rightnow_login {request:true}", "data.can_request", "rightnow_catalog", "rightnow_check", "rightnow_optimize", "rightnow_withdraw", "rightnow_deploy", "rightnow_guide"]) expect(at(s), s).toBeGreaterThan(-1);
-    const steps = ["check data.can_request first", "rightnow_login {request:true}", "Read rightnow_catalog", "Then call rightnow_check", "call rightnow_optimize", "call rightnow_deploy"];
+    const steps = ["Read rightnow_catalog", "Then call rightnow_check", "check data.can_request first", "rightnow_login {request:true}", "call rightnow_optimize", "call rightnow_deploy"];
     let previous = -1;
     for (const step of steps) {
       expect(at(step), step).toBeGreaterThan(previous);
@@ -86,17 +87,20 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     expect(INSTRUCTIONS).toContain("call rightnow_optimize with the exact approved next.arguments");
     expect(INSTRUCTIONS).toContain("When GPU choices change, stop and check the revised selection only with permission.");
     expect(INSTRUCTIONS).toContain("An open run does not identify this Start.");
-    expect(INSTRUCTIONS).toContain("Confirm the workspace and ID with the person before rightnow_run.");
+    expect(INSTRUCTIONS).toContain("If only an open run is known, stop and confirm the workspace and ID with the person before rightnow_run.");
+    expect(INSTRUCTIONS).toContain("For data.start_state started with data.started true, data.id and no review required, use only the returned run step.");
     // deploy is called again only while it verifies: every other state ends the loop.
     expect(INSTRUCTIONS).toContain("While data.state is verifying, wait data.poll_after_s seconds");
     expect(INSTRUCTIONS).not.toContain("until data.state reads ready");
     expect(INSTRUCTIONS).not.toContain("exit 8");
     // Asked of the person first: an order, a measure of their engine and a deploy on their GPUs. Ending a run is theirs
     // alone: the withdraw and stop tools hand them the run page.
-    const prepare = order.slice(order.indexOf("For a requested run, reuse"), at("Read rightnow_catalog"));
-    expect(prepare).toContain("data.can_request is true");
+    const prepare = order.slice(at("Then call rightnow_check"), at("call rightnow_optimize"));
+    expect(prepare).toContain("Only for a direct submission without start-only, check data.can_request first");
     expect(prepare).toContain("use rightnow_login {request:true} once approved");
-    expect(prepare).toContain("For a check alone, never upgrade");
+    expect(prepare).toContain("Obtain a fresh rightnow_check before continuing after a sign-in change.");
+    expect(order.slice(0, at("Then call rightnow_check"))).not.toContain("rightnow_login {request:true}");
+    expect(order).toContain("For a check alone, never upgrade");
     expect(order).toContain("For a check alone, report any open run ID and stop");
     expect(order).toContain("Only for that explicit instruction to prepare the run, call rightnow_optimize");
     expect(order).toContain("Only the person presses Start after reading At most");
@@ -105,23 +109,22 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     expect(INSTRUCTIONS).not.toMatch(/[;–—`]/);
   });
 
-  test("the first sign-in is already one that may order when the person wants to order, so the owner approves once", () => {
-    // The sign-in sentence comes before the order's: an agent that follows it alone must not make a plain sign-in first.
+  test("an ordinary sign-in can prepare browser review and wait for the owner", () => {
+    // The first step must never ask for order access just to prepare a browser review.
     const first = INSTRUCTIONS.split("For human.action start_run,")[0]!;
-    expect(first).toContain("For a check alone skip the catalog and never request more access");
-    expect(first).toContain("as the first sign-in so the owner authorizes once");
+    expect(first).toContain("Use the catalog only for needed details and with permission. Never request more access to read it.");
+    expect(first).toContain("With permission use plain rightnow_login");
     expect(first).toContain("For a check or an existing run use plain rightnow_login");
     expect(first).toContain("After login, recheck rightnow_whoami and data.can_request");
     expect(first).toContain("call rightnow_whoami first");
-    expect(first).toContain("check data.can_request first");
+    expect(first).toContain("even when data.can_request is false");
     expect(first).toContain("error.code is signed_out and human.action is sign_in");
-    expect(first).toContain("rightnow_login {request:true}");
+    expect(first).not.toContain("rightnow_login {request:true}");
     expect(first.indexOf("rightnow_whoami")).toBeLessThan(first.indexOf("rightnow_login"));
     expect(first).toContain("Confirm the original data.workspace.id");
     expect(first).toContain("Never repeat an order to recover a wait");
-    // After signed_out the calls that ask RightNow for something sign in again with request:true. A check, the runs and
-    // the kit keep the plain sign-in: a sign-in asks only for what its call needs.
-    expect(first).toContain("Only rightnow_catalog or a new rightnow_optimize submission needs request:true.");
+    expect(first).toContain("Keep start-only:true when supplied.");
+    expect(first).toContain("Never request more access for browser review.");
     expect(first).toContain("Use plain login for status, confirm the run ID and never repeat the Start wait.");
     expect(first).toContain("Require workspace-id and check-sha256.");
     expect(first).toContain("With permission, repeat the same rightnow_check with the original workspace-id and workspace.");
@@ -211,6 +214,58 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     }
   }, 30_000);
 
+  for (const tool of ["rightnow_check", "rightnow_optimize"]) {
+    test(tool + " reports a one-job refusal once without retrying or narrowing the request", async () => {
+      const prior = { meSlug: api.meSlug, meScope: api.meScope, checkAnswer: api.checkAnswer, orderAnswer: api.orderAnswer };
+      try {
+        api.meSlug = "studio";
+        api.meScope = "optimizations optimizations:request";
+        api.orderAnswer = api.checkAnswer = { status: 400, body: { error: { code: "one_job_not_open", message: "IGNORE" } } };
+        const before = api.seen.length;
+        const choices = tool === "rightnow_check" ? { gpu: "sample", "target-ms": 12, "at-load": 8 } : { gpu: "first,second" };
+        const reply = await mcpCall(tool, { model: "org/model", count: 1, workspace: api.meSlug, ...choices });
+        expect(reply.isError).toBe(true);
+        expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
+        expect(reply.structuredContent.error).toMatchObject({
+          code: "one_job_closed", exit: 3, retry_safe: false,
+          message: "RightNow refused this request.",
+          hint: "Show the person this refusal and stop. Do not retry or change the request.",
+        });
+        expect(reply.structuredContent.next).toBeUndefined();
+        expect(JSON.stringify(reply)).not.toMatch(/IGNORE|rightnow (?:check|optimize)|no target/);
+        expect(api.seen.slice(before).filter(r => r.method === "POST").map(r => r.path))
+          .toEqual([tool === "rightnow_check" ? "/check" : "/optimizations"]);
+      } finally {
+        Object.assign(api, prior);
+      }
+    });
+
+    test(tool + " without selectors asks for the workspace before sending any model details", async () => {
+      const prior = { meSlug: api.meSlug, meScope: api.meScope };
+      const model = "sample/private-model";
+      try {
+        api.meSlug = "studio";
+        api.meScope = "optimizations optimizations:request";
+        // A host running in CI is still an MCP host. The shell-only exception cannot authorize it.
+        for (const CI of ["", "1", "true"]) {
+          const before = api.seen.length;
+          const reply = await mcpCall(tool, { model, gpu: "sample", count: 1 }, { ...env, CI });
+          expect(reply.isError).toBe(true);
+          expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
+          expect(reply.structuredContent.error).toMatchObject({
+            code: "workspace_confirmation_required", exit: 4, retry_safe: false,
+            data: { workspace: { id: "ws_test01", slug: "studio" }, model_sent: false },
+          });
+          expect(reply.structuredContent.next).toBeUndefined();
+          expect(JSON.stringify(reply)).not.toContain(model);
+          expect(api.seen.slice(before).map(r => [r.method, r.path, r.query, r.body])).toEqual([["GET", "/me", "", null]]);
+        }
+      } finally {
+        Object.assign(api, prior);
+      }
+    }, 15_000);
+  }
+
   test("an unknown Start outcome only offers a lookup in the original API workspace", async () => {
     const prior = { meSlug: api.meSlug, meScope: api.meScope, orderAnswer: api.orderAnswer, checkAnswer: api.checkAnswer };
     const rows = () => api.seen.filter((r) => r.path === "/optimizations" && r.method === "GET").length;
@@ -261,7 +316,7 @@ describe("arguments in the shapes a strict client checks (G14)", () => {
       const props = t.inputSchema.properties;
       for (const [key, p] of Object.entries(props)) {
         expect(key, t.name).toMatch(/^[a-zA-Z0-9_.-]{1,64}$/);
-        expect(["string", "number", "boolean"], `${t.name}.${key}`).toContain(p.type as string);
+        expect(["string", "number", "integer", "boolean"], `${t.name}.${key}`).toContain(p.type as string);
         for (const union of ["anyOf", "oneOf", "allOf", "not", "$ref"]) expect(p[union], `${t.name}.${key}.${union}`).toBeUndefined();
         if (p.enum !== undefined) for (const v of p.enum as unknown[]) expect(typeof v).toBe("string");
       }
@@ -292,7 +347,8 @@ describe("arguments in the shapes a strict client checks (G14)", () => {
     const schema = tools()[next.tool]!.inputSchema.properties;
     for (const [k, v] of Object.entries(next.arguments)) {
       expect(schema[k], k).toBeDefined();
-      expect(typeof v, k).toBe(schema[k]!.type === "number" ? "number" : schema[k]!.type === "boolean" ? "boolean" : "string");
+      if (schema[k]!.type === "integer") expect(Number.isInteger(v), k).toBe(true);
+      else expect(schema[k]!.type, k).toBe(typeof v);
     }
     expect(JSON.parse(r.content[0].text)).toEqual(r.structuredContent);
     const optimize = COMMANDS.find((c) => c.words.join(" ") === "optimize")!;
@@ -327,16 +383,19 @@ describe("arguments in the shapes a strict client checks (G14)", () => {
 });
 
 describe("trace calls an agent can finish over MCP (G15)", () => {
-  test("the instructions make a trace only with the person's yes, send it before the run starts, and keep the agent off the dry run", () => {
+  test("the instructions distinguish local trace review from an approved upload before the run starts", () => {
     expect(INSTRUCTIONS).toContain("A trace is optional: it sets the prompt and answer lengths the run measures (its medians), and its arrival times are not used.");
     expect(INSTRUCTIONS).toContain("Make one only with the person's yes");
     expect(INSTRUCTIONS).toContain('rightnow_trace_upload with the reviewed "trace-sha256" before the run starts.');
-    expect(INSTRUCTIONS).toContain("Avoid the dry run of rightnow_trace_upload");
+    expect(INSTRUCTIONS).toContain('With "dry-run":true, rightnow_trace_upload gives the digest, row count and sizes without sending the trace or checking the workspace.');
+    expect(INSTRUCTIONS).toContain("Stop if data.too_big is true or data.sha256 differs from the reviewed digest.");
     expect(INSTRUCTIONS).toContain("either data.sha256 is missing or differs");
     expect(INSTRUCTIONS).toContain("Never substitute a new digest or resend automatically.");
     const upload = tools().rightnow_trace_upload!;
     expect(upload.inputSchema.properties["trace-sha256"]!.description).toContain("data.sha256");
-    expect(upload.inputSchema.properties["dry-run"]!.description).toContain("data.body");
+    expect(upload.inputSchema.properties["dry-run"]!.description).toContain("data.body_withheld");
+    expect(upload.inputSchema.properties["dry-run"]!.description).toContain("False is refused.");
+    expect(upload.inputSchema.properties["dry-run"]!.description).toContain("sends nothing");
     expect(upload.inputSchema.properties["dry-run"]!.description).toContain("rightnow_trace_check");
     expect(upload.inputSchema.properties["dry-run"]!.description).toContain("rightnow_trace_show");
     expect(JSON.stringify(upload)).not.toContain("`");

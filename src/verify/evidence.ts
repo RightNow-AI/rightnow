@@ -36,11 +36,14 @@ function uniqueNames(text: string): boolean {
   return true;
 }
 
-/** Only called after a full open. Bind the parsed bytes to the signed list again because a
- * measurement can take hours. A changed or unreadable member supplies no positive evidence. */
-function member(kit: LocalKit, name: typeof PLAN | typeof UK_MANIFEST): Record<string, unknown> | null {
-  const file = kit.manifest.files.find(f => f.path === name);
-  if (!file || file.bytes > 64 * 1024 * 1024) return null;
+type Source = Pick<LocalKit, "dir" | "manifest">;
+
+/** Bind the bytes we parse to the signed list, both before running a program
+ * and after a long measurement. A changed member supplies no evidence. */
+function member(kit: Source, name: typeof PLAN | typeof UK_MANIFEST): Record<string, unknown> | null {
+  const files = kit.manifest.files.filter(f => f.path === name);
+  const file = files[0];
+  if (files.length !== 1 || !file || file.bytes > 64 * 1024 * 1024) return null;
   const path = join(kit.dir, name);
   if (!privateFolder(dirname(path), SELF) || realpathSync(path) !== path) return null;
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -59,6 +62,32 @@ function member(kit: LocalKit, name: typeof PLAN | typeof UK_MANIFEST): Record<s
     return object(value) && uniqueNames(text) ? value : null;
   } finally {
     closeSync(fd);
+  }
+}
+
+/** A legacy plan is a complete signed member, never a missing or unreadable one. */
+function readPlan(kit: Source) {
+  const signed = kit.manifest.files.find(f => f.path === PLAN);
+  if (!signed) return null;
+  const plan = member(kit, PLAN);
+  const manifest = member(kit, UK_MANIFEST);
+  if (!plan || !manifest) return null;
+  const loads = manifest.loads;
+  if (!Array.isArray(loads) || !loads.length || loads.length > 64 || !loads.every(n => positive(n) && n <= 4096) ||
+    new Set(loads).size !== loads.length || !ordered(plan.loads, loads)) return null;
+  const listed = Array.isArray(manifest.files) ? manifest.files.filter(f => object(f) && f.path === PLAN) : [];
+  if (listed.length !== 1 || Object.keys(listed[0]).length !== 3 ||
+    listed[0].bytes !== signed.bytes || listed[0].sha256 !== signed.sha256) return null;
+  return { manifest, plan, loads };
+}
+
+export function legacyPlan(kit: Source): boolean {
+  try {
+    const bound = readPlan(kit);
+    return !!bound && !Object.hasOwn(bound.plan, "replay") && object(bound.manifest.figures) &&
+      bound.manifest.figures.grade === "envelope" && !Object.hasOwn(bound.manifest.figures, "closeness");
+  } catch {
+    return false;
   }
 }
 
@@ -132,25 +161,25 @@ function completeEngagement(ops: unknown, raw: unknown, summary: Measured["engag
 
 /** Consistency only. Do not grade the timings, alter the program's verdict, or project any
  * additional member of the local files into a report, message or machine response. */
-export function resultMatches(kit: LocalKit, m: Measured, raw: unknown, text: string): boolean {
-  if (m.verdict !== "verified" || !kit.uk.optimized) return true;
+export function resultMatches(kit: LocalKit, m: Measured, raw: unknown, text: string, binding: string | null): boolean {
+  if (m.verdict !== "verified" || (!kit.uk.optimized && !kit.uk.private_model)) return true;
   try {
     if (!object(raw) || !uniqueNames(text) || (m.sold_grade !== null && m.sold_grade !== kit.uk.grade)) return false;
     if (object(raw.kit) && raw.kit.run != null && raw.kit.run !== kit.manifest.run_id) return false;
+    // A private verifier matched the signed file contents and observed the very tree the CLI recorded.
+    // The optional local field is consumed here only. A public kit still needs no local binding.
+    if (kit.uk.private_model) {
+      if (!binding || !/^[0-9a-f]{64}$/.test(binding) || /^0+$/.test(binding) ||
+          !object(raw.weights) || Object.keys(raw.weights).length !== 2 ||
+          raw.weights.state !== "same" || raw.weights.local_binding_sha256 !== binding) return false;
+      if (!kit.uk.optimized) return true;
+    }
     const old = !Object.hasOwn(raw, "stopped") && !Object.hasOwn(raw, "reuse") && !Object.hasOwn(raw, "closeness") &&
       [raw.stock, raw.ours].every(side => !object(side) || !Object.hasOwn(side, "under_load")) &&
       (!Array.isArray(raw.loads) || raw.loads.every(row => object(row) && !Object.hasOwn(row, "confirmed")));
-    const signed = kit.manifest.files.find(f => f.path === PLAN);
-    if (!signed) return false;
-    const plan = member(kit, PLAN);
-    const manifest = member(kit, UK_MANIFEST);
-    if (!plan || !manifest || !completeEngagement(manifest.ops, raw.engaged, m.engaged)) return false;
-    const loads = manifest.loads;
-    if (!Array.isArray(loads) || !loads.length || loads.length > 64 || !loads.every(n => positive(n) && n <= 4096) ||
-      new Set(loads).size !== loads.length || !ordered(plan.loads, loads)) return false;
-    const listed = Array.isArray(manifest.files) ? manifest.files.filter(f => object(f) && f.path === PLAN) : [];
-    if (listed.length !== 1 || Object.keys(listed[0]).length !== 3 ||
-      listed[0].bytes !== signed.bytes || listed[0].sha256 !== signed.sha256) return false;
+    const bound = readPlan(kit);
+    if (!bound || !completeEngagement(bound.manifest.ops, raw.engaged, m.engaged)) return false;
+    const { manifest, plan, loads } = bound;
     const fit = manifest.fit;
     if (!object(fit) || typeof fit.gpu !== "string" || typeof fit.engine !== "string" ||
       kit.manifest.order.engine_version !== fit.engine) return false;
@@ -166,6 +195,7 @@ export function resultMatches(kit: LocalKit, m: Measured, raw: unknown, text: st
         row.in_flight === loads[i] && (row.gain ?? 0) > 0 &&
         [row.stock, row.ours].every(r => r && r.errors === 0 && r.requests > 0 && (r.tok_s_per_user ?? 0) > 0));
     }
+    if (manifest.run !== kit.manifest.run_id || !object(raw.kit) || raw.kit.run !== manifest.run) return false;
     if (m.engine_version !== fit.engine ||
       !object(raw.machine) || raw.machine.gpu_type !== fit.gpu || raw.machine.engine !== fit.engine ||
       !object(raw.stock) || raw.stock.engine !== fit.engine || !object(raw.ours) || raw.ours.engine !== fit.engine) return false;

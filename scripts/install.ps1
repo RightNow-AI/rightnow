@@ -19,12 +19,9 @@
 # one for Linux, macOS and Git Bash): the same files, the same pinned key, the
 # same order of checks, the same refusals.
 #
-# The check fails closed. It goes on unchecked in exactly two cases: the files
-# come from an explicit file:/// mirror that serves no SHA256SUMS.sig, or
-# RIGHTNOW_ALLOW_UNSIGNED=1 says to skip a missing signature on purpose. Both
-# say on their own line that the signature was not checked, and the checksum
-# comparison still runs and still refuses a bad file. What is never skipped: a
-# signature that fails. It ends the install.
+# Every mirror, including a local folder, must serve the signed SHA256SUMS.
+# Only the official source allows an explicit opt-in below when the signature
+# is missing. A bad signature or a checksum mismatch always ends the install.
 #
 # The installer does not change your PATH unless you ask it to (-AddToPath, or
 # RIGHTNOW_ADD_TO_PATH=1). Without that it prints the one line that adds the
@@ -35,27 +32,30 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.19'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.19
+#   $env:RIGHTNOW_VERSION = '2.6.21'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.21
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.19" or "v2.6.19".
-#                                           Default: the newest release. A
-#                                           release older than MIN_RELEASE is
-#                                           refused unless RIGHTNOW_ALLOW_OLD=1.
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.21" or "v2.6.21".
+#                                           Default: the newest release, which
+#                                           must meet MIN_RELEASE. A pin below
+#                                           that minimum also requires
+#                                           RIGHTNOW_ALLOW_OLD=1.
 #   RIGHTNOW_INSTALL_DIR      -InstallDir   Default: %USERPROFILE%\.local\bin
 #                                           (where install.sh puts it under Git
 #                                           Bash, so both installers agree).
 #   RIGHTNOW_INSTALL_BASE_URL -BaseUrl      Take the files from this directory
 #                                           URL instead of a release: HTTPS, or
 #                                           an explicit file:/// mirror. Skips
-#                                           the version lookup.
+#                                           the latest lookup. Pin the exact
+#                                           version to replace a different copy.
 #   RIGHTNOW_ADD_TO_PATH=1    -AddToPath    Add the folder to your user PATH.
 #   RIGHTNOW_PROXY_WINDOWS_SIGNIN=1         Send your Windows sign-in to a
 #                                           company proxy that asks for one.
 #                                           Off by default.
 #
 # RIGHTNOW_ALLOW_UNSIGNED=1 is the one escape hatch, and it has no parameter on
-# purpose: it lets an install go on when the source serves no SHA256SUMS.sig.
+# purpose: it lets an official install go on if SHA256SUMS.sig is missing.
+# A mirror refuses this option even if it has the signature.
 # An ordinary install never needs it, and it never overrides a signature that
 # is served and fails.
 #
@@ -70,6 +70,20 @@
 #
 # Report anything that fails a signature to security@rightnowai.co.
 
+# .SYNOPSIS
+# Installs the rightnow CLI for Windows.
+# .DESCRIPTION
+# Use outbound HTTPS on port 443. The installer comes from www.rightnowai.co
+# and downloads the program from releases.rightnowai.co. Sign-in and API
+# requests use www.rightnowai.co. Kit downloads use storage.googleapis.com.
+# Allow only the hosts you need. Never share a signed download link.
+# .PARAMETER Version
+# The newest official release must meet the minimum version. For an official
+# release below that minimum, pin it with -Version or RIGHTNOW_VERSION and set
+# RIGHTNOW_ALLOW_OLD=1. Signature checks still apply.
+# .PARAMETER BaseUrl
+# Use a signed HTTPS or file:/// mirror. To replace a different copy, name the
+# exact version with -Version or RIGHTNOW_VERSION. The same minimum applies.
 param(
 	[string]$Version = '',
 	[string]$InstallDir = '',
@@ -112,7 +126,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$shadowed = @(Get-Alias -ErrorAction SilentlyContinue | Where-Object { $_.Name -in @(
 		'Say', 'Fail', 'Get-Sha256Hex', 'Get-BytesSha256Hex', 'EdMod', 'EdInv', 'EdInt', 'EdAdd', 'EdMul', 'EdEqual', 'EdDecode',
 		'Test-Ed25519', 'ConvertFrom-Hex', 'Test-Ed25519Works', 'Get-ReleaseKey', 'Assert-HttpsUri', 'Get-MirrorFolder',
-		'Get-HttpClient', 'Save-RnFile', 'Get-ManifestHash', 'Read-Signature', 'Invoke-Version') } | ForEach-Object { $_.Name })
+		'Get-HttpClient', 'Save-RnFile', 'Get-ManifestHash', 'Read-Signature', 'Assert-MirrorFloor', 'Invoke-Version') } | ForEach-Object { $_.Name })
 	if ($shadowed.Count -gt 0) {
 		Write-Host ('rightnow install: this window has an alias named like a step of this installer (' + ($shadowed -join ', ') + '), so it would not run as written. Nothing has been installed.') -ForegroundColor Red
 		Write-Host '  Run it in a new PowerShell window.' -ForegroundColor Red
@@ -122,7 +136,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 
 	$DOWNLOAD_BASE_DEFAULT = 'https://releases.rightnowai.co/rightnow-cli'
 	# What a person behind a company proxy can do about a download that did not arrive.
-	$BLOCKED_HINT = 'If a company proxy or firewall is in the way, it must allow releases.rightnowai.co and www.rightnowai.co.'
+	$BLOCKED_HINT = 'Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com.'
 	$OTHER_WAY_HINT = 'Where npm works, this installs the same signed program: npm i -g rightnow-cli'
 	$ARTIFACT = 'rightnow-windows-x64.exe'
 	$BINARY = 'rightnow.exe'
@@ -130,13 +144,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
 
-	# The oldest release a default install takes from `latest`. That file is
+	# The minimum version for official releases. The `latest` file is
 	# not signed, and every older release still verifies, so without this floor
 	# whoever can rewrite it could hand out an old release. This file is served
 	# by the website, not the release bucket, and the release upload refuses a
-	# release whose installers name another floor. A pinned -Version is the
-	# caller's own choice and is not held to it.
-	$MIN_RELEASE = '2.6.19'
+	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
+	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
+	$MIN_RELEASE = '2.6.21'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -472,6 +486,16 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		return , $decoded
 	}
 
+	# A prerelease of the minimum stable version is older than that release.
+	function Assert-MirrorFloor([string]$Name, [bool]$Pinned) {
+		$number = [version]($Name -replace '-.*$', '')
+		$belowFloor = $number -lt [version]$MIN_RELEASE -or ($number -eq [version]$MIN_RELEASE -and $Name.Contains('-'))
+		if ($belowFloor -and (-not $Pinned -or $env:RIGHTNOW_ALLOW_OLD -ne '1')) {
+			Fail "the mirror version $Name is older than $MIN_RELEASE. Nothing has been replaced." @(
+				'Use a current signed release or install from the official source.')
+		}
+	}
+
 	# Runs $Exe --version with no stdin and returns @(exitCode, output). It runs
 	# without BUN_OPTIONS and BUN_BE_BUN: the binary carries the Bun runtime,
 	# which reads them before rightnow starts, and no build flag turns them off.
@@ -481,7 +505,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# $info.EnvironmentVariables: Windows PowerShell 5.1 cannot build that list
 	# when the window holds two names that differ only in case (PowerShell
 	# started from Cygwin or MSYS, or given both Path and PATH).
-	function Invoke-Version([string]$Exe) {
+	function Invoke-Version([string]$Exe, [bool]$Mirror) {
 		$info = New-Object System.Diagnostics.ProcessStartInfo
 		$info.FileName = $Exe
 		$info.Arguments = '--version'
@@ -502,8 +526,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			$errTask = $process.StandardError.ReadToEndAsync()
 			$outTask = $process.StandardOutput.ReadToEndAsync()
 			if (-not $process.WaitForExit(60000)) { try { $process.Kill() } catch { }; return @(124, 'it did not answer --version within 60 seconds') }
-			$text = ($outTask.GetAwaiter().GetResult() + $errTask.GetAwaiter().GetResult()).Trim()
-			return @($process.ExitCode, $text)
+			$stdout = $outTask.GetAwaiter().GetResult()
+			$stderr = $errTask.GetAwaiter().GetResult()
+			if ($Mirror -and $process.ExitCode -eq 0) {
+				# Expect one version line on stdout, with at most one line ending.
+				if ($stderr) { Fail 'the mirror did not report a valid rightnow version. Nothing has been replaced.' }
+				return @(0, ($stdout -creplace '\r?\n\z', ''))
+			}
+			return @($process.ExitCode, ($stdout + $stderr).Trim())
 		} finally { $process.Dispose() }
 	}
 
@@ -576,6 +606,19 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		# ------------------------------------------------------- where from
 		$releaseVersion = ''
 		if ($BaseUrl) {
+			if ($allowUnsigned) {
+				Fail 'a mirror requires a signed SHA256SUMS. Nothing has been installed.' @(
+					'Remove RIGHTNOW_ALLOW_UNSIGNED and use the signed release files.')
+			}
+			$part = '(?:0|[1-9][0-9]{0,5})'
+			$mirrorVersion = "$part\.$part\.$part(?:-[0-9A-Za-z.]{1,20})?"
+			if ($Version) {
+				$releaseVersion = $Version -creplace '\Av', ''
+				if ($releaseVersion -cnotmatch "\A$mirrorVersion\z") {
+					Fail 'the requested mirror version is not a release version.' @("A version looks like $MIN_RELEASE.")
+				}
+				Assert-MirrorFloor $releaseVersion $true
+			}
 			$BaseUrl = $BaseUrl.TrimEnd('/')
 			if ($null -eq (Get-MirrorFolder $BaseUrl)) { Assert-HttpsUri (New-Object Uri $BaseUrl) }
 			$sourceBase = $BaseUrl
@@ -588,12 +631,12 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.19'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.21'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.19.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.21.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -609,7 +652,6 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			$sourceIsRelease = $true
 			$sourceLabel = "release $releaseVersion"
 		}
-		$isMirror = ($null -ne (Get-MirrorFolder $sourceBase))
 
 		# ------------------------------------------------- the signature check
 		$releaseKey = Get-ReleaseKey
@@ -626,15 +668,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		}
 		$sigFile = Join-Path $tempDir 'SHA256SUMS.sig'
 		if (-not (Save-RnFile "$sourceBase/SHA256SUMS.sig" $sigFile $MAX_SMALL)) {
-			if (-not $isMirror -and -not $allowUnsigned) {
+			if (-not $sourceIsRelease -or -not $allowUnsigned) {
 				Fail "$sourceLabel serves no SHA256SUMS.sig, so its files cannot be authenticated. Nothing has been installed." @(
 					'Every RightNow release is signed. A release without its signature is one',
 					'that was changed, or a mirror that is not serving what was published.',
 					'Do not run these bytes. Report it to security@rightnowai.co.')
 			}
-			$why = 'SHA256SUMS.sig is not there'
-			if ($allowUnsigned) { $why += ' and RIGHTNOW_ALLOW_UNSIGNED=1' } else { $why += ' on this file mirror' }
-			Say "SIGNATURE NOT CHECKED: $why. The checksums below are not authenticated."
+			Say 'SIGNATURE NOT CHECKED: SHA256SUMS.sig is not there and RIGHTNOW_ALLOW_UNSIGNED=1. The checksums below are not authenticated.'
 		} else {
 			Say 'Verifying signature'
 			$signature = Read-Signature $sigFile
@@ -707,15 +747,38 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 
 		# Run the staged copy before it takes the real name: a binary that
 		# cannot run here must not replace one that can.
-		$run = Invoke-Version $staged
+		$run = Invoke-Version $staged (-not $sourceIsRelease)
 		if ($run[0] -ne 0) {
 			Fail 'the downloaded binary passed its checksum but will not run here.' @([string]$run[1], 'Nothing has been replaced. It needs 64-bit Windows 10 or 11.')
 		}
 		$installedVersion = [string]$run[1]
+		$destination = Join-Path $InstallDir $BINARY
 		# An older signed release served in place of the one asked for passes
 		# the signature check; the binary's own version line does not.
 		if ($sourceIsRelease -and $installedVersion -ne "rightnow $releaseVersion") {
 			Fail "this release serves $installedVersion, not rightnow $releaseVersion." @('Nothing has been replaced.')
+		}
+		if (-not $sourceIsRelease) {
+			if ($installedVersion -cnotmatch "\Arightnow ($mirrorVersion)\z") {
+				Fail 'the mirror did not report a valid rightnow version. Nothing has been replaced.'
+			}
+			$reported = $Matches[1]
+			if ($Version -and $reported -cne $releaseVersion) {
+				Fail "this mirror serves $installedVersion, not rightnow $releaseVersion." @('Nothing has been replaced.')
+			}
+			if (-not $Version) { Assert-MirrorFloor $reported $false }
+			# Never run an existing program to discover its version. Only identical
+			# bytes can be recognized by the signed hash without an explicit pin.
+			if (Test-Path -LiteralPath $destination) {
+				$item = Get-Item -LiteralPath $destination -Force
+				if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+					Fail 'the install destination must be a regular file or absent. Nothing has been replaced.'
+				}
+				if (-not $Version -and (Get-Sha256Hex $destination) -ne $expected) {
+					Fail 'the installed copy differs from the signed mirror release. Nothing has been replaced.' @(
+						"If you intend to replace it with this release, run again with -Version $reported.")
+				}
+			}
 		}
 
 		# ------------------------------------------------------ into place
@@ -734,7 +797,6 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		# Windows will not overwrite a program that is running (a coding
 		# agent's `rightnow mcp`), but it lets one be renamed: the old one steps
 		# aside first, and comes back if the new one cannot take its name.
-		$destination = Join-Path $InstallDir $BINARY
 		$previous = ''
 		if (Test-Path -LiteralPath $destination) {
 			$previous = Join-Path $InstallDir (".rightnow.previous.$PID.exe")

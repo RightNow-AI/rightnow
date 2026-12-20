@@ -170,10 +170,17 @@ describe("sign-in an agent can finish", () => {
     expect(text.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs --workspace-id ws_test01");
     const who = await run("whoami");
     expect(who.code).toBe(0);
-    expect(who.out).toContain("An ordinary sign-in is enough to check a model or follow a run.");
-    expect(who.out).toContain("For a new run or the catalog: rightnow login --request");
+    expect(who.out).toContain("You can read the catalog, check a model and follow a run.");
+    expect(who.out).toContain("For a direct order only: rightnow login --request");
     expect(who.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs --workspace-id ws_test01");
-    expect(JSON.stringify((await run("whoami", "--json")).doc)).not.toContain("Next:");
+    const identity = (await run("whoami", "--json")).doc;
+    expect(identity.data?.can_request).toBe(false);
+    expect(JSON.stringify(identity)).not.toContain("Next:");
+    const start = api.seen.length;
+    const catalog = await run("catalog", "--json");
+    expect(catalog.code).toBe(0);
+    expect(Object.keys(catalog.doc.data!).sort()).toEqual(["gpus", "preferences"]);
+    expect(api.seen.slice(start).map(x => x.method + " " + x.path)).toEqual(["GET /catalog"]);
     // An admin's sign-in says what it may do, and is never sent to a sign-in that orders: no admin's may.
     api.meRole = "admin";
     const admin = await run("whoami");
@@ -744,7 +751,7 @@ describe("kit pull makes its folder the kit home", () => {
     const io: Io = { out: () => {}, err: () => {}, json: true };
     const first = await pullCommand({ session, id: "run_home02", dir: d, io, keys });
     api.kits.set("run_home02", makeKit("run_home02", stdFiles(), { kitId: "kit_run_home02_b" }));
-    const r = await pullCommand({ session, id: "run_home02", dir: d, io, keys });
+    const r = await pullCommand({ session, id: "run_home02", dir: d, io, keys, refresh: true });
     const data = r.data as PulledHere;
     expect(readHome(d)?.current).toBe("kit-kit_run_home02");
     expect(data.home_current).toBe("kit-kit_run_home02");

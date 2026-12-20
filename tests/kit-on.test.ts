@@ -5,11 +5,15 @@ import { pathToFileURL } from "node:url";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
 import { answers, healthUrl, servePort, kitOnIn, kitOnText, OFF_WHY, STAYS_OFF, watchKit, type KitOn } from "../src/kit/on.ts";
+import { openKit, writeVerifyModel } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { serverKit } from "../src/kit/run.ts";
-import { readUkKit, type KitOp } from "../src/kit/uk.ts";
+import { ensureVerifyWork, readUkKit, type KitOp } from "../src/kit/uk.ts";
+import { modelListPaths } from "../src/kit/weights.ts";
 import type { Report } from "../src/machine/doctor.ts";
-import { fakeApi, makeKit, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import type { Manifest } from "../src/kit/manifest.ts";
+import { fakeApi, makeKit, measured, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { withPlan } from "./verify-sample.ts";
 
 /**
  * Whether the kit is on (kit/on.ts): its loader says so in the engine's log, one line a process, and turns itself off on a
@@ -111,6 +115,28 @@ describe("the loader's lines in an engine's log", () => {
     for (const no of [0, -1, 5000, "180", true]) expect(memoryIn(no), String(no)).toBe("kit_manifest_invalid");
   });
 
+  test("a kit's GPU target is any maker's lowercase token, a chip no list knows included; any other shape refuses the kit", () => {
+    const gpuIn = (gpu: unknown, gpu_vendor?: string): unknown => {
+      const dir = mkdtempSync(join(root, "gpu-"));
+      const fit = { model: { repo: "org/model", revision: "abc123", architecture: "SomeForCausalLM", numbers: "bf16" }, gpu, engine: "0.11.0", kv_cache_dtype: "auto" };
+      writeFileSync(join(dir, "manifest.json"), ukManifest(null, { more: { fit } }));
+      const paths = ["manifest.json", "serve.sh", "serve-stock.sh", "verify/verify.py"];
+      try {
+        const files = paths.map((path) => ({ path, sha256: "a".repeat(64), bytes: 1, executable: false }));
+        return readUkKit(dir, { run_id: "run_gpu001", files, ...(gpu_vendor === undefined ? {} : { order: { gpu_vendor } as Manifest["order"] }) }).fit.gpu;
+      } catch (e) {
+        return (e as { code?: string }).code;
+      }
+    };
+    for (const yes of ["sm_100", "sm_100a", "gfx950", "xa77", "tgt_9_x"]) expect(gpuIn(yes), yes).toBe(yes);
+    for (const no of ["", "x", "SM_100", "sm 100", "sm-100", "../sm_100", "9xa", "a".repeat(33), 100, null, "sm_9", "sm_1000", "sm_100ab", "sm_"]) {
+      expect(gpuIn(no), String(no)).toBe("kit_manifest_invalid");
+    }
+    // NVIDIA's form only on an NVIDIA order; another maker's token on any order the vendor check leaves to gpuFit.
+    expect([gpuIn("sm_100", "nvidia"), gpuIn("sm_100", "amd"), gpuIn("xa77", "amd"), gpuIn("xa77", "nvidia")])
+      .toEqual(["sm_100", "kit_manifest_invalid", "xa77", "xa77"]);
+  });
+
   test("the ops are read from the kit's manifest.json: an op with no loader named is kitops', and a list with one it does not know is not read", () => {
     const opsIn = (ops: unknown): unknown => {
       const dir = mkdtempSync(join(root, "ops-"));
@@ -198,9 +224,12 @@ describe("the address asked", () => {
 let root = "";
 let api: Fake;
 let session: Session;
+// A kit's verify keeps its result in this user's cache folder (kit/uk.ts): the tests keep theirs under their own folder.
+const cacheWas = { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
 
 beforeAll(async () => {
   root = mkdtempSync(join(import.meta.dir, "../tmp-test-on-"));
+  process.env.XDG_CACHE_HOME = process.env.LOCALAPPDATA = join(root, "cache");
   mkdirSync(join(root, "model"));
   api = fakeApi();
   const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(root, "config"), RIGHTNOW_KEYCHAIN: "off" };
@@ -211,6 +240,10 @@ beforeAll(async () => {
 });
 afterAll(() => {
   api.stop();
+  for (const [k, v] of Object.entries(cacheWas)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -323,10 +356,15 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
 `);
 
+/** The kit's one op, as its signed manifest.json names it. */
+const KIT_OP = { id: "op_a", entry: "op_0001" };
+
 /** A pulled kit whose serve.sh starts that engine. */
 async function pulled(run: string, lines: readonly string[] = [], optimized = true): Promise<string> {
+  const { uk, plan } = withPlan(ukManifest(null, { optimized, more: { ops: [KIT_OP] } }));
   const files: KitFile[] = [
-    { path: "manifest.json", data: ukManifest(null, { optimized, more: { ops: [{ id: "op_a", entry: "op_0001" }] } }) },
+    { path: "manifest.json", data: uk },
+    plan,
     { path: "serve.sh", data: Buffer.from('#!/bin/sh\nexec python3 engine.py "$@"\n') },
     { path: "serve-stock.sh", data: Buffer.from("#!/bin/sh\necho stock\n") },
     { path: "engine.py", data: engineOf(lines) },
@@ -334,6 +372,15 @@ async function pulled(run: string, lines: readonly string[] = [], optimized = tr
   ];
   api.kits.set(run, makeKit(run, files));
   return (await pullKit({ session, id: run, dir: join(root, run), keys })).kit_dir;
+}
+
+/** The kit's own verify that passed on `folder`, as it leaves its result here: an optimized kit serves only after one. */
+async function verifiedHere(dir: string, folder: string): Promise<void> {
+  const kit = await openKit(dir, keys);
+  const work = ensureVerifyWork(kit.manifest.kit_id);
+  writeVerifyModel(work, folder, modelListPaths(kit), Date.now() - 1000, {}, kit);
+  const engaged = { state: "on", why: "", ops: [{ ...KIT_OP, calls_in_compiled_code: 36 }] };
+  writeFileSync(join(work, kit.uk.verifyOut), JSON.stringify(measured(kit.uk.sha256, { engaged })));
 }
 
 describe("kit serve says it", () => {
@@ -349,10 +396,14 @@ describe("kit serve says it", () => {
       expect(e.hint).toContain("Stock still serves with kit rollback.");
     }
     expect(STAYS_OFF).toBe("The kit will not turn on here: stock will serve.");
-    // It fits, or the GPU was not read: not known before it serves, so nothing is said.
+    // It fits, or the GPU was not read: not known before it serves, so nothing is said. It serves only after its own
+    // verify passed on the model folder, and the line says so until then.
+    expect((await serverKit("serve", d, { model: model(), io: quiet }, at(B200))).data).toMatchObject({ verify_needed: "not_verified" });
+    await verifiedHere(d, model());
     for (const machine of [B200, { ...B200, gpu: null, engine: null }]) {
       const r = await serverKit("serve", d, { model: model(), io: quiet }, at(machine));
       expect(r.data).toMatchObject({ kit_on: null, kit_off_why: null });
+      expect(r.data).not.toHaveProperty("verify_needed");
       expect(r.text).not.toContain("turn on");
     }
     // A stock kit has nothing to turn on, and a rollback serves stock by its own word.
@@ -373,6 +424,7 @@ describe("kit serve says it", () => {
     ];
     for (const [run, lines, machine, on, why, sentence] of cases) {
       const d = await pulled(run, lines);
+      await verifiedHere(d, model());
       const free = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") });
       const port = String(free.port);
       free.stop(true);

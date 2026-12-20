@@ -45,6 +45,22 @@ or `pipx install rightnow-cli`. The Python installer does not check the RightNow
 Each wheel has a [publisher attestation](https://pypi.org/project/rightnow-cli/#files).
 To check it, use the exact wheel filename and the repository in the package README for your release.
 
+### Company networks
+
+For the official standalone installer and the default service, allow outbound HTTPS on port 443
+only where each step runs.
+
+| Host | When it is needed |
+| --- | --- |
+| `www.rightnowai.co` | Download the installer, sign in and use the API |
+| `releases.rightnowai.co` | Download the standalone program and signed release files |
+| `storage.googleapis.com` | Download a kit on the machine doing the pull |
+
+A machine using a local kit offline does not need download access. Keep signed download links
+private. For a company mirror, use the exact host your administrator provides and mirror the
+signed release files. Specify the exact version to replace a different installed copy.
+Package managers use their own registries.
+
 ## Start here
 
 Give your coding agent the model, hardware and goal. Replace the capitalized placeholders below with your settings.

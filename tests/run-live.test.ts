@@ -134,8 +134,8 @@ describe("runLiveLines", () => {
       "  now            Measuring a try",
       "  as of          2026-12-15 12:30 UTC",
       "  ends by        2026-12-15 14:00 UTC",
-      "  yours so far   20.00% faster than stock at 8",
-      "  target         10 ms a token at 8, met",
+      "  yours so far   20.00% faster than stock at 8 requests in flight",
+      "  target         10 ms a token at 8 requests in flight, met",
       "  at most        $175.50",
       "  3 tries, 1 kept",
       "    try 1   kept, 20.00% faster than stock",
@@ -172,16 +172,16 @@ describe("runLiveLines", () => {
   test("the target reads met, or how far the best is from it, or missed", () => {
     const target = (more: Record<string, unknown>) => flat(runLiveLines(live(more))).find((l) => l.startsWith("target |"));
     // How far from the target only from a best on the gain's basis (result.best): never from the view's own rates.
-    expect(target({ target_verdict: "missed", target: { metric: "ms_per_token", value_tenths_ms: 95, at_load: 8 } })).toBe("target | 9.5 ms a token at 8, missed");
+    expect(target({ target_verdict: "missed", target: { metric: "ms_per_token", value_tenths_ms: 95, at_load: 8 } })).toBe("target | 9.5 ms a token at 8 requests in flight, missed");
     const rated = flat(runLiveLines(live({ target_verdict: "missed", target: { metric: "ms_per_token", value_tenths_ms: 120, at_load: 8 } }), { best: RATED })).find((l) => l.startsWith("target |"));
-    expect(rated).toBe("target | 12 ms a token at 8, 0.4 ms from target");
+    expect(rated).toBe("target | 12 ms a token at 8 requests in flight, 0.4 ms from target");
     // A best measured at another load than the target's is another measure: the verdict as given, no distance.
     for (const at_load of [32, 1]) {
       const other = flat(runLiveLines(live({ target_verdict: "missed", target: { metric: "ms_per_token", value_tenths_ms: 120, at_load: 8 } }), { best: { ...RATED, at_load } })).find((l) => l.startsWith("target |"));
-      expect(other, String(at_load)).toBe("target | 12 ms a token at 8, missed");
+      expect(other, String(at_load)).toBe("target | 12 ms a token at 8 requests in flight, missed");
     }
-    expect(target({ target_verdict: "missed", best: { ...RUNNING.best, best_ms_per_token: null, gain_pct: null } })).toBe("target | 10 ms a token at 8, missed");
-    expect(target({ target_verdict: "unknown" })).toBe("target | 10 ms a token at 8");
+    expect(target({ target_verdict: "missed", best: { ...RUNNING.best, best_ms_per_token: null, gain_pct: null } })).toBe("target | 10 ms a token at 8 requests in flight, missed");
+    expect(target({ target_verdict: "unknown" })).toBe("target | 10 ms a token at 8 requests in flight");
     expect(target({ target: null, target_verdict: null })).toBeUndefined();
   });
 
@@ -192,8 +192,8 @@ describe("runLiveLines", () => {
     ] as const) {
       const view = live({ target: { ...RUNNING.target, value_tenths_ms }, target_verdict: "missed" });
       const lines = flat(runLiveLines(view, { best: { ...RATED, best_ms_per_token } }));
-      expect(lines).toContain(`yours | ${shown} ms a token at 8, 12.50% faster than stock`);
-      expect(lines).toContain(`target | ${value_tenths_ms / 10} ms a token at 8, ${suffix}`);
+      expect(lines).toContain(`yours | ${shown} ms a token at 8 requests in flight, 12.50% faster than stock`);
+      expect(lines).toContain(`target | ${value_tenths_ms / 10} ms a token at 8 requests in flight, ${suffix}`);
     }
   });
 
@@ -203,7 +203,7 @@ describe("runLiveLines", () => {
     expect(ended).toContain("returned | $55.50 (unused)");
     expect(ended.join("\n")).not.toContain("at most");
     expect(ended[0]).toBe("result | Gain confirmed");
-    expect(ended).toContain("yours | 20.00% faster than stock at 8");
+    expect(ended).toContain("yours | 20.00% faster than stock at 8 requests in flight");
     // Ended and not settled yet: the result waits on the money, and At most stays the one figure.
     const settling = flat(runLiveLines(live({ phase: "ended", stage: "done", now: null, result: null })));
     expect(settling[0]).toBe("result | Settling");
@@ -231,6 +231,26 @@ describe("runLiveLines", () => {
     expect(runLiveLines(live({ money: null })).join("\n")).not.toMatch(/\$|at most|charged|returned/);
   });
 
+  test("the owner sees the stated return reason independently of why stock could not be compared", () => {
+    const end = { phase: "ended", stage: "done", now: null, result: "no_gain", no_gain_why: "identity_unprovable", best: null, tries: [] };
+    const money = { ...SETTLED, charged_cents: 0, returned_cents: SETTLED.held_cents, return_reason: "nothing_tested" } satisfies RunLive["money"];
+    const view = live({ ...end, money });
+    expect(view.money).toEqual(money);
+    const lines = flat(runLiveLines(view));
+    expect(lines).toContain("returned | $175.50 (no optimization was tested)");
+    expect(lines).toContain(noGainWords("identity_unprovable"));
+    const future = live({ ...end, money: { ...money, return_reason: "future_reason" } });
+    expect(future.money).toEqual({ ...money, return_reason: null });
+    expect(flat(runLiveLines(future))).toContain("returned | $175.50");
+    expect(flat(runLiveLines(future))).toContain("The whole amount is back on your balance.");
+    for (const other of [null, { ...money, return_reason: null },
+      { ...money, returned_cents: null }, { ...money, charged_cents: 1 }]) {
+      const partial = live({ ...end, money: other });
+      expect(partial.money?.return_reason ?? null).toBeNull();
+      expect(runLiveLines(partial).join("\n")).not.toContain("no optimization was tested");
+    }
+  });
+
   test("a no-gain result reports only the known cause and makes no unsupported claim about repeated tries", () => {
     expect(noGainWords(null)).toBe("The reason was not reported.");
     expect(noGainWords("kernel_work_cut")).toBe("Our side cut this run short.");
@@ -253,7 +273,7 @@ describe("runLiveLines", () => {
     expect(end("cancelled")).toContain("Cancelled before it started.");
     expect(end("stopped")).toContain("This run was stopped.");
     expect(end("could_not_run")).toContain("We could not run this model.");
-    expect(end("stopped")).toContain("yours so far | 20.00% faster than stock at 8, not confirmed");
+    expect(end("stopped")).toContain("yours so far | 20.00% faster than stock at 8 requests in flight, not confirmed");
     expect(liveEnd(live({ phase: "ended", result: "cancelled" }))).toBe("cancelled");
     expect(liveEnd(live({ phase: "ended", result: "stopped" }))).toBe("stopped");
     expect(liveEnd(live({ phase: "ended", result: "no_gain" }))).toBeNull();
@@ -262,41 +282,75 @@ describe("runLiveLines", () => {
 
   test("a pair of rates comes only from the run read's result.best, on the gain's basis; the view's own best says its gain beside its load", () => {
     const own = flat(runLiveLines(live()));
-    expect(own).toContain("yours so far | 20.00% faster than stock at 8");
+    expect(own).toContain("yours so far | 20.00% faster than stock at 8 requests in flight");
     expect(own.find((l) => l.startsWith("stock |"))).toBeUndefined();
     expect(own.join("\n")).not.toContain("10.00");
     // result.best: both rates and its gain as given, never the view's own figures.
     const rated = flat(runLiveLines(live(), { best: RATED }));
-    expect(rated).toContain("stock | 14.20 ms a token at 8");
-    expect(rated).toContain("yours | 12.40 ms a token at 8, 12.50% faster than stock");
+    expect(rated).toContain("stock | 14.20 ms a token at 8 requests in flight");
+    expect(rated).toContain("yours | 12.40 ms a token at 8 requests in flight, 12.50% faster than stock");
     // The tries stay snapshots, each with its own gain: the rows above them say result.best's figures alone.
     expect(rated.slice(0, rated.indexOf("3 tries, 1 kept")).join("\n")).not.toMatch(/20\.00%|10\.00 ms/);
     // Stock alone while nothing beats it: measured stock is no pair.
-    expect(bestRows({ ...RATED, best_ms_per_token: null, gain_pct: null, confirmed: false }, false, false)).toEqual([["stock", "14.20 ms a token at 8"]]);
+    expect(bestRows({ ...RATED, best_ms_per_token: null, gain_pct: null, confirmed: false }, false, false)).toEqual([["stock", "14.20 ms a token at 8 requests in flight"]]);
     // A best rate with no gain and no basis says nothing: never half a pair.
     expect(bestRows({ ...RATED, gain_pct: null }, false, false)).toEqual([]);
     expect(bestRows(null, true, false)).toEqual([]);
     expect(readBest({ ...RATED, kernel: "fused_attention_v3" })).toEqual(RATED);
   });
 
+  test("the checked load belongs to the reading, independently of a requested target", () => {
+    for (const [at_load, label] of [[1, "one request at a time"], [7, "7 requests in flight"]] as const) {
+      const best = { ...RATED, at_load };
+      const text = flat(runLiveLines(live({ best }), { best, outputs: OUTPUTS_IDENTICAL }));
+      for (const field of ["stock", "yours", "outputs"]) {
+        expect(text.find(line => line.startsWith(field + " |"))).toContain(label);
+      }
+      expect(text.find(line => line.startsWith("target |"))).toContain("8 requests in flight");
+      expect(text.join(" ")).not.toContain("requests per second");
+    }
+  });
+
   test("the outputs come only as the run read's result says them, and the identical sentence only under identical", () => {
     // The view's own outputs word is never said: a try or a progress view proves nothing about the outputs.
     expect(flat(runLiveLines(live())).join("\n")).not.toMatch(/outputs|identical/);
-    const identical = runLiveLines(live(), { outputs: OUTPUTS_IDENTICAL });
-    const at = identical.findIndex((l) => /^ {2}outputs +identical outputs on the tested requests$/.test(l));
+    expect(flat(runLiveLines(live(), { outputs: OUTPUTS_IDENTICAL })).join(" ")).not.toContain("identical");
+    const identical = runLiveLines(live(), { best: RATED, outputs: OUTPUTS_IDENTICAL });
+    const at = identical.findIndex((l) => /^ {2}outputs +identical outputs on the tested requests, 8 requests in flight$/.test(l));
     expect(at).toBeGreaterThan(-1);
     expect(identical[at + 1]).toBe(`  ${IDENTICAL_MEANS}`);
     expect(IDENTICAL_MEANS).toBe("Identical means each tested answer had the same tokens as stock and ended at the same point.");
     const tiny = flat(runLiveLines(live(), { outputs: OUTPUTS_TINY }));
-    expect(tiny).toContain("outputs | a tiny difference on the tested requests");
+    expect(tiny).toContain("outputs | a tiny difference on the tested requests, load unconfirmed");
     expect(tiny.join("\n")).not.toContain("Identical means");
+  });
+
+  test("a finished comparison without a confirmed output grade gives no gain, timings, or target verdict", () => {
+    for (const at_load of [1, 8]) {
+      const end = { phase: "ended", result: "gain_confirmed", target: { ...RUNNING.target, at_load }, money: SETTLED };
+      const best = { ...RUNNING.best, at_load, confirmed: true };
+      for (const outputs of [null, "unknown", undefined]) {
+        const read = live({ ...end, best: { ...best, outputs } });
+        for (const display of [{}, { best, outputs: OUTPUTS_IDENTICAL }]) {
+          const lines = flat(runLiveLines(read, display)).join("\n");
+          expect(lines).toContain("This run finished. The result is unconfirmed here.");
+          expect(lines).toContain("charged | $120.00");
+          expect(lines).toContain("target | 10 ms a token");
+          expect(lines).not.toMatch(/%|, met|, missed|Gain confirmed|yours|stock \||identical outputs|ms from target/);
+        }
+      }
+      const recognized = live({ ...end, best });
+      expect(flat(runLiveLines(recognized)).join("\n")).toContain("20.00% faster than stock");
+      const conflict = runLiveLines(recognized, { best: { ...best, outputs: "near_identical" } });
+      expect(conflict.join("\n")).not.toMatch(/%|, met|Gain confirmed/);
+    }
   });
 
   test("a result under review says no gain, no outputs and no end of its own", () => {
     const ended = live({ phase: "ended", stage: "done", now: null, ends_by: null, result: "gain_confirmed", best: { ...RUNNING.best, confirmed: true }, money: SETTLED });
     const text = flat(runLiveLines(ended, { best: RATED, outputs: OUTPUTS_IDENTICAL, review: true })).join("\n");
     expect(text).not.toMatch(/% faster|Gain confirmed|outputs|identical|yours|stock \|/i);
-    expect(text).toContain("target | 10 ms a token at 8");
+    expect(text).toContain("target | 10 ms a token at 8 requests in flight");
     expect(text).not.toContain(", met");
     expect(text).toContain("try 1 | kept");
     expect(text).toContain("charged | $120.00");

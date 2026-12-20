@@ -40,7 +40,7 @@ describe("the error codes", () => {
   test("network errors distinguish safe retries from a busy stop or an unconfirmed write", () => {
     const safe = new Set(catalog.errors.filter((e) => e.retry_safe).map((e) => e.code));
     // The person controls Stop. A lost write may be complete and a reopened trace file may have changed.
-    const review = new Set(["stop_busy", "answer_lost", "trace_upload_mismatch"]);
+    const review = new Set(["stop_busy", "answer_lost", "trace_upload_mismatch", "kit_not_newest"]);
     for (const e of catalog.errors) if (e.exit === EXIT.network) expect(safe.has(e.code), e.code).toBe(!review.has(e.code));
     expect((errorBody("stop", new CliError("answer_lost", "The stop may have reached RightNow, but its answer did not come back whole.", "network")).error as { retry_safe: boolean }).retry_safe).toBe(false);
     for (const code of ["kit_busy", "call_running", "internal", "kit_not_ready", "kit_archive_invalid"]) expect(safe.has(code)).toBe(true);
@@ -48,6 +48,13 @@ describe("the error codes", () => {
     const failure = errorBody("kit pull", new CliError("kit_url_expired", "The kit's download link expired.", "network"));
     expect((failure.error as { retry_safe: boolean }).retry_safe).toBe(true);
     expect((errorBody("whoami", new CliError("signed_out", "Not signed in.", "auth")).error as { retry_safe: boolean }).retry_safe).toBe(false);
+  });
+
+  test("a changed kit selection always needs another review, even without a per-call retry override", () => {
+    const code = "kit_not_newest";
+    const refusal = errorBody("update", new CliError(code, ERRORS[code].meaning, ERRORS[code].exit));
+    expect(refusal).toMatchObject({ ok: false, exit: 7, error: { code, exit: 7, retry_safe: false } });
+    expect(catalog.errors.find(e => e.code === code)).toMatchObject({ exit: 7, retry_safe: false });
   });
 
   test("a network stop whose step is the person's (a proxy's refusal, a certificate not checked) is never retry safe; a time-out still is", () => {
@@ -69,12 +76,21 @@ describe("the error codes", () => {
     }
     // one_job_closed and not_yet are RightNow's answer: the agent shows it and stops, never a narrower ask in its place
     // and never a page that sends the same ask somewhere else (tests/optimize.test.ts).
+    expect(ERRORS.not_yet.next).toContain("The same ask gets the same answer");
     for (const code of ["one_job_closed", "not_yet"] as const) {
-      expect(ERRORS[code].next, code).toContain("The same ask gets the same answer");
       for (const field of ["meaning", "next", "say"] as const) {
         expect(ERRORS[code][field], `${code} ${field}`).not.toMatch(/\byet\b|\btoday\b|rightnowai\.co|continue this run|error\.hint says the line drops|Run the line in error\.hint/);
       }
     }
+  });
+
+  test("one_job_closed describes this request and gives the agent no retry or substitute", () => {
+    const listed = catalog.errors.find(e => e.code === "one_job_closed");
+    expect(listed).toMatchObject({
+      exit: 3, retry_safe: false,
+      meaning: "RightNow refused this request.",
+      next: "Show the person this refusal and stop. Do not retry or change the request.",
+    });
   });
 
   test("needs_free_gpu is listed with the machine's exit: what serves is the person's to stop, never the agent's", () => {
@@ -258,6 +274,17 @@ describe("the guide and the prompt that starts an optimization", () => {
     const fenced = [...text.matchAll(/```[a-z]*\n([\s\S]*?)```/g)].flatMap((m) => m[1]!.split("\n").filter((l) => l.startsWith("rightnow ")).map((l) => l.slice("rightnow ".length)));
     return [...inline, ...fenced].map((l) => l.trim().split(/\s+/));
   }
+
+  test("the same guide has the same bytes when edited on Windows or built on Linux", () => {
+    const lf = rawGuide.replaceAll("\r\n", "\n");
+    const windows = lf.replaceAll("\n", "\r\n");
+    const mixed = lf.replace("\n", "\r\n");
+    for (const npm of [false, true]) for (const pypi of [false, true]) {
+      const expected = guideText(lf, npm, pypi);
+      for (const input of [windows, mixed]) expect(guideText(input, npm, pypi) === expected).toBe(true);
+    }
+    expect(guideText("line  \r\n\r\n  next\r\n", false)).toBe("line  \n\n  next\n");
+  });
 
   test("npm's install line is in the guide only while npm serves this release; no marker ever prints", () => {
     const on = guideText(rawGuide, true);
@@ -457,7 +484,8 @@ describe("the guide and the prompt that starts an optimization", () => {
     // A person is handed the prompt to paste, and the agent it starts reads the guide by itself.
     expect(outs[0]!.startsWith("Paste this into your coding agent:\n\n")).toBe(true);
     expect(outs[0]).toContain(catalog.agent_start_prompt.trimEnd());
-    expect(outs[0]!.trimEnd().endsWith(`rightnow guide --json, or ${catalog.agent_guide_url}.`)).toBe(true);
+    expect(outs[0]).toContain("rightnow guide --help --json");
+    expect(outs[0]).not.toContain("rightnow guide --json");
     expect(outs[0]).not.toContain(catalog.agent_guide.trimEnd());
     const mcp = (await callTool(cmd, {})) as { isError: boolean; structuredContent: { data: unknown } };
     expect(mcp.isError).toBe(false);
@@ -558,6 +586,47 @@ describe("the help", () => {
 });
 
 describe("the MCP tools the catalog publishes", () => {
+  test("an agent can discover the full server's actual arguments without treating terminal flags as tool inputs", async () => {
+    const reference = JSON.parse(readFileSync(join(import.meta.dir, "../docs/mcp-tools.json"), "utf8")) as {
+      version: string;
+      tools: { name: string; inputSchema: { properties: Record<string, unknown>; required?: string[]; dependentRequired?: Record<string, string[]> } }[];
+    };
+    const listed = await handle({ jsonrpc: "2.0", id: 1, method: "tools/list" }) as { result: { tools: typeof reference.tools } };
+    expect(reference.version).toBe(VERSION);
+    expect(reference.tools).toEqual(listed.result.tools);
+    const schemas = Object.fromEntries(reference.tools.map(t => [t.name, t.inputSchema]));
+    const params = schemas.rightnow_run!.properties;
+    for (const name of ["profile", "resume", "save-resume", "watch", "open"]) {
+      expect(Object.hasOwn(params, name), name).toBe(false);
+      expect(catalog.commands.find(c => c.name === "run")!.params.some(p => p.name === name)).toBe(true);
+    }
+    expect(schemas.rightnow_check!.properties).toMatchObject({
+      count: { type: "integer", minimum: 1, maximum: 64 },
+      "target-ms": { type: "number", minimum: 0.1, maximum: 1000 },
+      "at-load": { type: "integer", minimum: 1, maximum: 256 },
+    });
+    expect(schemas.rightnow_kit_pull!.required).toContain("dir");
+    expect(schemas.rightnow_kit_pull!.dependentRequired).toMatchObject({ workspace: ["no-send"], "workspace-id": ["no-send"] });
+    expect(schemas.rightnow_deploy!.dependentRequired).toMatchObject({ "resume-kit": ["dir", "model"] });
+    expect(schemas).not.toHaveProperty("rightnow_profile_save");
+    expect(schemas).not.toHaveProperty("rightnow_check_preview");
+  });
+
+  test("readers can distinguish terminal-only flags, required tool arguments and whole numbers", () => {
+    const md = catalogMarkdown(catalog);
+    const section = (command: string) => md.split("\n## ").find(s => s.startsWith("rightnow " + command + "\n"))!;
+    const row = (command: string, name: string) => section(command).split("\n").find(s => s.startsWith("| `--" + name + "` |"))!;
+    expect(md).toContain("(mcp-tools.json)");
+    expect(md).toContain("tools/list");
+    for (const name of ["resume", "save-resume", "profile", "open", "watch"]) {
+      expect(row("run", name), name).toContain("| Terminal only |");
+    }
+    expect(row("run", "wait")).toContain("| Optional | Optional |");
+    expect(row("kit pull", "dir")).toContain("| Optional | Required |");
+    expect(row("check", "count")).toContain("| Optional | Optional integer |");
+    expect(row("check", "target-ms")).toContain("| number | Optional | Optional |");
+  });
+
   test("each one is a tool the server lists, and a command that runs only in the person's own terminal publishes none", async () => {
     // What the server itself answers to tools/list and to a call of a name it does not serve.
     const listed = (await handle({ jsonrpc: "2.0", id: 1, method: "tools/list" })) as { result: { tools: { name: string }[] } };
@@ -572,6 +641,24 @@ describe("the MCP tools the catalog publishes", () => {
     expect(call.error?.message).toBe("Unknown tool.");
     // The docs page says the same.
     const section = catalogMarkdown(catalog).split("\n## ").find((s) => s.startsWith("rightnow setup agent\n"))!;
-    expect(section).toContain("MCP tool: none,");
+    expect(section).toContain("No MCP tool.");
+  });
+
+  test("the terminal and MCP effects match their own entry points", () => {
+    const sections = catalogMarkdown(catalog).split("\n## ");
+    const tools = toolList() as { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[];
+    for (const tool of tools) {
+      const command = catalog.commands.find(c => c.mcp_tool === tool.name)!;
+      const section = sections.find(s => s.startsWith("rightnow " + command.name + "\n"))!;
+      expect(section).toContain(`MCP tool \`${tool.name}\``);
+      if (tool.annotations.readOnlyHint) expect(section).toContain(`MCP tool \`${tool.name}\` is read-only.`);
+      else expect(section).not.toContain(`MCP tool \`${tool.name}\` is read-only.`);
+      expect(section.includes("marked as potentially destructive"), command.name).toBe(tool.annotations.destructiveHint);
+      if (["kit serve", "kit rollback"].includes(command.name)) {
+        expect(command.changes_machine).toBe(true);
+        expect(section).toContain("The terminal command can change this machine.");
+        expect(tool.annotations.readOnlyHint).toBe(true);
+      }
+    }
   });
 });

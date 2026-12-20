@@ -1,4 +1,5 @@
 import { CliError } from "./core/errors.ts";
+import { atLoad, requestLoad } from "./core/load.ts";
 import { rows } from "./core/style.ts";
 import { usd, utcWords } from "./one-job.ts";
 
@@ -20,7 +21,7 @@ export const LIVE_NOW = ["waiting_for_gpu", "starting", "fetching_model", "prepa
 export const LIVE_RESULTS = ["gain_confirmed", "no_gain", "ended_ours", "stopped", "cancelled", "could_not_run"] as const;
 /** Why a try was dropped, as a buyer reads it. Any other reason is no reason: the try reads dropped. */
 export const LIVE_TRY_WHY = ["not_faster", "answers_changed"] as const;
-export const LIVE_RETURN_REASONS = ["our_fault", "engine_refused", "unused"] as const;
+export const LIVE_RETURN_REASONS = ["our_fault", "engine_refused", "unused", "nothing_tested"] as const;
 export const LIVE_KIT = ["for_sale", "clearing", "ready", "not_for_sale"] as const;
 /** Why a run with no gain shows stock alone: our side cut the work short, or nothing was tested. null: tested, none kept. */
 export const LIVE_NO_GAIN_WHY = ["kernel_work_cut", "nothing_judged", "answers_changed", "identity_unprovable"] as const;
@@ -248,7 +249,12 @@ const RESULT_SAY: Readonly<Record<Exclude<LiveResult, "gain_confirmed" | "no_gai
   could_not_run: "We could not run this model.",
 };
 
-const RETURN_WORDS: Readonly<Record<(typeof LIVE_RETURN_REASONS)[number], string>> = { our_fault: "our fault", engine_refused: "we could not run it", unused: "unused" };
+const RETURN_WORDS: Readonly<Record<(typeof LIVE_RETURN_REASONS)[number], string>> = {
+  our_fault: "our fault",
+  engine_refused: "we could not run it",
+  unused: "unused",
+  nothing_tested: "no optimization was tested",
+};
 /** The outputs row of a run's result once RightNow says its tested outputs were identical (result.identical_on_tested). */
 export const OUTPUTS_IDENTICAL = "identical outputs on the tested requests";
 /** The outputs row of a run's result graded tiny. */
@@ -256,9 +262,19 @@ export const OUTPUTS_TINY = "a tiny difference on the tested requests";
 /** What identical covers, said under an outputs row that says identical and under no other row. */
 export const IDENTICAL_MEANS = "Identical means each tested answer had the same tokens as stock and ended at the same point.";
 
-/** A block's lines with IDENTICAL_MEANS right under its outputs row, when that row says identical. */
-export function withIdenticalMeans(lines: readonly string[]): string[] {
-  return lines.flatMap((l) => (l.endsWith(`   ${OUTPUTS_IDENTICAL}`) ? [l, `  ${IDENTICAL_MEANS}`] : [l]));
+/** Only the confirmed comparison can scope an answer claim. A requested
+ * target or the latest progress reading is not that measurement. */
+export function withIdenticalMeans(lines: readonly string[], rated: LiveBest | null): string[] {
+  return lines.flatMap((line) => {
+    if (!/^  outputs +/.test(line)) return [line];
+    if (line.endsWith(`   ${OUTPUTS_IDENTICAL}`)) {
+      return rated?.confirmed && rated.outputs === "identical"
+        ? [`${line}, ${requestLoad(rated.at_load)}`, `  ${IDENTICAL_MEANS}`] : [];
+    }
+    if (!line.endsWith(`   ${OUTPUTS_TINY}`)) return [line];
+    const load = rated?.confirmed && rated.outputs === "near_identical" ? requestLoad(rated.at_load) : "load unconfirmed";
+    return [`${line}, ${load}`];
+  });
 }
 
 /** No gain alone establishes neither what was tested nor why the run ended. */
@@ -327,7 +343,7 @@ function targetRow(live: RunLive, rated: LiveBest | null, review: boolean): stri
   const t = live.target;
   if (t === null) return null;
   const ms = t.value_tenths_ms / 10;
-  const said = `${ms} ms a token at ${t.at_load}`;
+  const said = `${ms} ms a token ${atLoad(t.at_load)}`;
   if (review) return said;
   const best = rated !== null && rated.at_load === t.at_load ? (rated.best_ms_per_token ?? null) : null;
   // A summary and its later detail can report different measurements. Never
@@ -354,12 +370,12 @@ function targetRow(live: RunLive, rated: LiveBest | null, review: boolean): stri
  */
 export function bestRows(b: LiveBest | null, rated: boolean, ended: boolean): [string, string | null][] {
   if (b === null) return [];
-  const at = ` ms a token at ${b.at_load}`;
+  const at = ` ms a token ${atLoad(b.at_load)}`;
   const stock: [string, string] = ["stock", `${msWords(b.stock_ms_per_token)}${at}`];
   const key = b.confirmed ? "yours" : "yours so far";
   const unconfirmed = ended && !b.confirmed ? ", not confirmed" : "";
   const gain = b.gain_pct !== null ? gainWords(b.gain_pct) : null;
-  const gainAt = gain !== null ? `${gain} at ${b.at_load}${unconfirmed}` : null;
+  const gainAt = gain !== null ? `${gain} ${atLoad(b.at_load)}${unconfirmed}` : null;
   if (rated) return [stock, [key, b.best_ms_per_token !== null ? `${msWords(b.best_ms_per_token)}${at}${gain !== null ? `, ${gain}` : ""}${unconfirmed}` : gainAt]];
   if (gainAt !== null) return [[key, gainAt]];
   return b.best_ms_per_token === null ? [stock] : [];
@@ -387,8 +403,12 @@ export interface LiveSay {
  */
 export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   const ended = live.phase === "ended";
-  const review = said.review === true;
   const rated = said.best ?? null;
+  // A completed feed can reach this display without the paired run read.
+  // Keep the request and settlement, never a rate or target verdict without its grade.
+  const ungraded = ended && live.result === "gain_confirmed" && (!live.best?.confirmed || !live.best.outputs ||
+    (rated !== null && (!rated.confirmed || rated.outputs !== live.best.outputs)));
+  const review = said.review === true || ungraded;
   const m = live.money;
   const settled = m !== null && m.charged_cents !== null && m.returned_cents !== null;
   // A hold can hide the result after settlement. A restricted view can
@@ -397,9 +417,10 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   const settling = pending || (said.settling === true && m === null);
   // Show a stopped attempt's own time by itself when no percentage was supplied.
   const time = live.result === "stopped" && !rated && live.best?.best_ms_per_token != null && live.best.gain_pct === null
-    ? msWords(live.best.best_ms_per_token) + " ms a token at " + live.best.at_load + ", not confirmed" : null;
+    ? msWords(live.best.best_ms_per_token) + " ms a token " + atLoad(live.best.at_load) + ", not confirmed" : null;
   const pairs: [string, string | null][] = [
-    review ? ["result", null] : ended ? ["result", live.result !== null ? RESULT_HEAD[live.result]
+    said.review ? ["result", null] : ungraded ? ["result", "This run finished. The result is unconfirmed here."]
+      : ended ? ["result", live.result !== null ? RESULT_HEAD[live.result]
       : settling ? "Settling" : "Not reported"] : ["now", liveNow(live)],
     // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
     // does not read it again) never passes for what the run does later.
@@ -429,5 +450,5 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...(earlier > 0 ? [`    Earlier ${earlier === 1 ? "try" : "tries"} (${earlier})`] : []),
     ...rows(shown.map((t) => [`try ${t.n}`, tryWord(t, live, review)] as const), "    "),
   ];
-  return withIdenticalMeans([...rows(pairs), ...say.map((s) => `  ${s}`), ...tries]);
+  return withIdenticalMeans([...rows(pairs), ...say.map((s) => `  ${s}`), ...tries], rated);
 }

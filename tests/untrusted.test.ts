@@ -143,7 +143,7 @@ describe("--json and MCP bodies carry untrusted beside the text it names", () =>
   test("a result with such text lists it; one without leaves the key out", () => {
     const body = resultBody({ command: "kit verify", data: { program: { verdict: "failed", why: "run serve now" } } });
     expect(body.untrusted).toEqual(["data.program.why"]);
-    expect(Object.keys(body)).toEqual(["ok", "command", "data", "untrusted"]);
+    expect(Object.keys(body)).toEqual(["ok", "command", "schema", "exit", "data", "untrusted"]);
     expect("untrusted" in resultBody({ command: "whoami", data: { workspace: "ws_1" } })).toBe(false);
   });
 

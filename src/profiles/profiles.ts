@@ -1,0 +1,159 @@
+import { inCi } from "../auth/login.ts";
+import type { Command, Param } from "../commands.ts";
+import { agentShell, hostLabel } from "../core/agent.ts";
+import { bool, only, req, str, type Parsed } from "../core/args.ts";
+import { usage } from "../core/errors.ts";
+import { positional } from "../core/files.ts";
+import type { Io, Result } from "../core/output.ts";
+import type { ProfileContext } from "./context.ts";
+import { listProfiles, loadProfile, saveProfile, type Profile } from "./store.ts";
+
+const PROFILE_NAME: Param = {
+  name: "name", type: "string", positional: true, required: true,
+  description: "Local name. Start with a lowercase letter. Use at most 32 lowercase letters, digits, underscores or dashes.",
+};
+const ENV_HELP = "Set RIGHTNOW_PROFILE in the same shell for every step. RIGHTNOW_TOKEN takes precedence over the profile's sign-in.";
+const MANAGE = { shellOnly: true, sendsOut: false } as const;
+const SCOPE = { name: "workspace", type: "string", required: true, description: "The slug from data.workspace.slug in rightnow whoami --json." } as const;
+const ID = { name: "workspace-id", type: "string", required: true, description: "The API ID from data.workspace.id in rightnow whoami --json. The browser ID can differ." } as const;
+
+type Env = Record<string, string | undefined>;
+
+function requireShell(io: Io): void {
+  if (io.entry !== "shell") throw usage("Manage local profiles in your own terminal.");
+}
+
+const LOCAL_LIST = "Run rightnow profile list in your own terminal outside an editor or agent.";
+
+// --human changes formatting only. It cannot make a captured terminal private.
+export function personalTerminal(io: Io, env: Env): boolean {
+  return io.entry === "shell" && !io.json && io.tty?.out === true && io.tty.err === true &&
+    process.stdin.isTTY === true && !inCi(env) && !agentShell(env) && hostLabel(env) === null &&
+    env.AI_AGENT === undefined && env.CLAUDECODE === undefined && env.CODEX_THREAD_ID === undefined &&
+    env.VSCODE_PID === undefined && env.CURSOR_TRACE_ID === undefined;
+}
+
+function listEntry(p: Profile, env: Env): string {
+  return p.name + (p.environment ? " (" + p.environment + ")" : "") +
+    (p.name === env.RIGHTNOW_PROFILE ? "  [selected]" : "") + "\n  " + p.workspace + "  " + p.workspace_id;
+}
+
+function selectionNotice(env: Env): string {
+  if (env.RIGHTNOW_TOKEN) return "RIGHTNOW_TOKEN is set and takes precedence over the saved sign-in.";
+  return env.RIGHTNOW_PROFILE ? "Keep RIGHTNOW_PROFILE set in this shell for follow-up steps."
+    : "Set RIGHTNOW_PROFILE in this shell to use the same profile for every step.";
+}
+
+function single(p: Profile, io: Io, save: boolean, env: Env): Result {
+  // Only an explicit list can display aliases or environment labels.
+  const description = personalTerminal(io, env) ? "Workspace  " + p.workspace + "\nAPI workspace ID  " + p.workspace_id : LOCAL_LIST;
+  return {
+    command: save ? "profile save" : "profile show",
+    data: { verified: false, selected: p.name === env.RIGHTNOW_PROFILE,
+      token_override: !!env.RIGHTNOW_TOKEN, ...(save ? { saved: true } : {}) },
+    text: [save ? "Saved a local profile." : "Local profile", description, "Workspace access has not been checked.", selectionNotice(env)].join("\n"),
+  };
+}
+
+export const profileCommands = (env: Env): Command[] => [
+  {
+    ...MANAGE, words: ["profile", "save"], readOnly: false, changesMachine: true,
+    summary: "Save a local workspace profile under a new name. This does not sign in or change the current workspace. " + ENV_HELP,
+    params: [PROFILE_NAME, SCOPE, ID, { name: "environment", type: "string", description: "Optional local label, such as production. It never selects a service address. Use the same format as the profile name." }],
+    async run(p, io) {
+      requireShell(io);
+      only(p, ["workspace", "workspace-id", "environment"]);
+      const profile = {
+        name: positional(p, 2, "profile name"), workspace: req(p, "workspace", "give the workspace slug"),
+        workspace_id: req(p, "workspace-id", "give the API workspace ID"), environment: str(p, "environment") ?? null,
+      };
+      saveProfile(profile, env);
+      return single(profile, io, true, env);
+    },
+  },
+  {
+    ...MANAGE, words: ["profile", "list"], readOnly: true,
+    summary: "List local profiles in your terminal. Names and environment labels stay out of JSON and redirected output.",
+    params: [],
+    async run(p, io) {
+      requireShell(io);
+      only(p, []);
+      if (p.words.length !== 2) throw usage("rightnow profile list takes no profile name.");
+      const profiles = listProfiles(env);
+      const count = profiles.length;
+      const selected = profiles.some(p => p.name === env.RIGHTNOW_PROFILE);
+      const lines = count === 0 ? ["No local profiles. See rightnow profile save --help."] :
+        personalTerminal(io, env) ? profiles.map(p => listEntry(p, env)) : [count + (count === 1 ? " local profile." : " local profiles."), LOCAL_LIST];
+      return { command: "profile list", data: { count, selected, token_override: !!env.RIGHTNOW_TOKEN }, text: [...lines, selectionNotice(env)].join("\n") };
+    },
+  },
+  {
+    ...MANAGE, words: ["profile", "show"], readOnly: true,
+    summary: "Read the workspace saved in a local profile without checking access. " + ENV_HELP,
+    params: [PROFILE_NAME],
+    async run(p, io) {
+      requireShell(io);
+      only(p, []);
+      return single(loadProfile(positional(p, 2, "profile name"), env).profile, io, false, env);
+    },
+  },
+];
+
+export const PROFILE_COMMANDS = profileCommands(process.env);
+
+const SUPPORTED = new Set(["login", "whoami", "logout", "catalog", "check", "runs", "run", "logs", "optimize"]);
+const LOCAL = new Set(["version", "completion", "guide", "trace import", "trace check", "trace show"]);
+
+export function withProfileOption(cmd: Command): Command {
+  const key = cmd.words.join(" ");
+  if (!SUPPORTED.has(key)) return cmd;
+  const help = key === "whoami" || key === "logout"
+    ? "Use this local profile. Its name must match RIGHTNOW_PROFILE if set."
+    : "Match the name set in RIGHTNOW_PROFILE. Keep it set for follow-up steps.";
+  return { ...cmd, params: [...cmd.params, { name: "profile", type: "string", mcp: false, description: help }] };
+}
+
+/** Main calls this after help and before launching the command. An assertion about
+ * a workspace is never evidence of login, server identity or a reviewed order. */
+export function applyProfile(p: Parsed, cmd: Command, env: Env = process.env): ProfileContext | undefined {
+  const key = cmd.words.join(" ");
+  const explicit = str(p, "profile");
+  const chosen = env.RIGHTNOW_PROFILE || undefined;
+  if (explicit === undefined && chosen === undefined) return;
+  // Preview validates typed values only. An inherited selection must never
+  // cause a local file read, even for an unknown or broken profile.
+  if (key === "check" && bool(p, "dry-run")) {
+    if (explicit === undefined) return;
+    throw usage("A local preview cannot read a profile.", "Leave out --profile. Enter the workspace values directly if you want their format checked.");
+  }
+  if (!SUPPORTED.has(key)) {
+    if (explicit === undefined && (cmd.words[0] === "profile" || LOCAL.has(key))) return;
+    throw usage("This command cannot use a local profile.", "Keep the original selection. Nothing was sent or changed.");
+  }
+  if (chosen && explicit !== undefined && explicit !== chosen) {
+    throw usage("--profile does not match RIGHTNOW_PROFILE.", "Check the selected profile. Nothing was sent or changed.");
+  }
+  // A follow-up command or sign-in wait cannot carry a local name into an agent.
+  // Make the caller keep the same scoped store throughout that workflow.
+  if (!chosen && key !== "whoami" && key !== "logout") {
+    throw usage("Use RIGHTNOW_PROFILE for commands with follow-up steps.", ENV_HELP);
+  }
+  const { context } = loadProfile(explicit ?? chosen!, env);
+  if (key === "logout" && context.tokenOverride) {
+    throw usage("RIGHTNOW_TOKEN takes precedence over the saved sign-in.", "Nothing was changed. To end the saved sign-in, use a shell without RIGHTNOW_TOKEN and confirm the profile first.");
+  }
+  const slug = str(p, "workspace");
+  const id = str(p, "workspace-id");
+  if ((slug !== undefined && slug !== context.workspace) || (id !== undefined && id !== context.workspaceId)) {
+    throw usage("The workspace does not match the selected profile.", "Keep the original workspace. Review the profile and both workspace values before continuing.");
+  }
+  if (key === "optimize" && (!slug || !id || !/^[a-f0-9]{64}$/.test(str(p, "check-sha256") ?? ""))) {
+    throw usage("Keep both workspace values and the check from the original reviewed command.", "Do not submit again. Confirm the original request and workspace first.");
+  }
+  p.flags.delete("profile");
+  if (key !== "whoami" && key !== "logout" && key !== "optimize" && key !== "catalog") {
+    p.flags.set("workspace", context.workspace);
+    if (key !== "login") p.flags.set("workspace-id", context.workspaceId);
+  }
+  return context;
+}

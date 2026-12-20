@@ -403,7 +403,7 @@ describe("rightnow stop", () => {
     const tools = toolList() as { name: string; description: string; annotations: Record<string, unknown>; inputSchema: { properties: Record<string, unknown>; required?: string[] } }[];
     const tool = tools.find((t) => t.name === "rightnow_stop");
     expect(tool).toBeDefined();
-    expect(tool!.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+    expect(tool!.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, openWorldHint: false });
     expect(Object.keys(tool!.inputSchema.properties)).toEqual(expect.arrayContaining(["id", "workspace"]));
     expect(Object.keys(tool!.inputSchema.properties)).not.toContain("yes");
     expect(tool!.inputSchema.required).toContain("id");
