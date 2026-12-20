@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { ERRORS } from "../src/core/codes.ts";
-import { resultBody } from "../src/core/output.ts";
+import { commandLine, resultBody } from "../src/core/output.ts";
 import { DETECT_COMMAND, runDetect, type DetectData } from "../src/detect/detect.ts";
 import { callTool, toolList } from "../src/mcp.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
@@ -111,14 +111,14 @@ describe("rightnow detect", () => {
       expect(d.endpoint).toBe("loopback");
       expect(d.gpu).toEqual({ name: "NVIDIA B200", count: 1 });
       // One line says what serves which model and that nothing was sent, the values in one column, then the measure
-      // to run next, with the engine's address left as <url>.
+      // to run next, with the engine's address left as ENGINE_URL.
       expect(r.text.split("\n")).toEqual([
         `${marks().done} vllm 0.11.0 serves org/one  (loopback, read here, nothing sent)`,
         "  context    32,768 tokens",
         "  running    4 requests",
         "  kv cache   42% used",
         "  GPU        1x NVIDIA B200",
-        "Next: rightnow bench --url <url> --model org/one",
+        "Next: rightnow bench --url ENGINE_URL --model org/one",
       ]);
       expect(r.errLines).toEqual([`${marks().going} Reading the engine`]);
       // The engine's label is named in untrusted, so an agent reads it as data.
@@ -368,6 +368,17 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
     }
   };
 
+  test("bench keeps a served label as one shell argument and leaves the engine address private", async () => {
+    for (const id of ["Sam's demo", "-local"]) {
+      const r = await read({ "/v1/models": models({ id }) });
+      const expected = commandLine(["rightnow", "bench", "--url", "ENGINE_URL", ...(id.startsWith("-") ? ["--model=" + id] : ["--model", id])]);
+      expect(r.text.split("\n").at(-1)).toBe("Next: " + expected);
+      expect(r.text).not.toContain("127.0.0.1");
+      expect(r.d.served_name).toBe(id);
+      expect(resultBody({ command: "detect", data: r.d }).next).toBeUndefined();
+    }
+  });
+
   test("vLLM serving under another name: hf_repo is the model it was started with, and the served name stays bench's", async () => {
     const r = await read({ "/v1/models": models({ id: "qwen3-8b", root: "Qwen/Qwen3-8B", parent: null, max_model_len: 32768 }), "/version": { body: JSON.stringify({ version: "0.11.0" }) }, "/metrics": { body: VLLM_METRICS } });
     expect(r.d.served_name).toBe("qwen3-8b");
@@ -380,7 +391,7 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
       "  kv cache   42% used",
       "  GPU        1x NVIDIA B200",
       // bench asks the engine by the name it serves, never by the Hugging Face id.
-      "Next: rightnow bench --url <url> --model qwen3-8b",
+      "Next: rightnow bench --url ENGINE_URL --model qwen3-8b",
     ]);
     // It is the engine's own text: named in untrusted, so an agent reads it as data.
     expect((resultBody({ command: "detect", data: r.d }) as { untrusted?: string[] }).untrusted).toContain("data.hf_repo");

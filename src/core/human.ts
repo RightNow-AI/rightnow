@@ -1,7 +1,8 @@
-import { isLoopback } from "../api/client.ts";
-import { SIGN_IN_HINT } from "./codes.ts";
+import { actionAdvice, isLoopback, mayHaveReached } from "../api/client.ts";
+import { SIGN_IN_HINT, TRACE_REVIEW, retrySafe } from "./codes.ts";
+import { checkedWorkspaceId } from "./read-workspace.ts";
 import { CliError, runPage, writeLast } from "./errors.ts";
-import { LOCK_SAY_HEAD, nextLine, nextStep, type Human, type Next } from "./output.ts";
+import { CHECK_KIT_HEAD, FUNDS_SAY_HEAD, KIT_SAY_HEAD, LOCK_SAY_HEAD, START_SAY_HEAD, nextLine, nextStep, type Human, type Next } from "./output.ts";
 
 /**
  * The human blocks the CLI hands an agent (core/output.ts, Human): each names a page on RightNow's own site and the
@@ -63,45 +64,44 @@ export function barePage(link: string, code: string): boolean {
  * page is checked here once more (auth/login.ts checked it on the way in), so no path hands an agent a page off the site.
  */
 /** The sentence a person reads for a terminal's code. */
-export const approveSay = (link: string, code: string): string => `Open ${link}, enter the code ${code} and press Authorize. Only the workspace owner can authorize this terminal.`;
+export const approveSay = (link: string, code: string): string => `Open ${link}, enter the code ${code} and press Authorize. Only the workspace owner can authorize this terminal. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit.`;
 
 /** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in next. */
-export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. A RightNow page opens in your browser, or you get a link and a code. The workspace owner authorizes it.";
+export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.";
 
 /** The sentence a person reads when a RightNow page opened in this machine's own browser. */
-export const BROWSER_SAY = "A RightNow page opened in your browser on this computer. Press Authorize there to sign in this terminal. If no page opened, open the link on this computer. Only the workspace owner can authorize it.";
+export const BROWSER_SAY = "A RightNow page opened in your browser on this computer. Press Authorize there to sign in this terminal. If no page opened, open the link on this computer. Only the workspace owner can authorize it. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit.";
 
 /** The sentence a person reads for a kit to pay. */
-export const paySay = (link: string): string => `Pay for the kit on its run page, ${link}. Your agent pulls it once the payment has cleared.`;
+export const paySay = (link: string): string => `${KIT_SAY_HEAD}, ${link}. Once the kit is ready, confirm where to download it with your agent.`;
 
 /**
  * The sentence a person reads for a paid kit that is shut (a lock other than clearing: a dispute, a refund still owed, a
  * payment that does not clear): it is paid, so no payment is asked again, and its payment is sorted out on its run page.
  */
-export const lockSay = (link: string): string => `${LOCK_SAY_HEAD} until its payment is sorted out on its run page, ${link}. Your agent pulls it once it opens.`;
+export const lockSay = (link: string): string => `${LOCK_SAY_HEAD} until its payment is sorted out on its run page, ${link}. Once the kit is ready, confirm where to download it with your agent.`;
 
 /** The sentence a person reads for a run that waits on its payment: the run starts after they pay. */
 export const orderPaySay = (link: string): string => `Pay for the run on its page, ${link}. The run starts after you pay, and your agent follows it from there.`;
 
 /** The sentence a person reads for a run the account's credit pays whole: no payment, one press of Start. */
-export const startSay = (link: string): string => `Press Start on the run's page, ${link}. Your credit pays it. The run starts then, and your agent follows it from there.`;
+export const startSay = (link: string): string => `${START_SAY_HEAD}, ${link}. Your credit pays it. The run starts then, and your agent follows it from there.`;
 
 /**
- * The sentence a person reads for a run RightNow starts on the Start page (2.6.17): the page comes filled in with what
- * was asked and checked, the person checks it and presses Start there, and the agent follows the run from then.
+ * A browser Start can only be linked to its run by the person who pressed it.
  */
-export const startPageSay = (link: string): string => `Open the Start page, ${link}, check what it filled in, and press Start. It shows the most the run can cost and the terms. Your agent follows the run once it starts.`;
+export const startPageSay = (link: string): string => `If you already pressed Start, skip this page. Otherwise open ${link}, review the settings, At most and the terms, and press Start once. Confirm the workspace and run ID with your agent.`;
 
 /** The sentence a person reads for a run that waits on funds in the workspace's balance before its price is set. */
 export const fundsSay = (link: string): string =>
-  `Only the workspace owner can add funds to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`;
+  `${FUNDS_SAY_HEAD} to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`;
 
 /**
  * The sentence a person reads for a code shown because the browser sign-in could not start: that first, then the code
  * as the way on, then the line (`retry`) that tries the browser again.
  */
 export const fallbackSay = (link: string, code: string, retry: string): string =>
-  `The browser sign-in could not start, so this terminal shows a code instead. ${approveSay(link, code)} To try the browser again later, run ${retry}.`;
+  `The browser sign-in could not start, so this terminal shows a code instead. ${approveSay(link, code)} To try the browser again later, run\n${retry}`;
 
 /**
  * A sign-in page off RightNow's own site is never opened: the step is a current rightnow, then the sign-in again.
@@ -130,7 +130,15 @@ export function approveTerminal(pending: { api: string; verification_uri: string
  * names the workspace it must be in.
  */
 export function signIn(request = false, workspace?: string): Human {
-  return { action: "sign_in", link: DEVICE_PAGE, say: SIGN_IN_SAY, wait_command: nextLine(nextStep(["login"], null, { request: request || undefined, workspace }), true) };
+  return signInStep(nextStep(["login"], null, { request: request || undefined, workspace }));
+}
+
+/** Keep the selected sign-in method, renewal and workspace together in every view. */
+export function signInStep(step: Next): Human {
+  const say = step.arguments.new === true
+    ? "This sign-in expired. Start a new one only with your approval. The workspace owner presses Authorize on the RightNow page."
+    : SIGN_IN_SAY;
+  return { action: "sign_in", link: DEVICE_PAGE, say, wait_command: nextLine(step, true) };
 }
 
 /**
@@ -142,6 +150,31 @@ export const REQUEST_COMMANDS: readonly string[] = ["catalog", "optimize", "with
 /** A workspace's slug, the only shape `--workspace` takes (remote.ts checks the same): any other value is never handed on. */
 const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
+/** Local log state, kept separate from both the response body and executable actions. */
+export class LogSignOut extends CliError {
+  constructor(error: CliError, readonly position: { id: string; next: string; line: string }) {
+    super("signed_out", error.message, "auth", error.hint, { human: error.human, retry: false });
+  }
+}
+
+/** A lost order response or failed status read leaves the outcome unconfirmed. */
+function unconfirmedStart(e: CliError): CliError {
+  const reason: Partial<Record<CliError["code"], string>> = {
+    request_open_exists: "An open run could not be linked to this Start.",
+    requests_open_limit: "The workspace has reached its limit for unpaid runs.",
+    insufficient_scope: "This sign-in cannot read the status.",
+    token_expired: "The sign-in expired. Ask the owner to renew access.",
+    keychain_unread: "Unlock the keychain to access the original sign-in.",
+    cli_outdated: "Update the CLI before checking the run.",
+    not_yet: "The check could not confirm a run.",
+  };
+  const message = reason[e.code] ?? (e.exit === "refused" || e.exit === "payment" ? "The status check was refused." : e.message);
+  const open = typeof e.data?.order_id === "string" ? "Open run " + e.data.order_id + ". " : "";
+  return new CliError(e.code, message, e.exit,
+    open + "A run may have started. Confirm the original workspace and run ID before continuing. Do not submit again or reopen Start.",
+    { data: { ...e.data, start_unconfirmed: true } });
+}
+
 /**
  * A sign-in error of a command that orders (REQUEST_COMMANDS): its next sign-in is one that may order, so the owner
  * approves once and the same call then goes through. The hint (its start and its wait), the human block and next all
@@ -150,39 +183,130 @@ const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
  * a sign-in here comes only once the person ended the old session in the console. Any other error, and a refused
  * RIGHTNOW_TOKEN (its hint never names a sign-in here), stays as it is.
  */
-export function forOrder(e: CliError, words: readonly string[], workspace?: string): CliError {
-  const plain = "rightnow login --json";
-  if (!REQUEST_COMMANDS.includes(words.join(" "))) return e;
-  if ((e.code !== "signed_out" && e.code !== "token_expired" && e.code !== "keychain_unread") || !e.hint?.includes(plain)) return e;
+export function forOrder(e: CliError, words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal = false): CliError {
+  // Transport retries can reuse a trace's checked bytes. A second CLI or MCP invocation cannot.
+  const trace = words[0] === "trace" && words[1] === "upload";
+  if (trace &&
+      (retrySafe(e.code) || e.code === "refused" || e.code === "cli_outdated")) {
+    const wait = e.data?.retry_after_s;
+    const delay = typeof wait === "number" ? `Wait ${wait} s. ` : "";
+    const cause = e.data?.cause;
+    const step = cause === "tls" || cause === "proxy" || cause === "redirect"
+      ? "Stop and have your network administrator check the connection. Leave trust settings unchanged. "
+      : e.code === "cli_outdated" ? "Check rightnow version --human on this copy before updating. " : "";
+    return new CliError(e.code, e.message, e.exit, delay + step + TRACE_REVIEW, { data: e.data });
+  }
+  // Repeating an order command can change its body or sign-in and lose the original key's protection.
+  if (words[0] === "optimize" && mayHaveReached(e, "/optimizations")) return unconfirmedStart(e);
+  const wait = flags?.get("wait");
+  // A generated Start wait and its optional workspace lookup only read status.
+  const status = words[0] === "optimize" && (("startRead" in e && e.startRead === true) ||
+    (flags?.has("check-sha256") && (wait === true || wait === "true" || wait === "1")));
+  const observe = status || (words[0] === "runs" && flags?.has("workspace-id"));
+  if (status && e.code !== "usage" && e.code !== "signed_out") return unconfirmedStart(e);
+  if (words[0] === "optimize" && !e.data?.order_id) {
+    const advice = actionAdvice(e);
+    if (advice) return new CliError(e.code, e.message, e.exit,
+      advice + " Confirm the workspace and review the original request before deciding whether to submit it again. Never resubmit automatically.",
+      { data: e.data, retry: false });
+  }
+  if (observe && e.code === "insufficient_scope") return new CliError(e.code, "This sign-in cannot list runs.", e.exit,
+    "Confirm the original workspace and run ID before continuing. Do not submit again.", { data: e.data });
+  if (observe && (e.code === "other_workspace" || e.code === "workspace_unverified")) return new CliError(e.code, e.message, e.exit,
+    "Confirm the original workspace and run ID before continuing. Do not submit again.", { data: e.data });
   const pin = workspace !== undefined && SLUG.test(workspace) ? workspace : undefined;
-  const login = pin === undefined ? "rightnow login --request" : `rightnow login --request --workspace ${pin}`;
+  // A refused new submission may already suggest login. Keep its workspace, without adding
+  // a sign-in step for a fixed token or treating a previous order as this request.
+  const requestLogin = "rightnow login --request --json";
+  if (pin && words[0] === "optimize" && e.code === "insufficient_scope" && !e.data?.order_id && e.hint?.includes(requestLogin)) {
+    const login = nextStep(["login"], null, { request: true, workspace: pin });
+    const step = e.next?.length === 1 ? e.next[0] : undefined;
+    const here = step?.tool === "rightnow_login" && step.arguments.request === true;
+    const next = here ? [login] : e.next;
+    const named = new CliError(e.code, e.message, e.exit, e.hint.replaceAll(requestLogin, nextLine(login, true)), { next, data: e.data, human: e.human });
+    if (!terminal) return named;
+    // Keep sentence punctuation out of the copied workspace slug. A fixed token
+    // gets no login action in the current shell, even when the account is known.
+    const id = checkedWorkspaceId(flags?.get("workspace-id"));
+    return Object.assign(named, { person: [
+      here ? "Only with approval, have the owner authorize this sign-in."
+        : "Leave this shell unchanged. Only with approval, use a separate terminal without RIGHTNOW_TOKEN.",
+      nextLine(login),
+      `Confirm workspace ${pin}${id ? " and ID " + id : ""}.`,
+      nextLine(nextStep(["whoami"], null), true),
+      "Review a fresh rightnow check before preparing a new run. Never replay the old submission.",
+    ].join("\n") });
+  }
+  // A failed read does not justify asking the owner for permission to order.
+  const lookup = ["check", "runs", "run", "logs", "whoami"].includes(words.join(" "));
+  if (lookup) {
+    const denied = e.code === "insufficient_scope" || e.code === "forbidden";
+    const stop = denied ? "Check read access in the original workspace. Leave the current sign-in unchanged."
+      : e.code === "other_workspace" || e.code === "workspace_unverified" ? "Confirm the original workspace before continuing. Leave the current sign-in unchanged."
+      : e.code === "token_expired" ? "Ask the workspace owner to renew access to the original workspace."
+      : e.code === "keychain_unread" && pin ? "Unlock the keychain or use the session where you signed in. You can review Signed-in terminals in Settings under Security."
+      : null;
+    if (stop) return Object.assign(new CliError(e.code, denied ? "Read access was denied." : e.message, e.exit, stop, { data: e.data }), { person: stop });
+  }
+  // Only a signed-out session gets the browser handoff. Keep the original workspace.
+  const namedRead = !observe && lookup && pin !== undefined;
+  if (lookup && (e.code !== "signed_out" || e.human?.action !== "sign_in")) return e;
+  // A trace can use an ordinary sign-in. Never turn a fixed token refusal into a browser login.
+  const traceLogin = trace && e.human?.action === "sign_in";
+  const original = e.code === "signed_out" && (observe || lookup || traceLogin) ? checkedWorkspaceId(flags?.get("workspace-id")) : undefined;
+  const read = observe || namedRead || original !== undefined;
+  if (!read && !REQUEST_COMMANDS.includes(words.join(" "))) return e;
+  const plain = "rightnow login --json";
+  if ((e.code !== "signed_out" && e.code !== "token_expired" && e.code !== "keychain_unread") || !e.hint?.includes(plain)) return e;
+  const login = "rightnow login" + (read ? "" : " --request") + (pin ? " --workspace " + pin : "");
   const hint = e.hint.replaceAll(plain, `${login} --json`);
   if (e.code === "keychain_unread") return new CliError(e.code, e.message, e.exit, hint, e.data ? { data: e.data } : {});
+  // Login can check a slug but cannot enforce the original API ID. Leave that decision with the person.
+  if (original) {
+    const log = pin && words[0] === "logs" && e instanceof LogSignOut ? e.position : undefined;
+    const keep = traceLogin ? "Keep the original run ID, --workspace-id, any --workspace and --trace-sha256. Review the full trace and get fresh approval. Never resend automatically."
+      : status ? "Keep the original Start wait if you have one. Do not submit again or reopen Start."
+      : words[0] === "runs" ? "Keep the original lookup. Ask before listing runs and confirm the exact run ID."
+      : words[0] === "logs" ? "Keep the original run ID and log cursor." : "Keep the original run ID.";
+    const check = `After sign-in, run rightnow whoami --json. Continue only if data.workspace.id is ${original}${pin ? " and data.workspace.slug is " + pin : ""}. ${keep}`;
+    const person = traceLogin ? [
+      "With approval, sign in to the original workspace.", nextLine(nextStep(["login"], null, { workspace: pin }), true),
+      "Check the workspace after sign-in.", nextLine(nextStep(["whoami"], null), true),
+      `Confirm ID ${original}${pin ? " and slug " + pin : ""}.`, keep,
+    ].join("\n") : `Run ${login} --json and have the workspace owner approve the sign-in. ${check}`;
+    return Object.assign(new CliError(e.code, e.message, e.exit, `Ask before signing in. ${hint} ${check}`, {
+      data: { ...e.data, ...(log && { id: log.id, next: log.next }), requested_workspace: { id: original, ...(pin && { slug: pin }) } },
+      human: { ...signIn(false, pin), say: person },
+    }), { person: log && terminal ? person + "\nOnly after confirming the same account and workspace, resume here.\n" + log.line : person });
+  }
   const again = new CliError(e.code, e.message, e.exit, hint, {
     data: e.data,
-    human: signIn(true, pin),
-    next: [nextStep(["login"], null, { request: true, workspace: pin })],
+    human: signIn(!read, pin),
+    next: namedRead ? undefined : [nextStep(["login"], null, { request: observe ? undefined : true, workspace: pin })],
   });
   return Object.assign(again, { person: `Run ${login}, then have the workspace owner authorize it.` });
 }
 
 /**
- * A browser sign-in waits: the person presses Authorize on the page that opened. The link is the console page (checked on
- * the way in), the wait is `login --json --wait 90`, and there is no code to type. Checked by shownToPerson like every
+ * A browser sign-in waits for Authorize on this computer, even if the owner must open the link manually.
+ * Preserve the returned wait with its selected options. There is no code to type. Checked by shownToPerson like every
  * block: a link off the site is never handed to a person.
  */
 export function approveInBrowser(link: string, api: string, wait: Next): Human {
   if (!shownToPerson(link, api)) {
     throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", writeLast(OFF_SITE_STEP));
   }
-  return { action: "approve_terminal", link, say: BROWSER_SAY, wait_command: nextLine(wait, true) };
+  const say = wait.arguments["no-browser"] === true
+    ? "Open the link on this computer and press Authorize to sign in this terminal. Only the workspace owner can authorize it. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit."
+    : BROWSER_SAY;
+  return { action: "approve_terminal", link, say, wait_command: nextLine(wait, true) };
 }
 
 /**
  * The owner's press a pay block asks for: a payment, Start (the account's credit pays the run whole), funds added first,
  * or the payment of a paid kit that is shut sorted out (a lock: never a payment asked again).
  */
-export type OwnerPress = "pay" | "start" | "funds" | "sort";
+export type OwnerPress = "pay" | "start" | "funds" | "sort" | "check_kit";
 
 /**
  * A kit of `run` opens once it is paid on the run's page; a run (`order`) starts once it is paid there, or, with the
@@ -192,7 +316,8 @@ export type OwnerPress = "pay" | "start" | "funds" | "sort";
  * the block.
  */
 export function pay(run: string, link: string = runPage(run), order = false, press: OwnerPress = "pay", wait: Next = runUntilDone(run)): Human {
-  const say = press === "sort" ? lockSay(link) : press === "funds" ? fundsSay(link) : order ? (press === "start" ? startSay : orderPaySay)(link) : paySay(link);
+  const say = press === "check_kit" ? `${CHECK_KIT_HEAD}, ${link}. Confirm the current status before any purchase or download.`
+    : press === "sort" ? lockSay(link) : press === "funds" ? fundsSay(link) : order ? (press === "start" ? startSay : orderPaySay)(link) : paySay(link);
   return { action: "pay", run, link, say, wait_command: nextLine(wait, true) };
 }
 
@@ -205,4 +330,13 @@ export function orderPage(u: unknown, run: string): string {
   if (typeof u !== "string" || u.length > 300) return runPage(run);
   const m = /^https:\/\/www\.rightnowai\.co\/dashboard\/(?:[A-Za-z0-9_-]{1,64}\/)?optimizations\/([A-Za-z0-9_-]{6,64})(?:\?tab=kit#run-kit)?$/.exec(u);
   return m !== null && m[1] === run && u.startsWith(`${SITE_ORIGIN}/`) ? u : runPage(run);
+}
+
+/** A fallback run address is fine for viewing, but cannot create a payment instruction.
+ * When both pages are supplied, keep the console workspace and run identical. */
+export function suppliedOrderPage(raw: unknown, run: string, view?: unknown): string | undefined {
+  if (typeof raw !== "string" || orderPage(raw, run) !== raw) return undefined;
+  if (view == null) return raw;
+  const base = (page: string) => page.replace(/\?tab=kit#run-kit$/, "");
+  return typeof view === "string" && orderPage(view, run) === view && base(view) === base(raw) ? raw : undefined;
 }

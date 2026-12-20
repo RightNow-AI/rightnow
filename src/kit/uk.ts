@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
-import { signedEngine, type EngineSource } from "./engine.ts";
 import type { KitFile, Manifest } from "./manifest.ts";
 import { foldersAboveSafe, privateFolder, SELF, workUnsafe, type Owner } from "./owner.ts";
 
@@ -37,15 +37,37 @@ export function cacheRoot(env: Env = process.env): string {
   return resolve(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"));
 }
 
-/** The folders the CLI makes for the verify program, from its own one in the cache folder down to the kit's. */
-function workChain(kitId: string, env: Env): string[] {
+/** A bare ID always means the shared lock directory. An opened kit identifies
+ * the result cache by its canonical path and checked outer manifest. */
+export type VerifyCopy = { dir: string; manifest: Pick<Manifest, "kit_id">; manifest_sha256: string };
+export type VerifyRef = string | VerifyCopy;
+
+function workChain(ref: VerifyRef, env: Env, separate = false): string[] {
   const rightnow = join(cacheRoot(env), "rightnow");
-  return [rightnow, join(rightnow, "verify"), join(rightnow, "verify", kitId)];
+  const home = join(rightnow, "verify");
+  const root = join(home, typeof ref === "string" ? ref : ref.manifest.kit_id);
+  const chain = [rightnow, home, root];
+  if (typeof ref === "string") return chain;
+  // Older checks and the first copy keep their original paths. Only a new
+  // measurement may create a private subdirectory for another copy. Once it
+  // exists, even a failed or interrupted check never falls back to the root.
+  const alias = createHash("sha256").update(JSON.stringify(["copy", ref.dir, ref.manifest_sha256])).digest("hex");
+  const path = join(root, "copy-" + alias);
+  if (!separate) {
+    try {
+      lstatSync(path);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return chain;
+      // An unreadable entry is not evidence that it was absent. The reader or
+      // writer below will check ownership, permissions and links on every level.
+    }
+  }
+  return [...chain, path];
 }
 
 /**
  * The verify program's work folder: the engines' compile caches, the driver's cache and its result go there, and
- * the kit folder stays as shipped. It is `rightnow/verify/<kit id>` in this user's
+ * the kit folder stays as shipped. It is at or below `rightnow/verify/<kit id>` in this user's
  * cache folder, private to this user (mode 0700), never beside the kit: a folder beside the kit is wherever the kit
  * is, and another account that can make it first could plant an engine cache the program loads or forge its result.
  * The CLI makes it (ensureVerifyWork) and passes it as VERIFY_WORK, so `--last` and `rightnow update` read the same
@@ -53,7 +75,7 @@ function workChain(kitId: string, env: Env): string[] {
  * and writes its result in the kit folder, which readVerifyOut reads second. The caches stay after the run and after
  * the kit is removed, on the home disk unless XDG_CACHE_HOME names another folder (contracts/cli-api.md).
  */
-export const verifyWork = (kitId: string, env: Env = process.env): string => workChain(kitId, env)[2]!;
+export const verifyWork = (ref: VerifyRef, env: Env = process.env): string => workChain(ref, env).at(-1)!;
 
 /** The folder that holds every kit's verify work folder: `rightnow/verify` in this user's cache folder. */
 export const verifyRoot = (env: Env = process.env): string => workChain("x", env)[1]!;
@@ -76,9 +98,9 @@ function cacheAboveSafe(env: Env, owner: Owner): boolean {
  * this user's or root's, and writable by no other account unless sticky (kit/owner.ts foldersAboveSafe). Otherwise
  * nothing runs (kit_work_unsafe).
  */
-export function ensureVerifyWork(kitId: string, env: Env = process.env, owner: Owner = SELF): string {
-  const chain = workChain(kitId, env);
-  const work = chain[2]!;
+export function ensureVerifyWork(ref: VerifyRef, env: Env = process.env, owner: Owner = SELF, separate = false): string {
+  const chain = workChain(ref, env, separate);
+  const work = chain.at(-1)!;
   try {
     mkdirSync(cacheRoot(env), { recursive: true, mode: 0o700 });
   } catch {
@@ -97,8 +119,9 @@ export function ensureVerifyWork(kitId: string, env: Env = process.env, owner: O
 }
 
 /** The same checks on a work folder already made, for reading its result (nothing is made). */
-export function verifyWorkPrivate(kitId: string, env: Env = process.env, owner: Owner = SELF): boolean {
-  return cacheAboveSafe(env, owner) && workChain(kitId, env).every((p) => privateFolder(p, owner));
+export function verifyWorkPrivate(ref: VerifyRef, env: Env = process.env, owner: Owner = SELF, expected?: string): boolean {
+  const chain = workChain(ref, env);
+  return (!expected || chain.at(-1) === expected) && cacheAboveSafe(env, owner) && chain.every((p) => privateFolder(p, owner));
 }
 
 /** The loaders a kit ships, as its manifest.json and their own lines name them. An op that names none is the first's. */
@@ -122,8 +145,6 @@ export interface UkKit {
   /** The GPU type (sm_NN) and the engine build the kit was made on: shown, and the verify program judges by them. */
   /** gpu_memory_gb: the measured GPU's memory, when the kit names it (fit.gpu_memory_gb); null when it does not. */
   fit: { gpu: string; engine: string; gpu_memory_gb: number | null };
-  /** Where that engine build comes from, as the kit's manifest.json says it (kit/engine.ts); null when it carries neither member. */
-  engine: EngineSource | null;
   /** The kit's ops as its loaders name them in an engine's log; null when they do not read. */
   ops: KitOp[] | null;
   /** health: the engine's health path (a plain path, else null), so an agent can tell when the served engine is ready. */
@@ -133,6 +154,8 @@ export interface UkKit {
   verifyOut: VerifyOutName;
   /** The parity grade the kit was sold at. */
   grade: "exact" | "envelope";
+  /** A signed check format this CLI cannot interpret. No details leave the kit. */
+  needsNewReader?: true;
   /**
    * The loads the kit was measured at, each with its measured tokens per second per user. `in_flight` (requests at
    * once) is verify's name for the load; `n` is the same number, kept for the 0.1 releases.
@@ -214,15 +237,6 @@ function opsOf(v: unknown): KitOp[] | null {
   return out;
 }
 
-/** What the manifest.json of a kit just unpacked says of its engine, before the kit is opened; null when it says nothing or does not read. */
-export function ownEngine(dir: string): EngineSource | null {
-  try {
-    return signedEngine(JSON.parse(readFileSync(join(dir, UK_MANIFEST), "utf8")));
-  } catch {
-    return null;
-  }
-}
-
 /** Read the kit's manifest.json; `files` is the signed list, already checked against the folder. */
 export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKit {
   try {
@@ -248,10 +262,8 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   if (typeof m.optimized !== "boolean") throw bad("optimized");
   const fit = m.fit;
   if (!isObj(fit) || typeof fit.gpu !== "string" || !/^sm_[0-9]{2,3}[a-z]?$/.test(fit.gpu) || typeof fit.engine !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/.test(fit.engine)) throw bad("fit");
-  // The same two members as the signed list, in the same exact shapes. The packer writes null for a member it leaves out.
-  const engine = signedEngine(m);
-  if (!engine?.image && m.engine_image !== undefined && m.engine_image !== null) throw bad("engine_image");
-  if (!engine?.wheels && m.engine_wheels !== undefined && m.engine_wheels !== null) throw bad("engine_wheels");
+  // The inner file has no engine_image or engine_wheels. Ignore either in an older kit.
+  // Only the outer signed list and the checked answer can supply installation advice.
   // The measured GPU's memory, when the packer names it: a whole or half GB from 1 to 4096. Absent or null: not said.
   const memory = fit.gpu_memory_gb;
   if (memory !== undefined && memory !== null && !(typeof memory === "number" && Number.isFinite(memory) && memory >= 1 && memory <= 4096)) throw bad("fit");
@@ -282,5 +294,11 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   for (const path of [PROGRAM_FILES.serve, PROGRAM_FILES.rollback, PROGRAM_FILES.verify, ...(warm ? [PROGRAM_FILES.warm] : [])]) {
     if (!byPath.has(path)) throw bad(`the kit has no ${path}`);
   }
-  return { optimized: m.optimized, model: modelOf(fit.model), metric: unit, fit: { gpu: fit.gpu, engine: fit.engine, gpu_memory_gb: typeof memory === "number" ? memory : null }, engine, ops: opsOf(m.ops), serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade, loads, priced, verifyOut, sha256: own.sha256 };
+  return {
+    optimized: m.optimized, model: modelOf(fit.model), metric: unit,
+    fit: { gpu: fit.gpu, engine: fit.engine, gpu_memory_gb: typeof memory === "number" ? memory : null },
+    ops: opsOf(m.ops), serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade,
+    ...(Object.hasOwn(figures, "closeness") ? { needsNewReader: true as const } : {}),
+    loads, priced, verifyOut, sha256: own.sha256,
+  };
 }

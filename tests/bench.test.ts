@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { BENCH_COMMAND, endpointWord, percentile, RANDOM_WORDS } from "../src/bench/bench.ts";
-import { shellQuote, type AgentEvent, type Io } from "../src/core/output.ts";
+import { commandLine, type AgentEvent, type Io } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
 import { marks } from "../src/core/style.ts";
 
@@ -56,7 +56,7 @@ function fakeEngine(status = 200, strict = false) {
           seen = { auth: req.headers.get("authorization"), model: body.model, stream: body.stream, maxTokens: body.max_tokens, prompt: body.prompt };
           const chunks: string[] = [];
           for (let i = 0; i < 5; i++) chunks.push(`data: {"choices":[{"text":"w${i}"}]}\n\n`);
-          chunks.push('data: {"choices":[],"usage":{"prompt_tokens":512,"completion_tokens":256}}\n\n');
+          chunks.push(`data: {"choices":[],"usage":{"prompt_tokens":512,"completion_tokens":${body.max_tokens}}}\n\n`);
           chunks.push("data: [DONE]\n\n");
           const enc = new TextEncoder();
           let at = 0;
@@ -133,11 +133,16 @@ describe("rightnow bench", () => {
     expect(text.slice(3, 10).map((l) => l.replace(/ {2,}.*$/, ""))).toEqual(["requests", "errors", "ms a token", "tok/s per user", "first token ms", "first token p90 ms", "tok/s total"]);
     expect(text[3]).toMatch(/^requests +16 +16$/);
     expect(text[4]).toMatch(/^errors +0 +0$/);
-    expect(text.at(-1)).toBe("Next: rightnow check served/model --gpu <kind> --count <n>");
+    expect(text[10]).toMatch(/^completion ms +[0-9]+ +[0-9]+$/);
+    expect(text[11]).toMatch(/^completion p90 ms +[0-9]+ +[0-9]+$/);
+    expect(text[12]).toContain("first text received");
+    expect(text).toContain("Use the Hugging Face ID for ORG/NAME. The served name can be an alias.");
+    expect(text.at(-1)).not.toContain("served/model");
+    expect(text.at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N");
     for (const l of text) expect(l.length).toBeLessThanOrEqual(80);
   }, 40000);
 
-  test("on a terminal each load shows while it runs, then its done line is drawn in its place; a served name that is no model id leaves <org/name>", async () => {
+  test("on a terminal each load shows while it runs, then its done line is drawn in its place; the check needs a confirmed model ID", async () => {
     const up = tracked(fakeEngine());
     const saved = { NO_COLOR: process.env.NO_COLOR, TERM: process.env.TERM };
     delete process.env.NO_COLOR;
@@ -149,7 +154,7 @@ describe("rightnow bench", () => {
       // Up one line and clear it, then the done line, green.
       expect(r.errLines[2]!.startsWith(`\u001b[1A\u001b[2K\u001b[32m${marks().done} load 1  1 request, 0 errors, `)).toBe(true);
       expect(r.errLines).toHaveLength(3);
-      expect(r.text.split("\n").at(-1)).toBe("Next: rightnow check <org/name> --gpu <kind> --count <n>");
+      expect(r.text.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N");
     } finally {
       for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k];
       else process.env[k] = v;
@@ -215,13 +220,16 @@ describe("rightnow bench", () => {
 
   test("--out writes the JSON and refuses an existing file without --force", async () => {
     dir = mkdtempSync(join(import.meta.dir, "../tmp-test-bench-"));
-    const out = join(dir, "b.json");
+    const out = join(dir, "Sam's baseline.json");
     const up = tracked(fakeEngine());
     const r = await runBench(["bench", "--url", `http://127.0.0.1:${up.serve.port}`, "--model", "m", "--loads", "1", "--input-tokens", "16", "--output-tokens", "8", "--out", out]);
     expect(JSON.parse(await Bun.file(out).text()).schema).toBe("rightnow-bench.v1");
     expect((r.data as { loads: unknown[] }).loads.length).toBe(1);
-    // The check line carries the file just written as Yours today, with the engine and version detect reads.
-    expect(r.text.split("\n").at(-1)).toBe(`Next: rightnow check <org/name> --gpu <kind> --count <n> --yours-today ${shellQuote(out)} --engine <engine> --engine-version <version>`);
+    // The measured engine and GPUs belong to Yours today, independently of the kit and target GPUs.
+    expect(r.text.split("\n").at(-2)).toContain("shares your measurements, GPU and engine details with RightNow");
+    const check = commandLine(["rightnow", "check", "ORG/NAME", "--gpu", "KIND", "--count", "N", "--yours-today", out,
+      "--today-gpu", "MEASURED_KIND:MEASURED_COUNT", "--today-engine", "ENGINE", "--today-engine-version", "VERSION"]);
+    expect(r.text.split("\n").at(-1)).toBe("Next: " + check);
     writeFileSync(out, "old");
     const e = await catchBench(["bench", "--url", `http://127.0.0.1:${up.serve.port}`, "--model", "m", "--loads", "1", "--input-tokens", "16", "--output-tokens", "8", "--out", out]);
     expect(e.code).toBe("exists");
@@ -333,6 +341,9 @@ describe("bench helpers", () => {
     expect(endpointWord("http://127.0.0.1:8000")).toBe("loopback");
     expect(endpointWord("http://localhost:8000")).toBe("loopback");
     expect(endpointWord("http://[::1]:8000")).toBe("loopback");
+    expect(endpointWord("http://[7f::1]:8000")).toBe("public");
+    expect(endpointWord("http://[::ffff:127.0.0.1]:8000")).toBe("loopback");
+    expect(endpointWord("http://[::ffff:c0a8:1]:8000")).toBe("private");
     expect(endpointWord(`http://${v4(127, 5, 5, 5)}:8000`)).toBe("loopback");
     expect(endpointWord(`http://${v4(10, 1, 2, 3)}:8000`)).toBe("private");
     expect(endpointWord(`http://${v4(172, 16, 0, 1)}:8000`)).toBe("private");

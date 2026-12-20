@@ -119,6 +119,8 @@ function platformPaths(target) {
 }
 
 function run() {
+  // Both package names share this launcher. A dependency path cannot identify the person's package or install scope.
+  const repair = "Use the same package manager to reinstall the original package or alias in the same location.";
   const target = platformFor(process.platform, process.arch, process.platform === "linux" && isMusl());
   if (!target) {
     process.stderr.write(`rightnow: no build for ${process.platform} ${process.arch}. Builds: Linux x64 and arm64 (glibc or musl), macOS x64 and arm64, Windows x64.\n`);
@@ -131,12 +133,12 @@ function run() {
     ({ bin, manifest } = platformPaths(target));
     mode = statSync(bin).mode;
   } catch (_) {
-    process.stderr.write(`rightnow: the package @rightnowai/cli-${target} is missing. Reinstall without --no-optional or --omit=optional: npm i -g @rightnowai/cli\n`);
+    process.stderr.write(`rightnow: the package @rightnowai/cli-${target} is missing. ${repair} Include optional dependencies by removing --no-optional or --omit=optional.\n`);
     return process.exit(1);
   }
   const versionWhy = versionReason(join(__dirname, "..", "package.json"), manifest);
   if (versionWhy) {
-    process.stderr.write(`rightnow: not started: @rightnowai/cli-${target} is not this release's own (${versionWhy}). Reinstall: npm i -g @rightnowai/cli\n`);
+    process.stderr.write(`rightnow: not started: @rightnowai/cli-${target} is not this release's own (${versionWhy}). ${repair}\n`);
     return process.exit(1);
   }
   // A package packed on a file system with no executable bit arrives as 0644. A failed chmod is its own message: the
@@ -153,12 +155,12 @@ function run() {
   try {
     keyPem = readFileSync(join(__dirname, "release-key.pem"), "utf8");
   } catch (_) {
-    process.stderr.write("rightnow: this package's release key (bin/release-key.pem) is missing, so no binary can be checked. Reinstall: npm i -g @rightnowai/cli\n");
+    process.stderr.write(`rightnow: this package's release key (bin/release-key.pem) is missing, so no binary can be checked. ${repair}\n`);
     return process.exit(1);
   }
   const why = unsignedReason(bin, target, keyPem);
   if (why) {
-    process.stderr.write(`rightnow: not started: the binary in @rightnowai/cli-${target} is not the signed RightNow release (${why}). Reinstall: npm i -g @rightnowai/cli, or use the signed installer: curl -fsSL https://www.rightnowai.co/cli/install.sh | sh\n`);
+    process.stderr.write(`rightnow: not started: the binary in @rightnowai/cli-${target} is not the signed RightNow release (${why}). ${repair}\n`);
     return process.exit(1);
   }
   // Windows refuses a file it cannot run at once (spawn throws, no error event): the same message as the event below.

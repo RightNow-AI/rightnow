@@ -23,13 +23,15 @@ let dir = "";
 /** A stand-in for the process's SIGINT: press() is a Ctrl-C, exits are the codes the CLI ended with at once. */
 function interrupts() {
   const presses: (() => void)[] = [];
+  const terms: (() => void)[] = [];
   const exits: number[] = [];
+  const handlers = (signal: "SIGINT" | "SIGTERM") => signal === "SIGINT" ? presses : terms;
   const sig: Interrupts = {
-    on: (_s, press) => presses.push(press),
-    off: (_s, press) => presses.splice(presses.indexOf(press), 1),
+    on: (s, press) => handlers(s).push(press),
+    off: (s, press) => handlers(s).splice(handlers(s).indexOf(press), 1),
     exit: (code) => void exits.push(code),
   };
-  return { sig, presses, exits, press: () => [...presses].forEach((p) => p()) };
+  return { sig, presses, terms, exits, press: () => [...presses].forEach((p) => p()) };
 }
 
 /** main(argv) in this process, against the fake API, with stdout and stderr kept; Ctrl-C pressed after `pressMs`. */
@@ -79,10 +81,12 @@ describe("Ctrl-C on a follow or a wait", () => {
     expect(r.code).toBe(STOPPED_EXIT);
     expect(STOPPED_EXIT).toBe(130);
     expect(r.ms).toBeLessThan(4_000);
+    const settings = r.out.match(/--watch --run-settings (v1\.[0-7][0-9a-f]\.[\w-]{43})\n/)?.[1];
+    expect(settings).toBeDefined();
     expect(r.out).toContain([
-      `${marks().going} Stopped following. The run keeps going on RightNow.`,
+      `${marks().going} Stopped following. No stop request was sent.`,
       `  View     https://www.rightnowai.co/dashboard/optimizations/${id}`,
-      `  Follow   rightnow run ${id} --watch`,
+      `  Follow   rightnow run ${id} --watch --run-settings ${settings}`,
       `  Logs     rightnow logs ${id} --follow`,
     ].join("\n"));
     expect(`${r.out}${r.err}`).not.toContain("Could not reach RightNow");
@@ -98,7 +102,10 @@ describe("Ctrl-C on a follow or a wait", () => {
     expect(r.code).toBe(130);
     const doc = JSON.parse(r.out.trim());
     expect(doc).toMatchObject({ ok: true, command: "run", data: { id, following: false } });
-    expect(doc.next).toEqual([{ argv: ["rightnow", "run", id, "--watch", "--json"], tool: null, arguments: { id, watch: true } }]);
+    const settings = doc.next?.[0]?.arguments["run-settings"];
+    expect(settings).toMatch(/^v1\.[0-7][0-9a-f]\.[\w-]{43}$/);
+    expect(doc.next).toEqual([{ argv: ["rightnow", "run", id, "--watch", "--run-settings", settings, "--json"],
+      tool: null, arguments: { id, watch: true, "run-settings": settings } }]);
   });
 
   test("run --wait --until done: it stopped waiting, never the time limit and never exit 7, with data.stopped", async () => {
@@ -106,7 +113,7 @@ describe("Ctrl-C on a follow or a wait", () => {
     api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
     const text = await stopped(["run", id, "--wait", "--until", "done", "--human"], 300);
     expect(text.code).toBe(130);
-    expect(text.out).toContain(`${marks().going} Stopped waiting after 0 s. The run keeps going on RightNow.\nNext: rightnow run ${id} --wait --until done`);
+    expect(text.out).toContain(`${marks().going} Stopped waiting after 0 s. No stop request was sent.\nNext: rightnow run ${id} --wait --until done`);
     expect(text.out).not.toContain(WAIT_ENDED);
     const json = await stopped(["run", id, "--wait", "--until", "done", "--json"], 300);
     expect(json.code).toBe(130);
@@ -132,7 +139,7 @@ describe("Ctrl-C on a follow or a wait", () => {
       const r = await stopped(["logs", id, "--follow", "--human"], 300, `http://127.0.0.1:${slow.port}`);
       expect(r.code).toBe(130);
       expect(r.ms).toBeLessThan(4_000);
-      expect(r.out).toContain(`${marks().going} Stopped. The run keeps going on RightNow.\nNext: rightnow logs ${id} --follow`);
+      expect(r.out).toContain(`${marks().going} Stopped. No stop request was sent.\nNext: rightnow logs ${id} --follow`);
       expect(`${r.out}${r.err}`).not.toContain("Could not reach RightNow");
     } finally {
       slow.stop(true);
@@ -150,7 +157,11 @@ describe("Ctrl-C on a follow or a wait", () => {
       expect(r.code).toBe(130);
       expect(r.ms).toBeLessThan(10_000);
       const doc = JSON.parse(r.out.trim()) as { data: Record<string, unknown> };
-      expect(doc.data).toMatchObject({ stopped: true, start_open: true });
+      expect(doc.data).toMatchObject({ stopped: true, start_open: true, started: null });
+      expect(doc.data.start_url).toBeUndefined();
+      expect(doc).not.toHaveProperty("human");
+      // The unpinned fixed token names no API workspace, even though the separate console ID is known.
+      expect(doc).not.toHaveProperty("next");
       expect(doc.data.id).toBeUndefined();
       // One ask went out, the one before the wait: the press asked nothing more.
       expect(api.orders.length - asked).toBe(1);
@@ -161,21 +172,52 @@ describe("Ctrl-C on a follow or a wait", () => {
   }, 30_000);
 
   test("an order stopped before its handoff never claims a run", () => {
-    const argv = ["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--wait", "--json"];
-    const unsent = stoppedHere("optimize", argv, new CliError("call_cancelled", "The call was cancelled before its request was sent. Nothing was sent.", "stopped"));
+    const unsent = stoppedHere("optimize", new CliError("call_cancelled", "The call was cancelled before its request was sent. Nothing was sent.", "stopped"));
     expect(unsent.data).toEqual({ stopped: true, asked: false });
-    expect(unsent.text).toContain("Nothing was asked.");
-    const sent = stoppedHere("optimize", argv, new Error("aborted"));
-    expect(sent.data).toEqual({ stopped: true });
+    expect(unsent.text).toContain("Stopped waiting. No order was submitted.");
+    expect(stoppedHere("optimize", null, "preparing")).toEqual(unsent);
+    const sent = stoppedHere("optimize", new Error("aborted"));
+    expect(sent.data).toEqual({ stopped: true, started: null, start_unconfirmed: true });
+    expect(sent.text).toContain("Do not submit again.");
+    for (const phase of ["submitting", "checking"] as const) {
+      const uncertain = stoppedHere("optimize", null, phase);
+      expect(uncertain).toEqual(sent);
+      expect(uncertain.text).not.toContain("No order was submitted.");
+    }
     for (const r of [unsent, sent]) {
       expect(r.text).not.toMatch(/run keeps going|The run /);
-      expect(r.text).toContain("Next: rightnow optimize Qwen/Qwen3-8B --gpu b200 --wait");
+      expect(r.text).not.toMatch(/rightnow optimize|--wait|press Start/);
+      expect(r.next).toBeUndefined();
     }
-    // A follow keeps its own words: that run exists.
-    expect(stoppedHere("run", ["run", "run_x", "--watch"], new Error("aborted")).text).toContain("The run keeps going on RightNow.");
+    // A local interruption says nothing about the state of a run.
+    expect(stoppedHere("run", new Error("aborted")).text).toContain("No stop request was sent.");
   });
 
-  test("a second press ends the CLI at once with 130, and only a follow or a wait gets a handler", () => {
+  test("interrupts while the final reply drains never send another document or force a second exit", () => {
+    for (const command of ["run", "logs", "optimize", "bench", "update", "kit verify"]) {
+      for (const prior of [false, true]) {
+        const it = interrupts();
+        const lines: string[] = [];
+        const io: Io = { out: s => lines.push(s), err: s => lines.push(s), json: true };
+        const h = ctrlC(io, command.split(" "), new Map([[command === "logs" ? "follow" : "wait", true]]), it.sig)!;
+        if (prior) it.press();
+        const draining = h.drain();
+        expect(draining.aborted).toBe(false);
+        if (command === "optimize") it.terms[0]!();
+        else it.press();
+        it.press();
+        expect(draining.aborted).toBe(true);
+        expect(h.stopped()).toBe(prior);
+        expect(it.exits).toEqual([]);
+        expect(lines).toEqual([]);
+        h.off();
+        expect(it.presses).toHaveLength(0);
+        expect(it.terms).toHaveLength(0);
+      }
+    }
+  });
+
+  test("a second press ends the CLI with 130, and unrelated commands retain their signal behavior", () => {
     const it = interrupts();
     const io: Io = { out: () => {}, err: () => {}, json: false };
     const h = ctrlC(io, ["run"], new Map([["watch", true]]), it.sig)!;
@@ -188,16 +230,41 @@ describe("Ctrl-C on a follow or a wait", () => {
     expect(it.exits).toEqual([130]);
     h.off();
     expect(it.presses).toEqual([]);
-    // run --wait and logs --follow too. A plain read, the kit's own steps (they pass the stop to the engine), update
+    // run --wait and logs --follow too. A plain read, the kit's own steps (they pass the stop to the engine)
     // and trace record (which holds it until the trace is written) keep their own.
     expect(ctrlC({ ...io }, ["run"], new Map([["wait", true]]), interrupts().sig)).not.toBeNull();
     expect(ctrlC({ ...io }, ["logs"], new Map([["follow", true]]), interrupts().sig)).not.toBeNull();
     expect(ctrlC({ ...io }, ["optimize"], new Map([["wait", true]]), interrupts().sig)).not.toBeNull();
-    expect(ctrlC({ ...io }, ["optimize"], new Map(), interrupts().sig)).toBeNull();
-    for (const [words, flags] of [[["run"], []], [["logs"], []], [["runs"], []], [["kit", "verify"], ["wait"]], [["kit", "serve"], []], [["update"], []], [["trace", "record"], []], [["login"], ["wait"]]] as const) {
+    const plain = interrupts();
+    const submit = ctrlC({ ...io }, ["optimize"], new Map(), plain.sig)!;
+    expect(plain.presses).toHaveLength(1);
+    expect(plain.terms).toHaveLength(1);
+    submit.off();
+    expect(plain.terms).toEqual([]);
+    expect(plain.presses).toEqual([]);
+    for (const [words, flags] of [[["run"], []], [["logs"], []], [["runs"], []], [["kit", "check"], []], [["kit", "serve"], []], [["trace", "record"], []], [["login"], ["wait"]]] as const) {
       const quiet = interrupts();
       expect(ctrlC({ ...io }, words, new Map(flags.map((f) => [f, true])), quiet.sig), words.join(" ")).toBeNull();
       expect(quiet.presses).toEqual([]);
+    }
+  });
+
+  test("update and verify cancel once and wait for the foreground process group to finish cleanup", () => {
+    for (const [command, flag] of [["update", "no-send"], ["update", "check"], ["update", "back"], ["update", "detach"],
+      ["kit verify", "last"], ["kit verify", "post"], ["kit verify", "detach"]] as const) {
+      const it = interrupts();
+      const io: Io = { out: () => {}, err: () => {}, json: false };
+      const h = ctrlC(io, command.split(" "), new Map([[flag, true]]), it.sig)!;
+      let cancelled = 0;
+      io.signal?.addEventListener("abort", () => cancelled++);
+      it.press();
+      it.press();
+      expect(cancelled).toBe(1);
+      expect(h.stopped()).toBe(true);
+      expect(h.forced()).toBe(false);
+      expect(it.exits).toEqual([]);
+      h.off();
+      expect(it.presses).toEqual([]);
     }
   });
 
@@ -215,6 +282,6 @@ describe("Ctrl-C on a follow or a wait", () => {
     p.kill("SIGINT");
     const [out] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
     expect(await p.exited).toBe(130);
-    expect(out).toContain("Stopped following. The run keeps going on RightNow.");
+    expect(out).toContain("Stopped following. No stop request was sent.");
   }, 20_000);
 });

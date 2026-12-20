@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as os from "node:os";
+import { desktopInterfaces, desktopOptions } from "./login-desktop.ts";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { AUTHORIZE_ORIGIN } from "../src/auth/browser.ts";
@@ -24,6 +26,7 @@ const keepers = new Set<number>();
 
 /** A machine where a browser can open: CI's and SSH's marks cleared, and on Linux a display and a stub xdg-open. */
 const MACHINE = (config: string): Record<string, string> => ({
+  BUN_OPTIONS: desktopOptions,
   RIGHTNOW_API_URL: api.url,
   RIGHTNOW_CONFIG_DIR: config,
   RIGHTNOW_KEYCHAIN: "off",
@@ -130,7 +133,9 @@ const device = (config: string): DevicePending | null => {
 const PAR_DOWN = { status: 500, body: { error: "server_error" } };
 
 beforeAll(() => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const parent = join(import.meta.dir, "../tmp");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  dir = mkdtempSync(join(parent, "login-"));
   mkdirSync(join(dir, "bin"), { recursive: true });
   writeFileSync(join(dir, "bin", "xdg-open"), "#!/bin/sh\nexit 0\n");
   chmodSync(join(dir, "bin", "xdg-open"), 0o755);
@@ -203,6 +208,31 @@ describe("an agent shell's login: the browser first, the page at once", () => {
     expect(done.ms).toBeGreaterThanOrEqual(1_000);
   }, 30_000);
 
+  test("a manual browser link stays manual on the wait and keeps the same page", async () => {
+    const config = fresh("agent-manual");
+    const first = await cli(AGENT, config, "login", "--no-browser", "--request");
+    expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    const page = store.readPending(cfgEnv(config)) as BrowserPending;
+    const polls = api.pars.length;
+    const wait = first.doc.next[0];
+    expect(wait.arguments).toEqual({ "no-browser": true, wait: 50, request: true });
+    expect(wait.argv).toEqual(["rightnow", "login", "--no-browser", "--wait", "90", "--request", "--json"]);
+    expect(first.doc.human.wait_command).toBe(wait.argv.join(" "));
+    expect(first.doc.human.say).toContain("Open the link on this computer");
+    expect(first.doc.human.say).not.toContain("page opened");
+    const again = await cli(AGENT, config, "login", "--no-browser", "--request", "--wait", "0");
+    expect(again.doc.data.link).toBe(first.doc.data.link);
+    expect(again.doc.next[0]).toEqual(wait);
+    for (const seconds of ["0", "1"]) {
+      const human = await cli(AGENT, config, "login", "--no-browser", "--request", "--wait", seconds, "--human");
+      expect(human.code).toBe(0);
+      expect(human.out.trimEnd()).toEndWith("Then run: rightnow login --no-browser --wait 90 --request --human");
+      expect(human.out + human.err).toContain(page.link);
+    }
+    expect(api.pars).toHaveLength(polls);
+    await allow(page);
+  }, 30_000);
+
   test("twenty looped calls start one keeper and push once: one page, never one per call", async () => {
     const config = fresh("agent-loop");
     const pars = api.pars.length;
@@ -225,6 +255,21 @@ describe("an agent shell's login: the browser first, the page at once", () => {
 });
 
 describe("the keeper is this call's own", () => {
+  test("a timed browser renewal resumes its one pending page without another renewal", async () => {
+    const config = fresh("agent-resume-renewal");
+    const before = api.pars.length;
+    const r = await cli(AGENT, config, "login", "--new", "--no-browser", "--request", "--workspace", "acme", "--wait", "1");
+    expect(r.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    const step = r.doc.next[0];
+    expect(step.arguments).toEqual({ "no-browser": true, wait: 50, request: true, workspace: "acme" });
+    expect(step.argv).toEqual(["rightnow", "login", "--no-browser", "--wait", "90", "--request", "--workspace", "acme", "--json"]);
+    expect(r.doc.human.wait_command).toBe(step.argv.join(" "));
+    const same = await cli(AGENT, config, ...step.argv.slice(1).map((word: string) => word === "90" ? "0" : word));
+    expect(same.doc.data.link).toBe(r.doc.data.link);
+    expect(same.doc.next).toEqual([step]);
+    expect(api.pars.length - before).toBe(1);
+  }, 30_000);
+
   test("`login --new` on a signed-in machine opens a new browser sign-in, not a code", async () => {
     const config = fresh("agent-new");
     const first = await cli(AGENT, config, "login", "--json");
@@ -619,6 +664,30 @@ describe("a browser that cannot start: one code, stated, kept", () => {
 });
 
 describe("a pending code never holds back the browser", () => {
+  test("an explicit device wait from SSH finishes on the same machine after the browser becomes available", async () => {
+    const config = fresh("agent-device-ssh");
+    // Approval belongs to this device flow only. The next test resumes a
+    // pre-existing code without asking for a new one to reset the fake.
+    const deviceApi = fakeApi();
+    deviceApi.meSlug = "sample";
+    const env = { RIGHTNOW_API_URL: deviceApi.url };
+    try {
+      const first = await cli({ ...AGENT, ...env, SSH_TTY: "fixture" }, config, "login", "--device", "--workspace", "sample");
+      expect(first.code).toBe(0);
+      expect(first.doc.data).toMatchObject({ method: "device", why: "device_flag", new_code: true });
+      expect(first.doc.next[0].argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--workspace", "sample", "--json"]);
+      expect(first.doc.human.wait_command).toBe(first.doc.next[0].argv.join(" "));
+      deviceApi.approve();
+      const done = await runNext(env, config, first.doc);
+      expect(done.code).toBe(0);
+      expect(done.doc.data).toMatchObject({ state: "signed_in", already: false });
+      expect(deviceApi.pars).toHaveLength(0);
+      expect(deviceApi.seen.filter(s => s.path === "/device/code")).toHaveLength(1);
+    } finally {
+      deviceApi.stop();
+    }
+  }, 30_000);
+
   test("a fallback code does not block the browser once it can start; --device picks the same code up, its why kept", async () => {
     const rec: Pending = { api: api.url, device_code: "dc_fb0002", user_code: "FALL-WXYZ", verification_uri: `${api.url}/device`, verification_uri_complete: null, interval: 1, expires_utc: stamp(600_000), why: "fallback" };
     const a = fresh("stale-fallback");
@@ -741,12 +810,13 @@ describe("an earlier page that ended with nobody watching", () => {
 describe("over MCP", () => {
   test("rightnow_login: the page at once with a wait that keeps request; a refused push gives the stated code and a wait on it", async () => {
     // This process is the MCP server here, so its own environment is the browser machine's, restored after.
-    const keys = ["RIGHTNOW_API_URL", "RIGHTNOW_CONFIG_DIR", "RIGHTNOW_KEYCHAIN", "RIGHTNOW_TOKEN", "RIGHTNOW_NO_BROWSER", "CI", "GITHUB_ACTIONS", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "DISPLAY", "PATH", "RIGHTNOW_LOGIN_ENTRY"];
+    const keys = ["BUN_OPTIONS", "RIGHTNOW_API_URL", "RIGHTNOW_CONFIG_DIR", "RIGHTNOW_KEYCHAIN", "RIGHTNOW_TOKEN", "RIGHTNOW_NO_BROWSER", "CI", "GITHUB_ACTIONS", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "DISPLAY", "PATH", "RIGHTNOW_LOGIN_ENTRY"];
     const was: Record<string, string | undefined> = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
     const page = fresh("mcp-page");
     Object.assign(process.env, MACHINE(page));
     // An in-process call has no CLI entry for the keeper to spawn: name this repo's own entry (a test seam).
     process.env.RIGHTNOW_LOGIN_ENTRY = MAIN;
+    const network = spyOn(os, "networkInterfaces").mockImplementation(desktopInterfaces);
     try {
       const login = find(["login"])!.cmd;
       const first = (await callTool(login, { request: true }, { waitCapS: 50 })) as any;
@@ -765,6 +835,7 @@ describe("over MCP", () => {
       expect(fb.structuredContent.human.say).toContain("The browser sign-in could not start");
       expect(fb.structuredContent.next[0].arguments).toEqual({ device: true, wait: 50, request: true });
     } finally {
+      network.mockRestore();
       api.parAnswer = null;
       for (const [k, v] of Object.entries(was)) {
         if (v === undefined) delete process.env[k];
@@ -783,13 +854,71 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
     return mine;
   };
 
-  test("through the keeper, an Allow in another workspace is ended unsaved: the sign-in here stays, live, and the wait names the same sign-in", async () => {
+  for (const method of ["device", "no-browser"] as const) {
+    for (const request of [true, false]) {
+      test(`a saved sign-in in another workspace stays put with --${method} and request ${request}`, async () => {
+        const config = fresh("existing-" + method + "-" + request);
+        const mine = await savedHere(config);
+        const { meScope, meSlug } = api;
+        const seen = api.seen.length;
+        api.meScope = "optimizations optimizations:request";
+        api.meSlug = "another";
+        try {
+          const r = await cli(AGENT, config, "login", "--" + method, ...(request ? ["--request"] : []), "--workspace", "sample-ws");
+          expect(r.code).toBe(4);
+          expect(r.doc.error).toMatchObject({ code: "other_workspace", retry_safe: false });
+          expect(r.doc.human).toBeUndefined();
+          expect(r.doc.next).toBeUndefined();
+          expect(r.doc.error.hint).toContain("Leave the current sign-in unchanged");
+          expect(r.out).not.toContain("rightnow login");
+          expect(api.seen.length).toBeGreaterThan(seen);
+          expect(api.seen.slice(seen).every(row => row.method === "GET" && row.path === "/me")).toBeTrue();
+          expect((await store.read(cfgEnv(config), null))?.refresh_token === mine.refresh_token).toBeTrue();
+          expect(store.readPending(cfgEnv(config))).toBeNull();
+        } finally {
+          api.meSlug = meSlug;
+          api.meScope = meScope;
+        }
+      });
+    }
+  }
+
+  for (const method of ["device", "no-browser"] as const) {
+    for (const request of [true, false]) {
+      test(`the optional human login keeps --${method}, the workspace and request ${request}`, async () => {
+        const config = fresh("reused-" + method + "-" + request);
+        const mine = await savedHere(config);
+        const { meScope, meSlug } = api;
+        const seen = api.seen.length;
+        api.meScope = "optimizations optimizations:request";
+        api.meSlug = "sample-ws";
+        try {
+          const args = ["login", "--" + method, ...(request ? ["--request"] : []), "--workspace", "sample-ws",
+            "--wait", "0", "--label", "test-label"];
+          const person = await cli(AGENT, config, ...args, "--human");
+          expect(person.code).toBe(0);
+          expect(person.out).toContain(`rightnow login --${method} --new${request ? " --request" : ""} --workspace sample-ws --human`);
+          expect(person.out).not.toMatch(/--label|--wait|test-label/);
+          const agent = await cli(AGENT, config, ...args);
+          expect(agent.doc.data).toMatchObject({ state: "signed_in", already: true });
+          expect(agent.doc.next).toBeUndefined();
+          expect(api.seen.slice(seen).every(row => row.method === "GET" && row.path === "/me")).toBeTrue();
+          expect((await store.read(cfgEnv(config), null))?.refresh_token === mine.refresh_token).toBeTrue();
+        } finally {
+          api.meSlug = meSlug;
+          api.meScope = meScope;
+        }
+      });
+    }
+  }
+
+  test("through the keeper, an Allow in another workspace ends unsaved without replacing the current sign-in or offering a retry", async () => {
     const config = fresh("pin-keeper");
     const mine = await savedHere(config);
     // Every sign-in the fake names is in globex: the owner allows the page while signed in to the wrong workspace.
     api.meSlug = "globex";
     try {
-      const first = await cli(AGENT, config, "login", "--request", "--workspace", "acme");
+      const first = await cli(AGENT, config, "login", "--new", "--request", "--workspace", "acme");
       expect(first.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
       // The wait it hands on keeps the pin and the scope.
       expect(first.doc.next[0].argv.join(" ")).toContain("--request --workspace acme");
@@ -802,8 +931,10 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
       expect(cb.headers.get("location")).toBe("/other");
       const r = await runNext(AGENT, config, first.doc);
       expect(r.code).toBe(4);
-      expect(r.doc.error.code).toBe("other_workspace");
-      expect(r.doc.next[0].argv.join(" ")).toContain("login --request --workspace acme");
+      expect(r.doc.error).toMatchObject({ code: "other_workspace", retry_safe: false });
+      expect(r.doc.error.hint).toContain("Leave the current sign-in unchanged");
+      expect(r.doc.human).toBeUndefined();
+      expect(r.doc.next).toBeUndefined();
       // The sign-in here was neither replaced nor ended: only the pair from the other workspace was revoked.
       expect((await store.read(cfgEnv(config), null))?.refresh_token).toBe(mine.refresh_token);
       expect(api.revoked.slice(revoked)).toHaveLength(1);
@@ -813,9 +944,9 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
     }
   }, 40_000);
 
-  test("in a person's terminal the request lives as long as the wait, and a turn-down names the same sign-in again", async () => {
-    const config = fresh("pin-terminal");
-    const run = cli({}, config, "login", "--request", "--workspace", "acme", "--wait", "60");
+  for (const agent of [false, true]) test("a denied sign-in preserves the terminal, scope and workspace" + (agent ? " with --human" : ""), async () => {
+    const config = fresh(agent ? "pin-agent-human" : "pin-terminal");
+    const run = cli(agent ? AGENT : {}, config, "login", "--request", "--workspace", "acme", "--wait", "60", ...(agent ? ["--human"] : []));
     const rec = await browserRecord(config);
     // The console's page ends with this terminal's own wait, not ten minutes later.
     expect(api.pars.at(-1)).toMatchObject({ scope: "optimizations:request", expires_in: 60 });
@@ -831,8 +962,11 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
     const r = await run;
     expect(r.code).toBe(4);
     // The way out to a code keeps the scope and the workspace, and so does the line to start again.
-    expect(r.err).toContain("Ctrl-C, then rightnow login --device --request --workspace acme");
-    expect(r.err + r.out).toContain("Run rightnow login --request --workspace acme to start again.");
+    const mode = agent ? " --human" : "";
+    expect(r.err).toContain("Ctrl-C, then rightnow login --device --request --workspace acme" + mode);
+    expect(r.err.trimEnd().split("\n").at(-1)?.trim()).toBe("rightnow login --request --workspace acme" + mode);
+    expect(r.err.match(/turned down/g)).toHaveLength(1);
+    expect(r.out).toBe("");
   }, 40_000);
 
   test("a page started for one --workspace is never watched by a login that names another, or none: that login starts its own keeper", async () => {

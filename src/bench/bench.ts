@@ -1,12 +1,13 @@
 import { bool, num, only, req, str, type Parsed } from "../core/args.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { event, fmt, shellQuote, table } from "../core/output.ts";
+import { event, fitHint, fmt, humanWaitLine, nextLine, nextStep, table, terminalWidth } from "../core/output.ts";
 import { colourOn, marks, paintLines, type Marks } from "../core/style.ts";
-import { isModelId } from "../machine/hf.ts";
 import { VERSION } from "../core/version.ts";
 import { nowUtc } from "../trace/trace.ts";
 import { upstreamBase } from "../trace/record.ts";
 import { freshOut, pathArg, writeOutFile } from "../core/files.ts";
+import { comparisonLoads } from "../one-job.ts";
+import { completionReader } from "./stream.ts";
 import type { Command, Param } from "../commands.ts";
 
 /**
@@ -68,10 +69,16 @@ export function endpointWord(raw: string): "loopback" | "private" | "public" {
   let h = u.hostname.toLowerCase();
   if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
   if (h === "localhost" || h.endsWith(".localhost")) return "loopback";
+  // A URL canonicalizes an IPv4-mapped IPv6 address to two hexadecimal words.
+  const mapped = /^::ffff:([a-f0-9]{1,4}):([a-f0-9]{1,4})$/.exec(h);
+  if (mapped) {
+    const hi = parseInt(mapped[1]!, 16), lo = parseInt(mapped[2]!, 16);
+    h = [hi >>> 8, hi & 255, lo >>> 8, lo & 255].join(".");
+  }
   if (h.includes(":")) {
     const m = /^([0-9a-f]{1,4})/i.exec(h);
     const n = m === null ? -1 : parseInt(m[1]!, 16);
-    if (h === "::1" || n === 0x7f) return "loopback";
+    if (h === "::1") return "loopback";
     if (n >= 0xfc00 && n <= 0xfdff) return "private";
     return "public";
   }
@@ -132,7 +139,7 @@ interface BenchData {
   endpoint: string;
   input_tokens: number;
   output_tokens: number;
-  /** Whether each answer was held to output_tokens (false: the engine refused the exact-length fields). */
+  /** All measured requests completed with the requested fixed length. */
   exact_length: boolean;
   started_utc: string;
   loads: LoadResult[];
@@ -145,7 +152,7 @@ type Attempt =
   | { kind: "dropped" };
 
 /**
- * One streamed completions request, timed at three points: before the fetch, the first chunk that carries text, and
+ * One streamed completions request, timed before the fetch, at the first and last visible text, and at
  * the stream's end. Only numbers leave this function: times, a token count, or one closed error word. A response body
  * is never kept or echoed: its text is read only to know whether a chunk carried any, and dropped at once.
  */
@@ -153,14 +160,20 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (o.apiKey !== undefined) headers.authorization = `Bearer ${o.apiKey}`;
   const ac = new AbortController();
-  const onStop = () => ac.abort();
+  if (o.signal.aborted) return { kind: "dropped" };
+  let reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read" | "cancel" | "releaseLock"> | undefined;
+  const onStop = () => {
+    ac.abort();
+    void reader?.cancel().catch(() => {});
+  };
+  const interrupted = (): Attempt => o.signal.aborted ? { kind: "dropped" } : { kind: "error", word: "timeout" };
+  let timer = setTimeout(onStop, READ_IDLE_MS);
   o.signal.addEventListener("abort", onStop, { once: true });
   const t0 = performance.now();
-  let res: Response;
   try {
     // A redirect is never followed: the key and the request go to the engine at --url and nowhere else, and never to
     // Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
-    res = await fetch(`${o.base}/v1/completions`, {
+    const res = await fetch(`${o.base}/v1/completions`, {
       method: "POST",
       redirect: "error",
       verbose: false,
@@ -177,94 +190,39 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
       }),
       signal: ac.signal,
     });
-  } catch {
-    return o.signal.aborted ? { kind: "dropped" } : { kind: "error", word: "network" };
-  }
-  if (!res.ok) {
-    try {
-      await res.body?.cancel();
-    } catch {}
-    return { kind: "error", word: `http_${res.status}` };
-  }
-  const reader = res.body?.getReader();
-  if (reader === undefined) return { kind: "error", word: "stream_cut" };
-  const dec = new TextDecoder();
-  let buf = "";
-  let tFirst = 0;
-  let tEnd = 0;
-  let sawText = false;
-  let ended = false;
-  let textChunks = 0;
-  let usage: number | null = null;
-  try {
-    for (;;) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const tick = new Promise<"timeout">((done2) => {
-        timer = setTimeout(() => done2("timeout"), READ_IDLE_MS);
-      });
-      let chunk: Awaited<ReturnType<typeof reader.read>> | "timeout";
-      try {
-        chunk = (await Promise.race([reader.read(), tick])) as Awaited<ReturnType<typeof reader.read>> | "timeout";
-      } finally {
-        clearTimeout(timer);
-      }
-      if (chunk === "timeout") {
-        ac.abort();
-        return { kind: "error", word: "timeout" };
-      }
-      if (chunk.done) {
-        tEnd = performance.now();
-        ended = true;
-        break;
-      }
-      buf += dec.decode(chunk.value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).replace(/\r$/, "");
-        buf = buf.slice(nl + 1);
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (payload === "[DONE]") {
-          tEnd = performance.now();
-          ended = true;
-          break;
-        }
-        let j: unknown;
-        try {
-          j = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (typeof j !== "object" || j === null) continue;
-        const obj = j as Record<string, unknown>;
-        const choices = obj.choices;
-        const first = Array.isArray(choices) ? choices[0] : undefined;
-        const text = first !== null && typeof first === "object" && typeof (first as Record<string, unknown>).text === "string" ? ((first as Record<string, unknown>).text as string) : "";
-        if (text.length > 0) {
-          if (!sawText) {
-            sawText = true;
-            tFirst = performance.now();
-          }
-          textChunks++;
-        }
-        const u = obj.usage;
-        if (u !== null && typeof u === "object" && typeof (u as Record<string, unknown>).completion_tokens === "number") {
-          usage = (u as Record<string, unknown>).completion_tokens as number;
-        }
-      }
-      if (ended) break;
+    reader = res.body?.getReader();
+    if (ac.signal.aborted) return interrupted();
+    if (!res.ok) return { kind: "error", word: `http_${res.status}` };
+    if (!reader) return { kind: "error", word: "stream_cut" };
+    const stream = completionReader(o.output);
+    while (true) {
+      clearTimeout(timer);
+      timer = setTimeout(onStop, READ_IDLE_MS);
+      const chunk = await reader.read();
+      if (ac.signal.aborted) return interrupted();
+      if (chunk.done) break;
+      const state = stream.push(chunk.value);
+      if (state === "cut") return { kind: "error", word: "stream_cut" };
+      if (state === "content_filter") return { kind: "error", word: state };
+      if (state === "done") break;
     }
+    const end = performance.now();
+    const result = stream.result();
+    if (!result) return { kind: "error", word: "stream_cut" };
+    // A completed transfer may lack an authoritative count. Never fabricate a numeric benchmark from it.
+    const { first, last, count } = result;
+    if (count === null) return { kind: "error", word: "token_count_unknown" };
+    // A usage trailer can arrive long after the last text. Only the full transfer includes that wait.
+    const rate = !result.mixedUsage && count > 1 && last > first ? (count - 1) * 1000 / (last - first) : null;
+    return { kind: "ok", ttft_ms: first - t0, e2e_ms: end - t0, out_tokens: count, tok_s: rate };
   } catch {
-    return o.signal.aborted ? { kind: "dropped" } : { kind: "error", word: "network" };
+    return ac.signal.aborted ? interrupted() : { kind: "error", word: "network" };
+  } finally {
+    clearTimeout(timer);
+    o.signal.removeEventListener("abort", onStop);
+    void reader?.cancel().catch(() => {});
+    reader?.releaseLock();
   }
-  if (!sawText) {
-    // The stream ended (or was stopped) before any text: a cut when it ended by itself, nothing when we stopped it.
-    if (!ended) return o.signal.aborted ? { kind: "dropped" } : { kind: "error", word: "network" };
-    return { kind: "error", word: "stream_cut" };
-  }
-  const outTokens = usage !== null && Number.isFinite(usage) && usage >= 0 ? Math.round(usage) : textChunks;
-  const tokS = outTokens > 1 && tEnd > tFirst ? (outTokens - 1) / ((tEnd - tFirst) / 1000) : null;
-  return { kind: "ok", ttft_ms: tFirst - t0, e2e_ms: tEnd - t0, out_tokens: outTokens, tok_s: tokS };
 }
 
 /**
@@ -272,7 +230,7 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
  * requests and the seconds cap has not run out. Wall time runs from the first start to the last end; the cap stops
  * new requests only, and the load ends after the ones in flight.
  */
-async function runLoad(o: { base: string; model: string; input: number; output: number; apiKey?: string; plain: boolean; concurrency: number; requests: number; seconds: number; signal?: AbortSignal }): Promise<LoadResult> {
+async function runLoad(o: { base: string; model: string; input: number; output: number; apiKey?: string; plain: boolean; concurrency: number; requests: number; seconds: number; signal?: AbortSignal }): Promise<LoadResult & { exact: boolean; shorter: number; timed: number }> {
   const stop = new AbortController();
   const active = new Set<AbortController>();
   const ok: { ttft: number; e2e: number; out: number; tok: number | null }[] = [];
@@ -291,6 +249,7 @@ async function runLoad(o: { base: string; model: string; input: number; output: 
       try {
         const s = performance.now();
         const a = await oneRequest({ base: o.base, model: o.model, prompt: makePrompt(o.input), output: o.output, apiKey: o.apiKey, plain: o.plain, signal: ac.signal });
+        if (a.kind === "dropped") return;
         const e = performance.now();
         firstStart = Math.min(firstStart, s);
         lastEnd = Math.max(lastEnd, e);
@@ -306,7 +265,8 @@ async function runLoad(o: { base: string; model: string; input: number; output: 
     stop.abort();
     for (const ac of active) ac.abort();
   };
-  o.signal?.addEventListener("abort", onStop, { once: true });
+  if (o.signal?.aborted) onStop();
+  else o.signal?.addEventListener("abort", onStop, { once: true });
   try {
     await Promise.all(Array.from({ length: o.concurrency }, () => worker()));
   } finally {
@@ -315,7 +275,10 @@ async function runLoad(o: { base: string; model: string; input: number; output: 
 
   const ttfts = ok.map((r) => r.ttft).sort((a, b) => a - b);
   const e2es = ok.map((r) => r.e2e).sort((a, b) => a - b);
-  const toks = ok.map((r) => r.tok).filter((v): v is number => v !== null).sort((a, b) => a - b);
+  // A load has no separate denominator for timing. Never present a subset as all replies,
+  // including in saved files, progress events or a later comparison.
+  const observed = ok.map((r) => r.tok).filter((v): v is number => v !== null);
+  const toks = observed.length === ok.length ? observed.sort((a, b) => a - b) : [];
   const mpts = toks.filter((t) => t > 0).map((t) => 1000 / t).sort((a, b) => a - b);
   const totalOut = ok.reduce((n, r) => n + r.out, 0);
   const wall = Number.isFinite(firstStart) && lastEnd > firstStart ? lastEnd - firstStart : 0;
@@ -326,7 +289,10 @@ async function runLoad(o: { base: string; model: string; input: number; output: 
   for (const [w, n] of [...errWords].sort(([w1], [w2]) => (w1 < w2 ? -1 : 1))) errors[w] = n;
   return {
     concurrency: o.concurrency,
-    requests: started,
+    timed: observed.length,
+    exact: ok.length > 0 && errWords.size === 0 && ok.every((r) => r.out === o.output),
+    shorter: ok.reduce((n, r) => n + Number(r.out < o.output), 0),
+    requests: ok.length + errorCount(errors),
     ok: ok.length,
     errors,
     ttft_ms: { p50: rInt(percentile(ttfts, 50)), p90: rInt(percentile(ttfts, 90)), p99: rInt(percentile(ttfts, 99)) },
@@ -346,7 +312,8 @@ const counted = (n: number, word: string): string => `${fmt(n)} ${word}${n === 1
 /** One line per load once it ended, as a person reads it while the loads run: failed when no request was answered. */
 function humanLoad(l: LoadResult, m: Marks = marks()): string {
   const ms = l.ms_per_token.p50 === null ? "" : `, ${fmt(l.ms_per_token.p50)} ms a token`;
-  return `${l.ok > 0 ? m.done : m.failed} load ${l.concurrency}  ${counted(l.requests, "request")}, ${counted(errorCount(l.errors), "error")}${ms}`;
+  const status = l.ok === 0 ? m.failed : l.ok < l.requests || l.ok < l.concurrency ? m.wait : m.done;
+  return `${status} load ${l.concurrency}  ${counted(l.requests, "request")}, ${counted(errorCount(l.errors), "error")}${ms}`;
 }
 
 /** The line a load shows while it runs, on a terminal only: the done line takes its place. */
@@ -356,6 +323,40 @@ function runningLoad(concurrency: number, requests: number, seconds: number, m: 
 
 /** Up one line and clear it: the running line a terminal shows is replaced by the load's done line. */
 const REDRAW = "\u001b[1A\u001b[2K";
+
+/** Wrap a served name by display cells without losing part of a long name. */
+function modelLine(label: string, model: string, note: string, width?: number): string {
+  const title = `${label} ${model}`;
+  const whole = `${title} ${note}`;
+  if (!width || Bun.stringWidth(whole) <= width) return whole;
+  if (Bun.stringWidth(title) <= width) return title + "\n" + fitHint(note, width);
+  const lines = [label, ""];
+  for (const { segment } of new Intl.Segmenter("en", { granularity: "grapheme" }).segment(model)) {
+    if (Bun.stringWidth(lines.at(-1)! + segment) > width) lines.push("");
+    lines[lines.length - 1] += segment;
+  }
+  return [...lines, fitHint(note, width)].join("\n");
+}
+
+/** A wrap must keep the load and request count distinct. fitHint normalizes repeated spaces. */
+function progressLine(line: string, width?: number): string {
+  if (!width || Bun.stringWidth(line) <= width) return line;
+  return fitHint(line.replace("  ", ", "), width - 2).replaceAll("\n", "\n  ");
+}
+
+/** Keep each load with its own measurements. Repeat labels and balance groups on a narrow screen. */
+function loadTable(loads: LoadResult[], rows: [string, ...(number | null)[]][], width?: number): string {
+  const heads = loads.map(l => `load ${l.concurrency}`);
+  const block = (left: number, right: number) => table(["", ...heads.slice(left, right)],
+    rows.map(([label, ...values]) => [label, ...values.slice(left, right)]));
+  if (!width) return block(0, heads.length);
+  for (let count = 1; count < heads.length; count++) {
+    const cut = (i: number) => Math.ceil(i * heads.length / count);
+    const text = Array.from({ length: count }, (_, i) => block(cut(i), cut(i + 1))).join("\n\n");
+    if (text.split("\n").every(line => line.length <= width)) return text;
+  }
+  return heads.map((_, i) => block(i, i + 1)).join("\n\n");
+}
 
 function mostCommon(errors: Record<string, number>): string | null {
   let best: string | null = null;
@@ -389,7 +390,9 @@ function intArg(p: Parsed, name: string, min: number, max: number, dflt: number)
   return n;
 }
 
-const BENCH_FAILED = "No request to the engine was answered.";
+export const BENCH_REQUESTS = "Limit per load, 1 to 10000 requests. The default is 4 times the load, at least 16. The CLI sends one extra probe before the first load.";
+export const BENCH_SECONDS = "Start requests for 10 to 3600 seconds per load (default 120). Requests in progress can finish later.";
+const BENCH_FAILED = "No request produced a usable measurement.";
 
 export const BENCH_COMMAND: Command = {
   words: ["bench"],
@@ -399,9 +402,9 @@ export const BENCH_COMMAND: Command = {
     { name: "model", type: "string", required: true, description: "The name the engine serves the model under (sent in the request only)." },
     { name: "loads", type: "string", description: "Comma list of concurrencies to measure, 1 to 512 each, at most 6 (default 1,8,32)." },
     { name: "input-tokens", type: "number", description: "Words of synthetic input per request, 16 to 32768 (default 512)." },
-    { name: "output-tokens", type: "number", description: "Output tokens to ask per request, 8 to 8192 (default 256)." },
-    { name: "requests", type: "number", description: "Requests per load, 1 to 10000 (default: 4 a unit of concurrency, at least 16)." },
-    { name: "seconds", type: "number", description: "A cap per load in seconds, 10 to 3600 (default 120): when it runs out, no new request starts." },
+    { name: "output-tokens", type: "number", description: "Requested output tokens per reply, 8 to 8192 (default 256). A fixed length is unconfirmed when data.exact_length is false." },
+    { name: "requests", type: "number", description: BENCH_REQUESTS },
+    { name: "seconds", type: "number", description: BENCH_SECONDS },
     API_KEY_ENV_PARAM,
     { name: "out", type: "string", description: "Where to write the numbers (rightnow-bench.v1 JSON)." },
     { name: "force", type: "boolean", description: "Replace --out if it exists." },
@@ -422,16 +425,18 @@ export const BENCH_COMMAND: Command = {
     const input = intArg(p, "input-tokens", 16, 32_768, 512);
     const output = intArg(p, "output-tokens", 8, 8_192, 256);
     const seconds = intArg(p, "seconds", 10, 3_600, 120);
-    const requestsN = num(p, "requests", 0, 10_000) ?? 0;
-    if (!Number.isInteger(requestsN)) throw usage("--requests must be a whole number.");
-    const perLoad = (c: number) => (requestsN > 0 ? requestsN : Math.max(16, 4 * c));
+    const requestsN = num(p, "requests", 1, 10_000);
+    if (requestsN !== undefined && !Number.isInteger(requestsN)) throw usage("--requests must be a whole number.");
+    const perLoad = (c: number) => requestsN ?? Math.max(16, 4 * c);
     const { apiKey } = engineKey(p);
     const out = str(p, "out");
     // Checked before the first request: minutes of measuring are never lost to an --out that cannot be written.
     const where = out === undefined ? null : freshOut(pathArg(out), bool(p, "force"));
     // On a terminal each load shows while it runs (up to --seconds), then its done line is drawn in its place.
     const live = !io.json && colourOn(io.tty?.err === true);
-    if (!io.json) io.err(`${marks().going} Measuring ${model} at load${loads.length === 1 ? "" : "s"} ${loads.join(", ")}`);
+    const progressWidth = () => !io.json && io.tty?.err ? terminalWidth(io.tty.errColumns) : undefined;
+    if (!io.json) io.err(modelLine(`${marks().going} Measuring`, model,
+      `at load${loads.length === 1 ? "" : "s"} ${loads.join(", ")}`, progressWidth()));
     const data: BenchData = {
       schema: "rightnow-bench.v1",
       version: VERSION,
@@ -444,32 +449,63 @@ export const BENCH_COMMAND: Command = {
       loads: [],
     };
     // One probe first: an engine that refuses the exact-length fields (400 or 422) is measured with a plain body, and
-    // data.exact_length says which one the numbers stand on.
+    // reported counts below tell us if the engine actually delivered the requested length.
     const probe = await oneRequest({ base, model, prompt: makePrompt(16), output: 8, apiKey, signal: io.signal ?? new AbortController().signal });
     const plain = probe.kind === "error" && (probe.word === "http_400" || probe.word === "http_422");
     data.exact_length = !plain;
+    const shorter: number[] = [];
+    // Keep the human sample count out of the saved document and all agent events.
+    const timedReplies: number[] = [];
     for (const c of loads) {
-      if (live) io.err(runningLoad(c, perLoad(c), seconds));
-      const result = await runLoad({ base, model, input, output, apiKey, plain, concurrency: c, requests: perLoad(c), seconds, signal: io.signal });
+      if (io.signal?.aborted && !io.onEvent) break;
+      const columns = progressWidth();
+      let redraw = "";
+      if (live && columns) {
+        // Leave one cell free so a terminal never adds another row while the load runs.
+        const status = progressLine(runningLoad(c, perLoad(c), seconds), columns - 1);
+        io.err(status);
+        redraw = REDRAW.repeat(status.split("\n").length);
+      }
+      const { exact, shorter: below, timed, ...result } = await runLoad({ base, model, input, output, apiKey, plain, concurrency: c, requests: perLoad(c), seconds, signal: io.signal });
+      shorter.push(below);
+      timedReplies.push(timed);
+      data.exact_length &&= exact;
       data.loads.push(result);
-      event(io, { event: "bench_load", ...result });
-      if (!io.json) io.err(`${live ? REDRAW : ""}${paintLines(humanLoad(result), live)}`);
+      // A shell sees completed loads only. Embedded progress readers retain their partial counts.
+      if (!io.signal?.aborted || io.onEvent) event(io, { event: "bench_load", ...result });
+      if (io.signal?.aborted) break;
+      if (!io.json) {
+        const current = progressWidth();
+        const done = humanLoad(result);
+        io.err((current === columns ? redraw : "") + paintLines(progressLine(done, current), live));
+      }
       if (data.loads.length === 1 && result.ok === 0) {
         const word = mostCommon(result.errors);
+        if (Object.keys(result.errors).length > 1) {
+          const reasons = Object.entries(result.errors).map(([name, count]) => `${name} (${count})`).join(", ");
+          throw new CliError("bench_failed", BENCH_FAILED, "refused", `Errors included ${reasons}. Check --url and --model, then run the command again.`);
+        }
+        if (word === "token_count_unknown") {
+          throw new CliError("bench_failed", "No usable completion token count was reported.", "refused",
+            "Check that your engine reports usage.completion_tokens for streamed completions.");
+        }
         throw new CliError(
           "bench_failed",
           BENCH_FAILED,
           "refused",
           word === null
             ? "It stopped before a request finished. Check --url and --model, then run the command again."
-            : `The engine answered ${word} every time. Check --url and --model, then run the command again.`,
+            : `Every request failed with ${word}. Check --url and --model before measuring again.`,
         );
       }
-      if (io.signal?.aborted) break;
     }
+    // A cancelled call can already have completed a few requests. Those progress events still stand,
+    // but a partial run must not replace a complete file or offer its measurements for comparison.
+    if (io.signal?.aborted) throw new CliError("bench_failed", "The benchmark stopped before it finished.", "refused",
+      "No file was written. Run the benchmark again only with permission.");
     if (where !== null) writeOutFile(where, JSON.stringify(data, null, 2), { force: bool(p, "force"), keep: { noun: "result" } });
-    // One column a load and one row a number, each named in full, so six loads still fit 80 columns. The ms a token,
-    // the tok/s per user and the first token ms are each load's median, the p90 row is the first token's.
+    // One column a load and one row a number, each named in full. The ms a token,
+    // the tok/s per user and unmarked times are medians. Show p90 for first text and completion.
     const at = (f: (l: LoadResult) => number | null) => data.loads.map(f);
     const rowsOf: [string, ...(number | null)[]][] = [
       ["requests", ...at((l) => l.requests)],
@@ -479,14 +515,49 @@ export const BENCH_COMMAND: Command = {
       ["first token ms", ...at((l) => l.ttft_ms.p50)],
       ["first token p90 ms", ...at((l) => l.ttft_ms.p90)],
       ["tok/s total", ...at((l) => l.throughput_tok_s)],
+      ["completion ms", ...at((l) => l.e2e_ms.p50)],
+      ["completion p90 ms", ...at((l) => l.e2e_ms.p90)],
     ];
-    // With the numbers written to a file, the check line carries them as Yours today, with the engine detect read.
-    const today = out === undefined ? "" : ` --yours-today ${shellQuote(out)} --engine <engine> --engine-version <version>`;
+    // A partial load still has useful measurements. Name the stream errors separately.
+    for (const [word, label] of [["stream_cut", "cut streams"], ["token_count_unknown", "unknown counts"]] as const) {
+      if (data.loads.some(l => l.errors[word])) rowsOf.push([label, ...at(l => l.errors[word] ?? 0)]);
+    }
+    const hasShorter = shorter.some(Boolean);
+    if (hasShorter) rowsOf.splice(2, 0, ["shorter replies", ...shorter]);
+    const partialTiming = data.loads.some((l, i) => l.ok !== timedReplies[i]);
+    if (partialTiming) rowsOf.splice(2, 0, ["user rate samples", ...timedReplies]);
+    // Only suggest a file the same CLI can share. A partial benchmark stays useful locally.
+    const share = out !== undefined && comparisonLoads(data.loads) !== null;
+    // A served name can look like a repository ID without identifying the model.
+    // This is a template for a person, never an instruction for a tool to run.
+    const check = nextStep(["check"], { name: "model", value: "ORG/NAME" }, {
+      gpu: "KIND", count: "N", ...(share ? {
+        "yours-today": out, "today-gpu": "MEASURED_KIND:MEASURED_COUNT",
+        "today-engine": "ENGINE", "today-engine-version": "VERSION",
+      } : {}),
+    });
+    const width = !io.json && io.tty?.out ? terminalWidth(io.tty.outColumns) : undefined;
+    const notes = [
+      ...(hasShorter ? [`Shorter replies ended before ${fmt(output)} tokens. Rates use reported counts.`] : []),
+      ...(!data.exact_length && !hasShorter ? [`Requested ${fmt(output)} tokens per reply. Fixed length unconfirmed.`] : []),
+      "First token uses the first text received. Completion includes the stream end.",
+      `Load limits concurrent requests. Each input has ${fmt(input)} synthetic words.`,
+      ...(partialTiming ? [
+        "Per-user rates need separate text deliveries and a usable token count for every completed reply.",
+        "Total throughput uses all reported completion tokens, including any hidden work.",
+      ] : []),
+      "Use the Hugging Face ID for ORG/NAME. The served name can be an alias.",
+      ...(out === undefined ? [] : [share
+        ? "This check shares your measurements, GPU and engine details with RightNow."
+        : "Saved locally. The next check skips this file because a load was incomplete."]),
+    ].join("\n");
+    const command = humanWaitLine(nextLine(check, true), io);
     const text = [
-      `Yours today: ${model} (numbers only, no prompt or answer text was kept)`,
+      modelLine("Yours today:", model, "(numbers only, no prompt or answer text was kept)", width),
       "",
-      table(["", ...data.loads.map((l) => `load ${l.concurrency}`)], rowsOf),
-      `Next: rightnow check ${isModelId(model) ? model : "<org/name>"} --gpu <kind> --count <n>${today}`,
+      loadTable(data.loads, rowsOf, width),
+      width ? fitHint(notes, width) : notes,
+      width && Bun.stringWidth(`Next: ${command}`) > width ? `Next:\n${command}` : `Next: ${command}`,
     ].join("\n");
     return { command: "bench", data, text };
   },

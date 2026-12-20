@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { installCommand } from "../src/api/client.ts";
 import { mcpTerminalLines } from "../src/main.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
@@ -34,11 +33,13 @@ afterAll(() => {
 });
 
 describe("a command under another name", () => {
-  test("upgrade names the installer, and says what rightnow update takes", async () => {
+  test("upgrade points to the CLI instructions and says what rightnow update takes", async () => {
     for (const word of ["upgrade", "self-update"]) {
       const r = await cli(word, "--human");
       expect(r.code).toBe(2);
-      expect(r.flat).toContain(`To update rightnow itself, run its installer again: ${installCommand()} rightnow update takes a newer kit.`);
+      expect(r.flat).toContain("rightnow version --human");
+      expect(r.flat).toContain("rightnow update takes a newer kit.");
+      expect(r.flat).not.toMatch(/curl |irm |install\.ps1|install\.sh/);
       expect(r.err).not.toContain("Did you mean: rightnow update");
     }
   });
@@ -98,8 +99,8 @@ describe("a word a command does not take", () => {
     const r = await cli("runs", "run_abc123", "--human");
     expect(r.code).toBe(2);
     expect(r.out).toBe("");
-    expect(r.err).toContain('"run_abc123" is not an argument of rightnow runs.');
-    expect(r.err).toContain("\n  Did you mean: rightnow run run_abc123\n");
+    expect(r.err).not.toContain("run_abc123");
+    expect(r.err).toContain("\n  Try: rightnow run --help\n");
     // A word that cannot be a run id is not guessed as one.
     const list = await cli("runs", "list", "--human");
     expect(list.code).toBe(2);
@@ -180,9 +181,17 @@ describe("a word a command does not take", () => {
 });
 
 describe("rightnow mcp typed in a terminal", () => {
-  test("a terminal reads what it waits for and how to stop it; a host's pipes read nothing", () => {
-    expect(mcpTerminalLines(true)).toEqual(["rightnow mcp serves a coding agent's host over stdin and stdout. To add it to a host: rightnow mcp --config", "Ctrl-C stops it."]);
-    expect(mcpTerminalLines(false)).toEqual([]);
+  test("MCP setup keeps the command the person used, even with another rightnow on PATH", () => {
+    for (const mode of ["full", "version-only", "plan-only"] as const) {
+      const lines = mcpTerminalLines(true, mode);
+      expect(lines[0]).toContain(mode === "version-only" ? "rightnow_version" : mode === "plan-only" ? "Local plan only" : "stdin and stdout");
+      expect(lines[0]!.includes("--version-only")).toBe(mode === "version-only");
+      expect(lines[0]!.includes("--plan-only")).toBe(mode === "plan-only");
+      expect(lines).toContain("Ctrl-C stops it.");
+      expect(lines.at(-1)).toContain("add --config to the command you just ran");
+      expect(lines.join("\n")).not.toContain("rightnow mcp");
+      expect(mcpTerminalLines(false, mode)).toEqual([]);
+    }
   });
 
   test("started on pipes, it writes nothing a host did not ask for", async () => {

@@ -1,6 +1,6 @@
 import { only, req, type Parsed } from "../core/args.ts";
 import { CliError } from "../core/errors.ts";
-import { fmt, shellQuote, type Io, type Result } from "../core/output.ts";
+import { fmt, nextLine, nextStep, type Io, type Result } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
 import { API_KEY_ENV_PARAM, endpointWord, engineKey } from "../bench/bench.ts";
 import { parseProm } from "../trace/metrics.ts";
@@ -231,7 +231,7 @@ function gpuText(g: { name: string | null; count: number | null }): string {
 /**
  * What a person reads: one line that says what serves which model and that nothing left this machine, the values in
  * one column, and the measure to run next. The engine's address is never printed: the line names it loopback, private
- * or public, and the next line leaves it as <url>.
+ * or public, and the next line leaves it as ENGINE_URL.
  */
 function detectText(d: DetectData): string {
   const engine = `${d.engine === "unknown" ? "The engine" : d.engine}${d.engine_version === null ? "" : ` ${d.engine_version}`}`;
@@ -245,7 +245,9 @@ function detectText(d: DetectData): string {
       ["kv cache", d.kv_cache_used === null ? null : `${Math.round(d.kv_cache_used * 100)}% used`],
       ["GPU", gpuText(d.gpu)],
     ]),
-    ...(d.served_name === null ? [] : [`Next: rightnow bench --url <url> --model ${shellQuote(d.served_name)}`]),
+    ...(d.served_name === null ? [] : [`Next: ${nextLine(nextStep(["bench"], null, {
+      url: "ENGINE_URL", model: d.served_name,
+    }))}`]),
   ].join("\n");
 }
 

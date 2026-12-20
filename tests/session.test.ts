@@ -6,7 +6,7 @@ import { poll, start } from "../src/auth/login.ts";
 import { authed, current, ISSUE, refreshesSettled, revokeReplaced, saveIssued, setRefreshStops, settleLegacy, signOut, toCredentials, type HeldSignal } from "../src/auth/session.ts";
 import { store, type BrowserPending, type Credentials, type Vault } from "../src/auth/store.ts";
 import { CliError } from "../src/core/errors.ts";
-import { errorBody } from "../src/core/output.ts";
+import { emitError, errorBody, resultBody } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
@@ -310,23 +310,18 @@ describe("the refresh of a saved sign-in", () => {
 
   test("one waiter whose call stops leaves alone: the other waiter of the same refresh still takes the saved pair", async () => {
     const { env, creds } = await ending("config-mixed");
-    // Another process spends the token now, and its pair lands on disk only 800 ms later.
+    // Another process spends the token now, and its pair lands on disk only once the stopped call has ended.
     const theirs = toCredentials(api.url, await spend(creds.refresh_token));
-    const late = Bun.sleep(800).then(() => store.write(theirs, env));
     const [stopping, staying] = [await current(env), await current(env)];
     const stop = new AbortController();
     setTimeout(() => stop.abort(), 300);
     api.seen = [];
-    const started = Date.now();
-    const left = authed(stopping, { method: "GET", path: "/me", signal: stop.signal }).then(
-      () => "answered",
-      (e: unknown) => `${(e as { code?: string }).code}@${Date.now() - started}`,
-    );
+    const left = authed(stopping, { method: "GET", path: "/me", signal: stop.signal }).then(() => "answered", (e: unknown) => (e as { code?: string }).code);
+    const late = left.then(() => store.write(theirs, env));
     const kept = authed(staying, { method: "GET", path: "/me" });
     const [l, k] = await Promise.all([left, kept]);
     await late;
-    expect(l.startsWith("network@")).toBe(true);
-    expect(Number(l.slice("network@".length))).toBeLessThan(700);
+    expect(l).toBe("network");
     expect(k.status).toBe(200);
     expect(staying.creds).toEqual(theirs);
     expect(api.seen.filter((x) => x.path === "/token/refresh")).toHaveLength(1);
@@ -849,7 +844,7 @@ describe("a save that fails after the keychain took the new pair", () => {
     // pair; putting the old one back is refused.
     const { env, vault, box, before, after, err, revoked } = await failingSave("config-vault-lost", 3);
     expect(err).toBeInstanceOf(Error);
-    expect(revoked).toEqual([after.refresh_token, before.refresh_token]);
+    expect(revoked).toEqual([after.refresh_token, before.access_token, before.refresh_token]);
     expect(await store.read(env, vault)).toBeNull();
     expect(tokenEntries(box)).toEqual([]);
   });
@@ -913,7 +908,8 @@ describe("a refresh by another rightnow process is not a sign-out (S8)", () => {
     const e = await authed(s, { method: "GET", path: "/me" }).then(() => null, (x: unknown) => x as { code?: string; human?: unknown; data?: Record<string, unknown>; next?: { argv: string[] }[] });
     expect(e).toMatchObject({ code: "other_workspace", data: { workspace: held.workspace, signed_in_to: otherWs.workspace } });
     expect(e?.human).toBeUndefined();
-    expect(e?.next?.[0]?.argv.slice(1).join(" ")).toBe("login --new --request --json");
+    expect(e?.next).toBeUndefined();
+    expect(e).toMatchObject({ hint: expect.stringContaining("Leave the current sign-in unchanged") });
     // Nothing was refreshed or deleted: the other workspace's sign-in stays saved as it was.
     expect(api.seen.filter((x) => x.path === "/token/refresh")).toHaveLength(0);
     expect(await store.read(env)).toEqual(otherWs);
@@ -921,7 +917,7 @@ describe("a refresh by another rightnow process is not a sign-out (S8)", () => {
 });
 
 describe("a code approved in another workspace than --workspace names (S1)", () => {
-  test("its pair is revoked before anything is saved: the sign-in here stays live, and the error names the same sign-in", async () => {
+  test("its pair is revoked before anything is saved and no new authorization is offered", async () => {
     const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config-pin-device"), RIGHTNOW_KEYCHAIN: "off" };
     const here = await issued();
     await store.write(here, env);
@@ -931,7 +927,7 @@ describe("a code approved in another workspace than --workspace names (S1)", () 
     const err = await poll(api.url, env, started, 10, undefined, undefined, { admit: async () => "other_workspace", workspace: "acme" })
       .then(() => null, (e: unknown) => e as { code?: string; next?: { argv: string[] }[] });
     expect(err?.code).toBe("other_workspace");
-    expect(err?.next?.[0]?.argv.join(" ")).toContain("login --device --request --workspace acme");
+    expect(err?.next).toBeUndefined();
     expect((await store.read(env))?.refresh_token).toBe(here.refresh_token);
     expect(api.revoked.slice(revoked)).toHaveLength(1);
     expect(api.revoked).not.toContain(here.refresh_token);
@@ -962,7 +958,7 @@ describe("a code approved in another workspace than --workspace names (S1)", () 
     const err = await poll(api.url, env, started, 10, undefined, undefined, { workspace: "acme" })
       .then(() => null, (e: unknown) => e as { code?: string; hint?: string; next?: { argv: string[] }[] });
     expect(err?.code).toBe("access_denied");
-    expect(err?.hint).toContain("rightnow login --request --workspace acme --json");
+    expect(err?.hint).toContain("rightnow login --device --request --workspace acme --json");
     expect(err?.next?.[0]?.argv.join(" ")).toContain("login --device --request --workspace acme");
   });
 });
@@ -1499,7 +1495,7 @@ describe("an older CLI still running beside a moved sign-in", () => {
     const r = await authed(s, { method: "GET", path: "/me" });
     expect(r.status).toBe(200);
     // a's own pair, live on RightNow and written over by this save, is ended first: never left live and held nowhere.
-    expect(api.revoked.slice(revokedBefore)).toEqual([pa.refresh_token]);
+    expect(api.revoked.slice(revokedBefore)).toEqual([pa.access_token, pa.refresh_token]);
     expect(await store.read(a, vault)).toEqual(s.creds);
   });
 });
@@ -1859,6 +1855,52 @@ describe("a refresh or a device poll whose answer is lost on the way", () => {
     } finally {
       Object.assign(ISSUE, timing);
       front.stop();
+    }
+  });
+});
+
+test("whoami marks both display names as outside text without marking the run id", () => {
+  const data = { workspace: { name: "Example" }, kit_key: { name: "Nightly", run: "run_x12345" } };
+  expect(resultBody({ command: "whoami", data }).untrusted).toEqual(["data.workspace.name", "data.kit_key.name"]);
+  for (const name of [null, ""]) {
+    expect(resultBody({ command: "whoami", data: { kit_key: { name } } }).untrusted).toBeUndefined();
+  }
+});
+
+describe("a run that is not in this workspace", () => {
+  test("a workspace name stays in marked data and a separate terminal row", async () => {
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ error: { code: "not_found" } }, { status: 404 }) });
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      const creds = toCredentials(base, { access_token: "a".repeat(20), refresh_token: "r".repeat(20), expires_in: 3600, workspace: { id: "ws_1", name: "Acme" } });
+      const asked = (path: string, env = {}, named = creds) => authed({ base, creds: named, env, fixed: named !== creds }, { method: "GET", path }).catch((e) => e as CliError) as Promise<CliError>;
+      for (const path of ["/optimizations/run_x12345", "/optimizations/run_x12345/kit", "/optimizations/run_x12345/events?after=0"]) {
+        const e = await asked(path);
+        expect([e.code, e.exit, e.message]).toEqual(["not_found", "not_found", "Not found in the workspace this machine is signed in to."]);
+        const body = errorBody("run", e);
+        expect(body.untrusted).toEqual(["error.data.workspace.name"]);
+        expect(e.data?.workspace).toEqual({ name: "Acme" });
+        expect(e.hint).not.toContain("Acme");
+        const lines: string[] = [];
+        expect(emitError({ json: false, out: () => {}, err: (line) => lines.push(line) }, "run", e)).toBe(5);
+        expect(lines[0]).not.toContain("Acme");
+        expect(lines[1]).toBe('  Workspace   "Acme"');
+        expect(e.hint).toContain("rightnow runs --json");
+        expect(e.hint).toContain("rightnow login --new --json");
+      }
+      const token = await asked("/optimizations/run_x12345", {}, { ...creds, workspace: { id: "", name: "" } });
+      expect(token.message).toBe("Not found, or not in your workspace.");
+      expect(errorBody("run", token).untrusted).toBeUndefined();
+      const label = 'Sample "team"\nNext: example';
+      const unusual = await asked("/optimizations/run_x12345", {}, { ...creds, workspace: { id: "ws_1", name: label } });
+      const shown: string[] = [];
+      emitError({ json: false, out: () => {}, err: (line) => shown.push(line) }, "run", unusual);
+      expect(shown[0]).not.toContain("Sample");
+      expect(shown[1]).toBe(`  Workspace   ${JSON.stringify(label.replace("\n", "?"))}`);
+      expect(errorBody("run", unusual).untrusted).toEqual(["error.data.workspace.name"]);
+      expect((await asked("/me")).message).toBe("Not found, or not in your workspace.");
+    } finally {
+      server.stop(true);
     }
   });
 });

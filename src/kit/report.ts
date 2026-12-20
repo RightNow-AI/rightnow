@@ -1,13 +1,14 @@
-import { USER_AGENT } from "../api/client.ts";
-import { freshen, type Session } from "../auth/session.ts";
+import { retryAfterS, USER_AGENT } from "../api/client.ts";
+import { sleep } from "../core/clock.ts";
+import { freshen, isKitKey, type Session } from "../auth/session.ts";
 import { CliError, reportedHint } from "../core/errors.ts";
 import { ID } from "./manifest.ts";
 
 /**
  * A kit refusal told to RightNow (contracts/rightnow-kit-report.v1.schema.json): one closed code and nothing else, so
  * RightNow learns that a kit it delivered was refused, or that its verify program crashed, on a customer's machine. No
- * path, file name, message, log line or exit number is ever sent. Fire and forget: the CLI's own refusal is what the
- * person sees, its exit code and error stay as they are, and nothing is printed whether the report went or not.
+ * path, file name, message, log line or exit number is ever sent. The original refusal and exit stay unchanged.
+ * reported is true only on confirmed delivery. False includes skipped, refused and unconfirmed reports.
  */
 
 /** The refusals of `kit pull` (and `rightnow update`, which pulls) that are reported. */
@@ -45,36 +46,39 @@ export async function reportsSettled(): Promise<void> {
 
 /**
  * POST /optimizations/{run}/kit/report with the session's bearer and exactly {"code": <code>}. One try, and one more
- * only when the first did not reach RightNow or RightNow answered 5xx. A 4xx is final. The whole, reading the session
+ * only on a network error or 5xx when Retry-After fits the remaining time. A 4xx is final. The whole, reading the session
  * included (`session` may be the saved sign-in's reader), is bounded by `boundMs` (3 s): past it the request is
- * cancelled and the report counts as not sent. With no session nothing is sent. An access token within a minute of its
+ * cancelled without confirming delivery. With no session nothing is sent. An access token within a minute of its
  * end is refreshed first, as every call does (a verify can run for hours, and an access token lives one): the bound
  * never cuts that refresh off, it only keeps the report from being sent, and reportsSettled() waits for it. A refresh
  * that fails sends nothing. true only when RightNow took it (2xx). Never throws.
  */
-export async function sendReport(session: Session | (() => Promise<Session>), runId: string, code: ReportCode, o: { boundMs?: number } = {}): Promise<boolean> {
-  if (!ID.test(runId) || !REPORT_CODES.includes(code)) return false;
+export async function sendReport(session: Session | (() => Promise<Session>), runId: string, code: ReportCode, o: { boundMs?: number; signal?: AbortSignal } = {}): Promise<boolean> {
+  if (o.signal?.aborted || !ID.test(runId) || !REPORT_CODES.includes(code)) return false;
   const bound = o.boundMs ?? REPORT_BOUND_MS;
+  const deadline = performance.now() + bound;
   const ctl = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<false>((done) => {
-    timer = setTimeout(() => {
-      ctl.abort();
-      done(false);
-    }, bound);
+  const stop = () => ctl.abort();
+  const stopped = () => ctl.signal.aborted || performance.now() >= deadline;
+  const late = new Promise<false>(done => {
+    ctl.signal.addEventListener("abort", () => done(false), { once: true });
   });
+  const timer = setTimeout(stop, bound);
+  o.signal?.addEventListener("abort", stop, { once: true });
   let s: Session | null = null;
-  const once = async (): Promise<"taken" | "again" | "final"> => {
+  const once = async (first: boolean): Promise<"taken" | "again" | "final"> => {
     try {
       s ??= typeof session === "function" ? await session().catch(() => null) : session;
-      if (!s || ctl.signal.aborted) return "final";
+      if (!s || stopped()) return "final";
+      // A kit key downloads and does nothing else: its report would only be refused.
+      if (isKitKey(s)) return "final";
       const r = freshen(s).then(
         () => true,
         () => false,
       );
       refreshing.add(r);
       const fresh = await r.finally(() => refreshing.delete(r));
-      if (!fresh || ctl.signal.aborted) return "final";
+      if (!fresh || stopped()) return "final";
       const res = await fetch(`${s.base}/optimizations/${runId}/kit/report`, {
         method: "POST",
         headers: { "User-Agent": USER_AGENT, Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${s.creds.access_token}` },
@@ -86,14 +90,22 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
       });
       await res.body?.cancel().catch(() => {});
       if (res.status >= 200 && res.status < 300) return "taken";
-      return res.status >= 500 ? "again" : "final";
+      if (res.status < 500 || !first) return "final";
+      // A best-effort report must not retry early or delay the original refusal beyond its bound.
+      const retryAt = performance.now() + (retryAfterS(res.headers.get("Retry-After")) ?? 0) * 1000;
+      if (retryAt >= deadline) return "final";
+      // A timer can wake just before the requested interval. Use the same monotonic clock as the deadline.
+      while (!stopped() && performance.now() < retryAt) {
+        await sleep(Math.max(1, Math.ceil(retryAt - performance.now())), ctl.signal);
+      }
+      return stopped() ? "final" : "again";
     } catch {
-      return ctl.signal.aborted ? "final" : "again";
+      return stopped() ? "final" : "again";
     }
   };
   const tries = (async () => {
     for (let i = 0; i < 2; i++) {
-      const r = await once();
+      const r = await once(i === 0);
       if (r !== "again") return r === "taken";
     }
     return false;
@@ -102,6 +114,7 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
     return await Promise.race([tries, late]);
   } finally {
     clearTimeout(timer);
+    o.signal?.removeEventListener("abort", stop);
     ctl.abort();
   }
 }
@@ -111,16 +124,19 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
  * is and nothing is sent, and so is an archive this machine could not write (`local_write`: a full disk, a folder that
  * refuses a file), since the kit RightNow delivered was not at fault.
  */
-export async function reportPullRefusal(e: unknown, session: Session, runId: string): Promise<unknown> {
+export async function reportPullRefusal(e: unknown, session: Session, runId: string, noSend = false, signal?: AbortSignal): Promise<unknown> {
   if (!(e instanceof CliError) || !Object.hasOwn(REPORTED_AS, e.code) || e.data?.local_write === true) return e;
-  const reported = await sendReport(session, runId, REPORTED_AS[e.code]!);
+  const code = REPORTED_AS[e.code]!;
+  // --no-send skips the whole report, including its refresh and retry. Keep the original refusal and exit.
+  const reported = !noSend && await sendReport(session, runId, code, { signal });
+  const message = noSend ? `${e.message} Report code ${code} stayed on this machine.` : e.message;
   // The hint says rightnow told RightNow only when RightNow took the report: never a report that did not go.
-  return new CliError(e.code, e.message, e.exit, reported ? reportedHint(e.hint) : e.hint, { next: e.next, human: e.human, data: { ...e.data, reported } });
+  return new CliError(e.code, message, e.exit, reported ? reportedHint(e.hint) : e.hint, { next: e.next, human: e.human, data: { ...e.data, reported } });
 }
 
 /**
- * Did the kit's verify program crash: exit with an error, or run past its time limit? A program that could not start
- * at all, or that was stopped from outside, is not a crash of the kit.
+ * Count a program error, an unexpected signal or a timeout. A program that
+ * could not start or that the CLI was asked to stop is not a crash.
  */
 export function verifyCrashed(code: string | null | undefined, data?: Record<string, unknown>): boolean {
   if (code === "kit_step_timeout") return true;

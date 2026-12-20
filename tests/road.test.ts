@@ -115,7 +115,7 @@ test("sign in, runs, trace import, check, upload, kit pull refused, sign out: th
   expect(api.reports.map((r) => r.body)).toEqual(['{"code":"kit_key_unknown"}', '{"code":"kit_signature_bad"}']);
 
   expect((await rightnow("logout")).code).toBe(0);
-  expect(api.revoked.length).toBe(1);
+  expect(api.revoked.map(t => t.slice(0, 3))).toEqual(["at_", "rt_"]);
   expect((await rightnow("whoami")).code).not.toBe(0);
 
   // What reached the server: only the contract's paths, and no prompt, host name, user or folder in any body.

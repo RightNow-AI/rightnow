@@ -1,0 +1,185 @@
+# Source in Fish. Read only the words before the cursor, without expanding them.
+function __rightnow_candidates
+    set -l words (commandline -opc)
+    set -e words[1]
+    set -l cur (commandline -ct)
+    if not set -q cur[1]
+        set cur ''
+    end
+    set -l node '@'
+    set -l waiting ''
+    set -l codex no
+    set -l seen
+    set -l active
+    set -l mode ''
+    set -l items
+    while true
+        switch "$node"
+# TABLE
+            case '*'
+                return 0
+        end
+        set -l next "$cur"
+        if set -q words[1]
+            set next "$words[1]"
+        end
+        if test "$node" != '@'; and set -q items[1]; and not set -q items[2]; and not string match -q -- '-*' "$items[1]"; and string match -q -- '-*' "$next"
+            set node "$node $items[1]"
+            continue
+        end
+        if not set -q words[1]
+            break
+        end
+        set -l prior "$words[1]"
+        set -e words[1]
+        if contains -- "$prior" --help=false --help=0
+            set -a -- seen --help -h
+            continue
+        end
+        if contains -- "$prior" -- --help -h --help=true --help=1
+            return 0
+        end
+        if test -n "$waiting"
+            if string match -q -- '--*' "$prior"
+                return 0
+            end
+            if test "$waiting" = --target; and test "$prior" = codex
+                set codex yes
+            end
+            set waiting ''
+            continue
+        end
+        if test "$prior" = --version
+            return 0
+        end
+        if string match -qr -- '^--(json|human)(=(true|false|1|0))?$' "$prior"
+            set -l flag (string replace -r -- '=.*$' '' "$prior")
+            set -a seen "$flag"
+            if not string match -qr -- '=(false|0)$' "$prior"
+                set mode "$flag"
+            end
+            continue
+        end
+        if string match -q -- '-*' "$prior"
+            set -l parts (string split -m 1 -- '=' "$prior")
+            set -l name "$parts[1]"
+            set -a seen "$name"
+            if not string match -qr -- '=(false|0)$' "$prior"
+                set -a -- active "$name"
+            end
+            if contains -- "$name=" $items
+                if not set -q parts[2]
+                    set waiting "$name"
+                else if test "$prior" = --target=codex
+                    set codex yes
+                end
+            else if not contains -- "$name" $items
+                return 0
+            end
+            continue
+        end
+        if set -q items[1]; and not string match -q -- '-*' "$items[1]"
+            if not contains -- "$prior" $items
+                return 0
+            end
+            if test "$node" = '@'
+                set node "$prior"
+            else
+                set node "$node $prior"
+            end
+        end
+    end
+    if test -n "$waiting"
+        return 0
+    end
+    if string match -q -- '-*' "$cur"; or not set -q items[1]; or string match -q -- '-*' "$items[1]"
+        if set -q items[1]; and not string match -q -- '-*' "$items[1]"
+            set items
+        end
+        set -a -- items --json --human --help -h
+        if test "$node" = '@'
+            set -a -- items --version
+        end
+    end
+    if test "$node" = run
+        for name in --watch --wait --until --timeout --open
+            if contains -- "$name" $seen
+                set -a -- seen --status-only
+                break
+            end
+        end
+        if contains -- --status-only $active
+            set -a -- seen --watch --wait --until --timeout --open
+        end
+        if contains -- --watch $active
+            set -a -- seen --wait --until --timeout
+        end
+        if contains -- --wait $active; or contains -- --until $active; or contains -- --timeout $active
+            set -a -- seen --watch
+        end
+        if contains -- --open $active
+            set -a -- seen --json
+        end
+        if test "$mode" = --json
+            set -a -- seen --open
+        end
+    else if test "$node" = mcp
+        if contains -- --plan-only $seen; or contains -- --version-only $seen
+            set -a -- seen --plan-only --version-only
+        end
+    else if test "$node" = guide
+        if contains -- --plan $active; or contains -- --check $active
+            set -a -- seen --plan --check --step --part
+        else if contains -- --step $seen; or contains -- --part $seen
+            set -a -- seen --plan --check
+        end
+    else if test "$node" = check
+        for name in COMPARISON_FLAGS
+            if contains -- --dry-run $seen
+                set -a -- seen "$name"
+            else if contains -- "$name" $seen
+                set -a -- seen --dry-run
+                break
+            end
+        end
+    else if test "$node" = 'setup agent'
+        if test "$codex" = yes; or contains -- --plan-only $seen
+            set -a -- seen --remove --force --project --workspace
+        end
+        if test "$codex" != yes
+            set -a -- seen --plan-only
+        end
+        if contains -- --dry-run $active; or contains -- --remove $active
+            set -a -- seen --dry-run --remove
+        end
+    else if test "$node" = 'kit verify'
+        if contains -- --last $active
+            set -a -- seen --detach
+        end
+        if contains -- --detach $active
+            set -a -- seen --last
+        end
+    end
+    for entry in $items
+        set -l choice (string replace -r -- '=$' '' "$entry")
+        if contains -- "$choice" $seen
+            continue
+        end
+        if test "$choice" = --human; and test "$mode" = --json
+            continue
+        end
+        if test "$choice" = --json; and test "$mode" = --human
+            continue
+        end
+        if test -n "$cur"
+            set -l prefix (string sub -l (string length -- "$cur") -- "$choice")
+            if test "$prefix" != "$cur"
+                continue
+            end
+        end
+        printf '%s\n' "$choice"
+    end
+end
+
+complete -c rightnow -f -a '(__rightnow_candidates)'
+complete -c rightnow.exe -f -a '(__rightnow_candidates)'

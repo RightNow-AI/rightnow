@@ -2,19 +2,26 @@
 
 The `rightnow` command, for RightNow optimizations.
 
-- A customer's coding agent runs it from the prompt it copies in the console, or adds it as an MCP server with `rightnow mcp`.
-- It records the shape of their traffic as a trace: numbers and a few fixed words (timings, token counts, the kind of serving engine), never a prompt or an output.
-- Once a kit has been paid for, it pulls the kit, serves it on their own GPUs, verifies it, and posts the numbers back, so the console can say "Verified on your GPUs".
+- Use the CLI in a terminal or give your coding agent the prompt from the dashboard. An MCP host can run `rightnow mcp` to offer tools.
+- You can record traffic as a trace of timings, token counts and engine details. The trace contains no prompts or answers.
+- After purchase, verify the kit on your own GPUs. Starting a service is a separate step.
 
 The binaries are signed, on releases.rightnowai.co.
 
 ## Install
 
-```
-# Linux, macOS, and Windows in Git Bash
-curl -fsSL https://www.rightnowai.co/cli/install.sh | sh
+Choose one method. To update, use the original installer or the same package manager and package name.
+For a project or virtual environment, update the CLI there. Use a global update only for a global install.
 
-# Windows PowerShell 5.1 or PowerShell 7, no Git Bash
+**Linux, macOS or Git Bash on Windows**
+
+```sh
+curl -fsSL https://www.rightnowai.co/cli/install.sh | sh
+```
+
+**Windows PowerShell 5.1 or PowerShell 7 on Windows**
+
+```powershell
 irm https://www.rightnowai.co/cli/install.ps1 | iex
 ```
 
@@ -23,47 +30,99 @@ Both installers check SHA256SUMS against the same pinned Ed25519 release key bef
 built in). The website serves the same files at `https://www.rightnowai.co/cli/`.
 
 npm serves this CLI from 2.6.16 on: `npm i -g rightnow-cli` (the same as `@rightnowai/cli`). A version can reach npm a
-little after the installers. PyPI does not serve it yet. The npm packages (`scripts/npm-pack.ts`) carry the same binaries, and their launcher
+little after the installers. The npm packages (`scripts/npm-pack.ts`) carry the same binaries, and their launcher
 makes the same check before every start (`scripts/npm/launcher.cjs`): the platform package carries the release's
 SHA256SUMS and its signature, the launcher's package carries the pinned key, and a binary whose sha256 is not the
 signed one never runs. `NPM_LIVE_FROM` in `src/core/packages.ts` names the
 first version npm serves, and the install lines the CLI prints name npm from it on.
 
+For an independent check before first use, follow [Verify an npm installation](docs/check-npm-install.md).
+It covers the wrapper, the launcher, the selected platform package and the native program's signed checksum.
+Review the exact copy you plan to run. A project check cannot verify a separate global installation.
+
+PyPI carries `rightnow-cli` from 2.6.18. If you use Python, choose either `uv tool install rightnow-cli`
+or `pipx install rightnow-cli`. The Python installer does not check the RightNow release signature.
+Each wheel has a [publisher attestation](https://pypi.org/project/rightnow-cli/#files).
+To check it, use the exact wheel filename and the repository in the package README for your release.
+
 ## Start here
 
-1. Install with one of the two lines above.
-2. `rightnow login --request`: sign in so this terminal may ask for runs. The workspace owner authorizes it. A machine that only pulls and verifies kits signs in with plain `rightnow login`.
-3. `rightnow check ORG/NAME --gpu KIND --count N`: the check. It shows how the model fits, At most (the most the run can cost) and any reason a run does not start. It asks nothing and stores nothing.
-4. `rightnow optimize ORG/NAME --gpu KIND --count N`: asks for the run. The owner pays or presses Start on the run's page, and the run starts then.
-5. `rightnow run <run id> --watch`: follow the run until it ends.
-6. `rightnow deploy <run id>`: on the Linux machine with the GPUs.
+Give your coding agent the model, hardware and goal. Replace the capitalized placeholders below with your settings.
 
-Every command, flag, error code and exit code: `docs/commands.md` (generated from the CLI).
+> I serve ORG/NAME on N GPUs of type KIND. Reduce the time per output token for each user. Show a local plan first. Ask before reading files, contacting a service or making changes. Ask one question at a time. Stop at the plan until I approve the next step.
 
-Every command takes `--json`, which prints exactly one JSON document on stdout. A failure carries `error.code`, `error.hint` and, when there is one, `next`: the exact command to run next. `docs/commands.json` lists every error code with its exit and next step.
+For a conversation that uses only what you share, copy the prompt from `rightnow guide --plan`. It asks one question at a time and stops at a local plan. Use `rightnow guide` for the full workflow. You can also choose the model, hardware and goal in the dashboard.
+
+For an agent host that accepts JSON, `rightnow mcp --plan-only --config --human` prints the local planning configuration. For Codex, use the TOML preview below. Keep `--plan-only` in the entry. This server offers only `rightnow_version` and `rightnow_check_preview`. The preview shows the proposed check body without signing in, reading a benchmark file, inspecting a GPU or contacting RightNow. Your agent host can retain what you enter. A separate service check needs your permission.
+
+**Optional agent setup**
+
+- **Codex.** `rightnow setup agent --target codex` previews a connection check with `rightnow_version` only. For local planning, run `rightnow setup agent --target codex --plan-only --human` to preview the TOML. Review the CLI path and keep `args` and `enabled_tools` together. Compare any existing entry before saving. Use `codex mcp get rightnow` to check it privately. The preview never signs in.
+- **Claude Code.** `rightnow setup agent --target claude --dry-run` previews the skill and checks your sign-in with RightNow. To install the skill, omit `--dry-run` in your own terminal. A new sign-in uses ordinary access.
+
+Neither setup command writes MCP settings.
+
+**From the terminal**
+
+1. **Choose your CLI.** `rightnow --version` shows the version. With multiple installs, use the selected CLI's full path throughout.
+
+   **Preview offline.** Run `rightnow check --dry-run ORG/NAME --gpu KIND --count N` to see the exact request body for typed settings. You can add a revision and a target as in step 3. Nothing is sent. This skips sign-in, file and hardware reads, fit and cost. Leave out `--gpu here` and `--yours-today`. Keep the output private if it includes a private model name.
+
+2. **Confirm your workspace.** Run `rightnow whoami --json`. Reuse your sign-in. On `signed_out`, use `rightnow login` for a model check or an existing run, then check again. Keep `data.workspace.id` as `WORKSPACE_ID` and `data.workspace.slug` as `SLUG`. Stop if either is missing or changes. The browser link can use a different ID.
+
+   If `data.kit_key` is `null`, continue to step 3. A key for a server only allows downloads of purchased kits. Confirm that `data.kit_key.run` matches the exact run ID or is explicitly `null` for this workspace's paid kits. With a matching key, skip to step 6 and keep reports local. Stop if access is missing or unknown. Leave the key in place.
+
+3. **Check fit and cost.** To follow an existing run, skip to step 5. With permission, run `rightnow check ORG/NAME --gpu KIND --count N --workspace-id WORKSPACE_ID --workspace SLUG`. This sends the model ID and settings to RightNow without placing an order.
+
+   - If you chose a model revision, add `--revision COMMIT` with the full 40-character lowercase commit. Check that the run later confirms it.
+   - Use `--target-ms MS --at-load L` for milliseconds per output token after the first token at L simultaneous requests. Requests per second measure a different load.
+   - Review any GPU choices marked **Fit unconfirmed**. An estimate alone cannot confirm that a model fits. A matching load in your benchmark only confirms the number of simultaneous requests.
+
+4. **Submit once.** A new run needs `data.can_request` set to `true` in `whoami`. Ask the owner before using `rightnow login --request --workspace SLUG` to change access. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the cost limit. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
+
+   Use the supplied Start wait once. If the outcome is unclear, confirm the original workspace and run ID. Never resubmit.
+
+5. **Follow or resume.** Recheck the workspace. Use the supplied run command unchanged. Keep `--run-page-sha256`, `--run-model-sha256`, `--revision`, `--run-settings` and `--status-only` when present. A status-only check leaves the request under review. If you have only a confirmed `RUN_ID` for a run with no outstanding review, use `rightnow run --workspace-id WORKSPACE_ID --workspace SLUG RUN_ID --watch`. Closing the watch leaves the run alone. To stop the run itself, use Stop on its dashboard page.
+
+6. **Verify a purchased kit.** Confirm the workspace, run ID and model revision. With permission on Linux, use `rightnow deploy --no-send RUN_ID` on idle GPUs. Add `--gpu KIND` for multiple GPU types. Use `--model MODEL_DIR` for a specific local model folder. This can download, warm and verify the kit. It keeps new measurements and error reports here. Keep the exact kit and model folders. Use the returned status command unchanged. A check already running keeps its original reporting choice.
+
+**Review and share a check**
+
+- On the original machine and system account, `rightnow kit verify --last --model MODEL_DIR KIT_DIR --json` reads progress or a saved result. It takes no new measurements. If the kit copy or model folder is uncertain, stop before sharing or serving.
+- With a sign-in that can report, `deploy` sends new measurements by default. Keep `--no-send` on `deploy`, `kit pull`, `update` and their retries unless you approve sharing separately. Standalone `kit verify` sends only with `--post`.
+- To share a saved report, review `data.body` and `data.sha256` first. Only after approval, use the offered command with `--last --post` and `--report-sha256`. For `kit verify`, read `data.verified_here` for whether the check counts on this machine, `data.posted` for delivery and `data.verdict` for the server's decision. Never resend automatically. Exit 3 can include a report from a failed check. Do not start the kit on that result.
+
+See the [command reference](docs/commands.md) for flags, error codes and exits.
+
+For a terminal result, `--json` prints one JSON document on stdout. The MCP server uses JSON-RPC over stdio. On failure, read `error.code` and `error.hint`. Review any `next` command before using it. `docs/commands.json` lists the errors and exit codes.
 
 **Where the sign-in is kept:**
 - The tokens go to the OS keychain (macOS Keychain, Windows Credential Manager, libsecret).
 - Where there is none (a headless GPU box), or `RIGHTNOW_KEYCHAIN=off`, they go to `~/.config/rightnow/credentials.json` (Windows: `%LOCALAPPDATA%\rightnow-cli`), readable by your user only. On Windows a sign-in an older version saved in `%APPDATA%\rightnow` moves there on first use; nothing else in that folder is touched.
 - A sign-in is bound to the address it came from and is never sent to another one.
-- `RIGHTNOW_TOKEN`, when set, is used as given: an access token that lives 1 hour and is never refreshed or saved. `rightnow logout` does not clear it: unset it.
+- `RIGHTNOW_TOKEN` overrides the saved sign-in. The CLI uses the supplied access token or key for a server without saving or refreshing it. `rightnow logout` leaves it in place.
+- **A key for a server** is how a machine installs kits with no owner at it. A workspace owner makes the key in the console. Set it as `RIGHTNOW_TOKEN` from your deploy system's secret store, never on a command line. With it, the machine downloads, checks and verifies the workspace's paid kits, and the login command answers for the key instead of signing in. It cannot order, pay, read runs or send results.
 - One machine holds one sign-in per folder. To keep a sign-in for each of two workspaces, give each its own folder with `RIGHTNOW_CONFIG_DIR` (a full path, one folder per workspace), set in the shell that works in that workspace. Each folder keeps its own keychain entry, and a logout in one leaves the other signed in.
 
-**In a coding agent's shell** (`CLAUDECODE=1` or `AI_AGENT` set) every command answers as JSON, and `--human` prints text for a person. `NO_COLOR=1` turns colour off. `RIGHTNOW_NO_BROWSER=1` shows the sign-in link instead of opening a browser.
+**In a coding agent's shell** (`CLAUDECODE=1` or `AI_AGENT` set), JSON is the default for terminal results. Bare `rightnow --version` still prints text. Use `--human` for text, `NO_COLOR=1` to turn colour off and `RIGHTNOW_NO_BROWSER=1` to show the sign-in link instead of opening a browser.
 
-**What it sends:** `trace upload --dry-run` prints the exact body and sends nothing. No sentence the server writes is printed or handed to an agent; errors are the CLI's own words.
+**What goes where**
 
-**Kit keys:** `src/kit/keys.ts` pins the public keys a kit may be signed with: `kit-2026-12-a` and, for its rotation, `kit-2026-12-b`. `kit pull` refuses a kit signed by any other key with `kit_key_unknown`.
+- `trace record` forwards requests to your chosen engine and sends the answers back to the client. The trace records timings, counts and fixed settings. Use `rightnow trace upload FILE --run RUN_ID --dry-run` to review the upload body locally.
+- `bench` sends synthetic requests to the engine you select. It can put load on that engine. Get permission first.
+- Error messages use the CLI's own wording.
+
+**Kit signing keys:** `src/kit/keys.ts` pins the public keys a kit may be signed with: `kit-2026-12-a` and, for its rotation, `kit-2026-12-b`. `kit pull` refuses a kit signed by any other key with `kit_key_unknown`.
 
 The API the CLI uses is described in `contracts/cli-api.md`. Its base is `https://www.rightnowai.co/api/cli/v1`.
 
 ## What it never does
 
 - **Sends telemetry.**
-- **Reads, keeps or sends prompts or answers.** A trace holds whole numbers and closed words only. The CLI refuses any other field, and so does the server.
-- **Sends a hostname, an IP address, a GPU serial or an environment value.**
+- **Includes prompts or answers in a trace or verification report.** The CLI checks the fields before sending.
+- **Includes hostnames, IP addresses, GPU serials or environment values in a trace or verification report.**
 - **Runs code from a trace.** A trace is data.
-- **Carries the optimizer.** Measuring is done by the kit's own verify step; the CLI runs it, checks what it wrote, and posts that.
+- **Carries the optimizer.** The kit measures performance. The CLI checks its results and follows your reporting choice.
 - **Updates itself silently.**
 
 ## Contracts

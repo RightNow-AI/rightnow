@@ -9,6 +9,7 @@ import { readRun, stageList, tick, waitForRun, watchRun, WATCH_RUN_MS, type RunF
 import { colourOn, marks } from "../src/core/style.ts";
 import { readEvent, RECONNECT_GIVE_UP_MS } from "../src/logs/logs.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
+import { measuredOffer } from "./measured-offer.ts";
 
 // `rightnow run RUN --watch`: the reference CLI's re-attach in our words. The run page first, a line per move, the pay
 // page once, the run's stages as a tree as they finish, one live line that moves while it waits, Ctrl-C stops following
@@ -40,16 +41,26 @@ beforeAll(() => {
 });
 afterAll(() => api.stop());
 
+const payRun = (id: string) => ({
+  state: "waiting", kit_state: "locked", waiting_on: "payment", step: { code: "pay_run", who: "owner" },
+  pay_url: `https://www.rightnowai.co/dashboard/optimizations/${id}`,
+});
+
+const pullKit = (id: string) => ({
+  state: "confirmed", kit_state: "payment_pending", step: { code: "pull_kit", who: "customer" },
+  kit: { kit_id: "kit_" + id, state: "payment_pending", reason: "first" },
+});
+
 describe("rightnow run RUN --watch", () => {
   test("the run page first, a line per move, the pay page once, and it ends at kit ready with exit 0", async () => {
     const id = "run_watch001";
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    api.runAnswers.set(id, payRun(id));
     const session = sessionFor(api.url);
     const first = await readRun(session, id);
     const clock = testClock((slept) => {
-      if (slept.length === 1) api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+      if (slept.length === 1) api.runAnswers.set(id, payRun(id));
       if (slept.length === 2) api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "nobody" } });
-      if (slept.length === 4) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      if (slept.length === 4) api.runAnswers.set(id, pullKit(id));
     });
     const io = ioFor();
     const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
@@ -69,17 +80,17 @@ describe("rightnow run RUN --watch", () => {
     expect(io.outs).toEqual([]);
     expect(r.text).not.toContain("Done after");
     const tail = r.text!.split("\n").slice(-2);
-    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id}`]);
+    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --no-send`]);
     expect(r.text!.match(/View the run at/g)).toHaveLength(1);
   });
 
   test("in a pipe or a log the watch's lines go to stdout in order, before its result, and none to stderr", async () => {
     const id = "run_watch007";
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    api.runAnswers.set(id, payRun(id));
     const session = sessionFor(api.url);
     const first = await readRun(session, id);
     const clock = testClock((slept) => {
-      if (slept.length === 1) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      if (slept.length === 1) api.runAnswers.set(id, pullKit(id));
     });
     const io = ioFor(false, { out: false, err: false });
     const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
@@ -99,13 +110,62 @@ describe("rightnow run RUN --watch", () => {
     expect(r.exit).toBe("ok");
   });
 
+  test("a blocked redirected watch reads no further pages until its owner drains the lines", async () => {
+    const id = "run_watch041";
+    api.runAnswers.set(id, payRun(id));
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const io = ioFor(false, { out: false, err: false });
+    const reached = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<boolean>();
+    io.watchDrain = () => { reached.resolve(); return ready.promise; };
+    const reads = api.seen.length;
+    const clock = testClock(() => api.runAnswers.set(id, pullKit(id)));
+    const watching = watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+    await Promise.race([reached.promise, watching]);
+    try {
+      expect(io.outs).toHaveLength(3);
+      expect(api.seen).toHaveLength(reads);
+    } finally {
+      ready.resolve(false);
+    }
+    const stopped = await watching;
+    expect(stopped.exit).toBe("stopped");
+    expect(stopped.text).toContain(`rightnow run ${id} --watch`);
+    expect(api.seen).toHaveLength(reads);
+  });
+
+  test("a closed stage stream ends the watch before the run and detail reads", async () => {
+    const id = "run_watch042";
+    const session = sessionFor(api.url);
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    api.eventsAnswers.set(id, {
+      order_state: "kit_delivered", poll_after_s: null,
+      events: [{ seq: 1, stage: "measuring_stock", status: "done" }],
+    });
+    try {
+      const first = await readRun(session, id);
+      const io = ioFor(false, { out: false, err: false });
+      const reads = api.seen.length;
+      io.watchDrain = async () => !io.outs.some(line => line.includes("Measuring stock"));
+      const clock = testClock(() => api.runAnswers.set(id, pullKit(id)));
+      const result = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+      expect(io.outs.join("\n")).toContain("Measuring stock");
+      expect(api.seen.slice(reads).map(q => q.path)).toEqual([`/optimizations/${id}/events`]);
+      expect(result.exit).toBe("stopped");
+      expect(result.next?.[0]?.arguments).toMatchObject({ id, watch: true });
+    } finally {
+      api.eventsAnswers.delete(id);
+    }
+  });
+
   test("with stdout sent to a file, the moves stay on the terminal and the file keeps the run page and the end", async () => {
     const id = "run_watch008";
     api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
     const session = sessionFor(api.url);
     const first = await readRun(session, id);
     const io = ioFor(false, { out: false, err: true });
-    const r = await watchRun({ session, id, first, io, clock: testClock(() => api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" })), env: {}, platform: "linux" });
+    const r = await watchRun({ session, id, first, io, clock: testClock(() => api.runAnswers.set(id, pullKit(id))), env: {}, platform: "linux" });
     expect(io.lines[0]).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`);
     expect(io.outs).toEqual([]);
     expect(r.text!.split("\n")[0]).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`);
@@ -114,12 +174,12 @@ describe("rightnow run RUN --watch", () => {
 
   test("--json: one run_move event per move and one run_waits_on_person, and no human lines", async () => {
     const id = "run_watch002";
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    api.runAnswers.set(id, payRun(id));
     const session = sessionFor(api.url);
     const first = await readRun(session, id);
     const clock = testClock((slept) => {
       if (slept.length === 1) api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "nobody" } });
-      if (slept.length === 2) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      if (slept.length === 2) api.runAnswers.set(id, pullKit(id));
     });
     const io = ioFor(true);
     await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
@@ -128,6 +188,46 @@ describe("rightnow run RUN --watch", () => {
     expect(io.events.filter((e) => e.event === "run_waits_on_person")).toEqual([{ event: "run_waits_on_person", action: "pay", link: `https://www.rightnowai.co/dashboard/optimizations/${id}` }]);
     expect(io.events.filter((e) => e.event === "run_move").map((e) => e.state)).toEqual(["measuring", "confirmed"]);
   });
+
+  for (const json of [false, true]) {
+    for (const available of [false, true]) {
+      test("a watch shows each current owner step once, JSON " + json + ", kit offered " + available, async () => {
+        const id = "run_actions01";
+        const page = payRun(id).pay_url, kit = page + "?tab=kit#run-kit";
+        const session = sessionFor(api.url);
+        const io = ioFor(json);
+        const stop = new AbortController();
+        const { summary: offer, detail } = measuredOffer(kit);
+        api.runAnswers.set(id, { ...payRun(id), order: offer.order });
+        api.detailAnswers.set(id, detail.one_job);
+        api.liveAnswers.set(id, { ...detail.live, kit: available ? "for_sale" : "ready" });
+        try {
+          const first = await readRun(session, id);
+          const clock = testClock(sleeps => {
+            if (sleeps.length === 2) api.runAnswers.set(id, { state: "measuring", kit_state: "locked", order: offer.order });
+            if (sleeps.length === 4) api.runAnswers.set(id, offer);
+            if (sleeps.length === 6) api.runAnswers.set(id, { ...offer, trace: { accepted: true, rows: 1 } });
+            if (sleeps.length >= 8) stop.abort();
+          });
+          const r = await watchRun({ session, id, first, io: { ...io, signal: stop.signal }, clock, env: {}, platform: "linux" });
+          expect(r.exit).toBe("stopped");
+          const links = available ? [page, kit] : [page];
+          if (json) {
+            expect(io.events.filter(e => e.event === "run_waits_on_person").map(e => e.link)).toEqual(links);
+            expect(io.lines).toEqual([]);
+          } else {
+            const prompts = io.lines.filter(s => s.includes("Your step:"));
+            expect(prompts.map(s => s.slice(s.indexOf("https:")))).toEqual(links);
+            expect(prompts.some(s => s.includes("buy the kit"))).toBe(available);
+          }
+        } finally {
+          api.runAnswers.delete(id);
+          api.liveAnswers.delete(id);
+          api.detailAnswers.delete(id);
+        }
+      });
+    }
+  }
 
   test("no gain ends with exit refused (3), a failed run with exit failed (1), as --wait --until done ends", async () => {
     const session = sessionFor(api.url);
@@ -148,10 +248,13 @@ describe("rightnow run RUN --watch", () => {
       money: { at_most_cents: 9000, held_cents: 9000, charged_cents: 0, returned_cents: 9000, return_reason: "unused" } });
     try {
       const first = await readRun(session, id);
-      const r = await watchRun({ session, id, first, io: ioFor(), clock: testClock(() => api.runAnswers.set(id, { state: "failed", kit_state: "locked" })), env: {}, platform: "linux" });
+      const io = ioFor();
+      const r = await watchRun({ session, id, first, io, clock: testClock(() => api.runAnswers.set(id, { state: "failed", kit_state: "locked" })), env: {}, platform: "linux" });
       expect(r.exit).toBe("ended");
       expect(r.data).toMatchObject({ outcome: "ended", run_cancelled: true });
       expect(r.text).toMatch(/^ {2}result +Cancelled$/m);
+      expect(io.lines.join("\n")).not.toMatch(/failed|✗/);
+      expect(io.lines.at(-1)).toBe("○ cancelled, kit none");
       expect(r.text).toMatch(/^ {2}returned +\$90\.00 \(unused\)$/m);
       expect(r.text).not.toMatch(/failed/);
     } finally {
@@ -172,7 +275,7 @@ describe("rightnow run RUN --watch", () => {
     // The way back, as the reference CLI's detached run says it: the run's page, the line that follows it again, its log.
     // main.ts exits 130 after it (tests/ctrl-c.test.ts).
     expect(r.text!.split("\n")).toEqual([
-      "○ Stopped following. The run keeps going on RightNow.",
+      "○ Stopped following. No stop request was sent.",
       `  View     https://www.rightnowai.co/dashboard/optimizations/${id}`,
       `  Follow   rightnow run ${id} --watch`,
       `  Logs     rightnow logs ${id} --follow`,
@@ -209,6 +312,27 @@ function liveTerm(cols = 100) {
   const term: LiveTerminal = { write: (s) => void writes.push(s), columns: () => cols, tty: () => true };
   return { term, writes, ticks, ticker: (tick: () => void) => { ticks.push(tick); return () => void ticks.splice(0); } };
 }
+
+test("the live line is cut by the cells a terminal shows, never inside a sign, and a screen of one cell gets none", () => {
+  const shown = (cols: number, words: string) => {
+    const t = liveTerm(cols);
+    const line = liveLine(ioFor(false, { out: true, err: true }), { env: { TERM: "xterm" }, platform: "linux", term: t.term, ticker: t.ticker });
+    line.set(() => words);
+    for (const tick of [...t.ticks]) tick();
+    line.stop();
+    return t.writes.map((w) => Bun.stripANSI(w).replace(/[\r\n]/g, "")).filter((w) => w !== "");
+  };
+  for (const words of ["模型正在测量模型正在测量", "e\u0301".repeat(30), "👩‍🚀".repeat(20), "plain words that are longer than the screen"]) {
+    const frames = shown(12, words);
+    expect(frames.length, words).toBe(1);
+    expect(Bun.stringWidth(frames[0]!), words).toBeLessThanOrEqual(11);
+    // It ends where a whole sign ends: after the first one, the first two and so on.
+    let so = "";
+    const ends = [...new Intl.Segmenter("en", { granularity: "grapheme" }).segment(words)].map((x) => (so += x.segment));
+    expect(ends, words).toContain(frames[0]!);
+  }
+  expect(shown(1, "words")).toEqual([]);
+});
 
 const at = (s: number) => new Date(Date.UTC(2026, 11, 7, 9, 0, 0) + s * 1000).toISOString().replace(".000Z", "Z");
 const ev = (stage: string, step: string, status: string, s: number, more: Record<string, unknown> = {}) => ({ source: "box", seq: s, at_utc: at(s), stage, step, status, ...more });
@@ -480,6 +604,42 @@ describe("the run's stages in a watch", () => {
     api.eventsAnswers.delete(id);
   });
 
+  for (const result of ["stopped", "cancelled"]) {
+    test("final detail resolves a coarse failure before marking the current stage or announcing a move to an agent " + result, async () => {
+      const id = "run_stage_end";
+      const session = sessionFor(api.url);
+      try {
+        for (const json of [false, true]) {
+          api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+          api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: early });
+          api.liveAnswers.set(id, { schema: "optimization-run-live.v1", phase: "ended", result,
+            tries: [], stop: { can: false, requested_at: null } });
+          const first = await readRun(session, id);
+          const clock = testClock(sleeps => {
+            if (sleeps.length < 2) return;
+            api.eventsAnswers.set(id, { order_state: "failed", poll_after_s: null, events: [] });
+            api.runAnswers.set(id, { state: "failed", kit_state: "none" });
+          });
+          const io = ioFor(json), t = liveTerm();
+          const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
+          expect(r.exit).toBe("ended");
+          expect(r.data).toMatchObject({ state: "failed", outcome: "ended" });
+          expect([...io.lines, ...t.writes, r.text].join("\n")).not.toMatch(/failed|✗|✓ Optimizing/);
+          if (json) expect(io.events.filter(e => e.event === "run_move").map(e => e.state)).toEqual([result]);
+          else {
+            expect(io.lines.some(line => line.startsWith("  ○ Optimizing"))).toBe(true);
+            expect(io.lines.at(-1)).toBe("○ " + result + ", kit none");
+            expect(t.writes.at(-1)).toBe("\r\u001b[2K");
+          }
+        }
+      } finally {
+        api.runAnswers.delete(id);
+        api.eventsAnswers.delete(id);
+        api.liveAnswers.delete(id);
+      }
+    });
+  }
+
   test("without a live line each new step of the stage under way is a line, and a failed stage and a failed run read under the failed mark", async () => {
     const id = "run_stage003";
     api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
@@ -569,7 +729,7 @@ describe("the run's stages in a watch", () => {
 
   test("a watch reads the events at RightNow's pace when it is slower than the run read, never at the run read's 15 s", async () => {
     const id = "run_stage006";
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "pay_run", who: "owner" } });
+    api.runAnswers.set(id, payRun(id));
     api.eventsAnswers.set(id, { order_state: "quoted", poll_after_s: 60, events: [] });
     const session = sessionFor(api.url);
     const first = await readRun(session, id);

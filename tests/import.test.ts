@@ -53,6 +53,15 @@ describe("trace import", () => {
     expect(trace.counts).toBe("estimated");
   });
 
+  test("import duration keeps the millisecond interval between the first and last retained arrivals", () => {
+    for (const ms of [0, 1, 2, 3, 4, 5, 9, 10, 101, 2000, 2_678_400_000]) {
+      const csv = `time,input_tokens,output_tokens\n${1765000000000 + ms},10,2\n1765000000000,12,3\n`;
+      const { trace } = importText(csv, { format: "csv", counts: "engine", engine: "unknown" });
+      expect(trace.rows.map((r) => r[0])).toEqual([0, ms]);
+      expect(trace.duration_s).toBe(ms / 1000);
+    }
+  });
+
   test("a log that spans more than 31 days is refused with the fix", () => {
     const wide = [JSON.stringify({ time: "2026-01-01T00:00:00Z", prompt_tokens: 1, completion_tokens: 1 }), JSON.stringify({ time: "2026-03-01T00:00:00Z", prompt_tokens: 1, completion_tokens: 1 })].join("\n");
     expect(() => importText(wide, { format: "jsonl", counts: "engine", engine: "vllm" })).toThrow(/more than 31 days/);
@@ -203,3 +212,75 @@ describe("trace import", () => {
   }, 60000);
 });
 
+test("trace import excludes explicit failures with partial counts from the window and defaults", () => {
+  const status = ["success", " FAILURE ", "Failed", "error", "failure", "ok", "ERROR"];
+  const rows = status.map((s, i) => ({
+    time: 101 + i, input_tokens: 40, output_tokens: 3, status: s,
+    ...(i === 0 || i === 5 ? { cached_tokens: 0, stream: false } : {}),
+  }));
+  const jsonl = rows.map(r => JSON.stringify(r)).join("\n");
+  const csv = ["time,input_tokens,output_tokens,status,cached_tokens,stream",
+    ...rows.map(r => [r.time, r.input_tokens, r.output_tokens, r.status, r.cached_tokens, r.stream].join(","))].join("\n");
+  for (const format of ["csv", "jsonl"] as const) {
+    const r = importText(format === "csv" ? csv : jsonl, { format, counts: "engine", engine: "other" });
+    expect(r.skipped).toBe(5);
+    expect(r.streamDefaulted).toBe(0);
+    expect(r.cacheDefaulted).toBe(0);
+    expect(r.trace.rows).toEqual([[0, 40, 0, 3, 0, 0, 0, 0], [5000, 40, 0, 3, 0, 0, 0, 0]]);
+    expect(r.trace.duration_s).toBe(5);
+  }
+});
+
+test("explicit completion errors cannot turn partial usage into a measured request", () => {
+  const usage = { prompt_tokens: 8, completion_tokens: 2 };
+  const samples = [
+    { choices: [{ finish_reason: "stop" }] },
+    { choices: [{ finish_reason: "error" }] },
+    { choices: [{ finish_reason: "stop" }, { finish_reason: "content_filter" }] },
+    { error: { message: SECRET } },
+    { type: "error" },
+    { status: "failed" },
+    { choices: [{ finish_reason: "length" }] },
+  ];
+  for (const nested of [false, true]) {
+    const log = samples.map((sample, i) => {
+      const response = { ...sample, usage };
+      return JSON.stringify({ time: 101 + i, ...(nested ? { response } : response) });
+    }).join("\n");
+    const r = importText(log, { format: "jsonl", counts: "engine", engine: "unknown" });
+    expect(r.skipped).toBe(5);
+    expect(r.trace.rows.map(row => row[0])).toEqual([0, 6000]);
+    expect(JSON.stringify(r)).not.toContain(SECRET);
+  }
+});
+
+test("HTTP error status, cancellation and timeout cannot shift a retained trace's arrival span", () => {
+  const failed = [
+    { status: 400 }, { status: " 503 " }, { status_code: 404 }, { status_code: "599" },
+    { status: "Cancelled" }, { status: "canceled" }, { status: "timeout" }, { status: "incomplete" },
+    { type: "ERROR" }, { error: "timed out" }, { choices: [{ finish_reason: "Error" }] },
+    { status: "timed out" }, { error: 1 }, { finish_reason: " content_filter " }, { finish_reason: "cancelled" },
+  ];
+  const kept = [
+    { status: 200 }, { status_code: "204" }, { status: "not_failed" }, { status: "no_error" },
+    { error: false }, { error: "false" }, { error: "" }, { error: null }, { status_code: 600 },
+    { error: 0 }, { finish_reason: "stop" }, { finish_reason: "length" },
+  ];
+  const log = [...failed, ...kept];
+  for (const nested of [false, true]) {
+    const jsonl = log.map((value, n) => {
+      const record = { ...value, usage: { prompt_tokens: 0, completion_tokens: 0 } };
+      return JSON.stringify({ time: 100 + n, ...(nested ? { response: record } : record) });
+    }).join("\n");
+    const read = importText(jsonl, { format: "jsonl", counts: "engine", engine: "unknown" });
+    expect(read.skipped).toBe(failed.length);
+    expect(read.trace.rows.map(r => r[0])).toEqual(kept.map((_, n) => n * 1000));
+    expect(read.trace.duration_s).toBe(kept.length - 1);
+  }
+  const csv = ["time,input_tokens,output_tokens,status,status_code,error,finish_reason", "100,1,2,,503,,", "101,1,2,429,,,",
+    "102,1,2,completed,200,false,stop", "103,1,2,timeout,,,", "104,1,2,completed,200,,", "105,1,2,200,,timeout,",
+    "106,1,2,200,,,content_filter"];
+  const read = importText(csv.join("\n"), { format: "csv", counts: "engine", engine: "unknown" });
+  expect(read.skipped).toBe(5);
+  expect(read.trace.rows.map(r => r[0])).toEqual([0, 2000]);
+});

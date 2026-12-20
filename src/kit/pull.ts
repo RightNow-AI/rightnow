@@ -1,13 +1,14 @@
 import { createHash, type Hash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { open as openAsync } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { causeOf, isLoopback, USER_AGENT } from "../api/client.ts";
+import { sleep } from "../core/clock.ts";
 import { CliError, forRun, localWriteReason, usage, writeLast } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
 import { event, shellQuote, type Io } from "../core/output.ts";
 import { colourOn, marks, paintLines } from "../core/style.ts";
-import { authed, type Session } from "../auth/session.ts";
+import { authed, isKitKey, type Session } from "../auth/session.ts";
 import { ownerOnlyFolder } from "../auth/store.ts";
 import { answeredMembers, keepEngine, saysEngine, type EngineSource } from "./engine.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
@@ -15,7 +16,7 @@ import { checkManifest, ID, MANIFEST_STEP, type Manifest } from "./manifest.ts";
 import { foldersAboveSafe, onlyMine, pullFolderUnsafe, SELF, type Owner } from "./owner.ts";
 import { reportPullRefusal } from "./report.ts";
 import { diskError, unpack, writeAll, type Unpacked } from "./tar.ts";
-import { ownEngine, readUkKit } from "./uk.ts";
+import { readUkKit } from "./uk.ts";
 
 /**
  * `rightnow kit pull`: fetch a paid kit's signed list, check the signature against a pinned key BEFORE anything is
@@ -178,6 +179,12 @@ export interface Pulled {
 }
 
 export interface PullOptions {
+  /** Update checks the signed identity and time before any archive request or folder change. */
+  checkUpdate?: (kit: Readonly<Pick<Manifest, "run_id" | "kit_id" | "created_utc">>, manifestSha256: string) => void;
+  /** A hand-typed Start in a shared home may read the signed identity, never download, repair or report. */
+  existingOnly?: boolean;
+  /** The requested download still runs, but a refusal stays on this machine. */
+  noSend?: boolean;
   session: Session;
   id: string;
   dir: string;
@@ -668,7 +675,7 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
   // false once a resume was answered with the whole archive from its start: the host, or a proxy in front of it, does not resume.
   let resumes = true;
   for (let attempt = 0; have < total && attempt < TRIES; attempt++) {
-    if (attempt > 0) await Bun.sleep(Math.min(8000, (o.backoffMs ?? 500) * 2 ** attempt));
+    if (attempt > 0) await sleep(Math.min(8000, (o.backoffMs ?? 500) * 2 ** attempt), o.signal);
     if (o.signal?.aborted) throw pullStopped();
     // A resume's sha256 goes on from the bytes kept, read once before the try, so its time never counts against the try.
     if (have > 0 && (hash === null || hashed !== have)) {
@@ -939,33 +946,44 @@ const textOf = (path: string): string | null => {
 const signatureText = (a: Pick<KitAnswer, "key_id" | "signature">): string => JSON.stringify({ key_id: a.key_id, signature: a.signature }) + "\n";
 
 /**
- * Does the folder under this kit's name hold another kit: its own signed list verifies with its own signature, and it
- * names another kit or another run? Never touched then. One whose list is missing, unreadable or not verified, or that
- * holds another list of this same kit (one RightNow signed again), is this kit's folder, and a pull mends it.
+ * A valid signature binds the installed files even when a later answer reuses both IDs.
+ * Another signature or a corrected purchase record can describe those same bytes.
+ * A missing or damaged local list still follows the ordinary repair path.
  */
 function anotherKit(final: string, m: Manifest, keys: Readonly<Record<string, string>>): boolean {
+  let text: string;
   try {
-    const text = readFileSync(join(final, MANIFEST_FILE), "utf8");
+    text = readFileSync(join(final, MANIFEST_FILE), "utf8");
     const sig = JSON.parse(readFileSync(join(final, SIGNATURE_FILE), "utf8")) as { key_id?: unknown; signature?: unknown };
     if (typeof sig?.key_id !== "string" || typeof sig?.signature !== "string") return false;
     verifyManifest(Buffer.from(text, "utf8"), sig.signature, sig.key_id, keys);
-    const other = JSON.parse(text) as { kit_id?: unknown; run_id?: unknown };
-    return other?.kit_id !== m.kit_id || other?.run_id !== m.run_id;
   } catch {
     return false;
   }
+  // A verified signed list in a format we cannot compare is never replaced in place.
+  let other: Manifest;
+  try { other = checkManifest(JSON.parse(text)); } catch { return true; }
+  if (other.kit_id !== m.kit_id || other.run_id !== m.run_id ||
+      other.archive.sha256 !== m.archive.sha256 || other.archive.bytes !== m.archive.bytes ||
+      other.files.length !== m.files.length) return true;
+  const prior = new Map(other.files.map(f => [f.path, f]));
+  return m.files.some(f => {
+    const file = prior.get(f.path);
+    return !file || file.sha256 !== f.sha256 || file.bytes !== f.bytes || file.executable !== f.executable;
+  });
 }
 
 /**
  * A pull that refuses the kit (its signature, its key, its signed list or its archive) tells RightNow which of those it
- * was, as one closed code (kit/report.ts), before the refusal is thrown as it was, with data.reported added.
+ * was, as one closed code (kit/report.ts), unless --no-send keeps that code local. data.reported says if it was taken.
  */
 export async function pullKit(o: PullOptions): Promise<Pulled> {
   if (!ID.test(o.id)) throw new CliError("usage", "That is not a run id.", "usage");
   try {
     return await pullChecked(o);
   } catch (e) {
-    throw await reportPullRefusal(e, o.session, o.id);
+    if (o.existingOnly) throw e;
+    throw await reportPullRefusal(e, o.session, o.id, o.noSend, o.signal);
   }
 }
 
@@ -983,7 +1001,15 @@ const KIT_ANSWER_MAX = kitAnswerMax(MANIFEST_MAX);
 
 async function pullChecked(o: PullOptions): Promise<Pulled> {
   const answerMs = o.answerMs ?? 30_000;
-  const r = await authed<Partial<KitAnswer>>(o.session, { method: "GET", path: `/optimizations/${o.id}/kit`, timeoutMs: answerMs, large: { idleMs: answerMs, maxBytes: KIT_ANSWER_MAX } });
+  if (o.signal?.aborted) throw pullStopped();
+  const r = await authed<Partial<KitAnswer>>(o.session, {
+    method: "GET", path: `/optimizations/${o.id}/kit`, signal: o.signal, timeoutMs: answerMs,
+    large: { idleMs: answerMs, maxBytes: KIT_ANSWER_MAX },
+  }).catch((e: unknown) => {
+    // A read cancelled in flight returns a network error with no transport cause.
+    if (o.signal?.aborted && e instanceof CliError && e.code === "network" && !e.data) throw pullStopped();
+    throw e;
+  });
   const a = r.body ?? {};
   if (typeof a.manifest !== "string" || typeof a.signature !== "string" || typeof a.key_id !== "string" || typeof a.url !== "string" || a.manifest.length > MANIFEST_MAX) {
     throw new CliError("server", "The server's kit answer was not complete.", "network");
@@ -1004,11 +1030,13 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     throw forRun(e, o.id);
   }
   if (m.run_id !== o.id) throw new CliError("kit_manifest_invalid", "The signed kit belongs to another run.", "refused", writeLast("Nothing was downloaded. Pull the kit again later.", o.id));
+  o.checkUpdate?.(m, createHash("sha256").update(a.manifest, "utf8").digest("hex"));
+  if (o.signal?.aborted) throw pullStopped();
   // A kit for another GPU type than --gpu asked for is never installed in its place: checked on the signed list, before
   // anything downloads or a folder is made.
   if (o.gpu !== undefined && !gpuNamed(m.order.gpu_name, o.gpu)) {
     throw new CliError("kit_not_offered", `RightNow sent this run's kit for ${m.order.gpu_name}, not a kit for the GPU type --gpu names, so nothing was downloaded.`, "refused",
-      `Nothing was downloaded. This run's kit is for ${m.order.gpu_count}x ${m.order.gpu_name}: pull it on a Linux machine with that GPU, with rightnow kit pull ${o.id}.`,
+      `This kit needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review the original --gpu and --dir before trying again.${o.noSend || isKitKey(o.session) ? " Keep --no-send." : ""}`,
       { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });
   }
   const answer: KitAnswer = { manifest: a.manifest, signature: a.signature, key_id: a.key_id, url: a.url };
@@ -1025,6 +1053,17 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
   }
   if (there !== null && !there.isDirectory()) throw notFolder();
   const final = join(dir, `kit-${m.kit_id}`);
+  if (o.existingOnly) {
+    const missing = () => new CliError("start_refused", "The exact kit could not be confirmed in this shared folder.", "refused",
+      "Nothing was downloaded or started. Review the kit folder returned by the original pull.");
+    if (!existsSync(join(final, MANIFEST_FILE)) || !lstatSync(final).isDirectory()) throw missing();
+    const { openKit } = await import("./local.ts");
+    const installed = await openKit(final, o.keys ?? KIT_KEYS, o.owner ?? SELF);
+    if (installed.dir !== join(realpathSync(dir), basename(final)) ||
+        installed.manifest_sha256 !== createHash("sha256").update(answer.manifest, "utf8").digest("hex")) throw missing();
+    return { kit_dir: installed.dir, kit_id: m.kit_id, run_id: m.run_id, order: m.order,
+      files: installed.files, bytes: installed.bytes, already: true, moved_aside: null };
+  }
   // On Windows the download's folder and the unpack folder take this user's own access list, and the tool that sets it
   // reads no path of 260 characters or more: a --dir that deep is refused before anything is made or downloaded, with
   // the length that fits. Every other read and write of the pull takes a longer path. A kit already in place there
@@ -1057,10 +1096,10 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
   const { openKit, withPullLock } = await import("./local.ts");
   const base = { kit_dir: final, kit_id: m.kit_id, run_id: m.run_id, order: m.order };
   const heldMs = o.heldMs ?? HELD_MS;
-  // A kit whose signed files do not say where its engine comes from takes RightNow's answer, on every pull: a corrected
+  // A kit whose outer signed list does not name the source takes RightNow's answer on every pull. A corrected
   // answer replaces the one kept before. Never a reason to fail the pull: a folder this user cannot write stays as it is.
   const learn = async (): Promise<void> => {
-    if (saysEngine(m) || ownEngine(final) !== null) return;
+    if (saysEngine(m)) return;
     const engine = await answeredEngine(o.session, m, a, o.signal);
     if (engine === null) return;
     try {
@@ -1133,7 +1172,8 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     await learn();
     return { ...base, files: m.files.length, bytes: m.files.reduce((s, f) => s + f.bytes, 0), already: true, moved_aside: null };
   };
-  const another = () => new CliError("exists", "Another kit is already in that folder under the same name.", "refused", "Choose another --dir.");
+  const another = () => new CliError("exists", "A different signed kit already uses this folder.", "refused",
+    "The existing kit is unchanged. To keep a separate copy, choose another --dir.");
   // The kit in place opens cleanly (its signature, every file, who owns them), or why not: null when it opens.
   const opens = (): Promise<unknown> => openKit(final, keys, o.owner ?? SELF).then(() => null, (e: unknown) => e ?? new Error("kit did not open"));
   // The kit in place opens with RightNow's signature of today in place of its own: every file as that list says.
@@ -1164,7 +1204,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
       // verify here is pulled again and then moved aside, never deleted, so the kit_changed hint (pull it again) ends
       // the loop. One whose only fault is its signature takes RightNow's of today when every file still matches, and
       // nothing is downloaded. Anything else that pulling again would not mend is refused as it is. A folder of this
-      // kit with no list, one not verified, or another list of it (signed again) is pulled again whatever it opened to.
+      // kit with no list, one not verified, or corrected metadata for the same bytes can be pulled again.
       if (prior === answer.manifest) {
         if (failed === null) return already(true);
         if (!mendedByPull(failed)) throw failed;

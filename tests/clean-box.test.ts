@@ -118,14 +118,14 @@ test("a clean Linux box from doctor to kit check: each step names the next one t
   const dir = join(home, "kits");
   const pulled = await step(["kit", "pull", RUN, "--dir", dir, "--json"]);
   expect(pulled.code).toBe(0);
-  // The folder to give every kit command, and the one next step: kit check on it.
-  expect(pulled.text).toContain(`Give ${dir} to every kit command`);
-  expect(pulled.doc.next?.[0]?.argv.slice(0, 3)).toEqual(["rightnow", "kit", "check"]);
+  // Follow the exact kit from this pull, even if the home changes before the check.
+  const kitDir = String(pulled.doc.data!.kit_dir);
+  expect(pulled.text).toContain(`Use ${kitDir} to keep working with this kit.`);
+  expect(pulled.doc.next?.[0]?.argv.slice(0, 4)).toEqual(["rightnow", "kit", "check", kitDir]);
   expect(readdirSync(dir).sort()).toEqual([`kit-kit_${RUN}`, "rightnow-kit.json"]);
   for (const n of pulled.doc.next ?? []) expect(runnable(n.argv), n.argv.join(" ")).toBe(true);
 
   // kit check on the clean box: what it says to install, and the model folder still to give.
-  const kitDir = String(pulled.doc.data!.kit_dir);
   const checked = await step(["kit", "check", kitDir, "--json"]);
   expect(checked.code).toBe(0);
   for (const n of checked.doc.next ?? []) expect(runnable(n.argv), n.argv.join(" ")).toBe(true);

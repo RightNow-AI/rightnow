@@ -18,6 +18,9 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "engine_version",
   "gpu_type",
   "gpu_name",
+  "order.gpu_vendor",
+  "order.engine",
+  "events.gpu",
   "gpus.name",
   "checks.value",
   "checks.why",
@@ -27,11 +30,14 @@ export const OUTSIDE_TEXT: readonly string[] = [
   // A run's row in `rightnow runs` (data.items[]): the model and the engine as RightNow's list hands them on, free text.
   "items.model",
   "items.engine",
+  "items.created_utc",
   // The name an engine serves the model under (rightnow detect): the engine's own label for it.
   "served_name",
   // The Hugging Face id an engine reports it was started with (rightnow detect). Named by its parent too, so a catalog's
   // measured[].hf_repo (RightNow's own) is not listed.
   "data.hf_repo",
+  // A local model check previews the exact user-supplied repository name.
+  "data.body.hf_repo",
   // The files a model folder lacks of the revision a kit pins (kit/weights.ts): their names as the model's maker wrote them.
   "data.missing",
   "data.differs",
@@ -41,12 +47,16 @@ export const OUTSIDE_TEXT: readonly string[] = [
   // a command began in (other_workspace's error.data).
   "workspace.name",
   "signed_in_to.name",
+  // A person also chooses the kit key's display name returned by whoami.
+  "kit_key.name",
+  // A preview can include an installation path chosen outside the CLI. Never execute its text.
+  "preview.toml",
 ];
 
 const SUFFIXES = OUTSIDE_TEXT.map((s) => s.split("."));
 
 /**
- * At most this many paths, and this deep: the walk never runs away on an odd result. 512 holds 100 runs at 4 such fields
+ * At most this many paths, and this deep: the walk never runs away on an odd result. 512 holds 100 runs at 5 such fields
  * a row, path by path; past that the list ends with the whole body (untrustedPaths).
  */
 const MAX_PATHS = 512;

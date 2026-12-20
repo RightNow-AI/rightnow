@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { arch, platform } from "node:os";
-import { SIGN_IN_HINT, type ErrorCode } from "../core/codes.ts";
+import { ERRORS, SIGN_IN_HINT, TRACE_REVIEW, type ErrorCode } from "../core/codes.ts";
 import { CliError, OPTIMIZATIONS_PAGE, runPage, writeLast } from "../core/errors.ts";
-import { orderPage, pay, runUntilDone, signIn } from "../core/human.ts";
-import { nextStep } from "../core/output.ts";
-import { NPM_PACKAGE, NPM_PLAIN_PACKAGE } from "../core/packages.ts";
+import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
+import { nextLine, nextStep } from "../core/output.ts";
+import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../core/packages.ts";
+import { TARGETS } from "../core/platform-targets.ts";
 import { VERSION } from "../core/version.ts";
 import { ID } from "../kit/manifest.ts";
 import { NOT_YET, notYetWords } from "../one-job.ts";
@@ -84,6 +85,9 @@ export interface Call {
    * it, so a call the host cancelled during a pause never sends its request again.
    */
   beforeSend?: () => void;
+  /** Bound automatic retries without ever cancelling a write that already went out.
+   * The remaining time is in milliseconds on the caller's monotonic clock. */
+  retryWindow?: { left?: () => number; signal?: AbortSignal; response?: (status: 429 | 503) => void };
   /**
    * Never retry this call, whatever the answer, and whether or not one came: the sign-in push (/par) and the code exchange
    * (/token) use it, so a 503 before the wait window falls back at once and a one-time code is never sent twice. A read
@@ -107,9 +111,8 @@ export interface Answer<T> {
 
 const RETRYABLE = new Set([429, 502, 503, 504]);
 /**
- * A POST is retried only when the server said it did not take it (429, 503), so a verify is never posted twice. A 503
- * counts as that only when RightNow wrote it (its own JSON error), or when the POST carries a key RightNow answers a
- * repeat of: a proxy's own 503 may come after it passed the request on.
+ * A 429 precedes admission. A 503 can also come from a forwarder after it sent a request on.
+ * Only the original keyed request can safely recover the first response in this call.
  */
 const RETRYABLE_POST = new Set([429, 503]);
 
@@ -218,6 +221,25 @@ export const answeredNo = (e: unknown, path: string): boolean => reachOf(e, path
  */
 const changesRun = (c: Pick<Call, "method" | "path">): boolean => c.method === "POST" && /^\/optimizations(\/|$)/.test(c.path);
 
+/** A withdrawal or report may have reached the service before a forwarder returned a 503. */
+const runWrite = (method: string, path: string) =>
+  method === "POST" ? /^\/optimizations\/[^/?#]+\/(verify|withdraw)$/.exec(path)?.[1] : undefined;
+
+function uncertainChange(path: string, seconds: number | null, cause?: NetCause): CliError {
+  const id = runOf(path);
+  const wait = seconds === null ? "" : `Wait ${seconds} s. `;
+  const read = id ? `Read the run with rightnow run ${id} --json.` : "Confirm the run ID and check its page.";
+  const message = path.endsWith("/verify")
+    ? "RightNow may have received the verification report. Its reply did not confirm the result."
+    : "RightNow could not confirm whether the request took effect.";
+  const data = { ...(seconds !== null && { retry_after_s: seconds }), ...(cause && { cause }) };
+  return new CliError("answer_lost", message, "network",
+    wait + read + " Do not submit it again.", {
+      ...(id && { next: [nextStep(["run"], { name: "id", value: id })] }),
+      ...(Object.keys(data).length && { data }),
+    });
+}
+
 /**
  * The step after a call that may have reached RightNow with no answer back whole: the order ask carries its key, so the
  * same ask again gets the first answer back; any other change of a run is read first; anything else runs again.
@@ -243,6 +265,15 @@ function runOf(path: string): string | null {
   return id && ID.test(id) ? id : null;
 }
 
+/** Match the run before using a response for status, logs, Start or an update. Older replies may omit id. */
+function checkRunIdentity(c: Call, body: unknown): void {
+  if (c.method !== "GET" || !/^\/optimizations\/[^/?#]+(?:\/(?:detail|events))?(?:\?|$)/.test(c.path)) return;
+  const requested = runOf(c.path);
+  if (requested !== null && body && typeof body === "object" && Object.hasOwn(body, "id") && (body as { id: unknown }).id !== requested) {
+    throw new CliError("run_identity_mismatch", "The response did not match this run.", "failed", `Check run ${requested} in the console before continuing.`);
+  }
+}
+
 /** The kit's own route, GET /optimizations/{id}/kit: kit pull, deploy and update all reach a kit through it. */
 const kitRoute = (c: Pick<Call, "method" | "path">): boolean => c.method === "GET" && /^\/optimizations\/[^/?#]+\/kit$/.test(c.path);
 
@@ -250,23 +281,73 @@ const kitRoute = (c: Pick<Call, "method" | "path">): boolean => c.method === "GE
 const stopRoute = (path: string, method: string): boolean => method === "POST" && /^\/optimizations\/[^/?#]+\/stop$/.test(path);
 
 /**
- * The installer line for this machine, as its own shell takes it (Git Bash on Windows takes the sh one). An npm copy
- * updates under the name it was installed by: both names put the same `rightnow` command on the path, so the other
- * name's line would stop on that command's link (npm EEXIST). A global rightnow-cli holds the binary in its own
- * node_modules.
+ * Both npm names install the same command. Keep the outer rightnow-cli name when it owns the native package.
+ * A node_modules ancestor alone says nothing about a Python or standalone copy inside another project.
  */
-export function installCommand(platform: string = process.platform, env: Record<string, string | undefined> = process.env, execPath: string = process.execPath): string {
+function npmPackage(execPath: string): string | null {
   const parts = execPath.split(/[\\/]/);
-  if (parts.some((p, i) => p === NPM_PLAIN_PACKAGE && parts[i - 1] === "node_modules")) return `npm i -g ${NPM_PLAIN_PACKAGE}@latest`;
-  if (parts.includes("node_modules")) return `npm i -g ${NPM_PACKAGE}@latest`;
-  return platform === "win32" && !env.MSYSTEM ? "irm https://www.rightnowai.co/cli/install.ps1 | iex (in PowerShell)" : "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh";
+  const root = parts.lastIndexOf("node_modules");
+  if (root < 0 || !/^rightnow(?:\.exe)?$/i.test(parts.at(-1)!)) return null;
+  const pkg = parts.slice(root + 1, parts.at(-2) === "bin" ? -2 : -1).join("/");
+  if (pkg === NPM_PLAIN_PACKAGE) return NPM_PLAIN_PACKAGE;
+  const native = pkg.startsWith(NPM_PACKAGE + "-") && Object.hasOwn(TARGETS, pkg.slice(NPM_PACKAGE.length + 1));
+  if (pkg !== NPM_PACKAGE && !native) return null;
+  return parts.some((p, i) => p === NPM_PLAIN_PACKAGE && parts[i - 1] === "node_modules") ? NPM_PLAIN_PACKAGE : NPM_PACKAGE;
+}
+
+/** One unwrapped line for the person's shell. Git Bash on Windows takes the shell installer. */
+export function installExample(platform: string = process.platform, env: Record<string, string | undefined> = process.env, execPath: string = process.execPath): { line: string; shell?: string; npm?: true } {
+  const pkg = npmPackage(execPath);
+  if (pkg) return { line: `npm i -g ${pkg}@latest`, npm: true };
+  return platform === "win32" && !env.MSYSTEM
+    ? { line: "irm https://www.rightnowai.co/cli/install.ps1 | iex", shell: "PowerShell" }
+    : { line: "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh" };
+}
+
+/** A Python wheel carries the same executable as a standalone installation. Never infer its tool from a path. */
+export function upgradeGuide(platform: string = process.platform, env: Record<string, string | undefined> = process.env, execPath = process.execPath): string {
+  const { line, shell, npm } = installExample(platform, env, execPath);
+  if (npm) return [
+    "For a project or npx, use the original package in that context.",
+    "For a global npm install, run this.",
+    line,
+  ].join("\n");
+  return [
+    ...(pypiChannel(VERSION) ? [`For Python, upgrade ${PYPI_PACKAGE} with the same tool and environment.`] : []),
+    `For a standalone copy, run this${shell ? " in " + shell : ""}.`,
+    line,
+  ].join("\n");
+}
+
+/** Errors may wrap or reach a coding agent. Keep shell installers on the explicit human help screen. */
+export function upgradeAdvice(execPath = process.execPath): string {
+  // A project may hoist the native dependency. Its path cannot identify which name the person typed.
+  const tool = npmPackage(execPath) ? "the original npm package" : "its original tool and environment";
+  return `Update the CLI with ${tool}. For steps, see rightnow version --human on the same copy.`;
+}
+
+/** Keep the remedy without inviting a second write. A lost reply has its own recovery. */
+export function actionAdvice(e: CliError): string | undefined {
+  if (e.code === "refused" || e.code === "cli_outdated") return upgradeAdvice();
+  if (e.code !== "network") return;
+  switch (e.data?.cause) {
+    case "proxy":
+    case "redirect":
+      return "Ask your IT team to check the network and proxy. Leave proxy settings unchanged.";
+    case "tls":
+      return "Ask your IT team to check the certificate. Keep certificate checks on.";
+  }
 }
 
 /**
  * The step after a refusal or an answer this CLI does not name: a newer rightnow may name it, so update, then run the
- * same command again. Read when the hint is made, so it names this machine's own installer line.
+ * same command again. Keep the original installation method and point to a known run when available.
  */
-const UPDATE_THEN_AGAIN_OF = (): string => `This rightnow does not name the reason. Update rightnow (${installCommand()}), then run the same command again.`;
+const updateThenAgain = (id?: string | null): string =>
+  `This rightnow does not name the reason. ${upgradeAdvice()} Then run the same command again.${id ? ` The run's page says where it stands: ${runPage(id)}` : ""}`;
+
+/** The step after an answer that did not arrive whole, or a fault of the server's own: no message to RightNow mends it. */
+const againInAMinute = (): string => `Run the same command again in a minute. Still failing? ${upgradeAdvice()}`;
 
 /** The refusals a 409 or 422 may carry, each in the CLI's own words. Any other code reads as `refused`. */
 const REFUSALS = {
@@ -340,21 +421,23 @@ export const startUrlOf = (v: unknown): string | null => (typeof v === "string" 
 
 /** RightNow takes no order from a terminal for this account (410 on the order routes, invalid_scope on a sign-in that may ask). */
 export function requestClosed(): CliError {
-  return new CliError("request_closed", "RightNow does not take a run from a terminal for this account.", "refused",
-    `Nothing was asked. Stop and tell the person: they start the run in the console (${OPTIMIZATIONS_PAGE}/new), and you follow it with rightnow runs --json. Retrying will not help.`);
+  return new CliError("request_closed", ERRORS.request_closed.meaning, "refused", ERRORS.request_closed.next);
 }
 
 /** Why no run could take an order (engine_cannot_run's data.why), as the CLI's closed words. Any other word is dropped. */
 export const ASK_REFUSALS = ["engine_card", "private_model", "gated_model"] as const;
 
 /**
- * A gated or a private model on Hugging Face, said plainly: no run could take it, and it is not a fault to report. For
- * a person (personWords prints it first) and inside the agent's hint. Any other why keeps the code's own words.
+ * Only engine_card attributes this refusal to the GPU type or engine. Keep an unnamed cause
+ * neutral for both a person and an agent.
  */
 function modelNotRun(why: unknown): string | null {
+  if (why !== "engine_card" && why !== "gated_model" && why !== "private_model") {
+    return "The cause was not confirmed. Review the original settings before checking a change.";
+  }
   // No "yet": whether such models open is not decided, so no word hints at a date or a plan.
   if (why === "gated_model") return "The model is gated on Hugging Face, so no run can take it. Check a public model with rightnow check.";
-  if (why === "private_model") return "The model is private on Hugging Face, so no run can take it. Check a public model with rightnow check.";
+  if (why === "private_model") return "Model not found or private. Check the model ID and revision.";
   return null;
 }
 
@@ -366,33 +449,38 @@ export function notYetHint(word: string | null): string {
   return `Nothing was asked or charged. ${word !== null ? `Show the person the reason: ${notYetWords(word)}.` : "Show the person this answer."}`;
 }
 
-function refusalHint(code: keyof typeof REFUSALS, id: string | null, orderId?: string | null, why?: unknown): string {
-  const run = id ?? "<run id>";
+function unlinkedRun(code: "request_open_exists" | "insufficient_scope", id: string | null, check = false): CliError {
+  const message = code === "insufficient_scope" ? "This sign-in cannot order. A previous run may belong to another request."
+    : check ? "A run for this model is open." : REFUSALS.request_open_exists;
+  const hint = ERRORS.request_open_exists.next + " Do not submit again.";
+  const error = new CliError(code, message, code === "insufficient_scope" ? "auth" : "refused", hint,
+    id ? { data: { order_id: id } } : {});
+  const person = (id ? "Run " + id + ". " : "") + "Confirm the run ID in the original workspace. Do not submit again.";
+  return Object.assign(error, { person });
+}
+
+function refusalHint(code: Exclude<keyof typeof REFUSALS, "request_open_exists">, id: string | null, why?: unknown): string {
+  const run = id ?? "RUN_ID";
   switch (code) {
     case "trace_invalid":
-      return "Nothing was taken. Check it with rightnow trace check <file> --json.";
+      return "Nothing was taken. Check it with rightnow trace check TRACE_FILE --json.";
     case "run_started":
       return `Nothing was sent: the run already measures (rightnow run ${run} --json).`;
     case "quote_first":
-      return `Nothing was sent. Send the trace again once the run waits on its payment. Its state: rightnow run ${run} --json.`;
+      return id ? `${TRACE_REVIEW}\nrightnow run ${id} --json` : TRACE_REVIEW;
     case "trace_limit":
       // The person's own limit, and a trace is optional: nothing here is RightNow's to fix.
       return "Nothing was sent. Traces of ended runs count too. A trace is optional: the run measures without one.";
     case "verify_invalid":
-      return writeLast(`Nothing was recorded. Update the CLI (${installCommand()}), then send the kept numbers: rightnow kit verify <kit folder> --last --post --json.`, id);
+      return writeLast(`Nothing was recorded. ${upgradeAdvice()} Then review the kept numbers with rightnow kit verify KIT_DIR --model MODEL_DIR --last --json.`, id);
     case "kit_not_ready":
       // The wait for the run's end (next), never a loop of instant reads. A delivered kit not in place yet answers this
       // too, while the run is already done with its kit ready: the pull again, a few minutes later.
-      return writeLast(`Nothing was downloaded. Wait for the run's end: rightnow run ${run} --wait --until done --json. Then run the same kit pull again. If the run is already done with its kit ready, run the same kit pull again in a few minutes.`, id);
+      return writeLast(`Nothing was downloaded. Wait for the run's end: ${nextLine(runUntilDone(run), true)}. Then run the same kit pull again. If the run is already done with its kit ready, run the same kit pull again in a few minutes.`, id);
     case "no_kit":
-      return `Nothing was downloaded, and there is no kit to pull. Show the person data.state from rightnow run ${run} --json (no_gain or failed).`;
+      return `Nothing was downloaded, and there is no kit to pull. Show the person data.state from ${nextLine(nextStep(["run"], { name: "id", value: run }), true)} (no_gain or failed).`;
     case "kit_not_delivered":
-      return `Pull it first: rightnow kit pull ${run} --dir <folder> --json.`;
-    case "request_open_exists":
-      // The one line that follows a run to its end, as next and the check's open run name it.
-      return orderId
-        ? `Nothing was asked. Follow that run: rightnow run ${orderId} --wait --until done --json.`
-        : "Nothing was asked. Find that run with rightnow runs --json and follow it with rightnow run <id> --wait --until done --json.";
+      return `Check access and ask before downloading. To keep error reports local, use ${nextLine(nextStep(["kit", "pull"], { name: "id", value: run }, { dir: "KIT_HOME", "no-send": true }), true)}.`;
     case "request_not_open":
       return `Nothing changed. Show the person the run's state: rightnow run ${run} --json.`;
     case "run_not_running":
@@ -402,8 +490,7 @@ function refusalHint(code: keyof typeof REFUSALS, id: string | null, orderId?: s
     case "run_not_stoppable":
       return `Nothing was sent. Stop it on the run's page: ${id ? runPage(id) : OPTIMIZATIONS_PAGE}`;
     case "requests_open_limit":
-      // The workspace's own limit: its runs list says which to pay for or withdraw, on its run page. Nothing is RightNow's to do.
-      return "Nothing was asked. The workspace holds the most unpaid runs it can. Pay for one or withdraw one on its run page, then run it again. rightnow runs lists them.";
+      return ERRORS.requests_open_limit.next;
     case "not_offered":
       return `Nothing was asked. This account cannot start a run until it has what the console names first: ${OPTIMIZATIONS_PAGE}/new`;
     case "engine_cannot_run": {
@@ -417,22 +504,19 @@ function refusalHint(code: keyof typeof REFUSALS, id: string | null, orderId?: s
     case "preference_not_offered":
       return "Nothing was asked or charged. Run rightnow catalog --json, pick one of its data.preferences with the person, then run it again with --preference.";
     case "idempotency_key_reused":
-      return "Nothing was asked. The run may already be there: check rightnow runs --json before you run it again.";
+      return ERRORS.idempotency_key_reused.next;
   }
 }
 
-/**
- * idempotency_key_reused on a verify or a withdraw: RightNow holds a first request under this key with another body, so
- * it took nothing now, and the same send again gets the same answer. A verify's numbers make a new key only once they
- * are measured again. A withdraw names no line that ends a run: the run is read first, and the person withdraws it on
- * its page.
- */
+/** A conflict can also mean that the stored reply was unreadable. It cannot
+ * establish whether these exact measurements were recorded. */
 function keyReused(act: "verify" | "withdraw", id: string | null): CliError {
   if (act === "verify") {
-    return new CliError("idempotency_key_reused", "RightNow already holds other numbers sent with this key, so it did not record these.", "refused",
-      "Nothing was recorded. The same numbers sent again get the same answer. Measure again on a GPU that is not serving, then send the new numbers: rightnow kit verify <kit folder> --post --json.");
+    return new CliError("idempotency_key_reused", "RightNow could not confirm this report against the original request key.", "refused",
+      "Do not submit this report again or change the key. Check the original workspace and run.",
+      { data: { post_unconfirmed: true } });
   }
-  const run = id ?? "<run id>";
+  const run = id ?? "RUN_ID";
   const page = id ? runPage(id) : OPTIMIZATIONS_PAGE;
   return Object.assign(
     new CliError("idempotency_key_reused", "RightNow already holds a different request sent with this key, so it did not take this withdraw.", "refused",
@@ -478,7 +562,9 @@ export function closedData(d: unknown): Record<string, unknown> | undefined {
 export function kitPayHint(code: "kit_not_bought" | "payment_not_cleared", id: string | null, o: { opensUtc?: string | null; clearing?: boolean; again?: string; page?: string } = {}): string {
   const page = o.page ?? (id ? runPage(id) : "the run's page in the console");
   const when = o.opensUtc ? "then" : "once it has cleared";
+  if (code === "kit_not_bought" && (!id || !suppliedOrderPage(o.page, id))) return "Nothing was downloaded. Ask the owner to check kit access in the original workspace." + (id ? ` Check run status with ${nextLine(nextStep(["run"], { name: "id", value: id }), true)}` : "");
   if (code === "kit_not_bought") return `Nothing was downloaded. Buy the kit on ${page}, then run ${o.again === undefined ? "the same kit pull again" : `the same deploy again: ${o.again}`}.`;
+  if (o.clearing === undefined && !o.opensUtc) return `Nothing was downloaded. Check kit access on ${page}.`;
   if (o.clearing === false) return `Nothing was downloaded. Waiting alone will not open it. The payment's state is on ${page}.`;
   // The line to run again comes last, so a person copies it whole.
   return o.again === undefined
@@ -494,6 +580,9 @@ export function kitPayHint(code: "kit_not_bought" | "payment_not_cleared", id: s
  * when the code is not one of them. The error's closed data members are kept (closedData). `path` is the route called: a
  * run's id in it is the CLI's own (checked before the call), so a hint may name it.
  */
+/** The access a Hugging Face connection grants (data.scope of hf_scope_missing), in a person's words. */
+const HF_SCOPES = { "read-repos": "access to its private repositories", "gated-repos": "access to the gated repositories it was granted" } as const;
+
 export function toError(status: number, body: unknown, path = "", method = "GET"): CliError {
   const e = (body as { error?: unknown })?.error;
   const raw = typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
@@ -501,14 +590,25 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   const kept = closedData((e as { data?: unknown } | undefined)?.data);
   const withData = kept ? { data: kept } : {};
   if (status === 401) return new CliError(raw === "token_expired" ? "token_expired" : "signed_out", "You are not signed in, or the sign-in ended.", "auth", SIGN_IN_HINT, { human: signIn() });
-  // The run's page a 402 names (data.pay_url): the page of the run's own workspace, so a run of another workspace than the
-  // person's default opens. Taken only once orderPage reads it as RightNow's own console page for this very run; anything
-  // else, and a 402 that names none, is the CLI's own address for the run.
-  const page = id ? orderPage((e as { data?: { pay_url?: unknown } } | undefined)?.data?.pay_url, id) : undefined;
+  // Show a purchase link only when the refusal actually supplies this run's console page.
+  const page = id ? suppliedOrderPage((e as { data?: { pay_url?: unknown } } | undefined)?.data?.pay_url, id) : undefined;
+  // An admin or an owner with a separate payer can read a run without being able to buy its kit.
+  const ownersOnly = (e as { data?: { owner_only?: unknown } } | undefined)?.data?.owner_only;
+  if (status === 402 && (ownersOnly === true || ownersOnly === "true")) {
+    const code = raw === "kit_not_bought" ? raw : "payment_not_cleared";
+    const person = "Ask whoever pays for this workspace to check kit access.";
+    return Object.assign(new CliError(code, "The kit is not open yet.", "payment",
+      "Nothing was downloaded. " + person, { data: { owner_only: true } }), { person });
+  }
   // A run paid with its own hold (2.6.2): its kit is bought on the run's page, a second payment, before the pull opens.
   if (status === 402 && raw === "kit_not_bought") {
-    return new CliError("kit_not_bought", "The kit is not bought yet. It is bought on the run's page.", "payment", kitPayHint("kit_not_bought", id, page ? { page } : {}),
-      id ? { human: pay(id, page), next: [runUntilDone(id)] } : {});
+    if (!id || !page) {
+      return new CliError("kit_not_bought", "The kit is not open yet.", "payment",
+        kitPayHint("kit_not_bought", id),
+        id ? { next: [runUntilDone(id)] } : {});
+    }
+    return new CliError("kit_not_bought", "The kit is not bought yet. It is bought on the run's page.", "payment", kitPayHint("kit_not_bought", id, { page }),
+      { human: pay(id, page), next: [runUntilDone(id)] });
   }
   if (status === 402) {
     // When the kit opens, if the API says it: a UTC time in one fixed form, never a sentence (anything else is dropped).
@@ -518,26 +618,31 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     const lock = typeof lockRaw === "string" && (KIT_LOCKS as readonly string[]).includes(lockRaw) ? (lockRaw as (typeof KIT_LOCKS)[number]) : null;
     // A kit that is clearing opens by itself. Any other known lock: the kit is paid and shut until the payment is sorted
     // out on the run's page, and waiting alone will not open it.
-    const clearing = lock === null || lock === "clearing";
-    const message = !clearing
+    const unknown = lock === null && opensUtc === null;
+    const shut = lock !== null && lock !== "clearing";
+    const clearing = unknown ? undefined : !shut;
+    const message = shut
       ? "The kit is paid and shut until the owner sorts out its payment on the run's page."
       : opensUtc
         ? `The kit opens on ${opensUtc.slice(0, 10)} ${opensUtc.slice(11, 16)} UTC.`
-        : "The kit opens once its payment has fully cleared.";
+        : unknown ? "Kit access could not be confirmed." : "The kit opens once its payment has fully cleared.";
     const lockData = lock === null ? {} : { kit_lock: lock };
     // The person's block only when the step is theirs. A kit shut on a lock is paid: its block asks the owner to sort out
     // its payment on the run's page, never to pay again. An answer that names neither a lock nor a date (an older server)
-    // keeps the pay block. A payment that is clearing has nothing for the person to do: the one wait line alone.
-    const shut = lock !== null && lock !== "clearing";
-    const owners = id === null ? null : shut ? pay(id, page, false, "sort") : lock === null && opensUtc === null ? pay(id, page) : null;
+    // keeps the run page and wait without inferring an unpaid kit. Confirmed clearing needs only the wait.
+    const owners = id === null ? null : shut ? pay(id, page, false, "sort") : unknown ? pay(id, page, false, "check_kit") : null;
     return new CliError("payment_not_cleared", message, "payment", kitPayHint("payment_not_cleared", id, { opensUtc, clearing, ...(page ? { page } : {}) }),
       { ...(kept || opensUtc || lock ? { data: { ...kept, ...(opensUtc ? { opens_utc: opensUtc } : {}), ...lockData } } : {}), ...(id ? { ...(owners !== null ? { human: owners } : {}), next: [runUntilDone(id)] } : {}) });
   }
   // A version RightNow no longer answers reads so on every route, the order routes and withdraw included: the fix is an
   // update, never the console.
-  if (raw === "cli_outdated") return new CliError("cli_outdated", "RightNow no longer answers this version of the CLI.", "refused", `Update the CLI: ${installCommand()}, then run this command again.`);
+  if (raw === "cli_outdated") return new CliError("cli_outdated", "RightNow no longer answers this version of the CLI.", "refused", `${upgradeAdvice()} Then run this command again.`);
   // An account on hold, under any 4xx it comes with (403 today): never forbidden's advice to sign in again.
   if (status >= 400 && status < 500 && raw === "account_held") return accountHeld();
+  // What only an owner may do, asked by an admin's sign-in: another sign-in of the same person is refused the same way.
+  if (status === 403 && raw === "owner_only") {
+    return new CliError("owner_only", "Only an owner can do this.", "refused", "Nothing was changed. Tell the person to ask an owner of this workspace. Signing in again will not help.");
+  }
   // Stopping a run or withdrawing an order needs that scope too, and the sign-in that asked for the order holds it for
   // that one ask only (S3): the run's page does it at once, or a new sign-in that may order.
   const ends = method === "POST" ? /^\/optimizations\/[^/]+\/(stop|withdraw)$/.exec(path)?.[1] : undefined;
@@ -545,31 +650,34 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     const stop = ends === "stop";
     const page = id ? runPage(id) : OPTIMIZATIONS_PAGE;
     return new CliError("insufficient_scope", stop ? "Stopping a run needs a sign-in authorized for it." : "Withdrawing a run needs a sign-in authorized for it.", "auth",
-      `Nothing changed. ${stop ? "Stop" : "Withdraw"} it on the run's page: ${page}. Or ask the person, then run \`rightnow login --request --json\` and show them its human block: the workspace owner authorizes it once. Then run the same command again.`,
+      `Nothing changed. Only the owner should decide whether to ${stop ? "stop" : "withdraw"} the run. Open ${page} to review it. Never retry this action automatically.`,
       { next: [nextStep(["login"], null, { request: true })] });
   }
   // Asking for a run needs a sign-in the owner authorized for it: never `login --new`, which asks for the plain scope again.
   if (status >= 400 && status < 500 && raw === "insufficient_scope") {
-    // The order ask's refusal names the order this sign-in already stored (data.order_id) when RightNow sends it: a
-    // checked id only, else nothing. The order command reads that order and hands it on; no other order is ever taken.
+    // A prior run of this sign-in may belong to another request. Show it for review, never follow it.
     const ownRaw = path === "/optimizations" && method === "POST" ? (e as { data?: { order_id?: unknown } } | undefined)?.data?.order_id : undefined;
     const own = typeof ownRaw === "string" && ID.test(ownRaw) ? ownRaw : null;
+    if (own !== null) return unlinkedRun("insufficient_scope", own);
+    const permission = "Only with approval, use `rightnow login --request --json` and have the owner authorize it. Confirm the workspace with `rightnow whoami --json`. ";
     return new CliError("insufficient_scope", path === "/catalog" ? "Reading the catalog needs a sign-in that may order." : "This sign-in may not ask RightNow for an optimization.", "auth",
-      "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner authorizes a sign-in that may ask. Then run the same command again.",
-      { next: [nextStep(["login"], null, { request: true })], ...(own !== null ? { data: { order_id: own } } : {}) });
+      permission + (path === "/catalog" ? "Then read the catalog again." : "Review a fresh `rightnow check` before preparing a new run. Never replay the old submission."),
+      { next: [nextStep(["login"], null, { request: true })] });
+  }
+  if (status === 409 && raw === "revision_conflict" && method === "POST" && (path === "/check" || path === "/optimizations")) {
+    return new CliError("revision_conflict", ERRORS.revision_conflict.meaning, "refused", ERRORS.revision_conflict.say);
   }
   // The order ask while RightNow's Start is open (2.6.17): nothing is stored, and the run starts on the workspace's one
   // screen, the Start page, whose address RightNow names (data.start_url, a Start address only). The order command hands
   // the person that page (remote.ts startHandoff); this refusal stands only where it cannot.
   if (status === 409 && raw === "start_open" && path === "/optimizations" && method === "POST") {
     const url = startUrlOf((e as { data?: { start_url?: unknown } } | undefined)?.data?.start_url);
-    return new CliError("start_open", "RightNow starts this run on the Start page in the console.", "refused",
-      `Nothing was asked. The person starts the run on the Start page: ${url ?? `${OPTIMIZATIONS_PAGE}/new`}. Then follow it with rightnow runs --json.`,
+    return new CliError("start_open", ERRORS.start_open.meaning, "refused", ERRORS.start_open.next,
       url !== null ? { data: { start_url: url } } : {});
   }
   // A verify's or a withdraw's key that RightNow already holds for another body (422, 2.6.16): the same send again meets
   // the same answer, so neither names it. The order ask keeps its own words (REFUSALS).
-  const keyed = method === "POST" ? /^\/optimizations\/[^/]+\/(verify|withdraw)$/.exec(path)?.[1] : undefined;
+  const keyed = runWrite(method, path);
   if (status >= 400 && status < 500 && raw === "idempotency_key_reused" && keyed !== undefined) return keyReused(keyed === "verify" ? "verify" : "withdraw", id);
   if (status >= 400 && status < 500 && Object.hasOwn(REFUSALS, raw)) {
     const code = raw as keyof typeof REFUSALS;
@@ -581,20 +689,43 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     // request_open_exists carries the open order's id when the API knows it: a checked id only, else nothing.
     const orderIdRaw = code === "request_open_exists" ? (e as { data?: { order_id?: unknown } } | undefined)?.data?.order_id : undefined;
     const orderId = typeof orderIdRaw === "string" && ID.test(orderIdRaw) ? orderIdRaw : null;
+    if (code === "request_open_exists") return unlinkedRun(code, orderId, path === "/check");
     const data = typeof why === "string" && (ASK_REFUSALS as readonly string[]).includes(why)
       ? { data: { ...kept, why } }
-      : orderId !== null
-        ? { data: { ...kept, order_id: orderId } }
-        : notYet !== null
-          ? { data: { ...kept, not_yet: notYet } }
-          : withData;
+      : notYet !== null
+        ? { data: { ...kept, not_yet: notYet } }
+        : withData;
     // A kit not ready yet: the wait for the run's end comes next, then the same pull (its hint), never instant reads.
     const wait = code === "kit_not_ready" && id ? { next: [runUntilDone(id)] } : {};
-    const refused = new CliError(code, REFUSALS[code], "refused", refusalHint(code, id, orderId, code === "not_yet" ? notYet ?? undefined : why), { ...data, ...wait });
+    const refused = new CliError(code, REFUSALS[code], "refused", refusalHint(code, id, code === "not_yet" ? notYet ?? undefined : why), { ...data, ...wait });
     const model = code === "engine_cannot_run" ? modelNotRun(why) : null;
     // A person reads the reason in the CLI's own words, when RightNow named a word the CLI knows.
-    const person = model ?? (notYet !== null ? `Why: ${notYetWords(notYet)}.` : null);
+    const person = code === "engine_cannot_run" && why === "engine_card"
+      ? "RightNow cannot run this GPU type or engine. Check GPU types with rightnow catalog."
+      : model ?? (notYet !== null ? `Why: ${notYetWords(notYet)}.` : null);
     return person ? Object.assign(refused, { person }) : refused;
+  }
+  // A private or gated model needs the account's Hugging Face connection (both order endpoints, 422): the owner connects
+  // it in the console, where the provider's own page asks for consent. No token ever passes through the CLI.
+  // hf_scope_missing names the access the connection lacks in data.scope, one of two closed words; any other is dropped.
+  if (method === "POST" && (path === "/check" || path === "/optimizations") && status === 422
+    && (raw === "hf_not_connected" || raw === "hf_scope_missing")) {
+    const scopeRaw = raw === "hf_scope_missing" ? (e as { data?: { scope?: unknown } } | undefined)?.data?.scope : undefined;
+    const scope = typeof scopeRaw === "string" && Object.hasOwn(HF_SCOPES, scopeRaw) ? scopeRaw as keyof typeof HF_SCOPES : null;
+    const refused = raw === "hf_not_connected"
+      ? new CliError("hf_not_connected", "This model needs the account's Hugging Face connection. Nothing was asked or charged.", "refused",
+        "An owner of the account connects Hugging Face for themselves in the console (a connection serves only the owner who made it), then check again. Never ask the person for a Hugging Face token.")
+      : new CliError("hf_scope_missing", "The account's Hugging Face connection does not allow this model. Nothing was asked or charged.", "refused",
+        "The account's owner connects Hugging Face again in the console, allows the access in error.data.scope and ticks the model's organization, then check again. Never ask the person for a Hugging Face token.",
+        scope ? { data: { scope } } : {});
+    return Object.assign(refused, { person: raw === "hf_not_connected"
+      ? "Connect Hugging Face in the console to use a private model (an owner connects it for themselves), then check again."
+      : `Connect Hugging Face again in the console, allow ${scope ? HF_SCOPES[scope] : "the access this model needs"} and tick this model's organization (an owner connects it for themselves), then check again.` });
+  }
+  // Both order endpoints use 422 for an unreadable revision. They do not identify the cause.
+  if (method === "POST" && (path === "/check" || path === "/optimizations") && status === 422 && raw === "model_unreadable") {
+    return new CliError("model_unreadable", "Hugging Face could not return the requested model revision.", "refused",
+      "Review the model ID and full commit with the person. Do not submit again or change the revision automatically.");
   }
   // The order routes: a 400 is an order RightNow does not take, and a 410 this account's order gate (not Optimizations as a whole).
   const ordering = (path === "/optimizations" && method === "POST") || path === "/catalog" || (path === "/check" && method === "POST");
@@ -605,8 +736,8 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       "Nothing was asked. Show the person this answer. The same ask gets the same answer.");
   }
   if (ordering && status === 400) {
-    return new CliError("order_invalid", "RightNow refused the ask: the model, the GPU type, the count, the preference or the engine is not one it takes.", "refused",
-      "Nothing was asked. Check the model (org/name on Hugging Face), the GPU type and the count with the person, then run it again.");
+    return new CliError("order_invalid", "RightNow could not accept the request. The response did not identify which setting to change.", "refused",
+      "Review the model ID, GPU type, count and runtime with the person. Ask before checking a change.");
   }
   if (ordering && status === 410) return requestClosed();
   if (method === "POST" && /^\/optimizations\/[^/]+\/withdraw$/.test(path) && status === 410) return requestClosed();
@@ -620,8 +751,8 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       `Nothing was sent. Stop it on the run's page: ${id ? runPage(id) : OPTIMIZATIONS_PAGE}`);
   }
   if (status === 403) return new CliError("forbidden", "This sign-in cannot do that.", "auth", "Run `rightnow whoami --json`. If the workspace is wrong or the scope is not optimizations, run `rightnow login --new --json`.");
-  if (status === 404) return new CliError("not_found", "Not found, or not in your workspace.", "not_found", id ? "Check the run id: `rightnow runs --json` lists yours (data.items[].id)." : writeLast(`Run the same command again. If it repeats, update rightnow (${installCommand()}).`));
-  if (status === 409 || status === 422) return new CliError("refused", "RightNow refused it.", "refused", writeLast(UPDATE_THEN_AGAIN_OF(), id), withData);
+  if (status === 404) return new CliError("not_found", "Not found, or not in your workspace.", "not_found", id ? "Check the run id: `rightnow runs --json` lists yours (data.items[].id)." : againInAMinute());
+  if (status === 409 || status === 422) return new CliError("refused", "RightNow refused it.", "refused", updateThenAgain(id), withData);
   if (status === 410) {
     return new CliError("not_open", "RightNow has not opened Optimizations yet, so its API answers no command.", "refused", "Nothing was sent. RightNow Optimizations are not open yet: the same command works once they open. Retrying or reinstalling will not help before then.");
   }
@@ -630,8 +761,8 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   if (status === 429) return new CliError("rate_limited", "Too many requests. RightNow asked this machine to wait.", "network", "Nothing was done. Wait a minute, then run the same command again.", withData);
   // Any other 4xx that names a code is a refusal this CLI does not name, and the same call gets the same answer again. A
   // 408 (the server's own time ran out) and a 4xx with no code the CLI can read stay a server answer.
-  if (status >= 400 && status < 500 && status !== 408 && raw !== "") return new CliError("refused", "RightNow refused it.", "refused", writeLast(UPDATE_THEN_AGAIN_OF(), id), withData);
-  return new CliError("server", `RightNow answered ${status}.`, "network", writeLast(`Run the same command again in a minute. If it repeats, update rightnow (${installCommand()}).`));
+  if (status >= 400 && status < 500 && status !== 408 && raw !== "") return new CliError("refused", "RightNow refused it.", "refused", updateThenAgain(id), withData);
+  return new CliError("server", `RightNow answered ${status}.`, "network", againInAMinute());
 }
 
 
@@ -648,6 +779,10 @@ export function unreadable4xx(e: unknown): boolean {
   const m = /^RightNow answered (4\d\d)\.$/.exec(e.message);
   return m !== null && m[1] !== "408";
 }
+
+/** A kit's link is counted over a day, and nothing sleeps on that wait: the whole of it is said. */
+const KIT_LINK = /^\/optimizations\/[^/]+\/kit$/;
+const DAY_S = 86_400;
 
 /** The most a command waits on Retry-After by itself, over all its tries. Past it, the wait is the agent's to make. */
 const MAX_WAIT_S = 15;
@@ -683,20 +818,20 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * The wait Retry-After asks for, in whole seconds and at most an hour: a number of seconds, or an HTTP date (RFC 9110
- * allows both). Anything else, a wait of 0 and a date already past name no wait.
+ * The wait Retry-After asks for, in whole seconds and at most `most` (an hour: a watch sleeps on it): a number of
+ * seconds, or an HTTP date (RFC 9110 allows both). Anything else, a wait of 0 and a date already past name no wait.
  */
-export function retryAfterS(raw: string | null): number | null {
+export function retryAfterS(raw: string | null, most = 3600): number | null {
   if (raw === null) return null;
   const v = raw.trim();
   if (/^[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$/.test(v)) {
     const at = Date.parse(v);
     if (Number.isNaN(at)) return null;
     const s = Math.ceil((at - Date.now()) / 1000);
-    return s > 0 ? Math.min(3600, s) : null;
+    return s > 0 ? Math.min(most, s) : null;
   }
   const n = Number(v);
-  return v !== "" && Number.isFinite(n) && n > 0 ? Math.min(3600, Math.ceil(n)) : null;
+  return v !== "" && Number.isFinite(n) && n > 0 ? Math.min(most, Math.ceil(n)) : null;
 }
 
 /**
@@ -783,7 +918,7 @@ async function bodyWhileComing(res: Response, large: { idleMs: number; maxBytes:
         size += part.length;
         if (size > large.maxBytes) {
           limit.abort();
-          throw new CliError("server", "RightNow's answer is larger than this CLI reads.", "network", writeLast("Run the same command again in a minute."));
+          throw new CliError("server", "RightNow's answer is larger than this CLI reads.", "network", againInAMinute());
         }
         parts.push(part);
       }
@@ -821,7 +956,7 @@ const busy = () => new CliError("server", "RightNow is busy.", "network", "Nothi
  */
 function askedToWait(status: 429 | 503, s: number, data?: Record<string, unknown>): CliError {
   const words = status === 429 ? "Too many requests. RightNow asked this machine to wait." : "RightNow is busy and asked this machine to wait.";
-  return new CliError(status === 429 ? "rate_limited" : "server", words, "network", `Nothing was done. Wait ${s} s, then run the same command again.`, { data: { ...data, retry_after_s: s } });
+  return new CliError(status === 429 ? "rate_limited" : "server", words, "network", `Nothing was done. Wait ${s > 7200 ? `about ${Math.ceil(s / 3600)} hours` : s > 120 ? `about ${Math.ceil(s / 60)} minutes` : `${s} s`}, then run the same command again.`, { data: { ...data, retry_after_s: s } });
 }
 
 /** A body read as JSON, or null when it is not JSON or did not arrive. */
@@ -924,6 +1059,7 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   if (end !== undefined && c.method === "GET") c = { ...c, timeoutMs: Math.min(c.timeoutMs ?? 30_000, Math.max(MIN_TRY_MS, end - Date.now())) };
   const room = (pauseMs: number): boolean => end === undefined || c.signal !== undefined || end - Date.now() - pauseMs >= MIN_TRY_MS;
   const mark = (e: CliError, reach: Reach): CliError => (REACH.set(e, { reach, path: c.path }), e);
+  const change = runWrite(c.method, c.path);
   const headers: Record<string, string> = { "User-Agent": USER_AGENT, Accept: "application/json" };
   if (c.token) headers.Authorization = `Bearer ${c.token}`;
   // Only our own key shape goes out: anything else is dropped, so no value a caller built up reaches the header.
@@ -964,7 +1100,10 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     if (c.signal?.aborted) throw unreachable();
     const tries = cause === "tls" || cause === "redirect" ? 0 : cause === "timeout" ? 1 : 2;
     if (c.method === "GET" && c.retry !== false && attempt < tries && room(1500 * 2 ** attempt)) return again();
-    if (c.method !== "GET" && (begun || cause === "timeout" || cause === "reset")) throw mark(lostAnswer(c, begun ? "answer_lost" : cause, waited()), "maybe");
+    if (c.method !== "GET" && (begun || cause === "timeout" || cause === "reset")) {
+      const why = begun ? "answer_lost" : cause;
+      throw mark(change ? uncertainChange(c.path, null, why) : lostAnswer(c, why, waited()), "maybe");
+    }
     throw last ?? unreachable(cause, waited());
   };
   let res: Response;
@@ -981,8 +1120,37 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     return notReached(causeOf(e, timeout), false);
   }
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.
-  const asked = retryAfterS(res.headers.get("Retry-After"));
+  const asked = retryAfterS(res.headers.get("Retry-After"), KIT_LINK.test(c.path) ? DAY_S : undefined);
   const s = asked ?? 2 ** attempt;
+  // Respect the complete server pause. A suspended laptop can wake well after
+  // that pause, so check the caller's window again before reusing the key.
+  const retrySignal = c.retryWindow?.signal ?? c.signal;
+  if (res.status === 429 || res.status === 503) c.retryWindow?.response?.(res.status);
+  const fits = (ms: number) => !c.retryWindow?.signal?.aborted && (c.retryWindow?.left?.() ?? Infinity) > ms;
+  const canWait = c.retry !== false && attempt < 3 && slept + s <= MAX_WAIT_S && !c.signal?.aborted && room(1500 * s) && fits(1500 * s);
+  if (res.status === 503 && (change || (c.method === "POST" && c.path === "/optimizations"))) {
+    // The site's own 503 can arrive after a write was accepted. A later refusal or
+    // cancellation cannot say what happened to that first attempt. Keep its identity.
+    await res.body?.cancel().catch(() => {});
+    let wait = asked;
+    if (canWait && headers["Idempotency-Key"]) {
+      try {
+        await pause(spreadMs(s, asked !== null), retrySignal);
+        if (fits(0)) return await call<T>(base, c, attempt + 1, slept + s, started);
+      } catch (e) {
+        // This explicit answer means the service takes no terminal orders. The
+        // original Start handler still validates the page and checks the request.
+        if (!change && e instanceof CliError && e.code === "start_open" && answeredNo(e, c.path)) throw e;
+        if (mayHaveReached(e, c.path) && (!change || (e instanceof CliError && e.code === "answer_lost"))) throw e;
+        if (e instanceof CliError && typeof e.data?.retry_after_s === "number") wait = e.data.retry_after_s;
+        else if (!c.signal?.aborted) wait = null;
+      }
+    }
+    if (change) throw mark(uncertainChange(c.path, wait), "maybe");
+    throw mark(new CliError("server", "RightNow could not confirm whether the run was recorded.", "network",
+      "Confirm the original workspace and run ID. Do not submit again.",
+      wait === null ? {} : { data: { retry_after_s: wait } }), "maybe");
+  }
   // retry:false skips the whole block: even a 429/503 comes back at once (the caller falls back or fails on it).
   if (c.retry !== false && (c.method === "POST" ? RETRYABLE_POST : RETRYABLE).has(res.status)) {
     // A POST with no key is sent again on a 503 only when RightNow wrote it: a proxy's own 503 may come after it passed
@@ -990,10 +1158,10 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     if (c.method === "POST" && res.status === 503 && c.idempotencyKey === undefined && !rightNowsError(await jsonOf(res))) {
       throw mark(new CliError("server", "Something on the way answered in RightNow's place, so the request may have reached RightNow.", "network", afterMaybe(c)), "maybe");
     }
-    if (attempt < 3 && slept + s <= MAX_WAIT_S && !c.signal?.aborted && room(1500 * s)) {
+    if (canWait) {
       await res.body?.cancel().catch(() => {});
-      await pause(spreadMs(s, asked !== null), c.signal);
-      return call(base, c, attempt + 1, slept + s, started);
+      await pause(spreadMs(s, asked !== null), retrySignal);
+      if (fits(0)) return call(base, c, attempt + 1, slept + s, started);
     }
     if (res.status === 429 || res.status === 503) {
       // A keyed POST was sent again on any 503. The last one, when RightNow did not write it, came from something on the
@@ -1003,6 +1171,12 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
         throw mark(new CliError("server", "Something on the way answered in RightNow's place, so the request may have reached RightNow.", "network", afterMaybe(c)), "maybe");
       }
       await res.body?.cancel().catch(() => {});
+      // A rate limit refused this attempt. Cancellation stops the pause too.
+      // An earlier ambiguous 503 still wins in the outer handler above.
+      if (res.status === 429 && c.retryWindow?.signal?.aborted) {
+        throw mark(new CliError("call_cancelled", "Stopped waiting before another attempt.", "stopped",
+          ERRORS.call_cancelled.next, { retry: false }), "answered");
+      }
       // A 429 or 503 that named no wait hands on none: the backoff's own seconds were never RightNow's to ask.
       if (asked === null) throw mark(res.status === 503 ? busy() : toError(429, null), "answered");
       throw mark(askedToWait(res.status, asked), "answered");
@@ -1036,10 +1210,17 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     // JSON at all ends below at once, as before.
     if (c.method === "GET" && json && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
       if (c.retry !== false && attempt < 2 && !c.signal?.aborted && room(1500 * 2 ** attempt)) return again();
-      throw new CliError("server", "RightNow's answer was not complete.", "network", writeLast("Run the same command again in a minute."));
+      throw new CliError("server", "RightNow's answer was not complete.", "network", againInAMinute());
+    }
+    // A 2xx alone is not a verification receipt. Leave future verdict words to the
+    // report reader, but never store a missing verdict as a confirmed upload.
+    if (change === "verify") {
+      const verdict = (parsed as { verdict?: unknown } | null)?.verdict;
+      if (typeof verdict !== "string" || !verdict.trim()) throw mark(uncertainChange(c.path, asked), "maybe");
     }
     // A change answered with a success that is not JSON may have been done: its caller says so.
-    if (!json) throw mark(new CliError("server", "RightNow's answer was not JSON.", "network", writeLast("Run the same command again in a minute.")), c.method === "GET" ? "answered" : "maybe");
+    if (!json) throw mark(new CliError("server", "RightNow's answer was not JSON.", "network", againInAMinute()), c.method === "GET" ? "answered" : "maybe");
+    checkRunIdentity(c, parsed);
     return { status: res.status, body: parsed as T, headers: res.headers };
   }
   // A proxy's or a firewall's refusal is never read as RightNow's (a refused sign-in, a scope, a refusal), whether the
@@ -1048,7 +1229,8 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   if (way) throw way;
   if (c.pass?.includes(res.status)) return { status: res.status, body: parsed as T, headers: res.headers };
   const e = toError(res.status, parsed, c.path, c.method);
-  // RightNow read it: a 4xx is its refusal, and a 503 it wrote did nothing. Any other 5xx of a change may have done it.
+  if (change && res.status >= 500) throw mark(uncertainChange(c.path, asked), "maybe");
+  // Run writes above keep their uncertainty. The remaining routes keep their own refusal rules.
   const reach: Reach = c.method !== "GET" && res.status >= 500 && !(res.status === 503 && rightNowsError(parsed)) ? "maybe" : "answered";
   // A kit's route that refuses this sign-in while GET /me still answers it: the sign-in works, and only the kits are
   // closed to it. A sign-out the same /me shows (its own 401) stays signed_out, and a refresh still runs on token_expired.

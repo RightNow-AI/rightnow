@@ -69,15 +69,15 @@ describe("a printed line is written for the shell that reads it", () => {
     expect(line("it\u2019s $x")).toBe("'it\u2019\u2019s $x'");
     // A folder under ~ stays bare: PowerShell and cmd hand it on as typed and rightnow reads ~ itself.
     expect(line("--dir", "~/rightnow/run_1")).toBe("--dir ~/rightnow/run_1");
-    // A word to fill in stays as it is.
-    expect(line("--model", "<model folder>")).toBe("--model <model folder>");
+    // A literal value is data, even if it looks like a template.
+    expect(line("--model", "<model folder>")).toBe('--model "<model folder>"');
   });
 
   test("Linux and macOS lines do not change", () => {
     expect(commandLine(["/home/u/.local/bin/rightnow", "kit", "pull", "run_1", "--dir", "/srv/my kits", "it's"], "posix")).toBe(
       "/home/u/.local/bin/rightnow kit pull run_1 --dir '/srv/my kits' 'it'\\''s'",
     );
-    expect(commandLine(["rightnow", "--dir", "~/rightnow/run_1", "<model folder>"], "posix")).toBe("rightnow --dir '~/rightnow/run_1' <model folder>");
+    expect(commandLine(["rightnow", "--dir", "~/rightnow/run_1", "<model folder>"], "posix")).toBe("rightnow --dir '~/rightnow/run_1' '<model folder>'");
   });
 
   test("a human block's wait_command, and its Then run line, are written for this machine's shell", () => {

@@ -1,18 +1,21 @@
+import { withBackground } from "./deploy-background.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { CliError } from "../src/core/errors.ts";
-import { emitError, errorBody, resultBody, shellQuote, type Io, type Result } from "../src/core/output.ts";
+import { emitError, errorBody, resultBody, type Io, type Result } from "../src/core/output.ts";
+import { pathWord } from "./path-word.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
-import { modelPrint, openKit, readVerifyModel, VERIFY_MODEL, writeVerifyModel } from "../src/kit/local.ts";
+import { modelPrint, openKit, readVerifyModel, VERIFY_MODEL, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyCommand, verifyKit } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 import { modelFilesShort, modelList, modelListPaths } from "../src/kit/weights.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { withPlan } from "./verify-sample.ts";
 
 /**
  * The model's folder beside the kit's own list of the pinned revision's files (kit/weights.ts), before any engine starts:
@@ -61,9 +64,10 @@ const asObject = (files: Record<string, number>) => ({ files: Object.fromEntries
 
 /** A pulled kit whose verify/weights.json holds `list` (undefined: the kit carries none). */
 async function pulled(run: string, list: unknown, model: unknown = { repo: "Qwen/Qwen3-4B", revision: REVISION }): Promise<string> {
-  const uk = ukManifest(null, { more: { fit: { model, gpu: "sm_100", engine: "0.11.0" } } });
+  const { uk, plan } = withPlan(ukManifest(null, { more: { fit: { model, gpu: "sm_100", engine: "0.11.0" } } }));
   const files: KitFile[] = [
     { path: "manifest.json", data: uk },
+    plan,
     { path: "serve.sh", data: Buffer.from("#!/bin/sh\necho serve\n"), executable: true },
     { path: "serve-stock.sh", data: Buffer.from("#!/bin/sh\necho stock\n") },
     { path: "verify/verify.py", data: Buffer.from('open("STARTED", "w").close()\n') },
@@ -247,7 +251,8 @@ describe("kit check, kit verify and deploy stop before anything starts", () => {
   const none = async (): Promise<Result> => {
     throw new CliError("verify_not_run", "None is kept.", "not_found");
   };
-  const kept = (verdict: string) => async (): Promise<Result> => ({ command: "kit verify", data: { program: { verdict }, posted: true, verdict }, text: "" });
+  const kept = (verdict: string, selection?: { run_id: string; kit_dir: string; model_folder: string }) =>
+    async (): Promise<Result> => ({ command: "kit verify", data: { ...selection, program: { verdict }, posted: true, verdict }, text: "" });
 
   test("deploy: stops before the warm and the verify, and a whole folder goes on", async () => {
     const d = await pulled("run_wgt006", asList(FILES));
@@ -257,7 +262,7 @@ describe("kit check, kit verify and deploy stop before anything starts", () => {
     expect(e.hint).toContain(DOWNLOAD);
     expect(e.data).toMatchObject({ run: "run_wgt006", missing: ["README.md"], download_line: DOWNLOAD });
     expect(calls).toEqual([]);
-    const r = await deploy({ id: "run_wgt006", dir: d, model: folder("whole"), io }, steps(none, calls), LINUX);
+    const r = await deploy({ id: "run_wgt006", dir: d, model: folder("whole"), io }, withBackground(steps(none, calls)), LINUX);
     expect((r.data as { state: string }).state).toBe("verifying");
     expect(calls).toEqual(["verifyStart"]);
   });
@@ -267,8 +272,15 @@ describe("kit check, kit verify and deploy stop before anything starts", () => {
     const model = folder("noreadme3", without("README.md"));
     const e = await refused(deploy({ id: "run_wgt007", dir: d, model, io }, steps(kept("not_comparable"), []), LINUX));
     expect(e.code).toBe("model_files_missing");
-    expect(e.hint).toEndWith(`then verify again with rightnow kit verify ${shellQuote(d)} --model <model folder> --post --detach --json and run this deploy again.`);
-    expect(((await deploy({ id: "run_wgt007", dir: d, model, io }, steps(kept("verified"), []), LINUX)).data as { state: string }).state).toBe("ready");
+    expect(e.hint).toEndWith(`then verify again with rightnow kit verify ${pathWord(d)} --model MODEL_DIR --post --detach --json and run this deploy again.`);
+    const options = { id: "run_wgt007", dir: d, model, io };
+    const missing = await deploy(options, steps(kept("verified"), []), LINUX);
+    expect(missing.data).toMatchObject({ state: "not_verified", why: "selection_changed" });
+    expect(missing.exit).toBe("refused");
+    const kit = await openKit(d, keys);
+    const matched = { run_id: kit.manifest.run_id, kit_dir: kit.dir, model_folder: realpathSync(model) };
+    const ready = await deploy(options, steps(kept("verified", matched), []), LINUX);
+    expect(ready.data).toMatchObject({ state: "ready" });
   });
 });
 
@@ -280,8 +292,8 @@ describe("a kept verify is tied to the files of the kit's list, whatever their n
     const f = realpathSync(folder(`${run}-model`, files));
     const work = ensureVerifyWork(kit.manifest.kit_id);
     copyFileSync(join(kit.dir, "verify", "out.json"), join(work, kit.uk.verifyOut));
-    writeVerifyModel(work, f, modelListPaths(kit));
-    return { d, f, work, last: () => verifyCommand(d, { model: f, post: false, last: true }, io, deps) };
+    writeVerifyModel(work, f, modelListPaths(kit), Date.now() - 5_000, {}, kit);
+    return { d, f, work, kit, last: () => verifyCommand(d, { model: f, post: false, last: true }, io, deps) };
   };
 
   test("a listed file of any name or depth written over since the verify: it no longer counts", async () => {
@@ -303,25 +315,33 @@ describe("a kept verify is tied to the files of the kit's list, whatever their n
   });
 
   test("a folder that could not be read whole has no print, and a verify kept for it never counts", async () => {
-    const { f, work, last } = await keptOn("run_wprint3", { "config.json": 20 }, undefined);
+    const { f, work, kit, last } = await keptOn("run_wprint3", { "config.json": 20 }, undefined);
     mkdirSync(join(f, "many"));
     for (let i = 0; i <= 10_000; i++) writeFileSync(join(f, "many", `f${i}`), "");
     expect(modelPrint(f)).toBeNull();
     // Kept while the folder read as it does now: unknown then and unknown now are not the same weights.
-    writeVerifyModel(work, f, null);
+    writeVerifyModel(work, f, null, Date.now() - 5_000, {}, kit);
     expect(readVerifyModel("kit_run_wprint3")?.print).toBeNull();
     const e = await refused(last());
     expect([e.code, e.data?.reason]).toEqual(["verify_not_run", "other_model"]);
     expect(e.message).toBe("The weights in that model folder could not be read whole, so the verify kept for this kit does not count for them.");
   }, 60_000);
 
+  // Older model records lack kit_origin. The completed worker identifies the copy independently.
+  function olderWorker(work: string, dir: string) {
+    writeDetached(work, { pid: 2 ** 22 + 4000, start: null, started_ms: Date.now() - 60_000, limit_s: 600, post: false, kit_dir: dir });
+  }
+
   /** A verify kept as a CLI of 2.6.11 to 2.6.14 kept it: its print read without the kit's list, and no print version. */
-  const keptOlder = (work: string, f: string) => writeFileSync(join(work, VERIFY_MODEL), JSON.stringify({ folder: f, revision: null, print: modelPrint(f), started_ms: Date.now() }));
+  function keptOlder(work: string, f: string, dir: string) {
+    olderWorker(work, dir);
+    writeFileSync(join(work, VERIFY_MODEL), JSON.stringify({ folder: f, revision: null, print: modelPrint(f), started_ms: Date.now() - 5_000 }));
+  }
 
   test("a verify kept by an older CLI, for a kit with a list, on a folder unchanged since: asked again, and never said to be other weights", async () => {
-    const { f, work, last } = await keptOn("run_wprint4", FILES, asList(FILES));
+    const { f, work, kit, last } = await keptOn("run_wprint4", FILES, asList(FILES));
     expect(readVerifyModel("kit_run_wprint4")?.print_v).toBe(2);
-    keptOlder(work, f);
+    keptOlder(work, f, kit.dir);
     expect(readVerifyModel("kit_run_wprint4")?.print_v).toBe(1);
     const e = await refused(last());
     expect([e.code, e.data?.reason]).toEqual(["verify_not_run", "other_model"]);
@@ -331,8 +351,8 @@ describe("a kept verify is tied to the files of the kit's list, whatever their n
   });
 
   test("a verify kept by an older CLI whose weights changed since still reads as changed", async () => {
-    const { f, work, last } = await keptOn("run_wprint5", FILES, asList(FILES));
-    keptOlder(work, f);
+    const { f, work, kit, last } = await keptOn("run_wprint5", FILES, asList(FILES));
+    keptOlder(work, f, kit.dir);
     await Bun.sleep(50);
     writeFileSync(join(f, "model-00001-of-00002.safetensors"), Buffer.alloc(5000, 1));
     const e = await refused(last());
@@ -341,8 +361,8 @@ describe("a kept verify is tied to the files of the kit's list, whatever their n
   });
 
   test("a verify kept by an older CLI, for a kit with no list, on a folder unchanged since: it still counts", async () => {
-    const { f, work, last } = await keptOn("run_wprint6", FILES, undefined);
-    keptOlder(work, f);
+    const { f, work, kit, last } = await keptOn("run_wprint6", FILES, undefined);
+    keptOlder(work, f, kit.dir);
     expect((await last()).program.verdict).toBe("not_comparable");
   });
 
@@ -351,6 +371,7 @@ describe("a kept verify is tied to the files of the kit's list, whatever their n
     const kit = await openKit(d, keys);
     const work = ensureVerifyWork(kit.manifest.kit_id);
     copyFileSync(join(kit.dir, "verify", "out.json"), join(work, kit.uk.verifyOut));
+    olderWorker(work, kit.dir);
     const empty = join(root, "hf-wold01", "models--Qwen--Qwen3-4B", "snapshots", REVISION);
     mkdirSync(empty, { recursive: true });
     const e = await refused(verifyCommand(d, { model: empty, post: false, last: true }, io, deps));

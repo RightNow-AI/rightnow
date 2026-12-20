@@ -8,13 +8,23 @@ const ESC = "\u001b[";
 describe("one colour, one meaning, only on a real terminal", () => {
   const m = marks({}, "linux");
 
-  test("done is green, the person's step yellow, a failure red, a next line dim; any other line keeps no colour", () => {
+  test("done is green, the person's step yellow, a failure red, a next label dim; any other line keeps no colour", () => {
     const out = paintLines([`${m.done} Signed in`, `${m.wait} Your step: pay on the run's page.`, `${m.failed} Not found.`, "Next: rightnow runs", "  scopes   optimizations"].join("\n"), true, m).split("\n");
     expect(out[0]).toBe(`${ESC}32m${m.done} Signed in${ESC}0m`);
     expect(out[1]).toBe(`${ESC}33m${m.wait} Your step: pay on the run's page.${ESC}0m`);
     expect(out[2]).toBe(`${ESC}31m${m.failed} Not found.${ESC}0m`);
-    expect(out[3]).toBe(`${ESC}2mNext: rightnow runs${ESC}0m`);
+    expect(out[3]).toBe(`${ESC}2mNext:${ESC}0m rightnow runs`);
     expect(out[4]).toBe("  scopes   optimizations");
+  });
+
+  test("preview headings stand out without changing a single byte of the proposed body", () => {
+    const head = "Local preview. Nothing sent.", title = "Proposed RightNow check body";
+    const body = JSON.stringify({ preference: "speed_per_user" }, null, 2);
+    const text = [head, "  Load   8 requests in flight", "", title, body].join("\n");
+    const painted = paintLines(text, true, m);
+    for (const label of [head, title]) expect(painted).toContain(ESC + "1m" + label + ESC + "0m");
+    expect(painted.slice(painted.indexOf("{"))).toBe(body);
+    expect(paintLines(text, false, m)).toBe(text);
   });
 
   test("no colour in a pipe, with NO_COLOR set, or on TERM=dumb", () => {

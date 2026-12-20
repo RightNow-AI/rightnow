@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
-import { answers, healthUrl, kitOnIn, kitOnText, OFF_WHY, STAYS_OFF, watchKit, type KitOn } from "../src/kit/on.ts";
+import { answers, healthUrl, servePort, kitOnIn, kitOnText, OFF_WHY, STAYS_OFF, watchKit, type KitOn } from "../src/kit/on.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { serverKit } from "../src/kit/run.ts";
 import { readUkKit, type KitOp } from "../src/kit/uk.ts";
@@ -88,10 +88,10 @@ describe("the loader's lines in an engine's log", () => {
     expect(kitOnIn(log(WAITS, ON, ON2, GEN, "kitxyz a OFF | this GPU is sm_90"), OPS)).toEqual({ on: true, why: null });
     for (const other of ["kitops op_0009 ON | 1 of 1 layers", "kitgen op_0002 ON | launched", "kitops op_g1 ON | x"]) {
       expect(kitOnIn(log(WAITS, other), OPS), other).toEqual({ on: null, why: null });
-      // A kit whose ops do not read: the op's line counts beside its own loader's.
+      // A log cannot identify all the operations in an unreadable list.
       expect(kitOnIn(log(other), null), other).toEqual({ on: null, why: null });
     }
-    expect(kitOnIn(log(WAITS, "kitops op_0009 ON | 1 of 1 layers"), null)).toEqual({ on: true, why: null });
+    expect(kitOnIn(log(WAITS, "kitops op_0009 ON | 1 of 1 layers"), null)).toEqual({ on: null, why: null });
     expect(kitOnIn(log(WAITS, "kitgen op_0009 ON | launched"), null)).toEqual({ on: null, why: null });
   });
 
@@ -140,7 +140,18 @@ describe("the address asked", () => {
     expect(healthUrl(serve, ["--max-model-len", "8192", "--port", "8001"])).toBe("http://127.0.0.1:8001/health");
     expect(healthUrl(serve, ["--port=8001", "--port=8002", "--host=0.0.0.0"])).toBe("http://127.0.0.1:8002/health");
     expect(healthUrl(serve, ["--host", "192.0.2.7"])).toBe("http://192.0.2.7:8000/health");
-    for (const extra of [["--port", "x"], ["--port", "0"], ["--port"], ["--host", "evil.example/x?"]]) expect(healthUrl(serve, extra), extra.join(" ")).toBe(extra.length === 1 ? "http://127.0.0.1:8000/health" : null);
+    for (const extra of [["--port"], ["--port", "x"], ["--port", "0"], ["--port=8123", "--port"], ["--port="],
+      ["--port", "65536"], ["--port", "8e3"], ["--port=0x1f40"], ["--port=8000.0"], ["--port", " 8000"]]) {
+      expect(servePort(serve, extra), extra.join(" ")).toBeNull();
+      expect(healthUrl(serve, extra), extra.join(" ")).toBeNull();
+    }
+    for (const extra of [["--host"], ["--host", "evil.example/x?"], ["--host", "256.0.0.1"], ["--host=127.00.0.1"],
+      ["--host=192.0.2.7", "--host"], ["--host="], ["--host", "127.0.0.1", "--host=1.0.0.256"]]) {
+      expect(servePort(serve, extra)).toBe(8000);
+      expect(healthUrl(serve, extra), extra.join(" ")).toBeNull();
+    }
+    expect(healthUrl(serve, ["--host=localhost", "--port=1"])).toBe("http://127.0.0.1:1/health");
+    expect(healthUrl(serve, ["--port=65535", "--host", "::"])).toBe("http://127.0.0.1:65535/health");
     expect(healthUrl({ ...serve, health: null })).toBeNull();
   });
 
@@ -254,16 +265,19 @@ describe("a watch of one start", () => {
   test("a log longer than what is read can say off, and never on", async () => {
     const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
     const path = join(root, "long.log");
-    const read = async (text: string): Promise<KitOn> => {
+    const read = async (text: string, lost = false): Promise<KitOn> => {
       writeFileSync(path, text);
       const said: KitOn[] = [];
       const w = watchKit(`http://127.0.0.1:${engine.port}/health`, path, (k) => said.push(k), { ops: OPS, limitMs: 60_000, everyMs: 10 });
+      if (lost) w.lostLog();
       await until(() => said.length > 0);
       w.stop();
       return said[0]!;
     };
     const filler = "INFO: a line of the engine\n".repeat(Math.ceil((16 * 1024 * 1024) / 27));
     try {
+      expect(await read(log(ON, ON2, GEN), true)).toEqual({ on: null, why: null });
+      expect(await read(log(ON, GPU), true)).toEqual({ on: false, why: "the GPU" });
       expect(await read(`${ON}\n${filler}${GPU}\n`)).toEqual({ on: null, why: null });
       expect(await read(`${GPU}\n${filler}`)).toEqual({ on: false, why: "the GPU" });
       expect(await read(`${ON}\n${ON2}\n${GEN}\n${filler.slice(0, 1024 * 1024)}`)).toEqual({ on: true, why: null });

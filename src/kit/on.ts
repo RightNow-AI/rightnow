@@ -1,5 +1,7 @@
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
-import { get, type ClientRequest } from "node:http";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import type { ClientRequest } from "node:http";
+import { isIPv4 } from "node:net";
 import { KIT_LOADERS, type KitOp, type UkKit } from "./uk.ts";
 
 /**
@@ -50,20 +52,31 @@ function whyOf(detail: string): OffWhy {
  * The kit's state in an engine's log. An OFF line of a loader, or one whose reason is the GPU, the engine build or the
  * model, reads off, whatever else is on and whatever stands before it: that process serves stock. An op's own OFF line for
  * any other reason says only that the op is not in use: beside an op that is on the kit is on in part, alone it is off. On
- * takes the ON line of an op `ops` names (null, when the kit's own do not read: any op's, beside its loader's own ON line), at the
- * start of a word. `whole` false: the log goes on past what was read, so no OFF line in it proves nothing.
+ * takes the ON line of an operation the signed list identifies unambiguously. Without the list, or with a
+ * truncated log, the absence of an OFF line cannot establish that this kit is active.
  */
 export function kitOnIn(log: string, ops: readonly KitOp[] | null, whole = true): KitOn {
-  const waits = new Set<string>();
-  const on = new Set<string>();
+  // One alias can belong to several operations. Only their unique names count in that case.
+  const byName = new Map<string, number | null>();
+  for (const [i, op] of (ops ?? []).entries()) for (const name of op.names) {
+    const key = op.loader + " " + name;
+    byName.set(key, !byName.has(key) || byName.get(key) === i ? i : null);
+  }
   // Each signed op's ON lines: the ranks they came from, and how many ranks a kitops line names (tp), when it names them.
   const ranks = new Map<number, Set<number>>();
   const tps = new Map<number, number>();
   let why: OffWhy | null = null;
   let opOff = false;
+  let rankUnclear = false;
   for (const raw of log.split(/\r\n|\r|\n/)) {
     const line = raw.replace(CSI, "");
-    for (const m of line.matchAll(SAID)) {
+    // Two workers can share a physical line. A rank belongs only to the
+    // announcement immediately before it, never to a preceding op.
+    const messages = line.matchAll(SAID);
+    let next = messages.next();
+    while (!next.done) {
+      const m = next.value;
+      next = messages.next();
       const [said, loader, name, state] = m as unknown as [string, string, string, string];
       // The first reason the CLI knows stands: another process may say only that nothing of it is in use.
       if (state === "OFF") {
@@ -71,34 +84,35 @@ export function kitOnIn(log: string, ops: readonly KitOp[] | null, whole = true)
         if (name !== LOADER && w === "this machine") opOff = true;
         else if (why === null || why === "this machine") why = w;
       } else if (m.index > 0 && /[A-Za-z0-9_]/.test(line[m.index - 1]!)) continue;
-      else if (name === LOADER) waits.add(loader);
-      else if (ops === null) on.add(loader);
-      else {
-        const i = ops.findIndex((o) => o.loader === loader && o.names.includes(name));
-        if (i < 0) continue;
-        on.add(loader);
-        const t = / \| tp (\d{1,4}) rank (\d{1,4})\b/.exec(line.slice(m.index + said.length));
+      else if (name !== LOADER) {
+        const i = byName.get(loader + " " + name);
+        if (i == null) continue;
+        const detail = line.slice(m.index + said.length - 1, next.done ? undefined : next.value.index);
+        const t = /\| tp (\d{1,4}) rank (\d{1,4})(?=\s|$)/.exec(detail);
         const seen = ranks.get(i) ?? new Set<number>();
         if (t) {
-          tps.set(i, Math.max(tps.get(i) ?? 0, Number(t[1])));
-          seen.add(Number(t[2]));
-        } else seen.add(0);
+          const total = Number(t[1]), rank = Number(t[2]);
+          if (total < 1 || rank >= total || (tps.has(i) && total !== tps.get(i)) ||
+              /\|\s*tp\b/.test(detail.slice(0, t.index)) || /\|\s*tp\b/.test(detail.slice(t.index + t[0].length))) rankUnclear = true;
+          else { tps.set(i, total); seen.add(rank); }
+        } else if (/\|\s*tp\b/.test(detail)) rankUnclear = true;
+        // A rankless announcement is valid on its own. It cannot fill a
+        // missing rank zero when the same op also announces multiple ranks.
         ranks.set(i, seen);
       }
     }
   }
   if (why !== null) return { on: false, why };
-  const used = [...on].some((l) => ops !== null || waits.has(l));
-  if (opOff && !used) return { on: false, why: "this machine" };
-  if (!whole || !used) return { on: null, why: null };
+  if (opOff && !ranks.size) return { on: false, why: "this machine" };
+  if (!whole || !ops || !ranks.size) return { on: null, why: null };
   // Every signed op ON, on every rank its line names: the whole kit. Fewer: on in part.
-  const every = ops === null || ops.every((_, i) => {
+  const every = ops.every((_, i) => {
     const seen = ranks.get(i);
     if (seen === undefined) return false;
     for (let r = 0; r < (tps.get(i) ?? 0); r++) if (!seen.has(r)) return false;
     return true;
   });
-  return { on: true, why: null, ...(opOff || !every ? { part: true as const } : {}) };
+  return { on: true, why: null, ...(opOff || rankUnclear || !every ? { part: true as const } : {}) };
 }
 
 /** Said before a start, when this machine's GPU or engine is known not to be the kit's. */
@@ -112,18 +126,23 @@ export function kitOnText(k: KitOn, answered = true): string {
   return `The kit is OFF on this machine, so stock is serving${k.why === null || k.why === "this machine" ? "" : `: ${k.why}`}.`;
 }
 
-/** The last value of `--name value` or `--name=value` among the words given to the engine, or undefined. */
+/** The last value of `--name value` or `--name=value` given to the engine. Only an absent option gives undefined. */
 function word(extra: readonly string[], name: string): string | undefined {
   let v: string | undefined;
   extra.forEach((w, i) => {
-    if (w === `--${name}`) v = extra[i + 1];
+    if (w === `--${name}`) v = extra[i + 1] ?? "";
     else if (w.startsWith(`--${name}=`)) v = w.slice(name.length + 3);
   });
   return v;
 }
 
-/** The port the engine will take: the one the person passed after the double dash, else the kit's own. */
-export const servePort = (serve: UkKit["serve"], extra: readonly string[] = []): number => Number(word(extra, "port") ?? serve.port);
+/** An unclear override must never direct a health check to the kit's default port. */
+export function servePort(serve: UkKit["serve"], extra: readonly string[] = []): number | null {
+  const given = word(extra, "port");
+  if (given !== undefined && !/^[0-9]+$/.test(given)) return null;
+  const port = given === undefined ? serve.port : Number(given);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
 
 /**
  * The engine's health address on this machine: the kit's own path and port, with the port and host the person passed after
@@ -132,10 +151,10 @@ export const servePort = (serve: UkKit["serve"], extra: readonly string[] = []):
 export function healthUrl(serve: UkKit["serve"], extra: readonly string[] = []): string | null {
   const port = servePort(serve, extra);
   const host = word(extra, "host") ?? "127.0.0.1";
-  if (serve.health === null || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (serve.health === null || port === null) return null;
   // Every address of the machine answers on the loopback too.
   if (["0.0.0.0", "::", "localhost", "127.0.0.1"].includes(host)) return `http://127.0.0.1:${port}${serve.health}`;
-  return /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(host) ? `http://${host}:${port}${serve.health}` : null;
+  return isIPv4(host) ? `http://${host}:${port}${serve.health}` : null;
 }
 
 /** How long one look at the health address waits. */
@@ -144,16 +163,25 @@ const LOOK_MS = 3_000;
 /**
  * Does `url` answer 200 now? Asked of this machine itself, never through a proxy: fetch hands even a loopback address to
  * the one HTTP_PROXY names, so the look would leave the machine and read the proxy's answer as the engine's.
+ * A readiness deadline is measured on the same monotonic clock as the caller.
  */
-export async function answers(url: string): Promise<boolean> {
+export async function answers(url: string, { deadline = Infinity, signal }: { deadline?: number; signal?: AbortSignal } = {}): Promise<boolean> {
   let req: ClientRequest | undefined;
+  let cancel: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    const until = Math.min(deadline, performance.now() + LOOK_MS);
+    if (!(until > performance.now()) || signal?.aborted) return false;
+    const { get } = await import("node:http");
+    const left = until - performance.now();
+    if (left <= 0 || signal?.aborted) return false;
     return await new Promise<boolean>((done, fail) => {
-      timer = setTimeout(() => done(false), LOOK_MS);
+      cancel = () => done(false);
+      signal?.addEventListener("abort", cancel, { once: true });
+      timer = setTimeout(cancel, Math.ceil(left));
       req = get(url, { agent: false }, (r) => {
         r.on("error", () => {});
-        done(r.statusCode === 200);
+        done(r.statusCode === 200 && performance.now() < until);
       });
       req.on("error", fail);
     });
@@ -161,28 +189,64 @@ export async function answers(url: string): Promise<boolean> {
     return false;
   } finally {
     clearTimeout(timer);
+    if (cancel) signal?.removeEventListener("abort", cancel);
     req?.destroy();
   }
 }
 
 /** The most of the log read: an engine writes well under it before it serves. */
-const LOG_MAX = 16 * 1024 * 1024;
+export const LOG_MAX = 16 * 1024 * 1024;
 
-/**
- * What the log at `path` says, read from byte `from` on: a log appended over every start is read only for what this start
- * wrote (logEnd, taken before it), so an earlier engine's ON or OFF line never speaks for this one. A log shorter than
- * `from` was cut since, and is read whole. One longer than LOG_MAX from there is read to there, so it can say off and
- * never on.
- */
-export function readLog(path: string, ops: readonly KitOp[] | null, from = 0): KitOn {
+/** Captured from the append descriptor immediately before a detached launch. Never persisted. */
+interface LogMark { dev: bigint; ino: bigint; size: number; edge: string }
+
+const openLogReader = (path: string) => openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+
+// A truncate followed by regrowth can pass the length check. Compare only the boundary,
+// even on a large old log. Identical bytes at this offset cannot distinguish a rewrite.
+function logEdge(fd: number, size: number): string | null {
+  if (size === 0) return "";
+  const bytes = Buffer.alloc(Math.min(size, 64));
+  if (readSync(fd, bytes, 0, bytes.length, size - bytes.length) !== bytes.length) return null;
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function logEnd(path: string, writer: number): LogMark | null {
   try {
-    const fd = openSync(path, "r");
+    const st = fstatSync(writer, { bigint: true });
+    const size = Number(st.size);
+    if (!st.isFile() || !Number.isSafeInteger(size) || size < 0) return null;
+    const fd = openLogReader(path);
     try {
-      const size = fstatSync(fd).size;
-      const start = from >= 0 && from <= size ? from : 0;
+      const seen = fstatSync(fd, { bigint: true });
+      if (seen.dev !== st.dev || seen.ino !== st.ino || seen.size !== st.size) return null;
+      const edge = logEdge(fd, size);
+      return edge === null ? null : { dev: st.dev, ino: st.ino, size, edge };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Foreground reads start at zero. A detached start needs its own known, unchanged append boundary. */
+export function readLog(path: string, ops: readonly KitOp[] | null, mark?: LogMark | null): KitOn {
+  if (mark === null) return { on: null, why: null };
+  try {
+    const fd = openLogReader(path);
+    try {
+      const st = fstatSync(fd, { bigint: true });
+      const size = Number(st.size);
+      const start = mark?.size ?? 0;
+      if (!st.isFile() || !Number.isSafeInteger(size) || size < start ||
+          (mark && (st.dev !== mark.dev || st.ino !== mark.ino))) return { on: null, why: null };
       const whole = size - start <= LOG_MAX;
       const buf = Buffer.alloc(Math.min(LOG_MAX, size - start));
-      return kitOnIn(buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, start)), ops, whole);
+      const n = readSync(fd, buf, 0, buf.length, start);
+      // Check after the read so a cut and regrowth during the read is visible too.
+      if (mark && (n !== buf.length || logEdge(fd, start) !== mark.edge)) return { on: null, why: null };
+      return kitOnIn(buf.toString("utf8", 0, n), ops, whole && n === buf.length);
     } finally {
       closeSync(fd);
     }
@@ -191,17 +255,10 @@ export function readLog(path: string, ops: readonly KitOp[] | null, from = 0): K
   }
 }
 
-/** Where the log at `path` ends now, in bytes: 0 when there is none. A start reads its own lines from here (readLog). */
-export function logEnd(path: string): number {
-  try {
-    return statSync(path).size;
-  } catch {
-    return 0;
-  }
-}
-
 /** A watch of one start: `read` is what it said, null until then. `stop` ends it, and it says nothing more. */
 export interface KitWatch {
+  /** A write was lost before readiness. The remaining lines can say OFF, never ON. */
+  lostLog(): void;
   read(): KitOn | null;
   stop(): void;
 }
@@ -212,25 +269,32 @@ export interface KitWatch {
  * an engine to get ready) it says once that nothing was read, and looks no more. It never stops or holds the engine.
  */
 export function watchKit(url: string, log: string, say: (k: KitOn, answered: boolean) => void, o: { ops: readonly KitOp[] | null; limitMs: number; everyMs?: number }): KitWatch {
-  const until = Date.now() + o.limitMs;
+  const deadline = performance.now() + o.limitMs;
+  const controller = new AbortController();
   let over = false;
   let found: KitOn | null = null;
+  let lost = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const look = async (): Promise<void> => {
-    const up = await answers(url);
+    const answered = await answers(url, { deadline, signal: controller.signal });
     if (over) return;
-    if (up || Date.now() >= until) {
+    const left = deadline - performance.now();
+    const up = answered && left > 0;
+    if (up || left <= 0) {
       over = true;
       found = up ? readLog(log, o.ops) : { on: null, why: null };
+      if (lost && found.on === true) found = { on: null, why: null };
       say(found, up);
-    } else timer = setTimeout(() => void look(), o.everyMs ?? 2_000);
+    } else timer = setTimeout(() => void look(), Math.min(o.everyMs ?? 2_000, Math.ceil(left)));
   };
   void look();
   return {
+    lostLog: () => { lost = true; },
     read: () => found,
     stop: () => {
       over = true;
       clearTimeout(timer);
+      controller.abort();
     },
   };
 }

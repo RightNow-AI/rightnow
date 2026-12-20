@@ -20,22 +20,36 @@ export const NPM_PLAIN_PACKAGE = "rightnow-cli";
  */
 export const NPM_LIVE_FROM: string | null = "2.6.16";
 
-/** Whether npm is a channel of `version`: npm serves ours from a version at or below it. */
-export function npmChannel(version: string, liveFrom: string | null = NPM_LIVE_FROM): boolean {
-  if (liveFrom === null) return false;
+/** Release versions have three numeric parts. Compare them in order so 2.10 follows 2.9. */
+function atLeast(version: string, liveFrom: string): boolean {
+  if (![version, liveFrom].every((v) => /^\d+\.\d+\.\d+$/.test(v))) return false;
   const a = version.split(".").map(Number);
   const b = liveFrom.split(".").map(Number);
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
   return true;
 }
+
+/** Whether npm is a channel of `version`. */
+export function npmChannel(version: string, liveFrom: string | null = NPM_LIVE_FROM): boolean {
+  return liveFrom !== null && atLeast(version, liveFrom);
+}
+
 export const PYPI_PACKAGE: string | null = "rightnow-cli";
-/**
- * The first version of ours PyPI carries, or null while it carries none. PyPI's rightnow-cli holds an older project's
- * 1.0.0, and pip, pipx and uv take the highest version, so the catalog prints a PyPI line only for a version at or above
- * this one, and never below 2.0.0 (the first version registries.yml publishes). Set it to that release's version once
- * the first upload is on PyPI and its attestation has been read.
- */
-export const PYPI_LIVE_FROM: string | null = null;
+/** Never advertise the older 1.x project. Our release workflow publishes from 2.0.0 onward. */
+export const PYPI_FIRST_VERSION = "2.0.0";
+/** The first release on PyPI with all seven wheels and verified publisher attestations. */
+export const PYPI_LIVE_FROM: string | null = "2.6.18";
+
+export function pypiChannel(version: string, liveFrom: string | null = PYPI_LIVE_FROM): boolean {
+  return PYPI_PACKAGE !== null && liveFrom !== null && atLeast(liveFrom, PYPI_FIRST_VERSION) && atLeast(version, liveFrom);
+}
+
+/** Name the genuine packages without adding any install commands to an agent's instructions. */
+export function packageNames(packages: { npm: string; npm_scoped: string; pypi: string | null }, npmLive: boolean): string {
+  if (!npmLive) return packages.pypi ? `No npm package carries this release. Its only PyPI package is ${packages.pypi}.` : "No npm or PyPI package carries this release.";
+  const npm = `${packages.npm} on npm (the same as ${packages.npm_scoped})`;
+  return packages.pypi ? `The CLI's only packages are ${npm} and ${packages.pypi} on PyPI.` : `The CLI's only package is ${npm}.`;
+}
 
 /** The public source of the CLI, which every package names as its repository (the home page is DOCS_URL). */
 export const SOURCE_URL = "https://github.com/RightNow-AI/rightnow";

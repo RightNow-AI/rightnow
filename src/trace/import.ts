@@ -1,7 +1,8 @@
 import { randomBytes, createHmac } from "node:crypto";
 import { CliError } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
-import { COLUMNS, MAX_ROWS, check, nowUtc, type Row, type Trace } from "./trace.ts";
+import { completionFailure } from "../core/completion.ts";
+import { COLUMNS, MAX_ROWS, check, nowUtc, requireActiveTrace, type Row, type Trace } from "./trace.ts";
 
 /**
  * `rightnow trace import`: turn the customer's own request log into rightnow-trace.v1 on their machine.
@@ -20,8 +21,8 @@ import { COLUMNS, MAX_ROWS, check, nowUtc, type Row, type Trace } from "./trace.
  * LiteLLM logs are read as they are: its logging payload (JSONL: startTime, prompt_tokens, completion_tokens,
  * metadata.usage_object, model_parameters.stream) and its spend log export (CSV: startTime, prompt_tokens,
  * completion_tokens, session_id, and the metadata cell, whose JSON is read for the usage numbers only). A line LiteLLM
- * answered from its own response cache (cache_hit true) never reached the engine, and a failed call has no counts:
- * both are left out.
+ * answered from its own response cache (cache_hit true) never reached the engine. It is left out, as is a call
+ * marked as failed even when it carries partial usage.
  *
  * A line longer than 64 MB (MAX_LINE: a log exported whole as one array) is left out, as a line without counts is, and
  * never held whole.
@@ -38,12 +39,20 @@ export interface ImportOptions {
   engine: Trace["engine"];
 }
 
+interface Imported {
+  trace: Trace;
+  skipped: number;
+  /** Kept locally at import. A saved v1 trace has only the resulting bits. */
+  streamDefaulted: number;
+  cacheDefaulted: number;
+}
+
 interface Raw {
   ms: number;
   input: number;
   output: number;
-  cached: number;
-  stream: number;
+  cached: number | null;
+  stream: 0 | 1 | null;
   /** The conversation and the shared prefix, as numbers in order of first sight in the log (0: none), renumbered once sorted. */
   session: number;
   prefix: number;
@@ -100,11 +109,11 @@ export class Importer {
     }
   }
 
-  finish(): { trace: Trace; skipped: number } {
+  finish(): Imported {
     this.drop();
     const raws = this.raws;
     if (raws.length === 0) {
-      throw new CliError("trace_empty", "No line held a time and token counts.", "refused", "Each line needs time, input_tokens and output_tokens (see `rightnow trace import --help`).");
+      throw new CliError("trace_empty", "No line held an eligible request.", "refused", "Use successful requests with time, input_tokens and output_tokens. Replies served from the response cache are skipped.");
     }
     raws.sort((a, b) => a.ms - b.ms);
     const t0 = raws[0]!.ms;
@@ -114,10 +123,14 @@ export class Importer {
     // Numbered again in order of first sight in time, as the trace reads them.
     const sessions = new Renumber();
     const prefixes = new Renumber();
+    let streamDefaulted = 0;
+    let cacheDefaulted = 0;
     const out: Row[] = raws.map((r) => {
-      const group = prefixes.of(r.prefix);
+      if (r.stream === null) streamDefaulted++;
+      if (r.cached === null) cacheDefaulted++;
+      const group = r.input > 0 ? prefixes.of(r.prefix) : 0;
       const pt = group === 0 ? 0 : Math.min(r.prefixTokens, r.input);
-      return [Math.round(r.ms - t0), r.input, Math.min(r.cached, r.input), r.output, r.stream, sessions.of(r.session), group, pt];
+      return [Math.round(r.ms - t0), r.input, r.cached ?? 0, r.output, r.stream ?? 1, sessions.of(r.session), group, pt];
     });
     const last = out[out.length - 1]![0];
     const trace = check({
@@ -128,15 +141,15 @@ export class Importer {
       engine: this.opts.engine,
       created_utc: nowUtc(),
       cli_version: VERSION,
-      duration_s: Math.round(last / 10) / 100,
+      duration_s: last / 1000,
       columns: [...COLUMNS],
       rows: out,
     });
-    return { trace, skipped: this.skipped };
+    return { trace, skipped: this.skipped, streamDefaulted, cacheDefaulted };
   }
 }
 
-export function importText(text: string, opts: ImportOptions): { trace: Trace; skipped: number } {
+export function importText(text: string, opts: ImportOptions): Imported {
   const im = new Importer(opts);
   try {
     for (const line of text.split(/\r?\n/)) im.line(line);
@@ -210,15 +223,17 @@ export class LineCutter {
  * The log at `full` (a regular file), read a part at a time and never whole: each line goes to the import as it ends,
  * and a stop from outside (an MCP cancel) is read between parts, so a large log holds up no other call.
  */
-export async function importFile(full: string, opts: ImportOptions, signal?: AbortSignal): Promise<{ trace: Trace; skipped: number }> {
+export async function importFile(full: string, opts: ImportOptions, signal?: AbortSignal): Promise<Imported> {
+  requireActiveTrace(signal);
   const im = new Importer(opts);
   const decoder = new TextDecoder();
   const lines = new LineCutter((line) => (line === null ? im.skipLine() : im.line(line)));
   try {
     for await (const part of Bun.file(full).stream()) {
-      if (signal?.aborted) throw new CliError("trace_stopped", "The read of the request log was stopped before it ended.", "failed", "Nothing was written. Run it again to read the whole log.");
+      requireActiveTrace(signal);
       lines.push(decoder.decode(part, { stream: true }));
     }
+    requireActiveTrace(signal);
     lines.push(decoder.decode());
     lines.end();
     return im.finish();
@@ -297,15 +312,16 @@ function cells(line: string): string[] {
 }
 
 function readRaw(o: Record<string, unknown>, sessions: Numbering, prefixes: Numbering): Raw | null {
-  if (flag(o.cache_hit, false) || o.status === "failure") return null;
+  const response = obj(o.response);
+  if (flag(o.cache_hit, false) || completionFailure(o) || (response && completionFailure(response))) return null;
   const meta = obj(o.metadata) ?? jsonCell(o.metadata);
-  const usage = obj(o.usage) ?? obj(o.usage_object) ?? obj(meta?.usage_object) ?? obj(obj(o.response)?.usage);
+  const usage = obj(o.usage) ?? obj(o.usage_object) ?? obj(meta?.usage_object) ?? obj(response?.usage);
   const details = obj(usage?.prompt_tokens_details) ?? obj(usage?.input_tokens_details);
   const ms = time(o.time ?? o.timestamp ?? o.created ?? o.start_time ?? o.startTime ?? o.starttime);
   const input = count(o.input_tokens ?? o.prompt_tokens ?? usage?.prompt_tokens ?? usage?.input_tokens);
   const output = count(o.output_tokens ?? o.completion_tokens ?? usage?.completion_tokens ?? usage?.output_tokens);
   if (ms === null || input === null || output === null) return null;
-  const cached = count(o.cached_tokens ?? details?.cached_tokens ?? usage?.cache_read_input_tokens) ?? 0;
+  const cached = count(o.cached_tokens ?? details?.cached_tokens ?? usage?.cache_read_input_tokens);
   const session = key(o.session ?? o.session_id ?? o.conversation_id ?? meta?.session_id);
   const prefix = key(o.prefix);
   const prefixTokens = count(o.prefix_tokens) ?? 0;
@@ -313,8 +329,9 @@ function readRaw(o: Record<string, unknown>, sessions: Numbering, prefixes: Numb
     ms,
     input,
     output,
-    cached,
-    stream: flag(o.stream ?? obj(o.model_parameters)?.stream) ? 1 : 0,
+    // An impossible cache count is unknown, never evidence of a fully cached prompt.
+    cached: cached !== null && cached <= input ? cached : null,
+    stream: streamBit(o.stream ?? obj(o.model_parameters)?.stream),
     session: session === null ? 0 : sessions.of(session),
     prefix: prefix === null || prefixTokens === 0 ? 0 : prefixes.of(prefix),
     prefixTokens,
@@ -338,6 +355,12 @@ function jsonCell(v: unknown): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+/** Preserve the v1 default for missing or unrecognized values, without counting them as reported. */
+function streamBit(v: unknown): 0 | 1 | null {
+  if (!flag(v)) return 0;
+  return v === true || v === 1 || (typeof v === "string" && /^(true|1|yes)$/i.test(v.trim())) ? 1 : null;
 }
 
 function flag(v: unknown, empty = true): boolean {

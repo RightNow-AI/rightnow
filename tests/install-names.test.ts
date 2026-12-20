@@ -50,6 +50,29 @@ describe("install names", () => {
     }
   });
 
+  it("keeps the two installer commands in separate blocks for their own shells", () => {
+    const readme = readFileSync(join(ROOT, "README.md"), "utf8").replaceAll("\r\n", "\n");
+    const install = readme.split("## Install\n")[1]!.split("\n## ")[0]!;
+    expect(install).toContain("```sh\ncurl -fsSL https://www.rightnowai.co/cli/install.sh | sh\n```");
+    expect(install).toContain("```powershell\nirm https://www.rightnowai.co/cli/install.ps1 | iex\n```");
+  });
+
+  it("lets a reader copy just one install or one npx invocation from either package README", () => {
+    for (const pypi of [true, false]) {
+      const readme = packageReadme({ version: "0.1.4", pypi });
+      const install = readme.split("## Install\n")[1]!.split("\n## ")[0]!;
+      const blocks = [...install.matchAll(/^```(sh|powershell)\n([\s\S]*?)\n```$/gm)];
+      expect(blocks.map(([, shell, command]) => [shell, command])).toEqual([
+        ["sh", "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh"],
+        ["powershell", "irm https://www.rightnowai.co/cli/install.ps1 | iex"],
+        ...(pypi ? [["sh", "uv tool install rightnow-cli"], ["sh", "pipx install rightnow-cli"]] : []),
+        ["sh", "npm i -g rightnow-cli"],
+        ["sh", "npx -y rightnow-cli --help"],
+      ]);
+      expect(readme).not.toContain("Then run `rightnow --help`.");
+    }
+  });
+
   it("the package names are the ones we hold", () => {
     expect(NPM_PACKAGE).toBe("@rightnowai/cli");
     expect(PYPI_PACKAGE).toBe("rightnow-cli");

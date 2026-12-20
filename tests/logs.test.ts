@@ -3,12 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Session } from "../src/auth/session.ts";
+import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { errorBody, personHint } from "../src/core/output.ts";
 import { dayLine, eventLine, followLogs, LOG_HEAD, LOGS_COMMAND, pageFrom, passing, readEvent, RECONNECT_GIVE_UP_MS, type EventsPage, type RunEvent } from "../src/logs/logs.ts";
 import { marks } from "../src/core/style.ts";
-import { toolList } from "../src/mcp.ts";
-import type { WaitClock } from "../src/remote.ts";
+import { argvOf, toolList } from "../src/mcp.ts";
+import { readRun, waitForRun, withDetail, type WaitClock } from "../src/remote.ts";
 
 /**
  * `rightnow logs RUN`: pages read in order and chained by next, only new events shown while following, and every event
@@ -131,6 +132,154 @@ const logsOf = (lines: string[]): string[] => lines.filter((l) => /^(?:\d{2}-\d{
 const row = (date: string, time: string, stage: string, status: string, rest = ""): string =>
   date === "" ? `${time}  ${stage.padEnd(20)}  ${status.padEnd(7)}  ${rest}`.trimEnd() : date;
 
+describe("run response identity", () => {
+  const other = "run_other02";
+  const live = { schema: "optimization-run-live.v1", phase: "running", now: "measuring_stock" };
+  const base = { state: "measuring", kit_state: "locked", result: null };
+  const mismatch = async (read: Promise<unknown>) => {
+    const e = await read.then(() => null, (error: unknown) => error);
+    if (!(e instanceof CliError)) throw new Error("Expected a CLI error");
+    expect(e.code).toBe("run_identity_mismatch");
+    expect(passing(e)).toBe(false);
+    const reply = errorBody("run", e);
+    expect(reply.error).toMatchObject({ exit: 1, retry_safe: false });
+    expect(reply.next).toBeUndefined();
+    expect(JSON.stringify(reply)).not.toContain(other);
+  };
+
+  test("missing ids remain compatible, including live detail and events", async () => {
+    const api = eventsApi({ "": page([ev(1)], { id: undefined }) }, { live }, base);
+    try {
+      const session = sessionFor(api.url);
+      const d = await withDetail(session, await readRun(session, RUN));
+      expect(d.id).toBe(RUN);
+      expect(d.live?.now).toBe("measuring_stock");
+      const r = await followLogs({ session, id: RUN, io: testIo({ json: true }).io, follow: false, tail: null, after: null, clock: testClock() });
+      expect(r.data).toMatchObject({ run: RUN, events: [{ seq: 1 }] });
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("an old confirmation cannot preface the log of an active attempt", async () => {
+    const old = { ...live, id: RUN, phase: "ended", result: "gain_confirmed",
+      best: { stock_ms_per_token: 10, at_load: 8, gain_pct: 25, confirmed: true } };
+    const api = eventsApi({ "": page([ev(1)]) }, { id: RUN, live: old }, { ...base, id: RUN });
+    try {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+      expect(person.outs).toEqual([LOG_HEAD, "12-06", row("", "09:00:01", "measure", "ok")]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("a nested view of another run cannot supply status or log guidance", async () => {
+    for (const id of [other, null, 0, ""]) {
+      const api = eventsApi({}, { id: RUN, live: { ...live, id } }, { ...base, id: RUN });
+      try {
+        const session = sessionFor(api.url);
+        await mismatch(withDetail(session, await readRun(session, RUN)));
+        const person = testIo();
+        await mismatch(followLogs({ session, id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() }));
+        expect(person.lines).toEqual([]);
+        expect(api.queries).toEqual([]);
+      } finally {
+        api.stop();
+      }
+    }
+  });
+
+  test("a different run, a malformed id or a conflicting optional detail cannot reach the result", async () => {
+    for (const id of [other, null, 0, ""]) {
+      const api = eventsApi({}, {}, { ...base, id });
+      try {
+        await mismatch(readRun(sessionFor(api.url), RUN));
+        expect(api.details()).toBe(0);
+      } finally {
+        api.stop();
+      }
+    }
+    const api = eventsApi({}, { id: other, live }, { ...base, id: RUN });
+    try {
+      const session = sessionFor(api.url);
+      await mismatch(withDetail(session, await readRun(session, RUN)));
+      const person = testIo();
+      await mismatch(followLogs({ session, id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() }));
+      expect(person.lines).toEqual([]);
+      expect(api.queries).toEqual([]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("logs reject a conflicting second page before emitting events or following its cursor", async () => {
+    const api = eventsApi({ "": page([ev(1)], { more: true }), c1: page([ev(2)], { id: other, more: true, next: "c2" }) });
+    try {
+      const { io, events } = testIo({ json: true });
+      await mismatch(followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock: testClock() }));
+      expect(events).toEqual([]);
+      expect(api.queries).toEqual(["?limit=200", "?after=c1&limit=200"]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("following a conflict stops after the last good round, with no reconnect or resume step", async () => {
+    const api = eventsApi({ "": page([ev(1)], { more_expected: true }), c1: page([ev(2)], { id: other, next: "c2" }) });
+    try {
+      const { io, events } = testIo({ json: true });
+      await mismatch(followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock: testClock() }));
+      expect(events).toMatchObject([{ event: "run_log", seq: 1 }]);
+      expect(api.queries).toEqual(["?limit=200", "?after=c1&limit=200"]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("a mismatched review check cannot authorize a live summary in a terminal", async () => {
+    const api = eventsApi({}, { id: RUN, live }, { ...base, id: other });
+    try {
+      const { io, lines } = testIo();
+      await mismatch(followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() }));
+      expect(lines).toEqual([]);
+      expect(api.queries).toEqual([]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("a pending watch move cannot hide a conflicting events read", async () => {
+    const run = { ...base, id: RUN };
+    const api = eventsApi({ "": page([ev(1)], { id: other, poll_after_s: 1 }) }, {}, run);
+    try {
+      const session = sessionFor(api.url);
+      const first = await readRun(session, RUN);
+      run.state = "confirmed";
+      const feed = { cursor: null, order_state: null, off: false };
+      await mismatch(waitForRun({ session, id: RUN, first, feed, capS: 30, until: "move", runEveryMs: 1, firstSleepMs: 5, clock: testClock() }));
+      expect(feed.cursor).toBeNull();
+      expect(api.queries).toEqual(["?limit=200"]);
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("a wait also checks its events read before forwarding progress or advancing", async () => {
+    const api = eventsApi({ "": page([ev(2)], { id: other, poll_after_s: 1 }) }, {}, { ...base, id: RUN });
+    try {
+      const session = sessionFor(api.url);
+      const first = await readRun(session, RUN);
+      const progress: RunEvent[] = [];
+      await mismatch(waitForRun({ session, id: RUN, first, capS: 30, until: "settled", firstSleepMs: 0, clock: testClock(), onEvents: (events) => progress.push(...events) }));
+      expect(progress).toEqual([]);
+      expect(api.queries).toEqual(["?limit=200"]);
+    } finally {
+      api.stop();
+    }
+  });
+});
+
 describe("rightnow logs", () => {
   test("one page: the human lines carry the clock time, the stage and the status as words and the eta, on stdout", async () => {
     const api = eventsApi({ "": page([ev(1, { stage: "wait_gpu", step: "benchmark", eta_s: 60 }), ev(2)]) });
@@ -249,6 +398,37 @@ describe("rightnow logs", () => {
     }
   });
 
+  test("each reported restart appears once above its own events across a page boundary", async () => {
+    const api = eventsApi({
+      "": () => page([ev(1)], { attempt: 1, more: true, next: "p1" }),
+      p1: () => page([ev(2)], { restarted: true, attempt: 2, more_expected: true, next: "p2" }),
+      p2: () => page([ev(3)], { restarted: true, attempt: 2, more_expected: true, next: "p3" }),
+      p3: () => page([ev(4)], { restarted: true, attempt: 3, more_expected: false }),
+    });
+    try {
+      const { io, events, lines } = testIo();
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock: testClock() });
+      expect(lines.join("\n")).toMatch(/09:00:01[\s\S]*attempt 2[\s\S]*09:00:02[\s\S]*09:00:03[\s\S]*attempt 3[\s\S]*09:00:04/);
+      expect(events.filter(e => e.event === "run_restarted").map(e => e.attempt)).toEqual([2, 3]);
+      expect(r.data).toMatchObject({ restarted: true, attempt: 3 });
+    } finally {
+      api.stop();
+    }
+  });
+
+  test("an unknown attempt number never becomes a made-up zero in human logs", async () => {
+    const api = eventsApi({ "": () => page([], { restarted: true, attempt: null }) });
+    try {
+      const { io, lines } = testIo();
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
+      expect(lines.join("\n")).toMatch(/the run started again/i);
+      expect(lines.join("\n")).not.toContain("attempt 0");
+      expect(r.data).toMatchObject({ restarted: true, attempt: null });
+    } finally {
+      api.stop();
+    }
+  });
+
   test("restarted true: the started-again line once, with the attempt", async () => {
     const api = eventsApi({
       "": () => page([ev(1)], { restarted: true, attempt: 3, more_expected: true, next: "f1" }),
@@ -318,7 +498,10 @@ describe("rightnow logs", () => {
       const overMcp = await followLogs({ session: sessionFor(api.url), id: RUN, io: mcp.io, follow: true, tail: null, after: null, clock: testClock() }).catch((e) => e);
       expect(overMcp).toBeInstanceOf(CliError);
       expect(overMcp.code).toBe("usage");
-      expect(overMcp.hint).toContain("--after <data.next>");
+      expect(overMcp.hint).toContain("same run and workspace");
+      expect(overMcp.hint).toContain("data.poll_after_s is null");
+      expect(overMcp.hint).toContain("set after to data.next");
+      expect(overMcp.hint).not.toMatch(/--after|[<>]/);
       expect(api.queries).toEqual([]);
     } finally {
       api.stop();
@@ -341,10 +524,10 @@ describe("rightnow logs", () => {
       const clock = testClock((slept) => {
         if (slept.length === 2) stop.abort();
       });
-      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
+      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: 200, after: null, clock });
       expect((r.data as { following: boolean }).following).toBe(false);
-      expect(r.text).toBe(`Stopped following. The run keeps going on RightNow.\nNext: rightnow logs ${RUN} --follow --after s2`);
-      expect(r.next).toEqual([{ argv: ["rightnow", "logs", RUN, "--follow", "--after", "s2", "--json"], tool: "rightnow_logs", arguments: { id: RUN, follow: true, after: "s2" } }]);
+      expect(r.text).toBe(`Stopped following. No stop request was sent.\nNext: rightnow logs ${RUN} --follow --tail 200 --after s2`);
+      expect(r.next).toEqual([{ argv: ["rightnow", "logs", RUN, "--follow", "--tail", "200", "--after", "s2", "--json"], tool: null, arguments: { id: RUN, follow: true, tail: 200, after: "s2" } }]);
       // It read one more round before the stop, and slept once.
       expect(api.queries).toEqual(["?limit=200", "?after=s1&limit=200"]);
     } finally {
@@ -388,6 +571,40 @@ describe("rightnow logs", () => {
       api.stop();
     }
   });
+
+  for (const [cursor, tail] of [["normal", 200], ["--cursor", 1], ["-dash", 200], ["--help", 1000], ["--", 8], ["--after", 2]] as const) {
+    test(`the next log read preserves --tail ${tail} and the opaque cursor ${cursor}`, async () => {
+      const api = eventsApi({
+        "": page([ev(1)], { more_expected: true, next: cursor }),
+        [cursor]: page(Array.from({ length: 150 }, (_, i) => ev(i + 2, { at_utc: null })), { next: "end" }),
+      });
+      try {
+        const opts = { session: sessionFor(api.url), id: RUN, io: testIo({ json: true }).io, follow: false, clock: testClock() };
+        const r = await followLogs({ ...opts, tail, after: null });
+        const step = r.next![0]!;
+        expect(step.tool).toBe("rightnow_logs");
+        expect(step.arguments).toEqual({ id: RUN, tail, after: cursor });
+        const afterFlag = cursor.startsWith("-") ? `--after=${cursor}` : `--after ${cursor}`;
+        expect(r.text).toBe(`Next: rightnow logs ${RUN} --follow --tail ${tail} ${afterFlag}`);
+        const flags = new Set(["follow", "json"]);
+        const parsed = parse(step.argv.slice(1), flags);
+        const agent = parse(argvOf(LOGS_COMMAND, step.arguments), flags);
+        expect(agent.words).toEqual(parsed.words);
+        expect(agent.flags.get("after")).toBe(cursor);
+        expect(agent.flags.get("tail")).toBe(String(tail));
+        expect(agent.flags.has("follow")).toBe(false);
+        expect(parsed.words).toEqual(["logs", RUN]);
+        expect(parsed.flags.get("follow")).toBeUndefined();
+        expect(parsed.flags.get("after")).toBe(cursor);
+        const resumed = await followLogs({ ...opts, tail: Number(parsed.flags.get("tail")), after: parsed.flags.get("after") as string });
+        const events = (resumed.data as { events: RunEvent[] }).events;
+        expect(events.map((e) => e.seq)).toEqual(Array.from({ length: 150 }, (_, i) => i + 2).slice(-tail));
+        expect(api.queries).toEqual(["?limit=200", `?after=${cursor}&limit=200`]);
+      } finally {
+        api.stop();
+      }
+    });
+  }
 
   test("next under --json: a run that ended points to its result, a run still posting reads on with --after, never --follow", async () => {
     const ended = eventsApi({ "": page([ev(1)], { order_state: "done", more_expected: false, next: "e1" }) });
@@ -534,7 +751,7 @@ test("a person's line never names the event's step, and --json keeps every step 
 
 test("a person reads the run as its page shows it first, from one read of its detail, then the log; --json reads the log alone", async () => {
   const live = {
-    schema: "optimization-run-live.v1", id: "0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f", phase: "running", stage: "kernel_work", now: "measuring_try", started_again: false,
+    schema: "optimization-run-live.v1", id: RUN, phase: "running", stage: "kernel_work", now: "measuring_try", started_again: false,
     started_at: "2026-12-06T08:00:00Z", ended_at: null, ends_by: "2026-12-06T10:00:00Z", updated_at: "2026-12-06T09:00:02Z",
     target: { metric: "ms_per_token", value_tenths_ms: 100, at_load: 8 }, target_verdict: "met",
     tries: [{ n: 1, kept: true, why: null, gain_pct: 20 }, { n: 2, kept: false, why: "not_faster", gain_pct: null }],
@@ -593,6 +810,87 @@ test("a person reads the run as its page shows it first, from one read of its de
   } finally {
     none.stop();
   }
+});
+
+test("a log keeps the event stream but cannot revive a disputed measurement", async () => {
+  const best = { stock_ms_per_token: 3.29, best_ms_per_token: 3, gain_pct: 9.5, at_load: 4, outputs: "identical", confirmed: true };
+  const live = { schema: "optimization-run-live.v1", id: RUN, phase: "ended", result: "gain_confirmed", best,
+    tries: [{ n: 1, kept: true, gain_pct: 9.5 }] };
+  const matched = { grade: { word: "exact" }, identical_on_tested: true, best, end: { result: "gain_confirmed" } };
+  for (const result of [matched, { ...matched, best: { ...best, at_load: 8 } },
+    { ...matched, identical_on_tested: false }, { ...matched, best: { ...best, gain_pct: 12 } }, undefined]) {
+    const api = eventsApi({ "": page([ev(1)]) }, { id: RUN, live }, { id: RUN, state: "confirmed", result });
+    try {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+      const text = person.outs.join("\n");
+      expect(person.outs).toContain(LOG_HEAD);
+      if (result === matched) expect(text).toContain("9.50% faster than stock");
+      else expect(text).not.toMatch(/%|gain confirmed|identical|settling|still pending/i);
+    } finally {
+      api.stop();
+    }
+  }
+});
+
+test("the log keeps events without projecting an old gain over a hold, disputed result or unsold settlement", async () => {
+  const best = { stock_ms_per_token: 3.29, best_ms_per_token: 3, gain_pct: 9.5, at_load: 4, outputs: "identical", confirmed: true };
+  const view = { schema: "optimization-run-live.v1", id: RUN, phase: "ended", result: "gain_confirmed",
+    best: { ...best, gain_pct: 13 }, tries: [{ n: 1, kept: true, gain_pct: 13 }] };
+  const result = { grade: { word: "exact" }, identical_on_tested: true, best, end: { result: "gain_confirmed" } };
+  const run = { id: RUN, state: "confirmed", order_state: "result_confirmed", result };
+  const settling = { ...run, step: { code: "settling", who: "us" }, end: "kit_not_taken" };
+  for (const [summary, live] of [
+    [settling, view],
+    [{ ...run, step: "no_kit", end: null }, view],
+    [{ ...run, step: "done", end: "stopped" }, view],
+    [{ id: RUN, state: "measuring", waiting_on: "review", step: "in_review", result: null }, { ...view, phase: "running" }],
+  ] as const) {
+    const api = eventsApi({ "": page([ev(1)]) }, { id: RUN, live }, summary);
+    try {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+      const text = person.outs.join("\n");
+      expect(person.outs).toContain(LOG_HEAD);
+      expect(text).not.toMatch(/%|gain confirmed|faster|identical/i);
+      if (summary === settling) {
+        expect(text).toMatch(/settling/i);
+        expect(text).not.toMatch(/not reported|still pending|charged|returned|\$/i);
+      } else expect(text).not.toMatch(/settling|still pending/i);
+    } finally {
+      api.stop();
+    }
+  }
+});
+
+test("the terminal log cannot finalize a return before the order or restore a disputed charge", async () => {
+  const stale = { held_cents: 900, at_most_cents: 900, charged_cents: 400, returned_cents: 500, return_reason: "unused" };
+  const full = { ...stale, charged_cents: 0, returned_cents: 900, return_reason: "our_fault" };
+  const pending = { id: RUN, state: "confirmed", order_state: "result_confirmed", step: { code: "settling", who: "us" } };
+  const final = { id: RUN, state: "failed", order_state: "run_failed", end: "kit_not_taken", step: { code: "no_kit", who: "nobody" } };
+  const read = async (run?: Record<string, unknown>, money = stale, result: string | null = "gain_confirmed", cost?: unknown) => {
+    const live = { schema: "optimization-run-live.v1", id: RUN, phase: "ended", result, money };
+    const api = eventsApi({ "": page([ev(1)]) }, { id: RUN, live, one_job: { cost } }, run);
+    try {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, io: person.io, follow: false, tail: null, after: null, clock: testClock() });
+      expect(api.details()).toBe(1);
+      expect(person.outs).toContain(LOG_HEAD);
+      return person.outs.join("\n");
+    } finally {
+      api.stop();
+    }
+  };
+  for (const run of [pending, { ...pending, end: "kit_not_taken" }]) {
+    for (const result of ["gain_confirmed", null]) {
+      const text = await read(run, stale, result);
+      expect(text).toMatch(/settling/i);
+      expect(text).not.toMatch(/charged|returned|back on your balance/i);
+    }
+  }
+  expect(await read()).not.toMatch(/charged|returned|back on your balance/i);
+  expect(await read(final, full, "ended_ours", stale)).not.toMatch(/charged|returned|back on your balance/i);
+  expect(await read(final, full, "ended_ours")).toContain("returned");
 });
 
 test("the logs tool promises an agent what its call returns: the log's events, never the run page's view a person reads", () => {
@@ -719,11 +1017,63 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
         // The JSON error document is the one the read failed with, plus `next`: the same follow from the last cursor shown.
         const plain = new CliError("server", "RightNow's answer was not JSON.", "network", e.hint);
         expect({ ...errorBody("logs", e), next: undefined }).toEqual({ ...errorBody("logs", plain), next: undefined });
-        expect(errorBody("logs", e).next).toEqual([{ argv: ["rightnow", "logs", RUN, "--follow", "--after", "g2", "--json"], tool: "rightnow_logs", arguments: { id: RUN, follow: true, after: "g2" } }]);
+        expect(errorBody("logs", e).next).toEqual([{ argv: ["rightnow", "logs", RUN, "--follow", "--after", "g2", "--json"], tool: null, arguments: { id: RUN, follow: true, after: "g2" } }]);
         // A person reads the error's own words, then the same read-on line Ctrl-C prints.
         expect(personHint(e, "logs").split("\n").at(-1)).toBe(`Next: rightnow logs ${RUN} --follow --after g2`);
         expect(errs.filter((l) => l.startsWith("Lost RightNow"))).toHaveLength(json ? 0 : 1);
       }
+    } finally {
+      api.stop();
+    }
+  });
+
+  for (const [status, seconds] of [[429, 900], [503, 595]] as const) {
+    test(`a ${status} whose Retry-After reaches the foreground deadline keeps the cursor without an early read`, async () => {
+      let calls = 0;
+      const api = eventsApi({
+        "": page([ev(1)], { more_expected: true, next: "--cursor" }),
+        "--cursor": () => ++calls === 1
+          ? new Response(null, { status, headers: { "Retry-After": String(seconds) } })
+          : page([ev(2)]),
+      });
+      try {
+        const clock = testClock();
+        const { io, events } = testIo({ json: true });
+        const result = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: 7, after: null, clock }).catch((e) => e);
+        expect(api.queries).toEqual(["?limit=200", "?after=--cursor&limit=200"]);
+        expect(clock.slept).toEqual([5_000]);
+        expect(result).toBeInstanceOf(CliError);
+        expect(result.code).toBe(status === 429 ? "rate_limited" : "server");
+        expect(result.data.retry_after_s).toBe(seconds);
+        expect(result.next.at(-1).argv).toEqual(["rightnow", "logs", RUN, "--follow", "--tail", "7", "--after=--cursor", "--json"]);
+        expect(events.map(e => e.event)).toEqual(["run_log"]);
+      } finally {
+        api.stop();
+      }
+    });
+  }
+
+  test("a timer waking early during Retry-After must wait the remainder on a monotonic clock", async () => {
+    let elapsed = 0;
+    let calls = 0;
+    const readAt: number[] = [];
+    const clock: WaitClock = {
+      now: () => Date.UTC(2026, 0, 1) + elapsed + (elapsed >= 5_000 ? 900_000 : 0),
+      mono: () => elapsed,
+      sleep: async (ms) => { elapsed += ms === 30_000 ? ms - 2 : ms; },
+    };
+    const api = eventsApi({
+      "": page([ev(1)], { more_expected: true, next: "busy" }),
+      busy: () => {
+        readAt.push(elapsed);
+        return ++calls === 1 ? new Response(null, { status: 429, headers: { "Retry-After": "30" } }) : page([ev(2)]);
+      },
+    });
+    try {
+      const { io } = testIo({ json: true });
+      const result = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
+      expect(readAt).toEqual([5_000, 35_000]);
+      expect(result.next?.[0]?.tool).toBe("rightnow_run");
     } finally {
       api.stop();
     }
@@ -775,7 +1125,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
     }
   });
 
-  test("a run that is not there, a sign-in that ended, an outdated CLI or a 4xx with no code ends the follow at once, now with the step that reads on", async () => {
+  test("a missing run, ended sign-in, outdated CLI or unreadable 4xx ends the follow. A rejected token gives no replay step", async () => {
     for (const [status, sent, code] of [[404, "not_found", "not_found"], [401, "signed_out", "signed_out"], [410, "cli_outdated", "cli_outdated"], [400, "", "server"]] as const) {
       const api = eventsApi({
         "": () => page([ev(1)], { more_expected: true, next: "n1" }),
@@ -788,6 +1138,12 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
         expect(e.code).toBe(code);
         expect(events.some((x) => x.event === "reconnecting")).toBe(false);
         expect(clock.slept).toEqual([5_000]);
+        if (status === 401) {
+          expect(e.next ?? []).toEqual([]);
+          expect(e.human).toBeUndefined();
+          expect(personHint(e, "logs")).not.toContain("--after");
+          continue;
+        }
         expect(e.next.at(-1).argv).toEqual(["rightnow", "logs", RUN, "--follow", "--after", "n1", "--json"]);
         expect(e.person).toEndWith(`\nNext: rightnow logs ${RUN} --follow --after n1`);
       } finally {
@@ -809,7 +1165,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
         if (slept.length === 2) stop.abort();
       });
       const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
-      expect(r.text).toBe(`Stopped following. The run keeps going on RightNow.\nNext: rightnow logs ${RUN} --follow --after k1`);
+      expect(r.text).toBe(`Stopped following. No stop request was sent.\nNext: rightnow logs ${RUN} --follow --after k1`);
     } finally {
       api.stop();
     }

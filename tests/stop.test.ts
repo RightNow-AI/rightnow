@@ -129,7 +129,8 @@ describe("rightnow stop", () => {
     expect(t.code).toBe(3);
     expect(t.screen).not.toContain("[y/N]");
     expect(t.screen).toContain("A run is stopped on its run page only, so nothing was sent.");
-    expect(t.screen).toContain(`Your step: end the run on its page, if you want it ended.`);
+    expect(t.screen.replace(/\s+/g, " ")).toContain("To end it now, press Stop run. This cannot be undone.");
+    expect(t.screen).not.toMatch(/withdraw/i);
     expect(times(t.screen, PAGE)).toBeGreaterThanOrEqual(1);
     expect(t.screen).not.toMatch(/Stop requested|Not stopped|Stop run [^ ]+\?/);
     expect(api.stops).toEqual([]);
@@ -260,6 +261,8 @@ describe("rightnow stop", () => {
     const agent = await cli({ RIGHTNOW_TOKEN: TOKEN, CLAUDECODE: "1" }, ["stop", ID, "--human"]);
     expect(agent.code).toBe(3);
     expect(agent.err).not.toContain("Git Bash");
+    expect(agent.err).toContain(`rightnow run ${ID} --wait --until done --human`);
+    expect(api.seen).toEqual([]);
   }, 60_000);
 
   test("a terminal a coding agent's host names (VS Code, Cursor, Codex, Claude Code) is refused, and nothing reaches RightNow", async () => {
@@ -283,7 +286,7 @@ describe("rightnow stop", () => {
     const person = await inTerminal(["withdraw", ID], "y\r", { TERM_PROGRAM: "vscode" });
     expect(person.code).toBe(3);
     expect(person.screen.replace(/\s+/g, " ")).toContain("Nothing was sent. This terminal is inside an editor or a coding agent, so it does not end a run.");
-    expect(person.screen).toContain(`Your step: end the run on its page, if you want it ended.`);
+    expect(person.screen.replace(/\s+/g, " ")).toContain("To prevent it from starting, press Withdraw. This cannot be undone.");
     expect(person.screen).toContain(PAGE);
     expect(person.screen).not.toContain("your own terminal");
     expect(person.screen).not.toContain("[y/N]");
@@ -400,7 +403,7 @@ describe("rightnow stop", () => {
     const tools = toolList() as { name: string; description: string; annotations: Record<string, unknown>; inputSchema: { properties: Record<string, unknown>; required?: string[] } }[];
     const tool = tools.find((t) => t.name === "rightnow_stop");
     expect(tool).toBeDefined();
-    expect(tool!.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, openWorldHint: true });
+    expect(tool!.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, openWorldHint: false });
     expect(Object.keys(tool!.inputSchema.properties)).toEqual(expect.arrayContaining(["id", "workspace"]));
     expect(Object.keys(tool!.inputSchema.properties)).not.toContain("yes");
     expect(tool!.inputSchema.required).toContain("id");
@@ -468,6 +471,67 @@ describe("a sign-in that may not stop or withdraw (S3)", () => {
     }
   }, 30_000);
 
+  test("a withdraw confirms only this run and a known withdrawal reason", async () => {
+    const ended = { id: ID, state: "failed", step: { code: "ended", who: "nobody" }, withdrawn_reason: "person" };
+    api.runAnswers.set(ID, { state: "waiting", waiting_on: "payment" });
+    try {
+      for (const body of [
+        { state: "measuring" }, { state: "failed", step: "ended" }, { ...ended, id: "run_other01" },
+        { ...ended, state: "waiting" }, { ...ended, step: "queued" }, { ...ended, withdrawn_reason: "unknown" },
+        { ...ended, withdrawn_reason: "future_reason" }, { ...ended, withdrawn_reason: null },
+        { ...ended, declined_reason: "operator" }, { ...ended, order_state: "quoted" }, { ...ended, waiting_on: "payment" },
+        { ...ended, waiting_on: "review" }, { ...ended, waiting_on: "unknown" },
+        { ...ended, end: "stopped" }, { ...ended, run_cancelled: true },
+      ]) {
+        api.withdrawAnswer = { status: 200, body };
+        api.withdrawals.length = 0;
+        const r = await inTerminal(["withdraw", ID], "y\r");
+        expect(r.code).toBe(7);
+        expect(api.withdrawals).toEqual([ID]);
+        expect(r.screen.replace(/\s+/g, " ")).toContain(`rightnow run ${ID} --workspace-id ws_test01`);
+        expect(r.screen).not.toMatch(/Withdrew|rightnow withdraw|rightnow stop|run_other01/);
+      }
+      for (const [withdrawn_reason, words] of [
+        ["person", `Withdrew run ${ID}.`],
+        ["quote_lapsed", "The quote expired."],
+        ["unquoted_lapsed", "The request expired before it was priced."],
+        ["replaced", "A newer request replaced it."],
+      ] as const) {
+        api.withdrawAnswer = { status: 200, body: { ...ended, withdrawn_reason, order_state: "withdrawn" } };
+        api.withdrawals.length = 0;
+        const ok = await inTerminal(["withdraw", ID], "y\r");
+        expect(ok.code).toBe(0);
+        expect(api.withdrawals).toEqual([ID]);
+        expect(ok.screen.replace(/\s+/g, " ")).toContain(words);
+        expect(ok.screen).not.toMatch(/run it again|rightnow optimize|rightnow withdraw/);
+      }
+    } finally {
+      api.withdrawAnswer = null;
+      api.runAnswers.delete(ID);
+      api.withdrawals.length = 0;
+    }
+  }, 120_000);
+
+  test("a confirmed withdrawal with an unfamiliar refusal does not prompt a second withdrawal", async () => {
+    api.runAnswers.set(ID, { state: "waiting", waiting_on: "payment" });
+    api.withdrawAnswer = { status: 409, body: { error: { code: "future_withdrawal_refusal" } } };
+    api.withdrawals.length = 0;
+    try {
+      const r = await inTerminal(["withdraw", ID], "y\r");
+      expect(api.withdrawals).toEqual([ID]);
+      expect(r.code).toBe(3);
+      const text = r.screen.split("[y/N]").at(-1)!.replace(/\s+/g, " ");
+      expect(text).toContain(ID);
+      expect(text).toContain("rightnow run " + ID);
+      expect(text).toContain("--workspace-id ws_test01");
+      expect(text).not.toMatch(/run the (same )?command again|rightnow withdraw|future_withdrawal_refusal|Withdrew/i);
+    } finally {
+      api.withdrawAnswer = null;
+      api.runAnswers.delete(ID);
+      api.withdrawals.length = 0;
+    }
+  }, 30_000);
+
   test("a withdraw RightNow refuses for its scope after /me said it may names the run's page and no sign-in", async () => {
     api.runAnswers.set(ID, { state: "waiting", waiting_on: "payment" });
     api.withdrawAnswer = { status: 403, body: { error: { code: "insufficient_scope" } } };
@@ -498,7 +562,7 @@ describe("a sign-in that may not stop or withdraw (S3)", () => {
  * then the connection ends. `empty`: a 200 with no body, as a middlebox makes. `proxy503`: a proxy's own 503 page after
  * it passed the request on.
  */
-async function endFront(how: "cut" | "empty" | "proxy503"): Promise<{ url: string; posts: () => number; stop: () => void }> {
+async function endFront(how: "cut" | "empty" | "proxy503", workspaceId: string | null = "ws_test01"): Promise<{ url: string; posts: () => number; stop: () => void }> {
   let posts = 0;
   const open = new Set<Socket>();
   const server = createServer((s) => {
@@ -511,7 +575,7 @@ async function endFront(how: "cut" | "empty" | "proxy503"): Promise<{ url: strin
       head += d.toString("latin1");
       if (!head.includes("\r\n\r\n")) return;
       if (head.startsWith("GET /me ")) {
-        const me = JSON.stringify({ workspace: { id: "ws_test01", name: "Test" }, scope: "optimizations optimizations:request" });
+        const me = JSON.stringify({ workspace: { id: workspaceId, name: "Test", slug: "sample" }, scope: "optimizations optimizations:request" });
         s.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${me.length}\r\nConnection: close\r\n\r\n${me}`);
         return;
       }
@@ -553,6 +617,23 @@ describe("a withdraw whose answer did not come back whole", () => {
     }
   }, 60_000);
 
+  test("an unconfirmed workspace ID leaves only the original run page after a lost reply", async () => {
+    for (const workspaceId of [null, "invalid id"]) {
+      const front = await endFront("empty", workspaceId);
+      try {
+        const r = await inTerminal(["withdraw", ID], "y\r", { RIGHTNOW_API_URL: front.url });
+        expect(r.code).toBe(7);
+        expect(front.posts()).toBe(1);
+        const hint = r.screen.split("[y/N]").at(-1)!.replace(/\s+/g, " ");
+        expect(hint).toContain("Confirm the original workspace");
+        expect(hint).toContain(PAGE);
+        expect(hint).not.toMatch(/rightnow (run|withdraw|stop)\b|invalid id|--workspace-id/);
+      } finally {
+        front.stop();
+      }
+    }
+  });
+
   test("is answer_lost: never 'Could not reach RightNow' or a done line, retry_safe false, the run read first and no line that ends a run", async () => {
     for (const act of ["withdraw"] as const) {
       const page = `If it still waits to start, withdraw it on its page: ${PAGE}`;
@@ -571,7 +652,7 @@ describe("a withdraw whose answer did not come back whole", () => {
           expect(front.posts(), what).toBe(sends);
           expect(said, what).toContain(`The ${act} may have reached RightNow, but its answer did not come back whole.`);
           // A person reads where it stands first, then the page: never a line that ends the run.
-          expect(said, what).toContain(`See where it stands first: rightnow run ${ID} ${page}`);
+          expect(said, what).toContain(`See where it stands first: rightnow run ${ID} --workspace-id ws_test01 --workspace sample ${page}`);
           expect(r.screen, what).not.toMatch(/Could not reach|Stop requested|Withdrew|Nothing was sent/);
           for (const line of ["rightnow stop", "rightnow withdraw", "--yes"]) expect(r.screen.split("[y/N]").at(-1), `${what}: ${line}`).not.toContain(line);
         } finally {

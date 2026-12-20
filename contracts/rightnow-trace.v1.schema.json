@@ -13,11 +13,11 @@
       "enum": ["import", "metrics", "record"]
     },
     "arrivals": {
-      "description": "measured: each row's t_ms is when that request arrived. synthetic: arrival times were drawn to match a measured rate (source metrics).",
+      "description": "Measured rows record request arrival times. For metrics, the CLI generates synthetic times within the window. A completion count cannot establish offered traffic or concurrency.",
       "enum": ["measured", "synthetic"]
     },
     "counts": {
-      "description": "engine: token counts are the engine's own usage numbers. estimated: counted on the customer's machine without the model's tokenizer.",
+      "description": "Engine counts come from usage numbers or aggregate counters. With metrics the CLI generates input and output lengths separately. Estimated counts are calculated locally.",
       "enum": ["engine", "estimated"]
     },
     "engine": { "enum": ["vllm", "sglang", "other", "unknown"] },
@@ -29,7 +29,7 @@
       "const": ["t_ms", "input_tokens", "cached_tokens", "output_tokens", "stream", "session", "prefix_group", "prefix_tokens"]
     },
     "rows": {
-      "description": "One row a request, sorted by t_ms. t_ms: milliseconds from the trace's start. cached_tokens: input tokens the engine reported as cached (0 when unknown). stream: 1 streamed, 0 not. session: a small number shared by the turns of one conversation (0 none). prefix_group: a small number shared by requests that start with the same prefix (0 none); prefix_tokens: how many tokens that shared prefix holds.",
+      "description": "Rows are sorted by t_ms, milliseconds from the start. cached_tokens counts input tokens marked as cached, estimated from the cache hit share for metrics and zero when unknown. stream stores the request flag, with a default of 1 for import and metrics and 0 for record. It cannot establish whether a reply streamed. session and prefix_group are local group numbers, zero if unspecified. prefix_tokens is the length of the grouped prefix.",
       "type": "array",
       "minItems": 1,
       "maxItems": 1000000,

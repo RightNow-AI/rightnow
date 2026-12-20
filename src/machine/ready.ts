@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { fmt } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
+import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
 import type { Check, Report } from "./doctor.ts";
 
@@ -209,6 +210,8 @@ function checkNote(c: Check, r: Report): string {
     case "user":
       return c.value === "root" ? "the kit runs as root too" : "";
     case "agent_skill":
+      if (c.state === "false" && c.value === VERSION) return SKILL_DIFF;
+      if (typeof c.value === "string" && skillNewer(c.value)) return `CLI ${VERSION}. Check --version with the newer CLI's full path.`;
       return c.state === "false" ? `this is ${VERSION}, run rightnow setup agent` : "";
     case "bun_env": {
       const them = String(c.value).includes(" ") ? "them" : "it";

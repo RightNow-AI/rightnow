@@ -1,4 +1,5 @@
-import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { replaceKitFile } from "./record.ts";
 import { join } from "node:path";
 import type { Next } from "../core/output.ts";
 import type { Manifest } from "./manifest.ts";
@@ -7,10 +8,9 @@ import { onlyMine, SELF, type Owner } from "./owner.ts";
 /**
  * Where the engine build a kit was made for comes from: a public image by its digest, and the engine's own wheels folder.
  * A build between two releases cannot be installed by its version alone, so a person whose engine differs needs one exact
- * line. Both are optional, each in one strict shape, and read in three places (openKit): the signed list, the kit's own
- * manifest.json, and what RightNow answered beside the kit when it was pulled (ENGINE_FILE). The first two are signed: once
- * either of them names either member, the answer is not read at all. The answer is not signed, and whoever hands on a copy
- * of the folder can write it, so it may name only an image the engines' makers publish (ANSWERED_REPOS).
+ * line. The outer signed list can supply either member. Only when both are absent can openKit use the checked
+ * answer kept at pull (ENGINE_FILE). The inner manifest.json supplies neither, including in older kits.
+ * Every image suggestion needs an exact digest and an approved repository (ANSWERED_REPOS).
  * rightnow prints the lines and never runs one: installing an engine is the person's to do.
  */
 export interface EngineSource {
@@ -20,7 +20,7 @@ export interface EngineSource {
   wheels: string | null;
 }
 
-/** The engine source a kit opens with, and whether a signed place says it: only a signed line is ever a next step. */
+/** Only a line from the outer signed list can appear as a next step. */
 export interface KitEngine extends EngineSource {
   signed: boolean;
 }
@@ -32,36 +32,36 @@ const WHEELS = /^https:\/\/wheels\.vllm\.ai\/[0-9a-f]{40}\/$/;
 export const isEngineImage = (v: unknown): v is string => typeof v === "string" && IMAGE.test(v);
 export const isEngineWheels = (v: unknown): v is string => typeof v === "string" && WHEELS.test(v);
 
-/**
- * The only images an answer that is not signed may name: the public repositories of the engines' own makers, each matched
- * whole, as the wheels' host is. A signed place may name any repository.
- */
+/** Compare the whole repository name. A signature alone does not select an installation source. */
 export const ANSWERED_REPOS: readonly string[] = ["vllm/vllm-openai", "lmsysorg/sglang"];
+const installableImage = (v: unknown): v is string =>
+  isEngineImage(v) && ANSWERED_REPOS.includes(v.slice(0, v.indexOf("@")));
 
 const NONE: EngineSource = { image: null, wheels: null };
 const fields = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
-/** Whether a place carries either member, null included: the packer writes null for one it knows it leaves out. */
+/** Check presence before filtering so a withheld image cannot be replaced from a second source. */
 export const saysEngine = (v: unknown): boolean => "engine_image" in fields(v) || "engine_wheels" in fields(v);
 
-/** The two members of a signed place; null when it carries neither. A member that fails its shape reads as null. */
+// An older signed inventory can still describe an image that cannot be suggested.
+// Keep a present source even if both installation values are withheld.
 export function signedEngine(v: unknown): EngineSource | null {
   const o = fields(v);
-  return saysEngine(o) ? { image: isEngineImage(o.engine_image) ? o.engine_image : null, wheels: isEngineWheels(o.engine_wheels) ? o.engine_wheels : null } : null;
+  if (!saysEngine(o)) return null;
+  const image = installableImage(o.engine_image) ? o.engine_image : null;
+  return { image, wheels: isEngineWheels(o.engine_wheels) ? o.engine_wheels : null };
 }
 
 /** The two members of an answer that is not signed: one that fails its shape, or an image of another repository, is dropped, so it is never kept or printed. */
 export function answeredMembers(v: unknown): EngineSource {
-  const e = signedEngine(v) ?? NONE;
-  return { image: e.image !== null && ANSWERED_REPOS.includes(e.image.slice(0, e.image.indexOf("@"))) ? e.image : null, wheels: e.wheels };
+  const { image, wheels } = signedEngine(v) ?? NONE;
+  return { image, wheels };
 }
 
-/** The signed places, first to last, each member from the first that names it; `answer` only when neither carries one. */
-export function kitEngine(places: readonly (EngineSource | null)[], answer: () => EngineSource): KitEngine {
-  const said = places.filter((p) => p !== null);
-  if (said.length === 0) return { ...answer(), signed: false };
-  const of = (k: keyof EngineSource) => said.find((p) => p[k] !== null)?.[k] ?? null;
-  return { image: of("image"), wheels: of("wheels"), signed: true };
+/** The outer list decides both members as a unit. Never combine two sources. */
+export function kitEngine(list: Manifest, answer: () => EngineSource): KitEngine {
+  const signed = signedEngine(list);
+  return signed === null ? { ...answer(), signed: false } : { ...signed, signed: true };
 }
 
 /**
@@ -81,9 +81,7 @@ export function keepEngine(dir: string, e: EngineSource, mode = 0o600): void {
   if (e.image === null && e.wheels === null) return rmSync(path, { force: true });
   const kept = keptEngine(dir);
   if (kept.image === e.image && kept.wheels === e.wheels) return;
-  rmSync(`${path}.new`, { force: true });
-  writeFileSync(`${path}.new`, `${JSON.stringify({ ...(e.image !== null ? { engine_image: e.image } : {}), ...(e.wheels !== null ? { engine_wheels: e.wheels } : {}) })}\n`, { mode });
-  renameSync(`${path}.new`, path);
+  replaceKitFile(path, `${JSON.stringify({ ...(e.image !== null ? { engine_image: e.image } : {}), ...(e.wheels !== null ? { engine_wheels: e.wheels } : {}) })}\n`, mode);
 }
 
 /** The kept answer of the kit in `dir`; nothing when there is none, it does not read, or another account could have written it. */
@@ -105,20 +103,20 @@ export function keptEngine(dir: string, owner: Owner = SELF): EngineSource {
  */
 export function engineInstall(order: Pick<Manifest["order"], "engine" | "engine_version">, e: EngineSource): string[] | null {
   const lines = [
-    ...(e.image !== null ? [`docker pull ${e.image}`] : []),
-    ...(e.wheels !== null && order.engine === "vllm" ? [`pip install "vllm==${order.engine_version}" --extra-index-url ${e.wheels}`] : []),
+    ...(installableImage(e.image) ? [`docker pull ${e.image}`] : []),
+    ...(isEngineWheels(e.wheels) && order.engine === "vllm" ? [`pip install "vllm==${order.engine_version}" --extra-index-url ${e.wheels}`] : []),
   ];
   return lines.length > 0 ? lines : null;
 }
 
-/** The lines a step gives, and whether a signed place names them, as its data says both. */
+/** The lines a step gives and whether the outer signed list names them. */
 export interface EngineLines {
   engine_install: string[];
   engine_install_signed: boolean;
 }
 
 /**
- * Those lines as next steps, only when a signed place names them: `next` holds what an agent may run as it is. No rightnow
+ * Those lines as next steps, only when the outer signed list names them. `next` holds what an agent may run as it is. No rightnow
  * command and no MCP tool, so an agent shows them and the person says yes first.
  */
 export const installSteps = (e: Partial<EngineLines> | null | undefined): Next[] =>

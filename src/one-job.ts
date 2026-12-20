@@ -15,7 +15,10 @@ import { pathArg } from "./core/files.ts";
  */
 
 const GPU_KIND = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const MAX_CANDIDATES = 4;
+const MAX_REQUEST_CHOICES = 4;
+// A saved order can name its original GPU and up to four alternatives.
+// The check and request commands have a separate input limit.
+export const MAX_ORDER_CHOICES = 5;
 const MAX_GPUS = 64;
 const MAX_LOADS = 8;
 /** A bench file holds numbers for at most six loads: a few kilobytes. Anything past a megabyte is not one. */
@@ -41,8 +44,9 @@ const COUNT_DIGITS = /^[0-9]{1,9}$/;
  * one way: --count, or kind:N, never both, so no count typed is ever dropped.
  */
 export function candidatesOf(gpuArg: string, count: number | undefined): Candidate[] {
-  const parts = gpuArg.split(",").map((x) => x.trim().toLowerCase()).filter((x) => x !== "");
-  if (parts.length === 0 || parts.length > MAX_CANDIDATES) throw usage(`--gpu takes one to ${MAX_CANDIDATES} GPU types, comma separated, such as b200,h200.`);
+  const parts = gpuArg.split(",").map((x) => x.trim().toLowerCase());
+  if (parts.includes("")) throw usage("Empty GPU choice.", "Fill in the missing GPU type or remove the extra comma.");
+  if (parts.length > MAX_REQUEST_CHOICES) throw usage(`--gpu takes one to ${MAX_REQUEST_CHOICES} GPU types, comma separated, such as b200,h200.`);
   if (count !== undefined && parts.some((x) => x.includes(":"))) {
     throw usage("Give each count as --count or as kind:N in --gpu, not both.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
   }
@@ -53,7 +57,10 @@ export function candidatesOf(gpuArg: string, count: number | undefined): Candida
     const [kind, c] = fields;
     if (!kind || !GPU_KIND.test(kind)) throw usage("--gpu takes GPU types as RightNow names them, such as b200, or b200:2 with its count.");
     const n = c === undefined ? count : COUNT_DIGITS.test(c) ? Number(c) : undefined;
-    if (n === undefined || !Number.isInteger(n) || n < 1 || n > MAX_GPUS) throw usage("Each GPU type needs a count: --count N, or kind:N in --gpu.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
+    if (c === undefined && count === undefined) throw usage("Each GPU type needs a count: --count N, or kind:N in --gpu.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
+    if (n === undefined || !Number.isInteger(n) || n < 1 || n > MAX_GPUS) {
+      throw usage(`The GPU count in ${c === undefined ? "--count" : "kind:N"} must be a whole number from 1 to ${MAX_GPUS}.`);
+    }
     if (out.some((x) => x.gpu_kind === kind)) throw usage(`--gpu names ${kind} twice.`);
     out.push({ gpu_kind: kind, gpu_count: n });
   }
@@ -76,10 +83,13 @@ export function targetOf(p: Parsed): Target | null {
   const value = num(p, "target-ms", 0.1, TARGET_MS_MAX);
   const load = num(p, "at-load", 1, 256);
   if (value === undefined && load === undefined) return null;
-  if (value === undefined || load === undefined || !Number.isInteger(load)) {
-    throw usage("--target-ms and --at-load go together: the ms a token to reach, at how many requests at once.", "Such as --target-ms 12 --at-load 8.");
+  if (load !== undefined && !Number.isInteger(load)) throw usage("--at-load needs a whole number of requests in flight from 1 to 256.");
+  if (value !== undefined && Math.round(value * 10) / 10 !== value) throw usage("--target-ms takes one decimal at most.");
+  if (value === undefined || load === undefined) {
+    throw usage("--target-ms and --at-load go together.", load === undefined
+      ? "Keep --target-ms. How many requests should be in flight at once? Use that count for --at-load. Keep requests per second separate."
+      : "Keep --at-load. How many ms per output token after the first should --target-ms allow?");
   }
-  if (Math.round(value * 10) / 10 !== value) throw usage("--target-ms takes one decimal at most, such as 12.5.");
   return { metric: "ms_per_token", value, at_load: load };
 }
 
@@ -88,6 +98,33 @@ const pct = (v: unknown): { p50: number | null; p90: number | null; p99: number 
   const o = typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
   return { p50: numOrNull(o.p50), p90: numOrNull(o.p90), p99: numOrNull(o.p99) };
 };
+
+/**
+ * Yours today has no error counts. Project only complete loads, preserving sparse legacy
+ * measurements without counters. The printed suggestion and the later file read use this same rule.
+ */
+export function comparisonLoads(rows: readonly unknown[]) {
+  if (!rows.length || rows.length > MAX_LOADS) return null;
+  const loads = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+    const o = row as Record<string, unknown>;
+    const concurrency = numOrNull(o.concurrency, 4096);
+    if (concurrency === null || !Number.isInteger(concurrency) || concurrency < 1) return null;
+    if (o.ok !== undefined || o.requests !== undefined) {
+      if (typeof o.ok !== "number" || !Number.isSafeInteger(o.ok) || o.ok !== o.requests || o.ok < concurrency) return null;
+    }
+    const errors = o.errors;
+    if (errors !== undefined && (!errors || typeof errors !== "object" || Array.isArray(errors) || Object.values(errors).some(n => n !== 0))) return null;
+    const tok = pct(o.tok_s_per_user).p50;
+    const gap = pct(o.ms_per_token);
+    const first = pct(o.ttft_ms);
+    const total = numOrNull(o.throughput_tok_s);
+    if (first.p50 === null && gap.p50 === null && (tok ?? 0) === 0 && (total ?? 0) === 0) return null;
+    loads.push({ concurrency, tok_s_per_user: tok, ms_per_token: gap, ttft_ms: first, throughput_tok_s: total });
+  }
+  return loads;
+}
 
 /**
  * Yours today: the bench file the person measured with their yes, as the order's yours_today record. Numbers and closed
@@ -122,15 +159,10 @@ export function yoursTodayOf(file: string, today: Candidate, engine: string | un
   } catch {
     throw notBench();
   }
-  if (doc.schema !== "rightnow-bench.v1" || !Array.isArray(doc.loads)) throw usage("--yours-today takes a rightnow-bench.v1 file, as rightnow bench --out writes it.");
-  const loads = (doc.loads as unknown[]).slice(0, MAX_LOADS).flatMap((l) => {
-    const o = typeof l === "object" && l !== null ? (l as Record<string, unknown>) : {};
-    const concurrency = numOrNull(o.concurrency, 4096);
-    if (concurrency === null || !Number.isInteger(concurrency) || concurrency < 1) return [];
-    const tok = typeof o.tok_s_per_user === "object" && o.tok_s_per_user !== null ? numOrNull((o.tok_s_per_user as Record<string, unknown>).p50) : null;
-    return [{ concurrency, tok_s_per_user: tok, ms_per_token: pct(o.ms_per_token), ttft_ms: pct(o.ttft_ms), throughput_tok_s: numOrNull(o.throughput_tok_s) }];
-  });
-  if (loads.length === 0) throw usage("That bench file holds no load that ran.", "Measure again with the person's yes: rightnow bench --url ENGINE --model SERVED_NAME --out yours-today.json");
+  if (!doc || doc.schema !== "rightnow-bench.v1" || !Array.isArray(doc.loads)) throw notBench();
+  const loads = comparisonLoads(doc.loads);
+  if (!loads) throw usage("This benchmark has an incomplete or unusable load.",
+    "Review requests, successes and errors in the saved file. To continue without a comparison, omit --yours-today and its --today-* flags, or measure again with permission.");
   const measured = typeof doc.started_utc === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(doc.started_utc) ? doc.started_utc : null;
   return {
     schema: "rightnow-bench.v1",
@@ -157,6 +189,7 @@ export function oneJobAsk(p: Parsed, gpuArg: string, count: number | undefined, 
   const target = targetOf(p);
   const todayArg = str(p, "today-gpu");
   // --count is --gpu's: --today-gpu takes it for a bare kind, and its own kind:N beside it.
+  if (todayArg?.includes(",")) throw usage("--today-gpu takes one measured GPU type and count, such as kind:2.");
   const today = todayArg !== undefined ? candidatesOf(todayArg, todayArg.includes(":") ? undefined : count)[0]! : candidates[0]!;
   const file = str(p, "yours-today");
   const yoursToday = file !== undefined ? yoursTodayOf(file, today, engine, engineVersion) : null;
@@ -170,14 +203,14 @@ export function oneJobAsk(p: Parsed, gpuArg: string, count: number | undefined, 
  * and over MCP. The CLI's own reading of each flag, never the text as typed: kinds in lower case, one --count when every
  * candidate has the same.
  */
-export function askFlags(a: ReturnType<typeof oneJobAsk>, yoursTodayPath: string | undefined): Record<string, string | undefined> {
+export function askFlags(a: ReturnType<typeof oneJobAsk>, yoursTodayPath: string | undefined) {
   const count = a.candidates[0]!.gpu_count;
   const one = a.candidates.every((c) => c.gpu_count === count);
   return {
     gpu: one ? a.candidates.map((c) => c.gpu_kind).join(",") : a.candidates.map((c) => `${c.gpu_kind}:${c.gpu_count}`).join(","),
-    count: one ? String(count) : undefined,
-    "target-ms": a.target ? String(a.target.value) : undefined,
-    "at-load": a.target ? String(a.target.at_load) : undefined,
+    count: one ? count : undefined,
+    "target-ms": a.target?.value,
+    "at-load": a.target?.at_load,
     "yours-today": a.yoursToday !== null ? yoursTodayPath : undefined,
     "today-gpu": a.todayGpu ? `${a.todayGpu.gpu_kind}:${a.todayGpu.gpu_count}` : undefined,
   };
@@ -210,8 +243,8 @@ export function oneJobClosed(e: unknown, oneJob: boolean, todayLine: string): un
     return new CliError("one_job_closed", "RightNow does not take a target or several GPU types in one run.", "refused", `Nothing was asked. Ask for one GPU type with no target: ${todayLine}`);
   }
   if (e.code === "order_invalid") {
-    return new CliError("order_invalid", "RightNow refused the ask: the model, a GPU type or its count, the target, the preference or the engine is not one it takes.", "refused",
-      "Nothing was asked. Check the model (org/name on Hugging Face), each GPU type and its count, and the target with the person, then run it again with the same target.");
+    return new CliError("order_invalid", "RightNow could not accept the request. The response did not identify which setting to change.", "refused",
+      "Review the model ID, GPU types, counts and runtime with the person. Keep the same target. Ask before checking a change.");
   }
   return e;
 }
@@ -237,7 +270,7 @@ export interface CandidateAnswer {
 
 export function readCandidates(v: unknown): CandidateAnswer[] | null {
   if (!Array.isArray(v)) return null;
-  return v.slice(0, MAX_CANDIDATES).map((c) => {
+  return v.slice(0, MAX_ORDER_CHOICES).map((c) => {
     const o = typeof c === "object" && c !== null ? (c as Record<string, unknown>) : {};
     const f = typeof o.fit === "object" && o.fit !== null ? (o.fit as Record<string, unknown>) : {};
     const kind = typeof o.gpu_kind === "string" && GPU_KIND.test(o.gpu_kind) ? o.gpu_kind : null;
@@ -346,7 +379,7 @@ export const usd = (cents: number): string => `$${(cents / 100).toLocaleString("
  * data.not_yet and an order's 422 not_yet (error.data.not_yet). RightNow's own list (its reach rules), in its order.
  */
 export const NOT_YET = ["over_size", "gpus_unproven", "multi_gpu", "compare", "not_text", "speech", "architecture", "quantized", "remote_code", "pickle_weights", "gated",
-  "internal", "unreadable", "trillion", "listing_unread", "size_unknown", "high_load", "first_token", "outputs_not_offered", "extras_not_offered", "listing_extras", "quote_unavailable"] as const;
+  "internal", "unreadable", "trillion", "listing_unread", "size_unknown", "high_load", "first_token", "outputs_not_offered", "extras_not_offered", "listing_extras", "quote_unavailable", "weights_gguf_only", "weights_pickle_only"] as const;
 
 /**
  * A not_yet reason as a person reads it: the reason alone, said as what stops this run, with no promise of when that
@@ -367,10 +400,11 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   speech: "this run needs a text model, not a speech model",
   architecture: "this run does not take this model's architecture",
   quantized: "this run does not take this weight format",
-  remote_code: "this run does not take a model that ships its own code",
-  pickle_weights: "this run needs safetensors weights",
+  // Either category can describe more than one failure in the model files.
+  remote_code: "this run cannot use the model files",
+  pickle_weights: "this run cannot use the model files",
   gated: "the model is gated on Hugging Face",
-  internal: "Hugging Face does not show this model publicly",
+  internal: "model not found or private. Check the model ID and revision",
   unreadable: "the model did not read on Hugging Face",
   trillion: "the model is in the trillion range",
   listing_unread: "the Hub's file list did not read whole",
@@ -381,6 +415,15 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   extras_not_offered: "this run does not offer those extras for this model",
   listing_extras: "this run cannot use some files the model ships",
   quote_unavailable: "its price could not be set",
+  // The engine's two model-door reasons: the fact here, the step on the Next line (NOT_YET_REPOSITORY).
+  weights_gguf_only: "the repository's weights are GGUF files",
+  weights_pickle_only: "the repository's weights are .bin or .pt files",
+};
+
+/** The repository to name instead, for a reason about the repository's weight files: the console's step, said once. */
+export const NOT_YET_REPOSITORY: Readonly<Record<string, string>> = {
+  weights_gguf_only: "the repository with the model's original .safetensors weights",
+  weights_pickle_only: "the repository with the model's .safetensors weights",
 };
 
 /**
@@ -391,8 +434,9 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
  */
 const NOT_YET_GPU: readonly string[] = ["gpus_unproven", "multi_gpu", "compare", "high_load"];
 const NOT_YET_SIZE: readonly string[] = ["over_size"];
-export function notYetNext(word: string): "gpu" | "size" | "page" {
-  return NOT_YET_GPU.includes(word) ? "gpu" : NOT_YET_SIZE.includes(word) ? "size" : "page";
+export function notYetNext(word: string): "gpu" | "size" | "repository" | "page" {
+  return NOT_YET_GPU.includes(word) ? "gpu" : NOT_YET_SIZE.includes(word) ? "size"
+    : Object.hasOwn(NOT_YET_REPOSITORY, word) ? "repository" : "page";
 }
 
 /** A not_yet word as a person reads it: its own words, or a word not listed as itself with spaces. */
@@ -404,7 +448,8 @@ export function notYetWords(word: string): string {
  * The candidates and At most as aligned rows a person reads: one GPU type a row, with its fit and any reason RightNow
  * named for it, then the one figure. No level, and no line of what the figure is made of.
  */
-export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null, runCents: number | null = null): [string, string][] {
+export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null, runCents: number | null = null,
+  requestedCount = cands?.length): [string, string][] {
   const rows: [string, string][] = [];
   for (const c of cands ?? []) {
     const why = c.level === "not_yet" && c.not_yet ? notYetWords(c.not_yet) : null;
@@ -412,7 +457,11 @@ export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null,
     const said = why === null ? FIT_WORDS[c.fit.verdict] : c.fit.verdict === "unknown" ? why : `${FIT_WORDS[c.fit.verdict]} (${why})`;
     rows.push([`${c.gpu_count ?? "?"}x ${gpuName(c.gpu_kind)}`, said]);
   }
-  rows.push(...atMostRows(quote, runCents, cands));
+  // A partial answer or an unknown available choice cannot identify the kit's GPU.
+  // A type that cannot fit is never the type to name in the kit instructions.
+  const possible = cands?.filter(c => c.level !== "not_yet" && !c.not_yet && c.fit.verdict !== "does_not_fit");
+  const confirmed = cands?.length === requestedCount && possible?.every(c => c.fit.verdict !== "unknown");
+  rows.push(...atMostRows(quote, runCents, confirmed ? possible : null));
   if (quote?.ends_by) rows.push(["ends by", utcWords(quote.ends_by)]);
   return rows;
 }
@@ -526,7 +575,7 @@ export function readRunOneJob(b: Record<string, unknown>): RunOneJob | null {
   const bf = o(b.best_fit);
   const bk = kind(bf.gpu_kind);
   const bc = count(bf.gpu_count);
-  const fit_table = (Array.isArray(b.fit_table) ? b.fit_table : []).slice(0, MAX_CANDIDATES).map((r) => {
+  const fit_table = (Array.isArray(b.fit_table) ? b.fit_table : []).slice(0, MAX_ORDER_CHOICES).map((r) => {
     const x = o(r);
     const src = x.cents_per_hour_source === "their" || x.cents_per_hour_source === "default" ? x.cents_per_hour_source : "unknown";
     // The detail sends its readings flat (stock_ms_per_token, ours_ms_per_token); a nested reading is read too.
@@ -534,7 +583,7 @@ export function readRunOneJob(b: Record<string, unknown>): RunOneJob | null {
     const ours = numOrNull(x.ours_ms_per_token, 1e6) ?? p50(x.ours);
     return { gpu_kind: kind(x.gpu_kind), gpu_count: count(x.gpu_count), stock_ms: stock, ours_ms: ours, verdict: pick(x.verdict, VERDICTS), gpus_needed: count(x.gpus_needed), cents_per_hour: src === "their" ? cents(x.cents_per_hour) : null, source: src } as FitRow;
   });
-  const kits = (Array.isArray(b.kits) ? b.kits : []).slice(0, MAX_CANDIDATES).flatMap((k) => {
+  const kits = (Array.isArray(b.kits) ? b.kits : []).slice(0, MAX_ORDER_CHOICES).flatMap((k) => {
     const x = o(k);
     const gk = kind(x.gpu_kind);
     // A kit not made yet has no id: its row still says its state.
@@ -578,7 +627,7 @@ function costRows(c: RunCost | null): [string, string | null][] {
 }
 
 /** The run's one-job part as a person reads it: rows, then the fit table, one GPU type a line. */
-export function runOneJobLines(j: RunOneJob): { rows: [string, string | null][]; table: { head: string[]; rows: (string | number | null)[][] } | null } {
+export function runOneJobLines(j: RunOneJob, canPull = false): { rows: [string, string | null][]; table: { head: string[]; rows: (string | number | null)[][] } | null } {
   const rowsOut: [string, string | null][] = [
     ["target", j.target ? targetWords(j.target) : null],
     ["best fit", j.best_fit ? `${j.best_fit.gpu_count}x ${gpuName(j.best_fit.gpu_kind)}${j.best_fit.reason === "lowest_cost_meeting_target" ? " (the lowest cost that meets the target)" : j.best_fit.reason === "best_measured_no_target" ? " (the best measured)" : ""}` : null],
@@ -586,7 +635,7 @@ export function runOneJobLines(j: RunOneJob): { rows: [string, string | null][];
     ...costRows(j.cost),
     ...j.kits.map((k): [string, string | null] => [`kit ${gpuName(k.gpu_kind)}`, k.state === "not_offered"
       ? `not offered${k.not_offered_why && k.not_offered_why !== "unknown" ? `, ${NOT_OFFERED_WORDS[k.not_offered_why]}` : ""}`
-      : `${k.state.replace(/_/g, " ")}${k.gain_pct !== null ? `, gain ${k.gain_pct}%` : ""}`]),
+      : `${canPull && k.state === "locked" ? "ready to pull" : k.state.replace(/_/g, " ")}${k.gain_pct !== null ? `, gain ${k.gain_pct}%` : ""}`]),
   ];
   const table = j.fit_table.length
     ? {

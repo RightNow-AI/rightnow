@@ -27,7 +27,7 @@ const RUNNING = {
     { n: 2, kept: false, why: "not_faster", gain_pct: null },
     { n: 3, kept: false, why: "answers_changed", gain_pct: null },
   ],
-  best: { stock_ms_per_token: 12.5, best_ms_per_token: 10, gain_pct: 20, at_load: 8, outputs: "identical", confirmed: false },
+  best: { stock_ms_per_token: 12.5, best_ms_per_token: 10, gain_pct: 20, at_load: 8, outputs: "identical", confirmed: false } satisfies LiveBest,
   money: { at_most_cents: 17550, held_cents: 17550, charged_cents: null, returned_cents: null, return_reason: null },
   stop: { can: true, requested_at: null },
   result: null,
@@ -104,6 +104,19 @@ describe("readRunLive", () => {
     expect("add_budget" in live()).toBe(false);
   });
 
+  test("a verdict needs a valid target even when the measured rate is present", () => {
+    for (const target of [null, undefined, { ...RUNNING.target, metric: "other" }, { ...RUNNING.target, at_load: 0 },
+      { ...RUNNING.target, value_tenths_ms: 2.5 }]) {
+      expect(live({ target, target_verdict: "unknown" }).target_verdict).toBe("unknown");
+      for (const target_verdict of ["met", "missed"]) {
+        const read = live({ target, target_verdict });
+        expect(read.target).toBeNull();
+        expect(read.target_verdict).toBeNull();
+        expect(read.best).toEqual(RUNNING.best);
+      }
+    }
+  });
+
   test("the money reads settled only when what was charged and what came back are said together and make what was held", () => {
     expect(live({ money: SETTLED }).money).toEqual(SETTLED);
     // Figures that do not add up are never shown as settled: the run reads At most until they do.
@@ -172,6 +185,18 @@ describe("runLiveLines", () => {
     expect(target({ target: null, target_verdict: null })).toBeUndefined();
   });
 
+  test("a missed target shows a distance only when it is visible at the displayed precision", () => {
+    for (const [value_tenths_ms, best_ms_per_token, shown, suffix] of [
+      [100, 10.001, "10.00", "missed"], [3, 0.305, "0.30", "missed"],
+      [22, 2.205, "2.21", "0.01 ms from target"], [100, 10.01, "10.01", "0.01 ms from target"],
+    ] as const) {
+      const view = live({ target: { ...RUNNING.target, value_tenths_ms }, target_verdict: "missed" });
+      const lines = flat(runLiveLines(view, { best: { ...RATED, best_ms_per_token } }));
+      expect(lines).toContain(`yours | ${shown} ms a token at 8, 12.50% faster than stock`);
+      expect(lines).toContain(`target | ${value_tenths_ms / 10} ms a token at 8, ${suffix}`);
+    }
+  });
+
   test("the money: At most while the run goes on, then what was charged and what came back once the hold settles", () => {
     const ended = flat(runLiveLines(live({ phase: "ended", stage: "done", now: null, ends_by: null, result: "gain_confirmed", best: { ...RUNNING.best, confirmed: true }, money: SETTLED })));
     expect(ended).toContain("charged | $120.00");
@@ -183,7 +208,20 @@ describe("runLiveLines", () => {
     const settling = flat(runLiveLines(live({ phase: "ended", stage: "done", now: null, result: null })));
     expect(settling[0]).toBe("result | Settling");
     expect(settling).toContain("at most | $175.50");
-    expect(settling).toContain("This run ended. Its money is settling.");
+    expect(settling).toContain("The run has ended. The final amounts are still pending.");
+    for (const money of [SETTLED, null]) {
+      const missing = live({ phase: "ended", stage: "done", now: null, result: null, money });
+      const text = flat(runLiveLines(missing));
+      expect(text[0]).toBe("result | Not reported");
+      expect(text.join("\n")).not.toMatch(/settling|still pending/i);
+      const held = flat(runLiveLines(missing, { review: true })).join("\n");
+      expect(held).not.toMatch(/result \||settling|still pending/i);
+      if (!money) expect(held).not.toMatch(/\$|at most|charged|returned/);
+      const known = flat(runLiveLines(missing, { settling: true }));
+      expect(known[0]).toBe(money ? "result | Not reported" : "result | Settling");
+      expect(known.join("\n")).not.toContain("still pending");
+      expect(flat(runLiveLines(missing, { review: true, settling: true })).join("\n")).not.toMatch(/result \||settling|still pending/i);
+    }
     // Our fault, the whole amount back.
     const ours = flat(runLiveLines(live({ phase: "ended", stage: "done", now: null, result: "ended_ours", money: { ...SETTLED, charged_cents: 0, returned_cents: 17550, return_reason: "our_fault" } })));
     expect(ours).toContain("returned | $175.50 (our fault)");
@@ -193,14 +231,14 @@ describe("runLiveLines", () => {
     expect(runLiveLines(live({ money: null })).join("\n")).not.toMatch(/\$|at most|charged|returned/);
   });
 
-  test("a run with no gain says why in one of five sentences, and its tries kept while it worked did not repeat, or were not kept where the end is about outputs", () => {
-    expect(noGainWords(null)).toBe("No faster version passed the checks.");
+  test("a no-gain result reports only the known cause and makes no unsupported claim about repeated tries", () => {
+    expect(noGainWords(null)).toBe("The reason was not reported.");
     expect(noGainWords("kernel_work_cut")).toBe("Our side cut this run short.");
     expect(noGainWords("nothing_judged")).toBe("No optimization was tested in this run.");
     expect(noGainWords("answers_changed")).toBe("The optimized version did not keep its outputs identical to stock.");
     expect(noGainWords("identity_unprovable")).toBe("Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.");
     const ended = { phase: "ended", stage: "done", now: null, ends_by: null, result: "no_gain", money: SETTLED, best: { stock_ms_per_token: 12.5, best_ms_per_token: null, gain_pct: null, at_load: 8, outputs: null, confirmed: false } };
-    for (const [why, sentence, word] of [[null, "No faster version passed the checks.", "did not repeat"], ["kernel_work_cut", "Our side cut this run short.", "not confirmed"], ["nothing_judged", "No optimization was tested in this run.", "did not repeat"], ["answers_changed", "The optimized version did not keep its outputs identical to stock.", "not kept"], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.", "not kept"]] as const) {
+    for (const [why, sentence, word] of [[null, "The reason was not reported.", "not confirmed"], ["kernel_work_cut", "Our side cut this run short.", "not confirmed"], ["nothing_judged", "No optimization was tested in this run.", "not confirmed"], ["answers_changed", "The optimized version did not keep its outputs identical to stock.", "not kept"], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.", "not kept"]] as const) {
       const lines = flat(runLiveLines(live({ ...ended, no_gain_why: why })));
       expect(lines[0], String(why)).toBe("result | No gain found");
       expect(lines, String(why)).toContain(sentence);

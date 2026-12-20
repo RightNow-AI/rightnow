@@ -1,11 +1,13 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Session } from "../src/auth/session.ts";
+import * as auth from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
-import { nextStep, type Io, type Result } from "../src/core/output.ts";
+import { nextStep, type Io, type Next, type Result } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
 import { firstRead, OUTCOME_EXIT, outcomeOf, readRun, RUN_POLL_MS, waitForRun, watchRun, type WaitClock, type Waited } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -14,7 +16,7 @@ import { fakeApi, type Fake } from "./fake-api.ts";
  * The wait loop as an agent meets it: funds in the balance are the owner's press, read as a payment is, a run RightNow
  * says nothing moves any more ends the wait for good, a short wait keeps its --timeout in every line that names it again,
  * the first read is waited out as any later read is, a pager that moves nowhere is never read in a tight loop, a later
- * wait reads on where the last one stopped, a quote that ended names the sign-in that may ask again, and a run that
+ * wait reads on where the last one stopped, a quote that ended offers only a workspace read, and a run that
  * already exists is followed by one line. Commands run as the binary runs them (src/main.ts), against the local
  * stand-in of the API, or in process with a clock the test moves.
  */
@@ -22,9 +24,19 @@ import { fakeApi, type Fake } from "./fake-api.ts";
 const MAIN = join(import.meta.dir, "../src/main.ts");
 const TOKEN = "at_" + "l9o8o7p6".repeat(6);
 const PAGE_WS = "https://www.rightnowai.co/dashboard/acme_ws/optimizations/";
+const pageHash = (id: string) => createHash("sha256").update(PAGE_WS + id).digest("hex");
 let dir = "";
 let api: Fake;
 let env: Record<string, string>;
+
+// Compare the private value from the tool with each shell and owner copy.
+// These fixtures have order fields and no separate target.
+function waitSettings(step?: Next): string {
+  expect(step?.tool).toBe("rightnow_run");
+  const value = step?.arguments["run-settings"];
+  expect(value).toMatch(/^v1\.[0-7][0-9a-f]\.[A-Za-z0-9_-]{43}$/);
+  return String(value);
+}
 
 const sessionFor = (base: string): Session => ({ base, env: {}, fixed: true, creds: { api: base, access_token: TOKEN, refresh_token: "", expires_utc: "9999-12-31T00:00:00Z", workspace: { id: "", name: "" } } });
 const step = (code: string, who: string) => ({ code, who, until_utc: null });
@@ -114,7 +126,7 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe("funds in the balance are the owner's press, read as a payment is, and a step word this CLI does not know reads by waiting_on", () => {
+describe("only a recognized owner step can prompt the person", () => {
   test("a wait for the end returns when the run comes to wait on funds in the balance, as it does on a payment", async () => {
     const id = "run_own0001";
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "quote", step: step("quote_by_hand", "us") });
@@ -134,82 +146,90 @@ describe("funds in the balance are the owner's press, read as a payment is, and 
     const link = PAGE_WS + id;
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "quote", step: step("add_funds", "owner"), run_url: link });
     const read = await cli(["run", id, "--json"]);
+    const settings = waitSettings(read.doc.next[0]);
     expect(read.doc.human).toEqual({ action: "pay", run: id, link,
       say: `Only the workspace owner can add funds to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`,
-      wait_command: `rightnow run ${id} --wait --until done --json` });
+      wait_command: `rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
     expect(read.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([read.doc.human.wait_command]);
     const w = await cli(["run", id, "--wait", "--until", "done", "--timeout", "2", "--json"]);
     // The wait that begins on the owner's press keeps waiting for them: it ends at its time with exit 6, never 7, with
     // the block, which names the same wait as next, with the --timeout this wait was given.
     expect(w.code).toBe(EXIT.payment);
     expect(w.doc.data.outcome).toBe("payment");
-    expect(w.doc.human).toMatchObject({ action: "pay", run: id, link, wait_command: `rightnow run ${id} --wait --until done --timeout 2 --json` });
+    expect(waitSettings(w.doc.next.at(-1))).toBe(settings);
+    expect(w.doc.human).toMatchObject({ action: "pay", run: id, link, wait_command: `rightnow run ${id} --wait --until done --timeout 2 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
     expect(w.doc.next.at(-1).argv.join(" ")).toBe(w.doc.human.wait_command);
     // A run page that names no workspace: the CLI's own address for the run.
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "quote", step: step("add_funds", "owner") });
     expect((await cli(["run", id, "--json"])).doc.human.link).toBe(`https://www.rightnowai.co/dashboard/optimizations/${id}`);
     // In a terminal: the owner's press under the person's mark, on the run's page.
     const t = await cli(["run", id]);
-    expect(t.out).toContain(`Your step: pay on the run's page.\n  Open: https://www.rightnowai.co/dashboard/optimizations/${id}\n`);
+    expect(t.out).toContain(`Your step: ask the workspace owner to add funds in the console.\n  Open: https://www.rightnowai.co/dashboard/optimizations/${id}\n`);
     api.runAnswers.delete(id);
   }, 60_000);
 
-  test("a step word this CLI does not know is read by waiting_on: no block while it names nothing of the person's", async () => {
+  test("an unknown step never creates a payment prompt, even with waiting_on payment and a valid page", async () => {
     const id = "run_own0003";
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "none", step: step("sign_contract", "owner"), run_url: PAGE_WS + id });
     const r = await cli(["run", id, "--json"]);
     expect(r.doc.data.step).toEqual({ code: "unknown", who: "owner", until_utc: null });
     expect(r.doc.human).toBeUndefined();
-    // The older word for a payment: the pay block on the run's page of its workspace, with the one wait line.
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("sign_contract", "owner"), run_url: PAGE_WS + id });
-    expect((await cli(["run", id, "--json"])).doc.human).toMatchObject({ action: "pay", run: id, link: PAGE_WS + id, wait_command: `rightnow run ${id} --wait --until done --json` });
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("sign_contract", "owner"), run_url: PAGE_WS + id, pay_url: PAGE_WS + id });
+    const unknown = await cli(["run", id, "--json"]);
+    expect(unknown.doc.data.step).toEqual(r.doc.data.step);
+    expect(unknown.doc.human).toBeUndefined();
     // A step that is RightNow's own is never the person's block.
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "none", step: step("in_review", "us") });
     expect((await cli(["run", id, "--json"])).doc.human).toBeUndefined();
     api.runAnswers.delete(id);
   });
 
-  test("the person's own line names a step word this CLI does not know, waiting on a payment, as the pay on the run's page, in a wait and in a watch", async () => {
+  test("unknown and missing steps keep the wait and watch free of payment prompts", async () => {
     const id = "run_own0005";
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("sign_contract", "owner") });
     try {
       const io = ioFor();
       const r = (await runIn(api.url, [id, "--wait", "--until", "done", "--timeout", "1"], io)) as Result;
-      expect(r.human?.action).toBe("pay");
-      // The block names the same short wait the person's terminal was given.
-      expect(r.human?.wait_command).toBe(`rightnow run ${id} --wait --until done --timeout 1 --json`);
-      expect(io.lines.join("\n")).toContain("Your step: pay on the run's page");
-      // A watch says the same step once, with the run's page, and follows the run to its end.
+      expect(r.human).toBeUndefined();
+      expect(r.data).toMatchObject({ id, outcome: "timeout", settled: false });
+      const settings = waitSettings(r.next?.at(-1));
+      expect(r.next?.at(-1)?.argv).toEqual(["rightnow", "run", id, "--wait", "--until", "done", "--timeout", "1", "--run-settings", settings, "--json"]);
+      expect(io.lines.join("\n")).not.toContain("Your step:");
       const session = sessionFor(api.url);
       const first = await readRun(session, id);
       const watched = ioFor();
-      await watchRun({ session, id, first, io: watched, clock: testClock(() => api.runAnswers.set(id, { state: "no_gain", kit_state: "none" })), env: {}, platform: "linux" });
-      expect(watched.lines.join("\n")).toContain(`Your step: pay on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`);
-      // An API that names no step, with the older waiting_on word for a payment, reads the same.
+      const end = await watchRun({ session, id, first, io: watched, clock: testClock(() => api.runAnswers.set(id, { state: "no_gain", kit_state: "none" })), env: {}, platform: "linux" });
+      expect(end.data).toMatchObject({ id, outcome: "no_gain" });
+      expect(watched.lines.join("\n")).not.toContain("Your step:");
       api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: null });
       const older = ioFor();
-      await runIn(api.url, [id, "--wait", "--until", "done", "--timeout", "1"], older);
-      expect(older.lines.join("\n")).toContain("Your step: pay on the run's page");
+      const missing = (await runIn(api.url, [id, "--wait", "--until", "done", "--timeout", "1"], older)) as Result;
+      expect(missing.data).toMatchObject({ id, outcome: "timeout", settled: false });
+      expect(missing.human).toBeUndefined();
+      expect(older.lines.join("\n")).not.toContain("Your step:");
     } finally {
       api.runAnswers.delete(id);
     }
   }, 30_000);
 
-  test("an order whose step word this CLI does not know is read by waiting_on, even when its run read does not come back", async () => {
+  test("an unavailable status preserves a confirmed ID but never replays a stale payment step", async () => {
     const id = "0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e53";
     // RightNow names a pay page only for a payment: this answer has none, and its run read fails.
     api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "none", run_minutes: null, step: step("sign_contract", "owner"), run_url: PAGE_WS + id } };
     const f = front(() => null, () => new Response(null, { status: 500 }));
     try {
       const o = await cli(["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1", "--json"], { RIGHTNOW_API_URL: f.url });
-      expect(o.code).toBe(0);
+      expect(o.code).toBe(7);
       expect(o.doc.human).toBeUndefined();
-      // The older word for a payment: the pay block, beside the one wait line.
+      expect(o.doc.data).toMatchObject({ id, review_required: true });
+      expect(o.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([["rightnow", "run", id, "--status-only", "--run-page-sha256", pageHash(id), "--json"]]);
+      // An earlier payment step does not establish that payment is still due.
       api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "payment", run_minutes: null, step: step("sign_contract", "owner"), run_url: PAGE_WS + id } };
       const pays = await cli(["optimize", "Qwen/Qwen3-14B", "--gpu", "b200", "--count", "1", "--json"], { RIGHTNOW_API_URL: f.url });
-      expect(pays.code).toBe(0);
-      expect(pays.doc.human).toMatchObject({ action: "pay", run: id, wait_command: `rightnow run ${id} --wait --until done --json` });
-      expect(pays.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([pays.doc.human.wait_command]);
+      expect(pays.code).toBe(7);
+      expect(pays.doc.human).toBeUndefined();
+      expect(pays.doc.data).toMatchObject({ id, review_required: true });
+      expect(pays.doc.next).toEqual(o.doc.next);
     } finally {
       f.stop();
       api.orderAnswer = null;
@@ -223,7 +243,8 @@ describe("funds in the balance are the owner's press, read as a payment is, and 
     try {
       const o = await cli(["optimize", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--json"]);
       expect(o.code).toBe(0);
-      expect(o.doc.human).toMatchObject({ action: "pay", run: id, wait_command: `rightnow run ${id} --wait --until done --json` });
+      const settings = waitSettings(o.doc.next[0]);
+      expect(o.doc.human).toMatchObject({ action: "pay", run: id, wait_command: `rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
       expect(o.doc.human.say).toContain("add funds to the balance");
       expect(o.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([o.doc.human.wait_command]);
     } finally {
@@ -247,7 +268,9 @@ describe("a run RightNow says nothing moves any more, in a state this CLI does n
       // A person reads why, and where the run stands.
       const t = await cli(["run", id, "--wait", "--until", "done", "--timeout", "60"]);
       expect(t.code).toBe(EXIT.ended);
-      expect(t.out).toContain("RightNow says nothing moves on this run any more, in a state this rightnow cannot read. Its run page says where it stands. Update rightnow with its installer to read it here.");
+      expect(t.out).toContain("This CLI cannot read the run state or next step. Check the run page.");
+      expect(t.out).toContain("rightnow version --human on the same copy");
+      expect(t.out).not.toMatch(/with its installer|npm i -g|install\.(sh|ps1)/);
       expect(t.out).not.toContain("Next:");
       expect(t.out).not.toContain("time limit");
       // Over MCP an agent that calls again while data.settled is false stops here.
@@ -264,23 +287,22 @@ describe("a run RightNow says nothing moves any more, in a state this CLI does n
     }
   }, 60_000);
 
-  test("a run read this CLI reads in full ends as still too, and sends nobody to update rightnow, which would change nothing", async () => {
+  test("an ended feed cannot settle a confirmed run whose order is still settling", async () => {
     const id = "run_still002";
-    // A confirmed gain whose kit is not offered: RightNow settles the result, and says nothing moves on it any more.
+    // Older summaries can carry the step without a separate order_state.
     api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", waiting_on: "payment", step: step("settling", "us") });
     api.eventsAnswers.set(id, { order_state: "result_confirmed", poll_after_s: null, more_expected: false });
     try {
-      const r = await cli(["run", id, "--wait", "--until", "done", "--timeout", "30", "--json"]);
-      expect(r.code).toBe(EXIT.ended);
-      expect(r.doc.data).toMatchObject({ outcome: "still", still: true, settled: true });
-      expect(r.doc.next).toBeUndefined();
-      const t = await cli(["run", id, "--wait", "--until", "done", "--timeout", "30"]);
-      expect(t.code).toBe(EXIT.ended);
-      // The CLI reads where it stands, and says it.
-      expect(t.out).toMatch(/next step +RightNow settles the result/);
-      expect(t.out).toContain("RightNow says nothing moves on this run any more. Its run page says where it stands.");
-      expect(t.out).not.toContain("cannot read");
-      expect(t.out).not.toContain("Update rightnow");
+      const r = await cli(["run", id, "--wait", "--until", "done", "--timeout", "6", "--json"]);
+      expect(r.code).toBe(EXIT.network);
+      expect(r.doc.data).toMatchObject({ outcome: "timeout", settled: false });
+      expect(r.doc.data).not.toHaveProperty("kit_not_taken");
+      expect(r.doc.next).toMatchObject([{ tool: "rightnow_run", arguments: { id, wait: true, until: "done", timeout: 6 } }]);
+      const t = await cli(["run", id, "--wait", "--until", "done", "--timeout", "1"]);
+      expect(t.code).toBe(EXIT.network);
+      expect(t.out).toContain("settling");
+      expect(t.out).toContain("rightnow run " + id);
+      expect(t.out).not.toMatch(/nothing moves|cannot read|Update rightnow|Update the CLI|rightnow version --human/);
     } finally {
       api.runAnswers.delete(id);
       api.eventsAnswers.delete(id);
@@ -300,18 +322,28 @@ describe("a short wait keeps its --timeout", () => {
   test("next, the person's Next line and the pay block's wait_command all name the same short wait", async () => {
     const going = await cli(["run", "run_short01", "--wait", "--until", "done", "--timeout", "1", "--json"]);
     expect(going.doc.data.outcome).toBe("timeout");
-    expect(going.doc.next.at(-1).argv).toEqual(["rightnow", "run", "run_short01", "--wait", "--until", "done", "--timeout", "1", "--json"]);
-    expect((await cli(["run", "run_short01", "--wait", "--until", "done", "--timeout", "1"])).out).toContain("Next: rightnow run run_short01 --wait --until done --timeout 1\n");
+    const goingSettings = waitSettings(going.doc.next.at(-1));
+    expect(going.doc.next.at(-1).argv).toEqual(["rightnow", "run", "run_short01", "--wait", "--until", "done", "--timeout", "1", "--run-settings", goingSettings, "--json"]);
+    expect((await cli(["run", "run_short01", "--wait", "--until", "done", "--timeout", "1"])).out).toContain(`Next: rightnow run run_short01 --wait --until done --timeout 1 --run-settings ${goingSettings}\n`);
     const id = "run_short02";
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("pay_run", "owner") });
+    const link = PAGE_WS + id;
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("pay_run", "owner"), pay_url: link });
     const pays = await cli(["run", id, "--wait", "--until", "done", "--timeout", "2", "--json"]);
-    expect(pays.doc.human.wait_command).toBe(`rightnow run ${id} --wait --until done --timeout 2 --json`);
+    expect(pays.code).toBe(EXIT.payment);
+    const settings = waitSettings(pays.doc.next.at(-1));
+    expect(settings).not.toBe(goingSettings);
+    expect(pays.doc.human).toMatchObject({ action: "pay", run: id, link, wait_command: `rightnow run ${id} --wait --until done --timeout 2 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
     expect(pays.doc.next.at(-1).argv.join(" ")).toBe(pays.doc.human.wait_command);
     // A wait for one move that stops on the person's step names the wait for the end, with the same time.
     const plain = await cli(["run", id, "--wait", "--timeout", "1", "--json"]);
-    expect(plain.doc.human.wait_command).toBe(`rightnow run ${id} --wait --until done --timeout 1 --json`);
+    expect(waitSettings(plain.doc.next.at(-1))).toBe(settings);
+    expect(plain.doc.human.wait_command).toBe(`rightnow run ${id} --wait --until done --timeout 1 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json`);
     // No --timeout given: the one wait line, as before.
-    expect((await cli(["run", id, "--json"])).doc.human.wait_command).toBe(`rightnow run ${id} --wait --until done --json`);
+    expect((await cli(["run", id, "--json"])).doc.human.wait_command).toBe(`rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json`);
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("start_run", "owner"), pay_url: link });
+    const start = await cli(["run", id]);
+    expect(start.out).toContain(`Your step: press Start on the run page. Your credit covers this run.\n  Open: ${link}\n`);
+    expect(start.out).not.toContain("Your step: pay");
     api.runAnswers.delete(id);
   }, 60_000);
 });
@@ -462,7 +494,7 @@ describe("the events read's pages", () => {
 });
 
 describe("a later wait reads on where the last one stopped", () => {
-  test("the next MCP call on the same run reads the events from where the last call stopped, never the whole log again", async () => {
+  test("the next MCP call on the same run in a known workspace reads from where the last call stopped", async () => {
     const id = "run_cursor01";
     api.runAnswers.set(id, { state: "measuring" });
     // Three pages of events, then the log's end, where RightNow says nothing moves any more (the call ends at once).
@@ -470,8 +502,10 @@ describe("a later wait reads on where the last one stopped", () => {
       const at = after === null ? 0 : Number(after.slice(1));
       return at < 3 ? page({ more: true, events: [event(at + 1)], next: `c${at + 1}`, poll_after_s: 0 }) : page({ poll_after_s: null, next: "c3" });
     });
-    process.env.RIGHTNOW_API_URL = f.url;
-    process.env.RIGHTNOW_TOKEN = TOKEN;
+    const saved = sessionFor(f.url);
+    saved.fixed = false;
+    saved.creds.workspace = { id: "ws_cursor", name: "Example" };
+    const current = spyOn(auth, "current").mockResolvedValue(saved);
     try {
       const run = find(["run"])!.cmd;
       await callTool(run, { id, wait: true, until: "done" }, { waitCapS: 20 });
@@ -480,8 +514,7 @@ describe("a later wait reads on where the last one stopped", () => {
       // The second call starts at the end the first one reached: one read, from c3.
       expect(f.afters.slice(4)).toEqual(["c3"]);
     } finally {
-      delete process.env.RIGHTNOW_API_URL;
-      delete process.env.RIGHTNOW_TOKEN;
+      current.mockRestore();
       f.stop();
       api.runAnswers.delete(id);
     }
@@ -489,11 +522,12 @@ describe("a later wait reads on where the last one stopped", () => {
 });
 
 describe("a quote that ended before it was paid", () => {
-  test("it names the sign-in that may ask again, never the same optimize line alone, which that sign-in is refused", async () => {
+  test("an expired quote keeps the current workspace visible without replaying a submission or replacing a sign-in", async () => {
     const id = "run_qend001";
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "none", step: step("quote_ended", "timer") });
-    const said = "It ended before it was paid, so nothing was charged. To start it again, run rightnow login --request and have the workspace owner authorize it, then run the same rightnow optimize line.";
-    // A sign-in saved on this machine: the next step is the new sign-in, in next.
+    const said = "It ended before it was paid, so nothing was charged. For a new run, confirm the workspace with rightnow whoami. With the owner's approval, use rightnow login --new --request for that workspace. Confirm it again and review a fresh rightnow check. Never replay the old submission.";
+    // An existing sign-in can still report the request scope. This does not
+    // establish that a new request can be made with that sign-in.
     const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "cfg-qend"), RIGHTNOW_TOKEN: "" };
     expect((await cli(["login", "--request", "--json"], cfg)).doc.data?.state).toBe("pending");
     api.approve();
@@ -501,47 +535,74 @@ describe("a quote that ended before it was paid", () => {
     const w = await cli(["run", id, "--wait", "--until", "done", "--json"], cfg);
     expect(w.code).toBe(EXIT.ended);
     expect(w.doc.data.outcome).toBe("ended");
-    expect(w.doc.next).toEqual([{ argv: ["rightnow", "login", "--request", "--json"], tool: "rightnow_login", arguments: { request: true } }]);
-    // A plain read of the run names no sign-in: only the wait on the agent's own run does, so an agent that reads an old
-    // run never starts a sign-in the person did not ask for.
+    const count = api.seen.length;
+    const reused = await cli(["login", "--request", "--json"], cfg);
+    expect(reused.doc.data).toMatchObject({ state: "signed_in", already: true });
+    expect(w.doc.next).toEqual([{ argv: ["rightnow", "whoami", "--json"], tool: "rightnow_whoami", arguments: {} }]);
+    const checked = await cli(w.doc.next[0].argv.slice(1), cfg);
+    expect(checked.code).toBe(0);
+    expect(checked.doc.data.workspace.id).toBe(reused.doc.data.workspace.id);
+    expect(api.seen.slice(count).some(x => x.method === "POST")).toBe(false);
+    // A plain read of an expired run offers no extra operation.
     expect((await cli(["run", id, "--json"], cfg)).doc.next).toBeUndefined();
     const t = await cli(["run", id, "--wait", "--until", "done"], cfg);
     expect(t.out).toContain(said);
+    expect(t.out).not.toContain("same rightnow optimize");
     // The end's sentence says the way on once: no step row beside it says it again.
     expect(t.out).not.toContain("the owner authorizes a new sign-in");
     // A RIGHTNOW_TOKEN cannot sign in again in place (login refuses while it is set): no next, and the token's own way on.
-    const fixedSaid = "It ended before it was paid, so nothing was charged. To start it again, unset RIGHTNOW_TOKEN and run rightnow login --request, or set a token from a sign-in made that way, then run the same rightnow optimize line.";
+    const fixedSaid = "It ended before it was paid, so nothing was charged. This shell uses RIGHTNOW_TOKEN. For a new run, use a separate terminal without that setting. Have the owner authorize rightnow login --new --request for the original workspace. Confirm it with rightnow whoami and review a fresh rightnow check. Never replay the old submission.";
     const fixed = await cli(["run", id, "--wait", "--until", "done", "--json"]);
     expect(fixed.doc.next).toBeUndefined();
     for (const out of [(await cli(["run", id])).out, (await cli(["run", id, "--wait", "--until", "done"])).out]) {
       expect(out).toContain(fixedSaid);
       expect(out).not.toContain(said);
     }
-    api.runAnswers.delete(id);
+    // Only an explicit decision for a different run opens a new authorization.
+    // Follow its actual wait, then recheck the original workspace before any new preview.
+    const oldSlug = api.meSlug;
+    try {
+      api.meSlug = "example";
+      const fresh = await cli(["login", "--new", "--request", "--workspace", api.meSlug, "--json"], cfg);
+      expect(fresh.doc.data).toMatchObject({ state: "pending", new_code: true });
+      const wait = fresh.doc.next[0].argv;
+      expect(wait).toContain("--request");
+      expect(wait).toContain("--wait");
+      expect(wait.slice(wait.indexOf("--workspace"), wait.indexOf("--workspace") + 2)).toEqual(["--workspace", api.meSlug]);
+      api.approve();
+      const authorized = await cli(wait.slice(1), cfg);
+      expect(authorized.doc.data).toMatchObject({ state: "signed_in", already: false });
+      const current = await cli(["whoami", "--json"], cfg);
+      expect(current.doc.data.workspace).toMatchObject({ id: checked.doc.data.workspace.id, slug: api.meSlug });
+      expect(api.seen.slice(count).filter(x => x.method === "POST" && x.path === "/device/code")).toHaveLength(1);
+      expect(api.seen.slice(count).some(x => x.method === "POST" && x.path === "/optimizations")).toBe(false);
+    } finally {
+      api.meSlug = oldSlug;
+      api.runAnswers.delete(id);
+    }
   }, 60_000);
 });
 
 describe("a run that already exists is followed by one line", () => {
-  test("a check that names the open run, and an open run refused at the check or the ask, all name the wait for the end", async () => {
+  test("a matching open run never supplies an automatic wait or a second order", async () => {
     const id = "0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e52";
-    const follow = ["rightnow", "run", id, "--wait", "--until", "done", "--json"];
+    const args = ["org/model-7B", "--gpu", "b200", "--count", "1", "--json"];
     try {
-      api.checkAnswer = { status: 200, body: { model: "org/model-7B", gpu: "b200", count: 1, reach: "quote_at_once", step: "pay_run", open_order_id: id } };
-      const named = await cli(["check", "org/model-7B", "--gpu", "b200", "--count", "1", "--json"]);
-      expect(named.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([follow]);
-      api.checkAnswer = { status: 409, body: { error: { code: "request_open_exists", data: { order_id: id } } } };
-      const checked = await cli(["check", "org/model-7B", "--gpu", "b200", "--count", "1", "--json"]);
-      expect(checked.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([follow]);
-      expect(checked.doc.error.hint).toBe(`Nothing was asked. Follow that run: ${follow.join(" ")}.`);
-      api.orderAnswer = { status: 409, body: { error: { code: "request_open_exists", data: { order_id: id } } } };
-      const asked = await cli(["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--json"]);
-      expect(asked.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([follow]);
-      expect(asked.doc.error.hint).toBe(`Nothing was asked. Follow that run: ${follow.join(" ")}.`);
-      // RightNow does not name it: the runs list finds it, and the hint names the same wait for the end to follow it.
-      api.orderAnswer = { status: 409, body: { error: { code: "request_open_exists" } } };
-      const unnamed = await cli(["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--json"]);
-      expect(unnamed.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([["rightnow", "runs", "--json"]]);
-      expect(unnamed.doc.error.hint).toBe("Nothing was asked. Find that run with rightnow runs --json and follow it with rightnow run <id> --wait --until done --json.");
+      api.checkAnswer = { status: 200, body: { model: args[0], gpu: "b200", count: 1, reach: "quote_at_once", step: "pay_run", open_order_id: id } };
+      const named = await cli(["check", ...args]);
+      expect(named.doc.data.open_order_id).toBe(id);
+      expect(named.doc.next).toBeUndefined();
+      for (const data of [{ order_id: id }, {}]) {
+        api.checkAnswer = api.orderAnswer = { status: 409, body: { error: { code: "request_open_exists", data } } };
+        for (const command of ["check", "optimize"]) {
+          const result = await cli([command, ...args]);
+          expect(result.doc.next).toBeUndefined();
+          expect(result.doc.human).toBeUndefined();
+          expect(result.doc.error.hint).toContain("Confirm the exact run ID and original workspace");
+          expect(result.doc.error.hint).not.toContain("rightnow run");
+          expect(result.doc.error.data?.order_id).toBe(data.order_id);
+        }
+      }
     } finally {
       api.checkAnswer = null;
       api.orderAnswer = null;

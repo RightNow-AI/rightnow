@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { marks } from "../src/core/style.ts";
 import { callTool } from "../src/mcp.ts";
 import { scopesOf } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
+import { fakeMeasuredOffer } from "./measured-offer.ts";
 
 /** A rightnowai.co host that is not the public site, spelled at run time (the public export refuses it as text). */
 const STAGING = `https://${["staging", "rightnowai", "co"].join(".")}`;
@@ -86,7 +88,7 @@ describe("a pay block as each reader reads it (G21)", () => {
     // stdout a terminal, --json off: the person's own line, which follows the run on their screen.
     const tty: string[] = [];
     emit({ out: (x) => void tty.push(x), err: () => {}, json: false, tty: { out: true, err: true } }, result);
-    expect(plain(tty.join("\n")).split("\n").at(-1)).toBe(`  Then run: rightnow run ${RUN} --watch`);
+    expect(plain(tty.join("\n")).split("\n").slice(-2)).toEqual(["  Then run:", `rightnow run ${RUN} --watch`]);
     expect(humanLines(pay(RUN), true).at(-1)).toBe(`  Then run: rightnow run ${RUN} --watch`);
     // A pipe: the agent's one wait line, as the block's wait_command says it.
     const pipe: string[] = [];
@@ -103,9 +105,30 @@ describe("a pay block as each reader reads it (G21)", () => {
     expect(plain(errTty.join("\n"))).toContain(`Then run: rightnow run ${RUN} --watch`);
     const errPipe: string[] = [];
     emitError({ out: () => {}, err: (x) => void errPipe.push(x), json: false, tty: { out: false, err: true } }, "kit pull", e);
-    expect(errPipe.join("\n")).toContain(`Then run: rightnow run ${RUN} --wait --until done`);
+    expect(plain(errPipe.join("\n"))).toContain(`Then run: rightnow run ${RUN} --wait --until done`);
     // Only a pay block: a sign-in keeps its own wait line on a terminal too.
     expect(humanLines({ action: "sign_in", link: DEVICE_PAGE, code: "ABCD-EFGH", say: "x", wait_command: "rightnow login --wait 90 --json" }, true).at(-1)).toBe("  Then run: rightnow login --wait 90");
+  });
+
+  test("a person in an agent shell keeps human output on the next run read", () => {
+    const before = process.env.AI_AGENT;
+    process.env.AI_AGENT = "synthetic";
+    try {
+      const lines: string[] = [];
+      for (const out of [true, false]) {
+        const io: Io = { json: false, entry: "shell", tty: { out, err: true },
+          out: text => lines.push(plain(text)), err: text => lines.push(plain(text)) };
+        const read = out ? "--watch" : "--wait --until done";
+        emit(io, result);
+        expect(lines.at(-1)).toEndWith(`rightnow run ${RUN} ${read} --human`);
+        emitError(io, "kit pull", toError(402, {}, `/optimizations/${RUN}/kit`));
+        expect(lines.at(-1)).toEndWith(`rightnow run ${RUN} ${read} --human`);
+        emit({ ...io, json: true }, result);
+        expect(JSON.parse(lines.at(-1)!).human.wait_command).toBe(`rightnow run ${RUN} --wait --until done --json`);
+      }
+    } finally {
+      if (before === undefined) delete process.env.AI_AGENT; else process.env.AI_AGENT = before;
+    }
   });
 
   test("over MCP the block is the agent's, with the one wait line", () => {
@@ -155,11 +178,11 @@ describe("the human block's shape", () => {
   });
 
   test("each block carries one sentence for the person, word for word, and a pay block names its run", () => {
-    expect(SIGN_IN_SAY).toBe("This terminal is not signed in. Your agent starts the sign-in next. A RightNow page opens in your browser, or you get a link and a code. The workspace owner authorizes it.");
-    expect(approveSay("https://www.rightnowai.co/cli/device", "BCDF-GHJK")).toBe("Open https://www.rightnowai.co/cli/device, enter the code BCDF-GHJK and press Authorize. Only the workspace owner can authorize this terminal.");
+    expect(SIGN_IN_SAY).toBe("This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.");
+    expect(approveSay("https://www.rightnowai.co/cli/device", "BCDF-GHJK")).toBe("Open https://www.rightnowai.co/cli/device, enter the code BCDF-GHJK and press Authorize. Only the workspace owner can authorize this terminal. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit.");
     // The person's word is the page's own button: Authorize, never Allow or Approve.
     for (const said of [SIGN_IN_SAY, approveSay(DEVICE_PAGE, "BCDF-GHJK")]) expect(said).not.toMatch(/\b(?:allow|approve)/i);
-    expect(pay("run_x12345")).toMatchObject({ run: "run_x12345", say: "Pay for the kit on its run page, https://www.rightnowai.co/dashboard/optimizations/run_x12345. Your agent pulls it once the payment has cleared." });
+    expect(pay("run_x12345")).toMatchObject({ run: "run_x12345", say: "Pay for the kit on its run page, https://www.rightnowai.co/dashboard/optimizations/run_x12345. Once the kit is ready, confirm where to download it with your agent." });
     expect(signIn().run).toBeUndefined();
     for (const h of [signIn(), pay("run_x12345"), { say: approveSay(DEVICE_PAGE, "BCDF-GHJK") }]) {
       expect(scanText(h.say)).toEqual([]);
@@ -203,7 +226,8 @@ describe("the human block's shape", () => {
     const unpaid: Command = { ...find(["kit", "pull"])!.cmd, run: async () => { throw toError(402, {}, "/optimizations/run_x12345/kit"); } };
     const r = (await callTool(unpaid, { id: "run_x12345", dir: join(dir, "kits") })) as any;
     expect(r.isError).toBe(true);
-    expect(r.structuredContent.human).toEqual(pay("run_x12345"));
+    expect(r.structuredContent.human).toEqual(pay("run_x12345", undefined, false, "check_kit"));
+    expect(r.structuredContent.human.say).not.toMatch(/Pay for the kit|Buy the kit/i);
     expect(r.structuredContent.next[0].tool).toBe("rightnow_run");
     expect(JSON.parse(r.content[0].text)).toEqual(r.structuredContent);
   });
@@ -228,13 +252,13 @@ describe("sign-in through the binary", () => {
     const r = await cli(cfg, ["login", "--json"]);
     expect(r.code).toBe(0);
     expect(r.doc.data?.state).toBe("pending");
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: `${api.url}/device`, code: "BCDF-GHJK", say: approveSay(`${api.url}/device`, "BCDF-GHJK"), wait_command: "rightnow login --wait 90 --json" });
+    expect(r.doc.human).toEqual({ action: "approve_terminal", link: `${api.url}/device`, code: "BCDF-GHJK", say: approveSay(`${api.url}/device`, "BCDF-GHJK"), wait_command: "rightnow login --device --wait 90 --json" });
     expect(r.doc.human?.link).toBe(r.doc.data?.verification_uri as string);
-    expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "login", "--wait", "90", "--json"]);
+    expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--json"]);
     api.approve();
     expect((await cli(cfg, ["login", "--json"])).doc.data?.state).toBe("signed_in");
     const renew = await cli(cfg, ["login", "--new", "--json"]);
-    expect(renew.doc.human?.wait_command).toBe("rightnow login --wait 90 --new --json");
+    expect(renew.doc.human?.wait_command).toBe("rightnow login --device --wait 90 --new --json");
   });
 
   test("no device answer holds the link that carries the code: not under --json, not after a wait, not in a terminal, not over MCP", async () => {
@@ -288,7 +312,7 @@ describe("sign-in through the binary", () => {
       "  Who     the workspace owner, in any browser signed in to RightNow",
     ]);
     expect(lines[4]).toMatch(/^  Until   [0-9]{2}:[0-9]{2} UTC$/);
-    expect(lines.slice(5)).toEqual(["Then run: rightnow login --wait 90"]);
+    expect(lines.slice(5)).toEqual(["Then run: rightnow login --device --wait 90"]);
     expect(r.out.split(`${api.url}/device`).length - 1).toBe(1);
     // Every line without a link fits 80 columns.
     for (const line of lines) if (!line.includes("://")) expect(line.length).toBeLessThanOrEqual(80);
@@ -299,7 +323,7 @@ describe("sign-in through the binary", () => {
   test("a code sign-in that waited and was not approved says so, never as a refusal, and the block above names who authorizes it", async () => {
     const r = await cli(freshConfig(), ["login", "--wait", "1"]);
     expect(r.code).toBe(0);
-    expect(r.out.trimEnd().split("\n")).toEqual([`${marks().going} Code not authorized yet: the next login picks up the same code`, "Then run: rightnow login --wait 90"]);
+    expect(r.out.trimEnd().split("\n")).toEqual([`${marks().going} Code not authorized yet: the next login picks up the same code`, "Then run: rightnow login --device --wait 90"]);
     expect(r.out).not.toContain("Not approved");
     // The block went to stderr before the wait, who authorizes with it, and the wait last.
     const err = r.err.trimEnd().split("\n");
@@ -439,31 +463,37 @@ describe("sign-in through the binary", () => {
     }
   }, 60_000);
 
-  test("an unpaid kit's pull exits 6 with the run page and the wait", async () => {
+  test("an unclear kit payment keeps the run page and wait without asking to pay", async () => {
     api.kits.set("run_unpaid7", "unpaid");
     const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["kit", "pull", "run_unpaid7", "--dir", join(dir, "kits"), "--json"]);
     expect(r.code).toBe(6);
     expect(r.doc.error?.code).toBe("payment_not_cleared");
-    expect(r.doc.human).toEqual({ action: "pay", run: "run_unpaid7", link: "https://www.rightnowai.co/dashboard/optimizations/run_unpaid7", say: paySay("https://www.rightnowai.co/dashboard/optimizations/run_unpaid7"), wait_command: "rightnow run run_unpaid7 --wait --until done --json" });
+    expect(r.doc.human).toEqual({ action: "pay", run: "run_unpaid7", link: "https://www.rightnowai.co/dashboard/optimizations/run_unpaid7", say: expect.stringContaining("Check kit access on the run page"), wait_command: "rightnow run run_unpaid7 --wait --until done --json" });
     expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "run", "run_unpaid7", "--wait", "--until", "done", "--json"]);
   });
 
   test("an order that waits on its payment hands the person the pay block; who a run waits on and since when is kept", async () => {
     const id = "run_order9";
     const link = `https://www.rightnowai.co/dashboard/optimizations/${id}`;
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", run_minutes: 90, held_at: null });
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", run_minutes: 90, held_at: null,
+      step: { code: "pay_run", who: "owner", until_utc: null }, pay_url: link });
     const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
     expect(r.code).toBe(0);
     expect(r.doc.data).toMatchObject({ waiting_on: "payment", held_at: null });
     // The run's minutes are never handed on beside its money.
     expect("run_minutes" in (r.doc.data as object)).toBe(false);
     // One wait line: the human block and next name the same wait, until the run is done.
-    expect(r.doc.human).toEqual({ action: "pay", run: id, link, say: orderPaySay(link), wait_command: `rightnow run ${id} --wait --until done --json` });
+    const hash = createHash("sha256").update(link).digest("hex");
+    const settings = String(r.doc.next?.[0]?.arguments["run-settings"]);
+    expect(settings).toMatch(/^v1\.[0-7][0-9a-f]\.[\w-]{43}$/);
+    const wait = `rightnow run ${id} --wait --until done --run-page-sha256 ${hash} --run-settings ${settings}`;
+    expect(r.doc.human).toEqual({ action: "pay", run: id, link, say: orderPaySay(link), wait_command: wait + " --json" });
+    expect(r.doc.next?.[0]?.arguments).toEqual({ id, wait: true, until: "done", "run-page-sha256": hash, "run-settings": settings });
     expect(r.doc.next!.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([r.doc.human!.wait_command]);
     const text = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id]);
     // The payment is asked once, by the Your step block: no kit row and no "waiting on" row say it again.
     expect(text.out).toBe(`View the run at ${link}\n${marks().wait} waiting  1x B200, vllm 0.11.0\n`
-      + `${marks().wait} Your step: pay on the run's page.\n  Open: ${link}\n  Then run: rightnow run ${id} --wait --until done\n`);
+      + `${marks().wait} Your step: pay on the run's page.\n  Open: ${link}\n  Then run: ${wait}\n`);
     // Paid and held on our side: no step for the person, and since when it is held.
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "start", run_minutes: 90, held_at: "2026-12-05T09:30:00Z" });
     const held = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
@@ -476,24 +506,61 @@ describe("sign-in through the binary", () => {
     api.runAnswers.delete(id);
   });
 
-  test("a confirmed run whose kit is not paid names the run page to pay, read plain or waited on; a paid one does not", async () => {
+  test("a missing or inconsistent step cannot ask a person to pay", async () => {
+    const id = "run_links9";
+    const link = `https://www.rightnowai.co/dashboard/optimizations/${id}`;
+    const order = { state: "waiting", kit_state: "locked", waiting_on: "payment" };
+    const purchase = { ...order, state: "confirmed", result: undefined };
+    for (const answer of [order, purchase, { ...purchase, pay_url: link, step: { code: "unknown_step", who: "owner", until_utc: null } }]) {
+      api.runAnswers.set(id, answer);
+      const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
+      expect(r.code).toBe(0);
+      expect(r.doc.human, JSON.stringify(answer)).toBeUndefined();
+      expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id])).out).not.toContain("Your step:");
+    }
+    for (const code of ["pay_run", "start_run", "buy_kit"]) {
+      const step = { code, who: code === "buy_kit" ? "customer" : "owner", until_utc: null };
+      const valid = code === "buy_kit" ? { ...fakeMeasuredOffer(api, id, link), pay_url: undefined } : order;
+      const wrongState = code === "buy_kit" ? order : purchase;
+      api.runAnswers.set(id, { ...valid, step, pay_url: link, waiting_on: "none" });
+      expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"])).doc.human, code).toMatchObject({ action: "pay", run: id, link });
+      for (const answer of [{ ...valid, step }, { ...valid, step, pay_url: link + "x" }, { ...wrongState, step, pay_url: link }]) {
+        api.runAnswers.set(id, answer);
+        const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
+        expect(r.code).toBe(0);
+        expect(r.doc.human, JSON.stringify(answer)).toBeUndefined();
+      }
+    }
+    api.runAnswers.delete(id);
+    api.liveAnswers.delete(id);
+    api.detailAnswers.delete(id);
+  }, 30_000);
+
+  test("a paid but locked kit asks the owner to sort out payment while an explicit offer still asks to buy", async () => {
     const id = "run_unpaid8";
-    const block: Human = { action: "pay", run: id, link: `https://www.rightnowai.co/dashboard/optimizations/${id}`, say: paySay(`https://www.rightnowai.co/dashboard/optimizations/${id}`), wait_command: `rightnow run ${id} --wait --until done --json` };
-    // While the step is the person's, read plain or waited on, the wait named is the one wait line: until done.
-    const wait = { argv: ["rightnow", "run", id, "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id, wait: true, until: "done" } };
-    api.runAnswers.set(id, { state: "confirmed", kit_state: "locked" });
+    const link = `https://www.rightnowai.co/dashboard/optimizations/${id}`;
+    api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", step: { code: "kit_locked", who: "owner", until_utc: null } });
     const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
     expect(plain.code).toBe(0);
+    // Plain or waited on, the owner's step names one wait until done.
+    const settings = String(plain.doc.next?.[0]?.arguments["run-settings"]);
+    expect(settings).toMatch(/^v1\.[0-7][0-9a-f]\.[\w-]{43}$/);
+    const head = ["rightnow", "run", id, "--wait", "--until", "done"];
+    const tail = ["--run-settings", settings, "--json"];
+    const wait = { argv: [...head, ...tail], tool: "rightnow_run", arguments: { id, wait: true, until: "done", "run-settings": settings } };
+    const block: Human = { action: "pay", run: id, link, say: lockSay(link), wait_command: wait.argv.join(" ") };
     expect(plain.doc.human).toEqual(block);
     expect(plain.doc.next).toEqual([wait]);
     const waited = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--wait", "--timeout", "1", "--json"]);
     expect(waited.code).toBe(0);
     expect(waited.doc.data).toMatchObject({ changed: false, settled: false });
     // A wait given --timeout names the same one wait line with it, in the block and in next alike.
-    expect(waited.doc.human).toEqual({ ...block, wait_command: `rightnow run ${id} --wait --until done --timeout 1 --json` });
-    expect(waited.doc.next).toEqual([{ argv: [...wait.argv.slice(0, -1), "--timeout", "1", "--json"], tool: "rightnow_run", arguments: { ...wait.arguments, timeout: 1 } }]);
+    expect(waited.doc.human).toEqual({ ...block, wait_command: `rightnow run ${id} --wait --until done --timeout 1 --run-settings ${settings} --json` });
+    expect(waited.doc.next).toEqual([{ argv: [...head, "--timeout", "1", ...tail], tool: "rightnow_run", arguments: { ...wait.arguments, timeout: 1 } }]);
     const text = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id]);
-    expect(text.out).toContain(`${marks().wait} confirmed  1x B200, vllm 0.11.0\n${marks().wait} Your step: pay on the run's page.\n`);
+    expect(text.out).toContain(`${marks().wait} confirmed  1x B200, vllm 0.11.0\n`);
+    expect(text.out).toContain("The kit is already paid for.");
+    expect(text.out).toContain(`${marks().wait} Your step: sort out the kit's payment on the run's page. The kit is already paid for.\n`);
     expect(text.out).not.toContain("waiting for payment");
     expect(text.out).toContain(`  Open: ${block.link}`);
     // Paid, still measuring, or ready: no step for the person.
@@ -502,35 +569,37 @@ describe("sign-in through the binary", () => {
       const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
       expect(r.doc.human, JSON.stringify(answer)).toBeUndefined();
     }
-    // The API's step decides: settling is RightNow's to settle, so no pay block even where the older word says payment,
-    // and a run --wait does not end on "payment". pay_run, start_run and kit_locked are the owner's press.
+    // Settling is RightNow's step, even where the older word still says payment.
     api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", waiting_on: "payment", step: { code: "settling", who: "us", until_utc: null } });
     const settling = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
     expect(settling.doc.human).toBeUndefined();
     expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id])).out).not.toContain("waiting for payment");
-    for (const code of ["pay_run", "start_run", "kit_locked", "buy_kit"]) {
-      api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", waiting_on: "none", step: { code, who: "owner", until_utc: null } });
-      expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"])).doc.human?.action, code).toBe("pay");
-    }
     // A person reads the step's own words, not only "pay": Start is paid by the credit, and a kit is bought. A paid kit
     // that is shut is never a payment to make: its step is the payment to sort out, in the block and in its words.
     const words: Record<string, [string, string]> = {
-      start_run: ["press Start on the run's page; your credit pays it", "Your step: pay on the run's page."],
-      kit_locked: ["the kit is paid and shut: sort out its payment on the run's page", "Your step: sort out the kit's payment on the run's page."],
-      buy_kit: ["buy the kit on the run's page", "Your step: pay on the run's page."],
+      start_run: ["Your credit covers this run.", "Your step: press Start on the run page."],
+      kit_locked: ["sort out the kit's payment on the run's page", "Your step: sort out the kit's payment on the run's page."],
+      buy_kit: ["buy the kit on the run's page", "Your step: buy the kit on the run's page."],
     };
     for (const [code, [said, step]] of Object.entries(words)) {
-      api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", waiting_on: "payment", step: { code, who: code === "buy_kit" ? "customer" : "owner", until_utc: null } });
+      const state = code === "start_run" ? "waiting" : "confirmed";
+      api.runAnswers.set(id, code === "buy_kit" ? fakeMeasuredOffer(api, id, link)
+        : { state, kit_state: "locked", waiting_on: "payment", step: { code, who: "owner", until_utc: null },
+          ...(code === "kit_locked" ? {} : { pay_url: link }) });
       const out = (await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id])).out;
       expect(out, code).toContain(said);
       expect(out, code).toContain(step);
+      expect(out.match(/Your step:|next step/gi), code).toHaveLength(1);
       const j = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
+      expect(j.doc.human, code).toMatchObject({ action: "pay", run: id, link });
       if (code === "kit_locked") {
         expect(j.doc.human?.say, code).toBe(lockSay(block.link));
         expect(out, code).not.toMatch(/Pay for|pay on the run's page/);
       }
     }
     api.runAnswers.delete(id);
+    api.liveAnswers.delete(id);
+    api.detailAnswers.delete(id);
   }, 30_000);
 });
 
@@ -543,7 +612,7 @@ describe("whoami's scopes", () => {
       expect(r.doc.data).toMatchObject({ scope: "optimizations optimizations:request", scopes: ["optimizations", "optimizations:request"], can_request: true });
       // A person reads whether it can order, in their own words: the scope words stay in data for an agent.
       const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   yes\nNext: rightnow runs\n`);
+      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   yes\nNext: rightnow runs --workspace-id ws_test01\n`);
     } finally {
       api.meScope = "optimizations";
     }
@@ -555,7 +624,7 @@ describe("whoami's scopes", () => {
     // login refuses while RIGHTNOW_TOKEN is set, so the token keeps the runs. A saved sign-in that cannot order is
     // pointed at login --request (agent-api.test.ts).
     const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no\nNext: rightnow runs\n`);
+    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no\nNext: rightnow runs --workspace-id ws_test01\n`);
     expect(plain.out).not.toContain("rightnow login");
   });
 

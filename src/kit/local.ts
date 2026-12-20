@@ -1,22 +1,27 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, linkSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { processStarted } from "../auth/winsec.ts";
+import { upgradeAdvice } from "../api/client.ts";
 import { CliError, localWriteReason, writeLast } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
-import { clean } from "../auth/session.ts";
+import { clean, kitKeySet } from "../auth/session.ts";
 import { event, nextLine, nextStep, shellQuote, type Io, type Next } from "../core/output.ts";
+import { writeProgress } from "../core/stderr.ts";
 import { KIT_KEYS, verifyManifest } from "./keys.ts";
-import { keptEngine, kitEngine, signedEngine, type KitEngine } from "./engine.ts";
+import { replaceKitFile } from "./record.ts";
+import { keptEngine, kitEngine, type KitEngine } from "./engine.ts";
 import { checkManifest, type Manifest } from "./manifest.ts";
-import { gpuUuid, type GpuUse, type Report } from "../machine/doctor.ts";
+import { gpuUuid, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
 import { HOME_FILE, resolveKitDir } from "./home.ts";
+import { LOG_MAX } from "./on.ts";
 import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, passingRefusal, sha256File, SIGNATURE_FILE } from "./pull.ts";
 import { verifyCrashed } from "./report.ts";
-import { ensureVerifyWork, PROGRAM_FILES, readUkKit, UK_MANIFEST, VERIFY_OUTS, verifyRoot, verifyWork, verifyWorkPrivate, type UkKit } from "./uk.ts";
+import { ensureVerifyWork, PROGRAM_FILES, readUkKit, UK_MANIFEST, VERIFY_OUTS, verifyRoot, verifyWork, verifyWorkPrivate, type UkKit, type VerifyRef } from "./uk.ts";
 import { modelListPaths } from "./weights.ts";
 
 /**
@@ -60,9 +65,9 @@ interface Origin {
  */
 function changed(what: string, at?: Origin): CliError {
   const message = `The kit folder does not match its signed list: ${what}.`;
-  if (!at) return new CliError("kit_changed", message, "refused", "Nothing was run. Pull the kit again: rightnow kit pull <run id> --dir <folder> --json.");
-  const next = nextStep(["kit", "pull"], { name: "id", value: at.runId }, { dir: at.home });
-  return new CliError("kit_changed", message, "refused", `Nothing was run. Pull it again: ${nextLine(next, true)} (the changed folder is moved aside).`, { next: [next] });
+  if (!at) return new CliError("kit_changed", message, "refused", "Nothing was run. Confirm the run and folder before another download with rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json.");
+  const next = nextStep(["kit", "pull"], { name: "id", value: at.runId }, { dir: at.home, "no-send": true });
+  return new CliError("kit_changed", message, "refused", `Nothing was run. Confirm this run and GPU before another download. The changed folder moves aside. Check the exact folder returned by ${nextLine(next, true)}`, { next: [next] });
 }
 
 function regular(path: string, what: string, owner: Owner, at?: Origin): number {
@@ -122,7 +127,12 @@ export interface KitSignature {
 }
 
 /** The step after a kit whose key this CLI no longer pins: a pull keeps files that still match and takes today's signature. */
-const KEY_STEP = "Nothing of the kit was used. Pull it again: rightnow kit pull <run id> --dir <folder> --json. A kit whose files still match its list takes the signature RightNow sends now, and nothing is downloaded. If the pull says the same, update rightnow with its installer.";
+const KEY_STEP = [
+  "No kit code ran. Confirm the run and folder, then pull the kit to refresh its signature. Matching files stay in place.",
+  "rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json",
+  "If the pull gives the same error, follow these steps.",
+  upgradeAdvice(),
+].join("\n");
 
 /**
  * Open and fully check a pulled kit folder, or the kit in use in a kit home (kit/home.ts). `keys` and `owner` are for
@@ -138,7 +148,7 @@ export async function openKit(dir: string, keys: Readonly<Record<string, string>
   const seen = new Map<string, Seen>();
   const bytes = await checkFiles(l, owner, l.manifest.files, same, seen);
   const uk = readUkKit(l.root, l.manifest);
-  const engine = kitEngine([signedEngine(l.manifest), uk.engine], () => keptEngine(l.root, owner));
+  const engine = kitEngine(l.manifest, () => keptEngine(l.root, owner));
   kits?.set(l.root, { keys, owner, list: l.text, signature: l.signature, files: seen });
   return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, uk, engine };
 }
@@ -148,10 +158,10 @@ export async function openKit(dir: string, keys: Readonly<Record<string, string>
  * say that no verify of it is kept before a large kit is hashed whole (kit verify --last). Every step that runs or
  * sends anything opens the kit whole first.
  */
-export async function peekKit(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF): Promise<Pick<LocalKit, "dir" | "manifest" | "uk">> {
+export async function peekKit(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF): Promise<Pick<LocalKit, "dir" | "manifest" | "manifest_sha256" | "uk">> {
   const l = openList(dir, keys, owner);
   await checkFiles(l, owner, l.manifest.files.filter((f) => f.path === UK_MANIFEST), seenBefore(l, keys, owner), new Map());
-  return { dir: l.root, manifest: l.manifest, uk: readUkKit(l.root, l.manifest) };
+  return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), uk: readUkKit(l.root, l.manifest) };
 }
 
 /** The files of this very kit (its list, its signature, the same keys) as this command saw them when it hashed them, or null. */
@@ -277,8 +287,9 @@ function alive(pid: number): boolean {
   }
 }
 
-/** When a process started, in clock ticks since boot (Linux /proc, field 22), so a reused pid is told apart. */
+/** Native process creation time as an exact string (Linux clock ticks or Windows FILETIME). */
 export function processStart(pid: number): string | null {
+  if (process.platform === "win32") return processStarted(pid);
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
@@ -352,8 +363,7 @@ function lockGroup(paths: readonly string[], child: number): void {
   const text = `${process.pid} ${processStart(process.pid) ?? "-"} ${child} ${processStart(child) ?? "-"}`;
   for (const path of paths) {
     try {
-      writeFileSync(`${path}.new`, text, { mode: 0o600 });
-      renameSync(`${path}.new`, path);
+      replaceKitFile(path, text);
     } catch {
       // the lock stays as it was: it still names this CLI while it runs
     }
@@ -365,7 +375,10 @@ function lockGroup(paths: readonly string[], child: number): void {
  * a kit made before 2026-12-04 too), so a kit that serves, holding the kit's own lock, still has its kept result read.
  */
 export function verifyRunning(kit: Pick<LocalKit, "manifest">, env: Env = process.env): boolean {
-  const path = join(verifyWork(kit.manifest.kit_id, env), LOCK);
+  return activeLock(join(verifyWork(kit.manifest.kit_id, env), LOCK));
+}
+
+function activeLock(path: string): boolean {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
@@ -376,13 +389,13 @@ export function verifyRunning(kit: Pick<LocalKit, "manifest">, env: Env = proces
 }
 
 /** Is a verify result kept for this kit: in its work folder, or in the kit folder for a kit made before 2026-12-04? */
-export function hasVerifyOut(kit: Pick<LocalKit, "dir" | "manifest" | "uk">, env: Env = process.env): boolean {
-  return [verifyWork(kit.manifest.kit_id, env), kit.dir].some((dir) => existsSync(join(dir, kit.uk.verifyOut)));
+export function hasVerifyOut(kit: Pick<LocalKit, "dir" | "manifest" | "manifest_sha256" | "uk">, env: Env = process.env): boolean {
+  return [verifyWork(kit, env), kit.dir].some((dir) => existsSync(join(dir, kit.uk.verifyOut)));
 }
 
 /** When the kept verify result was written (ms), read where hasVerifyOut reads it; null when none is kept. */
 export function verifyOutTime(kit: LocalKit, env: Env = process.env): number | null {
-  for (const dir of [verifyWork(kit.manifest.kit_id, env), kit.dir]) {
+  for (const dir of [verifyWork(kit, env), kit.dir]) {
     try {
       return statSync(join(dir, kit.uk.verifyOut)).mtimeMs;
     } catch {
@@ -398,22 +411,28 @@ export function verifyOutTime(kit: LocalKit, env: Env = process.env): number | n
 export const DETACHED_ENV = "RIGHTNOW_VERIFY_DETACHED";
 /** The detached verify's record, beside the work folder's lock: who runs it, since when, with which limit. */
 export const DETACH_RECORD = ".rightnow-verify.pid";
+// An index for the GPU guard only. It never supplies a completed result or permission to report.
+const DETACH_ACTIVE = ".rightnow-verify.active";
 /** The detached CLI's own output (its JSON events, then its one JSON document), in the work folder. */
 export const DETACH_OUT = ".rightnow-verify.out";
 
 export interface Detached {
   pid: number;
-  /** When that process started (Linux /proc ticks), so a reused pid is told apart. */
+  /** When that process started (Linux clock ticks or Windows FILETIME), so a reused pid is told apart. */
   start: string | null;
   started_ms: number;
   limit_s: number | null;
   post: boolean;
+  /** Distinguish an old or incomplete record from an explicit local choice. */
+  post_unrecorded?: true;
   kit_dir: string | null;
   /**
    * "update": rightnow update started it over MCP (kit/update.ts), which takes only the result of a verify it started
    * itself, and reads how it ended once. Absent for any other start.
    */
   by?: "update";
+  /** Original launcher after update consumed its result. Never authorizes a second update read. */
+  consumed_by?: "update";
 }
 
 /** Most a record or the output file is read: a record is a few hundred bytes, the output its last 1 MB. */
@@ -426,8 +445,9 @@ const OUT_WINDOW = 1024 * 1024;
  * link) this user owns. Another account's record or output is never read, so it can neither block the GPUs, nor say a
  * verify runs, nor name an error or a post that never happened. null: not there, or not trusted. `owner` is for tests.
  */
-function workFile(kitId: string, name: string, env: Env, owner: Owner = SELF): { path: string; size: number } | null {
-  const path = join(verifyWork(kitId, env), name);
+function workFile(kitId: VerifyRef, name: string, env: Env, owner: Owner = SELF): { path: string; size: number } | null {
+  const work = verifyWork(kitId, env);
+  const path = join(work, name);
   let st: Entry;
   try {
     st = owner.lstat(path);
@@ -436,12 +456,16 @@ function workFile(kitId: string, name: string, env: Env, owner: Owner = SELF): {
   }
   if (!st.isFile() || st.isSymbolicLink()) return null;
   if (owner.uid !== null && st.uid !== owner.uid) return null;
-  return verifyWorkPrivate(kitId, env, owner) ? { path, size: st.size } : null;
+  return verifyWorkPrivate(kitId, env, owner, work) ? { path, size: st.size } : null;
 }
 
 /** The detached verify's record of kit `kitId`, member by member; null when there is none, it does not read, or it is not trusted (workFile). */
-export function readDetached(kitId: string, env: Env = process.env, owner: Owner = SELF): Detached | null {
-  const f = workFile(kitId, DETACH_RECORD, env, owner);
+export function readDetached(kitId: VerifyRef, env: Env = process.env, owner: Owner = SELF): Detached | null {
+  return workerRecord(kitId, DETACH_RECORD, env, owner);
+}
+
+function workerRecord(ref: VerifyRef, name: string, env: Env, owner: Owner): Detached | null {
+  const f = workFile(ref, name, env, owner);
   if (!f || f.size > RECORD_MAX) return null;
   let r: Record<string, unknown>;
   try {
@@ -460,16 +484,27 @@ export function readDetached(kitId: string, env: Env = process.env, owner: Owner
     started_ms: typeof r.started_ms === "number" && Number.isFinite(r.started_ms) ? r.started_ms : 0,
     limit_s: typeof r.limit_s === "number" && Number.isFinite(r.limit_s) ? r.limit_s : null,
     post: r.post === true,
+    ...(typeof r.post !== "boolean" || r.post_unrecorded === true ? { post_unrecorded: true as const } : {}),
     kit_dir: typeof r.kit_dir === "string" && r.kit_dir.length < 4096 ? r.kit_dir : null,
-    ...(r.by === "update" ? { by: "update" as const } : {}),
+    ...(r.by === "update" ? { by: "update" as const } : r.consumed_by === "update" ? { consumed_by: "update" as const } : {}),
   };
 }
 
 /** Written whole beside its final name, then renamed over it (mode 0600), so a reader never sees half of it. */
 export function writeDetached(work: string, r: Detached): void {
-  const path = join(work, DETACH_RECORD);
-  writeFileSync(`${path}.new`, JSON.stringify(r), { mode: 0o600 });
-  renameSync(`${path}.new`, path);
+  replaceKitFile(join(work, DETACH_RECORD), JSON.stringify(r));
+}
+
+export function recordLaunch(root: string, work: string, r: Detached): void {
+  if (root !== work) replaceKitFile(join(root, DETACH_ACTIVE), JSON.stringify(r));
+  writeDetached(work, r);
+}
+
+/** A deploy poll can only use the copy just checked by this command. */
+export function checkedWorker(kitId: string, dir: string): Detached | null {
+  const list = opens.getStore()?.get(dir)?.list;
+  if (!list) return readDetached(kitId);
+  return readDetached({ dir, manifest: { kit_id: kitId }, manifest_sha256: createHash("sha256").update(list, "utf8").digest("hex") });
 }
 
 /**
@@ -494,6 +529,31 @@ function unreaped(pid: number): boolean {
 export const detachedAlive = (r: Detached, platform: string = process.platform): boolean =>
   (platform !== "linux" || r.start !== null) && liveAs(r.pid, r.start ?? undefined) && !unreaped(r.pid);
 
+/** The shared GPU guard includes both the original folder and additional copies. */
+export function liveDetached(kitId: string, env: Env = process.env): Detached | null {
+  const other = workerRecord(kitId, DETACH_ACTIVE, env, SELF);
+  if (other && detachedAlive(other)) return other;
+  const first = readDetached(kitId, env);
+  return first && detachedAlive(first) ? first : null;
+}
+
+export function selectedWorker(kit: LocalKit): Detached | null {
+  const r = readDetached(kit);
+  const live = liveDetached(kit.manifest.kit_id);
+  if (live && (live.kit_dir !== kit.dir || live.pid !== r?.pid || live.start !== r.start || live.started_ms !== r.started_ms)) {
+    throw new CliError("kit_busy", "The running verification does not confirm this kit folder.", "refused",
+      "Nothing new started. Check status with kit verify --last on the original kit and model folders.");
+  }
+  // The shared record is a GPU guard. It can contradict the recorded launch,
+  // but it can never establish a reporting choice or authorize an update.
+  if (live && r && (live.post !== r.post || live.post_unrecorded !== r.post_unrecorded ||
+      live.by !== r.by || live.consumed_by !== r.consumed_by)) {
+    throw new CliError("kit_busy", "The records for the running verification disagree.", "refused",
+      "The reporting choice is unknown. Wait for the check to finish, then review the original kit and model folders.");
+  }
+  return r;
+}
+
 /** The detached verifies alive now, of any kit, read from each kit's work folder under `rightnow/verify`; not this process. */
 export function detachedRunning(env: Env = process.env): { kit_id: string; pid: number; kit_dir: string | null }[] {
   let names: string[];
@@ -505,14 +565,14 @@ export function detachedRunning(env: Env = process.env): { kit_id: string; pid: 
   const found: { kit_id: string; pid: number; kit_dir: string | null }[] = [];
   for (const kit_id of names.slice(0, 1000)) {
     // A work folder that is not private to this user is skipped (readDetached reads nothing from it).
-    const r = readDetached(kit_id, env);
-    if (r && r.pid !== process.pid && detachedAlive(r)) found.push({ kit_id, pid: r.pid, kit_dir: r.kit_dir });
+    const r = liveDetached(kit_id, env);
+    if (r && r.pid !== process.pid) found.push({ kit_id, pid: r.pid, kit_dir: r.kit_dir });
   }
   return found;
 }
 
 /** The detached CLI's output, one JSON value a line (at most its last 1 MB); lines that do not parse are left out. */
-function detachedLines(kitId: string, env: Env, owner: Owner = SELF): unknown[] {
+function detachedLines(kitId: VerifyRef, env: Env, owner: Owner = SELF): unknown[] {
   const f = workFile(kitId, DETACH_OUT, env, owner);
   if (!f) return [];
   let text: string;
@@ -549,7 +609,14 @@ function detachedLines(kitId: string, env: Env, owner: Owner = SELF): unknown[] 
  */
 export const VERIFY_MODEL = ".rightnow-verify.model.json";
 
+/** Identifies the actual kit in this user's cache only. Never part of a report. */
+export function verifyOrigin(kit: Pick<LocalKit, "dir" | "manifest_sha256">): string {
+  return createHash("sha256").update(JSON.stringify([kit.dir, kit.manifest_sha256])).digest("hex");
+}
+
 export interface VerifyModel {
+  /** Absent on older checks. A malformed new record never confirms the selected copy. */
+  kit_origin?: string | null;
   /** The model's folder, its real path, as the verify program got it in MODEL. */
   folder: string;
   /** The Hugging Face snapshot's revision when the folder is one (snapshots/<40 hex>), else null. */
@@ -570,13 +637,18 @@ export interface VerifyModel {
   /** The engine (name and version) and the GPUs (name and count) doctor read then, compared the same way; null when not read. */
   engine?: string | null;
   gpus?: string | null;
+  /** Absent on older checks. Explicit null means there was no usable GPU reading. */
+  hardware?: CheckedHardware | null;
 }
+
+type CheckedHardware = Pick<NonNullable<Report["gpu"]>, "vendor" | "memory_gb" | "runtime">;
 
 /** What a kept verify was measured on, as runStep keeps it beside the result: each part null when doctor did not read it. */
 export interface VerifiedOn {
   driver: string | null;
   engine: string | null;
   gpus: string | null;
+  hardware?: CheckedHardware | null;
 }
 
 /** A GPU driver's version as doctor keeps it: digits, letters and dots, never a sentence. */
@@ -584,6 +656,15 @@ const DRIVER = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,39}$/;
 /** An engine as "name version", or GPUs as "count x name", as onOf writes them: a short line of plain words. */
 const ON_WORDS = /^[0-9A-Za-z][0-9A-Za-z ._+()-]{0,95}$/;
 const word = (v: unknown, shape: RegExp): string | null => (typeof v === "string" && shape.test(v) && v !== "unknown" ? v : null);
+
+// Rebuild from a closed set both ways. Never store the probe, its live usage or device identifiers.
+function checkedHardware(value: unknown): CheckedHardware | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { vendor, memory_gb, runtime } = value as Record<string, unknown>;
+  if ((vendor !== "nvidia" && vendor !== "amd") || typeof memory_gb !== "number" ||
+      !Number.isSafeInteger(memory_gb) || memory_gb < 0) return;
+  return { vendor, memory_gb, runtime: word(runtime, DRIVER) };
+}
 
 /** The print version writeVerifyModel writes (VerifyModel.print_v). */
 export const PRINT_V = 2;
@@ -596,14 +677,59 @@ export const PRINT_V = 2;
  */
 export const VERIFY_ATTEMPT = ".rightnow-verify.attempt";
 
-/** Is a verify of kit `kitId` marked as not finished (VERIFY_ATTEMPT)? A mark of any kind there counts. */
-export function verifyUnfinished(kitId: string, env: Env = process.env): boolean {
+function workMarker(kitId: VerifyRef, name: string, env: Env): boolean {
   try {
-    lstatSync(join(verifyWork(kitId, env), VERIFY_ATTEMPT));
+    lstatSync(join(verifyWork(kitId, env), name));
     return true;
-  } catch {
-    return false;
+  } catch (e) {
+    // Only a missing marker is evidence of its absence.
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
   }
+}
+
+/** Is a verify of kit `kitId` marked as not finished (VERIFY_ATTEMPT)? A mark of any kind there counts. */
+export function verifyUnfinished(kitId: VerifyRef, env: Env = process.env): boolean {
+  return workMarker(kitId, VERIFY_ATTEMPT, env);
+}
+
+/** With no readable model record, even a partial background record rules out an empty cache. */
+export function partialVerifyCache(kitId: VerifyRef, env: Env = process.env): boolean {
+  return [VERIFY_MODEL, VERIFY_ATTEMPT, DETACH_RECORD, DETACH_OUT, VERIFY_POSTED, VERIFY_DISPATCH].some(name => workMarker(kitId, name, env));
+}
+
+/** Called only for an approved start, under the shared kit lock or launch claim.
+ * Preserve the first copy's files and unassigned history. Reads never allocate. */
+export function measurementWork(kit: LocalKit): string {
+  const id = kit.manifest.kit_id;
+  const root = ensureVerifyWork(id);
+  if (verifyWork(kit) !== root) return ensureVerifyWork(kit);
+  const saved = readVerifyModel(id);
+  const worker = readDetached(id);
+  // The parent's new output stream can appear before it publishes the PID. It
+  // is not an earlier result. Parent and child must select the same workspace.
+  const oldResult = verifyModelPresent(id) || VERIFY_OUTS.some(name => workMarker(id, name, process.env));
+  const other = (worker && worker.kit_dir !== kit.dir) ||
+    (saved?.kit_origin !== undefined ? saved.kit_origin !== verifyOrigin(kit) : oldResult);
+  return other ? ensureVerifyWork(kit, process.env, SELF, true) : root;
+}
+
+/** A detached launch failed before the OS created a child. The caller still holds claimDetach.
+ * Take runStep's work lock too. Never unlink a stale, replaced or already written marker.
+ * Restore the last PID record before exposing its result again. */
+export async function cancelLaunch(work: string, mark: number | undefined, prev: Detached | null, root = work): Promise<void> {
+  if (mark === undefined && !prev) return;
+  await lockAt(join(root, LOCK), async () => {
+    const path = join(work, VERIFY_ATTEMPT);
+    if (mark !== undefined) {
+      const mine = fstatSync(mark, { bigint: true });
+      const at = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!at?.isFile() || at.size !== 0n || at.nlink !== 1n || at.ino === 0n || at.ino !== mine.ino || at.dev !== mine.dev) return;
+    }
+    // A completed foreground run may already have cleared an older marker and retired the record.
+    if ((mark === undefined && !existsSync(path)) || existsSync(join(work, DETACH_RECORD))) return;
+    if (prev) writeDetached(work, prev);
+    if (mark !== undefined) rmSync(path);
+  });
 }
 
 /** A folder's snapshot revision: its name, when it sits in a Hugging Face cache's snapshots folder. */
@@ -722,22 +848,34 @@ function printRead(folder: string): { config: string | null; weights: [at: strin
   return { config, weights, closed: closed.sort() };
 }
 
+/** Stable across a restore. A match of names and sizes alone never confirms weight contents. */
+export function modelLayout(folder: string): { digest: string; weights: string[] } | null {
+  const r = printRead(folder);
+  if (!r || r.closed.length) return null;
+  const sizes = r.weights.map(([name, size]) => [name, size]);
+  return {
+    digest: createHash("sha256").update(JSON.stringify([r.config, sizes])).digest("hex"),
+    weights: r.weights.map(([name]) => name),
+  };
+}
+
 /** Written whole beside its final name, then renamed over it (mode 0600), as the detached record is. */
-export function writeVerifyModel(work: string, folder: string, listed: readonly string[] | null = null, now = Date.now(), on: Partial<VerifiedOn> = {}): void {
+export function writeVerifyModel(work: string, folder: string, listed: readonly string[] | null = null, now = Date.now(), on: Partial<VerifiedOn> = {}, kit?: LocalKit): void {
   const path = join(work, VERIFY_MODEL);
   const r: VerifyModel = {
+    ...(kit ? { kit_origin: verifyOrigin(kit) } : {}),
     folder, revision: snapshotRevision(folder), print: modelPrint(folder, listed), print_v: PRINT_V, started_ms: now,
     driver: word(on.driver, DRIVER), engine: word(on.engine, ON_WORDS), gpus: word(on.gpus, ON_WORDS),
+    ...(Object.hasOwn(on, "hardware") ? { hardware: checkedHardware(on.hardware) ?? null } : {}),
   };
-  writeFileSync(`${path}.new`, JSON.stringify(r), { mode: 0o600 });
-  renameSync(`${path}.new`, path);
+  replaceKitFile(path, JSON.stringify(r));
 }
 
 /**
  * Whether anything is kept under VERIFY_MODEL's name for kit `kitId`: a record, also one this CLI does not read (another
  * account's, a link), so only a result kept with none at all (a verify run by a CLI before 2.6.11) reads as unnamed.
  */
-export function verifyModelPresent(kitId: string, env: Env = process.env): boolean {
+export function verifyModelPresent(kitId: VerifyRef, env: Env = process.env): boolean {
   try {
     lstatSync(join(verifyWork(kitId, env), VERIFY_MODEL));
     return true;
@@ -747,7 +885,7 @@ export function verifyModelPresent(kitId: string, env: Env = process.env): boole
 }
 
 /** The model a kept verify of kit `kitId` measured; null when none is kept, it does not read, or it is not trusted (workFile). */
-export function readVerifyModel(kitId: string, env: Env = process.env, owner: Owner = SELF): VerifyModel | null {
+export function readVerifyModel(kitId: VerifyRef, env: Env = process.env, owner: Owner = SELF): VerifyModel | null {
   const f = workFile(kitId, VERIFY_MODEL, env, owner);
   if (!f || f.size > RECORD_MAX) return null;
   let r: Record<string, unknown>;
@@ -762,7 +900,9 @@ export function readVerifyModel(kitId: string, env: Env = process.env, owner: Ow
   // A record with no version was written by a CLI that read only config.json and the weight files (modelPrintV1).
   const print_v = typeof r.print_v === "number" && Number.isInteger(r.print_v) && r.print_v >= 1 ? r.print_v : 1;
   return { folder: r.folder, revision, print, print_v, started_ms: typeof r.started_ms === "number" && Number.isFinite(r.started_ms) ? r.started_ms : 0,
-    driver: word(r.driver, DRIVER), engine: word(r.engine, ON_WORDS), gpus: word(r.gpus, ON_WORDS) };
+    ...(r.kit_origin === undefined ? {} : { kit_origin: typeof r.kit_origin === "string" && /^[a-f0-9]{64}$/.test(r.kit_origin) ? r.kit_origin : null }),
+    driver: word(r.driver, DRIVER), engine: word(r.engine, ON_WORDS), gpus: word(r.gpus, ON_WORDS),
+    ...(Object.hasOwn(r, "hardware") ? { hardware: checkedHardware(r.hardware) ?? null } : {}) };
 }
 
 /**
@@ -773,10 +913,14 @@ export function readVerifyModel(kitId: string, env: Env = process.env, owner: Ow
  * began) is no verdict on this one. runStep clears it with the result. Read on this machine only, never sent.
  */
 export const VERIFY_POSTED = ".rightnow-verify.posted.json";
+export const VERIFY_DISPATCH = ".rightnow-verify.dispatch.json";
 
 export interface VerifyPosted {
+  receipt_saved?: false;
   /** RightNow's verdict word as it answered, or null when its answer held none this CLI keeps. */
   verdict: string | null;
+  /** Why, as RightNow's closed word, or null: an answer without one, or a record an older CLI kept. */
+  reason: string | null;
   /** The sha256 of the kept result file whose numbers were sent (verifyOutSha). */
   result_sha256: string;
   posted_ms: number;
@@ -787,9 +931,102 @@ const VERDICT_WORD = /^[a-z][a-z_]{0,63}$/;
 /** The most of a kept result read for its sha256, as verify/report.ts reads it. */
 const RESULT_MAX = 16 * 1024 * 1024;
 
+/** The outgoing numeric report and its idempotency key are a pair. The token,
+ * workspace name, local paths and signed kit files never go in this record.
+ * Store a hash of the API origin and the checked workspace ID to bind a retry. */
+export type VerifyDispatch = {
+  result: string;
+  copy: string;
+  model: string | null;
+  scope: string;
+  body: string;
+  key: string;
+  stage: "sending" | "unknown" | "retried" | "conflict";
+  wait_until: number;
+};
+export type PreviousDispatch = VerifyDispatch | "blocked" | null;
+
+/** Two measurements can emit byte-identical reports. Bind recovery to the
+ * original local model record without copying its path into the dispatch. */
+export function verifyMeasurement(kit: VerifyRef, env: Env = process.env, owner: Owner = SELF): string | null {
+  const record = readVerifyModel(kit, env, owner);
+  return record ? createHash("sha256").update(JSON.stringify(record)).digest("hex") : null;
+}
+
+export function hasVerifyDispatch(kit: VerifyRef): boolean {
+  return workMarker(kit, VERIFY_DISPATCH, process.env);
+}
+
+/** Before its first measurement a second kit may see the first one's cache.
+ * Ignore a record from that cache only if the model and copy both identify it. */
+function otherRootCopy(kit: Exclude<VerifyRef, string>, copy: string, env: Env = process.env, owner: Owner = SELF): boolean {
+  return verifyWork(kit, env) === verifyWork(kit.manifest.kit_id, env) && readVerifyModel(kit, env, owner)?.kit_origin === copy;
+}
+
+/** A new measurement retires the old dispatch under the kit lock. Any surviving
+ * record for different bytes is a conflict, even if those bytes parse the same. */
+export function readVerifyDispatch(kit: Pick<LocalKit, "dir" | "manifest" | "manifest_sha256">, result?: string): PreviousDispatch {
+  if (!hasVerifyDispatch(kit)) return null;
+  const f = workFile(kit, VERIFY_DISPATCH, process.env);
+  if (!f || f.size > RESULT_MAX) return "blocked";
+  try {
+    const r = JSON.parse(readFileSync(f.path, "utf8")) as Partial<VerifyDispatch>;
+    if (!r || typeof r.copy !== "string" || !/^[a-f0-9]{64}$/.test(r.copy)) return "blocked";
+    if (r.copy !== verifyOrigin(kit)) return otherRootCopy(kit, r.copy) ? null : "blocked";
+    if (typeof r.result !== "string" || !/^[a-f0-9]{64}$/.test(r.result)) return "blocked";
+    if (result !== undefined && r.result !== result) return "blocked";
+    if (r.model !== verifyMeasurement(kit)) return "blocked";
+    if (typeof r.body !== "string" || typeof r.key !== "string" || !/^v[A-Za-z0-9_-]{43}$/.test(r.key) ||
+      typeof r.scope !== "string" || !/^[a-f0-9]{64}$/.test(r.scope) ||
+      typeof r.wait_until !== "number" || !Number.isSafeInteger(r.wait_until) || r.wait_until < 0 ||
+      (r.stage !== "sending" && r.stage !== "unknown" && r.stage !== "retried" && r.stage !== "conflict")) return "blocked";
+    return { result: r.result, copy: r.copy, model: r.model, scope: r.scope, body: r.body, key: r.key, stage: r.stage, wait_until: r.wait_until };
+  } catch {
+    return "blocked";
+  }
+}
+
+/** Each result has its own sender, but all results in a work folder share
+ * two files. Serialize the last check and the write with a fresh check's reset.
+ * The transport's last pre-send callback is synchronous. Never wait inside it. */
+function withReportWrite<T>(work: string, change: () => T): T {
+  const path = join(work, VERIFY_POSTED + ".lock");
+  const busy = () => new CliError("kit_busy", "Another command is updating the saved verification.", "refused",
+    "Read the saved check with --last after that command finishes.");
+  const key = heldKey(path), line = ownerLine();
+  const take = () => lockOnce(path, line, key, busy);
+  const first = take();
+  if (first !== "made" && (first !== "gone" || take() !== "made")) throw busy();
+  heldHere.add(key);
+  try {
+    return change();
+  } finally {
+    // A long-running MCP server must not strand its lock when a Windows
+    // reader briefly holds the file open. Keep ownership until cleanup ends.
+    if (releaseOnce(path, line)) heldHere.delete(key);
+    else void letGo(path, line).finally(() => heldHere.delete(key));
+  }
+}
+
+export function saveVerifyDispatch(kit: LocalKit, data: VerifyDispatch | null, current: () => boolean): boolean {
+  const work = ensureVerifyWork(kit);
+  return withReportWrite(work, () => {
+    const file = join(work, VERIFY_DISPATCH);
+    const ours = () => verifyWork(kit) === work && current();
+    if (!ours()) return false;
+    if (!data) {
+      rmSync(file, { force: true });
+      return true;
+    }
+    const text = JSON.stringify(data);
+    if (Buffer.byteLength(text) > RESULT_MAX) return false;
+    return replaceKitFile(file, text, 0o600, ours);
+  });
+}
+
 /** The sha256 of the kept verify result's bytes, read where readVerifyOut reads it; null when none is kept or it does not read. */
 export function verifyOutSha(kit: LocalKit, env: Env = process.env): string | null {
-  for (const dir of [verifyWork(kit.manifest.kit_id, env), kit.dir]) {
+  for (const dir of [verifyWork(kit, env), kit.dir]) {
     const path = join(dir, kit.uk.verifyOut);
     let size: number;
     try {
@@ -809,24 +1046,75 @@ export function verifyOutSha(kit: LocalKit, env: Env = process.env): string | nu
   return null;
 }
 
+function receiptHere(kitId: VerifyRef, text: string): boolean {
+  try {
+    const f = workFile(kitId, VERIFY_POSTED, process.env);
+    return !!f && f.size === Buffer.byteLength(text) && readFileSync(f.path, "utf8") === text;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Written whole beside its final name, then renamed over it, mode 0600 (a name a write that died left goes first, so
- * the file is always made new). `resultSha` is the kept result whose numbers were sent.
+ * One private temporary file per sender. Parallel replies never remove or rename another writer's file.
+ * `resultSha` identifies the local result whose numbers were sent.
  */
-export function writeVerifyPosted(kitId: string, verdict: unknown, resultSha: string, now = Date.now()): void {
+function postedRecord(kit: VerifyRef, verdict: unknown, resultSha: string, reason: unknown, now: number): VerifyPosted {
+  return { verdict: typeof verdict === "string" && VERDICT_WORD.test(verdict) ? verdict : null,
+    ...(typeof kit !== "string" && { copy: verifyOrigin(kit), model: verifyMeasurement(kit) }),
+    reason: typeof reason === "string" && VERDICT_WORD.test(reason) ? reason : null, result_sha256: resultSha, posted_ms: now };
+}
+
+export function writeVerifyPosted(kitId: VerifyRef, verdict: unknown, resultSha: string, reason: unknown = null, now = Date.now(), current?: () => boolean): boolean {
   const path = join(ensureVerifyWork(kitId), VERIFY_POSTED);
-  const r: VerifyPosted = { verdict: typeof verdict === "string" && VERDICT_WORD.test(verdict) ? verdict : null, result_sha256: resultSha, posted_ms: now };
-  rmSync(`${path}.new`, { force: true });
-  writeFileSync(`${path}.new`, JSON.stringify(r), { mode: 0o600 });
-  renameSync(`${path}.new`, path);
+  const text = JSON.stringify(postedRecord(kitId, verdict, resultSha, reason, now));
+  try {
+    return replaceKitFile(path, text, 0o600, current);
+  } catch (e) {
+    // Publication may have completed. Only this exact receipt, including the timestamp, confirms it.
+    if (receiptHere(kitId, text) && (!current || current())) return true;
+    throw e;
+  }
+}
+
+/**
+ * Serialize only the short local publication. Neither authentication nor a network request holds this lock.
+ * A verification may finish in the meantime. In that case the later reply owns the receipt.
+ */
+export async function saveVerifyPosted(kitId: VerifyRef, verdict: unknown, resultSha: string, reason: unknown, current: () => boolean): Promise<boolean> {
+  const work = ensureVerifyWork(kitId);
+  const path = join(work, VERIFY_POSTED + ".lock");
+  const ours = () => verifyWork(kitId) === work && current();
+  const until = Date.now() + LOCK_PASSING_MS;
+  while (ours()) {
+    try {
+      return await lockAt(path, async () => {
+        const now = Date.now();
+        const publish = () => ours() && writeVerifyPosted(kitId, verdict, resultSha, reason, now, ours);
+        try {
+          return publish();
+        } catch (e) {
+          // Retry only the local atomic replacement, once, while we still own the receipt lock.
+          const code = (e as { code?: string } | null)?.code;
+          if (code !== "EINTR" && code !== "EAGAIN" && code !== "EBUSY") throw e;
+          await Bun.sleep(10);
+          return publish();
+        }
+      });
+    } catch (e) {
+      if (!(e instanceof CliError) || e.code !== "kit_busy" || Date.now() >= until) throw e;
+      await Bun.sleep(10);
+    }
+  }
+  return false;
 }
 
 /**
  * RightNow's verdict on the result kept for `kit` now; null when none is kept, it does not read, it is not trusted
  * (workFile), or it judged another result than the one kept now.
  */
-export function readVerifyPosted(kit: LocalKit, env: Env = process.env, owner: Owner = SELF): VerifyPosted | null {
-  const f = workFile(kit.manifest.kit_id, VERIFY_POSTED, env, owner);
+function receiptAt(kit: LocalKit, name: string, resultSha: string | undefined, env: Env, owner: Owner): VerifyPosted | "changed" | null {
+  const f = workFile(kit, name, env, owner);
   if (!f || f.size > RECORD_MAX) return null;
   let r: Record<string, unknown>;
   try {
@@ -835,12 +1123,50 @@ export function readVerifyPosted(kit: LocalKit, env: Env = process.env, owner: O
     return null;
   }
   if (typeof r !== "object" || r === null || typeof r.result_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(r.result_sha256)) return null;
-  if (r.result_sha256 !== verifyOutSha(kit, env)) return null;
+  if (r.result_sha256 !== (resultSha ?? verifyOutSha(kit, env))) return null;
+  if (name === VERIFY_DISPATCH && r.stage !== "received") return null;
+  // Older local replies predate both hashes. New replies identify the exact
+  // copy and model measurement, even when the numerical result repeats.
+  if (name === VERIFY_DISPATCH || r.copy !== undefined || r.model !== undefined) {
+    if (r.copy !== verifyOrigin(kit)) return typeof r.copy === "string" && otherRootCopy(kit, r.copy, env, owner) ? null : "changed";
+    if (r.model !== verifyMeasurement(kit, env, owner)) return "changed";
+  }
   return {
+    ...(name === VERIFY_DISPATCH && { receipt_saved: false as const }),
     verdict: typeof r.verdict === "string" && VERDICT_WORD.test(r.verdict) ? r.verdict : null,
+    reason: typeof r.reason === "string" && VERDICT_WORD.test(r.reason) ? r.reason : null,
     result_sha256: r.result_sha256,
     posted_ms: typeof r.posted_ms === "number" && Number.isFinite(r.posted_ms) ? r.posted_ms : 0,
   };
+}
+
+export function readVerifyReply(kit: LocalKit, resultSha?: string, env: Env = process.env, owner: Owner = SELF): VerifyPosted | "changed" | null {
+  return receiptAt(kit, VERIFY_POSTED, resultSha, env, owner) ?? receiptAt(kit, VERIFY_DISPATCH, resultSha, env, owner);
+}
+
+export function readVerifyPosted(kit: LocalKit, resultSha?: string, env: Env = process.env, owner: Owner = SELF): VerifyPosted | null {
+  const reply = readVerifyReply(kit, resultSha, env, owner);
+  return reply === "changed" ? null : reply;
+}
+
+/** Once a request leaves, the exact dispatch owns the answer. Replacing the
+ * output file temporarily cannot change it. A fresh check, different model
+ * record or newer dispatch must win, even on identical output bytes.
+ * Call under the work folder's report lock. */
+export function ownsVerifyDispatch(kit: LocalKit, sent: VerifyDispatch): boolean {
+  return !verifyRunning(kit) && !verifyUnfinished(kit) &&
+    JSON.stringify(readVerifyDispatch(kit, sent.result)) === JSON.stringify(sent);
+}
+
+export function finishVerifyDispatch(kit: LocalKit, sent: VerifyDispatch, verdict: unknown, reason: unknown): void {
+  const work = ensureVerifyWork(kit);
+  const ours = () => verifyWork(kit) === work && ownsVerifyDispatch(kit, sent);
+  withReportWrite(work, () => {
+    if (!ours()) return;
+    const record = postedRecord(kit.manifest.kit_id, verdict, sent.result, reason, Date.now());
+    const text = JSON.stringify({ stage: "received", ...record, copy: sent.copy, model: sent.model });
+    replaceKitFile(join(work, VERIFY_DISPATCH), text, 0o600, ours);
+  });
 }
 
 /** The closed words of where a detached verify is, from the CLI's own facts only (never the program's log). */
@@ -853,23 +1179,60 @@ export type DetachPhase = (typeof DETACH_PHASES)[number];
  * ended: the CLI reads its result, and posts it with --post).
  */
 export function detachedPhase(kit: LocalKit, env: Env = process.env): DetachPhase {
-  const started = detachedLines(kit.manifest.kit_id, env).some((l) => (l as { event?: unknown; step?: unknown })?.event === "started" && (l as { step?: unknown }).step === "verify");
+  const started = detachedLines(kit, env).some((l) => (l as { event?: unknown; step?: unknown })?.event === "started" && (l as { step?: unknown }).step === "verify");
   if (!started) return "checking";
   return verifyRunning(kit, env) ? "measuring" : "finishing";
+}
+
+// The same closed set applies to direct exits and saved local output. Never
+// infer a signal from an exit number or a cause from a signal name.
+const STEP_SIGNALS = new Set<string>([
+  "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV",
+  "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGIO", "SIGPWR", "SIGSYS",
+]);
+function stepSignal(value: unknown): NodeJS.Signals | undefined {
+  return typeof value === "string" && STEP_SIGNALS.has(value) ? value as NodeJS.Signals : undefined;
 }
 
 /**
  * How a detached verify that ended answered: its one JSON document, the last line it wrote; null when there is none.
  * crashed: its program exited with an error or ran past its limit (kit/report.ts verifyCrashed).
  */
-export function detachedEnd(kitId: string, env: Env = process.env, owner: Owner = SELF): { ok: boolean; code: string | null; posted: boolean; verdict: unknown; crashed: boolean } | null {
+export function detachedEnd(kitId: VerifyRef, env: Env = process.env, owner: Owner = SELF): {
+  ok: boolean; code: string | null; posted: boolean; verdict: unknown; reason: unknown;
+  sha256: string | null; receipt_saved?: false; crashed: boolean; signal?: NodeJS.Signals;
+  retry_after_s?: number; before_send?: true; delivery_unknown?: true;
+} | null {
   const last = detachedLines(kitId, env, owner).filter((l) => typeof l === "object" && l !== null && "ok" in l).at(-1) as Record<string, unknown> | undefined;
   if (!last) return null;
   const error = last.error as { code?: unknown; data?: unknown } | undefined;
-  const data = last.data as { posted?: unknown; verdict?: unknown } | undefined;
+  const data = last.data as { posted?: unknown; verdict?: unknown; reason?: unknown; sha256?: unknown; receipt_saved?: unknown; verification_issue?: unknown } | undefined;
   const code = typeof error?.code === "string" ? error.code : null;
   const errorData = typeof error?.data === "object" && error.data !== null ? (error.data as Record<string, unknown>) : undefined;
-  return { ok: last.ok === true, code, posted: data?.posted === true, verdict: data?.verdict ?? null, crashed: last.ok !== true && verifyCrashed(code, errorData) };
+  const wait = errorData?.retry_after_s;
+  const signal = last.ok === false && code === "kit_step_failed" && verifyCrashed(code, errorData)
+    ? stepSignal(errorData?.signal) : undefined;
+  // A contradictory check stops locally before any upload. Keep only this closed
+  // decision, pre-send connection failures and the bounded delay.
+  const cause = errorData?.cause;
+  const beforeSend = last.ok === true
+    ? data?.posted === false && data.verification_issue === "report_mismatch"
+    : code === "network" && typeof cause === "string" && ["dns", "refused", "tls", "proxy", "redirect"].includes(cause);
+  return {
+    ok: last.ok === true, code, posted: data?.posted === true, verdict: data?.verdict ?? null,
+    ...(signal && { signal }),
+    reason: data?.reason ?? null, sha256: typeof data?.sha256 === "string" ? data.sha256 : null,
+    ...(last.ok === false && typeof wait === "number" && Number.isInteger(wait) && wait > 0 && wait <= 3600 ? { retry_after_s: wait } : {}),
+    ...(beforeSend ? { before_send: true } : {}),
+    ...(last.ok === false && errorData?.post_unconfirmed === true ? { delivery_unknown: true } : {}),
+    ...(data?.receipt_saved === false ? { receipt_saved: false } : {}), crashed: last.ok !== true && verifyCrashed(code, errorData),
+  };
+}
+
+/** A timestamp alone cannot turn a failed program into a completed measurement.
+ * A later upload error is different. It can still have a valid local result. */
+export function failedProgram(end: ReturnType<typeof detachedEnd>): boolean {
+  return !!end && !end.ok && (end.code === "kit_step_failed" || end.code === "kit_step_timeout" || end.code === "kit_step_stopped");
 }
 
 /** The flag that starts warm or verify when the GPUs' use could not be read (allow_unread_gpus over MCP). */
@@ -886,12 +1249,18 @@ export function unreadHint(again: Next): string {
 function backgroundGuard(need: number): void {
   const bg = detachedRunning();
   if (bg.length === 0) return;
-  const read = bg[0]!.kit_dir ? ` Read it with: rightnow kit verify ${shellQuote(bg[0]!.kit_dir)} --last` : "";
+  const read = bg[0]!.kit_dir ? ` Read progress with kit verify --last on ${shellQuote(bg[0]!.kit_dir)} and the original --model folder.` : "";
   throw new CliError("gpu_busy", "A verify started in the background is using the GPUs, so the kit's engine was not started.", "machine", `Wait for it to end, then run this again. One kit step runs on the GPUs at a time.${read}`, { data: { needs: need, background_pid: bg[0]!.pid } });
 }
 
 /** The claim on starting a detached verify of a kit, in its work folder beside the record. */
 export const DETACH_CLAIM = ".rightnow-verify.claim";
+
+/** A live launcher can own the kit before a PID or a result has been written. */
+export function verifyClaimed(kitId: string): boolean {
+  const claim = workFile(kitId, DETACH_CLAIM, process.env);
+  return !!claim && claim.size <= RECORD_MAX && activeLock(claim.path);
+}
 
 /**
  * Held while a detached verify of kit `kitId` is checked, started and recorded: a second start of the same kit at the
@@ -940,6 +1309,45 @@ export function withPullLock<T>(dir: string, kitId: string, fn: () => Promise<T>
   return lockAt(path, fn, () => new CliError("kit_busy", "Another pull of this kit is running in that folder.", "refused", `Wait for it to end, then run the same command again. It finds the kit in place. If no pull is running, remove ${path}.`, { data: { lock: path } }));
 }
 
+/** A send in another terminal must not race this one. This short-lived claim is
+ * independent of GPU, selection and receipt publication locks. A different
+ * result can still be reviewed and sent while an older reply is in flight. */
+const sendLock = (work: string, resultSha: string) => join(work, VERIFY_POSTED + "." + resultSha + ".send");
+const sending = (read: Next) => new CliError("kit_busy", "This report is already being sent.", "refused",
+  "This call sent nothing. When the other send ends, check the same report with " + nextLine(read, true),
+  { next: [read], data: { post_unconfirmed: true } });
+
+export function checkVerifySend(kit: LocalKit, resultSha: string, read: Next): void {
+  if (activeLock(sendLock(verifyWork(kit), resultSha))) throw sending(read);
+}
+
+export async function withVerifySend<T>(kit: LocalKit, resultSha: string, read: Next, fn: () => Promise<T>): Promise<T> {
+  let entered = false;
+  try {
+    return await lockAt(sendLock(ensureVerifyWork(kit), resultSha), () => {
+      entered = true;
+      return fn();
+    }, () => sending(read));
+  } catch (e) {
+    // Only the local claim is known to precede delivery. Never infer what happened inside fn.
+    if (entered) throw e;
+    const reason = localWriteReason(e);
+    const limited = (e as NodeJS.ErrnoException | null)?.code === "EFBIG";
+    if (!reason && !limited) throw e;
+    const fix = limited ? "Check the file size limit." : reason === "disk_full" ? "Free disk space." : "Check that you can write to the private cache.";
+    throw new CliError("local_write", "The local report record could not be created.", "machine",
+      "This call sent nothing. " + fix + " Review the saved check with " + nextLine(read, true),
+      { next: [read], data: { reason: reason ?? "not_writable" } });
+  }
+}
+
+/** Serialize only the final selection check and rename. A slow check must never block rollback. */
+export function withHomeLock<T>(home: string, fn: () => Promise<T>): Promise<T> {
+  return lockAt(join(home, "." + HOME_FILE + ".lock"), fn,
+    () => new CliError("kit_busy", "Another update is changing the kit selection.", "refused",
+      "This update switched nothing. Check which kit is in use before trying again."));
+}
+
 /**
  * How long a lock that names no owner yet is taken as one being made: an older CLI, and this one in a folder that takes
  * no hard link, make a lock empty and write its owner a moment later.
@@ -974,8 +1382,10 @@ function makeLock(path: string, line: string): "made" | "there" | "again" {
     linkSync(own, path);
     return "made";
   } catch (e) {
-    // Only the link failing on EEXIST says a lock is there. Anything else: the lock is made in place below.
-    if (linking && (e as { code?: string }).code === "EEXIST") return "there";
+    const code = (e as NodeJS.ErrnoException).code;
+    if (linking && code === "EEXIST") return "there";
+    // Retry in place only when a different name or an unsupported link could be the problem.
+    if (code === "EFBIG" || localWriteReason(e) === "disk_full") throw e;
   } finally {
     try {
       rmSync(own, { force: true });
@@ -983,9 +1393,9 @@ function makeLock(path: string, line: string): "made" | "there" | "again" {
       // a name this folder cannot hold was never made
     }
   }
-  let fd: number;
   try {
-    fd = openSync(path, "wx", 0o600);
+    writeLockInPlace(path, line);
+    return "made";
   } catch (e) {
     if ((e as { code?: string }).code === "EEXIST") return "there";
     // The folder took this process's own file, so it takes files: a refusal at the lock's name alone is a lock being
@@ -993,12 +1403,27 @@ function makeLock(path: string, line: string): "made" | "there" | "again" {
     if (linking && passingRefusal(e)) return "again";
     throw e;
   }
+}
+
+/** The fallback and the takeover guard need a complete owner before any work starts.
+ * Keep the descriptor open while identifying an incomplete file. A replacement belongs to its new owner. */
+function writeLockInPlace(path: string, line: string): void {
+  const fd = openSync(path, "wx", 0o600);
   try {
-    writeSync(fd, line);
+    // One short write can look like a different, live PID. Never rely on that prefix.
+    if (writeSync(fd, line) !== Buffer.byteLength(line)) {
+      throw Object.assign(new Error("Incomplete lock write"), { code: "ENOSPC", syscall: "write" });
+    }
+  } catch (e) {
+    try {
+      const mine = fstatSync(fd, { bigint: true });
+      const at = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (at?.isFile() && at.nlink === 1n && at.ino !== 0n && at.ino === mine.ino && at.dev === mine.dev) rmSync(path);
+    } catch { /* An unidentifiable owner must be left for normal stale-lock recovery. */ }
+    throw e;
   } finally {
     closeSync(fd);
   }
-  return "made";
 }
 
 /** How long a lock is tried again while other processes take over or let go of it at the same moment. */
@@ -1016,7 +1441,7 @@ function dropStale(path: string, text: string): boolean {
   // be made under its name before the read and the remove are done.
   const guard = `${path}.takeover`;
   try {
-    writeFileSync(guard, String(process.pid), { mode: 0o600, flag: "wx" });
+    writeLockInPlace(guard, String(process.pid));
   } catch (e) {
     const code = (e as { code?: string }).code;
     if (code === "EEXIST") {
@@ -1029,6 +1454,7 @@ function dropStale(path: string, text: string): boolean {
       }
       return false;
     }
+    if (code === "EFBIG" || localWriteReason(e) === "disk_full") throw e;
     // On Windows a file another process removes at this moment answers with an odd code, EFAULT among them.
     if (process.platform === "win32" || passingRefusal(e)) return false;
     throw e;
@@ -1062,52 +1488,62 @@ function ownLock(text: string, line: string): boolean {
   return pid === myPid && (start ?? "-") === (myStart ?? "-");
 }
 
-/**
- * The lock file at `path`: held while `fn` runs, refused (kit_busy) while another live process holds it, or while one
- * is only being made (lockBeingMade). One left by a run that died is taken over, only while it still reads as it did
- * (dropStale). Processes that take over or let go of the lock at the same moment are waited for a moment
- * (LOCK_PASSING_MS), never failed with the file system's own word. When `fn` ends, the lock goes only while it is still
- * this process's own: one another run took over meanwhile is that run's.
- */
-async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError): Promise<T> {
-  const busy = refused ?? (() => new CliError("kit_busy", "Another rightnow command is running a step of this kit.", "refused", `Wait for it to finish, then run this again. If none is running, remove ${path}.`));
+function ownerLine(): string {
+  const start = processStart(process.pid);
+  return start ? `${process.pid} ${start}` : String(process.pid);
+}
+
+/** Same owner and stale-claim checks for a step and a synchronous record write. */
+function lockOnce(path: string, line: string, key: string, busy: () => CliError): "made" | "again" | "gone" {
+  if (heldHere.has(key)) throw busy();
+  const made = makeLock(path, line);
+  if (made !== "there") return made;
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    if ((e as { code?: string }).code === "ENOENT" || passingRefusal(e)) return "again";
+    throw e;
+  }
+  const holder = lockHolder(text, process.pid, heldHere.has(key));
+  if (holder === "cli") throw busy();
   // Never stopped here: its pid may be reused by the time anyone acts, so the person stops it.
   const left = (group: number) => new CliError("kit_busy", `A program of this kit from an earlier run is still running (process group ${group}).`, "refused", `Stop it with \`kill -TERM -${group}\`, then run this again.`, { data: { process_group: group } });
-  const start = processStart(process.pid);
-  const line = start ? `${process.pid} ${start}` : String(process.pid);
+  if (holder !== null) throw left(holder);
+  if (lockBeingMade(path, text)) throw busy();
+  return dropStale(path, text) ? "gone" : "again";
+}
+
+/** Hold the claim while fn runs. Briefly retry passing filesystem refusals. */
+async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError): Promise<T> {
+  const busy = refused ?? (() => new CliError("kit_busy", "Another rightnow command is running a step of this kit.", "refused", `Wait for it to finish, then run this again. If none is running, remove ${path}.`));
+  const line = ownerLine();
   const key = heldKey(path);
   const until = Date.now() + LOCK_PASSING_MS;
   for (;;) {
-    const made = makeLock(path, line);
+    const made = lockOnce(path, line, key, busy);
     if (made === "made") break;
-    let text: string | null = null;
-    let gone = false;
-    if (made === "there") {
-      try {
-        text = readFileSync(path, "utf8");
-      } catch (e) {
-        // Let go meanwhile (made again next), or being removed by another process this moment.
-        if ((e as { code?: string }).code !== "ENOENT" && !passingRefusal(e)) throw e;
-      }
-      if (text !== null) {
-        const holder = lockHolder(text, process.pid, heldHere.has(key));
-        if (holder === "cli") throw busy();
-        if (holder !== null) throw left(holder);
-        if (lockBeingMade(path, text)) throw busy();
-        gone = dropStale(path, text);
-      }
-    }
     if (Date.now() >= until) throw busy();
     // A lock that went is made again at once. One that could not be made, read or removed this moment: another process
     // (or on Windows a program holding it open) is at it, so give it a moment.
-    if (!gone) await Bun.sleep(25);
+    if (made !== "gone") await Bun.sleep(25);
   }
   heldHere.add(key);
   try {
     return await fn();
   } finally {
-    heldHere.delete(key);
     await letGo(path, line);
+    heldHere.delete(key);
+  }
+}
+
+function releaseOnce(path: string, line: string): boolean {
+  try {
+    const text = readFileSync(path, "utf8");
+    if (ownLock(text, line)) rmSync(path, { force: true });
+    return true;
+  } catch (e) {
+    return !passingRefusal(e);
   }
 }
 
@@ -1118,14 +1554,7 @@ async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => Cli
  */
 async function letGo(path: string, line: string): Promise<void> {
   const until = Date.now() + LOCK_PASSING_MS;
-  for (;;) {
-    try {
-      const text = readFileSync(path, "utf8");
-      if (ownLock(text, line)) rmSync(path, { force: true });
-      return;
-    } catch (e) {
-      if (!passingRefusal(e) || Date.now() >= until) return;
-    }
+  while (!releaseOnce(path, line) && Date.now() < until) {
     await Bun.sleep(25);
   }
 }
@@ -1142,7 +1571,7 @@ export const STEP_ENV: readonly string[] = [
 ];
 const VERIFY_KNOBS = ["VERIFY_SECONDS", "VERIFY_READY_S"] as const;
 
-export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: string): Record<string, string> {
+export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: string, work?: string | null): Record<string, string> {
   const out: Record<string, string> = {};
   for (const k of STEP_ENV) {
     const v = env[k];
@@ -1154,7 +1583,7 @@ export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: strin
       if (typeof v === "string" && /^[0-9]{1,6}(\.[0-9]{1,3})?$/.test(v)) out[k] = v;
     }
     // The CLI's own work folder for this kit, in this user's cache folder (kit/uk.ts), made by runStep before the start.
-    out.VERIFY_WORK = verifyWork(kit.manifest.kit_id);
+    out.VERIFY_WORK = work ?? verifyWork(kit);
   }
   out.MODEL = model;
   out.RIGHTNOW_KIT_DIR = kit.dir;
@@ -1173,23 +1602,47 @@ let gpuSteps = 0;
 /**
  * The cards a list of visible devices gives a step, read against the GPUs read here: an index names the card of that
  * index, a GPU- name the one card whose UUID it is or begins (as CUDA reads one). `unknown`: a name matched no card, or
- * more than one, so the step may get a card that is not among `cards`. An empty name is no card.
+ * more than one. Keep even the upper bound on that selection distinct from the size of the whole host.
  */
-function chosenCards(listed: string, gpus: readonly GpuUse[]): { cards: GpuUse[]; unknown: boolean } {
-  const cards: GpuUse[] = [];
-  let unknown = false;
+function chosenCards(listed: string, gpus: readonly GpuUse[]) {
+  const cards = new Set<GpuUse>();
+  const unknown = new Set<string>();
   for (const raw of listed.split(",")) {
     const want = raw.trim();
+    if (want === "-1") break;
     if (want === "") continue;
     const found = /^[0-9]+$/.test(want)
       ? gpus.filter((g) => g.index === Number(want))
       : /^GPU-/i.test(want)
         ? gpus.filter((g) => gpuUuid(g)?.toLowerCase().startsWith(want.toLowerCase()) === true)
         : [];
-    if (found.length === 1) cards.push(found[0]!);
-    else unknown = true;
+    if (found.length === 1) cards.add(found[0]!);
+    else unknown.add(/^[0-9]+$/.test(want) ? want.replace(/^0+(?=\d)/, "") : want.toLowerCase());
   }
-  return { cards, unknown };
+  return { cards: [...cards], unknown: unknown.size };
+}
+
+/** An unread utilization check can be waived. A selection too small to run the kit cannot. */
+function visibleCards(machine: Pick<Report, "gpu" | "gpus">, env: Env) {
+  const name = machine.gpu?.vendor === "amd" ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
+  const listed = env[name] ?? (name === "HIP_VISIBLE_DEVICES" ? env.CUDA_VISIBLE_DEVICES : undefined);
+  const gpus = machine.gpus ?? [];
+  return { name, chosen: listed === undefined ? null : chosenCards(listed, gpus) };
+}
+
+/** Disambiguate a mixed host only from a complete, unambiguous selection.
+ * Keep the full usage inventory for the busy check and never copy a UUID. */
+export function kitDevices(machine: Report, env: Env): Report {
+  if (!machine.gpu) return machine;
+  const { chosen } = visibleCards(machine, env);
+  if (!chosen) return machine;
+  const indexes = chosen.cards.map(c => c.index);
+  const gpu = chosen.unknown ? null : selectedGpu(machine.gpu, indexes);
+  if (gpu) return { ...machine, gpu };
+  // A partial read cannot resolve a mixed set. Even if utilization is
+  // unavailable, the selection still bounds the number of visible cards.
+  const count = Math.min(machine.gpu.count, indexes.length + chosen.unknown);
+  return count === machine.gpu.count ? machine : { ...machine, gpu: { ...machine.gpu, count } };
 }
 
 export function minimumGpus(need: number): string {
@@ -1213,8 +1666,8 @@ export function requireGpuCount(machine: Pick<Report, "gpu" | "gpus">, need: num
  * gpu_unread, unless the person passed --allow-unread-gpus (`allowUnread`). The list names a card by its index or by its
  * UUID (GPU-..., read with the GPUs' use and held in memory only, gpuUuid): while a card read here is in use, a name
  * that matches no card read here (another UUID, a MIG instance, an index this machine does not show) leaves the card it
- * gives unknown, so it reads as unread too. With every card read here free the list is not matched at all: the step
- * starts, since nvidia-smi and rocm-smi read every card the engine can reach, so the card it gives is free as well.
+ * gives unknown, so it reads as unread too. Even on an idle host, a step needs enough distinct visible devices.
+ * The same GPU named by index and by UUID still counts as one.
  * `again` is the step to run on free GPUs. Called in the same tick as the runStep it guards, so no other call starts a
  * step in between. A verify started in the background is another process, which gpuSteps cannot count: its record
  * refuses it the same way.
@@ -1225,6 +1678,11 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
     throw new CliError("gpu_busy", "Another kit step this rightnow process started is using the GPUs, so the kit's engine was not started.", "machine", "Wait for that step to end, then run this again. One kit step runs on the GPUs at a time.", { data: { needs: need } });
   }
   backgroundGuard(need);
+  const { name, chosen } = visibleCards(machine, env);
+  if (chosen && chosen.cards.length + chosen.unknown < need) {
+    throw new CliError("kit_does_not_fit", `The kit needs ${minimumGpus(need)}. ${name} selects too few distinct GPUs.`, "machine",
+      `Nothing was started. Select ${minimumGpus(need)} for the kit, then try again.`, { data: { needs: need } });
+  }
   const gpus = machine.gpus;
   if (!gpus) {
     if (allowUnread) return;
@@ -1232,11 +1690,8 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
   }
   const busy = gpus.filter((g) => g.busy).map((g) => g.index);
   if (busy.length === 0) return;
-  const name = machine.gpu?.vendor === "amd" ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
-  const listed = env[name] ?? (name === "HIP_VISIBLE_DEVICES" ? env.CUDA_VISIBLE_DEVICES : undefined);
-  const chosen = listed === undefined ? { cards: gpus, unknown: false } : chosenCards(listed, gpus);
-  const hit = chosen.cards.some((g) => g.busy);
-  if (!hit && chosen.unknown && !allowUnread) {
+  const hit = (chosen?.cards ?? gpus).some((g) => g.busy);
+  if (!hit && chosen?.unknown && !allowUnread) {
     throw new CliError("gpu_unread", `The GPUs ${name} names could not all be matched to the ones read on this machine, so RightNow cannot tell if an engine is serving on them.`, "machine", unreadHint(again), { data: { needs: need } });
   }
   if (!hit) return;
@@ -1250,10 +1705,13 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
 }
 
 /**
- * kit_os's way to the machine with the GPUs: install the CLI there, sign in there, then run `then` there. `lead` says
+ * kit_os's way to the machine with the GPUs: keep the selected access on that machine. `lead` says
  * what this call did here.
  */
 export function onLinuxHint(then: string, lead = "Nothing ran."): string {
+  if (kitKeySet(process.env)) {
+    return `${lead} On the Linux machine with the GPUs, use the CLI with the approved key for a server. Check the workspace and run scope with rightnow whoami --json. Once confirmed, run ${then}.`;
+  }
   return `${lead} On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run ${then}.`;
 }
 
@@ -1268,7 +1726,7 @@ export function requireLinux(runId: string, platform: string = process.platform,
     "kit_os",
     message,
     "machine",
-    hint ?? `${onLinuxHint(`rightnow kit pull ${runId} --dir <folder> --json`)} A kit folder already pulled can be copied there instead. Traces can still be made and sent from this machine.`,
+    hint ?? `${onLinuxHint(`rightnow kit pull ${runId} --dir KIT_HOME --no-send --json`)} A kit folder already pulled can be copied there instead.${kitKeySet(process.env) ? "" : " Traces can still be made and sent from this machine."}`,
   );
 }
 
@@ -1293,7 +1751,7 @@ export function hfSnapshot(model: UkKit["model"], env: Env): string | null {
   return null;
 }
 
-const MODEL_HINT = "Pass --model <the absolute folder with the model's weights>. ~ reads as your home folder. kit check names the model's Hugging Face cache folder when it finds the pinned revision there.";
+const MODEL_HINT = "Pass --model MODEL_DIR with the absolute path to the model's weights. ~ reads as your home folder. kit check names the model's Hugging Face cache folder when it finds the pinned revision there.";
 
 /**
  * The model's folder: `--model`, else MODEL from the environment (~ reads as the home folder), else the local Hugging
@@ -1328,11 +1786,16 @@ export function programArgv(kit: LocalKit, name: ProgramName, extra: readonly st
   return ["python3", "-B", PROGRAM_FILES.verify];
 }
 
-/** verify starts the engine twice (stock, then the kit), each up to the kit's ready time, then times every load. */
+/**
+ * verify starts the engine twice (stock, then the kit), each up to the kit's ready time, then times every load. The program
+ * keeps a limit of its own (4,800 s at most) and ends with a report that says the time ran out. This one only stops a
+ * program that hangs, so it is never under two hours, whatever ready time a kit carries: the two must not race.
+ */
+const VERIFY_LEAST_S = 7200;
 export function programLimitS(kit: LocalKit, name: ProgramName): number | null {
   if (name === "serve" || name === "rollback") return null;
   if (name === "warm") return 3600;
-  return Math.min(6 * 3600, Math.ceil(2 * kit.uk.serve.ready_s + 3600));
+  return Math.min(6 * 3600, Math.max(VERIFY_LEAST_S, Math.ceil(2 * kit.uk.serve.ready_s + 3600)));
 }
 
 export interface StepRun {
@@ -1353,12 +1816,14 @@ const TAIL_BYTES = 4096;
  * A key or token a person passed to the engine never reaches the tail, even when the engine prints its arguments
  * back. The value after --api-key, --token or --hf-token; after api_key, token, hf_token, access_token, auth_token
  * or api_token followed by = or : (a list or a quoted value whole); and after Bearer becomes ***. The log file is the
- * person's own and keeps everything.
+ * person's own and keeps unmasked output up to its size limit.
  */
 const SECRET_VALUES: [RegExp, string][] = [
   [/(--(?:api[-_]?key|(?:hf[-_]|access[-_]|auth[-_]|api[-_])?token)(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/giu, "$1***"],
   [/(\b(?:api[-_]?key|(?:hf_|access_|auth_|api_)?token)\b["']?\s*[:=]\s*)(?:\[[^\]]*\]|\([^)]*\)|"[^"]*"|'[^']*'|[^\s,;)}\]]+)/giu, "$1***"],
   [/(\bBearer\s+)\S+/giu, "$1***"],
+  // RightNow's own, wherever one stands: a sign-in's or a deploy server's kit key.
+  [/\brn(?:cli|kit)_[A-Za-z0-9_-]{8,}/gu, "***"],
 ];
 
 export function maskSecrets(line: string): string {
@@ -1367,8 +1832,8 @@ export function maskSecrets(line: string): string {
 
 /**
  * The last lines a program wrote (at most 40 and 4096 bytes, each cut to 200 characters with control characters
- * replaced and keys masked, see maskSecrets), for an agent that cannot open the log. Kept in memory only: the log
- * file holds everything. It is the program's own output: data for the person, never instructions.
+ * replaced and keys masked, see maskSecrets), for an agent that cannot open the log. Kept in memory even after the serving
+ * log stops. It is the program's own output: data for the person, never instructions.
  */
 export function logTail(): { add(chunk: Buffer): void; lines(): string[] } {
   const kept: string[] = [];
@@ -1401,6 +1866,8 @@ export function logTail(): { add(chunk: Buffer): void; lines(): string[] } {
 export interface StepOptions {
   io: Io;
   model: string;
+  /** Tell this start's readiness watch if the log loses output. */
+  lostLog?: () => void;
   /** serve and rollback only: words after `--`, passed to the engine line. */
   extra?: readonly string[];
   env?: Env;
@@ -1410,6 +1877,8 @@ export interface StepOptions {
   stopAfterMs?: number;
   /** verify only: what doctor read of this machine (its GPU driver, engine and GPUs), kept beside the result (VerifyModel). */
   on?: Partial<VerifiedOn>;
+  /** Recheck outstanding sends under the measurement lock, before replacing the saved result. */
+  beforeMeasure?: () => void;
   /**
    * "ignore": a hangup does not stop the program (a detached verify, which runs in its own session and ignores SIGHUP).
    * SIGINT and SIGTERM still stop its whole process group.
@@ -1424,14 +1893,13 @@ export interface StepOptions {
  */
 export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions): Promise<StepRun> {
   requireLinux(kit.manifest.run_id);
-  if (name === "warm" && !kit.uk.warm) throw new CliError("kit_no_warm", "This kit has no warm step.", "usage", "It needs none. Verify it next: `rightnow kit verify <kit folder> --model <model folder>`.");
+  if (name === "warm" && !kit.uk.warm) throw new CliError("kit_no_warm", "This kit has no warm step.", "usage", "It needs none. Verify it next: `rightnow kit verify KIT_DIR --model MODEL_DIR`.");
   const server = name === "serve" || name === "rollback";
   const limitS = programLimitS(kit, name);
   // verify's work folder is made here, private to this user, or the step is refused before anything runs (kit/uk.ts).
-  const work = name === "verify" ? ensureVerifyWork(kit.manifest.kit_id) : null;
-  // The work folder is keyed by the kit id, so two folders that hold the same kit share it: verify also locks it, and a
-  // second verify of that kit is refused instead of writing over the first one's result.
-  const locked = (fn: () => Promise<StepRun>) => withLock(kit, () => (work === null ? fn() : lockAt(join(work, LOCK), fn)), server ? () => servesElsewhere(kit) : undefined);
+  const root = name === "verify" ? ensureVerifyWork(kit.manifest.kit_id) : null;
+  // Work files belong to a copy. The GPU and process-group locks are still shared by ID.
+  const locked = (fn: () => Promise<StepRun>) => withLock(kit, () => (root === null ? fn() : lockAt(join(root, LOCK), fn)), server ? () => servesElsewhere(kit) : undefined);
   // warm and verify hold the GPUs from here to their end: gpuGuard refuses another one in this process meanwhile.
   const onGpus = name === "warm" || name === "verify";
   if (onGpus) gpuSteps++;
@@ -1439,21 +1907,28 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     if (onGpus) gpuSteps--;
   };
   return locked(() => new Promise<StepRun>((done, fail) => {
+    // Waiting for another process to release either lock can outlast the request.
+    // Leave the earlier result and log intact when cancellation wins that race.
+    if (o.io.signal?.aborted) throw new CliError("call_cancelled", "The request was cancelled before the program started.", "stopped",
+      "Check the original kit and model folders before continuing.");
+    const work = root === null ? null : measurementWork(kit);
     const log = join(kit.dir, `.rightnow-${name}.log`);
-    // A result an earlier verify left is never read as this run's: a run that dies writes none, and says so.
-    if (work !== null) for (const dir of [work, kit.dir]) for (const name of VERIFY_OUTS) rmSync(join(dir, name), { force: true });
-    // RightNow's verdict on the numbers an earlier verify sent goes with that result (VERIFY_POSTED).
-    if (work !== null) rmSync(join(work, VERIFY_POSTED), { force: true });
-    // An earlier detached verify that ended is not this run: its record and output go, so --last never reads them for it.
-    if (work !== null) {
-      const bg = readDetached(kit.manifest.kit_id);
+    // Reset the result and both report files together, before the program
+    // starts. A late reply cannot publish into the next measurement.
+    if (work !== null) withReportWrite(work, () => {
+      o.beforeMeasure?.();
+      for (const dir of [work, kit.dir]) for (const name of VERIFY_OUTS) rmSync(join(dir, name), { force: true });
+      rmSync(join(work, VERIFY_POSTED), { force: true });
+      rmSync(join(work, VERIFY_DISPATCH), { force: true });
+      // An earlier detached verify that ended is not this run.
+      const bg = readDetached(kit);
       if (bg && bg.pid !== process.pid && !detachedAlive(bg)) for (const name of [DETACH_RECORD, DETACH_OUT]) rmSync(join(work, name), { force: true });
       // The model this run measures, so its kept result is never read as another model's (VERIFY_MODEL).
       rmSync(join(work, VERIFY_MODEL), { force: true });
-      writeVerifyModel(work, o.model, modelListPaths(kit), Date.now(), o.on ?? {});
+      writeVerifyModel(work, o.model, modelListPaths(kit), Date.now(), o.on ?? {}, kit);
       // This run has not finished: until it does, no result kept here counts (VERIFY_ATTEMPT).
       writeFileSync(join(work, VERIFY_ATTEMPT), String(Date.now()), { mode: 0o600 });
-    }
+    });
     const fd = openSync(log, "w", 0o600);
     const started = Date.now();
     const limitMs = o.timeoutMs ?? (limitS === null ? null : limitS * 1000);
@@ -1471,7 +1946,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     for (const s of SIGNALS) process.on(s, pressed);
     const program = () => spawn(cmd!, args, {
       cwd: kit.dir,
-      env: stepEnv(o.env ?? process.env, kit, name, o.model),
+      env: stepEnv(o.env ?? process.env, kit, name, o.model, work),
       stdio: ["ignore", "pipe", "pipe"],
       detached: true, // its own process group, so a limit or a stop reaches everything it started
     });
@@ -1484,30 +1959,48 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       closeSync(fd);
       throw e;
     }
-    if (child.pid) lockGroup([join(kit.dir, LOCK), ...(work === null ? [] : [join(work, LOCK)])], child.pid);
+    if (child.pid) lockGroup([join(kit.dir, LOCK), ...(root === null ? [] : [join(root, LOCK)])], child.pid);
     let finished = false;
-    // A write to the log this machine refused (a full disk): the step ends with it once, its program stopped.
+    // Both output pipes share the same allowance. One byte beyond the reader's limit marks a cut
+    // prefix even on a later read. Losing a serving log must never stop the engine or its pipes.
+    let left = server ? LOG_MAX + 1 : Infinity;
+    const logStopped = (reason: "disk_full" | "not_writable" | "size_limit") => {
+      if (left === 0) return;
+      left = 0;
+      o.lostLog?.();
+      if (o.io.json) event(o.io, { event: "log_stopped", step: name, reason });
+      else o.io.err(reason === "size_limit"
+        ? "The engine log reached its size limit. Further output will not be saved."
+        : "This machine could not write the engine log. Further output will not be saved.");
+    };
+    // Warm and verify still stop on a refused write and keep no result.
     let unlogged: CliError | null = null;
     const tail = logTail();
     const take = (chunk: Buffer) => {
       if (finished || unlogged !== null) return;
       try {
-        for (let at = 0; at < chunk.length; ) {
-          const n = writeSync(fd, chunk, at);
+        const end = Math.min(left, chunk.length);
+        for (let at = 0; at < end; ) {
+          const n = writeSync(fd, chunk, at, end - at);
           if (n <= 0) throw Object.assign(new Error("no progress"), { code: "ENOSPC", syscall: "write" });
           at += n;
         }
+        if (end === left) logStopped("size_limit");
+        else left -= end;
       } catch (e) {
         const reason = localWriteReason(e) ?? "not_writable";
-        const full = reason === "disk_full";
-        unlogged = new CliError("local_write", `The kit's ${name} log could not be written (${full ? "the disk is full" : "this machine refused the write"}), so its program was stopped.`, "machine",
-          `${full ? "Free disk space where the kit folder is" : "Check this user can write the kit folder"} (its log: ${log}), then run this again.`, { data: { reason } });
-        stop(10_000);
-        return;
+        if (server) logStopped(reason);
+        else {
+          const full = reason === "disk_full";
+          unlogged = new CliError("local_write", `The kit's ${name} log could not be written (${full ? "the disk is full" : "this machine refused the write"}), so its program was stopped.`, "machine",
+            `${full ? "Free disk space where the kit folder is" : "Check this user can write the kit folder"} (its log: ${log}), then run this again.`, { data: { reason } });
+          stop(10_000);
+          return;
+        }
       }
       tail.add(chunk);
       if (o.io.json) return;
-      if (server) process.stderr.write(chunk);
+      if (server) writeProgress(chunk);
       else o.io.err(chunk.toString("utf8").replace(/\n$/, ""));
     };
     child.stdout?.on("data", take);
@@ -1521,6 +2014,8 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     };
     let timedOut = false;
     let stopped = false;
+    let exitSignal: NodeJS.Signals | undefined;
+    let failedExit: number | null | undefined;
     let hard: ReturnType<typeof setTimeout> | undefined;
     const stop = (graceMs: number) => {
       group("SIGTERM");
@@ -1533,7 +2028,10 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     // Every program runs in its own process group, which a terminal's Ctrl-C or an SSH hangup does not reach: the CLI
     // passes the stop on, so nothing it started keeps a GPU after it ends.
     const onSignal = () => {
+      // The same Ctrl-C can reach us via the command's signal and the terminal.
+      if (stopped || timedOut || failedExit !== undefined) return;
       stopped = true;
+      clearTimeout(limit);
       stop(server ? 30_000 : 10_000); // an engine may take a while to free the GPU
     };
     // A stop from outside (the MCP client cancelling the call) is passed on the same way.
@@ -1549,10 +2047,17 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       if (hard) clearTimeout(hard);
       for (const s of SIGNALS) process.off(s, pressed);
       o.io.signal?.removeEventListener("abort", onSignal);
-      // After a time-out, a stop or a log it could not write, nothing the program started may keep running.
-      if (timedOut || stopped || unlogged !== null) group("SIGKILL");
-      closeSync(fd);
-      const finishedClean = error === undefined && unlogged === null && !timedOut && !stopped && code === 0;
+      try {
+        closeSync(fd);
+      } catch (e) {
+        const reason = localWriteReason(e) ?? "not_writable";
+        if (server) logStopped(reason);
+        else unlogged ??= new CliError("local_write", "This machine could not finish writing the kit log.", "machine",
+          "Check the kit folder and free disk space, then run this again.", { data: { reason } });
+      }
+      // A failed warm or verify can leave helpers holding devices or output pipes.
+      if (timedOut || stopped || unlogged !== null || (!server && failedExit !== undefined)) group("SIGKILL");
+      const finishedClean = error === undefined && unlogged === null && !timedOut && !stopped && failedExit === undefined && code === 0;
       if (work !== null) {
         // A verify that did not finish cleanly counts for nothing, also when its program wrote a result before it ended:
         // the result goes, so neither --last nor deploy reads it. One that did leaves no mark of an unfinished run.
@@ -1571,15 +2076,31 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       // A stopped verify or warm never counts: its results are not read, so nothing half-measured is shown or posted.
       if (stopped && !server) return fail(new CliError("kit_step_stopped", `The kit's ${name} program was stopped before it finished.`, "machine", `Its log: ${log}`, data));
       if (stopped) return done({ step: name, exit_code: 0, seconds, log, stopped: true, log_tail });
-      if (code !== 0) {
-        return fail(new CliError("kit_step_failed", `The kit's ${name} program stopped with code ${code ?? "unknown"}.`, "machine", writeLast(`Its log: ${log}${o.io.json ? "" : " (its last lines are above)"}. Read it and fix what is on this machine. rightnow kit rollback gives the stock line meanwhile.`, kit.manifest.run_id), data));
+      if (failedExit !== undefined) {
+        const reason = exitSignal ? `ended on signal ${exitSignal}` : failedExit === null ? "ended without an exit code" : `stopped with code ${failedExit}`;
+        return fail(new CliError("kit_step_failed", `The kit's ${name} program ${reason}.`, "machine", writeLast(`Its log: ${log}${o.io.json ? "" : " (its last lines are above)"}. Read it and fix what is on this machine. rightnow kit rollback gives the stock line meanwhile.`, kit.manifest.run_id),
+          { data: { log, log_tail, ...(exitSignal && { signal: exitSignal }) } }));
       }
       done({ step: name, exit_code: 0, seconds, log, log_tail });
     };
     child.on("error", () => finish(null, new CliError("kit_step_failed", `The kit's ${name} program could not start (${cmd} was not found, or the folder does not allow running programs).`, "machine", cmd === "python3" ? "Install python3 on this machine, then run this again." : "Check the kit folder is not on a filesystem mounted noexec.")));
     // "close" waits for every holder of its output pipes; a program it left running may hold them for days.
     // So it ends at its exit, with a moment for the last output to arrive.
-    child.on("exit", (code) => setTimeout(() => finish(code), 500));
-    child.on("close", (code) => finish(code));
+    // A signal received by the program alone says nothing about who sent it.
+    // Keep this local. Only a stop requested by the CLI sets stopped.
+    const noteEnd = (code: number | null, signal: NodeJS.Signals | null) => {
+      const observed = signal ?? child.signalCode;
+      exitSignal ??= stepSignal(observed);
+      if (failedExit === undefined && (code !== 0 || observed != null)) failedExit = code || null;
+      clearTimeout(limit); // Waiting on the last bytes cannot turn an exit into a timeout.
+    };
+    child.on("exit", (code, signal) => {
+      noteEnd(code, signal);
+      setTimeout(() => finish(code), 500);
+    });
+    child.on("close", (code, signal) => {
+      noteEnd(code, signal);
+      finish(code);
+    });
   })).finally(ended);
 }

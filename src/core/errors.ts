@@ -18,17 +18,19 @@ export const EXIT = {
   network: 7,
   machine: 8,
   /**
-   * A run that ended before a result, with no kit to come and nothing failed: its quote ended, it was withdrawn,
-   * declined, stopped or cancelled (`run --wait --until done`, data.outcome ended). Never read as a failure.
+   * The run ended, including a result without a kit, or its ending is unknown.
+   * Read data.outcome (ended or still) and data.kit_not_taken. Never infer failure.
    */
   ended: 9,
-  /** Stopped from outside (Ctrl-C) while it followed or waited, never the run: 130, as a POSIX shell reports an interrupt. */
+  /** Stopped from outside (Ctrl-C) while following, waiting or benchmarking, never the run: 130, as a POSIX shell reports an interrupt. */
   stopped: 130,
 } as const;
 
 export type ExitName = keyof typeof EXIT;
 
 export interface ErrorOpts {
+  /** An inner read can be repeatable even though the command containing it is not. */
+  retry?: false;
   /** What to run next, as the command line and as the MCP tool call. */
   next?: Next[];
   /** The CLI's own reading for this failure (never a sentence a server wrote), printed as error.data. */
@@ -38,6 +40,7 @@ export interface ErrorOpts {
 }
 
 export class CliError extends Error {
+  readonly retry?: false;
   readonly code: ErrorCode;
   readonly exit: ExitName;
   readonly hint: string | undefined;
@@ -54,7 +57,17 @@ export class CliError extends Error {
     this.next = opts.next;
     this.data = opts.data;
     this.human = opts.human;
+    this.retry = opts.retry;
   }
+}
+
+export function isWorkspaceMismatch(error: unknown): error is CliError & { code: "workspace_unverified" | "other_workspace" } {
+  return error instanceof CliError && (error.code === "other_workspace" || error.code === "workspace_unverified");
+}
+
+/** A conflicting identity must not turn into a suggestion to resume, even on Ctrl-C. */
+export function isRunMismatch(error: unknown): boolean {
+  return isWorkspaceMismatch(error) || (error instanceof CliError && error.code === "run_identity_mismatch");
 }
 
 export function usage(message: string, hint?: string): CliError {
@@ -91,7 +104,7 @@ export function writeLast(step: string, runId?: string | null): string {
 export function forRun(e: unknown, runId: string): unknown {
   const bare = reportTo();
   if (!(e instanceof CliError) || !e.hint?.endsWith(bare)) return e;
-  return new CliError(e.code, e.message, e.exit, `${e.hint.slice(0, -bare.length)}${reportTo(runId)}`, { next: e.next, data: e.data, human: e.human });
+  return new CliError(e.code, e.message, e.exit, `${e.hint.slice(0, -bare.length)}${reportTo(runId)}`, { next: e.next, data: e.data, human: e.human, retry: e.retry });
 }
 
 /**

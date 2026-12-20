@@ -40,7 +40,7 @@ const components = [...payload, container, ml];
 const bom = { bomFormat: "CycloneDX", specVersion: "1.6", version: 1, metadata: { component: app }, components };
 
 /** Sign the bill as written, including any mistake, so the check reaches its contents. */
-async function pulled(bill: unknown, pins: "both" | "none" | "repo" = "both"): Promise<string> {
+async function pulled(bill: unknown, pins: "both" | "none" | "repo" = "both", pinnedImage = image): Promise<string> {
   const id = `run_bom${api.kits.size}`;
   const files = stdFiles(id);
   const own = files.find((f) => f.path === "manifest.json")!;
@@ -49,7 +49,7 @@ async function pulled(bill: unknown, pins: "both" | "none" | "repo" = "both"): P
   if (pins === "repo") manifest.engine_image = image;
   own.data = Buffer.from(JSON.stringify(manifest));
   if (bill !== undefined) files.push({ path: filename, data: Buffer.from(typeof bill === "string" ? bill : JSON.stringify(bill)) });
-  api.kits.set(id, makeKit(id, files, { kitId, signed: pins === "both" ? { engine_image: image } : {} }));
+  api.kits.set(id, makeKit(id, files, { kitId, signed: pins === "both" ? { engine_image: pinnedImage } : {} }));
   return (await pullKit({ session, id, dir: join(root, id), keys })).kit_dir;
 }
 
@@ -61,6 +61,19 @@ async function unreadable(dir: string): Promise<void> {
 }
 
 describe("kit check reads the signed bill of materials", () => {
+  test("a historical image stays in the matching inventory and never becomes an install suggestion", async () => {
+    const recorded = { ...container, name: "evil.example/x" };
+    const ref = recorded.name + "@" + recorded.version;
+    const dir = await pulled({ ...bom, components: [...payload, recorded, ml] }, "both", ref);
+    const r = await checkKit(dir, {}, deps);
+    expect(r.data).toMatchObject({ bom: { state: "listed", engine_image: ref } });
+    expect(r.data).not.toHaveProperty("engine_install");
+    expect(r.text).not.toContain(recorded.name);
+    expect(JSON.stringify(r).split(recorded.name)).toHaveLength(2);
+    const other = await pulled(bom, "both", ref);
+    await unreadable(other);
+  });
+
   test("a component type this CLI does not know is skipped: an older CLI keeps reading newer kits", async () => {
     const dir = await pulled({ ...bom, components: [...components, { type: "library", name: "a-later-entry" }, { type: "data", name: "licences" }] });
     const r = await checkKit(dir, {}, deps);

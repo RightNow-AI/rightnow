@@ -202,8 +202,9 @@ describe("a mistyped command", () => {
 describe("--gpu kind:N", () => {
   test("N is read as --count is: whole digits, 1 to 64", () => {
     for (const bad of ["b200:0x10", "b200:1e1", "b200:0b11", "b200:+2", "b200:2.0", "b200:0", "b200:65", "b200: 2", "b200:"]) {
-      expect(() => candidatesOf(bad, undefined), bad).toThrow("Each GPU type needs a count");
+      expect(() => candidatesOf(bad, undefined), bad).toThrow("whole number from 1 to 64");
     }
+    expect(() => candidatesOf("sample:2,other", undefined)).toThrow("Each GPU type needs a count");
     expect(candidatesOf("b200:2,h200:8", undefined)).toEqual([{ gpu_kind: "b200", gpu_count: 2 }, { gpu_kind: "h200", gpu_count: 8 }]);
     expect(candidatesOf("b200,h200", 4)).toEqual([{ gpu_kind: "b200", gpu_count: 4 }, { gpu_kind: "h200", gpu_count: 4 }]);
   });

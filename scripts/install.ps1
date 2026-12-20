@@ -35,10 +35,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.18'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.18
+#   $env:RIGHTNOW_VERSION = '2.6.19'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.19
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.18" or "v2.6.18".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.19" or "v2.6.19".
 #                                           Default: the newest release. A
 #                                           release older than MIN_RELEASE is
 #                                           refused unless RIGHTNOW_ALLOW_OLD=1.
@@ -121,6 +121,9 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	}
 
 	$DOWNLOAD_BASE_DEFAULT = 'https://releases.rightnowai.co/rightnow-cli'
+	# What a person behind a company proxy can do about a download that did not arrive.
+	$BLOCKED_HINT = 'If a company proxy or firewall is in the way, it must allow releases.rightnowai.co and www.rightnowai.co.'
+	$OTHER_WAY_HINT = 'Where npm works, this installs the same signed program: npm i -g rightnow-cli'
 	$ARTIFACT = 'rightnow-windows-x64.exe'
 	$BINARY = 'rightnow.exe'
 	$NOTICES = 'THIRD-PARTY-NOTICES.txt'
@@ -133,7 +136,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. A pinned -Version is the
 	# caller's own choice and is not held to it.
-	$MIN_RELEASE = '2.6.18'
+	$MIN_RELEASE = '2.6.19'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -388,7 +391,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			try {
 				$response = $client.GetAsync($current, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
 			} catch {
-				Fail "could not reach $($current.Host)." @($_.Exception.GetBaseException().Message, 'Check the network or proxy, then run this again.')
+				Fail "could not reach $($current.Host)." @($_.Exception.GetBaseException().Message, 'Nothing has been installed. Check the network or proxy, then run this again.', $BLOCKED_HINT, $OTHER_WAY_HINT)
 			}
 			try {
 				$code = [int]$response.StatusCode
@@ -420,7 +423,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 					while ($true) {
 						$task = $in.ReadAsync($buffer, 0, $buffer.Length)
 						try { $arrived = $task.Wait([TimeSpan]::FromSeconds(60)) }
-						catch { Fail "downloading $current failed." @($_.Exception.GetBaseException().Message, 'Check the network or proxy, then run this again.') }
+						catch { Fail "downloading $current failed." @($_.Exception.GetBaseException().Message, 'Nothing has been installed. Check the network or proxy, then run this again.', $BLOCKED_HINT, $OTHER_WAY_HINT) }
 						if (-not $arrived) { Fail "$current stopped sending for a minute." @('Nothing has been installed. Check the network or proxy, then run this again.') }
 						$read = $task.Result
 						if ($read -le 0) { break }
@@ -585,12 +588,12 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.18'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.19'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.18.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.19.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -843,8 +846,8 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			Say "Another rightnow comes first on your PATH: $firstOther"
 			if ($isOlder) {
 				Say 'It is an older, unrelated program (the Python package rightnow-cli 1.x).'
-				Say 'Typing rightnow runs it, not this one. Remove it (pip uninstall rightnow-cli),'
-				Say "or put $InstallDir before $(Split-Path -Parent $firstOther) on your PATH."
+				Say 'Use the full paths below to run the new copy.'
+				Say "Put $InstallDir before $(Split-Path -Parent $firstOther) on your PATH to make it the default."
 			} else {
 				Say "Typing rightnow runs that one, not this one. Put $InstallDir before"
 				Say "$(Split-Path -Parent $firstOther) on your PATH, or use the full paths below."
@@ -853,7 +856,8 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		# Exact lines with the full path, doctor first: they run before PATH is set and in a new terminal.
 		# PowerShell runs a quoted path only after &. cmd takes no single quotes, so its line (which Git Bash
 		# runs too) has double quotes, which a Windows path never holds.
-		$psPath = $destination.Replace("'", "''")
+		# PowerShell treats U+2018 through U+201B as single quotes too. Double each mark in place.
+		$psPath = $destination -replace "['\u2018\u2019\u201A\u201B]", '$&$&'
 		# Bun reads these before rightnow starts, and this window still has
 		# them: the check above ran without them, the lines below would not.
 		# Named, never their value.
@@ -885,6 +889,9 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		Say 'Or, on a machine that only pulls and verifies kits:'
 		Say ''
 		Say "  & '$psPath' login"
+		Say ''
+		Say 'No workspace owner to authorize that machine? An owner makes a key for a server.'
+		Say 'Set it as RIGHTNOW_TOKEN from your secret store, and no sign-in is needed.'
 		Say ''
 		Say 'In cmd or Git Bash, the same lines:'
 		Say ''
@@ -920,6 +927,9 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 		} catch { $skillSay = '' }
 		if ($skillSay) {
+			Say 'Optional Claude Code setup can write the skill on this machine.'
+			Say 'It checks your sign-in with RightNow and may open your browser.'
+			Say ''
 			Say "$skillSay, in PowerShell:"
 			Say ''
 			Say "  & '$psPath' setup agent"
@@ -928,7 +938,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		# The MCP entry names the binary by its absolute path, escaped for JSON,
 		# with its members in a fixed order.
 		$mcpPath = $destination.Replace('\', '\\').Replace('"', '\"')
-		Say "A coding agent runs it as an MCP server. Add this entry to the agent's MCP settings:"
+		Say "Optional MCP setup for your coding agent. Choose one entry."
+		Say "For a connection check, print a version-only entry in PowerShell."
+		Say ""
+		Say "  & '$psPath' mcp --config --version-only --human"
+		Say ""
+		Say "Review the entry before adding it. Ask your agent to call rightnow_version."
+		Say ""
+		Say "To use the full MCP tool list, review this entry instead."
 		Say ''
 		Say ('  {"mcpServers":{"rightnow":{"command":"' + $mcpPath + '","args":["mcp"]}}}')
 		if (-not $onUserPath) {

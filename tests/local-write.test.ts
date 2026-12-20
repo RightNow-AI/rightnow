@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { authed, current, toCredentials } from "../src/auth/session.ts";
-import { setOwnerRead, store } from "../src/auth/store.ts";
+import { ownerOnlyFolder, setOwnerRead, store } from "../src/auth/store.ts";
 import { CliError, describeUnexpected, EXIT } from "../src/core/errors.ts";
 import { errorBody } from "../src/core/output.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -130,7 +130,8 @@ const SYSTEM32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
 
 /** The DACL part of a path's security descriptor, as Windows itself writes it (SDDL). */
 function daclOf(path: string): string {
-  const p = childProcess.spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RN_ACL_PATH).Sddl"], { encoding: "utf8", env: { ...process.env, RN_ACL_PATH: path }, windowsHide: true });
+  const host = join(SYSTEM32, "WindowsPowerShell", "v1.0");
+  const p = childProcess.spawnSync(join(host, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RN_ACL_PATH).Sddl"], { encoding: "utf8", env: { ...process.env, PSModulePath: join(host, "Modules"), RN_ACL_PATH: path }, windowsHide: true });
   return (/D:.*$/.exec(p.stdout.trim()) ?? [""])[0];
 }
 
@@ -138,6 +139,51 @@ function daclOf(path: string): string {
 const ownerAnswer = (owner: string) => ({ status: 0, stdout: `O:${owner}G:${owner}D:AI(A;OICIID;FA;;;${owner})\r\n`, stderr: "" });
 
 describe("the sign-in's folder is this user's alone", () => {
+  test.if(process.platform === "win32")("a late privacy change cannot remove inheritance without granting the owner access", () => {
+    const sid = "S-1-5-21-1-2-3-1001";
+    const inherited = `D:AI(A;OICIID;FA;;;${sid})`;
+    const denied = `D:AI(D;ID;WD;;;${sid})(A;OICIID;FA;;;${sid})`;
+    const explicit = `D:AI(D;;WD;;;${sid})(A;OICIID;FA;;;${sid})`;
+    const safe = `D:PAI(A;OICI;FA;;;${sid})`;
+    for (const [i, [kit, before, after, allowed]] of ([
+      [true, inherited, safe, true], [false, inherited, safe, true],
+      [true, denied, safe, true], [false, denied, safe, false],
+      [true, explicit, safe, false], [false, explicit, safe, false],
+      [true, "invalid", safe, false], [false, "invalid", safe, false],
+      [true, inherited, "D:PAI", false], [false, inherited, denied, false],
+    ] as const).entries()) {
+      const folder = join(dir, `owner-race-${i}`);
+      mkdirSync(folder);
+      const edits: string[][] = [];
+      let reads = 0;
+      const control = spyOn(childProcess, "spawnSync").mockImplementation(((cmd: string, args: string[]) => {
+        if (cmd.toLowerCase().endsWith("whoami.exe")) return { status: 0, stdout: `"pc\\user","${sid}"\r\n`, stderr: "" };
+        if (cmd.toLowerCase().endsWith("powershell.exe")) return ownerAnswer(sid);
+        if (args[1] === "/save") writeFileSync(args[2]!, Buffer.from(`cfg\r\n${++reads === 1 ? before : after}\r\n`, "utf16le"));
+        else edits.push(args);
+        return { status: 0, stdout: "", stderr: "" };
+      }) as never);
+      try {
+        if (kit) expect(ownerOnlyFolder(folder), String(i)).toBe(allowed);
+        else {
+          const e = thrownBy(() => store.writePending(PENDING(api.url), { RIGHTNOW_CONFIG_DIR: folder }));
+          if (allowed) expect(e).toBeUndefined();
+          else expect(e).toMatchObject({ code: "local_write" });
+        }
+      } finally {
+        control.mockRestore();
+      }
+      const combined = [folder, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`, "/q"];
+      if (allowed) {
+        expect(edits).toEqual([combined, [folder, "/setowner", `*${sid}`, "/q"]]);
+        expect(reads).toBe(2);
+      } else {
+        expect(edits).toEqual(before === inherited ? [combined] : []);
+        expect(readdirSync(folder)).toEqual([]);
+      }
+    }
+  });
+
   test.if(process.platform === "win32")("on Windows the folder's DACL is protected with this user alone, who still reads, writes and removes it", async () => {
     const who = childProcess.spawnSync(join(SYSTEM32, "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8" }).stdout;
     const sid = (/"(S-1-[0-9-]+)"/.exec(who) ?? [])[1]!;
@@ -333,10 +379,10 @@ describe("the sign-in's folder is this user's alone", () => {
     const scratchRoot = join(import.meta.dir, "../tmp");
     mkdirSync(scratchRoot, { recursive: true });
     const scratch = mkdtempSync(join(scratchRoot, "owner-"));
-    const asked: { cmd: string; path: string | undefined }[] = [];
+    const asked: { cmd: string; path: string | undefined; modules: string | undefined }[] = [];
     const real = childProcess.spawnSync;
     const seen = spyOn(childProcess, "spawnSync").mockImplementation(((cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
-      if (cmd.toLowerCase().endsWith("powershell.exe")) asked.push({ cmd, path: opts?.env?.RIGHTNOW_OWNER_OF });
+      if (cmd.toLowerCase().endsWith("powershell.exe")) asked.push({ cmd, path: opts?.env?.RIGHTNOW_OWNER_OF, modules: opts?.env?.PSModulePath });
       return (real as (...a: unknown[]) => unknown)(cmd, args, opts);
     }) as never);
     try {
@@ -345,6 +391,7 @@ describe("the sign-in's folder is this user's alone", () => {
       expect(store.readPending({ RIGHTNOW_CONFIG_DIR: config })).toMatchObject({ user_code: "BCDF-GHJK" });
       // Windows PowerShell from System32, never one found on PATH, with the folder in its environment, not its command.
       expect(asked.map((a) => a.path)).toEqual([config]);
+      expect(asked[0]!.modules).toBe(join(SYSTEM32, "WindowsPowerShell", "v1.0", "Modules"));
       expect(asked[0]!.cmd.toLowerCase()).toBe(join(SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe").toLowerCase());
     } finally {
       seen.mockRestore();
@@ -515,7 +562,8 @@ describe("a write that dies half way", () => {
   // A Windows user without developer mode may not make links at all.
   test.if(process.platform !== "win32")("a link put at the temporary name is never followed", () => {
     const config = join(dir, "config-link");
-    mkdirSync(config, { recursive: true });
+    // Start with a private folder so the refusal for shared folders does not mask this check.
+    mkdirSync(config, { recursive: true, mode: 0o700 });
     const outside = join(dir, "outside.txt");
     writeFileSync(outside, "theirs");
     symlinkSync(outside, join(config, `pending-sign-in.json.${process.pid}.tmp`));

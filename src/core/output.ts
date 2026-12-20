@@ -1,8 +1,11 @@
-import { servesKits } from "./agent.ts";
+import { agentShell, servesKits } from "./agent.ts";
 import { ERRORS, retrySafe } from "./codes.ts";
 import { CliError, EXIT, type ExitName } from "./errors.ts";
-import { colourOn, marks, paintLines, rows } from "./style.ts";
+import { writeProgress } from "./stderr.ts";
+import { colourOn, marks, paintHelp, paintLines, rows } from "./style.ts";
 import { untrustedPaths } from "./untrusted.ts";
+import { checkedRunSettings } from "./run-settings.ts";
+import { checkedRunModelHash, checkedRunPageHash, checkedWorkspaceId, humanReadLine, readFlags, resolvedRevision, SLUG, type RunScope } from "./read-workspace.ts";
 
 /**
  * One result per command. With --json the CLI prints exactly one JSON document on stdout and nothing else, so a coding
@@ -43,6 +46,10 @@ export interface Human {
  * as the payment to sort out, never as a payment to make.
  */
 export const LOCK_SAY_HEAD = "The kit is paid and shut";
+export const CHECK_KIT_HEAD = "Check kit access on the run page";
+export const KIT_SAY_HEAD = "Pay for the kit on its run page";
+export const START_SAY_HEAD = "Press Start on the run's page";
+export const FUNDS_SAY_HEAD = "Only the workspace owner can add funds";
 
 const HUMAN_WORDS: Record<HumanAction, string> = {
   approve_terminal: "Authorize this terminal",
@@ -50,24 +57,71 @@ const HUMAN_WORDS: Record<HumanAction, string> = {
   pay: "pay on the run's page.",
   end_run: "end the run on its page, if you want it ended.",
   free_gpus: "stop what serves on the GPUs the kit needs.",
-  start_run: "press Start on the Start page.",
+  start_run: "press Start on the Start page. Skip this step if you already pressed it.",
 };
+
+/** For a CLI-generated continuation. In an agent shell the next invocation defaults to JSON again. */
+export function humanWaitLine(line: string, io?: Pick<Io, "entry" | "json">): string {
+  return line.replace(/ --json$/, io?.entry === "shell" && !io.json && agentShell() ? " --human" : "");
+}
+
+/** Terminal guidance only. Keep the structured login step and browser approval unchanged. */
+export function humanLoginLine(step: Next): string {
+  return humanWaitLine(nextLine(step, true), { entry: "shell", json: false });
+}
 
 /**
  * A human block as a person reads it in a terminal. With `person` (a person's own terminal: stdout a terminal, --json
  * off), a pay block's line to run is the person's own command, `rightnow run <id> --watch`, which follows the run on
  * their screen. In a pipe, under --json and over MCP the block keeps the agent's wait_command.
  */
-export function humanLines(h: Human, person = false): string[] {
+export function humanLines(h: Human, person = false, next?: readonly Next[], narrow?: { width: number; page?: string; singleRun?: boolean }, io?: Io): string[] {
   // A terminal's sign-in: its own block (approveLines), then the command that waits for it.
-  if (h.action === "approve_terminal") return [...approveLines(h.link, h.code), `Then run: ${h.wait_command.replace(/ --json$/, "")}`];
+  if (h.action === "approve_terminal") return [...approveLines(h.link, h.code), `Then run: ${humanWaitLine(h.wait_command, io)}`];
   // The person's own line follows the run on their screen (--watch, not an MCP flag, so the step has no tool form).
-  const run = person && h.action === "pay" && h.run !== undefined ? nextLine({ ...nextStep(["run"], { name: "id", value: h.run }, { watch: true }), tool: null }) : h.wait_command.replace(/ --json$/, "");
+  // Rendering happens after the command returns. Use the same typed selection as the wait.
+  const wait = next?.find(n => n.tool === "rightnow_run" && n.arguments.id === h.run)?.arguments;
+  const workspace = typeof wait?.workspace === "string" && SLUG.test(wait.workspace) ? wait.workspace : undefined;
+  const run = person && h.action === "pay" && h.run !== undefined
+    ? humanWaitLine(nextLine(nextStep(["run"], { name: "id", value: h.run }, {
+      watch: true, workspace, "workspace-id": checkedWorkspaceId(wait?.["workspace-id"]),
+      "run-page-sha256": checkedRunPageHash(wait?.["run-page-sha256"]),
+      revision: resolvedRevision(wait?.revision),
+      "run-model-sha256": checkedRunModelHash(wait?.["run-model-sha256"]),
+      "run-settings": checkedRunSettings(wait?.["run-settings"]),
+    }), true), io)
+    : humanWaitLine(h.wait_command, h.action === "pay" || h.action === "end_run" ? io : undefined);
   // No code yet: the error's own hint already says to run the sign-in, which prints the code and the page to approve
   // it on. Under --json the block stays, for the agent to show the person.
   if (h.action === "sign_in" && !h.code) return [];
-  const step = h.action === "pay" && h.say.startsWith(LOCK_SAY_HEAD) ? "sort out the kit's payment on the run's page." : HUMAN_WORDS[h.action];
-  return [`${marks().wait} Your step: ${step}`, `  Open: ${h.link}`, ...(h.code ? [`  Code: ${h.code}`] : []), `  Then run: ${run}`];
+  const step = h.action === "pay" && h.say.startsWith(LOCK_SAY_HEAD) ? "sort out the kit's payment on the run's page. The kit is already paid for."
+    : h.action === "pay" && h.say.startsWith(CHECK_KIT_HEAD) ? "check kit access on the run page."
+    : h.action === "pay" && h.say.startsWith(START_SAY_HEAD) ? "press Start on the run page. Your credit covers this run."
+    : h.action === "pay" && h.say.startsWith(KIT_SAY_HEAD) ? "buy the kit on the run's page."
+    : h.action === "pay" && h.say.startsWith(FUNDS_SAY_HEAD) ? "ask the workspace owner to add funds in the console."
+    : HUMAN_WORDS[h.action];
+  const repeated = person && h.action === "pay" && h.link === narrow?.page && !/[?#]/.test(h.link);
+  const label = `${marks().wait} Your step: `;
+  let owner = label + step;
+  if (repeated && narrow && owner.length > narrow.width) {
+    if (h.say.startsWith(START_SAY_HEAD)) owner = label + "press Start.\n  Your credit covers this run.";
+    else if (step === HUMAN_WORDS.pay) owner = label + "pay on that page.";
+  }
+  const lines = [owner, ...(repeated ? [] : [`  Open: ${h.link}`]), ...(h.code ? [`  Code: ${h.code}`] : [])];
+  if (person && h.action === "pay" && narrow?.singleRun) {
+    // Keep this command on a logical line of its own, including the entire page check.
+    return [fitHint(owner, narrow.width), ...lines.slice(1), "  Then run:", run];
+  }
+  if (h.action === "start_run") {
+    const follow = next?.[0];
+    // An identity check must come before the browser action. Its plain output omits the API ID.
+    if (follow?.tool === "rightnow_whoami") return [`  Then run: ${nextLine(follow, true)}`, ...lines];
+    if (follow?.tool === "rightnow_optimize" && follow.arguments.wait === true) {
+      return [`${marks().wait} Review At most and the terms.`, "  Start once. Skip if pressed.",
+        ...lines.slice(1), "  Then confirm the run ID.", "  Status only. Run once.", "Next: " + humanWaitLine(h.wait_command, io)];
+    }
+  }
+  return h.action === "start_run" && !run ? lines : [...lines, `  Then run: ${run}`];
 }
 
 /**
@@ -95,6 +149,8 @@ export interface Result {
   text?: string;
   /** A step only a person can take, printed beside data under --json (and over MCP), and after the text in a terminal. */
   human?: Human;
+  /** The validated page already shown for a run payment or Start covered by credit. Terminal layout only. */
+  shownOrderPage?: string;
   /** What to run next, printed beside data under --json (and over MCP). */
   next?: Next[];
   /** Lines a person reads after the human block, in a terminal only: never in --json or over MCP. */
@@ -111,10 +167,16 @@ export type AgentEvent = { event: string } & Record<string, unknown>;
 
 export interface Io {
   out: (s: string) => void;
+  /** A redirected watch must deliver the previous lines before polling again. */
+  watchDrain?: () => Promise<boolean>;
+  /** Redirected human log follower only. A false result ends the reader before another fetch. */
+  logPage?: (page: string) => Promise<boolean>;
   err: (s: string) => void;
   json: boolean;
   /** Stops a long step from outside (an MCP cancel): it ends as if the person pressed Ctrl-C. */
   signal?: AbortSignal;
+  /** Local interruption state, never an argument. An ID is recorded only from an acknowledged submission. */
+  order?: "preparing" | "submitting" | "rate_limited" | "checking" | { id: string; state?: string; scope?: RunScope };
   /** Takes the progress events instead of stderr (the MCP server turns them into progress notifications). */
   onEvent?: (e: AgentEvent) => void;
   /** The most seconds one call may wait for something to move. Set by the MCP server in code, never by an argument. */
@@ -126,7 +188,7 @@ export interface Io {
    */
   entry?: "shell" | "mcp";
   /** Whether stdout and stderr are terminals (set by src/main.ts): colour is drawn only on one (core/style.ts). */
-  tty?: { out: boolean; err: boolean };
+  tty?: { out: boolean; err: boolean; outColumns?: number; errColumns?: number };
   /**
    * Whether this machine can serve a kit (core/agent.ts servesKits), set by the entry point from the machine itself. A
    * run whose kit is ready names its pull here, else the deploy for the Linux machine with the GPUs. Unset reads as yes.
@@ -134,14 +196,25 @@ export interface Io {
   servesKits?: boolean;
 }
 
+/** A narrower terminal takes precedence over the usual 80-column layout. */
+export function terminalWidth(columns?: number): number {
+  return columns && Number.isInteger(columns) && columns > 2 ? Math.min(80, columns) : 80;
+}
+
 export function processIo(json: boolean): Io {
+  // Help and completion need no device lookup. Check once if a run needs a kit destination.
+  let canServe: boolean | undefined;
   return {
     out: (s) => process.stdout.write(s.endsWith("\n") ? s : s + "\n"),
-    err: (s) => process.stderr.write(s.endsWith("\n") ? s : s + "\n"),
+    err: (s) => writeProgress(s.endsWith("\n") ? s : s + "\n"),
     json,
     entry: "shell",
-    tty: { out: process.stdout.isTTY === true, err: process.stderr.isTTY === true },
-    servesKits: servesKits(),
+    tty: {
+      out: process.stdout.isTTY === true, err: process.stderr.isTTY === true,
+      get outColumns() { return process.stdout.columns; },
+      get errColumns() { return process.stderr.columns; },
+    },
+    get servesKits() { return canServe ??= servesKits(); },
   };
 }
 
@@ -181,20 +254,41 @@ export function resultBody(r: Result): Record<string, unknown> {
  */
 const personsWall = (e: CliError): boolean => e.exit === "network" && (e.data?.cause === "proxy" || e.data?.cause === "tls");
 
-export function errorBody(command: string, e: CliError): Record<string, unknown> {
-  const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: retrySafe(e.code) && !personsWall(e), ...(e.data ? { data: e.data } : {}) };
+export function errorBody(command: string, e: CliError, options?: { retry?: false }): Record<string, unknown> {
+  // After a confirmed submission only the scoped run read can be repeated.
+  const recorded = command === "optimize" && typeof e.data?.order_id === "string";
+  const uncertain = e.data?.start_unconfirmed === true || e.data?.post_unconfirmed === true;
+  // The next read is safe. Repeating the caller could send a different check or switch kits.
+  const report = (e.exit === "network" || e.code === "kit_busy") &&
+    e.next?.some(n => n.tool === "rightnow_kit_verify" && n.arguments.last === true);
+  // Reopening a file can send a different trace. Repeating login after an
+  // error can start a new page or code. Only a pending sign-in offers a wait.
+  const safe = command !== "trace upload" && command !== "login" && options?.retry !== false && e.retry !== false &&
+    retrySafe(e.code) && !recorded && !personsWall(e) && !uncertain && !report;
+  const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: safe, ...(e.data ? { data: e.data } : {}) };
   const untrusted = untrustedPaths({ error: { data: e.data } });
   return { ok: false, command, error, ...(untrusted.length ? { untrusted } : {}), ...(e.human ? { human: e.human } : {}), ...nextMember(e.next) };
 }
 
 export function emit(io: Io, r: Result): number {
   if (io.json) io.out(JSON.stringify(resultBody(r)));
-  else io.out(paintLines([r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human, io.tty?.out === true) : []), ...(r.tail ?? [])].join("\n"), colourOn(io.tty?.out === true)));
+  else {
+    const tty = io.tty?.out === true;
+    const singleRun = tty && r.command === "run";
+    // A wait can outlast the visible page. Keep that link and separate the command from its label.
+    const owner = singleRun && r.human?.action === "pay";
+    const width = tty && (owner || r.shownOrderPage) ? terminalWidth(io.tty?.outColumns) : 80;
+    const narrow = owner || ((width < 80 || singleRun) && r.shownOrderPage) ? { width, page: r.shownOrderPage, singleRun } : undefined;
+    const text = [r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human, tty, r.next, narrow, io) : []), ...(r.tail ?? [])].join("\n");
+    const help = r.command === "help" || (r.command === "mcp" && text.startsWith("Usage:"));
+    io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(text, colourOn(tty)));
+  }
   return EXIT[r.exit ?? "ok"];
 }
 
 /** Words only an agent reads: a hint that still holds one after personHint's rewording speaks to an agent. */
 const AGENT_WORDS = /\b(?:data|human|error|next)\.[a-z_]|\bthe person\b|--json\b/;
+const KIT_PREVIEW = /\bkit (?:serve|rollback)\b/;
 
 /**
  * An error's hint as a person reads it in a terminal, one line or a few. Under --json and over MCP the hint stays as
@@ -207,15 +301,15 @@ const AGENT_WORDS = /\b(?:data|human|error|next)\.[a-z_]|\bthe person\b|--json\b
  * - not_in_catalog says what RightNow takes for that field, from the CLI's own error.data. A malformed RIGHTNOW_TOKEN
  *   says to unset it. A run id hint names rightnow runs, a withdraw or a stop refused names where the run stands, and
  *   a kit pull of a run with no kit names where to see why.
- * - Any other hint drops the agent's --json, markdown backticks and a parenthesis naming data.*. Its last sentence, when
+ * - Outside quoted words, drop the agent's --json (except in a kit preview), markdown backticks and a parenthesis naming data.*. Its last sentence, when
  *   it has one, names the support page (core/errors.ts reportTo) after the step. A hint that still speaks to an agent (it names data.*,
  *   human.* or the person), or names a file of this repository, gives way to the code's own sentence for a person
  *   (core/codes.ts, say). An error with no hint gets that sentence too, so every code says what to do next. A
  *   semicolon in a hint becomes a full stop.
  * - A line longer than 78 wraps at spaces, so with emitError's two spaces in it stays within 80 columns (fitHint).
  */
-export function personHint(e: CliError, command?: string): string {
-  return fitHint(personWords(e, command));
+export function personHint(e: CliError, command?: string, limit = HINT_WIDTH): string {
+  return fitHint(personWords(e, command, limit), limit);
 }
 
 /** The widest line of a hint: emitError prints each line two spaces in, so a hint stays within 80 columns. */
@@ -229,6 +323,14 @@ const PLAIN_WORDS = new Set(
 /** The lines of other programs a hint may hold, each copied whole from one line. */
 const OTHER_LINES = new Set(["docker pull", "pip install", "hf download"]);
 
+// Keep the quoted arguments written by commandLine intact, including doubled PowerShell
+// quotes and POSIX apostrophes. Only the even parts contain prose or unquoted flags.
+function hintParts(line: string): string[] {
+  return line.includes("rightnow")
+    ? line.split(/(?<![^ `])((?:"[^"]*"|'(?:[^']|''|'\\'')*')[.,;:!?)]*)(?=[ `]|$)/)
+    : [line];
+}
+
 /**
  * A hint's words, grouped into the pieces a line may break between. A URL has no space, so it is one piece. A command
  * is one piece too: rightnow (or a path that ends in it) with the NAME=value words before it, its command words, its
@@ -237,10 +339,10 @@ const OTHER_LINES = new Set(["docker pull", "pip install", "hf download"]);
  * by && are one line to copy, so one piece.
  */
 function hintPieces(text: string): string[] {
-  const words = text.split(" ").filter((w) => w !== "");
+  const words = hintParts(text).flatMap((part, i) => i % 2 ? [part] : part.split(" ").filter(Boolean));
   const bare = (w: string) => w.replace(/^[("'`]+/, "").replace(/[.,;:!?)"'`]+$/, "");
   const endsClause = (w: string) => /[.,;:!?)]$/.test(w);
-  const isCli = (w: string | undefined) => w !== undefined && /(?:^|[\\/])rightnow(?:\.exe)?$/.test(bare(w));
+  const isCli = (w: string | undefined) => w !== undefined && /(?:^rightnow(?:\.exe)?|[\\/]rightnow[^\\/]*)$/.test(bare(w));
   const pieces: string[] = [];
   for (let i = 0; i < words.length; i++) {
     // A line of another program a hint gives (kit/engine.ts, kit/weights.ts): its argument, then each flag with its value.
@@ -256,6 +358,7 @@ function hintPieces(text: string): string[] {
       continue;
     }
     const env: string[] = [];
+    if (pieces.at(-1) === "&" && words[i]!.startsWith("'")) env.push(pieces.pop()!);
     while (pieces.length > 0 && /^[A-Z_][A-Z0-9_]*=\S*$/.test(pieces.at(-1)!)) env.unshift(pieces.pop()!);
     let end = i;
     let named = 0;
@@ -271,8 +374,17 @@ function hintPieces(text: string): string[] {
       if (close !== -1) {
         // A placeholder of several words, such as <kit folder>.
         [end, j, value] = [close, close, false];
+      } else if (j === i + 1 && w === "--json") {
+        // The global option can precede a preview. Keep both command words with it.
+        end = j;
+      } else if (/^["']/.test(words[j]!)) {
+        [end, value] = [j, false];
       } else if (/^--?[a-z]/.test(w)) {
         [end, flagged, value] = [j, true, !w.includes("=")];
+      } else if ((value && (words[j - 1] === "--workspace" || words[j - 1] === "--workspace-id")) ||
+          (j === i + 2 && words[i + 1] === "run" && words[j + 1] === "--workspace-id")) {
+        // A scoped read may use an ordinary word as its ID or slug. Copy the entire command.
+        [end, value] = [j, false];
       } else if (/[\\/_=<>:@\d]|\w\.\w/.test(w) || (value && !PLAIN_WORDS.has(w))) {
         // A path, an id, a number or a flag's value.
         [end, value] = [j, false];
@@ -292,19 +404,19 @@ const SENTENCE_END = /[.!?]\)?$/;
 const CLAUSE_END = /[.!?,;:)]$/;
 
 /**
- * A hint within 80 columns as emitError prints it. A line of at most 78 stays as it is. A longer line wraps at the
+ * A hint within the available columns as emitError prints it. A line that fits stays as it is. A longer line wraps at the
  * spaces between its pieces (hintPieces), every line at the same indent as the first, in the fewest lines, breaking
  * where a reader pauses: after a sentence, else after a clause outside any parenthesis, else evenly, so no line is left
  * with one word. A clause ends a line only when that line holds a third of the width or more: a comma in a list ("time,
  * input_tokens and output_tokens") is no pause. A piece longer than a line (a long URL) stands on a line of its own.
  */
-function fitHint(text: string): string {
+export function fitHint(text: string, limit: number): string {
   return text
     .split("\n")
     .flatMap((line) => {
-      if (line.length <= HINT_WIDTH) return [line];
+      if (line.length <= limit) return [line];
       const indent = /^ */.exec(line)![0];
-      const width = HINT_WIDTH - indent.length;
+      const width = Math.max(1, limit - indent.length);
       const fill = (ps: readonly string[], w: number): string[] => {
         const lines: string[] = [];
         for (const p of ps) {
@@ -368,10 +480,11 @@ function fitHint(text: string): string {
 }
 
 /** The hint's words for a person, before fitHint wraps them (personHint). */
-function personWords(e: CliError, command?: string): string {
+function personWords(e: CliError, command: string | undefined, limit: number): string {
   const own = (e as CliError & { person?: unknown }).person;
   if (typeof own === "string" && own !== "") return own;
-  const help = command !== undefined && command !== "help" && /^[a-z]+( [a-z]+)?$/.test(command) ? `Try: rightnow ${command} --help` : null;
+  const show = (example: string) => helpExample(example, process.stderr.isTTY === true);
+  const help = command !== undefined && command !== "help" && /^[a-z]+( [a-z]+)?$/.test(command) ? "Try: " + show("rightnow " + command + " --help") : null;
   const withHelp = (lines: string[]) => [...lines, ...(help ? [help] : [])].join("\n");
   // A malformed RIGHTNOW_TOKEN is fixed in the environment, not in the command's flags (auth/session.ts current()).
   if (e.code === "usage" && e.message === "RIGHTNOW_TOKEN is not a token.") return "Unset RIGHTNOW_TOKEN, or set a current one.";
@@ -379,13 +492,13 @@ function personWords(e: CliError, command?: string): string {
   if (e.hint === "This command takes no flags but --json.") return withHelp(["This command takes no flags."]);
   const flags = /^Flags of this command: (.+)\.$/.exec(e.hint);
   if (flags) {
-    // Within 80 columns: a long list wraps with its names under the first one.
+    // A long list wraps with its names under the first one.
     const names = flags[1]!.split(", ").filter((x) => x !== "--json");
     const lines: string[] = [];
     let line = "Flags:";
     names.forEach((f, i) => {
       const piece = ` ${f}${i < names.length - 1 ? "," : ""}`;
-      if (line !== "Flags:" && line.length + piece.length > 76) {
+      if (line !== "Flags:" && line.length + piece.length > limit - 2) {
         lines.push(line);
         line = `      ${piece}`;
       } else line += piece;
@@ -394,8 +507,8 @@ function personWords(e: CliError, command?: string): string {
   }
   const like = /^(?:Like this: (.+)\. )?All its flags: (rightnow .+) --help\.$/.exec(e.hint);
   if (like) {
-    const example = like[1]?.replace(/ --json$/, "");
-    return [...(example === undefined || example === like[2] ? [] : [`Like this: ${example}`]), `Try: ${like[2]} --help`].join("\n");
+    const example = like[1] && KIT_PREVIEW.test(like[1]) ? like[1] : like[1]?.replace(/ --json$/, "");
+    return [...(example === undefined || example === like[2] ? [] : ["Like this: " + show(example)]), "Try: " + show(like[2] + " --help")].join("\n");
   }
   if (e.code === "not_in_catalog") {
     const { field, offered: raw } = e.data ?? {};
@@ -404,16 +517,29 @@ function personWords(e: CliError, command?: string): string {
     const list = offered.length === 1 ? offered[0] : `${offered.slice(0, -1).join(", ")} or ${offered.at(-1)}`;
     return `It takes --${field} ${list}. Nothing was asked.`;
   }
-  const plain = e.hint
-    .replace(/ --json\b/g, "")
-    .replace(/`/g, "")
-    .replace(/ \([^()]*\b(?:data|human|error|next)\.[a-z_][^()]*\)/g, "")
+  let agentOnly = false;
+  const text = e.hint.split("\n").map(line => {
+    const parts = hintParts(line);
+    // Dropping --json from serve or rollback could start the engine when pasted.
+    const preview = parts.some((part, i) => i % 2 === 0 && KIT_PREVIEW.test(part));
+    return parts.map((part, i) => {
+      if (i % 2) return part;
+      const cleaned = part.replace(/`/g, "").replace(/ \([^()]*\b(?:data|human|error|next)\.[a-z_][^()]*\)/g, "")
+        .replace(/; ([a-z])/g, (_, c: string) => `. ${c.toUpperCase()}`);
+      const words = cleaned.replace(/ --json\b/g, "");
+      if (AGENT_WORDS.test(words) || /\bcontracts\//.test(words)) agentOnly = true;
+      return preview ? cleaned : words;
+    }).join("");
+  }).join("\n");
+  const plain = text
     .replace(/^Nothing (?:changed|was sent)\. Show the person the (?:order|run)'s state: (rightnow run \S+)\.$/, "See where it stands: $1")
     .replace(/^Nothing was downloaded, and there is no kit to pull\. Show the person data\.state from (rightnow run \S+) \(no_gain or failed\)\.$/, "See why: $1")
     .replace(/^Run rightnow runs for your runs\.$/, "Find it with: rightnow runs")
-    .replace(/^Check the run id: rightnow runs lists yours\.$/, "Find your runs with: rightnow runs")
-    .replace(/; ([a-z])/g, (_, c: string) => `. ${c.toUpperCase()}`);
-  if (AGENT_WORDS.test(plain) || /\bcontracts\//.test(plain)) {
+    .replace(/^Check the run id: rightnow runs lists yours\.$/, "Find your runs with: rightnow runs");
+  if (plain === "Find it with: rightnow runs" || plain === "Find your runs with: rightnow runs") {
+    return plain.replace("rightnow runs", () => show("rightnow runs"));
+  }
+  if (agentOnly && plain === text) {
     // A trace refused at one row says so: the rest of the file was read.
     return e.code === "trace_invalid" && /^Row \d+:/.test(e.message) ? ERRORS.trace_invalid.say.replace(/the file\.$/, "that row.") : ERRORS[e.code].say;
   }
@@ -424,9 +550,30 @@ export function emitError(io: Io, command: string, e: CliError): number {
   if (io.json) {
     io.out(JSON.stringify(errorBody(command, e)));
   } else {
-    io.err(paintLines(`${marks().failed} ${e.message.replace(/`/g, "")}`, colourOn(io.tty?.err === true)));
-    io.err(personHint(e, command).split("\n").map((l) => `  ${l}`).join("\n"));
-    const person = e.human ? humanLines(e.human, io.tty?.out === true) : [];
+    const width = terminalWidth(io.tty?.err ? io.tty.errColumns : undefined) - 2;
+    // Stop and Withdraw hand over the page. On a terminal, give one reason and one
+    // action. Keep the editor-specific explanation when it prevented a withdrawal.
+    const end = io.tty?.out && io.tty.err && e.code === "end_needs_person" && e.human?.action === "end_run" &&
+      (command === "stop" || command === "withdraw") ? e.human : undefined;
+    const message = (end && "person" in e && typeof e.person === "string" ? e.person : e.message).replace(/`/g, "");
+    const title = end || width < HINT_WIDTH ? fitHint(message, width).replaceAll("\n", "\n  ") : message;
+    io.err(paintLines(`${marks().failed} ${title}`, colourOn(io.tty?.err === true)));
+    if (end) {
+      const action = command === "stop" ? "To end it now, press Stop run." : "To prevent it from starting, press Withdraw.";
+      const instruction = action.length > width ? action.replace(", ", ",\n") : action;
+      const notice = fitHint(`Confirm workspace and run ID.\n${instruction} This cannot be undone.`, width);
+      // Keep each copyable value intact, on its own line when the label would crowd it.
+      const row = (label: string, value: string) => `  ${label}${label.length + 1 + value.length <= width ? " " : "\n"}${value}`;
+      const lines = [`${marks().wait} ${notice.replaceAll("\n", "\n  ")}`, row("Open:", end.link), row("Then run:", humanWaitLine(end.wait_command, io))];
+      io.err(paintLines(lines.join("\n"), colourOn(true)));
+      return EXIT[e.exit];
+    }
+    const workspace = e.data?.workspace as { name?: unknown } | undefined;
+    if (e.code === "not_found" && typeof workspace?.name === "string" && workspace.name !== "") {
+      io.err(`  Workspace   ${JSON.stringify(workspace.name)}`);
+    }
+    io.err(personHint(e, command, width).split("\n").map((l) => width < HINT_WIDTH && l.length > width ? l : `  ${l}`).join("\n"));
+    const person = e.human ? humanLines(e.human, io.tty?.out === true, e.next, undefined, io) : [];
     if (person.length) io.err(paintLines(person.join("\n"), colourOn(io.tty?.err === true)));
   }
   return EXIT[e.exit];
@@ -445,7 +592,7 @@ export function shellQuote(w: string): string {
 
 /**
  * The shell a printed line is written for. posix: Linux and macOS. On Windows, git-bash when this CLI runs under Git
- * Bash (it sets MSYSTEM, as installCommand reads it; a coding agent's shell tool can be one), else windows: PowerShell
+ * Bash (it sets MSYSTEM, as installExample reads it; a coding agent's shell tool can be one), else windows: PowerShell
  * and cmd, where a person types.
  */
 export type LineShell = "posix" | "git-bash" | "windows";
@@ -471,7 +618,8 @@ const HOME_WORD = /^~\/[A-Za-z0-9_./=:,+-]*$/;
 const windowsWord = (w: string): string => (PLAIN_WORD.test(w) || HOME_WORD.test(w) ? w : DOUBLE_SAFE.test(w) ? `"${w}"` : psQuote(w));
 
 /**
- * argv as one line the shell it is written for runs (lineShell); a <placeholder> stays bare.
+ * Format a line for the current shell. Show a name for each missing argument
+ * in a suggestion. A literal label or path still needs quoting.
  *
  * - posix: each word plain, or in POSIX single quotes.
  * - On Windows the binary's own path (a drive path) is written with forward slashes. Bare when it then needs no quotes:
@@ -485,7 +633,15 @@ const windowsWord = (w: string): string => (PLAIN_WORD.test(w) || HOME_WORD.test
 export function commandLine(argv: readonly string[], shell: LineShell = lineShell()): string {
   return argv
     .map((w, i) => {
-      if (PLACEHOLDER.test(w)) return w;
+      // Leave the original marker in Next so runnable() still excludes the
+      // incomplete action from both JSON and MCP. Never print a redirection.
+      if (PLACEHOLDER.test(w)) {
+        const command = argv[1], flag = argv[i - 1];
+        if (command === "trace" && flag === "--run" && w === "<run id>") return "RUN_ID";
+        if ((command === "deploy" || command === "kit") && flag === "--port" && w === "<free port>") return "FREE_PORT";
+        if ((command === "kit" || command === "deploy" || command === "update") && flag === "--model" &&
+            (w === "<model folder>" || /^<folder of revision [0-9a-f]{40}>$/.test(w))) return "MODEL_DIR";
+      }
       if (shell === "posix") return shellQuote(w);
       if (i === 0) {
         const bin = /^[A-Za-z]:\\/.test(w) ? w.replace(/\\/g, "/") : w;
@@ -505,16 +661,20 @@ export function unsetLine(name: string, shell: LineShell = lineShell()): string 
   return shell === "windows" ? `Remove-Item Env:${name} (in PowerShell; in cmd: set ${name}=)` : `unset ${name}`;
 }
 
-/**
- * This CLI's own binary, for a line another program runs: its full path when this process is the `rightnow` binary the
- * curl or irm installer put in place (it does not change PATH, and a process manager runs with a small PATH), else
- * `rightnow`. A binary inside node_modules is npm's (npx's cache, a Node version's folder): that path goes away with
- * the cache or the Node version, so the line names the `rightnow` command npm installs.
- */
+/** Keep npm's launcher for package binaries, including aliases and temporary npx copies.
+ * A separate installation can live deeper inside a dependency's project. */
 export function selfBin(execPath: string = process.execPath): string {
   const parts = execPath.split(/[\\/]/);
   const name = parts.at(-1) ?? "";
-  return name.startsWith("rightnow") && !parts.includes("node_modules") ? execPath : "rightnow";
+  if (!name.startsWith("rightnow")) return "rightnow";
+  const root = parts.lastIndexOf("node_modules");
+  if (root < 0) return execPath;
+
+  // Keep direct package paths and shims on the launcher. It resolves bin/rightnow
+  // even when the package has an alias or is linked into a different store.
+  const packageEnd = root + (parts[root + 1]?.startsWith("@") ? 2 : 1);
+  if (parts.length - 2 <= packageEnd || /^\.?bin$/i.test(parts.at(-2) ?? "")) return "rightnow";
+  return /^(?:\/|[A-Za-z]:[\\/])/.test(execPath) && /^rightnow(?:\.exe)?$/.test(name) ? execPath : "rightnow";
 }
 
 /**
@@ -540,26 +700,40 @@ export function selfArgv(platform: string = process.platform): string[] {
  * run in place of ours (and npm's shim then finds node the same way): NoDefaultCurrentDirectoryInExePath turns that off.
  */
 export type McpEntry = { mcpServers: { rightnow: { command: string; args: string[]; env?: Record<string, string> } } };
-export function mcpEntry(execPath: string = process.execPath, platform: string = process.platform): McpEntry {
+export type McpMode = "full" | "version-only" | "plan-only";
+export function mcpEntry(execPath: string = process.execPath, platform: string = process.platform, mode: McpMode = "full"): McpEntry {
   const bin = selfBin(execPath);
+  const args = mode === "full" ? ["mcp"] : ["mcp", "--" + mode];
   if (platform === "win32" && bin === "rightnow") {
-    return { mcpServers: { rightnow: { command: "cmd", args: ["/d", "/c", "rightnow", "mcp"], env: { NoDefaultCurrentDirectoryInExePath: "1" } } } };
+    return { mcpServers: { rightnow: { command: "cmd", args: ["/d", "/c", "rightnow", ...args], env: { NoDefaultCurrentDirectoryInExePath: "1" } } } };
   }
-  return { mcpServers: { rightnow: { command: bin, args: ["mcp"] } } };
+  return { mcpServers: { rightnow: { command: bin, args } } };
 }
 
 /** A next step for the command `words`: its argv (ending in --json) and the same MCP tool call. */
-export function nextStep(words: readonly string[], pos: { name: string; value: string } | null, flags: Record<string, string | true | undefined> = {}): Next {
+export function nextStep(words: readonly string[], pos: { name: string; value: string } | null, flags: Record<string, string | number | true | undefined> = {}): Next {
   const argv = [selfBin(), ...words];
   const args: Record<string, unknown> = {};
   if (pos) {
     argv.push(pos.value);
     args[pos.name] = pos.value;
   }
+  if (pos?.name === "id") {
+    const read = words.length === 1 && (words[0] === "run" || words[0] === "logs");
+    const download = flags["no-send"] === true && ((words.length === 2 && words[0] === "kit" && words[1] === "pull") ||
+      (words.length === 1 && words[0] === "deploy" && !flags["resume-kit"] && !flags.stop));
+    // Only run reads accept the page and settings. A download keeps the workspace alone.
+    if (read || download) flags = { ...flags, ...readFlags(pos.value, words[0] === "run") };
+  }
   for (const [name, v] of Object.entries(flags)) {
     if (v === undefined) continue;
     if (v === true) argv.push(`--${name}`);
-    else argv.push(`--${name}`, v);
+    else {
+      // Only argv needs text. Keep opaque values such as -h, --help or -- attached to their option.
+      const text = String(v);
+      if (text.startsWith("-")) argv.push(`--${name}=${text}`);
+      else argv.push(`--${name}`, text);
+    }
     args[name] = v;
   }
   argv.push("--json");
@@ -568,8 +742,27 @@ export function nextStep(words: readonly string[], pos: { name: string; value: s
 
 /** A next step as a person types it: its argv (without --json unless kept), written for this machine's shell (commandLine). */
 export function nextLine(n: Next, keepJson = false, shell: LineShell = lineShell()): string {
-  const argv = !keepJson && n.argv.at(-1) === "--json" ? n.argv.slice(0, -1) : n.argv;
+  if (keepJson || n.argv.at(-1) !== "--json") return commandLine(n.argv, shell);
+  const argv = n.argv.slice(0, -1);
+  if (humanReadLine(n)) argv.push("--human");
   return commandLine(argv, shell);
+}
+
+/** Only static help examples with plain, unquoted words. Keep local paths out of redirected help.
+ * Preserve explicit JSON lookups. Never change the output mode of a suggested service or account action. */
+export function helpExample(example: string, terminal: boolean): string {
+  const argv = example.split(" ");
+  if (argv[0] !== "rightnow" || !argv.every(word => PLAIN_WORD.test(word))) return example;
+  if (terminal) argv[0] = selfBin();
+  const humanRead = argv.includes("--help") || /^(?:guide|whoami|doctor|check|runs?|logs|stop)$/.test(argv[1] ?? "") ||
+    (argv[1] === "mcp" && argv.includes("--config")) ||
+    example === "rightnow kit check KIT_DIR" ||
+    example === "rightnow kit verify --last --model MODEL_DIR KIT_DIR" ||
+    example === "rightnow setup --target claude --dry-run" ||
+    /^rightnow setup(?: agent)? --target codex(?: --(?:dry-run|plan-only))?$/.test(example) ||
+    example === "rightnow update --check --no-send --model MODEL_DIR KIT_DIR";
+  if (humanRead && agentShell() && !argv.includes("--human") && !argv.includes("--json")) argv.push("--human");
+  return commandLine(argv);
 }
 
 /** A plain table for people: columns padded, numbers right-aligned. */

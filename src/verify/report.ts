@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
@@ -8,9 +8,11 @@ import { maskSecrets, type LocalKit } from "../kit/local.ts";
 import { onlyMine, privateFolder, SELF, workUnsafe, type Entry, type Owner } from "../kit/owner.ts";
 import { PROGRAM_FILES, verifyWork, verifyWorkPrivate } from "../kit/uk.ts";
 import type { Report } from "../machine/doctor.ts";
+import { resultMatches } from "./evidence.ts";
 
 /**
- * From the kit's verify program to `rightnow-verify.v1` (contracts/rightnow-verify.v1.schema.json).
+ * From the kit's verify program to `rightnow-verify.v1` (contracts/rightnow-verify.v1.schema.json), or to v2 where the program
+ * says whether its check ran whole (`stopped`).
  *
  * The verify program is the kit's own (`python3 verify/verify.py`): it starts
  * the engine without the kit and with it on this machine, checks the answers and times each load, then writes
@@ -24,8 +26,17 @@ export type Verdict = "verified" | "below_our_measure" | "not_comparable" | "fai
 export const VERDICTS: readonly Verdict[] = ["verified", "below_our_measure", "not_comparable", "failed"];
 export type Grade = "exact" | "envelope" | "differs";
 
+/** Why a check ended before it had run whole: out of time, the engine's cache not confirmed, or an engine that did not start. */
+export const STOPS = ["time", "cache", "start"] as const;
+export type Stopped = (typeof STOPS)[number];
+
 export interface Reading { tok_s_per_user: number | null; requests: number; errors: number }
-export interface Side { up: boolean; parity: { grade: Grade | null; prompts: number | null; same: number | null } }
+export interface Side {
+  up: boolean;
+  parity: { grade: Grade | null; prompts: number | null; same: number | null };
+  /** v2: the answers with several requests at once. null: not read, or not whole. Absent in v1. */
+  under_load?: "same" | "changed" | null;
+}
 export interface LoadRow {
   /** Requests at once. */
   in_flight: number;
@@ -35,6 +46,8 @@ export interface LoadRow {
   gain: number | null;
   /** What we measured on our rented GPU at this load (the kit's own figures). */
   measured: { stock: number | null; ours: number | null; gain: number | null };
+  /** v2: whether the program confirmed this load's reading on both sides. Absent in v1. */
+  confirmed?: boolean;
 }
 
 export interface Measured {
@@ -60,10 +73,12 @@ export interface Measured {
   driver_cache: { state: "same" | "differs" | "one_line"; gain_comparable: boolean } | null;
   sold_grade: "exact" | "envelope" | null;
   loads: LoadRow[];
+  /** null: the check ran whole. undefined: a program that does not say (every kit made before it), and the body is v1. */
+  stopped: Stopped | null | undefined;
 }
 
 export interface VerifyBody {
-  schema: "rightnow-verify.v1";
+  schema: "rightnow-verify.v1" | "rightnow-verify.v2";
   run_id: string;
   kit: { sha256: string; manifest_sha256: string; kit_manifest_sha256: string };
   /** null when this machine's GPU was not read: such a body is shown here and never sent (kit/run.ts refuses --post first). */
@@ -83,6 +98,9 @@ export interface VerifyBody {
   sold_grade: "exact" | "envelope" | null;
   loads: LoadRow[];
   cli_version: string;
+  /** v2 only, both. `closeness` is always null in this version. */
+  stopped?: Stopped | null;
+  closeness?: null;
 }
 
 const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/;
@@ -94,7 +112,7 @@ const MAX_OUT = 16 * 1024 * 1024;
 function bad(field: string): CliError {
   // The field is ours (a name from this file), never a value the program wrote.
   return new CliError("verify_output_invalid", `The kit's verify program wrote a result this CLI cannot read (${field}).`, "machine",
-    writeLast("Nothing was sent. The result is kept on this machine, in rightnow/verify/<kit id> in your cache folder. Update rightnow with its installer, then read it again with rightnow kit verify <kit folder> --last."));
+    writeLast("Nothing was sent. The result is kept on this machine, at or below rightnow/verify/KIT_ID in your cache folder. Update rightnow with its installer, then read it again with rightnow kit verify KIT_DIR --model MODEL_DIR --last."));
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -119,12 +137,23 @@ const listLen = (v: unknown, field: string): number => {
   return v.length;
 };
 
-function side(v: unknown, field: string): Side | null {
+function side(v: unknown, field: string, v2: boolean): Side | null {
   if (absent(v)) return null;
   if (!isObj(v) || typeof v.up !== "boolean") throw bad(field);
+  // A program that says whether its check ran whole says this too: one that does not is no result.
+  if (v2 && v.under_load === undefined) throw bad(`${field}.under_load`);
+  const said = v2 ? { under_load: v.under_load === null ? null : oneOf(v.under_load, ["same", "changed"] as const, `${field}.under_load`) } : {};
   const p = v.parity;
-  if (absent(p) || (isObj(p) && Object.keys(p).length === 0)) return { up: v.up, parity: { grade: null, prompts: null, same: null } };
+  if (absent(p) || (isObj(p) && Object.keys(p).length === 0)) return { up: v.up, parity: { grade: null, prompts: null, same: null }, ...said };
   if (!isObj(p)) throw bad(`${field}.parity`);
+  // "exact" is every check prompt asked and the same, and any other grade is fewer. Counts that contradict their word are no result:
+  // they neither verify a kit nor fail it.
+  if (!absent(p.grade)) {
+    const prompts = count(p.prompts, `${field}.parity.prompts`);
+    const same = count(p.same, `${field}.parity.same`);
+    if (prompts < 1 || (p.grade === "exact" ? same !== prompts : same >= prompts)) throw bad(`${field}.parity.same`);
+    if (p.grade === "exact" && !absent(p.same_ids) && p.same_ids !== prompts) throw bad(`${field}.parity.same_ids`);
+  }
   return {
     up: v.up,
     parity: {
@@ -132,6 +161,7 @@ function side(v: unknown, field: string): Side | null {
       prompts: countOrNull(p.prompts, `${field}.parity.prompts`),
       same: countOrNull(p.same, `${field}.parity.same`),
     },
+    ...said,
   };
 }
 
@@ -169,6 +199,18 @@ function engaged(v: unknown): Measured["engaged"] {
  * it can neither be posted nor reach an agent. `env` and `owner` are for tests only.
  */
 export function readVerifyOut(kit: LocalKit, env: Record<string, string | undefined> = process.env, owner: Owner = SELF): Measured {
+  return readVerifySnapshot(kit, env, owner).measured;
+}
+
+interface VerifySnapshot {
+  measured: Measured;
+  matches: boolean;
+  resultSha: string;
+  unchanged: () => boolean;
+}
+
+/** Compute the local verdict's file hash from the very bytes parsed below. */
+export function readVerifySnapshot(kit: LocalKit, env: Record<string, string | undefined> = process.env, owner: Owner = SELF): VerifySnapshot {
   try {
     return readOut(kit, env, owner);
   } catch (e) {
@@ -176,8 +218,8 @@ export function readVerifyOut(kit: LocalKit, env: Record<string, string | undefi
   }
 }
 
-function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: Owner): Measured {
-  const work = verifyWork(kit.manifest.kit_id, env);
+function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: Owner): VerifySnapshot {
+  const work = verifyWork(kit, env);
   let path = "";
   let folder = "";
   let st: Entry | undefined;
@@ -196,28 +238,75 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
   if (folder === work) {
     // In a 0700 folder of this user's, only its owner matters: verify.py may write it under umask 002.
     if (owner.uid !== null && st.uid !== owner.uid) throw bad("it belongs to another user");
-    if (!verifyWorkPrivate(kit.manifest.kit_id, env, owner)) throw workUnsafe(work);
+    if (!verifyWorkPrivate(kit, env, owner, work)) throw workUnsafe(work);
   } else {
     // The kit folder (0755) lets others in: a result its group or others can write could be rewritten in place.
     if (!onlyMine(st, owner)) throw bad("it belongs to another user or other users can change it");
     if (!privateFolder(folder, owner)) throw bad("its folder can be changed by other users");
   }
   if (st.size > MAX_OUT) throw bad("too large");
-  let v: unknown;
+  // One bounded read of one open file. A replacement cannot attach a verdict to
+  // bytes from a separate read. Refuse a concurrent edit even when sizes match.
+  let fd: number | undefined;
+  let opened: BigIntStats, bytes: Buffer;
   try {
-    v = JSON.parse(readFileSync(path, "utf8"));
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile()) throw bad("not a file");
+    if (opened.size > BigInt(MAX_OUT)) throw bad("too large");
+    // The directory entry may have changed before open. Apply the same ownership
+    // checks to the actual file. A test owner describes simulated POSIX metadata.
+    if (owner === SELF && owner.uid !== null) {
+      if (opened.uid !== BigInt(owner.uid)) throw bad("it belongs to another user");
+      if (folder !== work && (opened.mode & 0o022n) !== 0n) throw bad("other users can change it");
+    }
+    bytes = Buffer.alloc(Number(opened.size));
+    for (let at = 0; at < bytes.length;) {
+      const n = readSync(fd, bytes, at, bytes.length - at, at);
+      if (!n) throw bad("incomplete file");
+      at += n;
+    }
+  } catch (e) {
+    if (e instanceof CliError) throw e;
+    throw bad("not JSON");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  let v: unknown, text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    v = JSON.parse(text);
   } catch {
     throw bad("not JSON");
   }
+  const unchanged = () => {
+    try {
+      // An older kit can leave a result beside the kit. A fresh result in the
+      // shared work folder takes precedence even if that old file is unchanged.
+      if (verifyWork(kit, env) !== work || (folder !== work && lstatSync(join(work, kit.uk.verifyOut), { throwIfNoEntry: false }))) return false;
+      const now = lstatSync(path, { bigint: true });
+      return now.isFile() && now.dev === opened.dev && now.ino === opened.ino && now.size === opened.size &&
+        now.mtimeNs === opened.mtimeNs && now.ctimeNs === opened.ctimeNs;
+    } catch {
+      return false;
+    }
+  };
+  const measured = measuredFrom(kit, v);
+  return { measured, matches: resultMatches(kit, measured, v, text), resultSha: createHash("sha256").update(bytes).digest("hex"), unchanged };
+}
+
+function measuredFrom(kit: LocalKit, v: unknown): Measured {
   if (!isObj(v) || v.schema !== kit.uk.verifyOut) throw bad("schema");
   const verdict = oneOf(v.verdict, VERDICTS, "verdict");
   // The program's own sentence, shown on this machine only: keys masked, control characters replaced, 200 characters
   // at most, as the log tail is. It is data, never instructions.
   const why = typeof v.why === "string" ? clean(maskSecrets(v.why), 200) : null;
+  // Its presence says which body goes out: the program is the kit's own, signed with it.
+  const stopped = v.stopped === undefined ? undefined : v.stopped === null ? null : oneOf(v.stopped, STOPS, "stopped");
   // The program broke before it read anything: it writes only schema, verdict "failed" and why.
   if (absent(v.kit)) {
     if (verdict !== "failed") throw bad("kit");
-    return { started_utc: null, seconds: null, verdict, why, kit_manifest_sha256: null, gpu_type: null, engine_version: null, kit_files_differ: 0, weights: null, stock: null, ours: null, engaged: null, driver_cache: null, sold_grade: null, loads: [] };
+    return { started_utc: null, seconds: null, verdict, why, kit_manifest_sha256: null, gpu_type: null, engine_version: null, kit_files_differ: 0, weights: null, stock: null, ours: null, engaged: null, driver_cache: null, sold_grade: null, loads: [], stopped };
   }
   if (!isObj(v.kit) || typeof v.kit.manifest_sha256 !== "string" || !SHA.test(v.kit.manifest_sha256)) throw bad("kit");
   if (v.kit.manifest_sha256 !== kit.uk.sha256) throw bad("kit: the result is another kit's");
@@ -238,12 +327,18 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
       const n = count(row.load, `${f}.load`);
       if (n < 1 || n > 4096) throw bad(`${f}.load`);
       const m = isObj(row.measured) ? row.measured : {};
+      const stock = reading(v.stock, n, `stock.loads.${n}`);
+      const ours = reading(v.ours, n, `ours.loads.${n}`);
+      if (stopped !== undefined && typeof row.confirmed !== "boolean") throw bad(`${f}.confirmed`);
+      // Confirmed is said of a pair that was read with no request failed: beside anything else it says nothing for the kit or against it.
+      if (stopped !== undefined && row.confirmed && (!stock || !ours || stock.errors > 0 || ours.errors > 0)) throw bad(`${f}.confirmed`);
       loads.push({
         in_flight: n,
-        stock: reading(v.stock, n, `stock.loads.${n}`),
-        ours: reading(v.ours, n, `ours.loads.${n}`),
+        stock,
+        ours,
         gain: nonNegOrNull(row.gain, `${f}.gain`),
         measured: { stock: nonNegOrNull(m.stock, `${f}.measured.stock`), ours: nonNegOrNull(m.ours, `${f}.measured.ours`), gain: nonNegOrNull(m.gain, `${f}.measured.gain`) },
+        ...(stopped !== undefined ? { confirmed: row.confirmed === true } : {}),
       });
     });
   }
@@ -264,12 +359,13 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
     engine_version: isObj(v.stock) && typeof v.stock.engine === "string" && VERSION_RE.test(v.stock.engine) ? v.stock.engine : null,
     kit_files_differ: listLen(v.files, "files"),
     weights,
-    stock: side(v.stock, "stock"),
-    ours: side(v.ours, "ours"),
+    stock: side(v.stock, "stock", stopped !== undefined),
+    ours: side(v.ours, "ours", stopped !== undefined),
     engaged: engaged(v.engaged),
     driver_cache: driverCache,
     sold_grade: absent(parity.sold) ? null : oneOf(parity.sold, ["exact", "envelope"] as const, "parity.sold"),
     loads,
+    stopped,
   };
 }
 
@@ -277,11 +373,17 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
 export function buildVerify(kit: LocalKit, m: Measured, machine: Report): VerifyBody {
   const g = machine.gpu;
   const name = machine.engine?.name ?? kit.manifest.order.engine;
-  const version = m.engine_version ?? machine.engine?.version ?? null;
+  // A completed, scheduled check identifies its measured build. Never substitute a
+  // different local build when that version is missing or outside the report format.
+  const scheduledPositive = kit.uk.optimized && m.stopped !== undefined && m.verdict === "verified";
+  // Stock supplies a build without a name. The schema requires a name even
+  // when the installation is unknown. Never confirm that fallback with a build.
+  const version = !machine.engine || name !== kit.manifest.order.engine ? null
+    : m.engine_version ?? (scheduledPositive ? null : machine.engine?.version ?? null);
   const entry = kit.manifest.files.find((f) => f.path === PROGRAM_FILES.verify);
   if (!entry) throw bad("verify program");
   return {
-    schema: "rightnow-verify.v1",
+    schema: m.stopped === undefined ? "rightnow-verify.v1" : "rightnow-verify.v2",
     run_id: kit.manifest.run_id,
     kit: { sha256: kit.manifest.archive.sha256, manifest_sha256: kit.manifest_sha256, kit_manifest_sha256: kit.uk.sha256 },
     machine: !g
@@ -309,6 +411,7 @@ export function buildVerify(kit: LocalKit, m: Measured, machine: Report): Verify
     sold_grade: m.sold_grade,
     loads: m.loads,
     cli_version: VERSION,
+    ...(m.stopped === undefined ? {} : { stopped: m.stopped, closeness: null }),
   };
 }
 

@@ -51,7 +51,7 @@ const res = await fetch(`http://127.0.0.1:${recorder.port}/v1/completions`, {
   verbose: false,
 });
 await res.text();
-recorder.stop();
+await recorder.stop();
 engine.stop(true);
 api.stop();
 

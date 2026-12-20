@@ -2,7 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { networkInterfaces, platform } from "node:os";
 import { spawn } from "node:child_process";
 import { call, isLoopback } from "../api/client.ts";
-import { approveLines, nextLine, nextStep } from "../core/output.ts";
+import { childEnv } from "../core/child.ts";
+import { approveLines, humanLoginLine, nextStep } from "../core/output.ts";
 import { marks } from "../core/style.ts";
 import { CLIENT_ID, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, toCredentials, type Admit, type Env } from "./session.ts";
 import { store, type BrowserPending, type Credentials } from "./store.ts";
@@ -84,14 +85,7 @@ export function openerAllowed(url: string, base: string, env: Env = process.env)
 /** Open the link in this machine's own browser. A failed spawn is ignored: the link is printed anyway. */
 export function openBrowser(url: string, base: string, env: Env = process.env, plat: string = platform(), which: Which = Bun.which): void {
   if (!openerAllowed(url, base, env)) return;
-  const argv = openerArgv(url, plat, env, which);
-  try {
-    const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true });
-    child.on("error", () => {});
-    child.unref();
-  } catch {
-    // the link is printed anyway
-  }
+  startOpener(openerArgv(url, plat, env, which));
 }
 
 /** A run's page `run --open` may hand to the opener: the console's page for that run, in its workspace, or its Kit tab. */
@@ -100,10 +94,10 @@ export function runPageOk(url: string, id: string): boolean {
   return m !== null && m[1] === id;
 }
 
-/** The platform's opener, started apart from the CLI. A failed spawn is ignored: the page is printed anyway. */
-function startOpener(argv: string[]): void {
+/** The platform's opener, started apart from the CLI and without its token. A failed spawn is ignored: the link is printed anyway. */
+export function startOpener(argv: string[]): void {
   try {
-    const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true });
+    const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true, env: childEnv() });
     child.on("error", () => {});
     child.unref();
   } catch {
@@ -269,7 +263,7 @@ export const REQUEST_WINDOW_S = 600;
 export const requestWindow = (s: number): number => Math.max(60, Math.min(REQUEST_WINDOW_S, Math.ceil(Number.isFinite(s) ? s : REQUEST_WINDOW_S)));
 
 /** The command that starts a stopped sign-in of this scope again, as a person types it: --request kept. */
-const startAgain = (scope: string): string => nextLine(nextStep(["login"], null, { request: scope === REQUEST_SCOPE || undefined }));
+const startAgain = (scope: string): string => humanLoginLine(nextStep(["login"], null, { request: scope === REQUEST_SCOPE || undefined }));
 
 /** The random string /ping answers, so the WSL self-test proves the listener is reachable from the Windows side. */
 const pingNonce = (): string => randomBytes(16).toString("base64url");
@@ -544,7 +538,7 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
       if (r !== null && "method" in r && r.pid === process.pid) store.clearPending(env);
     }
     close();
-    stops.say(`${marks(env).going} Sign-in stopped. Run ${again} to start again.`);
+    stops.say(`${marks(env).going} Sign-in stopped. To try again, run\n  ${again}`);
     stops.exit(STOP_EXIT[signal]);
   };
 
@@ -615,7 +609,7 @@ export class ParRefused extends Error {
 /** WSL's self-test: the Windows curl (the one every WSL2 install has) must read the listener's nonce. */
 function wslPing(port: number, n: string): boolean {
   try {
-    const p = Bun.spawnSync(["/mnt/c/Windows/System32/curl.exe", "-s", "-m", "2", `http://127.0.0.1:${port}/ping`], { stdout: "pipe", stderr: "ignore" });
+    const p = Bun.spawnSync(["/mnt/c/Windows/System32/curl.exe", "-s", "-m", "2", `http://127.0.0.1:${port}/ping`], { stdout: "pipe", stderr: "ignore", env: childEnv() });
     return p.exitCode === 0 && new TextDecoder().decode(p.stdout).trim() === n;
   } catch {
     return false;

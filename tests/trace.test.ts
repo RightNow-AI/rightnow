@@ -169,6 +169,9 @@ describe("whether a trace fits one upload, said up front", () => {
     expect(chk.text).toContain("Keep fewer rows: record a shorter window (fewer --seconds) into a new file.");
     const dry = await command("trace", "upload", file, "--run", "run_abc123", "--dry-run");
     expect((dry.data as { too_big: boolean }).too_big).toBe(true);
+    const first = dry.text!.slice(0, 320);
+    expect(first).toContain("too large");
+    expect(first).toContain("4.5 MB");
     expect(dry.text).toEndWith("It is larger than RightNow takes in one upload (4.5 MB packed): record a shorter window (fewer --seconds) into a new file.");
     // Refused before anything is sent: no sign-in is asked for.
     let e: CliError | undefined;
@@ -178,7 +181,7 @@ describe("whether a trace fits one upload, said up front", () => {
       e = x as CliError;
     }
     expect(e?.code).toBe("trace_too_big");
-    expect(e?.hint).toBe("Nothing was sent. Run the same rightnow trace record line with fewer --seconds and a new --out, and upload that file.");
+    expect(e?.hint).toBe("Nothing was sent. Run the same rightnow trace record line with fewer --seconds and a new --out. Review that file before approving any upload.");
     for (const words of [chk.text, dry.text, e?.hint ?? ""]) expect(words).not.toMatch(/request log|import/);
   }, 60_000);
 

@@ -1,22 +1,24 @@
 #!/usr/bin/env bun
-import { installCommand } from "./api/client.ts";
+import { upgradeAdvice } from "./api/client.ts";
 import { refreshesSettled } from "./auth/session.ts";
-import { COMMANDS, commandHelp, find, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_CONFIG, MCP_SUMMARY, withUsage } from "./commands.ts";
+import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
-import { asked, beforeEnd, bool, flagShown, only, parse, wordShown, wordsPast, type Parsed } from "./core/args.ts";
-import { CliError, describeUnexpected, EXIT, usage } from "./core/errors.ts";
+import { asked, beforeEnd, bool, flagShown, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed } from "./core/args.ts";
+import { CliError, describeUnexpected, EXIT, isRunMismatch, usage } from "./core/errors.ts";
 import { forOrder } from "./core/human.ts";
-import { emit, emitError, mcpEntry, processIo, shellQuote, type Io, type Result } from "./core/output.ts";
+import { emit, emitError, event, helpExample, humanWaitLine, mcpEntry, nextLine, nextStep, processIo, type Io, type McpMode, type Result } from "./core/output.ts";
 import { marks } from "./core/style.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
 import { ID } from "./kit/manifest.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
+import { afterDocument, appendDocument, waitForOutput, writeDocument, writeLogPage } from "./core/stdout.ts";
 
 /** `rightnow mcp --help` and `rightnow help mcp`: the same Usage, Options and Example shape as every command's help. --json keeps its own document. */
-function mcpHelp(): Result {
-  const text = commandHelp({ words: ["mcp"], summary: MCP_SUMMARY, params: [{ name: "config", type: "boolean", description: MCP_CONFIG }] });
-  return { command: "mcp", data: { name: "mcp", summary: MCP_SUMMARY, flags: [{ name: "config", description: MCP_CONFIG }] }, text };
+function mcpHelp(mcpMode: McpMode = "full"): Result {
+  const { summary, params } = mcpHelpSubject(mcpMode);
+  const text = commandHelp(MCP_HELP, undefined, { mcpMode });
+  return { command: "mcp", data: { name: "mcp", summary, flags: params.map(({ name, description }) => ({ name, description })) }, text };
 }
 
 /** Help for `rightnow help <words>`: everything, one command, mcp, or the commands under `kit` or `trace`. null when the words name none. */
@@ -34,10 +36,44 @@ function helpOf(words: readonly string[]): Result | null {
  * near update, which takes a newer kit, and ls is near logs), so these are read first.
  */
 function otherName(word: string): { person: string; command?: string } | undefined {
-  if (word === "upgrade" || word === "self-update") return { person: `To update rightnow itself, run its installer again: ${installCommand()}\nrightnow update takes a newer kit.` };
-  if (["ls", "list", "status", "ps"].includes(word)) return { person: "Did you mean: rightnow runs", command: "runs" };
+  if (word === "upgrade" || word === "self-update") {
+    const example = localExample("rightnow version --human");
+    const steps = example === "rightnow version --human" ? upgradeAdvice() : "For CLI upgrade instructions on this copy, run\n" + example;
+    return { person: steps + "\nrightnow update takes a newer kit." };
+  }
+  if (["ls", "list", "status", "ps"].includes(word)) return { person: "Did you mean: " + localExample("rightnow runs"), command: "runs" };
   if (["auth", "signin", "sign-in"].includes(word)) return { person: "Did you mean: rightnow login", command: "login" };
+  // A person looking for profiles can read the local help before making an account call.
+  if (["profile", "profiles", "config", "context", "contexts", "workspace", "workspaces"].includes(word)) return { person: "Try " + localExample("rightnow whoami --help") };
   return undefined;
+}
+
+const localExample = (example: string) => helpExample(example, process.stderr.isTTY === true);
+const localHelp = (name: string) => "Try: " + localExample("rightnow " + name + " --help");
+
+// A mistyped command, duplicate flag or extra word must never turn a local
+// plan into an online check or a server with a wider tool list. Never use
+// caller values in a suggestion, including words after the option terminator.
+function planningHelp(name: string, head: readonly string[], error: CliError): CliError {
+  if (error.code !== "usage") return error;
+  const has = (flag: string) => head.some(a => a === flag || a.startsWith(flag + "="));
+  if (name === "mcp" && has("--version-only") && has("--plan-only")) {
+    return usage(error.message, "Use only one restriction. Choose --version-only for a connection test or --plan-only for a local preview.");
+  }
+  const selected = name === "check" && has("--dry-run") ? "check --dry-run"
+    : name === "guide" && asked(head, "plan") ? "guide --plan"
+    : name === "mcp" && has("--plan-only") ? "mcp --plan-only"
+    : name === "mcp" && has("--version-only") ? "mcp --version-only" : undefined;
+  if (!selected) return error;
+  return Object.assign(new CliError("usage", error.message, "usage", `Try: rightnow ${selected} --help`, { data: error.data }),
+    { person: localHelp(selected) });
+}
+
+/** A mistyped lookup never repeats the ID or drops the original workspace. */
+function singleRunHelp(): CliError {
+  const hint = "Try: rightnow run --help";
+  return Object.assign(new CliError("usage", "Use the original run ID and workspace to resume one run.", "usage",
+    hint, { data: { did_you_mean: "run" } }), { person: localHelp("run") });
 }
 
 /**
@@ -47,8 +83,17 @@ function otherName(word: string): { person: string; command?: string } | undefin
  * close, else the group's words and where its help is. The command meant, when there is one, is the agent's too: first
  * in the hint, and as error.data.did_you_mean, command words only.
  */
-function notACommand(words: readonly string[]): CliError {
+function notACommand(words: readonly string[], helpRequest = false, options: readonly string[] = []): CliError {
   const [head, second] = words;
+  if ((head === "status" || head === "runs") && second && ID.test(second)) return singleRunHelp();
+  if (helpRequest) {
+    // An extra argument does not make a known command a typo. Never echo the extra words.
+    const name = find(words)?.cmd.words.join(" ") ?? (head === "mcp" || head === "help" ? head : undefined);
+    if (name) {
+      const hint = `Try: rightnow ${name} --help`;
+      return Object.assign(usage("Help takes only the command name.", hint), { person: localHelp(name) });
+    }
+  }
   const group = groupOf(head ?? "");
   // The closest name as difflib reads it: twice the longest common subsequence over both lengths, at least 0.6.
   const near = (typed: string, names: readonly string[]): string | undefined => {
@@ -72,24 +117,28 @@ function notACommand(words: readonly string[]): CliError {
   // The command meant, as the agent reads it: first in the hint, and as error.data.did_you_mean.
   const meant = (command: string | undefined, hint: string, message: string, person: string): CliError =>
     Object.assign(
-      command === undefined ? usage(message, hint) : new CliError("usage", message, "usage", `Did you mean \`rightnow ${command}\`? ${hint}`, { data: { did_you_mean: command } }),
-      { person },
+      command === undefined ? usage(message, hint) : new CliError("usage", message, "usage",
+        helpRequest ? `Try: rightnow ${command} --help` : `Did you mean \`rightnow ${command}\`? ${hint}`, { data: { did_you_mean: command } }),
+      { person: helpRequest && command ? localHelp(command) : person },
     );
   if (group.length === 0) {
-    const other = otherName(head ?? "");
+    const other = helpRequest && (head === "upgrade" || head === "self-update")
+      ? { command: "version", person: "Try: rightnow version --help" }
+      : otherName(head ?? "");
     const close = near(head ?? "", [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])]);
     // A command reaches here only through `rightnow help` (help run extra): it points at its own help, never at itself.
     const guess = close === undefined || close === "help" || close === head ? undefined : close;
     const person = other?.person ?? (close === undefined || close === "help" ? "Try: rightnow --help" : close === head ? `Try: rightnow ${close} --help` : `Did you mean: rightnow ${close}`);
     // The word is quoted back only when it reads as one (args.ts wordShown): a key pasted there never is.
     const shown = wordShown(head ?? "");
-    return meant(other === undefined ? guess : other.command, "Run `rightnow --help` for the list.", shown === null ? "A word given is not a rightnow command." : `"${shown}" is not a rightnow command.`, person);
+    const command = other === undefined ? guess : other.command;
+    return planningHelp(command ?? "", options, meant(command, "Run `rightnow --help` for the list.", shown === null ? "A word given is not a rightnow command." : `"${shown}" is not a rightnow command.`, person));
   }
   const list = group.map((c) => `rightnow ${c.words.join(" ")}`).join(", ");
   const subs = groupInOrder(head!).map((c) => c.words.slice(1).join(" "));
   const close = second === undefined ? undefined : near(second, subs);
   const shown = second === undefined ? null : wordShown(second);
-  const person = close ? `Did you mean: rightnow ${head} ${close}` : `Commands: ${subs.join(", ")}\nTry: rightnow ${head} --help`;
+  const person = close ? `Did you mean: rightnow ${head} ${close}` : `Commands: ${subs.join(", ")}\n${localHelp(head!)}`;
   return meant(close === undefined ? undefined : `${head} ${close}`, `The ${head} commands: ${list}. Help on one: ${list.split(", ")[0]} --help`,
     second === undefined ? `rightnow ${head} needs one more word.` : shown === null ? `A word given is not a ${head} command.` : `"${shown}" is not a ${head} command.`, person);
 }
@@ -107,8 +156,9 @@ function nothingAfterEnd(name: string, hint?: string): CliError {
 /** The flags rightnow reads with no command: --json, --human, --help (and -h) and --version. */
 const OWN_FLAGS = ["json", "human", "help", "version"] as const;
 
-/** Every flag that takes no value in some command (and mcp's --config): the words before a command read past these alone. */
-const ANY_BOOLEAN: ReadonlySet<string> = new Set([...OWN_FLAGS, "config", ...COMMANDS.flatMap((c) => c.booleans ?? [])]);
+/** Every flag that takes no value in some command, including the stdio server. */
+const MCP_FLAGS = MCP_HELP.params.map(p => p.name);
+const ANY_BOOLEAN: ReadonlySet<string> = new Set([...OWN_FLAGS, ...MCP_FLAGS, ...COMMANDS.flatMap((c) => c.booleans ?? [])]);
 
 /**
  * The command a line names, wherever its flags stand: each command reads the line as its own parser does (its booleans
@@ -145,6 +195,10 @@ function settled(): Promise<unknown> {
   return Promise.all([reportsSettled(), refreshesSettled()]);
 }
 
+// Group help is chosen before a command parser runs. Match the true forms accepted by bool().
+const wantsGroupHelp = (head: readonly string[]) =>
+  head.some(a => a === "-h" || a === "--help" || a === "--help=true" || a === "--help=1");
+
 /**
  * A group of one command typed with no second word runs that command: `rightnow setup` is `rightnow setup agent`. The
  * words are read as that command's parser reads them, so a flag's value (setup --workspace acme) is no second word.
@@ -152,72 +206,150 @@ function settled(): Promise<unknown> {
  */
 function soleMember(head: readonly string[], first: string): ReturnType<typeof find> {
   const group = groupOf(first);
-  if (group.length !== 1 || head.includes("--help") || head.includes("-h")) return null;
+  if (group.length !== 1 || wantsGroupHelp(head)) return null;
   const cmd = group[0]!;
   const words = wordsPast(head, new Set(["json", "human", "help", ...(cmd.booleans ?? [])]));
   return words.length === 1 && words[0] === first ? { cmd, used: 1 } : null;
 }
 
-/** The exit code of a follow or a wait the person stopped with Ctrl-C: 130, as a POSIX shell reports an interrupt. */
+/** Ctrl-C during a follow, wait, benchmark or trace read exits 130, as in a POSIX shell. */
 export const STOPPED_EXIT = EXIT.stopped;
 
 /** Where a Ctrl-C comes from and how the CLI ends at once: the process itself, or a test's stand-in. */
 export interface Interrupts {
-  on(signal: "SIGINT", press: () => void): unknown;
-  off(signal: "SIGINT", press: () => void): unknown;
+  on(signal: "SIGINT" | "SIGTERM", press: () => void): unknown;
+  off(signal: "SIGINT" | "SIGTERM", press: () => void): unknown;
   exit(code: number): void;
+}
+
+// Only the executable owns stdout. Embedded calls and the MCP transport keep their own writers.
+let redirectedOutput: ReturnType<typeof writeDocument> | undefined;
+let drain: { signal: AbortSignal; keepDelivered: boolean } | undefined;
+let finishing = false;
+function finish(code: number): void {
+  if (!redirectedOutput) process.exit(code);
+  // A forced exit and the command unwinding can both reach here. Use one deadline.
+  if (finishing) return;
+  finishing = true;
+  // The standalone process exits here. Removing its handler first leaves a window
+  // where a late interrupt can replace the status of an already delivered reply.
+  void afterDocument(code, redirectedOutput, undefined, drain?.signal, drain?.keepDelivered).then(status => process.exit(status));
 }
 
 const PROCESS_INTERRUPTS: Interrupts = {
   on: (signal, press) => process.on(signal, press),
   off: (signal, press) => process.off(signal, press),
-  exit: (code) => process.exit(code),
+  exit: finish,
 };
 
-/**
- * Ctrl-C while `run --watch`, `run --wait`, `logs --follow` or `optimize --wait` runs: the first press stops following
- * (or waiting), never the run, and the command prints how to come back, under --json as its one document. A run is
- * stopped on its run page (`rightnow stop` prints it), never by a Ctrl-C. A second press ends the CLI at
- * once. Both exit 130, never 0, so `rightnow run RUN --watch && rightnow kit pull RUN` does not pull. Only these get a
- * handler: every other command keeps the default, and the kit's own steps, update and trace record keep their own
- * (they pass the stop to the engine's process group, or hold it until a file is written). null for any other command.
- */
-export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<string, unknown>, sig: Interrupts = PROCESS_INTERRUPTS): { stopped(): boolean; off(): void } | null {
-  const follows = words.length === 1 && ((words[0] === "run" && (flags.has("watch") || flags.has("wait"))) || (words[0] === "logs" && flags.has("follow")) || (words[0] === "optimize" && flags.has("wait")));
-  if (!follows) return null;
-  const stop = new AbortController();
-  io.signal = stop.signal;
-  const press = (): void => {
-    if (stop.signal.aborted) sig.exit(STOPPED_EXIT);
-    else stop.abort();
-  };
-  sig.on("SIGINT", press);
-  return { stopped: () => stop.signal.aborted, off: () => void sig.off("SIGINT", press) };
+function stopBenchmark(io: Io): number {
+  return emitError(io, "bench", new CliError("call_cancelled", "Stopped the local benchmark.", "stopped",
+    "No new result was saved. The engine may still finish requests it received. Run the benchmark again only with permission."));
+}
+
+function stopTraceRead(io: Io, command: string): number {
+  return emitError(io, command, new CliError("call_cancelled", "Stopped reading the trace inputs.", "stopped",
+    "No new trace was saved. Ask before starting another read."));
 }
 
 /**
- * What a stopped follow or wait prints when the command could not say it itself (it was stopped inside a read): never
- * a network error, only that the run goes on and the same line goes on with it. An order stopped before its handoff
- * never claims a run: stopped before its ask went out, nothing was asked; stopped after, the same line reads where the
- * ask stands, and RightNow never opens a second run for the model while one is open.
+ * Ctrl-C while `run --watch`, `run --wait`, `logs --follow` or `optimize` runs: the first press stops following
+ * (or waiting), never the run, and the command prints how to come back, under --json as its one document. A run is
+ * stopped on its run page (`rightnow stop` prints it), never by a Ctrl-C. A second press ends the CLI at
+ * once. Both exit 130, never 0, so `rightnow run RUN --watch && rightnow kit pull RUN` does not pull. Only these get a
+ * handler along with bench, trace import, trace metrics, update and kit verify. Update and verify must finish child
+ * cleanup or record an already launched worker before exiting, even after a second press.
+ * Other kit steps and trace record keep their own
+ * (they pass the stop to the engine's process group, or hold it until a file is written). null for any other command.
  */
-export function stoppedHere(command: string, argv: readonly string[], e: unknown): Result {
-  const again = ["rightnow", ...argv.filter((a) => a !== "--json" && a !== "--human")].map(shellQuote).join(" ");
+export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<string, unknown>, sig: Interrupts = PROCESS_INTERRUPTS) {
+  const order = words.length === 1 && words[0] === "optimize";
+  const follows = words.length === 1 && ((words[0] === "run" && (flags.has("watch") || flags.has("wait"))) || (words[0] === "logs" && flags.has("follow")));
+  const bench = words.length === 1 && words[0] === "bench";
+  const kitOperation = (words.length === 1 && words[0] === "update") ||
+    (words.length === 2 && words[0] === "kit" && words[1] === "verify" && process.env[DETACHED_ENV] !== "1");
+  const traceRead = words[0] === "trace" && (words[1] === "metrics" || words[1] === "import");
+  if (!order && !follows && !bench && !traceRead && !kitOperation) return null;
+  const stop = new AbortController();
+  io.signal = stop.signal;
+  if (order) io.order = flags.has("start-sha256") ? "checking" : "preparing";
+  let forced = false;
+  let writing: AbortController | undefined;
+  const leave = (): void => {
+    if (writing) return writing.abort();
+    if (forced) return;
+    forced = true;
+    stop.abort();
+    if (order) emit(io, stoppedHere("optimize", null, io.order, io));
+    if (bench) stopBenchmark(io);
+    if (traceRead) stopTraceRead(io, words.join(" "));
+    sig.exit(STOPPED_EXIT);
+  };
+  const press = (): void => {
+    // runStep stops the entire foreground group and discards a partial result.
+    // Never force an exit that could strand that group or interrupt a home swap.
+    if (kitOperation && !writing) return stop.abort();
+    if (writing || stop.signal.aborted) return leave();
+    stop.abort();
+    if (order && io.order === "submitting") {
+      const message = "Waiting for RightNow's answer. Press again to leave. A run may have been recorded.";
+      if (io.json) event(io, { event: "order_reply_pending", message });
+      else io.err(message);
+    }
+  };
+  if (order) sig.on("SIGTERM", leave);
+  sig.on("SIGINT", press);
+  return {
+    keepDelivered: kitOperation,
+    stopped: () => stop.signal.aborted, forced: () => forced,
+    // After a reply is selected, only the time left to deliver it can change.
+    drain: () => (writing ??= new AbortController()).signal,
+    off() {
+      sig.off("SIGINT", press);
+      if (order) sig.off("SIGTERM", leave);
+    },
+  };
+}
+
+/**
+ * The validated read owns its continuation. Before validation there is no safe command to replay.
+ * Only a cancellation known to precede sending can rule out submission.
+ */
+export function stoppedHere(command: string, e: unknown, order?: Io["order"], io?: Pick<Io, "entry" | "json">): Result {
   const m = marks();
   if (command === "optimize") {
-    const unsent = e instanceof CliError && e.code === "call_cancelled";
-    const said = unsent ? "Stopped before the ask went out. Nothing was asked." : "Stopped waiting here. The same line again reads where the ask stands, and never opens a second run for this model while one is open.";
-    return { command, data: { stopped: true, ...(unsent ? { asked: false } : {}) }, text: `${m.going} ${said}\nNext: ${again}` };
+    if (typeof order === "object") {
+      const id = order.id;
+      const state = order.state;
+      const detail = state ? " Last state: " + state.replaceAll("_", " ") + "." : "";
+      const next = nextStep(["run"], { name: "id", value: id }, { "status-only": true, ...order.scope });
+      return { command, data: { stopped: true, id, ...(state ? { run_state: state } : {}), review_required: true },
+        text: `Run ${id} was recorded.${detail} Stopped waiting. Do not submit again.\n${humanWaitLine(nextLine(next, true), io)}`, next: [next] };
+    }
+    if (order === "rate_limited") {
+      return { command, data: { stopped: true, asked: false },
+        text: `${m.going} Stopped waiting after a rate limit. RightNow did not accept this request.` };
+    }
+    const unsent = order === "preparing" || (order === undefined && e instanceof CliError && e.code === "call_cancelled");
+    const said = unsent ? "Stopped waiting. No order was submitted." : "Stopped waiting. Do not submit again. Confirm the original workspace and run ID.";
+    return { command, data: { stopped: true, ...(unsent ? { asked: false } : { started: null, start_unconfirmed: true }) }, text: `${m.going} ${said}` };
   }
-  return { command, data: { stopped: true }, text: `${m.going} Stopped. The run keeps going on RightNow.\nNext: ${again}` };
+  return { command, data: { stopped: true }, text: `${m.going} Stopped. No stop request was sent.` };
 }
 
 /**
  * What `rightnow mcp` says on stderr when a person types it in a terminal: it waits for a host, and how to stop it. A
  * host starts it on pipes and never sees these lines, and stdout stays the protocol's.
  */
-export function mcpTerminalLines(isTTY: boolean): string[] {
-  return isTTY ? ["rightnow mcp serves a coding agent's host over stdin and stdout. To add it to a host: rightnow mcp --config", "Ctrl-C stops it."] : [];
+export function mcpTerminalLines(isTTY: boolean, mode: McpMode = "full"): string[] {
+  if (!isTTY) return [];
+  return [
+    mode === "version-only" ? "Only rightnow_version is available. Keep --version-only."
+      : mode === "plan-only" ? "Local plan only. Keep --plan-only. No settings are sent to RightNow."
+      : "Waiting for a coding agent on stdin and stdout.",
+    "Ctrl-C stops it.",
+    "To print the entry, add --config to the command you just ran.",
+  ];
 }
 
 /** `rightnow mcp` as the server (no --config, no --help): it keeps its own handler, and a client that stops reading never ends it. */
@@ -229,13 +361,19 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   // refuses it. --json, --human, --help and the command word are read from the words before it only.
   const head = beforeEnd(argv);
   const afterEnd = argv.length > head.length + 1;
-  if (!mcpServer(head)) process.stdout.on("error", closedPipe);
+  const server = mcpServer(head);
+  // Only the executable owns process exit on a closed pipe. Embedded callers and MCP own their streams.
+  if (import.meta.main && !server) process.stdout.on("error", closedPipe);
   // A coding agent's shell (AI_AGENT or CLAUDECODE=1) answers as if --json were given. A person in that shell passes --human.
   // The bare --version stays one text line everywhere: the installers read exactly "rightnow X.Y.Z" from it, and an agent
   // runs the installer in its own shell. --json=true asks as --json does (args.ts asked).
   const bareVersion = argv.length === 1 && argv[0] === "--version";
   const json = asked(head, "json") || (agentShell() && !asked(head, "human") && !bareVersion);
   const io = processIo(json);
+  const redirected = import.meta.main && !io.tty?.out && !server;
+  if (redirected) {
+    io.out = line => { redirectedOutput = appendDocument(redirectedOutput, line); };
+  }
   const hit = commandOf(head);
   if (asked(head, "human") && asked(head, "json")) {
     // The command member is a command's own name, or help: never a word as typed.
@@ -277,7 +415,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       only(p, []);
       if (p.rest.length) throw nothingAfterEnd("rightnow help", "Run `rightnow --help` for the list.");
       const r = helpOf(p.words.slice(1));
-      return r ? emit(io, r) : emitError(io, "help", notACommand(p.words.slice(1)));
+      return r ? emit(io, r) : emitError(io, "help", notACommand(p.words.slice(1), true));
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
     }
@@ -285,37 +423,67 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   if (first === "mcp") {
     // mcp reads its flags as every command does: --config=true prints the entry, and a typo, a stray word or words after
     // -- start no server.
+    let mode: McpMode = "full";
     try {
-      const p = parse(argv, new Set(["json", "human", "help", "config"]));
+      const p = parse(argv, new Set(["json", "human", "help", ...MCP_FLAGS]));
       bool(p, "json");
       bool(p, "human");
       p.flags.delete("json");
       p.flags.delete("human");
-      only(p, ["config"]);
+      only(p, MCP_FLAGS);
+      for (const name of ["version-only", "plan-only"] as const) {
+        if (!p.flags.has(name)) continue;
+        if (!bool(p, name)) throw usage(`Use --${name} without a value to keep this restriction.`);
+        if (mode !== "full") throw usage("Choose either --plan-only or --version-only.");
+        mode = name;
+      }
       if (p.rest.length) throw nothingAfterEnd("rightnow mcp", "Run `rightnow mcp --help` for what it takes.");
       const stray = p.words[1];
       if (stray !== undefined) {
+        if (mode !== "full") throw usage("The restricted MCP server takes no extra words.");
         const shown = wordShown(stray);
         throw usage(shown === null ? "A word given is not an argument of rightnow mcp." : `"${shown}" is not an argument of rightnow mcp.`, "Run `rightnow mcp --help` for what it takes.");
       }
+      const config = bool(p, "config");
+      if (bool(p, "help")) return emit(io, mcpHelp(mode));
       // The entry an agent's host takes, with this binary's own path: printed, never written into a host's settings.
-      if (bool(p, "config")) {
-        const entry = mcpEntry();
+      if (config) {
+        const entry = mcpEntry(process.execPath, process.platform, mode);
         return emit(io, { command: "mcp", data: entry, text: JSON.stringify(entry) });
       }
-      if (bool(p, "help")) return emit(io, mcpHelp());
     } catch (e) {
-      return emitError(io, "mcp", e instanceof CliError ? e : describeUnexpected(e));
+      return emitError(io, "mcp", e instanceof CliError ? planningHelp("mcp", head, e) : describeUnexpected(e));
     }
-    const { serve } = await import("./mcp.ts");
-    for (const line of mcpTerminalLines(process.stdin.isTTY === true)) process.stderr.write(`${line}\n`);
-    return serve();
+    const { serve, toolName, planView } = await import("./mcp.ts");
+    for (const line of mcpTerminalLines(process.stdin.isTTY === true, mode)) process.stderr.write(`${line}\n`);
+    switch (mode) {
+      case "version-only": return serve(undefined, undefined, COMMANDS.filter(c => toolName(c) === "rightnow_version"));
+      case "plan-only": return serve(undefined, undefined, planView());
+      case "full": return serve();
+    }
   }
   const found = hit ?? soleMember(head, first);
   if (!found) {
-    if (groupOf(first).length && (head.includes("--help") || head.includes("-h"))) return emit(io, helpOf([first])!);
+    const group = groupOf(first);
+    if (words.length === 1 && group.length && wantsGroupHelp(head)) {
+      try {
+        // Keep shortcut options such as setup --target codex --help. Check the entire
+        // request before printing a successful help page, including repeated -h.
+        const shortcut = group.length === 1 ? group[0] : undefined;
+        const flags = new Set(["json", "human", "help", ...(shortcut?.booleans ?? [])]);
+        const p = parse(argv.map(a => a === "-h" ? "--help" : a), flags);
+        for (const flag of flags) bool(p, flag);
+        only(p, ["human", ...(shortcut?.params.map(param => param.name) ?? [])]);
+        if (p.rest.length) throw nothingAfterEnd("rightnow " + first);
+        const selection = shortcut && selectedHelp(shortcut, head, p);
+        if (shortcut && selection) return emit(io, focusedHelp(shortcut, selection));
+        return emit(io, helpOf([first])!);
+      } catch (e) {
+        return emitError(io, first, e instanceof CliError ? e : describeUnexpected(e));
+      }
+    }
     // The command member is a group's own word (kit, trace, setup) or help: never a word as typed.
-    return emitError(io, groupOf(first).length ? first : "help", notACommand(words));
+    return emitError(io, group.length ? first : "help", notACommand(words, asked(head, "help") || head.includes("-h"), head));
   }
   const name = found.cmd.words.join(" ");
   let stop: ReturnType<typeof ctrlC> = null;
@@ -328,33 +496,96 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     parsed.flags.delete("json");
     parsed.flags.delete("human");
     if (parsed.rest.length && found.cmd.engineArgs !== true) throw nothingAfterEnd(`rightnow ${name}`);
-    if (bool(parsed, "help")) return emit(io, helpResult([found.cmd], commandHelp(found.cmd)));
+    if (bool(parsed, "help")) return emit(io, focusedHelp(found.cmd, selectedHelp(found.cmd, head, parsed)));
     // A word a command does not take is refused, never ignored. The parser's words leave flag values out (login --wait 5).
     const stray = found.cmd.params.some((x) => x.positional) ? undefined : parsed.words[found.used];
     if (stray !== undefined) {
+      if (name === "runs" && ID.test(stray)) throw singleRunHelp();
+      if (name === "guide" && asked(head, "plan")) throw planningHelp(name, head, usage("The planning prompt takes no extra words."));
       // The word is quoted back only when it reads as a word (args.ts wordShown): a key pasted there never is.
       const shown = wordShown(stray);
       throw Object.assign(usage(shown === null ? `A word given is not an argument of rightnow ${name}.` : `"${shown}" is not an argument of rightnow ${name}.`, `Run \`rightnow ${name} --help\` for what it takes.`), {
-        // Only a word in a run id's shape is guessed as one: runs list is pointed at runs' help, not at run list.
-        person: name === "runs" && shown !== null && ID.test(stray) ? `Did you mean: rightnow run ${stray}` : `Try: rightnow ${name} --help`,
+        person: localHelp(name),
       });
     }
     stop = ctrlC(io, found.cmd.words, parsed.flags, interrupts);
-    const code = emit(io, await found.cmd.run(parsed, io));
-    // An order's result says itself whether it stopped (its wait ends exit 130 with data.stopped): an ask that went out
-    // and came back whole keeps its own exit, so a press during it never reads as nothing asked.
-    return stop?.stopped() && found.cmd.words[0] !== "optimize" ? STOPPED_EXIT : code;
+    let pipeExit: number | undefined;
+    if (redirected && !json) {
+      const delivered = (status: Awaited<ReturnType<typeof writeLogPage>>) => {
+        if (status === "written") return true;
+        pipeExit = status === "closed" ? EXIT.ok : status === "stopped" ? STOPPED_EXIT : EXIT.failed;
+        return false;
+      };
+      if (name === "logs" && bool(parsed, "follow")) {
+        io.logPage = async text => delivered(await writeLogPage(text, io.signal));
+      }
+      if (name === "run" && bool(parsed, "watch")) {
+        io.watchDrain = async () => {
+          if (!redirectedOutput) return true;
+          const status = await waitForOutput(redirectedOutput, io.signal);
+          redirectedOutput = undefined;
+          return delivered(status);
+        };
+      }
+    }
+    const result = await found.cmd.run(parsed, io);
+    if (pipeExit !== undefined) {
+      // A stopped watch cannot put its recovery line in the blocked pipe. A closed reader exits quietly.
+      const resume = result.next?.[0];
+      if (name === "run" && resume && pipeExit !== EXIT.ok) {
+        const message = stop?.stopped() ? "Stopped following. No stop request was sent." : "Could not write the run updates.";
+        io.err(message + "\nNext: " + humanWaitLine(nextLine(resume, true), io));
+      } else if (pipeExit === EXIT.failed && resume && !stop?.stopped()) {
+        io.err("Could not write the log. The last page may be incomplete.\nNext: " + humanWaitLine(nextLine(resume, true), io));
+      }
+      return stop?.stopped() ? STOPPED_EXIT : pipeExit;
+    }
+    if (stop?.forced()) return STOPPED_EXIT;
+    // Keep an actual kit selection, recorded worker or report receipt on a late Ctrl-C.
+    const code = emit(io, result);
+    return stop?.stopped() && !stop.keepDelivered ? STOPPED_EXIT : code;
   } catch (e) {
-    // Stopped with Ctrl-C: whatever the stopped read threw, the person reads that the run goes on.
-    if (stop?.stopped()) {
-      emit(io, stoppedHere(name, argv, e));
+    if (stop?.forced()) return STOPPED_EXIT;
+    if (name === "bench" && stop?.stopped()) return stopBenchmark(io);
+    if ((name === "trace metrics" || name === "trace import") && stop?.stopped()) return stopTraceRead(io, name);
+    // Kit operations own their cancellation. Never hide an uncertain send, identity
+    // failure or a completed worker's result under a generic stop message.
+    if (stop?.stopped() && !stop.keepDelivered && !isRunMismatch(e)) {
+      emit(io, stoppedHere(name, e, io.order, io));
       return STOPPED_EXIT;
+    }
+    // Never suggest a service call for a malformed preview or a check with unread flags after --.
+    if (name === "check" && parsed?.flags.has("dry-run") && e instanceof CliError && e.hint?.startsWith("Flags of this command: ")) {
+      // Only a parsed preview can recover in place. Earlier parser errors need a fresh command.
+      const columns = !io.json && io.tty?.err && io.tty.errColumns;
+      if (columns && agentShell() && Bun.stringWidth(localExample("rightnow check --dry-run --help")) > columns) {
+        const step = parsed.flags.has("help") ? "Replace the help flag with --help."
+          : head.length < argv.length ? "Put --help before the final --." : "Add --help to this command.";
+        return emitError(io, name, usage(e.message, "Keep --dry-run and --human.\n" + step));
+      }
+      return emitError(io, name, planningHelp(name, head, e));
+    }
+    if (name === "check" && e instanceof CliError && e.code === "usage" && !e.hint &&
+        (afterEnd || head.some(a => a === "--dry-run" || a.startsWith("--dry-run=")))) {
+      if (!afterEnd && e instanceof RepeatedFlag && e.flag === "--gpu" &&
+          head.some(a => a === "--dry-run" || a === "--dry-run=true" || a === "--dry-run=1")) {
+        return emitError(io, name, usage(e.message,
+          "Keep --dry-run. Use one --gpu with comma-separated choices.\nFor example, --gpu a:1,b:2\nNothing was sent."));
+      }
+      const missingModel = !afterEnd && parsed?.words.length === 1;
+      if (missingModel) return emitError(io, name, withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed)));
+      return emitError(io, name, usage(e.message, "Keep --dry-run for a local preview. Nothing was sent."));
     }
     // A command that orders signs in again with a sign-in that may order, in the call's workspace (core/human.ts forOrder).
     const workspace = parsed?.flags.get("workspace");
-    return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, found.cmd) : describeUnexpected(e), found.cmd.words, typeof workspace === "string" ? workspace : undefined));
+    const terminal = !io.json && io.tty?.out === true && io.tty.err === true;
+    return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed)) : describeUnexpected(e),
+      found.cmd.words, typeof workspace === "string" ? workspace : undefined, parsed?.flags, terminal));
   } finally {
-    stop?.off();
+    // A full pipe can still hold the only reply. Keep the original handlers through cleanup
+    // and the bounded write. Also protect completed kit operations in a terminal.
+    if (stop && (redirectedOutput || (import.meta.main && stop.keepDelivered))) drain = { signal: stop.drain(), keepDelivered: stop.keepDelivered };
+    else stop?.off();
   }
 }
 
@@ -367,6 +598,6 @@ if (import.meta.main) {
   if (process.env.RIGHTNOW_LOGIN_KEEPER === "1") process.on("SIGHUP", () => {});
   // A token refresh under way is let finish before the process ends (kit/report.ts, auth/session.ts): its answer was
   // already printed, and the rotated refresh token is saved.
-  const end = (code: number) => settled().then(() => process.exit(code));
+  const end = (code: number) => settled().then(() => finish(code));
   main(Bun.argv.slice(2)).then(end, () => end(EXIT.failed));
 }

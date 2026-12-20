@@ -47,7 +47,7 @@ export interface Gpu {
    * or a driver that does not answer compute_cap), and then a kit's fit is read by the GPU's name.
    */
   sm?: string | null;
-  /** true when this machine holds more than one GPU type (names or compute capabilities differ). Absent when not read. */
+  /** true when the GPUs differ in name, compute capability or capacity. Never infer all cards from the first. */
   mixed?: boolean;
 }
 
@@ -128,12 +128,44 @@ export function smOf(cap: string | undefined): string | null {
 /** The fields of a GPU nvidia-smi is asked for, in one query: what it is, then its use. compute_cap goes last. */
 const NV_FIELDS = "name,memory.total,driver_version,index,uuid,memory.used";
 
+type Card = Pick<Gpu, "name" | "memory_gb" | "sm"> & { index: number };
+// Local matching only. The aggregate report never includes a list of device identities.
+const inventory = new WeakMap<Gpu, readonly Card[]>();
+
+function capacity(value: unknown, unit: number): number {
+  const n = typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
+  return Number.isFinite(n) && n > 0 ? Math.round(n / unit) : 0;
+}
+
+function summarize(common: Pick<Gpu, "vendor" | "driver" | "runtime">, cards: readonly Card[]): Gpu {
+  const first = cards[0]!;
+  const oneType = cards.every(c => c.sm === first.sm);
+  const oneCapacity = cards.every(c => c.memory_gb === first.memory_gb);
+  const same = oneType && oneCapacity && cards.every(c => c.name === first.name);
+  const gpu: Gpu = {
+    vendor: common.vendor, driver: common.driver, runtime: common.runtime,
+    name: first.name, count: cards.length, memory_gb: oneCapacity ? first.memory_gb : 0,
+    ...(common.vendor === "nvidia" ? { sm: oneType ? first.sm ?? null : null } : {}),
+    ...(same ? {} : { mixed: true }),
+  };
+  inventory.set(gpu, cards);
+  return gpu;
+}
+
+/** Return a single observation for the devices actually selected, without another device query. */
+export function selectedGpu(gpu: Gpu, indexes: readonly number[]): Gpu | null {
+  const cards = inventory.get(gpu);
+  if (!cards || !indexes.length || new Set(indexes).size !== indexes.length) return null;
+  const selected = cards.filter(c => indexes.includes(c.index));
+  return selected.length === indexes.length ? summarize(gpu, selected) : null;
+}
+
 /**
  * nvidia-smi read once for every GPU field: one line per GPU, "name, memory MiB, driver, index, uuid, memory used MiB,
  * compute capability". The CUDA version (the plain header) and the compute processes are asked at the same time. A
  * driver that does not know compute_cap refuses the whole query: it is asked again without it (sm null). A query that
  * ran out of time is not asked again (a hung driver would make every step wait twice). The type is named only when
- * every GPU has the same one: on a machine of mixed types sm is null and the name rule decides. The use is null when
+ * every GPU has the same one. Conflicting device identities cannot establish a GPU count. The use is null when
  * a line's index, uuid or memory used does not read, as it was when they were asked apart.
  */
 async function readNvidiaAll(run: Run): Promise<{ gpu: Gpu; gpus: GpuUse[] | null } | null> {
@@ -145,25 +177,27 @@ async function readNvidiaAll(run: Run): Promise<{ gpu: Gpu; gpus: GpuUse[] | nul
   if (!q.ok) return null;
   const lines = rows(q.out).map((l) => l.split(",").map((s) => s.trim()));
   if (lines.length === 0) return null;
-  const [name, mem, driver, , , , cap] = lines[0]!;
-  const oneType = lines.every((l) => l[6] === cap);
-  const oneName = lines.every((l) => l[0] === name);
+  const indexes = new Set<number>(), ids = new Set<string>();
+  const cards: Card[] = [];
+  for (const [name, mem, , rawIndex, id, , cap] of lines) {
+    const index = rawIndex && /^\d+$/.test(rawIndex) ? Number(rawIndex) : NaN;
+    if (Number.isSafeInteger(index)) {
+      if (indexes.has(index)) return null;
+      indexes.add(index);
+    }
+    if (id && /^GPU-/i.test(id)) {
+      if (ids.has(id.toLowerCase())) return null;
+      ids.add(id.toLowerCase());
+    }
+    cards.push({ index, name: clean(name ?? ""), memory_gb: capacity(mem, 1024), sm: smOf(cap) });
+  }
   const cuda = /CUDA Version:\s*([0-9.]+)/.exec((await head).out)?.[1] ?? null;
-  const gpu: Gpu = {
-    vendor: "nvidia",
-    name: clean(name ?? "unknown"),
-    count: lines.length,
-    memory_gb: Math.round(Number(mem ?? 0) / 1024),
-    driver: version(driver) ?? "unknown",
-    runtime: version(cuda ?? undefined),
-    sm: oneType ? smOf(cap) : null,
-    ...(oneType && oneName ? {} : { mixed: true }),
-  };
+  const gpu = summarize({ vendor: "nvidia", driver: version(lines[0]![2]) ?? "unknown", runtime: version(cuda ?? undefined) }, cards);
   const seen: { index: number; uuid: string; mib: number }[] = [];
   for (const l of lines) {
     const index = Number(l[3]);
     const mib = Number(l[5]);
-    if (!Number.isInteger(index) || index < 0 || !l[4] || !Number.isFinite(mib)) return { gpu, gpus: null };
+    if (!Number.isSafeInteger(index) || !l[3] || index < 0 || !l[4] || !l[5] || !Number.isFinite(mib) || mib < 0) return { gpu, gpus: null };
     seen.push({ index, uuid: l[4], mib });
   }
   const a = await apps;
@@ -194,13 +228,18 @@ export async function readAmd(run: Run): Promise<Gpu | null> {
   } catch {
     return null;
   }
-  const cards = Object.entries(j).filter(([k]) => /^card[0-9]+$/.test(k));
-  if (cards.length === 0) return null;
-  const first = cards[0]![1];
-  const name = first["Card Series"] ?? first["Card series"] ?? first["Card SKU"] ?? "AMD GPU";
-  const bytes = Number(first["VRAM Total Memory (B)"] ?? 0);
-  const driver = j.system?.["Driver version"] ?? "unknown";
-  return { vendor: "amd", name: clean(name), count: cards.length, memory_gb: Math.round(bytes / 1024 ** 3), driver: version(driver) ?? "unknown", runtime: rocm.ok ? version(rocm.out.trim()) : null };
+  if (!j || typeof j !== "object") return null;
+  const cards: Card[] = [];
+  for (const [key, item] of Object.entries(j)) {
+    if (!/^card[0-9]+$/.test(key)) continue;
+    const index = Number(key.slice(4));
+    if (!Number.isSafeInteger(index) || cards.some(c => c.index === index)) return null;
+    const name = item?.["Card Series"] ?? item?.["Card series"] ?? item?.["Card SKU"];
+    cards.push({ index, name: clean(typeof name === "string" ? name : ""), memory_gb: capacity(item?.["VRAM Total Memory (B)"], 1024 ** 3) });
+  }
+  if (!cards.length) return null;
+  const driver = j.system?.["Driver version"];
+  return summarize({ vendor: "amd", driver: version(driver) ?? "unknown", runtime: rocm.ok ? version(rocm.out.trim()) : null }, cards);
 }
 
 /** Over this much memory in use, a GPU is busy: an engine in another container shows no process here. */
@@ -218,7 +257,9 @@ export async function readGpus(run: Run = runLocal): Promise<{ gpu: Gpu | null; 
   const nvidia = await readNvidiaAll(run);
   if (nvidia) return nvidia;
   const [gpu, gpus] = await Promise.all([readAmd(run), readAmdUse(run)]);
-  return { gpu, gpus: gpu ? gpus : null };
+  // The two ROCm queries may describe different sets. Never assume a missing usage row is idle.
+  const sameCards = gpu && gpus && gpus.length === gpu.count && selectedGpu(gpu, gpus.map(g => g.index)) !== null;
+  return { gpu, gpus: sameCards ? gpus : null };
 }
 
 /** rocm-smi's VRAM in use per card: its process list does not say which GPU a process is on, so memory decides. */
@@ -231,12 +272,14 @@ async function readAmdUse(run: Run): Promise<GpuUse[] | null> {
   } catch {
     return null;
   }
+  if (!j || typeof j !== "object") return null;
   const gpus: GpuUse[] = [];
   for (const [k, v] of Object.entries(j)) {
     const index = /^card([0-9]+)$/.exec(k)?.[1];
     if (index === undefined) continue;
-    const mib = Number(v?.["VRAM Total Used Memory (B)"]) / 1024 ** 2;
-    if (!Number.isFinite(mib)) return null;
+    const raw = v?.["VRAM Total Used Memory (B)"];
+    const mib = Number(raw) / 1024 ** 2;
+    if (raw == null || String(raw).trim() === "" || !Number.isFinite(mib) || mib < 0) return null;
     gpus.push({ index: Number(index), memory_used_mib: Math.round(mib), busy: mib > BUSY_MIB });
   }
   return gpus.length ? gpus.sort((a, b) => a.index - b.index) : null;
@@ -244,6 +287,7 @@ async function readAmdUse(run: Run): Promise<GpuUse[] | null> {
 
 /** Where the engine's version was read: its own command on PATH (what a kit's serve.sh runs), or the python3 import. */
 export type EngineFrom = "command" | "python";
+type EngineName = NonNullable<Report["engine"]>["name"];
 
 /** The last version-shaped word an engine's own command printed (it may print log lines before it). */
 function lastVersion(out: string): string | null {
@@ -256,13 +300,16 @@ function lastVersion(out: string): string | null {
  * The engine on this machine: first its own command on PATH (`vllm --version`, `sglang --version`), which is what a
  * kit's serve.sh starts, then the python3 on PATH importing it. Either may be the one a kit runs, so both are read.
  */
-export async function readEngineFrom(run: Run): Promise<{ engine: NonNullable<Report["engine"]>; from: EngineFrom } | null> {
-  for (const name of ["vllm", "sglang"] as const) {
+export async function readEngineFrom(run: Run, preferred?: EngineName): Promise<{ engine: NonNullable<Report["engine"]>; from: EngineFrom } | null> {
+  // A kit can reorder existing probes only. Never turn a manifest value into a command or an import.
+  // Keep PATH ahead of Python. A different build on PATH must remain visible to the exact version check.
+  const names = (["vllm", "sglang"] as const).toSorted((a, b) => Number(b === preferred) - Number(a === preferred));
+  for (const name of names) {
     const q = await ask(run, [name, "--version"], 60_000);
     const v = q.ok ? lastVersion(q.out) : null;
     if (v) return { engine: { name, version: v }, from: "command" };
   }
-  for (const name of ["vllm", "sglang"] as const) {
+  for (const name of names) {
     const q = await ask(run, ["python3", "-I", "-c", `import ${name},sys;sys.stdout.write(${name}.__version__)`], 60_000);
     const v = version(q.out.trim());
     if (q.ok && v) return { engine: { name, version: v }, from: "python" };
@@ -277,19 +324,21 @@ export const systemdRunning = (): boolean => existsSync("/run/systemd/system");
  * The whole report. Its reads stand alone (the GPUs, the engine, systemd, the disk), so they run at the same time: it
  * takes as long as the slowest one, `vllm --version` on a GPU box, not their sum.
  */
-export async function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning): Promise<Report> {
+export async function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning, preferred?: EngineName): Promise<Report> {
   const checks: Omit<Check, "result">[] = [];
   const linux = process.platform === "linux";
   const [{ gpu, gpus }, found, sd, df] = await Promise.all([
     readGpus(run),
-    readEngineFrom(run),
+    readEngineFrom(run, preferred),
     ask(run, ["systemctl", "--version"], 5_000),
     ask(run, ["df", "-Pk", homedir()], 5_000),
   ]);
   checks.push({ id: "os", state: linux ? "true" : "false", value: process.platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
   const busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
   const use = !gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use.";
-  checks.push(gpu ? { id: "gpu", state: "true", value: `${gpu.count} x ${gpu.name}`, why: `${gpu.memory_gb} GB each, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}` } : { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read (nvidia-smi and rocm-smi gave nothing)." });
+  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read (nvidia-smi and rocm-smi gave nothing)." }
+    : gpu.mixed ? { id: "gpu", state: "true", value: `${gpu.count} GPUs`, why: `GPU types or memory differ. Check the GPUs selected for the kit.${use}` }
+    : { id: "gpu", state: "true", value: `${gpu.count} x ${gpu.name}`, why: `${gpu.memory_gb ? `${gpu.memory_gb} GB each` : "Memory unread"}, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}` });
   const engine = found?.engine ?? null;
   checks.push(
     found
@@ -298,10 +347,10 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
   );
   const sdv = /systemd\s+([0-9]+)/.exec(sd.out)?.[1];
   const running = linux && booted();
-  const notNeeded = "Not needed: serve runs without it. Run the line `rightnow kit serve <kit folder> --json` gives in the foreground, or under your own process manager (a container entrypoint, supervisord, tmux).";
+  const notNeeded = "Not needed: serve runs without it. Run the line `rightnow kit serve KIT_DIR --json` gives in the foreground, or under your own process manager (a container entrypoint, supervisord, tmux).";
   checks.push(
     running
-      ? { id: "systemd", state: "true", value: sd.ok && sdv ? Number(sdv) : null, why: "systemd runs this machine. It can keep the line `rightnow kit serve <kit folder> --json` gives running as a service. Serve never needs it." }
+      ? { id: "systemd", state: "true", value: sd.ok && sdv ? Number(sdv) : null, why: "systemd runs this machine. It can keep the line `rightnow kit serve KIT_DIR --json` gives running as a service. Serve never needs it." }
       : { id: "systemd", state: "false", value: null, why: `systemd does not run this machine${sd.ok && sdv ? " (it is installed, as in most containers)" : ""}. ${notNeeded}` },
   );
   const free = Number(df.out.split(/\r?\n/)[1]?.trim().split(/\s+/)[3] ?? NaN);
@@ -315,12 +364,13 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
 }
 
 function clean(s: string): string {
-  const t = s.replace(/[^A-Za-z0-9 ._()-]/g, "").trim().slice(0, 64);
-  return t === "" ? "unknown" : t;
+  // Do not convert a clipped label or a joined word into another model name.
+  const t = s.replace(/[^A-Za-z0-9 ._()-]+/g, " ").trim();
+  return t === "" || t.length > 64 ? "unknown" : t;
 }
 
 function version(s: string | undefined): string | null {
-  if (!s) return null;
+  if (!s || typeof s !== "string") return null;
   const m = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/.exec(s.trim());
   return m ? m[0] : null;
 }

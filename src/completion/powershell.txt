@@ -1,0 +1,115 @@
+# Dot-source in PowerShell. This completer uses only the command line and built-in options.
+# Windows PowerShell 5.1 may suggest local files when the completer has no matches.
+Register-ArgumentCompleter -Native -CommandName rightnow,rightnow.exe -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $tree = @{
+# TABLE
+    }
+    # PowerShell 7 accepts a null result to suppress its fallback to filenames.
+    # Windows PowerShell 5.1 throws on a null result.
+    if ($PSVersionTable.PSVersion.Major -ge 7) { $null }
+    $mode = ''
+    $node = '@'
+    $seen = @()
+    $active = @()
+    $codex = $false
+    $waiting = $false
+    $elements = $commandAst.CommandElements
+    for ($i = 1; $i -lt $elements.Count; ++$i) {
+        $extent = $elements[$i].Extent
+        # PowerShell supplies the whole token even in the middle of a word.
+        # Skip only that token. Later flags still rule out conflicting choices.
+        if ($extent.EndOffset -ge $cursorPosition) {
+            if (!$wordToComplete) {
+                # Keep command menus local. A word to the right cannot fill a missing value on the left.
+                if ($tree[$node] -and !$tree[$node].StartsWith('-')) { break }
+                if ($waiting -and $elements[$i - 1].Extent.EndOffset -lt $cursorPosition) { return }
+            } elseif (!$wordToComplete.StartsWith('-')) { break }
+            if ($extent.StartOffset -le $cursorPosition) {
+                if ($waiting) { return }
+                continue
+            }
+        }
+        $prior = if ($elements[$i] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+            $elements[$i].Value
+        } else { $extent.Text }
+        if ($prior -ceq '--' -and $extent.StartOffset -gt $cursorPosition) { break }
+        if ($prior -cin '--help=false', '--help=0') { $seen += '--help', '-h'; continue }
+        if ($prior -cin '--', '--help', '-h', '--help=true', '--help=1') { return }
+        if ($waiting) {
+            if ($prior.StartsWith('--')) { return }
+            if ($name -ceq '--target' -and $prior -ceq 'codex') { $codex = $true }
+            $waiting = $false
+            continue
+        }
+        $items = $tree[$node].Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+        if ($prior -ceq '--version') { return }
+        if ($prior -cmatch '^(--json|--human)(?:=(true|1|false|0))?$') {
+            $seen += $Matches[1]
+            if ($Matches[2] -notin 'false', '0') { $mode = $Matches[1] }
+            continue
+        }
+        if ($prior.StartsWith('-')) {
+            if ($node -ne '@' -and $items.Length -eq 1 -and !$items[0].StartsWith('-')) {
+                $node += ' ' + $items[0]
+                $items = $tree[$node].Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+            }
+            $name = $prior.Split('=')[0]
+            if ($prior -ceq '--target=codex') { $codex = $true }
+            $seen += $name
+            if ($prior -cnotmatch '=(false|0)$') { $active += $name }
+            if ($items -ccontains ($name + '=')) {
+                $waiting = !$prior.Contains('=')
+            } elseif ($items -cnotcontains $name) { return }
+            continue
+        }
+        if ($tree[$node] -and !$tree[$node].StartsWith('-')) {
+            if ($items -cnotcontains $prior) { return }
+            if ($node -eq '@') { $node = $prior } else { $node += ' ' + $prior }
+        }
+    }
+    if ($waiting) { return }
+    $current = $tree[$node]
+    if ($wordToComplete.StartsWith('-') -and $node -ne '@' -and $current -and !$current.Contains(' ') -and !$current.StartsWith('-')) {
+        $current = $tree["$node $current"]
+    }
+    if ($wordToComplete.StartsWith('-') -or !$current -or $current.StartsWith('-')) {
+        if (!$current.StartsWith('-')) { $current = '' }
+        $current += ' --json --human --help -h'
+        if ($node -eq '@') { $current += ' --version' }
+    }
+    if ($node -ceq 'run') {
+        foreach ($name in '--watch', '--wait', '--until', '--timeout', '--open') {
+            if ($seen -ccontains $name) { $seen += '--status-only'; break }
+        }
+        if ($active -ccontains '--status-only') { $seen += '--watch', '--wait', '--until', '--timeout', '--open' }
+        if ($active -ccontains '--watch') { $seen += '--wait', '--until', '--timeout' }
+        if ($active -ccontains '--wait' -or $active -ccontains '--until' -or $active -ccontains '--timeout') { $seen += '--watch' }
+        if ($active -ccontains '--open') { $seen += '--json' }
+        if ($mode -ceq '--json') { $seen += '--open' }
+    } elseif ($node -ceq 'mcp') {
+        if ($seen -ccontains '--plan-only' -or $seen -ccontains '--version-only') { $seen += '--plan-only', '--version-only' }
+    } elseif ($node -ceq 'guide') {
+        if ($active -ccontains '--plan' -or $active -ccontains '--check') { $seen += '--plan', '--check', '--step', '--part' }
+        elseif ($seen -ccontains '--step' -or $seen -ccontains '--part') { $seen += '--plan', '--check' }
+    } elseif ($node -ceq 'check') {
+        foreach ($name in 'COMPARISON_FLAGS'.Split(' ')) {
+            if ($seen -ccontains '--dry-run') { $seen += $name }
+            elseif ($seen -ccontains $name) { $seen += '--dry-run'; break }
+        }
+    } elseif ($node -ceq 'setup agent') {
+        if ($codex -or $seen -ccontains '--plan-only') { $seen += '--remove', '--force', '--project', '--workspace' }
+        if (!$codex) { $seen += '--plan-only' }
+        if ($active -ccontains '--dry-run' -or $active -ccontains '--remove') { $seen += '--dry-run', '--remove' }
+    } elseif ($node -ceq 'kit verify') {
+        if ($active -ccontains '--last') { $seen += '--detach' }
+        if ($active -ccontains '--detach') { $seen += '--last' }
+    }
+    foreach ($entry in $current.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+        $choice = $entry.TrimEnd('=')
+        if (!$choice.StartsWith($wordToComplete, [System.StringComparison]::Ordinal) -or $seen -ccontains $choice) { continue }
+        if (($choice -eq '--human' -and $mode -eq '--json') -or ($choice -eq '--json' -and $mode -eq '--human')) { continue }
+        $kind = if ($choice.StartsWith('-')) { 'ParameterName' } else { 'ParameterValue' }
+        [System.Management.Automation.CompletionResult]::new($choice, $choice, $kind, $choice)
+    }
+}
