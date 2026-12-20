@@ -1,5 +1,5 @@
 import { actionAdvice, isLoopback, mayHaveReached } from "../api/client.ts";
-import { SIGN_IN_HINT, TRACE_REVIEW, retrySafe } from "./codes.ts";
+import { ERRORS, SIGN_IN_HINT, TRACE_REVIEW, retrySafe } from "./codes.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
 import { CliError, runPage, writeLast } from "./errors.ts";
 import { CHECK_KIT_HEAD, FUNDS_SAY_HEAD, KIT_SAY_HEAD, LOCK_SAY_HEAD, START_SAY_HEAD, nextLine, nextStep, type Human, type Next } from "./output.ts";
@@ -88,9 +88,14 @@ export const orderPaySay = (link: string): string => `Pay for the run on its pag
 export const startSay = (link: string): string => `${START_SAY_HEAD}, ${link}. Your credit pays it. The run starts then, and your agent follows it from there.`;
 
 /**
- * A browser Start can only be linked to its run by the person who pressed it.
+ * An unregistered Start needs the original workspace and ID confirmed by the person who pressed it.
  */
-export const startPageSay = (link: string): string => `If you already pressed Start, skip this page. Otherwise open ${link}, review the settings, At most and the terms, and press Start once. Confirm the workspace and run ID with your agent.`;
+export const startPageSay = (link: string, registered = false, revision?: string): string =>
+  `If you already pressed Start, skip this page. Otherwise open ${link}, ` +
+  (revision ? `select the exact commit ${revision}, stop if it differs or is missing, then ` : "") +
+  "review the settings, At most and the terms, and press Start once. " +
+  (registered ? "Keep this link private. If no run ID comes back, confirm the workspace and run ID with your agent." :
+    "Confirm the workspace and run ID with your agent.");
 
 /** The sentence a person reads for a run that waits on funds in the workspace's balance before its price is set. */
 export const fundsSay = (link: string): string =>
@@ -145,7 +150,7 @@ export function signInStep(step: Next): Human {
  * The commands that need a sign-in made with `rightnow login --request` (their summaries say so). stop needs none: it
  * reads and sends nothing, since a run is stopped on its run page only.
  */
-export const REQUEST_COMMANDS: readonly string[] = ["catalog", "optimize", "withdraw"];
+export const REQUEST_COMMANDS: readonly string[] = ["optimize", "withdraw"];
 
 /** A workspace's slug, the only shape `--workspace` takes (remote.ts checks the same): any other value is never handed on. */
 const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -175,13 +180,20 @@ function unconfirmedStart(e: CliError): CliError {
     { data: { ...e.data, start_unconfirmed: true } });
 }
 
+/** A person checks their own terminal. No local profile name belongs in an agent's next step. */
+export function accessRecoveryWords(code: "other_workspace" | "workspace_unverified" | "token_expired" | "keychain_unread"): string {
+  const first = code === "other_workspace" || code === "workspace_unverified"
+    ? "Keep your current sign-in. If you use profiles, find the matching one in your own terminal. RIGHTNOW_TOKEN takes precedence.\nrightnow profile list"
+    : ERRORS[code].say;
+  return [first, "Confirm the original workspace before continuing.", "rightnow whoami --json",
+    "Confirm both the API ID and slug. Keep any run ID and log cursor. Do not submit again."].join("\n");
+}
+
 /**
  * A sign-in error of a command that orders (REQUEST_COMMANDS): its next sign-in is one that may order, so the owner
  * approves once and the same call then goes through. The hint (its start and its wait), the human block and next all
  * name `login --request`, with the call's --workspace when it had one in a slug's shape (login would refuse any other).
- * A locked keychain (keychain_unread) names that sign-in in its hint only: it hands over no human block and no next, as
- * a sign-in here comes only once the person ended the old session in the console. Any other error, and a refused
- * RIGHTNOW_TOKEN (its hint never names a sign-in here), stays as it is.
+ * A locked keychain or expired access does not authorize a new sign-in.
  */
 export function forOrder(e: CliError, words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal = false): CliError {
   // Transport retries can reuse a trace's checked bytes. A second CLI or MCP invocation cannot.
@@ -198,6 +210,12 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   }
   // Repeating an order command can change its body or sign-in and lose the original key's protection.
   if (words[0] === "optimize" && mayHaveReached(e, "/optimizations")) return unconfirmedStart(e);
+  // No order endpoint is available on a checked browser review. In particular a signed-out
+  // workspace read may only offer a plain, scoped sign-in, even before the fresh Check.
+  const prepare = flags?.get("start-only");
+  if (words[0] === "optimize" && (prepare === true || prepare === "true" || prepare === "1")) {
+    return forOrder(e, ["check"], workspace, flags, terminal);
+  }
   const wait = flags?.get("wait");
   // A generated Start wait and its optional workspace lookup only read status.
   const status = words[0] === "optimize" && (("startRead" in e && e.startRead === true) ||
@@ -211,8 +229,6 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
       { data: e.data, retry: false });
   }
   if (observe && e.code === "insufficient_scope") return new CliError(e.code, "This sign-in cannot list runs.", e.exit,
-    "Confirm the original workspace and run ID before continuing. Do not submit again.", { data: e.data });
-  if (observe && (e.code === "other_workspace" || e.code === "workspace_unverified")) return new CliError(e.code, e.message, e.exit,
     "Confirm the original workspace and run ID before continuing. Do not submit again.", { data: e.data });
   const pin = workspace !== undefined && SLUG.test(workspace) ? workspace : undefined;
   // A refused new submission may already suggest login. Keep its workspace, without adding
@@ -238,15 +254,17 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
     ].join("\n") });
   }
   // A failed read does not justify asking the owner for permission to order.
-  const lookup = ["check", "runs", "run", "logs", "whoami"].includes(words.join(" "));
-  if (lookup) {
-    const denied = e.code === "insufficient_scope" || e.code === "forbidden";
-    const stop = denied ? "Check read access in the original workspace. Leave the current sign-in unchanged."
-      : e.code === "other_workspace" || e.code === "workspace_unverified" ? "Confirm the original workspace before continuing. Leave the current sign-in unchanged."
-      : e.code === "token_expired" ? "Ask the workspace owner to renew access to the original workspace."
-      : e.code === "keychain_unread" && pin ? "Unlock the keychain or use the session where you signed in. You can review Signed-in terminals in Settings under Security."
-      : null;
-    if (stop) return Object.assign(new CliError(e.code, denied ? "Read access was denied." : e.message, e.exit, stop, { data: e.data }), { person: stop });
+  const lookup = ["catalog", "check", "runs", "run", "logs", "whoami"].includes(words.join(" "));
+  const accessFailure = lookup || words[0] === "withdraw" || words[0] === "login" ||
+    (words[0] === "optimize" && !e.data?.order_id);
+  if (accessFailure &&
+      (e.code === "other_workspace" || e.code === "workspace_unverified" || e.code === "token_expired" || e.code === "keychain_unread")) {
+    return Object.assign(new CliError(e.code, e.message, e.exit, ERRORS[e.code].next, { data: e.data, retry: false }),
+      { person: accessRecoveryWords(e.code) });
+  }
+  if (lookup && (e.code === "insufficient_scope" || e.code === "forbidden")) {
+    const stop = "Check read access in the original workspace. Leave the current sign-in unchanged.";
+    return Object.assign(new CliError(e.code, "Read access was denied.", e.exit, stop, { data: e.data }), { person: stop });
   }
   // Only a signed-out session gets the browser handoff. Keep the original workspace.
   const namedRead = !observe && lookup && pin !== undefined;
@@ -266,6 +284,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
     const log = pin && words[0] === "logs" && e instanceof LogSignOut ? e.position : undefined;
     const keep = traceLogin ? "Keep the original run ID, --workspace-id, any --workspace and --trace-sha256. Review the full trace and get fresh approval. Never resend automatically."
       : status ? "Keep the original Start wait if you have one. Do not submit again or reopen Start."
+      : words[0] === "check" ? "Keep the original model and revision. Ask before checking again. Do not submit an order."
       : words[0] === "runs" ? "Keep the original lookup. Ask before listing runs and confirm the exact run ID."
       : words[0] === "logs" ? "Keep the original run ID and log cursor." : "Keep the original run ID.";
     const check = `After sign-in, run rightnow whoami --json. Continue only if data.workspace.id is ${original}${pin ? " and data.workspace.slug is " + pin : ""}. ${keep}`;

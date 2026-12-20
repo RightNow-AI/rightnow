@@ -80,7 +80,7 @@ describe("rightnow run RUN --watch", () => {
     expect(io.outs).toEqual([]);
     expect(r.text).not.toContain("Done after");
     const tail = r.text!.split("\n").slice(-2);
-    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --no-send`]);
+    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --no-send`]);
     expect(r.text!.match(/View the run at/g)).toHaveLength(1);
   });
 

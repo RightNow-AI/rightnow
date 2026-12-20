@@ -467,7 +467,7 @@ describe("rightnow logs", () => {
       const e = (r.data as { events: RunEvent[] }).events[0]!;
       expect(e.stage).toBe("unknown");
       expect(e.source).toBe("unknown");
-      expect(e.step).toBe("ok_step");
+      expect(e.step).toBe("unknown");
       expect(e.kit_sha256).toBeNull();
       expect(Object.keys(e)).not.toContain("note");
       expect(e.gpu).toBe("B200");
@@ -727,7 +727,7 @@ test("the header's heads start where their columns start: UTC time over the time
   }
 });
 
-test("a person's line never names the event's step, and --json keeps every step as RightNow sent it", async () => {
+test("a person's line never names the event's step, and --json keeps recognized steps", async () => {
   const steps = ["kernel_map_read", "kernel_candidate_tested", "kernel_kept", "sheet_written", "box_started", "leased", "gpu_starting", "host_ended", "final_confirmed"];
   const events = steps.map((step, i) => ev(i + 1, { stage: "kernel_work", step, status: "done" }));
   const api = eventsApi({ "": page(events) });
@@ -770,8 +770,8 @@ test("a person reads the run as its page shows it first, from one read of its de
       "  as of          2026-12-06 09:00 UTC",
       "  ends by        2026-12-06 10:00 UTC",
       // The view's gain beside its load: no pair of rates and no outputs word of its own (the run read's result names them).
-      "  yours so far   20.00% faster than stock at 8",
-      "  target         10 ms a token at 8, met",
+      "  yours so far   20.00% faster than stock at 8 requests in flight",
+      "  target         10 ms a token at 8 requests in flight, met",
       "  at most        $175.50",
       "  2 tries, 1 kept",
       "    try 1   kept, 20.00% faster than stock",
@@ -895,12 +895,11 @@ test("the terminal log cannot finalize a return before the order or restore a di
 
 test("the logs tool promises an agent what its call returns: the log's events, never the run page's view a person reads", () => {
   const tool = (toolList() as { name: string; description: string }[]).find((t) => t.name === "rightnow_logs")!;
-  // The tool's description is the command's summary, so a person's help and an agent read the same promise.
-  expect(tool.description).toBe(LOGS_COMMAND.summary);
-  // A person reads the run page's view; --json and MCP read the log alone (the test above: no detail is read for them).
-  expect(tool.description).toContain("A person first reads it as its run page shows it");
-  expect(tool.description).toContain("--json and MCP return the log's events alone, each with its step.");
-  expect(tool.description).not.toMatch(/^What a run is doing: first as its run page shows it/);
+  expect(LOGS_COMMAND.summary).toContain("A person first reads it as its run page shows it");
+  expect(LOGS_COMMAND.summary).toContain("--json and MCP return the log's events alone, each with its step.");
+  expect(tool.description).toContain("log events with their steps");
+  expect(tool.description).toContain("rightnow_run");
+  expect(tool.description).not.toMatch(/--json|A person first reads/);
 });
 
 describe("rightnow logs: the zone said once, and a follow that outlives a lost connection", () => {

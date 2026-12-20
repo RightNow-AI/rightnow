@@ -219,17 +219,91 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
     const early = await said({ status: 409, code: "kit_not_ready" });
     expect([early.code, early.next ?? null]).toEqual(["kit_not_ready", null]);
     expect(early.hint).toContain("Run the same kit pull again in a few minutes.");
+    const closed = await said({ status: 409, code: "kit_not_ready", data: { kit_lock: "sale_not_open" } });
+    expect([closed.code, closed.retry, closed.next ?? null]).toEqual(["kit_not_ready", false, null]);
+    expect(closed.message).toContain("not for sale");
+    expect(closed.hint).not.toMatch(/retry|again|wait|buy|pay/i);
     const none = await said({ status: 409, code: "no_kit" });
     expect([none.code, none.next ?? null]).toEqual(["no_kit", null]);
     expect(none.hint).toContain("An owner of the workspace can see on the run's page how it ended.");
     const allDay = await said({ status: 429, code: "rate_limited", after: 80_000 });
     expect([allDay.hint, allDay.data?.retry_after_s]).toEqual(["Nothing was done. Wait about 23 hours, then run the same command again.", 80_000]);
-    for (const e of [ended, other, unpaid, early, none, often, allDay]) {
+    for (const e of [ended, other, unpaid, early, closed, none, often, allDay]) {
       expect(e.human).toBeUndefined();
       expect(JSON.stringify([e.message, e.hint, e.data ?? null])).not.toMatch(/rightnow login|https?:|rnkit_/);
     }
     expect(existsSync(join(dir, "refused", `kit-${JSON.parse(kit.manifest).kit_id}`))).toBe(false);
   });
+
+  test("a kit read at the fleet limit explains the wait without changing the pull or claiming a purchase", async () => {
+    const before = archiveGets;
+    const dest = join(dir, "waiting");
+    const words = [
+      "Too many kit download requests. Your kit and access are unchanged.",
+      "For a fleet, ask before sharing the kit.",
+      "Pull once into a private image or a protected shared volume.",
+      "Verify a local copy on each node. Reuse it for restarts.",
+    ];
+    try {
+      for (const [after, wait] of [[120, "120 s"], [121, "about 3 minutes"], [900, "about 15 minutes"], [3600, "about 60 minutes"], [7200, "about 120 minutes"], [7201, "about 3 hours"], [86400, "about 24 hours"]] as const) {
+        refuse = { status: 429, code: "rate_limited", after };
+        const e = await pull("waiting").catch((e: unknown) => e);
+        expect(e).toMatchObject({ message: words.join("\n"), code: "rate_limited", exit: "network", data: { retry_after_s: after },
+          hint: `Nothing was done. Wait ${wait}, then run the same command again.` });
+        expect(reached).toEqual([`GET /optimizations/${RUN}/kit`]);
+      }
+      const args = ["kit", "pull", RUN, "--dir", dest, "--gpu", "sample", "--no-send"];
+      refuse = { status: 429, code: "rate_limited", after: 900 };
+      for (const mode of ["--json", "--human"]) {
+        const r = await cli([...args, mode]);
+        expect(reached).toEqual([`GET /optimizations/${RUN}/kit`]);
+        expect(r.code).toBe(7);
+        for (const word of words) expect(r.text).toContain(word);
+        expect(r.text).toContain("Wait about 15 minutes, then run the same command again.");
+        expect(r.text).not.toMatch(/rightnow (login|kit pull|deploy)|rnkit_|https?:|buy|pay for/i);
+        if (mode === "--json") {
+          expect(r.doc.error).toMatchObject({ retry_safe: true, data: { retry_after_s: 900 } });
+          expect(r.doc.next).toBeUndefined();
+          expect(r.doc.human).toBeUndefined();
+        }
+      }
+      const identity = await cli(["whoami", "--json"]);
+      expect(reached).toEqual(["GET /me"]);
+      expect(identity.doc.error.message).not.toContain("kit");
+      refuse = { status: 503, code: "server", after: 900 };
+      const busy = await cli([...args, "--json"]);
+      expect(busy.doc.error).toMatchObject({ code: "server", data: { retry_after_s: 900 } });
+      expect(busy.doc.error.message).not.toContain("kit");
+      expect(archiveGets).toBe(before);
+      expect(existsSync(dest)).toBe(false);
+    } finally {
+      refuse = null;
+    }
+  });
+
+  test("the local fleet guide keeps credentials and check results off the shared copy", async () => {
+    const r = await cli(["guide", "--step", "8", "--json"]);
+    expect(r.code).toBe(0);
+    expect(r.doc.data.guide).toContain("private image or a protected shared volume");
+    expect(r.doc.data.guide).toContain("Keep keys, sign-in files, logs and reports out");
+    expect(r.doc.data.guide).toContain("Keep model weights separate");
+    expect(r.doc.data.guide).toContain("Verify each local copy");
+    expect(r.doc.data.guide).toContain("Restart from that copy");
+    expect(reached).toEqual([]);
+  });
+
+  test("a kit limit without Retry-After never invents a server delay", async () => {
+    refuse = { status: 429, code: "rate_limited" };
+    try {
+      const r = await cli(["kit", "pull", RUN, "--dir", join(dir, "later"), "--no-send", "--json"]);
+      expect(r.doc.error).toMatchObject({ code: "rate_limited", exit: 7, retry_safe: true });
+      expect(r.doc.error.message).toContain("kit");
+      expect(r.doc.error.data?.retry_after_s).toBeUndefined();
+      expect(reached).toEqual(Array(4).fill(`GET /optimizations/${RUN}/kit`));
+    } finally {
+      refuse = null;
+    }
+  }, 20_000);
 
   test("a key cut short by a copy is told here, and no key is ever shown", async () => {
     const cut = await cli(["kit", "pull", RUN, "--json"], KEY.slice(0, -3));

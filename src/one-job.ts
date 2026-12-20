@@ -1,7 +1,9 @@
 import { readFileSync, statSync } from "node:fs";
 import { num, str, type Parsed } from "./core/args.ts";
+import { ERRORS } from "./core/codes.ts";
 import { CliError, usage } from "./core/errors.ts";
 import { pathArg } from "./core/files.ts";
+import { atLoad } from "./core/load.ts";
 
 /**
  * The one job (RightNow's one-job order contract, v1): "reach this latency, on one of these GPUs, tell me the best fit".
@@ -10,8 +12,7 @@ import { pathArg } from "./core/files.ts";
  * candidate a level (its own word, kept in data) and a free fit verdict, and the quote, read as one figure: At most.
  *
  * Every member here is RightNow's closed words, ids and numbers, read as such: anything else is dropped or "unknown".
- * The new request members open behind one switch on RightNow's side; until then it refuses them, and the CLI says so
- * with the one-GPU line that works today (one_job_closed).
+ * A refusal applies to this request alone. Never replace it with a request that drops a target or a GPU choice.
  */
 
 const GPU_KIND = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -223,7 +224,7 @@ export function candidateWords(cs: readonly Candidate[]): string {
 }
 
 /** A target as a person reads it, in the run's own words (runOneJobLines). */
-export const targetWords = (t: Target): string => `${t.value} ms a token at ${t.at_load} at once`;
+export const targetWords = (t: Target): string => `${t.value} ms a token ${atLoad(t.at_load)}`;
 
 /** The order ask's body: today's shape for one GPU and nothing new, else the one-job members. */
 export function orderBody(base: Record<string, unknown>, a: ReturnType<typeof oneJobAsk>): Record<string, unknown> {
@@ -231,22 +232,32 @@ export function orderBody(base: Record<string, unknown>, a: ReturnType<typeof on
   return { ...base, candidates: a.candidates, ...(a.target ? { target: a.target } : {}), ...(a.yoursToday ? { yours_today: a.yoursToday } : {}) };
 }
 
-/**
- * A refusal of a one-job ask, said for that ask. RightNow's own code for its switch being off (one_job_not_open, read as
- * one_job_closed) is said as what to do today: the same ask with one GPU type and no target. A plain 400 (order_invalid)
- * names no reason on the wire, so it stays order_invalid: the person's target and GPU types are kept, never dropped on a
- * guess. The same body gets the same answer, so it hands on no next.
- */
-export function oneJobClosed(e: unknown, oneJob: boolean, todayLine: string): unknown {
-  if (!oneJob || !(e instanceof CliError)) return e;
-  if (e.code === "one_job_closed") {
-    return new CliError("one_job_closed", "RightNow does not take a target or several GPU types in one run.", "refused", `Nothing was asked. Ask for one GPU type with no target: ${todayLine}`);
+/** An explicit one_job_not_open gives no permission to retry or submit a different request. */
+export function oneJobClosed(): CliError {
+  const { meaning, exit, next } = ERRORS.one_job_closed;
+  return new CliError("one_job_closed", meaning, exit, next);
+}
+
+/** A Check refusal names counts for the first GPU type only. Never repair a partial or contradictory list. */
+export function gpuCountNotRun(value: unknown, request?: unknown): CliError {
+  const { meaning, exit, say } = ERRORS.gpu_count_not_run;
+  const unconfirmed = () => Object.assign(new CliError("gpu_count_not_run", meaning, exit,
+    say + " Stop. Do not submit."), { person: say });
+  if (!Array.isArray(value) || value.length < 1 || value.length > 8) return unconfirmed();
+  const { candidates, gpu_count } = o(request);
+  const requested = Array.isArray(candidates) ? o(candidates[0]).gpu_count : gpu_count;
+  const counts: number[] = [];
+  for (const entry of value) {
+    const n = count(entry);
+    if (n === null || n === requested || n <= (counts.at(-1) ?? 0)) return unconfirmed();
+    counts.push(n);
   }
-  if (e.code === "order_invalid") {
-    return new CliError("order_invalid", "RightNow could not accept the request. The response did not identify which setting to change.", "refused",
-      "Review the model ID, GPU types, counts and runtime with the person. Keep the same target. Ask before checking a change.");
-  }
-  return e;
+  const person = counts.length === 1
+    ? `Choose whether to check again with ${counts[0]} ${counts[0] === 1 ? "GPU" : "GPUs"}.`
+    : `Choose from ${counts.join(", ")} GPUs before checking again.`;
+  return Object.assign(new CliError("gpu_count_not_run", meaning, exit,
+    "Show error.data.counts for the first GPU type only. Ask the person to choose before checking again. Keep all other settings. Do not submit.",
+    { data: { counts } }), { person });
 }
 
 // ---- the answer: each candidate's free fit verdict with any reason RightNow names, and the one figure, At most.
@@ -409,7 +420,7 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   trillion: "the model is in the trillion range",
   listing_unread: "the Hub's file list did not read whole",
   size_unknown: "the Hub states no parameter count",
-  high_load: "this run does not take a load this high",
+  high_load: "too many requests in flight for the requested outputs",
   first_token: "this run does not take a first-token goal",
   outputs_not_offered: "this run does not offer those outputs for this model",
   extras_not_offered: "this run does not offer those extras for this model",
@@ -427,12 +438,17 @@ export const NOT_YET_REPOSITORY: Readonly<Record<string, string>> = {
 };
 
 /**
- * What a check changes for a not_yet reason, in its one Next line: another GPU type (a reason about the GPUs or the
- * load), a smaller size of the model (over_size: the model is too large for this run on these GPUs, which a smaller one
- * answers whatever the cause), or nothing: the run goes on from the console's page with the model filled in. A word this
- * CLI does not list reads as that page.
+ * A concurrency limit concerns the requested outputs, not the type or number of GPUs.
+ * Neither a Check nor a refused order states the current limit.
  */
-const NOT_YET_GPU: readonly string[] = ["gpus_unproven", "multi_gpu", "compare", "high_load"];
+export function outputAdvice(word: string | null, agent = false): string | null {
+  if (word !== "high_load" && word !== "outputs_not_offered") return null;
+  return agent
+    ? "Keep the settings. With permission, read rightnow catalog --json for the available output options and load limits. Ask before checking a change."
+    : "Your settings are unchanged. Run rightnow catalog to see the available output options and load limits.";
+}
+
+const NOT_YET_GPU: readonly string[] = ["gpus_unproven", "multi_gpu", "compare"];
 const NOT_YET_SIZE: readonly string[] = ["over_size"];
 export function notYetNext(word: string): "gpu" | "size" | "repository" | "page" {
   return NOT_YET_GPU.includes(word) ? "gpu" : NOT_YET_SIZE.includes(word) ? "size"
@@ -627,7 +643,12 @@ function costRows(c: RunCost | null): [string, string | null][] {
 }
 
 /** The run's one-job part as a person reads it: rows, then the fit table, one GPU type a line. */
-export function runOneJobLines(j: RunOneJob, canPull = false): { rows: [string, string | null][]; table: { head: string[]; rows: (string | number | null)[][] } | null } {
+export function runOneJobLines(j: RunOneJob, canPull = false, measured?: { at_load: number; gain_pct: number | null }): { rows: [string, string | null][]; table: { head: string[]; rows: (string | number | null)[][] } | null } {
+  // A listing can predate the comparison. Never borrow the requested load
+  // or attribute a run-level measurement to multiple GPU choices.
+  const gain = (pct: number | null) => pct === null ? ""
+    : j.kits.length === 1 && measured?.gain_pct === pct ? `, gain ${pct}% ${atLoad(measured.at_load)}`
+    : ", gain unconfirmed at this load";
   const rowsOut: [string, string | null][] = [
     ["target", j.target ? targetWords(j.target) : null],
     ["best fit", j.best_fit ? `${j.best_fit.gpu_count}x ${gpuName(j.best_fit.gpu_kind)}${j.best_fit.reason === "lowest_cost_meeting_target" ? " (the lowest cost that meets the target)" : j.best_fit.reason === "best_measured_no_target" ? " (the best measured)" : ""}` : null],
@@ -635,7 +656,7 @@ export function runOneJobLines(j: RunOneJob, canPull = false): { rows: [string, 
     ...costRows(j.cost),
     ...j.kits.map((k): [string, string | null] => [`kit ${gpuName(k.gpu_kind)}`, k.state === "not_offered"
       ? `not offered${k.not_offered_why && k.not_offered_why !== "unknown" ? `, ${NOT_OFFERED_WORDS[k.not_offered_why]}` : ""}`
-      : `${canPull && k.state === "locked" ? "ready to pull" : k.state.replace(/_/g, " ")}${k.gain_pct !== null ? `, gain ${k.gain_pct}%` : ""}`]),
+      : `${canPull && k.state === "locked" ? "ready to pull" : k.state.replace(/_/g, " ")}${gain(k.gain_pct)}`]),
   ];
   const table = j.fit_table.length
     ? {

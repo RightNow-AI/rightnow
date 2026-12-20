@@ -6,7 +6,7 @@ import { COMMANDS, exampleOf, find, type Command } from "../src/commands.ts";
 import { parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
-import { MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
+import { RESULT_SCHEMA, MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
 import { colourOn, marks, paintLines } from "../src/core/style.ts";
 import { downloadEvents, pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyKit } from "../src/kit/run.ts";
@@ -448,9 +448,16 @@ describe("check --gpu here reads only the GPUs", () => {
   test("no engine command runs for it: the engine has nothing to say about which GPU this is", async () => {
     const path = slowEngineFirst("check-here", 0);
     const { ran, ...extra } = path;
-    const r = await cli({ ...extra, RIGHTNOW_TOKEN: TOKEN }, "check", "Qwen/Qwen3-8B", "--gpu", "here", "--json");
-    // Whatever this machine's GPU (none, or one RightNow may not take), the engine's own command never ran.
-    expect(JSON.parse(r.out.trim()).command).toBe("check");
+    // No real hardware is needed. These stand-ins report no visible devices.
+    for (const name of ["nvidia-smi", "amd-smi", "rocm-smi"]) {
+      const probe = join(dir, "check-here", name);
+      if (process.platform === "win32") writeFileSync(probe + ".cmd", "@exit /b 1\r\n");
+      else writeFileSync(probe, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    }
+    const before = api.seen.length;
+    const r = await cli({ ...extra, RIGHTNOW_TOKEN: TOKEN }, "check", "Qwen/Qwen3-8B", "--gpu", "here", "--workspace-id", "ws_test01", "--json");
+    expect(api.seen.slice(before).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["GET", "/catalog"]]);
+    expect(JSON.parse(r.out.trim())).toMatchObject({ command: "check", error: { code: "no_gpu" } });
     expect(existsSync(ran)).toBe(false);
     // The stand-in does run when doctor reads the engine: its absence above is the GPU-only read, not a PATH miss.
     const d = await cli(extra, "doctor", "--json");
@@ -609,6 +616,8 @@ describe("results and errors carry what --json carries (item 21)", () => {
     expect(r.structuredContent).toEqual({
       ok: false,
       command: "kit verify",
+      schema: RESULT_SCHEMA,
+      exit: 8,
       error: { code: "gpu_busy", message: "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", hint: "Run it on free GPUs.", exit: 8, retry_safe: false, data: { free_gpus: [1], busy_gpus: [0], needs: 1 } },
       next,
     });
@@ -700,16 +709,16 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
       expect(text, name).not.toMatch(/\bexit\b/i);
       expect(text, name).not.toMatch(/[;–—]/);
     }
-    // The sign-in an order needs is the login tool's request argument, and the tool to read first is named as a tool.
-    expect(t.rightnow_catalog.description).toContain("Needs a sign-in made with rightnow_login and request true.");
+    // Reading available hardware never requires authority to submit an order.
+    expect(t.rightnow_catalog.description).toContain("An ordinary sign-in is enough.");
     expect(t.rightnow_withdraw.description).toContain("sends nothing and needs no sign-in");
     expect(t.rightnow_withdraw.description).not.toContain("rightnow_login");
-    expect(t.rightnow_optimize.description).toContain("A new submission needs a sign-in made with rightnow_login and request true.");
-    expect(t.rightnow_optimize.description).toContain("A generated Start wait only reads status and uses a plain sign-in in the original workspace.");
+    expect(t.rightnow_optimize.description).toContain("A direct order needs a sign-in made with rightnow_login and request true.");
+    expect(t.rightnow_optimize.description).toContain("Browser review and its status wait use an ordinary sign-in.");
     // A stop needs no sign-in: it sends nothing, and the run page is where a run is stopped.
     expect(t.rightnow_stop.description).not.toContain("Needs a sign-in");
     expect(t.rightnow_stop.description).toContain("This sends nothing and asks nothing");
-    expect(t.rightnow_catalog.description).toContain("Read it before rightnow_optimize.");
+    expect(t.rightnow_catalog.description).not.toMatch(/request true|rightnow_optimize/);
     // A wait for the end says how it ended in data.outcome, which the until argument names.
     expect(t.rightnow_run.description).toContain("data.outcome");
     expect(t.rightnow_run.description).toContain("rightnow_deploy");
@@ -853,7 +862,7 @@ describe("help an agent can read (item 37)", () => {
     expect(doc.command).toBe("help");
     expect(doc.data.commands.length).toBe(COMMANDS.length);
     const verify = doc.data.commands.find((c: any) => c.words.join(" ") === "kit verify");
-    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "detach", "allow-unread-gpus"]);
+    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "no-send", "detach", "allow-unread-gpus"]);
     expect(verify.example).toContain("rightnow kit verify");
   });
 

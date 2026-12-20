@@ -13,7 +13,7 @@ import { marks } from "../src/core/style.ts";
 import { deploy as deployOn, SENDS_WHAT, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { writeHome } from "../src/kit/home.ts";
-import { unreadHint } from "../src/kit/local.ts";
+import { gpuGuard, unreadHint } from "../src/kit/local.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { argvOf, toolList } from "../src/mcp.ts";
 
@@ -648,6 +648,26 @@ describe("rightnow deploy", () => {
     }
   });
 
+  test("deploy keeps the AMD selection hint when a waiver cannot fix the selection", async () => {
+    const dir = kitFolder("bad-selection");
+    const invalid = async () => {
+      gpuGuard({ gpu: { vendor: "amd", name: "Fixture", count: 2, memory_gb: 16, runtime: null, driver: "unknown" },
+        gpus: null }, 1, { ROCR_VISIBLE_DEVICES: "1,1" }, { argv: ["rightnow", "kit", "verify"], tool: "x", arguments: {} }, true);
+      throw new Error("invalid selection ran");
+    };
+    for (const warm of [false, true]) {
+      const s = steps({ verify: "none",
+        check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm }),
+        warm: invalid, verifyStart: invalid });
+      const e = await deploy({ id: RUN, dir, io }, s.steps).catch(x => x);
+      expect(e).toBeInstanceOf(CliError);
+      expect(errorBody("deploy", e)).toMatchObject({ error: { code: "gpu_selection_invalid", exit: 8, retry_safe: false } });
+      expect(e.hint).toContain("ROCR_VISIBLE_DEVICES");
+      expect(e.hint).not.toContain("allow-unread-gpus");
+      expect(e.next).toBeUndefined();
+    }
+  });
+
   test("gpu_unread from its warm or its verify names this same deploy line with --allow-unread-gpus, and with the person's yes deploy passes the flag to both", async () => {
     const dir = kitFolder("unread");
     const unread = (words: string[]) => new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine",
@@ -662,7 +682,7 @@ describe("rightnow deploy", () => {
       });
       const e = (await deploy({ id: RUN, dir, io }, s.steps).catch((x) => x)) as CliError;
       expect([e.code, e.exit, e.data]).toEqual(["gpu_unread", "machine", { needs: 1 }]);
-      expect(e.hint).toBe(`Nothing was started. Check nvidia-smi (rocm-smi on AMD). If no engine serves on these GPUs, start it anyway: ${same}`);
+      expect(e.hint).toBe(`Nothing was started. Check nvidia-smi, amd-smi or rocm-smi. If no engine serves on these GPUs, start it anyway: ${same}`);
       expect(e.hint).not.toContain("rightnow kit");
     }
     // With the person's yes (--allow-unread-gpus, allow_unread_gpus over MCP), warm and the verify it starts both get it.

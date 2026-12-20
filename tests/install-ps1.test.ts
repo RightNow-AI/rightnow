@@ -117,6 +117,8 @@ describe("the Ed25519 check, in PowerShell", () => {
 });
 
 describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)", () => {
+	const floor = /^\s*\$MIN_RELEASE = '([0-9.]+)'$/mu.exec(shipped)?.[1];
+	if (!floor) throw new Error("Missing installer minimum");
 	const keys = generateKeyPairSync("ed25519");
 	const spki = keys.publicKey.export({ format: "der", type: "spki" });
 	const fingerprint = createHash("sha256").update(spki.subarray(12)).digest("hex");
@@ -124,17 +126,21 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	let pinned = "";
 	const notices = Buffer.from("third party notices fixture\n");
 
+	const buildExe = (dir: string, line: string) => {
+		const exe = path.join(dir, "fake.exe");
+		const source = `public static class P { public static void Main() { System.Console.WriteLine(${JSON.stringify(line)}); } }`;
+		const built = run(powershell!, [
+			"-Command",
+			`Add-Type -TypeDefinition '${source}' -OutputAssembly '${exe}' -OutputType ConsoleApplication`,
+		]);
+		expect(built.status).toBe(0);
+		return exe;
+	};
+
 	beforeAll(() => {
 		if (powershell === null) return;
 		const dir = scratch();
-		fakeExe = path.join(dir, "fake.exe");
-		const source =
-			'public static class P { public static int Main(string[] a) { System.Console.WriteLine("rightnow 0.1.0 fixture"); return 0; } }';
-		const built = run(powershell, [
-			"-Command",
-			`Add-Type -TypeDefinition '${source}' -OutputAssembly '${fakeExe}' -OutputType ConsoleApplication`,
-		]);
-		expect(built.status).toBe(0);
+		fakeExe = buildExe(dir, `rightnow ${floor}`);
 		pinned = path.join(dir, "install.ps1");
 		const swapped = shipped
 			.replace(/\$RELEASE_KEY_SPKI = '[^']+'/u, `$RELEASE_KEY_SPKI = '${spki.toString("base64")}'`)
@@ -143,11 +149,11 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		writeFileSync(pinned, swapped);
 	});
 
-	const mirror = (opts: { sign?: "good" | "other" | "none"; tamperSums?: boolean; tamperExe?: boolean } = {}) => {
+	const mirror = (opts: { sign?: "good" | "other" | "none"; tamperSums?: boolean; tamperExe?: boolean; line?: string } = {}) => {
 		const root = scratch();
 		const dir = path.join(root, "mirror");
 		mkdirSync(dir);
-		const exe = readFileSync(fakeExe);
+		const exe = readFileSync(opts.line === undefined ? fakeExe : buildExe(root, opts.line));
 		const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 		const sums = Buffer.from(
 			`${sha(exe)}  rightnow-windows-x64.exe\n${sha(notices)}  THIRD-PARTY-NOTICES.txt\n`,
@@ -162,8 +168,10 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		return { url: `file:///${dir.replaceAll("\\", "/")}`, install: path.join(root, "bin") };
 	};
 
-	const install = (m: { url: string; install: string }) =>
-		run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install]);
+	const install = (m: { url: string; install: string }, env: Record<string, string> = {}, args: string[] = []) =>
+		run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install, ...args], {
+			RIGHTNOW_VERSION: "", RIGHTNOW_ALLOW_UNSIGNED: "", RIGHTNOW_ALLOW_OLD: "", ...env,
+		});
 
 	itWin("installs a signed mirror: signature, checksums, notices, then the binary under its name", () => {
 		const m = mirror();
@@ -223,11 +231,142 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(existsSync(path.join(m.install, "rightnow.exe"))).toBe(false);
 	});
 
-	itWin("a file mirror with no signature installs, and says on its own line that nothing was authenticated", () => {
+	itWin("refuses a file mirror without a signature before staging any files", () => {
 		const m = mirror({ sign: "none" });
 		const out = install(m);
-		expect(out.status).toBe(0);
-		expect(out.stdout).toContain("SIGNATURE NOT CHECKED: SHA256SUMS.sig is not there on this file mirror.");
+		expect(out.status).toBe(1);
+		expect(out.stdout).toContain("serves no SHA256SUMS.sig");
+		expect(existsSync(m.install)).toBe(false);
+	});
+
+	itWin("refuses the unsigned option for both signed and unsigned mirrors", () => {
+		for (const sign of ["good", "none"] as const) {
+			const m = mirror({ sign });
+			const out = install(m, { RIGHTNOW_ALLOW_UNSIGNED: "1" });
+			expect(out.status).toBe(1);
+			expect(out.stdout).toContain("a mirror requires a signed SHA256SUMS");
+			expect(existsSync(m.install)).toBe(false);
+		}
+	});
+
+	// Keep source selection, version checks and the signed files real. Only the
+	// transport is local, including when the default source is selected.
+	const fromHttps = (m: { url: string; install: string }, env: Record<string, string>) => {
+		const fixture = path.join(path.dirname(m.install), "install.ps1");
+		const local = readFileSync(pinned, "utf8")
+			.replace("$mirror = Get-MirrorFolder $Url", "$mirror = Get-MirrorFolder ($env:RN_TEST_FILES + '/' + ([uri]$Url).Segments[-1])")
+			.replace("$client = Get-HttpClient", "throw 'Unexpected network access'");
+		if (!local.includes("$env:RN_TEST_FILES") || !local.includes("Unexpected network access")) throw new Error("Missing local transport");
+		writeFileSync(fixture, local);
+		return run(powershell!, ["-File", fixture, "-InstallDir", m.install], {
+			RN_TEST_FILES: m.url, RIGHTNOW_INSTALL_BASE_URL: "", RIGHTNOW_VERSION: floor, RIGHTNOW_ALLOW_UNSIGNED: "", ...env,
+		});
+	};
+
+	itWin("HTTPS mirrors use the same signature and exact version rules as file mirrors", () => {
+		const env = { RIGHTNOW_INSTALL_BASE_URL: "https://mirror.invalid/release" };
+		const m = mirror();
+		const unsigned = fromHttps(m, { ...env, RIGHTNOW_ALLOW_UNSIGNED: "1" });
+		expect(unsigned.status).toBe(1);
+		expect(unsigned.stdout).toContain("a mirror requires a signed SHA256SUMS");
+		expect(existsSync(m.install)).toBe(false);
+		const missing = fromHttps(mirror({ sign: "none" }), env);
+		expect(missing.status).toBe(1);
+		expect(missing.stdout).toContain("serves no SHA256SUMS.sig");
+		const mismatch = fromHttps(m, { ...env, RIGHTNOW_VERSION: "987.6.5" });
+		expect(mismatch.status).toBe(1);
+		expect(mismatch.stdout).toContain(`rightnow ${floor}, not rightnow 987.6.5`);
+		expect(readdirSync(m.install)).toEqual([]);
+		expect(fromHttps(m, env).status).toBe(0);
+	});
+
+	itWin("only the official source allows a missing signature by explicit opt-in, never a bad one", () => {
+		const missing = mirror({ sign: "none" });
+		expect(fromHttps(missing, {}).status).toBe(1);
+		const env = { RIGHTNOW_ALLOW_UNSIGNED: "1" };
+		const explicit = fromHttps(missing, env);
+		expect(explicit.status).toBe(0);
+		expect(explicit.stdout).toContain("SIGNATURE NOT CHECKED");
+		const bad = fromHttps(mirror({ tamperSums: true }), env);
+		expect(bad.status).toBe(1);
+		expect(bad.stdout).toContain("SIGNATURE VERIFICATION FAILED");
+	});
+
+	itWin("a mirror must serve the exact version named by the flag or environment", () => {
+		const m = mirror();
+		const mismatch = install(m, { RIGHTNOW_VERSION: "987.6.5" });
+		expect(mismatch.status).toBe(1);
+		expect(mismatch.stdout).toContain(`rightnow ${floor}, not rightnow 987.6.5`);
+		expect(readdirSync(m.install)).toEqual([]);
+		const exact = install(m, { RIGHTNOW_VERSION: "987.6.5" }, ["-Version", `v${floor}`]);
+		expect(exact.status).toBe(0);
+		expect(exact.stdout).toContain(`Installed rightnow ${floor} to`);
+	});
+
+	itWin("a mirror refuses malformed version lines and pins even when an older release was allowed", () => {
+		const m = mirror();
+		for (const version of ["0.01.2", "1234567.2.3", `${floor} extra`]) {
+			const bad = install(m, { RIGHTNOW_VERSION: version, RIGHTNOW_ALLOW_OLD: "1" });
+			expect(bad.status).toBe(1);
+			expect(bad.stdout).toContain("is not a release version");
+			expect(existsSync(m.install)).toBe(false);
+		}
+		for (const line of [`RightNow ${floor}`, `rightnow ${floor} extra`, `rightnow ${floor}\nrightnow ${floor}`, "rightnow 999.01.0", "rightnow 1234567.2.3"]) {
+			const invalid = mirror({ line });
+			const bad = install(invalid, { RIGHTNOW_ALLOW_OLD: "1" });
+			expect(bad.status).toBe(1);
+			expect(bad.stdout).toContain("did not report a valid rightnow version");
+			expect(readdirSync(invalid.install)).toEqual([]);
+		}
+	});
+
+	itWin("a signed mirror below the minimum needs both an exact pin and the older release option", () => {
+		const m = mirror({ line: "rightnow 0.1.0" });
+		const prerelease = mirror({ line: `rightnow ${floor}-rc.1` });
+		const oldPin = install(m, { RIGHTNOW_VERSION: "0.1.0" });
+		expect(oldPin.status).toBe(1);
+		expect(oldPin.stdout).toContain(`older than ${floor}`);
+		expect(existsSync(m.install)).toBe(false);
+		for (const refused of [
+			install(m, { RIGHTNOW_ALLOW_OLD: "1" }),
+			install(prerelease),
+		]) {
+			expect(refused.status).toBe(1);
+			expect(refused.stdout).toContain(`older than ${floor}`);
+		}
+		expect(readdirSync(prerelease.install)).toEqual([]);
+		const wrong = install(m, { RIGHTNOW_ALLOW_OLD: "1", RIGHTNOW_VERSION: "0.1.1" });
+		expect(wrong.status).toBe(1);
+		expect(wrong.stdout).toContain("rightnow 0.1.0, not rightnow 0.1.1");
+		expect(readdirSync(m.install)).toEqual([]);
+		const pinnedOld = install(m, { RIGHTNOW_ALLOW_OLD: "1", RIGHTNOW_VERSION: "0.1.0" });
+		expect(pinnedOld.status).toBe(0);
+		expect(pinnedOld.stdout).toContain("Installed rightnow 0.1.0 to");
+	});
+
+	itWin("a mirror leaves a different binary and its notices untouched until the version is pinned", () => {
+		const m = mirror();
+		mkdirSync(m.install);
+		const dest = path.join(m.install, "rightnow.exe");
+		const notes = path.join(m.install, "THIRD-PARTY-NOTICES.txt");
+		const marker = path.join(m.install, "old-ran");
+		const source = 'public static class P { public static void Main() { System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("RN_TEST_MARKER"), "ran"); } }';
+		const built = run(powershell!, ["-Command", `Add-Type -TypeDefinition '${source}' -OutputAssembly '${dest}' -OutputType ConsoleApplication`]);
+		expect(built.status).toBe(0);
+		const previous = readFileSync(dest);
+		writeFileSync(notes, "previous notices");
+		const env = { RN_TEST_MARKER: marker };
+		const unpinned = install(m, env);
+		expect(unpinned.status).toBe(1);
+		expect(unpinned.stdout).toContain(`-Version ${floor}`);
+		expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		expect(readFileSync(dest).equals(previous)).toBe(true);
+		expect(readFileSync(notes, "utf8")).toBe("previous notices");
+		const exact = install(m, env, ["-Version", floor]);
+		expect(exact.status).toBe(0);
+		expect(readFileSync(dest).equals(readFileSync(fakeExe))).toBe(true);
+		expect(readFileSync(notes).equals(notices)).toBe(true);
+		expect(existsSync(marker)).toBe(false);
 	});
 
 	// An older, unrelated program is also named rightnow (the Python package rightnow-cli 1.x). Its installer wrote
@@ -319,7 +458,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		// The doctor line runs as printed, in PowerShell, and the binary answers.
 		const ran = run(powershell!, ["-Command", lines[at(`& '${exe}' doctor`)]!]);
 		expect(ran.status).toBe(0);
-		expect(ran.stdout).toContain("rightnow 0.1.0 fixture");
+		expect(ran.stdout).toContain(`rightnow ${floor}`);
 	});
 
 	itWin("it ends with the MCP entry for a coding agent, naming the installed binary by its full path, as JSON that parses", () => {
@@ -355,7 +494,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(out.stdout).toContain(`${m.install} is not on your user PATH: the entry names the full path, so it works anyway.`);
 		// The command the entry names runs.
 		const ran = spawnSync(parsed.mcpServers.rightnow.command, ["--version"], { encoding: "utf8", timeout: 60_000 });
-		expect(ran.stdout).toContain("rightnow 0.1.0 fixture");
+		expect(ran.stdout).toContain(`rightnow ${floor}`);
 	});
 
 	itWin("run through Invoke-Expression it leaves nothing in the window, and a failure ends the command non-zero", () => {
@@ -372,7 +511,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(out.status).toBe(0);
 		expect(out.stdout).toMatch(/left=\r?\n/u);
 		// `powershell -Command` ends with the install, so its PATH dies with it: no claim about this window.
-		expect(out.stdout).toContain("Installed rightnow 0.1.0 fixture");
+		expect(out.stdout).toContain(`Installed rightnow ${floor}`);
 		expect(out.stdout).not.toContain("works in this window");
 		const bad = mirror({ tamperSums: true });
 		const failed = run(powershell!, [
@@ -395,7 +534,6 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const bin = path.join(root, "bin");
 		const out = run(powershell!, ["-File", floored, "-InstallDir", bin], { RIGHTNOW_VERSION: "", RIGHTNOW_INSTALL_BASE_URL: "" });
 		expect(out.status).toBe(1);
-		const floor = /^\s*\$MIN_RELEASE = '([0-9.]+)'$/mu.exec(shipped)?.[1];
 		expect(out.stdout).toContain(`the newest release is named as 0.1.1, older than ${floor}, the oldest this installer takes.`);
 		expect(existsSync(bin)).toBe(false);
 		const pinnedOld = run(powershell!, ["-File", floored, "-InstallDir", bin, "-Version", "0.1.1"], { RIGHTNOW_INSTALL_BASE_URL: "" });
@@ -415,7 +553,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const dir = scratch();
 		const bunExe = path.join(dir, "bunlike.exe");
 		const source =
-			'public static class P { public static int Main(string[] a) { string be = System.Environment.GetEnvironmentVariable("BUN_BE_BUN"); if (be != null && be != "" && be != "0") { System.Console.WriteLine("1.4.2"); return 0; } if (!string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("BUN_OPTIONS"))) { System.Console.Error.WriteLine("error: preload not found"); return 1; } System.Console.WriteLine("rightnow 0.1.0 fixture"); return 0; } }';
+			`public static class P { public static int Main(string[] a) { string be = System.Environment.GetEnvironmentVariable("BUN_BE_BUN"); if (be != null && be != "" && be != "0") { System.Console.WriteLine("1.4.2"); return 0; } if (!string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("BUN_OPTIONS"))) { System.Console.Error.WriteLine("error: preload not found"); return 1; } System.Console.WriteLine("rightnow ${floor}"); return 0; } }`;
 		const built = run(powershell!, ["-Command", `Add-Type -TypeDefinition '${source}' -OutputAssembly '${bunExe}' -OutputType ConsoleApplication`]);
 		expect(built.status, built.stdout + built.stderr).toBe(0);
 		const m = mirror();
@@ -429,7 +567,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const out = run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { BUN_OPTIONS: "--preload ./absent-preload.ts", BUN_BE_BUN: "1" });
 		const text = out.stdout.replace(/\r\n/gu, "\n");
 		expect(out.status, text + out.stderr).toBe(0);
-		expect(text).toContain("Installed rightnow 0.1.0 fixture to ");
+		expect(text).toContain(`Installed rightnow ${floor} to `);
 		expect(text).toContain("BUN_OPTIONS and BUN_BE_BUN are set in this window. rightnow is built with Bun, which reads them\nbefore rightnow starts, so the lines below may not run here. Unset them first:\n\n  Remove-Item Env:BUN_OPTIONS, Env:BUN_BE_BUN\n");
 		expect(text.indexOf("Remove-Item Env:BUN_OPTIONS")).toBeLessThan(text.indexOf("Next, check this machine"));
 		expect(text).not.toContain("absent-preload");
@@ -447,14 +585,14 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		});
 		const dupText = dup.stdout.toString() + dup.stderr.toString();
 		expect(dup.exitCode, dupText).toBe(0);
-		expect(dupText).toContain("Installed rightnow 0.1.0 fixture");
+		expect(dupText).toContain(`Installed rightnow ${floor}`);
 		// The window still holds both after the check, so the report still names them.
 		expect(dupText).toContain("Remove-Item Env:BUN_OPTIONS, Env:BUN_BE_BUN");
 	});
 
 	// setup agent puts the skill where Claude Code reads it (CLAUDE_CONFIG_DIR when it is a full path, else
 	// %USERPROFILE%\.claude). The installer names it after doctor and login while no skill is there, or one an older
-	// rightnow wrote; a skill of this version, or a file of the person's own, needs no line. The fake is rightnow 0.1.0.
+	// rightnow wrote; a skill of this version, or a file of the person's own, needs no line.
 	itWin("the line for Claude Code follows doctor and login while no skill, or an older one, is in Claude Code's folder", () => {
 		const stamped = (version: string): string => `---\nname: rightnow\n---\n<!-- written by rightnow setup agent ${version} sha256:${"0".repeat(64)} -->\n\n# RightNow\n`;
 		const withSkill = (skill: string | null, moved = false) => {
@@ -480,8 +618,8 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(fresh.text.indexOf('{"mcpServers"')).toBeGreaterThan(fresh.text.indexOf(line));
 		const older = withSkill(stamped("0.0.9").replace(/\n/gu, "\r\n"), true);
 		expect(older.text).toContain("checks your sign-in with RightNow");
-		expect(older.text).toContain(`The RightNow skill for Claude Code is from rightnow 0.0.9. To bring it to 0.1.0, in PowerShell:\n\n  & '${older.exe}' setup agent\n`);
-		for (const skill of [stamped("0.1.0"), "---\nname: rightnow\n---\nmine\n"]) expect(withSkill(skill).text).not.toMatch(/setup agent|can write the skill/u);
+		expect(older.text).toContain(`The RightNow skill for Claude Code is from rightnow 0.0.9. To bring it to ${floor}, in PowerShell:\n\n  & '${older.exe}' setup agent\n`);
+		for (const skill of [stamped(floor), "---\nname: rightnow\n---\nmine\n"]) expect(withSkill(skill).text).not.toMatch(/setup agent|can write the skill/u);
 	});
 
 	itWin("in Constrained Language Mode it says why, installs nothing and leaves nothing in the window", () => {

@@ -103,12 +103,15 @@ export function kitFolderUnsafe(): CliError {
   );
 }
 
+const PRIVATE_KIT_HOME = "Use a persistent private folder such as ~/rightnow/RUN_ID. The account that serves the kit should own it and be its only writer. " +
+  "With approval, repeat the original kit pull and change only --dir. Keep the same run ID and any --workspace, --workspace-id, --gpu and --no-send options.";
+
 export function kitAboveUnsafe(): CliError {
   return new CliError(
     "kit_folder_unsafe",
     "A folder that holds the kit folder belongs to another user, or other users can change it, so nothing was run.",
     "refused",
-    "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send` into a folder only you can write to (a sticky one like /tmp is fine).",
+    PRIVATE_KIT_HOME,
   );
 }
 
@@ -118,7 +121,7 @@ export function pullFolderUnsafe(): CliError {
     "kit_folder_unsafe",
     "The folder to pull the kit into, or a folder above it, belongs to another user, or other users can change it, so nothing was downloaded.",
     "refused",
-    "Run the same kit pull with --dir set to a folder only you can write to (a sticky one like /tmp is fine).",
+    PRIVATE_KIT_HOME,
   );
 }
 

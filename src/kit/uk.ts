@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { activeProfile } from "../profiles/context.ts";
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -32,6 +33,8 @@ type Env = Record<string, string | undefined>;
 
 /** This user's own cache folder: XDG_CACHE_HOME when it is an absolute path, else ~/.cache; on Windows, LOCALAPPDATA. */
 export function cacheRoot(env: Env = process.env): string {
+  const profile = activeProfile();
+  if (profile) return profile.cacheDir;
   if (process.platform === "win32") return resolve(env.LOCALAPPDATA || join(homedir(), "AppData", "Local"));
   const xdg = env.XDG_CACHE_HOME;
   return resolve(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"));
@@ -99,23 +102,55 @@ function cacheAboveSafe(env: Env, owner: Owner): boolean {
  * nothing runs (kit_work_unsafe).
  */
 export function ensureVerifyWork(ref: VerifyRef, env: Env = process.env, owner: Owner = SELF, separate = false): string {
-  const chain = workChain(ref, env, separate);
-  const work = chain.at(-1)!;
+  return ensureChain(workChain(ref, env, separate), env, owner, workUnsafe);
+}
+
+/** Make each folder of `chain` with mode 0700, or use one only when it is a real folder of this user's alone. */
+function ensureChain(chain: readonly string[], env: Env, owner: Owner, unsafe: (at: string) => CliError): string {
+  const at = chain.at(-1)!;
   try {
     mkdirSync(cacheRoot(env), { recursive: true, mode: 0o700 });
   } catch {
-    throw workUnsafe(work);
+    throw unsafe(at);
   }
-  if (!cacheAboveSafe(env, owner)) throw workUnsafe(work);
+  if (!cacheAboveSafe(env, owner)) throw unsafe(at);
   for (const p of chain) {
     try {
       mkdirSync(p, { mode: 0o700 });
     } catch (e) {
-      if ((e as { code?: string }).code !== "EEXIST") throw workUnsafe(work);
+      if ((e as { code?: string }).code !== "EEXIST") throw unsafe(at);
     }
-    if (!privateFolder(p, owner)) throw workUnsafe(work);
+    if (!privateFolder(p, owner)) throw unsafe(at);
   }
-  return work;
+  return at;
+}
+
+/**
+ * A private kit's caches, in this user's cache folder under `rightnow/serve/<kit id>/`: the engine's for serve and its
+ * warm step (KIT_CACHE, `serve-cache`), the engine's for rollback (`stock-cache`), and the GPU driver's of a kit with a
+ * warm step (KIT_NVCACHE and CUDA_CACHE_PATH, `nvcache`, one folder for the warm step and both engines, as the kit's
+ * README says). Without them the kit's own serve.sh writes each beside the kit folder (kit-<id>-cache, kit-<id>-nvcache),
+ * where a kit home reads it as another copy of the kit. Made as the verify work folder is, private to this user, by
+ * ensureServeCache before the engine starts. The kit id is the signed manifest's.
+ */
+export const SERVE_CACHES = { serve: "serve-cache", rollback: "stock-cache", nvcache: "nvcache" } as const;
+export type ServeCache = keyof typeof SERVE_CACHES;
+
+function serveChain(kitId: string, step: ServeCache, env: Env): string[] {
+  const rightnow = join(cacheRoot(env), "rightnow");
+  const serve = join(rightnow, "serve");
+  const kit = join(serve, kitId);
+  return [rightnow, serve, kit, join(kit, SERVE_CACHES[step])];
+}
+
+export const serveCache = (kitId: string, step: ServeCache, env: Env = process.env): string => serveChain(kitId, step, env).at(-1)!;
+
+const cacheUnsafe = (at: string): CliError => new CliError("kit_work_unsafe", "The kit's engine cache folder could not be made private to you, so nothing was run.", "refused",
+  `It is ${at}. If it is there, remove it; on a shared machine, set XDG_CACHE_HOME to a folder only you can write to. Then run this again.`);
+
+/** Make a private kit's engine cache before its engine starts, and refuse any other (kit_work_unsafe), as ensureVerifyWork. */
+export function ensureServeCache(kitId: string, step: ServeCache, env: Env = process.env, owner: Owner = SELF): string {
+  return ensureChain(serveChain(kitId, step, env), env, owner, cacheUnsafe);
 }
 
 /** The same checks on a work folder already made, for reading its result (nothing is made). */
@@ -170,7 +205,21 @@ export interface UkKit {
   priced: number[] | null;
   /** sha256 of manifest.json, as signed: the verify program reports it, so a result from another kit is refused. */
   sha256: string;
+  /**
+   * A private kit's selection: the kit names no repository and no revision, only an alias (the first 8 characters of
+   * its run id, the name the engine serves it as) and the sha256 of the files the order selected. Present only on a
+   * kit whose fit.model says so (privateOf): a public kit never carries the key. Read on this machine, never sent.
+   */
+  private_model?: { alias: string; files_sha256: string };
 }
+
+/**
+ * A private kit's selection as data shows it (kit check's data.private_model, kit status and its history's model): the
+ * alias and the first 12 hex digits of files_sha256, never the whole digest, which no flow needs and which would read as
+ * a fingerprint of the person's files.
+ */
+export const shownSelection = (p: NonNullable<UkKit["private_model"]>): { alias: string; files_sha256_prefix: string } =>
+  ({ alias: p.alias, files_sha256_prefix: p.files_sha256.slice(0, 12) });
 
 export const PROGRAM_FILES = { serve: "serve.sh", rollback: "serve-stock.sh", verify: "verify/verify.py", warm: "nvcache-warm.py" } as const;
 
@@ -188,6 +237,33 @@ function modelOf(v: unknown): UkKit["model"] {
   return { repo: v.repo, revision: typeof v.revision === "string" && REVISION.test(v.revision) ? v.revision : null };
 }
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+
+/** The kit's own check of a private model folder: one of its signed files on every private kit. */
+export const PRIVATE_FOLDER = "verify/private_folder.py";
+/** A public kit's list of its pinned revision's files (kit/weights.ts). Never one of a private kit's signed files. */
+export const MODEL_LIST = "verify/weights.json";
+const PRIVATE_KEYS = ["alias", "files_sha256"] as const;
+const RUN_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const DIGEST = /^[0-9a-f]{64}$/;
+
+/**
+ * A private kit's selection, as the engine's own verify reads it: fit.model holds exactly an alias and files_sha256, the
+ * inner run is the signed run id in lowercase UUID form, the alias is that run's first 8 characters, and the digest is
+ * 64 lowercase hex and not all zeros. The signed list must hold the kit's own folder check. undefined on a kit whose
+ * fit.model names neither key: the public path is read as before. Any other shape is refused, naming the field and
+ * never a value.
+ */
+function privateOf(model: unknown, run: unknown, runId: string, byPath: ReadonlyMap<string, KitFile>): UkKit["private_model"] {
+  if (!isObj(model) || !(Object.hasOwn(model, "alias") || Object.hasOwn(model, "files_sha256"))) return undefined;
+  const keys = Object.keys(model);
+  if (keys.length !== PRIVATE_KEYS.length || !PRIVATE_KEYS.every((k) => keys.includes(k))) throw bad("fit.model");
+  if (typeof run !== "string" || run !== runId || !RUN_UUID.test(run)) throw bad("fit.model");
+  const { alias, files_sha256: digest } = model;
+  if (typeof alias !== "string" || alias !== run.slice(0, 8)) throw bad("fit.model");
+  if (typeof digest !== "string" || !DIGEST.test(digest) || digest === "0".repeat(64)) throw bad("fit.model");
+  if (!byPath.has(PRIVATE_FOLDER)) throw bad("fit.model");
+  return { alias, files_sha256: digest };
+}
 
 /**
  * The loads' unit: figures.metric_id when the kit names one, else figures.metric when it is a unit's id (a kit made
@@ -238,7 +314,7 @@ function opsOf(v: unknown): KitOp[] | null {
 }
 
 /** Read the kit's manifest.json; `files` is the signed list, already checked against the folder. */
-export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKit {
+export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "files"> & { order?: Pick<Manifest["order"], "gpu_vendor"> }): UkKit {
   try {
     return readUk(dir, manifest);
   } catch (e) {
@@ -247,7 +323,7 @@ export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "file
   }
 }
 
-function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKit {
+function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files"> & { order?: Pick<Manifest["order"], "gpu_vendor"> }): UkKit {
   const byPath = new Map<string, KitFile>(manifest.files.map((f) => [f.path, f]));
   const own = byPath.get(UK_MANIFEST);
   if (!own) throw bad("the kit has no manifest.json");
@@ -261,7 +337,14 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   if (m.run !== null && m.run !== undefined && m.run !== manifest.run_id) throw bad("run");
   if (typeof m.optimized !== "boolean") throw bad("optimized");
   const fit = m.fit;
-  if (!isObj(fit) || typeof fit.gpu !== "string" || !/^sm_[0-9]{2,3}[a-z]?$/.test(fit.gpu) || typeof fit.engine !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/.test(fit.engine)) throw bad("fit");
+  // fit.gpu is the GPU target as its maker's compiler names it (sm_100a, gfx950, or a chip no list here knows): lowercase
+  // letters, digits and underscores. run.ts compares it by type only where both sides read NVIDIA's sm digits, else by name.
+  if (!isObj(fit) || typeof fit.gpu !== "string" || !/^[a-z][a-z0-9_]{1,31}$/.test(fit.gpu) || typeof fit.engine !== "string" || !/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/.test(fit.engine)) throw bad("fit");
+  // NVIDIA's own form stays exact (sm_ and 2 or 3 digits, one letter at most), and only on an NVIDIA order: a target and a
+  // signed vendor that disagree refuse the kit. Both callers pass the whole signed manifest.
+  if (fit.gpu.startsWith("sm_") && (!/^sm_[0-9]{2,3}[a-z]?$/.test(fit.gpu) || (manifest.order !== undefined && manifest.order.gpu_vendor !== "nvidia"))) {
+    throw bad("fit");
+  }
   // The inner file has no engine_image or engine_wheels. Ignore either in an older kit.
   // Only the outer signed list and the checked answer can supply installation advice.
   // The measured GPU's memory, when the packer names it: a whole or half GB from 1 to 4096. Absent or null: not said.
@@ -294,11 +377,25 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files">): UkKi
   for (const path of [PROGRAM_FILES.serve, PROGRAM_FILES.rollback, PROGRAM_FILES.verify, ...(warm ? [PROGRAM_FILES.warm] : [])]) {
     if (!byPath.has(path)) throw bad(`the kit has no ${path}`);
   }
+  const priv = privateOf(fit.model, m.run, manifest.run_id, byPath);
+  // A kit that signs the private folder check is a private kit, whatever its fit.model says: one that names no private
+  // selection is refused (the kit's own verify refuses it too), never read as a public kit. Any case of the name counts.
+  if (!priv && [...byPath.keys()].some((p) => p.toLowerCase() === PRIVATE_FOLDER)) throw bad("fit.model");
+  // A private kit never carries the public weights list, under any case of its name: its names are the buyer's own files,
+  // and the CLI would show them (model_files) as a public kit's.
+  if (priv && [...byPath.keys()].some((p) => p.toLowerCase() === MODEL_LIST)) throw bad("verify");
+  // A private kit's figures as its verify takes them: a stock kit is exact, and an envelope, and only an envelope, holds
+  // its closeness as an object.
+  const near = Object.hasOwn(figures, "closeness");
+  if (priv && ((!m.optimized && figures.grade !== "exact") || ((near || figures.grade === "envelope") && !(figures.grade === "envelope" && isObj(figures.closeness))))) {
+    throw bad("figures");
+  }
   return {
-    optimized: m.optimized, model: modelOf(fit.model), metric: unit,
+    optimized: m.optimized, model: priv ? null : modelOf(fit.model), metric: unit,
     fit: { gpu: fit.gpu, engine: fit.engine, gpu_memory_gb: typeof memory === "number" ? memory : null },
     ops: opsOf(m.ops), serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade,
     ...(Object.hasOwn(figures, "closeness") ? { needsNewReader: true as const } : {}),
     loads, priced, verifyOut, sha256: own.sha256,
+    ...(priv ? { private_model: priv } : {}),
   };
 }

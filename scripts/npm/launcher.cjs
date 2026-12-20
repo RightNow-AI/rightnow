@@ -118,13 +118,51 @@ function platformPaths(target) {
   return { manifest, bin: join(dirname(manifest), "bin", target.startsWith("windows") ? "rightnow.exe" : "rightnow") };
 }
 
+// Both package names share this launcher. A dependency path cannot identify the person's package or install scope.
+const repair = "Use the same package manager to reinstall the original package or alias in the same location.";
+const failures = {
+  unsupported_platform: ["RightNow has no build for this platform.", "Use Linux or macOS on x64 or arm64, or Windows on x64."],
+  platform_package_missing: ["The RightNow platform package is missing.", repair + " Include optional dependencies."],
+  version_check_failed: ["The launcher could not confirm that both packages have the same version.", repair],
+  not_executable: ["The RightNow program is not executable.", "Check execute permissions with the user who installed it."],
+  release_key_missing: ["The RightNow release key is unavailable.", repair],
+  verification_failed: ["The launcher could not verify the signed RightNow release.", repair],
+  start_failed: ["The launcher could not start RightNow.", "Check that the installed program can run on this machine."],
+};
+
+// This file ships by itself. Match main.ts, core/args.ts and core/agent.ts
+// without loading the unavailable CLI or interpreting arguments after --.
+function fail(reason, human) {
+  const argv = (process.argv || []).slice(2);
+  const end = argv.indexOf("--");
+  const head = end < 0 ? argv : argv.slice(0, end);
+  const asked = name => head.some(a => a === "--" + name ||
+    (a.startsWith("--" + name + "=") && !["false", "0"].includes(a.slice(name.length + 3))));
+  const agent = process.env.AI_AGENT;
+  const inAgent = process.env.CLAUDECODE === "1" || (typeof agent === "string" && agent.length > 0 && agent.length <= 200);
+  const bareVersion = argv.length === 1 && argv[0] === "--version";
+  if (!asked("json") && (!inAgent || asked("human") || bareVersion)) {
+    process.stderr.write(human);
+    return process.exit(1);
+  }
+  const [message, hint] = failures[reason];
+  // MCP reserves stdout for protocol messages. Config and help are ordinary CLI reads.
+  const server = head.find(a => !a.startsWith("-")) === "mcp" && !asked("config") && !asked("help") && !head.includes("-h");
+  const stream = server ? process.stderr : process.stdout;
+  const result = {
+    ok: false, command: "launcher", schema: "rightnow-cli-result.v1", exit: 1,
+    error: { code: "launcher_failed", message, hint, exit: 1, retry_safe: false, data: { reason } },
+  };
+  // Allow a pipe to drain before Node exits. A closed reader still gets exit 1.
+  process.exitCode = 1;
+  stream.once?.("error", () => process.exit(1));
+  stream.write(JSON.stringify(result) + "\n");
+}
+
 function run() {
-  // Both package names share this launcher. A dependency path cannot identify the person's package or install scope.
-  const repair = "Use the same package manager to reinstall the original package or alias in the same location.";
   const target = platformFor(process.platform, process.arch, process.platform === "linux" && isMusl());
   if (!target) {
-    process.stderr.write(`rightnow: no build for ${process.platform} ${process.arch}. Builds: Linux x64 and arm64 (glibc or musl), macOS x64 and arm64, Windows x64.\n`);
-    return process.exit(1);
+    return fail("unsupported_platform", `rightnow: no build for ${process.platform} ${process.arch}. Builds: Linux x64 and arm64 (glibc or musl), macOS x64 and arm64, Windows x64.\n`);
   }
   let bin;
   let manifest;
@@ -133,13 +171,16 @@ function run() {
     ({ bin, manifest } = platformPaths(target));
     mode = statSync(bin).mode;
   } catch (_) {
-    process.stderr.write(`rightnow: the package @rightnowai/cli-${target} is missing. ${repair} Include optional dependencies by removing --no-optional or --omit=optional.\n`);
-    return process.exit(1);
+    return fail("platform_package_missing", `rightnow: the package @rightnowai/cli-${target} is missing. ${repair} Include optional dependencies by removing --no-optional or --omit=optional.\n`);
   }
-  const versionWhy = versionReason(join(__dirname, "..", "package.json"), manifest);
+  let versionWhy;
+  try {
+    versionWhy = versionReason(join(__dirname, "..", "package.json"), manifest);
+  } catch (_) {
+    versionWhy = "the package version cannot be read";
+  }
   if (versionWhy) {
-    process.stderr.write(`rightnow: not started: @rightnowai/cli-${target} is not this release's own (${versionWhy}). ${repair}\n`);
-    return process.exit(1);
+    return fail("version_check_failed", `rightnow: not started: @rightnowai/cli-${target} is not this release's own (${versionWhy}). ${repair}\n`);
   }
   // A package packed on a file system with no executable bit arrives as 0644. A failed chmod is its own message: the
   // package is there, and reinstalling as the same user would not help.
@@ -147,29 +188,30 @@ function run() {
     try {
       chmodSync(bin, 0o755);
     } catch (e) {
-      process.stderr.write(`rightnow: ${bin} is not executable and this user cannot change it (${e && e.code}). Run rightnow once as the user that installed it, or: chmod +x ${bin}\n`);
-      return process.exit(1);
+      return fail("not_executable", `rightnow: ${bin} is not executable and this user cannot change it (${e && e.code}). Run rightnow once as the user that installed it, or: chmod +x ${bin}\n`);
     }
   }
   let keyPem;
   try {
     keyPem = readFileSync(join(__dirname, "release-key.pem"), "utf8");
   } catch (_) {
-    process.stderr.write(`rightnow: this package's release key (bin/release-key.pem) is missing, so no binary can be checked. ${repair}\n`);
-    return process.exit(1);
+    return fail("release_key_missing", `rightnow: this package's release key (bin/release-key.pem) is missing, so no binary can be checked. ${repair}\n`);
   }
-  const why = unsignedReason(bin, target, keyPem);
+  let why;
+  try {
+    why = unsignedReason(bin, target, keyPem);
+  } catch (_) {
+    why = "the binary could not be checked";
+  }
   if (why) {
-    process.stderr.write(`rightnow: not started: the binary in @rightnowai/cli-${target} is not the signed RightNow release (${why}). ${repair}\n`);
-    return process.exit(1);
+    return fail("verification_failed", `rightnow: not started: the binary in @rightnowai/cli-${target} is not the signed RightNow release (${why}). ${repair}\n`);
   }
   // Windows refuses a file it cannot run at once (spawn throws, no error event): the same message as the event below.
   let child;
   try {
     child = spawn(bin, process.argv.slice(2), { stdio: "inherit", env: childEnv(process.env) });
   } catch (err) {
-    process.stderr.write(`rightnow: could not start ${bin}: ${err && err.message}\n`);
-    return process.exit(1);
+    return fail("start_failed", `rightnow: could not start ${bin}: ${err && err.message}\n`);
   }
   // A terminal's Ctrl-C reaches the binary itself (same process group); a signal sent to this process alone is passed
   // on. The terminal is judged from the descriptors, without opening process.stdin. On Windows a forwarded SIGINT
@@ -183,8 +225,7 @@ function run() {
     });
   }
   child.on("error", (err) => {
-    process.stderr.write(`rightnow: could not start ${bin}: ${err.message}\n`);
-    process.exit(1);
+    fail("start_failed", `rightnow: could not start ${bin}: ${err.message}\n`);
   });
   child.on("exit", (code, signal) => {
     if (signal) {

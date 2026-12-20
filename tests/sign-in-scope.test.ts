@@ -1,17 +1,16 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { COMMANDS, find } from "../src/commands.ts";
 import { REQUEST_COMMANDS } from "../src/core/human.ts";
 import { callTool } from "../src/mcp.ts";
-import { fakeApi, type Fake } from "./fake-api.ts";
+import { FAKE_CATALOG, fakeApi, type Fake } from "./fake-api.ts";
 
 /**
- * A command that orders (catalog, optimize, withdraw, stop) needs a sign-in made with `rightnow login --request`. Signed
+ * A direct order or a terminal withdrawal needs a sign-in made with `rightnow login --request`. Signed
  * out, it names that sign-in in its hint, its human block and its next, with the call's --workspace, so the owner
- * approves once. Every other command keeps the plain sign-in. withdraw and stop end a run, which only the person does in
- * their own terminal: a pipe or an agent is refused before any sign-in is read, so their sign-in step shows only in a
- * terminal. Commands run as the binary runs them (src/main.ts) and as the MCP server runs them (callTool), against the
+ * approves once. Catalog reads keep the plain sign-in. Stop opens no sign-in and withdrawal from an agent or pipe
+ * needs the person. Commands run as the binary runs them (src/main.ts) and as the MCP server runs them (callTool), against the
  * local stand-in of the API, with no sign-in saved.
  */
 
@@ -24,13 +23,14 @@ let env: Record<string, string>;
 
 interface Doc {
   ok: boolean;
+  data?: unknown;
   error?: { code: string; hint: string | null; exit: number };
   human?: { action: string; wait_command: string; link?: string };
   next?: { argv: string[]; tool: string; arguments: Record<string, unknown> }[];
 }
 
 async function cli(args: string[], extra: Record<string, string> = {}) {
-  const p = Bun.spawn(["bun", MAIN, ...args], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn(["bun", "--no-env-file", MAIN, ...args], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const code = await p.exited;
   return { code, out, err, doc: (args.includes("--json") ? JSON.parse(out.trim()) : null) as Doc };
@@ -56,7 +56,7 @@ function docOf(screen: string): Doc {
  */
 async function inTerminal(args: string[]): Promise<{ code: number; screen: string; doc: Doc }> {
   let screen = "";
-  const p = Bun.spawn(["bun", MAIN, ...args], {
+  const p = Bun.spawn(["bun", "--no-env-file", MAIN, ...args], {
     cwd: dir,
     env: { ...process.env, ...env, AI_AGENT: "", CLAUDECODE: "", NO_COLOR: "1" },
     terminal: { cols: 200, rows: 40, data: (_t, d) => void (screen += new TextDecoder().decode(d)) },
@@ -100,7 +100,9 @@ function namesRequest(doc: Doc, workspace?: string): void {
 }
 
 beforeAll(() => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const tmp = join(import.meta.dir, "../tmp");
+  mkdirSync(tmp, { recursive: true });
+  dir = mkdtempSync(join(tmp, "sign-in-scope-"));
   api = fakeApi();
   env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" };
 });
@@ -110,13 +112,10 @@ afterAll(() => {
 });
 
 describe("a command that orders, signed out", () => {
-  test("optimize and catalog name login --request in the hint, the human block and next", async () => {
+  test("a direct order names login --request in the hint, the human block and next", async () => {
     const order = await cli([...ORDER, "--json"]);
     expect(order.code).toBe(4);
     namesRequest(order.doc);
-    const catalog = await cli(["catalog", "--json"]);
-    expect(catalog.code).toBe(4);
-    namesRequest(catalog.doc);
     // Nothing was asked of RightNow: a call with no sign-in sends nothing.
     expect(api.orders).toHaveLength(0);
   });
@@ -184,10 +183,11 @@ describe("a command that orders, signed out", () => {
     expect(api.seen).toEqual([]);
   }, 30_000);
 
-  test("a person reads the same step in one line", async () => {
+  test("a person sees ordinary login for the catalog and ordering access for withdrawal", async () => {
     const r = await cli(["catalog", "--human"]);
     expect(r.code).toBe(4);
-    expect(r.err).toContain("\n  Run rightnow login --request, then have the workspace owner authorize it.\n");
+    expect(r.err).toContain("\n  Run rightnow login, then have the workspace owner authorize it.\n");
+    expect(r.err).not.toContain("--request");
     expect(r.out).toBe("");
     // withdraw, in the person's own terminal.
     const pinned = await inTerminal(["withdraw", ID, "--workspace", "acme", "--human"]);
@@ -196,14 +196,22 @@ describe("a command that orders, signed out", () => {
     expect(pinned.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request --workspace acme, then have the workspace owner authorize it. ");
   }, 30_000);
 
-  test("runs keeps the plain sign-in, with no next", async () => {
-    const r = await cli(["runs", "--json"]);
-    expect(r.code).toBe(4);
-    expect(r.doc.error?.code).toBe("signed_out");
-    expect(r.doc.error?.hint).toContain("Run `rightnow login --json`.");
-    expect(r.doc.error?.hint).not.toContain("--request");
-    expect(r.doc.human?.wait_command).toBe("rightnow login --json");
-    expect(r.doc.next).toBeUndefined();
+  test("catalog and runs keep the plain sign-in for CLI and MCP, with no next", async () => {
+    const before = api.seen.length;
+    for (const command of ["catalog", "runs"]) {
+      const r = await cli([command, "--json"]);
+      const mcp = await tool([command], {});
+      expect(r.code).toBe(4);
+      expect(mcp.isError).toBe(true);
+      for (const doc of [r.doc, mcp]) {
+        expect(doc.error?.code).toBe("signed_out");
+        expect(doc.error?.hint).toContain("Run `rightnow login --json`.");
+        expect(JSON.stringify(doc)).not.toContain("--request");
+        expect(doc.human?.wait_command).toBe("rightnow login --json");
+        expect(doc.next).toBeUndefined();
+      }
+    }
+    expect(api.seen.slice(before)).toEqual([]);
   });
 
   test("a refused RIGHTNOW_TOKEN keeps its own hint: a sign-in here would not replace it", async () => {
@@ -220,7 +228,6 @@ describe("over MCP", () => {
     const r = await tool(["optimize"], { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, workspace: "acme" });
     expect(r.isError).toBe(true);
     namesRequest(r, "acme");
-    namesRequest(await tool(["catalog"], {}));
   });
 
   test("rightnow_withdraw and rightnow_stop answer end_needs_person, never a sign-in step", async () => {
@@ -232,15 +239,44 @@ describe("over MCP", () => {
       expect(r.next).toBeUndefined();
     }
   });
-
-  test("rightnow_runs keeps the plain sign-in", async () => {
-    const r = await tool(["runs"], {});
-    expect(r.isError).toBe(true);
-    expect(r.error?.hint).toContain("Run `rightnow login --json`.");
-    expect(r.human?.wait_command).toBe("rightnow login --json");
-    expect(r.next).toBeUndefined();
-  });
 });
+
+test("a read-only session gets the same catalog through CLI and MCP and a refusal leaves it unchanged", async () => {
+  const token = "at_" + "read1234".repeat(6);
+  api.tokens.add(token);
+  env.RIGHTNOW_TOKEN = token;
+  const before = api.seen.length;
+  try {
+    const read = await cli(["catalog", "--json"]);
+    const toolRead = await tool(["catalog"], {});
+    expect(read.code).toBe(0);
+    expect(toolRead.isError).toBe(false);
+    expect(read.doc.data).toEqual({ gpus: FAKE_CATALOG.gpus, preferences: FAKE_CATALOG.preferences });
+    expect(toolRead.data).toEqual(read.doc.data);
+    for (const code of ["insufficient_scope", "forbidden"]) {
+      api.catalogAnswer = { status: 403, body: { error: { code, data: { order_id: ID } } } };
+      const human = await cli(["catalog", "--human"]);
+      const denied = await cli(["catalog", "--json"]);
+      const mcp = await tool(["catalog"], {});
+      expect(human.code).toBe(4);
+      expect(denied.code).toBe(4);
+      expect(mcp.isError).toBe(true);
+      expect(human.err).toContain("read access");
+      expect(human.err).not.toMatch(/login|--request/);
+      for (const doc of [denied.doc, mcp]) {
+        expect(doc.error?.code).toBe(code);
+        expect(doc.human).toBeUndefined();
+        expect(doc.next).toBeUndefined();
+        expect(JSON.stringify(doc)).not.toMatch(/login|--request|order_id/);
+      }
+    }
+    expect(api.seen.slice(before).map(x => x.method + " " + x.path)).toEqual(Array(8).fill("GET /catalog"));
+  } finally {
+    api.catalogAnswer = null;
+    api.tokens.delete(token);
+    env.RIGHTNOW_TOKEN = "";
+  }
+}, 30_000);
 
 test("the commands that need a sign-in made with login --request are exactly REQUEST_COMMANDS", () => {
   const need = COMMANDS.filter((c) => c.summary.includes("a sign-in made with rightnow login --request")).map((c) => c.words.join(" "));

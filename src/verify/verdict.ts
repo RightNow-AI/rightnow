@@ -25,6 +25,8 @@ export interface Delivered {
   share: number;
   /** Our measured gain (ours / stock, tokens per second per user) at each load, from the kit's figures. */
   measured: Record<number, number>;
+  /** A private kit: it names no revision, only the files the order selected. Absent: a public kit, read as before. */
+  private_model?: boolean;
 }
 
 export type Reason =
@@ -61,6 +63,11 @@ export const WORDS: Record<string, string> = {
   not_confirmed: "Not confirmed yet: run the check again, with nothing else on this GPU.",
 };
 
+/** A private kit names no revision: the words it reads where a public kit's name the pinned revision. */
+export const PRIVATE_WORDS: Readonly<Partial<Record<Reason, string>>> = Object.freeze({
+  model_files_differ: "The model's files are not the files the order selected, so this is shown as reported.",
+});
+
 /**
  * Why RightNow judged the posted numbers as it did, as `kit verify` says it on the machine: what was read, and what a person
  * can do about it here. What happens next stands in the verdict's own line (kit/run.ts VERDICT_WORDS), so it is never said
@@ -86,8 +93,15 @@ const SAID: Readonly<Partial<Record<string, string>>> = Object.freeze({
   not_confirmed: "Not confirmed yet: run the check again, with nothing else on this GPU.",
   update_cli: "This kit's check needs a newer rightnow CLI. Update it, then run the check again.",
 });
+/** What a private kit says where a public kit's words name the pinned revision. */
+const PRIVATE_SAID: Readonly<Partial<Record<string, string>>> = Object.freeze({
+  model_files_differ: "The model's files here are not the files your order selected. Verify with a folder that holds exactly those files.",
+});
 export const REASON_WORD = /^[a-z][a-z0-9_]{0,39}$/;
-export const reasonLine = (reason: string | null): string | null => (reason !== null && Object.hasOwn(SAID, reason) ? SAID[reason]! : null);
+export const reasonLine = (reason: string | null, privateKit = false): string | null =>
+  reason === null ? null
+    : privateKit && Object.hasOwn(PRIVATE_SAID, reason) ? PRIVATE_SAID[reason]!
+    : Object.hasOwn(SAID, reason) ? SAID[reason]! : null;
 
 /** The share of our measured gain a load must reach, in words: "half" at the usual 0.5, else a whole percent. */
 export function shareWords(share: number): string {
@@ -118,7 +132,10 @@ function facts(d: Delivered, v: VerifyBody): Judged {
   // v2: that shows nothing of stock either.
   if (v.started_utc === null) return v.stopped === undefined ? out("failed", "stock_did_not_serve") : out("not_comparable", "check_incomplete");
   if (v.kit_files_differ > 0) return out("failed", "kit_files_changed");
-  if (v.weights?.state !== "same") return out("not_comparable", "model_files_differ");
+  if (v.weights?.state !== "same") {
+    const judged = out("not_comparable", "model_files_differ");
+    return d.private_model ? { ...judged, words: PRIVATE_WORDS.model_files_differ! } : judged;
+  }
   if (!v.machine || v.machine.gpu_type !== d.gpu_type) return out("not_comparable", "other_gpu");
   // v2: what the program knew and the numbers alone do not say. First the answers: a stock side that
   // does not hold is no yardstick, and an answer the kit changed beside one that does is a failure, whatever stopped the

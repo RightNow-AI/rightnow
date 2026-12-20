@@ -444,18 +444,23 @@ describe("refusals said plainly", () => {
     }
   });
 
-  test("a sign-in that may not order, refused on the catalog, says the catalog needs it", () => {
-    const catalog = toError(403, { error: { code: "insufficient_scope" } }, "/catalog");
-    expect(catalog.message).toBe("Reading the catalog needs a sign-in that may order.");
+  test("a catalog refusal never asks for access to order", () => {
+    for (const code of ["insufficient_scope", "forbidden"] as const) {
+      const catalog = toError(403, { error: { code, data: { order_id: RUN } } }, "/catalog");
+      expect([catalog.code, catalog.exit]).toEqual([code, "auth"]);
+      expect(catalog.message).toContain("catalog");
+      expect(catalog.hint).toContain("read access");
+      expect(catalog.hint).not.toMatch(/login|--request/);
+      expect(catalog.data).toBeUndefined();
+      expect(catalog.human).toBeUndefined();
+      expect(catalog.next).toBeUndefined();
+    }
     const order = toError(403, { error: { code: "insufficient_scope" } }, "/optimizations", "POST");
     expect(order.message).toBe("This sign-in may not ask RightNow for an optimization.");
-    // Reading the catalog again is safe. Preparing a new run needs a fresh check.
-    expect(catalog.hint).toContain("catalog");
     expect(order.hint).toContain("rightnow whoami");
     expect(order.hint).toContain("rightnow check");
     expect(order.hint).not.toContain("same command again");
-    expect(catalog.next).toEqual(order.next);
-    expect(catalog.next?.[0]?.argv).toEqual(["rightnow", "login", "--request", "--json"]);
+    expect(order.next?.[0]?.argv).toEqual(["rightnow", "login", "--request", "--json"]);
   });
 });
 
@@ -534,6 +539,7 @@ describe("a proxy or a firewall on the way is never read as RightNow", () => {
             expect(code, what).toBe(7);
             expect(`${out}${err}`, what).not.toMatch(/sign-in cannot do that|RightNow answered|approve_terminal|login --new/);
             if (!json) {
+              expect(err.replace(/\s+/g, " "), what).toContain("Kit downloads use storage.googleapis.com over HTTPS on port 443.");
               // The person reads their own step: the IT team, or the proxy's user and password.
               expect(err.replace(/\s+/g, " "), what).toContain(asks ? "This network's proxy asks for its own sign-in, so the request never reached RightNow." : "A proxy or firewall on the way refused the request, so it never reached RightNow.");
               expect(err.replace(/\s+/g, " "), what).toContain(asks ? "Put them in HTTPS_PROXY (http://user:password@proxy:port)" : "Ask your IT team to let https://www.rightnowai.co through it");
@@ -543,6 +549,8 @@ describe("a proxy or a firewall on the way is never read as RightNow", () => {
             expect([doc.ok, doc.error?.code, doc.error?.data], what).toEqual([false, "network", { cause: "proxy" }]);
             expect(doc.human, what).toBeUndefined();
             expect(doc.error?.hint.startsWith("Stop and tell the person:"), what).toBe(true);
+            expect(doc.error?.hint, what).toContain("Kit downloads use storage.googleapis.com over HTTPS on port 443.");
+            expect(doc.error?.hint, what).not.toMatch(/\*\.|[?&]X-Goog-/i);
             expect(doc.error?.hint, what).toContain(asks ? "HTTPS_PROXY (http://user:password@proxy:port)" : "Never change the proxy settings yourself.");
           }
         }

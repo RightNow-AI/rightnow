@@ -16,16 +16,14 @@
 # The check fails closed. When it cannot be made (no openssl here able to do
 # Ed25519, as on a stock Mac whose /usr/bin/openssl is LibreSSL; no signature
 # served; no temporary file for the pinned key), the install stops and says how
-# to fix it. It goes on unchecked in exactly two cases: the artifacts come from
-# an explicit file:/// mirror, or RIGHTNOW_ALLOW_UNSIGNED=1 says to skip it on
-# purpose. Both say on their own line that the signature was not checked, and
-# the checksum comparison still runs and still refuses a bad file.
+# to fix it. Every mirror, even file:///, requires the pinned signature and
+# checksum. Only an official download can use RIGHTNOW_ALLOW_UNSIGNED=1 when
+# verification is unavailable. It prints a warning and checks the checksum.
 # What is never skipped: a signature that fails. It ends the install.
 # While this installer carries no pinned release key at all (see below), it
 # installs nothing, and that is not skippable by any flag or mirror.
 # A remote BusyBox wget download always requires a verified signature, because
-# its redirects cannot be restricted to HTTPS. The skip cases above only apply
-# to HTTPS-enforcing downloaders or an explicitly selected local file mirror.
+# its redirects cannot be restricted to HTTPS.
 #
 # The installer never edits a shell profile: if the install directory is not on
 # PATH it prints the line to add and the file to add it to, and leaves that
@@ -34,31 +32,28 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.19 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.21 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.19" or "v2.6.19".
-#                                          Default: the newest release. A
-#                                          release older than MIN_RELEASE is
-#                                          refused unless RIGHTNOW_ALLOW_OLD=1.
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.21" or "v2.6.21".
+#                                          Default: the newest release, which
+#                                          must meet MIN_RELEASE. A pin below
+#                                          that minimum also requires
+#                                          RIGHTNOW_ALLOW_OLD=1.
 #   RIGHTNOW_INSTALL_DIR   --install-dir   Default: $HOME/.local/bin
 #   RIGHTNOW_INSTALL_BASE_URL --base-url   Take the artifacts from this
 #                                          directory URL instead of a release.
 #                                          HTTPS or an explicit file:/// mirror.
-#                                          Skips the
-#                                          version lookup entirely.
+#                                          Skips the latest lookup only.
+#                                          To replace a different binary,
+#                                          also pin the exact release.
 #   RIGHTNOW_TARGET        --target        Force the build to fetch, for example
 #                                          "linux-x64". Default: detected from
 #                                          uname. The build must run here for
 #                                          the local --version check.
 #
-# RIGHTNOW_ALLOW_UNSIGNED=1 is the one escape hatch, and it has no flag on
-# purpose: it is not part of a normal install. Set it to install when the
-# signature cannot be checked (a mirror that serves no SHA256SUMS.sig, or a
-# host with no openssl able to do Ed25519), which is a deliberate choice an
-# ordinary user never needs. Without it, an install whose signature cannot be
-# checked ends. While RELEASE_KEY_FINGERPRINT is empty, this
-# hatch changes nothing: the installer has no key to check against and
-# installs nothing.
+# RIGHTNOW_ALLOW_UNSIGNED=1 applies only to the default release source.
+# An explicit base URL always selects a mirror. With no pinned key in this
+# installer every source is refused.
 #
 # THE RELEASE LAYOUT THIS EXPECTS. Files live under
 # https://releases.rightnowai.co/rightnow-cli/<version>/ (no leading "v" in <version>) as
@@ -104,16 +99,16 @@ if (set -o pipefail 2>/dev/null); then set -o pipefail; fi
 
 DOWNLOAD_BASE_DEFAULT="https://releases.rightnowai.co/rightnow-cli"
 # What a person behind a company proxy can do about a download that did not arrive.
-BLOCKED_HINT="If a company proxy or firewall is in the way, it must allow releases.rightnowai.co and www.rightnowai.co."
+BLOCKED_HINT="Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com."
 OTHER_WAY_HINT="Where npm works, this installs the same signed program: npm i -g rightnow-cli"
 
-# The oldest release a default install takes from `latest`. That file is not
+# The minimum version for official releases and mirrors. The `latest` file is not
 # signed, and every older release still verifies, so without this floor
 # whoever can rewrite it could hand out an old release. This file is served
 # by the website, not the release bucket, and the release upload refuses a
-# release whose installers name another floor. A pinned --version is the
-# caller's own choice and is not held to it.
-MIN_RELEASE="2.6.19"
+# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
+# only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
+MIN_RELEASE="2.6.21"
 BINARY_NAME="rightnow"
 NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 
@@ -162,7 +157,7 @@ have() {
 # or a pip launcher of its module rightnow_cli. Only a small plain file is read;
 # a link, a folder or a binary is never one.
 is_older_rightnow() {
-	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	[ ! -L "$1" ] && [ -f "$1" ] || return 1
 	older_size="$(wc -c <"$1" 2>/dev/null | tr -d ' ')" || return 1
 	[ -n "$older_size" ] && [ "$older_size" -le 4096 ] || return 1
 	grep -q 'rightnow_cli' "$1" 2>/dev/null && return 0
@@ -213,7 +208,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.19" or "v2.6.19". Default: newest.
+  --version VALUE       Release to install, "2.6.21" or "v2.6.21". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, such as linux-x64. Default: detected.
@@ -223,14 +218,28 @@ Installs the rightnow CLI.
 On Windows, run it in Git Bash (it comes with Git for Windows), MSYS2 or Cygwin,
 or in PowerShell: irm https://www.rightnowai.co/cli/install.ps1 | iex
 
+Use outbound HTTPS on port 443. The installer comes from www.rightnowai.co
+and downloads the program from releases.rightnowai.co. Sign-in and API
+requests use www.rightnowai.co. Kit downloads use storage.googleapis.com.
+Allow only the hosts you need. Never share a signed download link.
+
 The same values are read from RIGHTNOW_VERSION, RIGHTNOW_INSTALL_DIR,
 RIGHTNOW_INSTALL_BASE_URL and RIGHTNOW_TARGET.
 
+The newest official release must meet the minimum version. A mirror must
+meet that minimum too. A prerelease of that minimum from a mirror counts as
+older. For an older release, pin it with --version or RIGHTNOW_VERSION and set
+RIGHTNOW_ALLOW_OLD=1. Signature checks still apply.
+
+All mirrors, including file:/// folders, require a signed SHA256SUMS and a
+matching checksum. To replace a different binary from a mirror, choose the
+exact release with --version or RIGHTNOW_VERSION. A clean install or an
+identical reinstall needs no pin.
+
 The release signature is checked with openssl (OpenSSL 1.1.1 or newer; on
 macOS, brew install openssl@3). Where it cannot be checked the install stops.
-RIGHTNOW_ALLOW_UNSIGNED=1 installs without that check, on purpose. It has no
-flag. While this installer carries no pinned release key, it installs nothing
-and this hatch changes nothing.
+RIGHTNOW_ALLOW_UNSIGNED=1 applies only to the default release source.
+With no pinned release key this installer installs nothing.
 USAGE
 }
 
@@ -249,7 +258,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.19."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.21."
 		version_req="$2"
 		shift
 		;;
@@ -282,6 +291,11 @@ while [ "$#" -gt 0 ]; do
 	esac
 	shift
 done
+
+if [ -n "$base_url" ] && [ "$allow_unsigned" = 1 ]; then
+	die "Mirrors require a verified release signature." \
+		"Unset RIGHTNOW_ALLOW_UNSIGNED and use a signed release."
+fi
 
 if [ -z "$install_dir" ]; then
 	if [ -z "${HOME:-}" ]; then
@@ -652,6 +666,26 @@ resolve_latest_tag() {
 	printf '%s\n' "$latest_version"
 }
 
+# Mirror pins and the staged binary use the same bounded decimal spelling.
+# Refuse newlines before grep, which would otherwise accept one matching line.
+valid_mirror_version() {
+	case "$1" in "" | *[!0-9A-Za-z.-]*) return 1 ;; esac
+	printf '%s\n' "$1" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}(-[0-9A-Za-z.]{1,20})?$'
+}
+
+# A prerelease of the stable floor is older than the floor. An exception
+# requires both a matching explicit selection and the old-version opt-in.
+require_mirror_floor() {
+	case "$1" in
+	"$MIN_RELEASE"-*) ;;
+	*) version_below "$1" "$MIN_RELEASE" || return 0 ;;
+	esac
+	if [ "$1" != "$version_pin" ] || [ "${RIGHTNOW_ALLOW_OLD:-}" != 1 ]; then
+		die "$1 is older than $MIN_RELEASE, the oldest this installer takes." \
+			"Nothing has been replaced. Choose a current release or see --help for older versions."
+	fi
+}
+
 # ------------------------------------------------------ the release signature
 
 # The public half of the release signing key, pinned here as a literal.
@@ -797,33 +831,20 @@ normalize_signature() {
 # the artifacts came from a release: see the refusal below for why those are
 # the same finding and not two different ones.
 #
-# Only a downloader that enforces HTTPS at every hop, or an explicit local
-# mirror, may skip authentication. A matching binary and checksum can both be
-# replaced after an unchecked redirect, so every other transport fails closed.
+# A remote downloader with unchecked redirects needs a verified signature.
 refuse_unverified_download() {
 	case "$source_base" in file:///*) return 0 ;; esac
 	case "$download_tool" in curl | wget) return 0 ;; esac
 	die "Install curl or openssl to verify this download."
 }
 
-# May the install go on with the signature unchecked? Only for an explicit
-# local file:/// mirror, which the person chose by typing its path, or when
-# RIGHTNOW_ALLOW_UNSIGNED=1 says so on purpose. Everything else fails closed:
-# an unchecked signature on the default release path would leave only the
-# sha256 check, and SHA256SUMS comes from the same host as the binary, so it
-# proves nothing against a changed binary there.
+# Only the default release source may use the explicit exception.
 signature_skip_allowed() {
-	case "$source_base" in file:///*) return 0 ;; esac
-	[ "$allow_unsigned" = 1 ]
+	[ "$source_is_release" = yes ] && [ "$allow_unsigned" = 1 ]
 }
 
-# The note an allowed skip prints, naming which of the two allowed it.
 say_signature_skipped() {
-	if [ "$allow_unsigned" = 1 ]; then
-		say "Note: $1 and RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked. The sha256 checksum still runs."
-	else
-		say "Note: $1, so the release signature was NOT checked for this local mirror. The sha256 checksum still runs."
-	fi
+	say "Note: $1 and RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked. The sha256 checksum still runs."
 }
 
 # Readies the signature check BEFORE anything is downloaded: the pinned key in a
@@ -901,10 +922,7 @@ verify_release_signature() {
 		# a wrong one are the same event with a different verb, so they get the
 		# same answer.
 		#
-		# An HTTPS --base-url mirror is held to the same rule: a host that can
-		# swap the binary can drop the signature whoever typed its address. A
-		# local file:/// mirror is the one source that may carry only the
-		# binaries, because the person chose those files on their own disk.
+		# A mirror must supply the signature even when it is a local folder.
 		if ! signature_skip_allowed; then
 			die "SHA256SUMS.sig could not be downloaded from ${source_label}. Nothing has been installed." \
 				"Every RightNow release publishes an Ed25519 signature over SHA256SUMS," \
@@ -964,17 +982,19 @@ verify_release_signature() {
 # ------------------------------------------------------------- where from ---
 
 if [ -n "$base_url" ]; then
+	version_pin="${version_req#v}"
+	if [ -n "$version_req" ]; then
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.21"
+		require_mirror_floor "$version_pin"
+	fi
 	case "$base_url" in
 	file:///*) local_mirror_path "$base_url" && [ -d "$local_path" ] || die "Downloads require HTTPS or an existing local file mirror." ;;
 	*) require_https_url "$base_url" ;;
 	esac
 	source_base="${base_url%/}"
 	source_label="$source_base"
-	release_tag=""
-	# The user named this source themselves, so it skips the version lookup and
-	# the version check after the boot. The signature rule is the same as for a
-	# release, except that a local file:/// mirror may carry no signature
-	# (signature_skip_allowed).
+	# The mirror supplies no trusted version metadata. Verify the staged
+	# binary's own version after its signature and checksums pass.
 	source_is_release=no
 else
 	if [ -n "$version_req" ]; then
@@ -988,7 +1008,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.19" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.21" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -1186,7 +1206,16 @@ chmod 755 "$staged_path" || die "could not make ${artifact} executable."
 # carries the Bun runtime, which reads them before rightnow starts, and no
 # build flag turns them off. A stray preload in BUN_OPTIONS would stop it, and
 # BUN_BE_BUN would make it answer as Bun. The report below names them.
-if ! installed_version="$(unset BUN_OPTIONS BUN_BE_BUN; "$staged_path" --version 2>&1 </dev/null)"; then
+version_report="${tmp_dir}/version"
+version_error="${tmp_dir}/version-error"
+if ! (
+	unset BUN_OPTIONS BUN_BE_BUN
+	# Keep the default release's combined output. A mirror must report its
+	# version on stdout alone, even if it exits successfully.
+	if [ "$source_is_release" = no ]; then exec 2>"$version_error"; fi
+	"$staged_path" --version </dev/null
+) >"$version_report" 2>&1; then
+	installed_version="$(cat "$version_report"; if [ -f "$version_error" ]; then cat "$version_error"; fi)"
 	case "$installed_version" in
 	*GLIBC_*|*GLIBCXX_*|*built\ for\ macOS*|*requires\ macOS*|*Symbol\ not\ found*|*Error\ relocating*)
 		boot_hint="This system is too old or lacks required runtime libraries. GNU Linux needs glibc 2.25 or newer; macOS needs 13.0 or newer. On Alpine, install libstdc++."
@@ -1203,11 +1232,44 @@ if ! installed_version="$(unset BUN_OPTIONS BUN_BE_BUN; "$staged_path" --version
 		"Nothing has been replaced. ${boot_hint}"
 fi
 
-# An older signed release served in place of the one asked for passes the
-# signature check; the binary's own version line does not.
-if [ "$source_is_release" = yes ] && [ "$installed_version" != "rightnow ${release_version}" ]; then
-	die "this release serves ${installed_version}, not rightnow ${release_version}." \
-		"Nothing has been replaced."
+if [ "$source_is_release" = yes ]; then
+	installed_version="$(cat "$version_report")"
+	if [ "$installed_version" != "rightnow ${release_version}" ]; then
+		die "this release serves ${installed_version}, not rightnow ${release_version}." \
+			"Nothing has been replaced."
+	fi
+else
+	# Read exactly one line, allowing LF, CRLF or no terminator. The byte count
+	# catches extra lines or NULs that a shell variable cannot represent.
+	installed_version=""
+	if IFS= read -r installed_version <"$version_report"; then
+		version_bytes=$((${#installed_version} + 1))
+		installed_version="${installed_version%"$(printf '\r')"}"
+	else
+		version_bytes=${#installed_version}
+	fi
+	staged_version="${installed_version#rightnow }"
+	if [ ! -f "$version_error" ] || [ -s "$version_error" ] ||
+		[ "$(wc -c <"$version_report")" -ne "$version_bytes" ] ||
+		[ "$installed_version" != "rightnow $staged_version" ] || ! valid_mirror_version "$staged_version"; then
+		die "The downloaded program did not report a valid RightNow version." "Nothing has been replaced."
+	fi
+	if [ -n "$version_pin" ] && [ "$staged_version" != "$version_pin" ]; then
+		die "this release serves ${installed_version}, not rightnow ${version_pin}." \
+			"Nothing has been replaced."
+	fi
+	require_mirror_floor "$staged_version"
+
+	# Never run the existing file to learn its version. With a mirror, only
+	# identical bytes are safe to reinstall without an exact version selection.
+	# Refuse special files and links before reading them or replacing notices.
+	if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -f "$destination" ]; }; then
+		die "The install destination must be a regular file or absent." "Nothing has been replaced."
+	fi
+	if [ -z "$version_pin" ] && [ -f "$destination" ] && ! cmp -s "$destination" "$staged_path"; then
+		die "Replacing a different binary from a mirror requires an exact version." \
+			"Choose the release with --version or RIGHTNOW_VERSION. Nothing has been replaced."
+	fi
 fi
 
 if [ -n "$staged_notices_path" ]; then

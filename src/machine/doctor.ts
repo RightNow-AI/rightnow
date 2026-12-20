@@ -9,6 +9,10 @@ import { runChild } from "../core/child.ts";
  * or fail (`result`): fail stops a kit on this machine, warn is worth a look, pass needs nothing.
  */
 
+/** A preliminary check only. The kit and model can live on other disks. */
+export const DISK_RULE_GB = 50;
+export const DISK_GUIDE = `${DISK_RULE_GB} GB is a rough guide. Check free space on the drives for your kit and model.`;
+
 export type State = "true" | "false" | "unknown";
 export type Grade = "pass" | "warn" | "fail";
 
@@ -152,6 +156,12 @@ function summarize(common: Pick<Gpu, "vendor" | "driver" | "runtime">, cards: re
   return gpu;
 }
 
+/** The static inventory can still rule out a device when its usage could not be read. */
+export function inventoryIncludes(gpu: Gpu, indexes: readonly number[]): boolean | undefined {
+  const cards = inventory.get(gpu);
+  return cards && indexes.every(i => cards.some(c => c.index === i));
+}
+
 /** Return a single observation for the devices actually selected, without another device query. */
 export function selectedGpu(gpu: Gpu, indexes: readonly number[]): Gpu | null {
   const cards = inventory.get(gpu);
@@ -215,8 +225,102 @@ export async function readNvidia(run: Run): Promise<Gpu | null> {
   return (await readNvidiaAll(run))?.gpu ?? null;
 }
 
-/** amd-smi when present, else rocm-smi; both read best-effort (their JSON shapes change between releases). */
+type AmdRow = Record<string, unknown>;
+const amdObject = (v: unknown): AmdRow =>
+  v !== null && typeof v === "object" && !Array.isArray(v) ? v as AmdRow : {};
+
+/** AMD SMI CLI 6.4.3 prints an array. 7.1.1 puts it under gpu_data. Match gpu IDs, never row positions. */
+function amdRows(reply: RunOut): Map<number, AmdRow> | null {
+  if (!reply.ok || reply.timedOut) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(reply.out);
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(raw) ? raw : amdObject(raw).gpu_data;
+  if (!Array.isArray(list) || !list.length) return null;
+  const result = new Map<number, AmdRow>();
+  for (const entry of list) {
+    const row = amdObject(entry);
+    const index = row.gpu;
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || result.has(index)) return null;
+    result.set(index, row);
+  }
+  return result;
+}
+
+/** AMD SMI divides VRAM bytes by 1024 ** 2 and labels the resulting whole MiB as MB. */
+function amdMiB(field: unknown): number | null {
+  const { unit, value } = amdObject(field);
+  return unit === "MB" && typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/**
+ * ROCm/amdsmi 6.4.3 and 7.1.1, amdsmi_commands.py process(): an unfiltered empty result is one
+ * explicit marker, never an empty list. Keep only the busy bit. Process details stay out of the report.
+ */
+function amdProcessBusy(row: AmdRow | undefined): boolean | null {
+  const list = row?.process_list;
+  if (!Array.isArray(list) || !list.length) return null;
+  if (list.length === 1 && amdObject(list[0]).process_info === "No running processes detected") return false;
+  for (const entry of list) {
+    const pid = amdObject(amdObject(entry).process_info).pid;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  }
+  return true;
+}
+
+function amdUsage(devices: Map<number, AmdRow>, reply: RunOut, apps: RunOut): GpuUse[] | null {
+  const metrics = amdRows(reply);
+  const processes = amdRows(apps);
+  if (!metrics || metrics.size !== devices.size || !processes || processes.size !== devices.size) return null;
+  const usage: GpuUse[] = [];
+  for (const [index, card] of devices) {
+    const active = amdProcessBusy(processes.get(index));
+    if (active === null) return null;
+    const memory = amdObject(metrics.get(index)?.mem_usage);
+    const total = amdMiB(amdObject(card.vram).size);
+    const used = amdMiB(memory.used_vram);
+    if (!total || amdMiB(memory.total_vram) !== total || used === null || used > total) return null;
+    // A whole MiB at the cutoff may have lost a fraction above it. Never report that card as idle.
+    if (!active && used === BUSY_MIB) return null;
+    usage.push({ index, memory_used_mib: used, busy: active || used > BUSY_MIB });
+  }
+  return usage.sort((a, b) => a.index - b.index);
+}
+
+async function readAmdSmi(run: Run, usage: boolean): Promise<{ gpu: Gpu; gpus: GpuUse[] | null } | null> {
+  const devices = amdRows(await ask(run, ["amd-smi", "static", "--asic", "--driver", "--vram", "--json"], 20_000));
+  if (!devices) return null;
+  const cards: Card[] = [];
+  const drivers = new Set<string>();
+  for (const [index, row] of devices) {
+    const asic = amdObject(row.asic);
+    // AMD's PCI vendor ID. No family or model lookup is needed.
+    if (asic.vendor_id !== "0x1002") return null;
+    const label = asic.market_name;
+    const name = typeof label === "string" && !/^N\/A$/i.test(label.trim()) ? clean(label) : "unknown";
+    const driver = amdObject(row.driver).version;
+    drivers.add(typeof driver === "string" ? version(driver) ?? "unknown" : "unknown");
+    cards.push({ index, name, memory_gb: capacity(amdMiB(amdObject(row.vram).size), 1024) });
+  }
+  const [rocm, metrics, apps] = await Promise.all([
+    ask(run, ["cat", "/opt/rocm/.info/version"], 5_000),
+    usage ? ask(run, ["amd-smi", "metric", "--mem-usage", "--json"], 20_000) : null,
+    usage ? ask(run, ["amd-smi", "process", "--json"], 20_000) : null,
+  ]);
+  const driver = drivers.size === 1 ? [...drivers][0]! : "unknown";
+  const gpu = summarize({ vendor: "amd", driver, runtime: rocm.ok ? version(rocm.out.trim()) : null }, cards);
+  return { gpu, gpus: metrics && apps ? amdUsage(devices, metrics, apps) : null };
+}
+
+/** Prefer a complete AMD SMI inventory. Never combine indexes from different tools. */
 export async function readAmd(run: Run): Promise<Gpu | null> {
+  return (await readAmdSmi(run, false))?.gpu ?? readRocm(run);
+}
+
+async function readRocm(run: Run): Promise<Gpu | null> {
   const [q, rocm] = await Promise.all([
     ask(run, ["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--showdriverversion", "--json"], 20_000),
     ask(run, ["cat", "/opt/rocm/.info/version"], 5_000),
@@ -256,7 +360,9 @@ const rows = (out: string) => out.split(/\r?\n/).map((l) => l.trim()).filter(Boo
 export async function readGpus(run: Run = runLocal): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null }> {
   const nvidia = await readNvidiaAll(run);
   if (nvidia) return nvidia;
-  const [gpu, gpus] = await Promise.all([readAmd(run), readAmdUse(run)]);
+  const amd = await readAmdSmi(run, true);
+  if (amd) return amd;
+  const [gpu, gpus] = await Promise.all([readRocm(run), readAmdUse(run)]);
   // The two ROCm queries may describe different sets. Never assume a missing usage row is idle.
   const sameCards = gpu && gpus && gpus.length === gpu.count && selectedGpu(gpu, gpus.map(g => g.index)) !== null;
   return { gpu, gpus: sameCards ? gpus : null };
@@ -320,23 +426,38 @@ export async function readEngineFrom(run: Run, preferred?: EngineName): Promise<
 /** systemd runs this machine (sd_booted): installed alone, as in most containers, it runs nothing. */
 export const systemdRunning = (): boolean => existsSync("/run/systemd/system");
 
+/** A working engine command may use its own environment. Warm and verify need python3 on PATH. */
+function pythonCheck(reply: RunOut): Omit<Check, "result"> {
+  const id = "python3";
+  if (reply.timedOut) return { id, state: "unknown", value: null, why: "python3 --version timed out." };
+  if (!reply.ok) return { id, state: "false", value: null, why: "python3 --version failed. Make Python 3 available on PATH for kit warm and verify." };
+  // Never print a wrapper's output, a local path or text appended to a version.
+  const v = /^Python ([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,4}(?:(?:a|b|rc)[0-9]{1,3})?)$/.exec(reply.out.trim())?.[1];
+  if (!v) return { id, state: "unknown", value: null, why: "python3 ran but its version could not be read." };
+  if (!v.startsWith("3.")) return { id, state: "false", value: v, why: "Kit warm and verify need Python 3 on PATH." };
+  return { id, state: "true", value: v, why: "Python 3 runs on PATH." };
+}
+
 /**
- * The whole report. Its reads stand alone (the GPUs, the engine, systemd, the disk), so they run at the same time: it
+ * The whole report. Its reads stand alone (the GPUs, the engine, systemd, the disk, Python), so they run at the same time: it
  * takes as long as the slowest one, `vllm --version` on a GPU box, not their sum.
  */
-export async function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning, preferred?: EngineName): Promise<Report> {
+export async function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning, preferred?: EngineName,
+  platform = process.platform): Promise<Report> {
   const checks: Omit<Check, "result">[] = [];
-  const linux = process.platform === "linux";
-  const [{ gpu, gpus }, found, sd, df] = await Promise.all([
+  const linux = platform === "linux";
+  const [{ gpu, gpus }, found, sd, df, python] = await Promise.all([
     readGpus(run),
     readEngineFrom(run, preferred),
     ask(run, ["systemctl", "--version"], 5_000),
     ask(run, ["df", "-Pk", homedir()], 5_000),
+    // A named engine means a kit is inspecting its own runtime. Keep restarts and rollback unchanged.
+    linux && preferred === undefined ? ask(run, ["python3", "--version"], 5_000) : null,
   ]);
-  checks.push({ id: "os", state: linux ? "true" : "false", value: process.platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
+  checks.push({ id: "os", state: linux ? "true" : "false", value: platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
   const busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
   const use = !gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use.";
-  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read (nvidia-smi and rocm-smi gave nothing)." }
+  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read. Check nvidia-smi, amd-smi or rocm-smi." }
     : gpu.mixed ? { id: "gpu", state: "true", value: `${gpu.count} GPUs`, why: `GPU types or memory differ. Check the GPUs selected for the kit.${use}` }
     : { id: "gpu", state: "true", value: `${gpu.count} x ${gpu.name}`, why: `${gpu.memory_gb ? `${gpu.memory_gb} GB each` : "Memory unread"}, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}` });
   const engine = found?.engine ?? null;
@@ -345,22 +466,26 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
       ? { id: "engine", state: "true", value: `${found.engine.name} ${found.engine.version}`, why: found.from === "command" ? `Read from \`${found.engine.name} --version\` on PATH, the command a kit's serve.sh runs.` : "Read from the python3 on PATH. Its own command is not on PATH." }
       : { id: "engine", state: "unknown", value: null, why: "Neither vllm nor sglang runs from PATH or imports with the python3 on PATH. A kit names the engine it needs." },
   );
+  if (python) checks.push(pythonCheck(python));
   const sdv = /systemd\s+([0-9]+)/.exec(sd.out)?.[1];
   const running = linux && booted();
-  const notNeeded = "Not needed: serve runs without it. Run the line `rightnow kit serve KIT_DIR --json` gives in the foreground, or under your own process manager (a container entrypoint, supervisord, tmux).";
+  const service = "After verification and approval, use data.line from `rightnow kit serve KIT_DIR --model MODEL_DIR --json` with your process manager. RightNow checks the kit at each restart.";
   checks.push(
     running
-      ? { id: "systemd", state: "true", value: sd.ok && sdv ? Number(sdv) : null, why: "systemd runs this machine. It can keep the line `rightnow kit serve KIT_DIR --json` gives running as a service. Serve never needs it." }
-      : { id: "systemd", state: "false", value: null, why: `systemd does not run this machine${sd.ok && sdv ? " (it is installed, as in most containers)" : ""}. ${notNeeded}` },
+      ? { id: "systemd", state: "true", value: sd.ok && sdv ? Number(sdv) : null, why: "systemd runs this machine. Serve can run without it. " + service }
+      : { id: "systemd", state: "false", value: null, why: `systemd does not run this machine${sd.ok && sdv ? " (it is installed, as in most containers)" : ""}. Not needed to serve a kit. ${service}` },
   );
   const free = Number(df.out.split(/\r?\n/)[1]?.trim().split(/\s+/)[3] ?? NaN);
-  checks.push(Number.isFinite(free) ? { id: "disk", state: free > 50 * 1024 * 1024 ? "true" : "false", value: Math.round(free / 1024 / 1024), why: "GB free in the home folder (a kit needs room for its files. The weights are yours and stay where they are)." } : { id: "disk", state: "unknown", value: null, why: "df gave nothing." });
+  checks.push(df.ok && Number.isSafeInteger(free)
+    ? { id: "disk", state: free >= DISK_RULE_GB * 1024 ** 2 ? "true" : "false", value: Math.round(free / 1024 ** 2),
+        why: `Free GB on the home disk only, rounded to whole GB. ${DISK_GUIDE}` }
+    : { id: "disk", state: "unknown", value: null, why: `Could not read free space on the home disk. ${DISK_GUIDE}` });
   const root = typeof process.getuid === "function" && process.getuid() === 0;
   checks.push({ id: "user", state: "true", value: root ? "root" : "not root", why: root ? "Running as root: the kit's programs run as root too. That works (containers usually run so). A named user is safer where you have one." : "Not root." });
   // Then rightnow itself: the skill a coding agent reads, and what Bun reads before rightnow starts. Only when either has something to say.
   checks.push(...cliChecks());
   const graded = checks.map((c) => ({ ...c, result: gradeOf(c, gpus !== null, busy.length) }));
-  return { os: process.platform, gpu, engine, checks: graded, gpus, free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null };
+  return { os: platform, gpu, engine, checks: graded, gpus, free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null };
 }
 
 function clean(s: string): string {

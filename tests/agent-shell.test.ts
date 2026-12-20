@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { installExample } from "../src/api/client.ts";
+import { versionData } from "../src/commands.ts";
+import { RESULT_SCHEMA } from "../src/core/output.ts";
 import { VERSION } from "../src/core/version.ts";
 import { agentShell } from "../src/core/agent.ts";
 
@@ -49,7 +51,7 @@ describe("the CLI in an agent's shell", () => {
     const r = run(["version"], { AI_AGENT: "claude-code_test_agent" });
     expect(r.code).toBe(0);
     expect(r.out.trim().split("\n").length).toBe(1);
-    expect(JSON.parse(r.out)).toEqual({ ok: true, command: "version", data: { version: VERSION } });
+    expect(JSON.parse(r.out)).toEqual({ ok: true, command: "version", schema: RESULT_SCHEMA, exit: 0, data: versionData() });
   });
 
   test("the bare --version stays one text line in an agent shell: the installers read exactly that line", () => {

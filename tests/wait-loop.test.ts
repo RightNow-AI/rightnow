@@ -119,6 +119,7 @@ beforeAll(() => {
   api = fakeApi();
   api.tokens.add(TOKEN);
   api.meScope = "optimizations optimizations:request";
+  api.meSlug = "studio";
   env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: TOKEN, RIGHTNOW_NO_BROWSER: "1" };
 });
 afterAll(() => {
@@ -218,14 +219,14 @@ describe("only a recognized owner step can prompt the person", () => {
     api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "none", run_minutes: null, step: step("sign_contract", "owner"), run_url: PAGE_WS + id } };
     const f = front(() => null, () => new Response(null, { status: 500 }));
     try {
-      const o = await cli(["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1", "--json"], { RIGHTNOW_API_URL: f.url });
+      const o = await cli(["optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"], { RIGHTNOW_API_URL: f.url });
       expect(o.code).toBe(7);
       expect(o.doc.human).toBeUndefined();
       expect(o.doc.data).toMatchObject({ id, review_required: true });
-      expect(o.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([["rightnow", "run", id, "--status-only", "--run-page-sha256", pageHash(id), "--json"]]);
+      expect(o.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([["rightnow", "run", id, "--status-only", "--workspace", "studio", "--workspace-id", "ws_test01", "--run-page-sha256", pageHash(id), "--json"]]);
       // An earlier payment step does not establish that payment is still due.
       api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "payment", run_minutes: null, step: step("sign_contract", "owner"), run_url: PAGE_WS + id } };
-      const pays = await cli(["optimize", "Qwen/Qwen3-14B", "--gpu", "b200", "--count", "1", "--json"], { RIGHTNOW_API_URL: f.url });
+      const pays = await cli(["optimize", "Qwen/Qwen3-14B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"], { RIGHTNOW_API_URL: f.url });
       expect(pays.code).toBe(7);
       expect(pays.doc.human).toBeUndefined();
       expect(pays.doc.data).toMatchObject({ id, review_required: true });
@@ -241,10 +242,10 @@ describe("only a recognized owner step can prompt the person", () => {
     api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "quote", run_minutes: null, step: step("add_funds", "owner"), run_url: PAGE_WS + id } };
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "quote", step: step("add_funds", "owner"), run_url: PAGE_WS + id });
     try {
-      const o = await cli(["optimize", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--json"]);
+      const o = await cli(["optimize", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"]);
       expect(o.code).toBe(0);
       const settings = waitSettings(o.doc.next[0]);
-      expect(o.doc.human).toMatchObject({ action: "pay", run: id, wait_command: `rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
+      expect(o.doc.human).toMatchObject({ action: "pay", run: id, wait_command: `rightnow run ${id} --wait --until done --workspace studio --workspace-id ws_test01 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
       expect(o.doc.human.say).toContain("add funds to the balance");
       expect(o.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([o.doc.human.wait_command]);
     } finally {
@@ -586,7 +587,7 @@ describe("a quote that ended before it was paid", () => {
 describe("a run that already exists is followed by one line", () => {
   test("a matching open run never supplies an automatic wait or a second order", async () => {
     const id = "0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e52";
-    const args = ["org/model-7B", "--gpu", "b200", "--count", "1", "--json"];
+    const args = ["org/model-7B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"];
     try {
       api.checkAnswer = { status: 200, body: { model: args[0], gpu: "b200", count: 1, reach: "quote_at_once", step: "pay_run", open_order_id: id } };
       const named = await cli(["check", ...args]);

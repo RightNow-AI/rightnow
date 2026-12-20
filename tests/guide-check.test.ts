@@ -46,7 +46,7 @@ describe("rightnow guide --check", () => {
   test("reads the guide at its one address, and on this machine only for a self-test", () => {
     expect(guideUrl({})).toBe(GUIDE_URL);
     expect(guideUrl({ RIGHTNOW_API_URL: "https://www.rightnowai.co/api/cli/v1" })).toBe(GUIDE_URL);
-    expect(guideUrl({ RIGHTNOW_API_URL: "https://releases.rightnowai.co/cli/v1" })).toBe(GUIDE_URL);
+    expect(() => guideUrl({ RIGHTNOW_API_URL: "https://releases.rightnowai.co/cli/v1" })).toThrow("Use https://www.rightnowai.co");
     expect(guideUrl({ RIGHTNOW_API_URL: api.url })).toBe(`${api.url}/agents/optimize.md`);
   });
 

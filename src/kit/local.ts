@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { processStarted } from "../auth/winsec.ts";
 import { upgradeAdvice } from "../api/client.ts";
@@ -10,19 +10,21 @@ import { pathArg } from "../core/files.ts";
 import { clean, kitKeySet } from "../auth/session.ts";
 import { event, nextLine, nextStep, shellQuote, type Io, type Next } from "../core/output.ts";
 import { writeProgress } from "../core/stderr.ts";
+import { legacyPlan } from "../verify/evidence.ts";
 import { KIT_KEYS, verifyManifest } from "./keys.ts";
 import { replaceKitFile } from "./record.ts";
 import { keptEngine, kitEngine, type KitEngine } from "./engine.ts";
-import { checkManifest, type Manifest } from "./manifest.ts";
-import { gpuUuid, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
+import { checkManifest, ID, type Manifest } from "./manifest.ts";
+import { sleep } from "../core/clock.ts";
+import { gpuUuid, inventoryIncludes, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
 import { HOME_FILE, resolveKitDir } from "./home.ts";
-import { LOG_MAX } from "./on.ts";
+import { LOG_MAX, type KitWatch } from "./on.ts";
 import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, passingRefusal, sha256File, SIGNATURE_FILE } from "./pull.ts";
 import { verifyCrashed } from "./report.ts";
-import { ensureVerifyWork, PROGRAM_FILES, readUkKit, UK_MANIFEST, VERIFY_OUTS, verifyRoot, verifyWork, verifyWorkPrivate, type UkKit, type VerifyRef } from "./uk.ts";
-import { modelListPaths } from "./weights.ts";
+import { ensureServeCache, ensureVerifyWork, PROGRAM_FILES, readUkKit, serveCache, UK_MANIFEST, VERIFY_OUTS, verifyRoot, verifyWork, verifyWorkPrivate, type ServeCache, type UkKit, type VerifyRef } from "./uk.ts";
+import { modelListPaths, privateFolderPrint } from "./weights.ts";
 
 /**
  * A kit on this machine, after `kit pull`. Before any step runs, the folder is checked again as if it had just been
@@ -112,6 +114,9 @@ export function kitOpensOnce<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 function seenOf(path: string): Seen | null {
+  // Windows can report the same timestamps after a same-size rewrite. Never
+  // use those timestamps to skip reading a signed file on a later open.
+  if (process.platform === "win32") return null;
   try {
     const s = lstatSync(path, { bigint: true });
     return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
@@ -134,6 +139,14 @@ const KEY_STEP = [
   upgradeAdvice(),
 ].join("\n");
 
+function checkedProgram(list: SignedList): UkKit {
+  const uk = readUkKit(list.root, list.manifest);
+  // A missing rule cannot turn a planned comparison into an older one.
+  if (uk.optimized && uk.grade === "envelope" && !uk.needsNewReader &&
+      !legacyPlan({ dir: list.root, manifest: list.manifest })) uk.needsNewReader = true;
+  return uk;
+}
+
 /**
  * Open and fully check a pulled kit folder, or the kit in use in a kit home (kit/home.ts). `keys` and `owner` are for
  * tests only; the CLI always uses the pinned KIT_KEYS and this process. `signed` is kit pull's only: the signature
@@ -147,21 +160,21 @@ export async function openKit(dir: string, keys: Readonly<Record<string, string>
   kits?.delete(l.root);
   const seen = new Map<string, Seen>();
   const bytes = await checkFiles(l, owner, l.manifest.files, same, seen);
-  const uk = readUkKit(l.root, l.manifest);
+  const uk = checkedProgram(l);
   const engine = kitEngine(l.manifest, () => keptEngine(l.root, owner));
   kits?.set(l.root, { keys, owner, list: l.text, signature: l.signature, files: seen });
   return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, uk, engine };
 }
 
 /**
- * A kit's signed list and its own manifest.json, checked as openKit checks them, and no other file of the kit: enough to
+ * Check the signed list and manifest.json, plus the plan when needed to recognize an older comparison. Enough to
  * say that no verify of it is kept before a large kit is hashed whole (kit verify --last). Every step that runs or
  * sends anything opens the kit whole first.
  */
 export async function peekKit(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF): Promise<Pick<LocalKit, "dir" | "manifest" | "manifest_sha256" | "uk">> {
   const l = openList(dir, keys, owner);
   await checkFiles(l, owner, l.manifest.files.filter((f) => f.path === UK_MANIFEST), seenBefore(l, keys, owner), new Map());
-  return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), uk: readUkKit(l.root, l.manifest) };
+  return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), uk: checkedProgram(l) };
 }
 
 /** The files of this very kit (its list, its signature, the same keys) as this command saw them when it hashed them, or null. */
@@ -848,6 +861,15 @@ function printRead(folder: string): { config: string | null; weights: [at: strin
   return { config, weights, closed: closed.sort() };
 }
 
+/**
+ * The print of `folder` a kept verify of `kit` is compared with: for a private kit, every file in the folder at any depth
+ * (kit/weights.ts privateFolderPrint), since the kit names no file of its own; else the weights and the kit's list
+ * (modelPrint), as before. Never sent.
+ */
+export function kitPrint(kit: Pick<LocalKit, "dir" | "manifest" | "uk">, folder: string): string | null {
+  return kit.uk.private_model ? privateFolderPrint(kit, folder) : modelPrint(folder, modelListPaths(kit));
+}
+
 /** Stable across a restore. A match of names and sizes alone never confirms weight contents. */
 export function modelLayout(folder: string): { digest: string; weights: string[] } | null {
   const r = printRead(folder);
@@ -861,14 +883,17 @@ export function modelLayout(folder: string): { digest: string; weights: string[]
 
 /** Written whole beside its final name, then renamed over it (mode 0600), as the detached record is. */
 export function writeVerifyModel(work: string, folder: string, listed: readonly string[] | null = null, now = Date.now(), on: Partial<VerifiedOn> = {}, kit?: LocalKit): void {
-  const path = join(work, VERIFY_MODEL);
-  const r: VerifyModel = {
+  replaceKitFile(join(work, VERIFY_MODEL), JSON.stringify(modelRecord(folder, listed, now, on, kit)));
+}
+
+function modelRecord(folder: string, listed: readonly string[] | null, now: number, on: Partial<VerifiedOn>, kit?: LocalKit): VerifyModel {
+  return {
     ...(kit ? { kit_origin: verifyOrigin(kit) } : {}),
-    folder, revision: snapshotRevision(folder), print: modelPrint(folder, listed), print_v: PRINT_V, started_ms: now,
+    // A private kit's print covers every file in the folder (kitPrint): its own verify binds them all to its selection.
+    folder, revision: snapshotRevision(folder), print: kit?.uk.private_model ? privateFolderPrint(kit, folder) : modelPrint(folder, listed), print_v: PRINT_V, started_ms: now,
     driver: word(on.driver, DRIVER), engine: word(on.engine, ON_WORDS), gpus: word(on.gpus, ON_WORDS),
     ...(Object.hasOwn(on, "hardware") ? { hardware: checkedHardware(on.hardware) ?? null } : {}),
   };
-  replaceKitFile(path, JSON.stringify(r));
 }
 
 /**
@@ -1242,7 +1267,7 @@ export const ALLOW_UNREAD_FLAG = "--allow-unread-gpus";
 export function unreadHint(again: Next): string {
   const argv = again.argv.at(-1) === "--json" ? again.argv.slice(0, -1) : again.argv;
   const anyway = nextLine({ ...again, argv: [...argv, ALLOW_UNREAD_FLAG, "--json"] }, true);
-  return `Nothing was started. Check nvidia-smi (rocm-smi on AMD). If no engine serves on these GPUs, start it anyway: ${anyway}`;
+  return `Nothing was started. Check nvidia-smi, amd-smi or rocm-smi. If no engine serves on these GPUs, start it anyway: ${anyway}`;
 }
 
 /** A detached verify of another kit, or one the step itself did not start, is using the GPUs: refused. */
@@ -1307,6 +1332,123 @@ export const servesElsewhere = (kit: LocalKit): CliError =>
 export function withPullLock<T>(dir: string, kitId: string, fn: () => Promise<T>): Promise<T> {
   const path = join(dir, `.kit-${kitId}.pull.lock`);
   return lockAt(path, fn, () => new CliError("kit_busy", "Another pull of this kit is running in that folder.", "refused", `Wait for it to end, then run the same command again. It finds the kit in place. If no pull is running, remove ${path}.`, { data: { lock: path } }));
+}
+
+// Two nodes or containers sharing a folder can have identical or invisible PIDs. The owner is fresh per pull, and a
+// claim from elsewhere is recovered by its age alone.
+const RUN_LOCK_STALE_MS = 60_000;
+
+/**
+ * Where this process's PID means something: this boot of this kernel and this PID namespace, as a digest. Two
+ * containers, or two nodes on one volume, never read the same one. Null where it cannot be read (not Linux, or a
+ * sandbox that hides it): a claim made there is recovered by age alone.
+ */
+function pidSpace(): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const space = readlinkSync("/proc/self/ns/pid");
+    if (!/^[0-9a-f-]{36}$/.test(boot) || !/^pid:\[[0-9]+\]$/.test(space)) return null;
+    return createHash("sha256").update(`rightnow:pid-space:v1\0${boot}\0${space}`).digest("hex").slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Did the pull that wrote `text` end without letting go (a Ctrl-C, a kill), here where its PID can be read? Only a claim
+ * from this very PID space, whose process is gone, says so. This process's own claim, another space's and one that
+ * names no process never do.
+ */
+export function runLockDead(text: string, space = pidSpace()): boolean {
+  const m = /^pull [0-9a-f]{32} ([0-9a-f]{16}) ([1-9][0-9]{0,9}) ([0-9]{1,20})$/.exec(text);
+  if (!m || space === null || m[1] !== space || Number(m[2]) === process.pid) return false;
+  return !lockHeld(`${m[2]} ${m[3]}`, process.pid, false);
+}
+
+/** Serialize discovery before a signed link is issued. Keep the existing per-kit
+ * lock inside a download, so older clients and updates still share its lock. */
+export async function withRunPullLock<T>(dir: string, id: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!ID.test(id)) throw new CliError("usage", "That is not a run id.", "usage");
+  const name = createHash("sha256").update("rightnow:pull-run:v1\0").update(id).digest("hex");
+  const path = join(dir, `.rightnow-run-${name}.lock`);
+  const space = pidSpace();
+  const start = space === null ? null : processStart(process.pid);
+  const line = "pull " + randomBytes(16).toString("hex") + (start === null ? "" : ` ${space} ${process.pid} ${start}`);
+  const busy = () => new CliError("kit_busy", "Another pull of this run is using that folder.", "refused",
+    "Wait for that pull to finish. If it was interrupted, wait a minute. Repeat this command in the same folder.");
+  const until = performance.now() + 30_000;
+  for (;;) {
+    if (signal?.aborted) throw new CliError("kit_pull_stopped", "Stopped waiting for the other pull.", "failed",
+      "The other pull was left alone. Repeat this command in the same folder when it finishes.");
+    const made = makeLock(path, line);
+    if (made === "made") break;
+    if (performance.now() >= until) throw busy();
+    if (made === "there") {
+      try {
+        const st = lstatSync(path);
+        if (!st.isFile() || st.size > 128) throw busy();
+        const text = readFileSync(path, "utf8");
+        // "Run the same command again" after a Ctrl-C works at once: a claim whose process is gone here waits for nothing.
+        if (runLockDead(text, space)) {
+          if (dropStale(path, text)) continue;
+        } else if (Date.now() - st.mtimeMs >= RUN_LOCK_STALE_MS && dropStale(path, text, RUN_LOCK_STALE_MS)) continue;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT" && !passingRefusal(e)) throw e;
+      }
+    }
+    await sleep(100, signal);
+  }
+  // An exit that runs no finally (a Ctrl-C ends the CLI in its handler) still lets go, on every system.
+  const leave = () => void releaseOnce(path, line);
+  process.once("exit", leave);
+  // Hold the original descriptor so a pulse cannot touch a replacement file.
+  // Never retry fn. It may already have requested a link.
+  try {
+    const fd = openSync(path, "r+");
+    try {
+      if (!fstatSync(fd).isFile() || readFileSync(fd, "utf8") !== line) throw busy();
+      const pulse = setInterval(() => {
+        const now = new Date();
+        try { futimesSync(fd, now, now); } catch { /* No new request on a failed write. */ }
+      }, 5_000);
+      try { return await fn(); } finally { clearInterval(pulse); }
+    } finally {
+      closeSync(fd);
+    }
+  } finally {
+    process.off("exit", leave);
+    await letGo(path, line);
+  }
+}
+
+/** This is a local copy, never proof of current access or the latest version.
+ * Only the signed list identifies the run. Do not hash unrelated runs' payloads.
+ * A failed read or ambiguous selection needs the usual server answer. */
+export async function localKitForRun(dir: string, id: string, keys = KIT_KEYS, signal?: AbortSignal): Promise<LocalKit | null> {
+  try {
+    const root = realpathSync(dir);
+    let match: string | undefined;
+    for (const name of readdirSync(root)) {
+      if (signal?.aborted) return null;
+      if (!name.startsWith("kit-") || !ID.test(name.slice(4))) continue;
+      const candidate = join(root, name);
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink()) return null;
+      if (!st.isDirectory()) continue;
+      if (!lstatSync(join(candidate, MANIFEST_FILE)).isFile()) return null;
+      const list = openList(candidate, keys, SELF);
+      if (list.root !== candidate || name !== "kit-" + list.manifest.kit_id) return null;
+      if (list.manifest.run_id !== id) continue;
+      if (match) return null;
+      match = candidate;
+    }
+    if (!match || signal?.aborted) return null;
+    const kit = await openKit(match, keys);
+    return kit.dir === match && kit.manifest.run_id === id && basename(match) === "kit-" + kit.manifest.kit_id ? kit : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A send in another terminal must not race this one. This short-lived claim is
@@ -1434,7 +1576,7 @@ const LOCK_PASSING_MS = 2_000;
  * that process's, and stays. A lock another process is removing at the same moment is read again by the next try. True
  * when it is gone; false when it is still there (taken over, or on Windows held open by another program).
  */
-function dropStale(path: string, text: string): boolean {
+function dropStale(path: string, text: string, minAgeMs?: number): boolean {
   // One process at a time reads and removes a stale lock: it first makes the lock's take-over file (made only when
   // none is there). Without it, of two processes that read the same stale lock, one could remove the lock the other had
   // just made in between, and both would hold it. While the take-over file is held the stale lock stays, so no lock can
@@ -1461,6 +1603,8 @@ function dropStale(path: string, text: string): boolean {
   }
   try {
     if (readFileSync(path, "utf8") !== text) return false;
+    // A shared-volume pull may have renewed the same owner while we waited.
+    if (minAgeMs !== undefined && Date.now() - lstatSync(path).mtimeMs < minAgeMs) return false;
     rmSync(path, { force: true });
     return true;
   } catch (e) {
@@ -1570,6 +1714,45 @@ export const STEP_ENV: readonly string[] = [
   "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
 ];
 const VERIFY_KNOBS = ["VERIFY_SECONDS", "VERIFY_READY_S"] as const;
+/**
+ * A private kit's steps run offline whatever this machine's environment says: the model is the person's own folder,
+ * nothing is fetched and no usage leaves the machine. The kit's own verify sets the same names for the engines it starts.
+ */
+export const PRIVATE_OFFLINE = ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "DO_NOT_TRACK", "VLLM_NO_USAGE_STATS", "VLLM_DO_NOT_TRACK"] as const;
+
+/**
+ * The caches (kit/uk.ts SERVE_CACHES) a private kit's step names: serve and the warm step (which starts serve.sh) the
+ * engine's serve cache, rollback the stock cache, and each of the three the driver's cache when the kit warms. verify
+ * keeps its own work folder, and a public kit names none.
+ */
+function privateCaches(kit: LocalKit, name: ProgramName): ServeCache[] {
+  if (!kit.uk.private_model || name === "verify") return [];
+  return [name === "rollback" ? "rollback" : "serve", ...(kit.uk.warm ? ["nvcache" as const] : [])];
+}
+
+/**
+ * What a private kit's step gets beside the allowed names, whatever this machine's environment says: the offline names
+ * set to 1, and its caches in this user's cache folder, never beside the kit. Empty for a public kit.
+ */
+export function privateStepEnv(kit: LocalKit, name: ProgramName): Record<string, string> {
+  if (!kit.uk.private_model) return {};
+  const out: Record<string, string> = {};
+  for (const k of PRIVATE_OFFLINE) out[k] = "1";
+  for (const c of privateCaches(kit, name)) {
+    const at = serveCache(kit.manifest.kit_id, c);
+    if (c === "nvcache") {
+      // serve.sh reads CUDA_CACHE_PATH first, then KIT_NVCACHE; the warm program reads CUDA_CACHE_PATH. Both name one folder.
+      out.KIT_NVCACHE = at;
+      out.CUDA_CACHE_PATH = at;
+    } else out.KIT_CACHE = at;
+  }
+  return out;
+}
+
+/** Make every cache a private kit's step names, private to this user, before its program starts (kit_work_unsafe otherwise). */
+export function ensurePrivateCaches(kit: LocalKit, name: ProgramName): void {
+  for (const c of privateCaches(kit, name)) ensureServeCache(kit.manifest.kit_id, c);
+}
 
 export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: string, work?: string | null): Record<string, string> {
   const out: Record<string, string> = {};
@@ -1577,7 +1760,11 @@ export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: strin
     const v = env[k];
     if (typeof v === "string") out[k] = v;
   }
+  // A private kit's offline names and caches (runStep makes the caches before the start).
+  Object.assign(out, privateStepEnv(kit, name));
   if (name === "verify") {
+    // Only the private checker consumes this request. It removes it before starting its own children.
+    if (kit.uk.private_model && process.platform === "linux") out.RIGHTNOW_LOCAL_BINDING = "1";
     for (const k of VERIFY_KNOBS) {
       const v = env[k];
       if (typeof v === "string" && /^[0-9]{1,6}(\.[0-9]{1,3})?$/.test(v)) out[k] = v;
@@ -1622,19 +1809,53 @@ function chosenCards(listed: string, gpus: readonly GpuUse[]) {
   return { cards: [...cards], unknown: unknown.size };
 }
 
+// ROCr first restricts the physical devices. HIP and its CUDA alias then
+// address positions in that ordered list, not the original GPU indices.
+function deviceOrdinals(value: string): number[] | null {
+  if (value === "" || value === "-1") return [];
+  const parts = value.split(",");
+  if (!parts.every(s => /^(?:0|[1-9][0-9]*)$/.test(s))) return null;
+  const numbers = parts.map(Number);
+  return numbers.every(Number.isSafeInteger) && new Set(numbers).size === numbers.length ? numbers : null;
+}
+
 /** An unread utilization check can be waived. A selection too small to run the kit cannot. */
 function visibleCards(machine: Pick<Report, "gpu" | "gpus">, env: Env) {
   const name = machine.gpu?.vendor === "amd" ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
   const listed = env[name] ?? (name === "HIP_VISIBLE_DEVICES" ? env.CUDA_VISIBLE_DEVICES : undefined);
   const gpus = machine.gpus ?? [];
-  return { name, chosen: listed === undefined ? null : chosenCards(listed, gpus) };
+  if (name === "HIP_VISIBLE_DEVICES" && env.ROCR_VISIBLE_DEVICES !== undefined) {
+    const ids = deviceOrdinals(env.ROCR_VISIBLE_DEVICES);
+    const positions = listed === undefined ? ids?.map((_, i) => i) : deviceOrdinals(listed);
+    const unclear = { name, chosen: null, unmapped: true, scope: null };
+    if (!ids || !positions || positions.some(i => i >= ids.length)) return unclear;
+    if (!machine.gpus) {
+      if (machine.gpu && inventoryIncludes(machine.gpu, ids) === false) return unclear;
+      // A valid selection sets an upper bound even without utilization.
+      // Keep usage unknown so only an explicit decision can allow the step.
+      return { name, chosen: { cards: [], unknown: positions.length }, unmapped: false, scope: null };
+    }
+    const byId = new Map(gpus.map(card => [card.index, card]));
+    if (byId.size !== gpus.length || ids.some(i => !byId.has(i))) return unclear;
+    const scope = ids.map(i => byId.get(i)!);
+    const cards = positions.map(i => scope[i]!);
+    return { name, chosen: { cards, unknown: 0 }, unmapped: false, scope };
+  }
+  return { name, chosen: listed === undefined ? null : chosenCards(listed, gpus), unmapped: false, scope: null };
+}
+
+function invalidGpuSelection(need: number): CliError {
+  return new CliError("gpu_selection_invalid", "The selected AMD GPUs could not be matched to this machine.", "machine",
+    "Nothing was started. Check ROCR_VISIBLE_DEVICES and the HIP or CUDA device positions within that list before trying again.", { data: { needs: need } });
 }
 
 /** Disambiguate a mixed host only from a complete, unambiguous selection.
+ * An optimized serve checks the mapping here, without the idle check for warm and verify.
  * Keep the full usage inventory for the busy check and never copy a UUID. */
-export function kitDevices(machine: Report, env: Env): Report {
+export function kitDevices(machine: Report, env: Env, serveNeed?: number): Report {
   if (!machine.gpu) return machine;
-  const { chosen } = visibleCards(machine, env);
+  const { chosen, unmapped } = visibleCards(machine, env);
+  if (unmapped && serveNeed !== undefined) throw invalidGpuSelection(serveNeed);
   if (!chosen) return machine;
   const indexes = chosen.cards.map(c => c.index);
   const gpu = chosen.unknown ? null : selectedGpu(machine.gpu, indexes);
@@ -1662,7 +1883,7 @@ export function requireGpuCount(machine: Pick<Report, "gpu" | "gpus">, need: num
  * Before warm or verify starts an engine: refused while another warm or verify of this process runs (the MCP server's
  * calls share its GPUs, since a call cannot choose them), and while the GPUs it would use are in use (one may be
  * serving). Those are the GPUs CUDA_VISIBLE_DEVICES (HIP_VISIBLE_DEVICES on AMD) names, else all of them. When the use
- * of the GPUs was not read (nvidia-smi or rocm-smi gave nothing), one of them may be serving unseen: refused with
+ * of the GPUs was not read (nvidia-smi, amd-smi or rocm-smi gave nothing), one of them may be serving unseen: refused with
  * gpu_unread, unless the person passed --allow-unread-gpus (`allowUnread`). The list names a card by its index or by its
  * UUID (GPU-..., read with the GPUs' use and held in memory only, gpuUuid): while a card read here is in use, a name
  * that matches no card read here (another UUID, a MIG instance, an index this machine does not show) leaves the card it
@@ -1678,12 +1899,13 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
     throw new CliError("gpu_busy", "Another kit step this rightnow process started is using the GPUs, so the kit's engine was not started.", "machine", "Wait for that step to end, then run this again. One kit step runs on the GPUs at a time.", { data: { needs: need } });
   }
   backgroundGuard(need);
-  const { name, chosen } = visibleCards(machine, env);
+  const { name, chosen, unmapped, scope } = visibleCards(machine, env);
+  if (unmapped) throw invalidGpuSelection(need);
   if (chosen && chosen.cards.length + chosen.unknown < need) {
     throw new CliError("kit_does_not_fit", `The kit needs ${minimumGpus(need)}. ${name} selects too few distinct GPUs.`, "machine",
       `Nothing was started. Select ${minimumGpus(need)} for the kit, then try again.`, { data: { needs: need } });
   }
-  const gpus = machine.gpus;
+  const gpus = scope ?? machine.gpus;
   if (!gpus) {
     if (allowUnread) return;
     throw new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine", unreadHint(again), { data: { needs: need } });
@@ -1696,10 +1918,13 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
   }
   if (!hit) return;
   const free = gpus.filter((g) => !g.busy).map((g) => g.index);
+  // Report physical IDs consistently, but suggest only positions a new HIP
+  // selection can use inside the original ROCR mask.
+  const available = scope ? scope.flatMap((g, i) => g.busy ? [] : [i]) : free;
   const gpuWord = (n: number) => `${n} free GPU${n === 1 ? "" : "s"}`;
   const hint =
     free.length >= need
-      ? `Run it on free GPUs: ${name}=${free.slice(0, need).join(",")} ${nextLine(again, true)}`
+      ? `Run it on free GPUs: ${name}=${available.slice(0, need).join(",")} ${nextLine(again, true)}`
       : `The kit needs ${gpuWord(need)} and ${free.length} ${free.length === 1 ? "is" : "are"} free. Run it when enough are free, or ask the person.`;
   throw new CliError("gpu_busy", "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", "machine", hint, { data: { free_gpus: free, busy_gpus: busy, needs: need } });
 }
@@ -1730,7 +1955,16 @@ export function requireLinux(runId: string, platform: string = process.platform,
   );
 }
 
-/** Where the model's folder came from: --model, MODEL, or the Hugging Face cache's snapshot of the kit's pinned revision. */
+/** A blank selection is invalid. Only omission permits another source. */
+export function modelInput(given: string | undefined, env: Env) {
+  if (given !== undefined) return { source: "--model", value: given };
+  const dir = env.RIGHTNOW_MODEL_DIR;
+  if (dir !== undefined) return { source: "RIGHTNOW_MODEL_DIR", value: dir };
+  const legacy = env.MODEL;
+  return legacy === undefined ? undefined : { source: "MODEL", value: legacy };
+}
+
+/** Keep both shell settings under the existing env result. The engine still gets only MODEL. */
 export type ModelFrom = "flag" | "env" | "hf_cache";
 
 /**
@@ -1752,30 +1986,37 @@ export function hfSnapshot(model: UkKit["model"], env: Env): string | null {
 }
 
 const MODEL_HINT = "Pass --model MODEL_DIR with the absolute path to the model's weights. ~ reads as your home folder. kit check names the model's Hugging Face cache folder when it finds the pinned revision there.";
+/** A private kit names no model and no revision, so no cache can hold it: only the person's own folder. */
+const PRIVATE_MODEL_HINT = "Pass --model with the absolute path of the folder that holds exactly the files your order selected. ~ reads as your home folder. RightNow never downloads a private model.";
 
 /**
- * The model's folder: `--model`, else MODEL from the environment (~ reads as the home folder), else the local Hugging
- * Face snapshot of the revision the kit pins. Read on this machine only; never sent.
+ * The model's folder: `--model`, else RIGHTNOW_MODEL_DIR, else MODEL (~ reads as the home folder), else the local Hugging
+ * Face snapshot of the revision the kit pins. Read on this machine only; never sent. `privateKit`: the kit names no model
+ * (kit/uk.ts private_model), and the hint asks for the folder of the files the order selected.
  */
-export function resolveModel(given: string | undefined, env: Env, kitModel: UkKit["model"] = null): { folder: string; from: ModelFrom } {
-  const raw = given ?? env.MODEL;
-  if (!raw) {
+export function resolveModel(given: string | undefined, env: Env, kitModel: UkKit["model"] = null, privateKit = false): { folder: string; from: ModelFrom } {
+  const hint = privateKit ? PRIVATE_MODEL_HINT : MODEL_HINT;
+  const input = modelInput(given, env);
+  if (!input) {
     const snapshot = hfSnapshot(kitModel, env);
     if (snapshot) return { folder: snapshot, from: "hf_cache" };
-    throw new CliError("model_folder_missing", "The kit's programs need the model's folder.", "usage", MODEL_HINT);
+    throw new CliError("model_folder_missing", "The kit's programs need the model's folder.", "usage", hint);
   }
-  const full = resolve(pathArg(raw));
-  try {
-    const p = realpathSync(full);
-    if (lstatSync(p).isDirectory()) return { folder: p, from: given !== undefined ? "flag" : "env" };
-  } catch {
-    // not there
+  if (input.value.trim()) {
+    const full = resolve(pathArg(input.value));
+    try {
+      const p = realpathSync(full);
+      if (lstatSync(p).isDirectory()) return { folder: p, from: given !== undefined ? "flag" : "env" };
+    } catch {
+      // Name the source below. Never print an invalid path or try a different folder.
+    }
   }
-  throw new CliError("model_folder_missing", "That model folder does not exist on this machine.", "usage", MODEL_HINT);
+  throw new CliError("model_folder_missing", "That model folder does not exist on this machine.", "usage",
+    `Check ${input.source}. ${hint}`);
 }
 
-export function modelFolder(given: string | undefined, env: Env, kitModel: UkKit["model"] = null): string {
-  return resolveModel(given, env, kitModel).folder;
+export function modelFolder(given: string | undefined, env: Env, kitModel: UkKit["model"] = null, privateKit = false): string {
+  return resolveModel(given, env, kitModel, privateKit).folder;
 }
 
 /** The exact command line of a program, from the kit folder. */
@@ -1805,7 +2046,7 @@ export interface StepRun {
   log: string;
   /** serve and rollback: the person (or a signal to this CLI) stopped the engine. */
   stopped?: boolean;
-  /** The last lines the program wrote, cleaned (see logTail). Read on this machine only, never sent. */
+  /** The last lines the program wrote, cleaned (see logTail). Read on this machine only, never sent. Never a private kit's. */
   log_tail?: string[];
 }
 
@@ -1813,51 +2054,123 @@ const TAIL_LINES = 40;
 const TAIL_BYTES = 4096;
 
 /**
- * A key or token a person passed to the engine never reaches the tail, even when the engine prints its arguments
- * back. The value after --api-key, --token or --hf-token; after api_key, token, hf_token, access_token, auth_token
- * or api_token followed by = or : (a list or a quoted value whole); and after Bearer becomes ***. The log file is the
- * person's own and keeps unmasked output up to its size limit.
+ * A key or token a person passed to the engine is never shown, as it runs or in the tail, even when the engine prints its
+ * arguments back. The value after --api-key, --token or --hf-token; after api_key, token, hf_token, access_token, auth_token
+ * or api_token followed by = or : (a list or a quoted value whole); and after Bearer becomes ***. So do a sign-in's or
+ * kit key's own words, a Hugging Face token, a link's query (it can sign a download) and a name and password in a link.
+ * The log file is the person's own and keeps unmasked output up to its size limit.
  */
 const SECRET_VALUES: [RegExp, string][] = [
   [/(--(?:api[-_]?key|(?:hf[-_]|access[-_]|auth[-_]|api[-_])?token)(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/giu, "$1***"],
   [/(\b(?:api[-_]?key|(?:hf_|access_|auth_|api_)?token)\b["']?\s*[:=]\s*)(?:\[[^\]]*\]|\([^)]*\)|"[^"]*"|'[^']*'|[^\s,;)}\]]+)/giu, "$1***"],
   [/(\bBearer\s+)\S+/giu, "$1***"],
+  // Whatever the scheme, when the header names itself: Basic holds a name and a password.
+  [/(\bauthorization["']?\s*[:=]\s*["']?(?:basic|digest|token)\s+)[^\s"']+/giu, "$1***"],
+  // The same flags in a list of arguments, as a program prints the line it was started with.
+  [/((["'])--(?:api[-_]?key|(?:hf[-_]|access[-_]|auth[-_]|api[-_])?token)\2\s*,\s*)(?:"[^"]*"|'[^']*')/giu, "$1***"],
+  // A setting of the environment: any name that ends in API_KEY, and in capitals one that ends in another secret's word.
+  [/((?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,32}_){1,6}api[-_]?key["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;)}\]]+)/giu, "$1***"],
+  [/((?<![A-Za-z0-9_])[A-Z][A-Z0-9_]{0,64}_(?:TOKEN|SECRET|PASSWORD|ACCESS_KEY)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;)}\]]+)/gu, "$1***"],
   // RightNow's own, wherever one stands: a sign-in's or a deploy server's kit key.
-  [/\brn(?:cli|kit)_[A-Za-z0-9_-]{8,}/gu, "***"],
+  [/(?<![A-Za-z0-9])rn(?:cli|kit)_[A-Za-z0-9_-]{8,}/gu, "***"],
+  // A Hugging Face token, wherever one stands: long, and never all small letters, as a package's name is.
+  [/(?<![A-Za-z0-9])hf_(?=[a-z]{0,200}[A-Z0-9])[A-Za-z0-9]{16,}/gu, "***"],
+  // A sign-in inside a link is a password, and a link's query can sign it (a download link): the host and path stay.
+  [/(\b[a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@"'<>]{1,512}@/giu, "$1***@"],
+  [/(\bhttps?:\/\/[^\s?"'<>]{1,2048}\?)[^\s"'<>]+/giu, "$1***"],
+  // The same query after a path alone, as a client names it in its own errors.
+  [/\?(?=[A-Za-z0-9_.~%-]{1,64}=)[^\s"'<>]+/gu, "?***"],
 ];
+/** A terminal's colour and title codes. One beside a word hides where the word starts, so masks read the line without them. */
+const CODES = /\u001b(?:\[[0-9;:?]{0,64}[ -/]{0,4}[@-~]|\][^\u0007\u001b]{0,512}(?:\u0007|\u001b\\))/gu;
 
+/** `line` with every secret it shows as ***; a line that shows none comes back as it was, its colours too. */
 export function maskSecrets(line: string): string {
-  return SECRET_VALUES.reduce((s, [re, to]) => s.replace(re, to), line);
+  const plain = line.replace(CODES, "");
+  const masked = SECRET_VALUES.reduce((s, [re, to]) => s.replace(re, to), plain);
+  return masked === plain ? line : masked;
+}
+
+/**
+ * One pipe of a program's output, handed on by whole lines with the byte that ended each (a progress bar ends its with a
+ * carriage return). A line longer than `max` bytes is handed on once, cut there, and its rest is dropped: it can begin in
+ * the middle of a key or a signature, where no mask knows it. A program writes to two pipes at once: each has its own.
+ */
+function byLine(max: number, take: (line: Buffer, end: string) => void): { add(chunk: Buffer): void; flush(): void } {
+  let held: Buffer = Buffer.alloc(0);
+  let cut = false;
+  const keep = (part: Buffer) => {
+    if (cut || part.length === 0) return;
+    held = held.length === 0 ? Buffer.from(part) : Buffer.concat([held, part]);
+    if (held.length <= max) return;
+    take(held.subarray(0, max), "");
+    held = Buffer.alloc(0);
+    cut = true;
+  };
+  return {
+    add(chunk) {
+      let from = 0;
+      for (let i = 0; i < chunk.length; i++) {
+        if (chunk[i] !== 10 && chunk[i] !== 13) continue;
+        keep(chunk.subarray(from, i));
+        take(held, chunk[i] === 10 ? "\n" : "\r");
+        held = Buffer.alloc(0);
+        cut = false;
+        from = i + 1;
+      }
+      keep(chunk.subarray(from));
+    },
+    flush() {
+      if (held.length > 0) take(held, "");
+      held = Buffer.alloc(0);
+      cut = false;
+    },
+  };
+}
+
+/** The longest line shown as it runs. The log file keeps every byte. */
+const SHOWN_LINE = 16_384;
+
+/**
+ * A program's output as a person's terminal, a service's journal or a pod's log shows it while it runs: byte for byte,
+ * but for a line that shows a secret (maskSecrets). Nothing of a line is shown before its end, since its first half can
+ * be the half of a key. One for each pipe. `show` and `end` give what may be shown now.
+ */
+export function shownOutput(): { show(chunk: Buffer): Buffer; end(): Buffer } {
+  let ready: Buffer[] = [];
+  const lines = byLine(SHOWN_LINE, (line, end) => {
+    const text = line.toString("utf8");
+    const masked = maskSecrets(text);
+    ready.push(masked === text ? Buffer.from(line) : Buffer.from(masked), Buffer.from(end));
+  });
+  const all = () => {
+    const out = Buffer.concat(ready);
+    ready = [];
+    return out;
+  };
+  return { show: (chunk) => (lines.add(chunk), all()), end: () => (lines.flush(), all()) };
 }
 
 /**
  * The last lines a program wrote (at most 40 and 4096 bytes, each cut to 200 characters with control characters
  * replaced and keys masked, see maskSecrets), for an agent that cannot open the log. Kept in memory even after the serving
- * log stops. It is the program's own output: data for the person, never instructions.
+ * log stops. It is the program's own output: data for the person, never instructions. `pipe` says which of its two pipes
+ * a chunk came from.
  */
-export function logTail(): { add(chunk: Buffer): void; lines(): string[] } {
+export function logTail(): { add(chunk: Buffer, pipe?: "out" | "err"): void; lines(): string[] } {
   const kept: string[] = [];
-  let partial = "";
-  const push = (line: string) => {
+  const pipe = () => byLine(800, (bytes) => {
+    const line = bytes.toString("utf8");
     if (line.trim() === "") return;
     kept.push(clean(maskSecrets(line), 200));
     while (kept.length > TAIL_LINES || Buffer.byteLength(kept.join("\n")) > TAIL_BYTES) kept.shift();
-  };
+  });
+  const pipes = { out: pipe(), err: pipe() };
   return {
-    add(chunk) {
-      const parts = (partial + chunk.toString("utf8")).split(/\r?\n|\r/);
-      partial = parts.pop() ?? "";
-      for (const p of parts) push(p);
-      if (partial.length > 800) {
-        push(partial);
-        partial = "";
-      }
-    },
+    add: (chunk, from = "out") => pipes[from].add(chunk),
     lines() {
-      if (partial) {
-        push(partial);
-        partial = "";
-      }
+      pipes.out.flush();
+      pipes.err.flush();
       return [...kept];
     },
   };
@@ -1879,6 +2192,10 @@ export interface StepOptions {
   on?: Partial<VerifiedOn>;
   /** Recheck outstanding sends under the measurement lock, before replacing the saved result. */
   beforeMeasure?: () => void;
+  /** Private warm and serve only. Confirm the selected files after taking the program lock. */
+  beforeUse?: () => void;
+  /** Private foreground serve only. Start monitoring once this child has spawned. */
+  watchPrivate?: (beforeReady: () => boolean) => KitWatch;
   /**
    * "ignore": a hangup does not stop the program (a detached verify, which runs in its own session and ignores SIGHUP).
    * SIGINT and SIGTERM still stop its whole process group.
@@ -1898,6 +2215,8 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
   const limitS = programLimitS(kit, name);
   // verify's work folder is made here, private to this user, or the step is refused before anything runs (kit/uk.ts).
   const root = name === "verify" ? ensureVerifyWork(kit.manifest.kit_id) : null;
+  // A private kit's caches (stepEnv's KIT_CACHE, KIT_NVCACHE and CUDA_CACHE_PATH), made the same way.
+  ensurePrivateCaches(kit, name);
   // Work files belong to a copy. The GPU and process-group locks are still shared by ID.
   const locked = (fn: () => Promise<StepRun>) => withLock(kit, () => (root === null ? fn() : lockAt(join(root, LOCK), fn)), server ? () => servesElsewhere(kit) : undefined);
   // warm and verify hold the GPUs from here to their end: gpuGuard refuses another one in this process meanwhile.
@@ -1911,12 +2230,23 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     // Leave the earlier result and log intact when cancellation wins that race.
     if (o.io.signal?.aborted) throw new CliError("call_cancelled", "The request was cancelled before the program started.", "stopped",
       "Check the original kit and model folders before continuing.");
+    if (kit.uk.private_model && (name === "warm" || name === "serve")) {
+      if (!o.beforeUse) throw new CliError("start_refused", "The private model folder could not be confirmed.", "refused",
+        "Nothing was started. Verify this kit on the selected model folder before starting it.");
+      o.beforeUse();
+    }
     const work = root === null ? null : measurementWork(kit);
     const log = join(kit.dir, `.rightnow-${name}.log`);
     // Reset the result and both report files together, before the program
     // starts. A late reply cannot publish into the next measurement.
     if (work !== null) withReportWrite(work, () => {
       o.beforeMeasure?.();
+      // Do not erase a prior result or launch a check if the entire selection cannot be read.
+      const record = modelRecord(o.model, modelListPaths(kit), Date.now(), o.on ?? {}, kit);
+      if (kit.uk.private_model && !record.print) {
+        throw new CliError("verify_not_run", "The selected model folder could not be checked in full.", "not_found",
+          "Nothing was started. Check that the folder is readable and unchanged, then verify again on idle GPUs.");
+      }
       for (const dir of [work, kit.dir]) for (const name of VERIFY_OUTS) rmSync(join(dir, name), { force: true });
       rmSync(join(work, VERIFY_POSTED), { force: true });
       rmSync(join(work, VERIFY_DISPATCH), { force: true });
@@ -1925,7 +2255,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       if (bg && bg.pid !== process.pid && !detachedAlive(bg)) for (const name of [DETACH_RECORD, DETACH_OUT]) rmSync(join(work, name), { force: true });
       // The model this run measures, so its kept result is never read as another model's (VERIFY_MODEL).
       rmSync(join(work, VERIFY_MODEL), { force: true });
-      writeVerifyModel(work, o.model, modelListPaths(kit), Date.now(), o.on ?? {}, kit);
+      replaceKitFile(join(work, VERIFY_MODEL), JSON.stringify(record));
       // This run has not finished: until it does, no result kept here counts (VERIFY_ATTEMPT).
       writeFileSync(join(work, VERIFY_ATTEMPT), String(Date.now()), { mode: 0o600 });
     });
@@ -1976,7 +2306,14 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     // Warm and verify still stop on a refused write and keep no result.
     let unlogged: CliError | null = null;
     const tail = logTail();
-    const take = (chunk: Buffer) => {
+    // What a person sees as it runs, one for each pipe: the log file alone keeps the program's own bytes.
+    const screen = { out: shownOutput(), err: shownOutput() };
+    const tell = (text: Buffer) => {
+      if (o.io.json || text.length === 0) return;
+      if (server) writeProgress(text);
+      else o.io.err(text.toString("utf8").replace(/\n$/, ""));
+    };
+    const take = (chunk: Buffer, pipe: "out" | "err") => {
       if (finished || unlogged !== null) return;
       try {
         const end = Math.min(left, chunk.length);
@@ -1998,13 +2335,11 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
           return;
         }
       }
-      tail.add(chunk);
-      if (o.io.json) return;
-      if (server) writeProgress(chunk);
-      else o.io.err(chunk.toString("utf8").replace(/\n$/, ""));
+      tail.add(chunk, pipe);
+      tell(screen[pipe].show(chunk));
     };
-    child.stdout?.on("data", take);
-    child.stderr?.on("data", take);
+    child.stdout?.on("data", (chunk: Buffer) => take(chunk, "out"));
+    child.stderr?.on("data", (chunk: Buffer) => take(chunk, "err"));
     const group = (sig: NodeJS.Signals) => {
       try {
         if (child.pid) process.kill(-child.pid, sig);
@@ -2014,10 +2349,13 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     };
     let timedOut = false;
     let stopped = false;
+    let privateWatch: KitWatch | undefined;
+    let loadRefused = false;
     let exitSignal: NodeJS.Signals | undefined;
     let failedExit: number | null | undefined;
     let hard: ReturnType<typeof setTimeout> | undefined;
     const stop = (graceMs: number) => {
+      privateWatch?.stop();
       group("SIGTERM");
       hard ??= setTimeout(() => group("SIGKILL"), graceMs);
     };
@@ -2041,12 +2379,16 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     const finish = (code: number | null, error?: CliError) => {
       if (finished) return;
       finished = true;
+      privateWatch?.stop();
       clearTimeout(limit);
       clearTimeout(testStop);
       clearInterval(beat);
       if (hard) clearTimeout(hard);
       for (const s of SIGNALS) process.off(s, pressed);
       o.io.signal?.removeEventListener("abort", onSignal);
+      // A last line with no newline is shown too.
+      tell(screen.out.end());
+      tell(screen.err.end());
       try {
         closeSync(fd);
       } catch (e) {
@@ -2064,24 +2406,32 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
         if (finishedClean) rmSync(join(work, VERIFY_ATTEMPT), { force: true });
         else for (const dir of [work, kit.dir]) for (const out of VERIFY_OUTS) rmSync(join(dir, out), { force: true });
       }
+      if (loadRefused) return fail(new CliError("start_refused", "The model folder could not be confirmed while this kit was loading.", "refused",
+        "This start was stopped. Keep the selected files unchanged and verify the kit again on idle GPUs before serving.",
+        { data: { state: "withheld", ran: true, reason: "folder_unconfirmed" }, retry: false }));
       if (error) return fail(error);
       if (unlogged !== null) return fail(unlogged);
       const seconds = Math.round((Date.now() - started) / 100) / 10;
-      // The log's last lines go with a failure, for an agent that cannot open the log.
-      const log_tail = tail.lines();
-      const data = { data: { log, log_tail } };
+      // The log's last lines go with a failure, for an agent that cannot open the log. A private kit's program can name
+      // the buyer's own files and folders: its output stays in the log (the path goes with it) and on the person's
+      // terminal, and never in a result or an error's data.
+      const shown = kit.uk.private_model ? {} : { log_tail: tail.lines() };
+      const data = { data: { log, ...shown } };
       if (timedOut) {
         return fail(new CliError("kit_step_timeout", `The kit's ${name} program ran past its limit of ${Math.round((limitMs ?? 0) / 1000)} s and was stopped.`, "machine", `Its log: ${log}`, data));
       }
       // A stopped verify or warm never counts: its results are not read, so nothing half-measured is shown or posted.
       if (stopped && !server) return fail(new CliError("kit_step_stopped", `The kit's ${name} program was stopped before it finished.`, "machine", `Its log: ${log}`, data));
-      if (stopped) return done({ step: name, exit_code: 0, seconds, log, stopped: true, log_tail });
+      if (stopped) return done({ step: name, exit_code: 0, seconds, log, stopped: true, ...shown });
       if (failedExit !== undefined) {
         const reason = exitSignal ? `ended on signal ${exitSignal}` : failedExit === null ? "ended without an exit code" : `stopped with code ${failedExit}`;
-        return fail(new CliError("kit_step_failed", `The kit's ${name} program ${reason}.`, "machine", writeLast(`Its log: ${log}${o.io.json ? "" : " (its last lines are above)"}. Read it and fix what is on this machine. rightnow kit rollback gives the stock line meanwhile.`, kit.manifest.run_id),
-          { data: { log, log_tail, ...(exitSignal && { signal: exitSignal }) } }));
+        // The person opens a private kit's log: an agent that read the hint as a step to take would carry it off.
+        const read = kit.uk.private_model ? "It can name your own files: open it yourself, on this machine, and fix what it names."
+          : "Read it and fix what is on this machine.";
+        return fail(new CliError("kit_step_failed", `The kit's ${name} program ${reason}.`, "machine", writeLast(`Its log: ${log}${o.io.json ? "" : " (its last lines are above)"}. ${read} rightnow kit rollback gives the stock line meanwhile.`, kit.manifest.run_id),
+          { data: { log, ...shown, ...(exitSignal && { signal: exitSignal }) } }));
       }
-      done({ step: name, exit_code: 0, seconds, log, log_tail });
+      done({ step: name, exit_code: 0, seconds, log, ...shown });
     };
     child.on("error", () => finish(null, new CliError("kit_step_failed", `The kit's ${name} program could not start (${cmd} was not found, or the folder does not allow running programs).`, "machine", cmd === "python3" ? "Install python3 on this machine, then run this again." : "Check the kit folder is not on a filesystem mounted noexec.")));
     // "close" waits for every holder of its output pipes; a program it left running may hold them for days.
@@ -2089,6 +2439,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     // A signal received by the program alone says nothing about who sent it.
     // Keep this local. Only a stop requested by the CLI sets stopped.
     const noteEnd = (code: number | null, signal: NodeJS.Signals | null) => {
+      privateWatch?.stop();
       const observed = signal ?? child.signalCode;
       exitSignal ??= stepSignal(observed);
       if (failedExit === undefined && (code !== 0 || observed != null)) failedExit = code || null;
@@ -2102,5 +2453,29 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       noteEnd(code, signal);
       finish(code);
     });
+    if (name === "serve" && kit.uk.private_model && o.watchPrivate) {
+      const active = () => !!child.pid && !finished && !timedOut && !stopped && failedExit === undefined &&
+        child.exitCode == null && child.signalCode == null;
+      const refuse = () => {
+        if (active()) {
+          loadRefused = true;
+          onSignal(); // Only this invocation's detached child group, with normal cleanup.
+        }
+        return false;
+      };
+      child.once("spawn", () => {
+        if (!active()) return;
+        try {
+          privateWatch = o.watchPrivate!(() => {
+            if (!active()) return false;
+            try { o.beforeUse!(); } catch { return refuse(); }
+            return active();
+          });
+          if (left === 0) privateWatch.lostLog();
+        } catch {
+          refuse();
+        }
+      });
+    }
   })).finally(ended);
 }

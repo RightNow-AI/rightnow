@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { CliError, EXIT, forRun, OPTIMIZATIONS_PAGE, reportedHint, reportTo, runPage, SUPPORT_PAGE, supportPage, writeLast } from "../src/core/errors.ts";
 import { homeFolder, pathArg } from "../src/core/files.ts";
-import { emit, emitError, event, mcpEntry, nextStep, personHint, selfBin, shellQuote, type AgentEvent, type Io } from "../src/core/output.ts";
+import { RESULT_SCHEMA, emit, emitError, event, mcpEntry, nextStep, personHint, selfBin, shellQuote, type AgentEvent, type Io } from "../src/core/output.ts";
 import { pathWord } from "./path-word.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { marks } from "../src/core/style.ts";
@@ -23,6 +23,7 @@ import { deploy } from "../src/kit/deploy.ts";
 import { deployRecord, REAL_SYSTEM, selectionOf, type StartSystem } from "../src/kit/deploy-start.ts";
 import { checkKit, fits, gpuFit, KIT_COMMANDS, onJournal, serverKit, stepCommand, VERIFY_POST_MS, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
+import { modelListPaths } from "../src/kit/weights.ts";
 /** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
 const VERIFY_OUT = "uk-verify-out.v1";
 import { updateKit, updateText } from "../src/kit/update.ts";
@@ -78,10 +79,10 @@ describe("the shapes every command shares", () => {
     const next = [nextStep(["kit", "verify"], { name: "dir", value: "/k" }, { model: "/m", last: true, post: undefined })];
     const a = capture(true);
     expect(emit(a, { command: "kit warm", data: { x: 1 }, next })).toBe(0);
-    expect(JSON.parse(a.outs[0]!)).toEqual({ ok: true, command: "kit warm", data: { x: 1 }, next });
+    expect(JSON.parse(a.outs[0]!)).toEqual({ ok: true, command: "kit warm", schema: RESULT_SCHEMA, exit: 0, data: { x: 1 }, next });
     const b = capture(true);
     emit(b, { command: "version", data: {} });
-    expect(Object.keys(JSON.parse(b.outs[0]!))).toEqual(["ok", "command", "data"]);
+    expect(Object.keys(JSON.parse(b.outs[0]!))).toEqual(["ok", "command", "schema", "exit", "data"]);
   });
 
   test("a next step is the command line and the same MCP tool call", () => {
@@ -98,7 +99,7 @@ describe("the shapes every command shares", () => {
     const e = new CliError("kit_step_failed", "The kit's verify program stopped with code 3.", "machine", "Its log: /k/.rightnow-verify.log", { next, data: { log_tail: ["boom"] } });
     const a = capture(true);
     expect(emitError(a, "kit verify", e)).toBe(8);
-    expect(JSON.parse(a.outs[0]!)).toEqual({ ok: false, command: "kit verify", error: { code: "kit_step_failed", message: e.message, hint: e.hint, exit: 8, retry_safe: false, data: { log_tail: ["boom"] } }, untrusted: ["error.data.log_tail"], next });
+    expect(JSON.parse(a.outs[0]!)).toEqual({ ok: false, command: "kit verify", schema: RESULT_SCHEMA, exit: 8, error: { code: "kit_step_failed", message: e.message, hint: e.hint, exit: 8, retry_safe: false, data: { log_tail: ["boom"] } }, untrusted: ["error.data.log_tail"], next });
     const b = capture(true);
     emitError(b, "kit check", new CliError("kit_not_found", "That folder is not a kit folder.", "not_found"));
     const plain = JSON.parse(b.outs[0]!);
@@ -158,8 +159,8 @@ describe("the shapes every command shares", () => {
     expect(printed(new CliError("insufficient_scope", "x", "auth"))).toEqual(["  Check the workspace with rightnow whoami before requesting more access."]);
     expect(printed(new CliError("local_write", "x", "machine"))).toEqual(["  Free disk space, or choose a folder you can write,", "  then run the same command again."]);
     expect(printed(new CliError("gpu_unread", "x", "machine"))).toEqual([
-      "  This machine's GPU use could not be read,",
-      "  so RightNow cannot tell if an engine is serving on them. Check nvidia-smi.",
+      "  This machine's GPU use could not be read, so RightNow cannot tell if",
+      "  an engine is serving on them. Check nvidia-smi, amd-smi or rocm-smi.",
       "  Pass --allow-unread-gpus only when no engine or server runs on them.",
     ]);
     // A command and its missing folder stay on one line.
@@ -338,7 +339,9 @@ let session: Session;
 const envWas = { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME, LOCALAPPDATA: process.env.LOCALAPPDATA, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
 
 beforeAll(async () => {
-  root = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const tmp = join(import.meta.dir, "../tmp");
+  mkdirSync(tmp, { recursive: true });
+  root = mkdtempSync(join(tmp, "agent-kit-"));
   process.env.XDG_CACHE_HOME = join(root, "cache");
   process.env.LOCALAPPDATA = join(root, "cache");
   model = join(root, "model");
@@ -387,6 +390,14 @@ async function kit(run: string, o: KitOpts = {}): Promise<string> {
   ];
   api.kits.set(run, makeKit(run, files, { gpuCount: o.gpuCount }));
   return (await pullKit({ session, id: run, dir: o.dir ?? join(root, run), keys })).kit_dir;
+}
+
+/** The kit's own verify that passed on `folder`, as it leaves its result here: an optimized kit serves only after one. */
+async function verifiedHere(dir: string, folder = model): Promise<void> {
+  const k = await openKit(dir, keys);
+  const work = ensureVerifyWork(k.manifest.kit_id);
+  writeVerifyModel(work, realpathSync(folder), modelListPaths(k), Date.now() - 1000, {}, k);
+  copyFileSync(join(dir, "verify", "out.json"), join(work, k.uk.verifyOut));
 }
 
 async function failure(p: Promise<unknown>): Promise<CliError | null> {
@@ -440,7 +451,7 @@ describe("a machine that is not Linux: refused first, with the way to the machin
     expect(r.text!.split("\n").at(-1)).toBe("Next: on the Linux machine with the GPUs, rightnow kit check KIT_DIR");
     const here = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpu: null }), env: {} });
     expect(here.data).toMatchObject({ fits: { gpu: "unknown" }, runs_here: true });
-    expect(here.text!.split("\n")).toContain("  this machine   no GPU read (nvidia-smi and rocm-smi gave nothing)");
+    expect(here.text!.split("\n")).toContain("  this machine   no GPU read (check nvidia-smi, amd-smi or rocm-smi)");
   });
 
   test("rightnow update pulls nothing on a machine that is not Linux", async () => {
@@ -534,6 +545,23 @@ describe("kit check names the model and its local weights, and the unit of the k
     expect((await failure(checkKit(d, { model: "some-org/some-model" }, deps({}))))?.code).toBe("model_folder_missing");
   });
 
+  test("the selected model folder takes priority over legacy MODEL and the cached snapshot", async () => {
+    const run = "run_model_selection";
+    const d = await kit(run, { uk: uk(run, {}, { model: pinned }) });
+    const check = (primary: string | undefined, explicit?: string) => checkKit(d, { model: explicit }, {
+      keys, machine: () => B200, env: { HF_HUB_CACHE: hub(), MODEL: model, RIGHTNOW_MODEL_DIR: primary },
+    });
+    expect((await check(snapshot(OTHER))).data).toMatchObject({ model_from: "env", model_matches: "false" });
+    expect((await check(snapshot(OTHER), snapshot(REV))).data).toMatchObject({ model_from: "flag", model_matches: "true" });
+    expect((await check(undefined)).data).toMatchObject({ model_from: "env", model_folder: realpathSync(model) });
+    for (const invalid of ["", join(root, "missing")]) {
+      const out = await check(invalid);
+      expect(out.data).toMatchObject({ model_folder: null, model_from: null, model_env: "not_a_folder" });
+      expect(out.text).toContain("RIGHTNOW_MODEL_DIR");
+      expect(out.next?.[0]?.arguments.model).toBe("<model folder>");
+    }
+  });
+
   test("a kit that names no model, or names it oddly, still checks", async () => {
     const none = await kit("run_model03", { uk: uk("run_model03", {}, { model: null }) });
     expect((await checkKit(none, {}, { keys, machine: () => B200, env: {} })).data).toMatchObject({ model: null, model_matches: "unknown" });
@@ -585,6 +613,8 @@ describe("kit serve and rollback run the engine only for a person", () => {
       proc: () => ({ start: "77", session: 4242, cmdline: "sh serve.sh" }), bootId: () => "boot-1",
     });
     writeHome(home, { run_id: "run_held01", current: "kit-kit_run_held01", previous: null });
+    // deploy starts only a kit whose own verify passed on the model folder: so did this one.
+    await verifiedHere(d);
     const run = (name: "serve" | "rollback", system: StartSystem, extra?: string[], selected = d) =>
       failure(stepCommand(selected, name, { model, io: terminal, run: true, extra }, { keys, machine: () => B200, env: {}, platform: "linux", system, timeoutMs: 1 }));
     for (const name of ["rollback", "serve"] as const) {
@@ -657,17 +687,22 @@ describe("kit serve and rollback run the engine only for a person", () => {
 });
 
 describe.skipIf(!linux)("kit serve --json gives a line ready for a process manager", () => {
-  test("the line names the kit, the model's real folder and the words after --; the engine line is beside it", async () => {
+  test("the line names the kit, the model's real folder and where it listens after --; an optimized kit's engine line, which checks nothing, is not given, stock's is", async () => {
     const d = await kit("run_line01");
-    const r = await serverKit("serve", d, { model: relative(process.cwd(), model), extra: ["--max-model-len", "8192"], io }, { keys, machine: () => B200, env: {} });
+    const deps = { keys, machine: () => B200, env: {} };
+    const r = await serverKit("serve", d, { model: relative(process.cwd(), model), extra: ["--host", "0.0.0.0", "--port", "8123"], io }, deps);
     const data = r.data as Record<string, unknown>;
     const m = realpathSync(model);
-    expect(data.line).toBe(`rightnow kit serve ${shellQuote(d)} --model ${shellQuote(m)} --run -- --max-model-len 8192`);
+    expect(data.line).toBe(`rightnow kit serve ${shellQuote(d)} --model ${shellQuote(m)} --run -- --host 0.0.0.0 --port 8123`);
     expect(data.home).toBe(d);
     expect(data.env).toEqual({ MODEL: m });
-    expect(String(data.engine_line).startsWith(`cd ${shellQuote(d)} && MODEL=${shellQuote(m)} sh serve.sh --max-model-len 8192`)).toBe(true);
-    expect(data.health_url).toBe("http://127.0.0.1:8000/health");
+    expect(data).not.toHaveProperty("engine_line");
+    expect(data.health_url).toBe("http://127.0.0.1:8123/health");
     expect(r.text).toContain(String(data.line));
+    // Stock takes any words after --, and its engine line is beside its own.
+    const stock = (await serverKit("rollback", d, { model: relative(process.cwd(), model), extra: ["--max-model-len", "8192"], io }, deps)).data as Record<string, unknown>;
+    expect(stock.line).toBe(`rightnow kit rollback ${shellQuote(d)} --model ${shellQuote(m)} --run -- --max-model-len 8192`);
+    expect(String(stock.engine_line).startsWith(`cd ${shellQuote(d)} && MODEL=${shellQuote(m)} sh serve-stock.sh --max-model-len 8192`)).toBe(true);
   });
 
   test("serve and rollback preview the host and last port passed to the engine", async () => {
@@ -703,6 +738,7 @@ describe.skipIf(!linux)("kit serve --json gives a line ready for a process manag
 
   test("with no terminal attached and no --run (an agent's shell), serve runs nothing: the line comes back and says how to run it here", async () => {
     const d = await kit("run_line03");
+    await verifiedHere(d);
     const shell: Io = { ...io, json: false };
     const r = await serverKit("serve", d, { model, io: shell }, { keys, machine: () => B200, env: {}, attached: () => false });
     expect((r.data as Record<string, unknown>).ran).toBe(false);
@@ -1020,7 +1056,7 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
 
   test("gpu_unread is a machine refusal a person reads in plain words", () => {
     expect(ERRORS.gpu_unread.exit).toBe("machine");
-    expect(ERRORS.gpu_unread.say).toBe("This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them. Check nvidia-smi. Pass --allow-unread-gpus only when no engine or server runs on them.");
+    expect(ERRORS.gpu_unread.say).toBe("This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them. Check nvidia-smi, amd-smi or rocm-smi. Pass --allow-unread-gpus only when no engine or server runs on them.");
     expect(ERRORS.gpu_unread.next).toContain("allow_unread_gpus");
   });
 
@@ -1046,6 +1082,66 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     } finally {
       for (const f of [DETACH_RECORD, DETACH_OUT]) rmSync(join(ensureVerifyWork(k.manifest.kit_id), f), { force: true });
     }
+  });
+
+  test("AMD checks the physical cards selected through ROCR before HIP or CUDA ordinals", () => {
+    const m = { ...B200, gpu: { ...B200.gpu!, vendor: "amd" as const, count: 3 },
+      gpus: [0, 1, 2].map(index => ({ index, busy: index === 1, memory_used_mib: index === 1 ? 4096 : 0 })) };
+    const scope = { ROCR_VISIBLE_DEVICES: "1,2" };
+    expect(local.kitDevices(m, scope).gpu?.count).toBe(2);
+    expect(refused(() => gpuGuard(m, 1, scope, again))?.code).toBe("gpu_busy");
+    for (const name of ["HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"]) {
+      const selected = { ...scope, [name]: "0" };
+      const guard = refused(() => gpuGuard(local.kitDevices(m, selected), 1, selected, again));
+      expect(guard?.code).toBe("gpu_busy");
+      expect(guard?.data).toMatchObject({ busy_gpus: [1], free_gpus: [2] });
+      expect(guard?.hint).toContain("HIP_VISIBLE_DEVICES=1 ");
+      expect(refused(() => gpuGuard(m, 1, selected, again, true))?.code).toBe("gpu_busy");
+      expect(refused(() => gpuGuard(m, 1, { ...scope, [name]: "1" }, again))).toBeNull();
+      expect(refused(() => gpuGuard(m, 1, { ROCR_VISIBLE_DEVICES: "2,1", [name]: "0" }, again))).toBeNull();
+      expect(refused(() => gpuGuard(m, 2, selected, again))?.code).toBe("kit_does_not_fit");
+    }
+    expect(refused(() => gpuGuard(m, 1, { ...scope, HIP_VISIBLE_DEVICES: "0", CUDA_VISIBLE_DEVICES: "1" }, again))?.code).toBe("gpu_busy");
+    expect(refused(() => gpuGuard(m, 1, { ROCR_VISIBLE_DEVICES: "2" }, again))).toBeNull();
+    expect(refused(() => gpuGuard(m, 1, { ROCR_VISIBLE_DEVICES: "" }, again, true))?.code).toBe("kit_does_not_fit");
+    expect(refused(() => gpuGuard(m, 1, { ...scope, HIP_VISIBLE_DEVICES: "-1" }, again))?.code).toBe("kit_does_not_fit");
+  });
+
+  test("AMD usage may be unread while the selection still limits the number of cards", () => {
+    const m = { ...B200, gpu: { ...B200.gpu!, vendor: "amd" as const, count: 3 }, gpus: null };
+    for (const env of [{ ROCR_VISIBLE_DEVICES: "2" }, { ROCR_VISIBLE_DEVICES: "2,1", HIP_VISIBLE_DEVICES: "0" },
+      { ROCR_VISIBLE_DEVICES: "1,2", CUDA_VISIBLE_DEVICES: "1" }]) {
+      const selected = local.kitDevices(m, env);
+      expect(selected.gpu?.count).toBe(1);
+      const e = refused(() => gpuGuard(selected, 1, env, again));
+      expect(e?.code).toBe("gpu_unread");
+      expect(e?.hint).toContain("--allow-unread-gpus");
+      expect(refused(() => gpuGuard(selected, 1, env, again, true))).toBeNull();
+      expect(refused(() => gpuGuard(m, 2, env, again, true))?.code).toBe("kit_does_not_fit");
+    }
+    for (const env of [{ ROCR_VISIBLE_DEVICES: "" }, { ROCR_VISIBLE_DEVICES: "0,1", HIP_VISIBLE_DEVICES: "-1" }]) {
+      expect(refused(() => gpuGuard(m, 1, env, again, true))?.code).toBe("kit_does_not_fit");
+    }
+  });
+
+  test("ambiguous AMD selections cannot be waived on a machine reporting no busy GPUs", () => {
+    const m = { gpu: { ...B200.gpu!, vendor: "amd" as const, count: 2 },
+      gpus: [0, 1].map(index => ({ index, busy: false, memory_used_mib: 0 })) };
+    for (const [rocr, hip] of [["GPU-private", "0"], ["0,1", "GPU-private"], ["0,1", "2"], ["0,", "0"],
+      ["1,1", "0"], ["0,1", "1,1"], ["0,1", "0,"]]) {
+      const env = { ROCR_VISIBLE_DEVICES: rocr, HIP_VISIBLE_DEVICES: hip };
+      for (const allow of [false, true]) {
+        const err = refused(() => gpuGuard(m, 1, env, again, allow));
+        expect(err?.code).toBe("gpu_selection_invalid");
+        expect(err?.hint).toContain("ROCR_VISIBLE_DEVICES");
+        expect(JSON.stringify(err)).not.toMatch(/GPU-private|allow-unread-gpus/);
+        expect(refused(() => gpuGuard({ ...m, gpus: null }, 1, env, again, allow))?.code).toBe("gpu_selection_invalid");
+      }
+    }
+    expect(refused(() => gpuGuard(m, 1, { ROCR_VISIBLE_DEVICES: "0,99", HIP_VISIBLE_DEVICES: "0" }, again, true))?.code)
+      .toBe("gpu_selection_invalid");
+    const nv = { ...m, gpu: { ...m.gpu, vendor: "nvidia" as const } };
+    expect(refused(() => gpuGuard(nv, 1, { ROCR_VISIBLE_DEVICES: "GPU-private", CUDA_VISIBLE_DEVICES: "1" }, again))).toBeNull();
   });
 
   test("on AMD, the memory in use decides, and HIP_VISIBLE_DEVICES names the GPUs", async () => {
@@ -1718,6 +1814,14 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
     expect(fits(order(), on("AMD Instinct MI355X", "sm_100", 1, "amd"), "sm_100").gpu).toBe("false");
   });
 
+  test("a kit for another maker's target (a chip no list knows) fits by the order's GPU name, never by NVIDIA's digits", () => {
+    const other = { ...order(), gpu_vendor: "amd", gpu_name: "Synthetic Card Q" } as Manifest["order"];
+    expect(fits(other, on("Synthetic Card Q", null, 1, "amd"), "xa77").gpu).toBe("true");
+    expect(fits(other, on("Synthetic Card R", null, 1, "amd"), "xa77").gpu).toBe("false");
+    expect(fits(other, on("Synthetic Card Q", "sm_100", 1, "nvidia"), "xa77").gpu).toBe("false");
+    expect(fits(order(), on("NVIDIA B200", "sm_100"), "xa77").gpu).toBe("true");
+  });
+
   test("with no type read on this machine, or none in the kit, the name decides as before", () => {
     expect(fits(order(), on("NVIDIA B200 SXM6 180GB", null), "sm_100").gpu).toBe("false");
     expect(fits(order(), on("NVIDIA B200", null), "sm_100").gpu).toBe("true");
@@ -2130,6 +2234,11 @@ describe("doctor's words say what the kit needs, and no more", () => {
     expect(container.why).toContain("installed");
     const host = (await doctor(installed, () => true)).checks.find((c) => c.id === "systemd")!;
     expect(host.state).toBe(process.platform === "linux" ? "true" : "false");
+    for (const systemd of [container, host]) {
+      expect(systemd.why).toContain("data.line");
+      expect(systemd.why).toContain("rightnow kit serve KIT_DIR --model MODEL_DIR --json");
+      expect(systemd.why).toContain("checks the kit at each restart");
+    }
     for (const r of await Promise.all([doctor(installed, () => false), doctor(installed, () => true), doctor(bare, () => false)])) {
       for (const c of r.checks) {
         expect(c.why).not.toContain("sudo");

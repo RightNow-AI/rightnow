@@ -19,7 +19,7 @@ import { ID } from "./manifest.ts";
 import { gpuNamed, MANIFEST_FILE } from "./pull.ts";
 import { ALLOW_UNREAD_PARAM, OtherKitHistory, RECEIPT_LOST, checkKit, countsVerified, engineText, homeModelStatus, lastVerifyNext, loadWords, serverKit, verifyKit, warmKit, type NotVerifiedWhy } from "./run.ts";
 import { readRun, uncertainPost, unconfirmedReport } from "./verification-post.ts";
-import { modelFilesMissing, type ModelFiles } from "./weights.ts";
+import { modelFilesMissing, SELECTION_REASONS, selectionDiffers, UNREAD_WHYS, type ModelFiles, type SelectionProblem } from "./weights.ts";
 import { LOCAL_ONLY, needsFreeGpu, REAL_SYSTEM, relatedStart, selectionOf, startedHere, startKit, stopKit, stopLine, type StartSystem } from "./deploy-start.ts";
 
 /**
@@ -56,9 +56,10 @@ export interface DeploySteps {
 async function pullWithCommand(id: string, dir: string, io: Io, gpu?: string, noSend = false, existingOnly = false): Promise<Result> {
   const { find } = await import("../commands.ts");
   const { parse } = await import("../core/args.ts");
-  const args = ["kit", "pull", id, "--dir", dir, ...(gpu !== undefined ? ["--gpu", gpu] : []), ...(noSend ? ["--no-send"] : [])];
+  // A deployment must confirm the server's selection even with a local copy.
+  const args = ["kit", "pull", id, "--dir", dir, "--refresh", ...(gpu !== undefined ? ["--gpu", gpu] : []), ...(noSend ? ["--no-send"] : [])];
   const command = existingOnly ? (await import("../remote.ts")).kitPullCommand({ existingOnly: true }) : find(["kit", "pull"])!.cmd;
-  return command.run(parse(args), io);
+  return command.run(parse(args, new Set(command.booleans)), io);
 }
 
 const REAL: DeploySteps = {
@@ -82,6 +83,17 @@ const MODEL_ASK = "<model folder>";
 const FREE_PORT_ASK = "<free port>";
 /** How far above the kit's own port ready looks for a free one. */
 const PORT_SPAN = 100;
+
+/** What keeps a private kit's folder from its selection, as kit check's data says it; null: nothing was said. */
+function heldSelection(checked: Record<string, unknown>): SelectionProblem | null {
+  const reason = SELECTION_REASONS.find((r) => r === checked.model_selection);
+  if (reason === undefined) return null;
+  // Where, as kit check's data says it: a closed reason and a depth, never the entry's name.
+  const at = record(checked.model_selection_at);
+  const depth = typeof at.depth === "number" && Number.isSafeInteger(at.depth) && at.depth >= 0 ? at.depth : 0;
+  const why = reason === "unread" ? UNREAD_WHYS.find((w) => w === at.reason) : undefined;
+  return { reason, at: ".", depth, ...(why ? { why } : {}) };
+}
 
 /** The line that picks the deploy up again, with the flags this call was given. */
 const again = (id: string, dir: string | undefined, model: string | undefined, gpu: string | undefined, noSend = false): Next =>
@@ -435,6 +447,8 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
   }
   if (checkedDir) kitDir = checkedDir;
   const checkedModel = typeof checked.model_folder === "string" && checked.model_folder ? checked.model_folder : null;
+  // A private kit names no model, only its selection (kit check's data.private_model).
+  const privateKit = typeof record(checked.private_model).alias === "string";
   const model = checkedDir && checkedModel && isAbsolute(checkedModel) ? checkedModel : o.model ?? checkedModel;
   const next = [checkedDir ? again(o.id, checkedDir, model ?? undefined, o.gpu, noSend) : retry()];
   const kitId = typeof checked.kit_id === "string" && ID.test(checked.kit_id) ? checked.kit_id : undefined;
@@ -504,7 +518,10 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
     // same line without --model would only come back here. data.input asks for the one value that is missing.
     const ask = o.start === true ? startLine(MODEL_ASK) : nextLine(again(o.id, checkedDir ?? o.dir, MODEL_ASK, o.gpu, noSend));
     const input = { name: "model", flag: "--model", value: "model_dir", line: ask };
-    return end("needs_model", { input }, told([`${m.going} Give the model's local folder. The CLI never downloads weights.`], ask));
+    // A private kit names no model: the folder is the person's own copy of the files their order selected.
+    const give = privateKit ? "Give the folder that holds exactly the files your order selected. RightNow never downloads a private model."
+      : "Give the model's local folder. The CLI never downloads weights.";
+    return end("needs_model", { input }, told([`${m.going} ${give}`], ask));
   }
   // The folder given or found is another snapshot of the model than the revision the kit pins: the kit's numbers do not
   // hold for those weights, so nothing is measured on them. Only a Hugging Face snapshot of another revision reads so.
@@ -514,6 +531,10 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
       `Nothing was started or measured. Give the folder of revision ${pinned ?? "the kit pins (kit check names it)"} with --model: ${nextLine(again(o.id, checkedDir ?? o.dir, MODEL_ASK, o.gpu, noSend))}`,
       { data: { run: o.id, kit_dir: kitDir, model_dir: model, revision: pinned } });
   }
+  // A private kit's folder that cannot match the files its order selected (kit check read its entries): nothing is
+  // measured or started on it, whatever a saved check says, since the kit's own verify would refuse it.
+  const selection = heldSelection(checked);
+  if (selection) throw selectionDiffers({ run_id: o.id, kit_dir: kitDir, folder: model, problem: selection });
 
   // A verify measures a folder that lacks files of the kit's list for many minutes and then reads not comparable: nothing
   // starts on one. A kept verify that passed stands, so this is said only where no such verify is kept.
@@ -583,11 +604,13 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
     let launched: Result;
     await beforeMeasure();
     try {
-      if (checked.warm) {
+      // A private kit warms nothing before its own verify passed on this folder: it is verified first, and warmed right
+      // before its start (--start below), so its log reads pull, check, verify here. A public kit warms first, as before.
+      if (!privateKit && checked.warm) {
         await steps.warm(kitDir, model, o.io, o.allowUnread);
         log.push({ step: "warm", result: "done" });
         await beforeMeasure();
-      } else {
+      } else if (!privateKit) {
         log.push({ step: "warm", result: "skipped" });
       }
       launched = await steps.verifyStart(kitDir, model, o.io, o.allowUnread, !noSend);
@@ -724,8 +747,9 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
   const serveLine = typeof serve.line === "string" ? serve.line : null;
   // Both preview commands end at --run. Carry a changed port into the actual engine arguments,
   // including for stock after a switch. A managed start listens on loopback only.
+  // A private kit's serve.sh takes only --port, and listens on 127.0.0.1 itself.
   const onPort = (line: string | null, at: number | null, managed = true) =>
-    line === null || at === port ? line : `${line} -- ${managed ? "--host 127.0.0.1 " : ""}--port ${at ?? "FREE_PORT"}`;
+    line === null || at === port ? line : `${line} -- ${managed && !privateKit ? "--host 127.0.0.1 " : ""}--port ${at ?? "FREE_PORT"}`;
   // The kit needs every GPU of this machine (kit check's machine_gpus): it can never serve beside what serves there, so
   // its lines read as a switch. The person stops anything that serves there (their step, never the CLI's), then starts
   // the kit, and Roll back starts stock. A GPU count kit check did not read keeps the lines beside.
@@ -803,14 +827,17 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
     noFree = !swap && freePort === undefined;
   }
   const startBeside = startLine(modelPath, noFree ? FREE_PORT_ASK : freePort);
+  // A private kit with a warm step is warmed by its start, after its verify passed: the start line says so.
+  const privateWarm = privateKit && checked.warm === true;
   if (o.start === true) {
     // Part 2, typed --start --yes in the person's own shell: everything is checked again right before the start. The kit
     // starts from its own folder (the one a kit home names in use). Its record stays in the folder deploy was given,
     // where --stop reads it, whatever kit a later update makes the home name. The check, the kept verify and the engine
-    // all use the same model folder.
-    return startKit({
+    // all use the same model folder. A private kit is warmed here, after its verify passed and right before the start
+    // (its warm step reads the folder's binding again), and its result carries the steps: pull, check, verify, warm.
+    const started = await startKit({
       id: o.id, kitDir: resolveKitDir(kitDir), recordDir: dir, stopDir: o.dir !== undefined ? dir : null, model: modelPath, port: o.port ?? null, io: o.io,
-      serveLine, kitPort: port, healthPath, startLine: startBeside, inPlace: swap,
+      serveLine, kitPort: port, healthPath, startLine: startBeside, inPlace: swap, ...(privateKit ? { privateKit } : {}),
       ...await (steps.open ?? openKit)(resolveKitDir(kitDir)).then((k) => ({ readyS: k.uk.serve.ready_s, ops: k.uk.ops }), () => ({ readyS: null })),
       // The build the order names, said only once the kit reads on (a stock kit has no loader line to read on).
       ...(made ? { build: `${made.engine} ${made.engine_version}` } : {}),
@@ -832,7 +859,7 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
         const sameModel = again.model_matches !== "false" &&
           (checked.model_matches !== "true" || again.model_matches === "true") &&
           ["repo", "revision"].every(key => record(again.model)[key] === record(checked.model)[key]);
-        const sameKit = again.run_id === o.id && again.kit_id === checked.kit_id && again.optimized === checked.optimized &&
+        const sameKit = again.run_id === o.id && again.kit_id === checked.kit_id && again.optimized === checked.optimized && heldSelection(again) === null &&
           (!checkedDir || (again.kit_dir === checkedDir && again.model_folder === reportModel));
         if (!sameOrder || !sameModel || !sameKit || again.runs_here !== true ||
             fit.gpu !== "true" || fit.engine !== "true" || !compatible(now) ||
@@ -846,7 +873,14 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
             hint, noSend ? {} : { next: [step] });
         }
       },
+      ...(privateKit ? {
+        warm: async () => {
+          if (checked.warm) await steps.warm(resolveKitDir(kitDir), modelPath, o.io, o.allowUnread);
+          log.push({ step: "warm", result: checked.warm ? "done" : "skipped" });
+        },
+      } : {}),
     }, system);
+    return privateKit ? { ...started, data: { ...started.data as Record<string, unknown>, steps: log } } : started;
   }
   // One port in every line: the start line, data.port (the port the person says yes to), the health address and where
   // traffic goes. data.kit_port keeps the kit's own. null when no free port was found: none is proposed.
@@ -857,8 +891,12 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
   // terminal, with no --stop record: start_here, never start_beside. A moved port goes to the kit's serve program.
   const rootHost = system.isRoot() && !(system.inContainer?.() ?? false);
   const stockHere = onPort(rollbackLine, effective, !rootHost);
-  const serveHere = commandLine([selfBin(), "kit", "serve", resolveKitDir(kitDir), "--model", modelPath, "--run",
+  const serveOnly = commandLine([selfBin(), "kit", "serve", resolveKitDir(kitDir), "--model", modelPath, "--run",
     ...(moved ? ["--", "--port", String(effective ?? FREE_PORT_ASK)] : [])]);
+  // A private kit with a warm step, there: deploy warms nothing, so the person's own line warms it once, after its verify
+  // passed, then starts it. Each step reads the folder's binding again, and a warm refused starts nothing.
+  const serveHere = rootHost && privateWarm
+    ? `${commandLine([selfBin(), "kit", "warm", resolveKitDir(kitDir), "--model", modelPath])} && ${serveOnly}` : serveOnly;
   const askRows: [string, string][] = noFree && port !== null
     ? [["", `port ${port} is taken here, and so is every port up to ${Math.min(port + PORT_SPAN, 65535)}:`], ["", "put a free port in place of FREE_PORT"]]
     : [];
@@ -885,6 +923,7 @@ async function deployOnce(o: { id: string; dir?: string; model?: string; resumeK
           ? [["Start the kit", startBeside], ["", "runs in your own terminal, once those GPUs are free"],
             ...(portHeld && port !== null ? [["", `and port ${port} is free too`]] : [])] as [string, string][]
           : [["Start beside", startBeside], ["", `runs in your own terminal, and it never stops your server${takenWords}`]] as [string, string][]),
+      ...(privateWarm ? [["", "it warms the kit once, then starts it"]] as [string, string][] : []),
       ...askRows,
       ...(!swap && !rootHost ? [["", LOCAL_ONLY]] as [string, string][] : []),
       ["Move traffic", `yours: when ${healthAt ?? "it"} answers,`],
@@ -948,7 +987,7 @@ export function deployModeHint(has: (flag: string) => boolean): string | undefin
 
 export const DEPLOY_COMMAND: Command = {
   words: ["deploy"],
-  summary: "Take a paid kit to ready to serve on this machine, following the returned next step while verification runs: pull, check, warm, verify (in the background), then the line that starts it beside your running server, or in its place when the kit needs every GPU here (data.switch). By default, a new verification sends its measurements to your run. Use --no-send to keep measurements and error reports here. A machine that cannot serve the kit ends it with exit 8 (kit_os or kit_does_not_fit), and so do fewer free GPUs than the kit needs (needs_free_gpu: the person stops what serves on them). A verify that did not pass ends it with exit 3 (data.state not_verified). It never stops a server, and starts the kit only with --start --yes typed in your own shell. --on rightnow (deploy on RightNow GPUs) is coming soon.",
+  summary: "Take a paid kit to ready to serve on this machine, following the returned next step while verification runs: pull, check, warm, verify (in the background), then the line that starts it beside your running server, or in its place when the kit needs every GPU here (data.switch). A private kit is verified first, and its start warms it. By default, a new verification sends its measurements to your run. Use --no-send to keep measurements and error reports here. A machine that cannot serve the kit ends it with exit 8 (kit_os or kit_does_not_fit), and so do fewer free GPUs than the kit needs (needs_free_gpu: the person stops what serves on them). A verify that did not pass ends it with exit 3 (data.state not_verified). It never stops a server, and starts the kit only with --start --yes typed in your own shell. --on rightnow (deploy on RightNow GPUs) is coming soon.",
   params: [
     { name: "id", type: "string", positional: true, required: true, description: "The run id." },
     { name: "dir", type: "string", description: "Where the kit lives (default ~/rightnow/RUN)." },

@@ -8,11 +8,12 @@ import { CliError, localWriteReason, runPage, usage } from "../core/errors.ts";
 import { nextLine, nextStep, type Human, type Io, type Next, type Result } from "../core/output.ts";
 import { servesKits } from "../core/agent.ts";
 import { nowUtc } from "../trace/trace.ts";
-import { gpuGuard, openKit, stepEnv } from "./local.ts";
+import { ensurePrivateCaches, gpuGuard, openKit, stepEnv } from "./local.ts";
 import { readGpus } from "../machine/doctor.ts";
 import { answers, kitOnText, logEnd, readLog, type KitOn } from "./on.ts";
 import type { KitOp } from "./uk.ts";
 import { PROGRAM_FILES } from "./uk.ts";
+import { privateFolderBinding } from "./binding.ts";
 
 /**
  * `rightnow deploy RUN --start --yes` and `--stop`: start a verified kit BESIDE the person's running server, and stop
@@ -101,6 +102,8 @@ export interface StartSystem {
   unsafeAbove?: (dir: string) => string | null;
   /** Does `url` answer 200 now (asked of this machine, never through a proxy)? Absent: nothing is asked. */
   answers?: typeof answers;
+  /** Local snapshot only. Tests can supply a synthetic folder reader. */
+  folderBinding?: typeof privateFolderBinding;
   sleep?: (ms: number) => Promise<void>;
   /** The GPU guard warm and verify run (gpu_busy, gpu_unread): it throws when a GPU the kit needs is in use. Absent: none. */
   guardGpus?: (need: number, again: Next, allowUnread: boolean) => void | Promise<void>;
@@ -219,7 +222,12 @@ export const REAL_SYSTEM: StartSystem = {
     closeSync(fd);
     return true;
   },
-  serveEnv: async (kitDir, model) => stepEnv(process.env, await openKit(kitDir), "serve", model),
+  serveEnv: async (kitDir, model) => {
+    const kit = await openKit(kitDir);
+    // A private kit's caches (stepEnv's) are made private to this user before the engine starts, as kit serve makes them.
+    ensurePrivateCaches(kit, "serve");
+    return stepEnv(process.env, kit, "serve", model);
+  },
   spawnDetached: (argv, o) => {
     const fd = openServeLog(o.log);
     try {
@@ -499,8 +507,15 @@ export async function startKit(o: {
   build?: string;
   /** The GPUs the kit needs, the line a refusal names, and --allow-unread-gpus: nothing starts on a GPU in use. */
   gpus?: { need: number; again: Next; allowUnread: boolean };
-  /** Reject with a read-only recovery step when the reviewed selection no longer holds. */
+  /** Local Check and saved verification only. Private starts repeat these on the first health answer. */
   recheck: () => Promise<void>;
+  /** A private kit (kit check's data.private_model): its serve.sh takes only --port, and listens on 127.0.0.1 itself. */
+  privateKit?: boolean;
+  /**
+   * A private kit's warm, once, after its verify passed: run here, once the start is sure to go on (a person's terminal,
+   * free GPUs and a free port), right before the final check and the start. A refusal there starts nothing.
+   */
+  warm?: () => Promise<void>;
 }, sys: StartSystem = REAL_SYSTEM): Promise<Result> {
   if (o.io.entry !== "shell") throw refuse("start_refused", "Starting a kit is a command in the person's own shell, never a tool call.", o.serveLine);
   // A person types --start --yes at a terminal. A shell whose stdin is not a terminal (an agent's command tool, a
@@ -539,24 +554,32 @@ export async function startKit(o: {
   // Nothing starts on a GPU in use: the same guard warm and verify run. Fewer free GPUs than the kit needs is the
   // person's step (needs_free_gpu): they stop what serves there, then run the start they typed again. The guard may
   // answer later (it reads the GPUs first): it is awaited inside the try, so its refusal never gets past it.
-  if (o.gpus) {
-    try {
-      await sys.guardGpus?.(o.gpus.need, o.gpus.again, o.gpus.allowUnread);
-    } catch (e) {
-      throw needsFreeGpu(e, { id: o.id, line: o.startLine });
+  const machineFree = async () => {
+    if (o.gpus) {
+      try {
+        await sys.guardGpus?.(o.gpus.need, o.gpus.again, o.gpus.allowUnread);
+      } catch (e) {
+        throw needsFreeGpu(e, { id: o.id, line: o.startLine });
+      }
     }
-  }
-  if (!(await sys.portFree(port))) throw refuse("port_taken", `Port ${port} is taken here. deploy never stops a server: pick a free port with --port.`, null);
+    if (!(await sys.portFree(port))) throw refuse("port_taken", `Port ${port} is taken here. deploy never stops a server: pick a free port with --port.`, null);
+  };
+  await machineFree();
 
   const serve = sys.readText(join(o.kitDir, PROGRAM_FILES.serve));
   if (serve === null) throw refuse("start_refused", "The kit's serve program is not in the kit folder.", null);
   if (LOGS_REQUESTS.test(serve)) throw refuse("start_refused", "The kit's serve program turns request logging on, so deploy starts nothing.", o.serveLine);
 
-  const argv = ["sh", PROGRAM_FILES.serve, "--host", "127.0.0.1", "--port", String(port)];
+  // A warm can run up to an hour: a GPU or the port taken meanwhile is read again after it, right before the start.
+  if (o.warm) {
+    await o.warm();
+    await machineFree();
+  }
+  const argv = o.privateKit ? ["sh", PROGRAM_FILES.serve, "--port", String(port)] : ["sh", PROGRAM_FILES.serve, "--host", "127.0.0.1", "--port", String(port)];
   const log = join(o.kitDir, SERVE_LOG);
   const env = await sys.serveEnv(o.kitDir, o.model);
   // Again, right before the start: every file as signed, and the kept verify for this very kit on this GPU.
-  await o.recheck();
+  if (!o.privateKit) await o.recheck();
   const recordPath = join(o.recordDir, deployRecord(o.id));
   // The record is this start's before anything runs: no child is ever left that --stop could not find.
   const launch = randomBytes(16).toString("hex");
@@ -564,7 +587,17 @@ export async function startKit(o: {
   let pid: number;
   let logFrom: ReturnType<typeof logEnd> = null;
   let logCloseFailed = false;
+  const folderBinding = sys.folderBinding ?? privateFolderBinding;
+  let beforeLoad: string | null = null;
   try {
+    // A private model can change while the launch is being reserved. Check the exact
+    // kit and folder with the reservation held. A refusal releases only this start.
+    if (o.privateKit) {
+      beforeLoad = folderBinding(o.model);
+      if (!beforeLoad) throw new CliError("start_refused", "The private model folder could not be confirmed.",
+        "refused", "Nothing was started. Check the original folder and verify this kit again.");
+      await o.recheck();
+    }
     pid = sys.spawnDetached(argv, { cwd: o.kitDir, env, log,
       logOpened: (fd) => { logFrom = logEnd(log, fd); },
       logCloseFailed: () => { logCloseFailed = true; },
@@ -634,6 +667,38 @@ export async function startKit(o: {
       const left = deadline - performance.now();
       if (left <= 0) break;
       if (answered) {
+        if (o.privateKit) {
+          // A first answer can arrive long after the original file check. A fresh
+          // local read must still name that verified selection. Nothing is sent.
+          let confirmed = false;
+          try {
+            await o.recheck();
+            confirmed = beforeLoad !== null && folderBinding(o.model) === beforeLoad;
+          } catch {
+            // A pre-launch refusal can contain local names and say nothing started.
+            // Neither belongs in a refusal after a child has actually started.
+          }
+          // Reading the selection yields. Reconfirm our own launch and process
+          // before reporting it ready or attempting to clean up a failed launch.
+          const held = sys.readRecord(recordPath);
+          if (!held || !("text" in held) || held.text !== recordText || !sameProcess(record, sys)) {
+            throw new CliError("start_failed", "The original launch could not be confirmed after loading.",
+              "machine", "Keep traffic unchanged. Check the current process and launch record before continuing.");
+          }
+          if (!confirmed) {
+            let ended = false;
+            try {
+              const result = await stopKit({ id: o.id, kitDir: o.recordDir, io: o.io, instance: instanceOf(record) }, sys);
+              ended = !result.exit;
+            } catch {
+              // Do not retry against a new launch. A denied stop is not proof of an exit.
+            }
+            throw new CliError("start_failed", "The verified kit and model folder could not be confirmed after loading.",
+              "machine", ended
+                ? "The new process ended. Keep traffic unchanged. Check the original model folder and verify the kit again."
+                : "Keep traffic unchanged. Check whether the new process is still running before verifying this kit again.");
+          }
+        }
         healthy = true;
         break;
       }

@@ -88,11 +88,14 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(offline.doc.data).toMatchObject({ dry_run: true, workspace_checked: false, sent: false });
       expect(offline.doc.next ?? offline.doc.human).toBeUndefined();
       expect(api.seen).toHaveLength(before);
-      const first = await cli({ RIGHTNOW_TOKEN: TOKEN }, [...check, "--json"]);
-      expect(first.code).toBe(0);
-      expect(first.doc.data?.workspace_help).toContain("--workspace SLUG");
-      expect(first.doc.next?.map(n => n.argv)).toEqual([["rightnow", "whoami", "--json"]]);
-      const who = await cli({ RIGHTNOW_TOKEN: TOKEN }, first.doc.next![0]!.argv.slice(1));
+      const first = await cli({ RIGHTNOW_TOKEN: TOKEN, CI: "" }, [...check, "--json"]);
+      expect(first.code).toBe(4);
+      expect(first.doc.error).toMatchObject({ code: "workspace_confirmation_required", data: {
+        model_sent: false, workspace: { id: "ws_test01", slug: "studio" },
+      } });
+      expect(first.doc.next).toBeUndefined();
+      expect(api.seen.slice(before).map(c => c.path)).toEqual(["/me"]);
+      const who = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami", "--json"]);
       expect(who.code).toBe(0);
       const workspace = who.doc.data?.workspace as { id: string; slug: string };
       expect(workspace).toMatchObject({ id: "ws_test01", slug: "studio" });

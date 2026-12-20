@@ -541,6 +541,11 @@ describe("kit pull", () => {
     const e: CliError = await pullKit({ session, id: "run_dir001", dir: at, keys, owner: seenAs(at, 0o777) }).then(() => { throw new Error("pulled"); }, (x) => x);
     expect(e.message).toBe("The folder to pull the kit into, or a folder above it, belongs to another user, or other users can change it, so nothing was downloaded.");
     expect(e.hint).not.toContain(at);
+    expect(e.hint).not.toMatch(/\/tmp\b|rightnow kit pull RUN_ID/);
+    expect(e.hint).toContain("persistent private folder");
+    expect(e.hint).toContain("account that serves the kit");
+    expect(e.hint).toContain("change only --dir");
+    for (const flag of ["--workspace", "--workspace-id", "--gpu", "--no-send"]) expect(e.hint).toContain(flag);
     // Sticky like /tmp (only an entry's owner may rename it), or group-writable by the user's private group: pulled.
     expect(await pull(seenAs(at, 0o1777))).toBe("pulled");
     rmSync(join(at, "kit-kit_run_dir001"), { recursive: true, force: true });
@@ -1331,14 +1336,14 @@ describe("a kit in place under its own name that a pull mends (its list changed,
       expect((await openKit(installed.kit_dir, keys)).manifest.kit_id).toBe(installed.kit_id);
     }
     const cmd = kitPullCommand({ keys, session: async () => session });
-    const tool = await callTool(cmd, { id, dir, "no-send": true });
+    const tool = await callTool(cmd, { id, dir, refresh: true, "no-send": true });
     expect(tool).toMatchObject({ isError: true, structuredContent: { error: {
       code: "exists", exit: 3, retry_safe: false, hint: expect.stringContaining("--dir"),
     } } });
     expect(tool).not.toHaveProperty("structuredContent.next");
     const output: string[] = [];
     const human = { out: (s: string) => output.push(s), err: (s: string) => output.push(s), json: false };
-    const args = parse(["kit", "pull", id, "--dir", dir, "--no-send"], new Set(cmd.booleans));
+    const args = parse(["kit", "pull", id, "--dir", dir, "--refresh", "--no-send"], new Set(cmd.booleans));
     const status = await cmd.run(args, human).then(() => 0, e => emitError(human, "kit pull", e));
     expect(status).toBe(3);
     expect(output.join(" ")).toContain("--dir");

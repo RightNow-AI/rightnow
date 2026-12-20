@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { CliError } from "../core/errors.ts";
 import { KIT_LOADERS, type KitOp } from "./uk.ts";
-import type { LocalKit } from "./local.ts";
+import { programLimitS, type LocalKit } from "./local.ts";
 
 /**
  * The kit's cache folder (KIT_CACHE): the engine's cache and the loaders' marker files. On the container's own /tmp,
@@ -28,6 +28,23 @@ const IMAGE = /^[a-z0-9][a-z0-9._\-/:]{0,254}@sha256:[0-9a-f]{64}$/;
 const LABEL = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 /** An op's name as a loader writes it (on.ts SAID). */
 const OP = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
+/**
+ * Where the signed rightnow CLI is inside the image an optimized kit's pod runs: an absolute path of plain names (no
+ * name starts with a dot, so never `..`). It is only ever the program the pod starts, never a word a shell reads.
+ */
+const CLI_PATH = /^\/(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\/){0,15}[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+/** The CLI's path in the image when --cli names none: where its installer puts it. */
+export const POD_CLI = "/usr/local/bin/rightnow";
+/**
+ * An optimized kit's pod folder: made by the pod in its own /tmp, private to its user, and holding the checked copy of
+ * the kit it verifies and serves, the CLI's home and caches, and the verify's work. In the container's writable layer,
+ * so a restart starts from nothing: a fresh copy and a fresh verify.
+ */
+export const POD_DIR = "/tmp/rightnow";
+/** The copy's cache folder: where the kit's serve.sh puts its engine cache and the loaders' markers when no KIT_CACHE reaches it. */
+export const POD_CACHE = `${POD_DIR}/kit/cache`;
+/** Seconds for the copy of the checked kit before its verify starts, added to the startup budget. */
+const COPY_S = 300;
 
 export interface KubeOptions {
   image: string;
@@ -36,6 +53,8 @@ export interface KubeOptions {
   replicas?: number;
   kitClaim?: string;
   modelClaim?: string;
+  /** An optimized kit's pod: the signed rightnow CLI's path inside the image (POD_CLI by default). */
+  cli?: string;
 }
 
 /** The checks a value fails, as the CLI's own words, or null when it reads. */
@@ -45,6 +64,7 @@ export function kubeRefusal(o: KubeOptions): string | null {
     if (v !== undefined && !LABEL.test(v)) return `${flag} takes a Kubernetes name: lowercase letters, digits and dashes, at most 63.`;
   }
   if (o.replicas !== undefined && (!Number.isInteger(o.replicas) || o.replicas < 1 || o.replicas > 64)) return "--replicas takes a whole number from 1 to 64.";
+  if (o.cli !== undefined && !CLI_PATH.test(o.cli)) return `--cli takes the absolute path of the signed rightnow CLI inside the image, such as ${POD_CLI}.`;
   return null;
 }
 
@@ -170,6 +190,9 @@ export function readyProbe(ops: readonly KitOp[] | null, port: number, health: s
 
 type Yaml = string | number | boolean | null | Yaml[] | { [k: string]: Yaml };
 
+/** The kit's signed files' size in GiB, rounded up to a tenth: what an optimized pod copies into its own /tmp. */
+const gib = (kit: LocalKit): string => (Math.ceil(kit.manifest.files.reduce((n, f) => n + f.bytes, 0) / 2 ** 30 * 10) / 10).toFixed(1);
+
 /** YAML as a person reads it: two spaces a level, strings quoted as JSON, and a script with lines as a literal block. */
 function yaml(v: Yaml, indent = 0): string {
   const pad = " ".repeat(indent);
@@ -215,8 +238,12 @@ export interface Kube {
  * paths, so send two fixed digests instead of a shell argument per file.
  * The signed path alphabet contains neither tabs nor newlines. Match the
  * pod's bytewise ordering, including names such as ops.a and ops/a.
+ *
+ * An optimized kit's pod then serves only after the kit's own verify passed in that pod, on its GPUs: the files are copied, as they are read for the check, into a folder the pod makes private in its own
+ * /tmp (POD_DIR); the image's rightnow CLI verifies that copy on the model volume, and only on a pass starts it with
+ * `kit serve --run`, which checks the copy's signature and the kit's own verify on that folder again (ownVerify).
  */
-function checkedStart(kit: LocalKit): string {
+function checkedStart(kit: LocalKit, cli: string): string {
   const files = kit.manifest.files;
   if (!/^[0-9a-f]{64}$/.test(kit.manifest_sha256) || !files.some(f => f.path === "serve.sh")) {
     throw new CliError("kit_manifest_invalid", "The signed file list could not identify the kit to start.", "refused",
@@ -231,14 +258,18 @@ function checkedStart(kit: LocalKit): string {
   // No verification code or expected hash comes from the volume. Isolated Python uses
   // only the image's standard library. The same process replaces itself
   // with the kit's command. Keep the claim immutable throughout the run.
-  const markers = kit.uk.optimized ? '("KITOPS_MARKER", "KITGEN_MARKER")' : '()';
-  return String.raw`import hashlib, os, re, stat, sys
+  const optimized = kit.uk.optimized;
+  const markers = optimized ? '("KITOPS_MARKER", "KITGEN_MARKER")' : '()';
+  const limitMin = Math.ceil((programLimitS(kit, "verify") ?? 0) / 60);
+  const check = String.raw`import hashlib, os, re, stat, sys
+
+COPY = ${optimized ? "True" : "False"}
 
 def require(ok):
     if not ok:
         raise ValueError()
 
-def digest(path, info):
+def digest(path, info, out=None):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     h = hashlib.sha256()
     size = 0
@@ -249,8 +280,53 @@ def digest(path, info):
             size += len(block)
             require(size <= info.st_size)
             h.update(block)
+            if out is not None:
+                out.write(block)
     require(size == info.st_size)
     return h.hexdigest()
+
+def copy_of(path, info):
+    # The copy is made of the very bytes the check reads, into a file this process creates (never one already there).
+    if not COPY:
+        return None
+    mode = 0o700 if info.st_mode & 0o111 else 0o600
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    return os.fdopen(os.open(os.path.join(kitcopy, path), flags, mode), "wb")
+
+def checked(path, info):
+    out = copy_of(path, info)
+    try:
+        return digest(path, info, out)
+    finally:
+        if out is not None:
+            out.close()
+
+def private_above(d):
+    # Every folder above the pod's own: a real folder, root's or this user's, written by no other account unless sticky.
+    while True:
+        st = os.lstat(d)
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.getuid()))
+        require(st.st_mode & stat.S_ISVTX or not st.st_mode & 0o022)
+        if os.path.dirname(d) == d:
+            return
+        d = os.path.dirname(d)
+
+base = kitcopy = None
+if COPY:
+    try:
+        require(os.getuid() != 0)
+        base = os.environ["RIGHTNOW_POD_DIR"]
+        require(os.path.isabs(base))
+        private_above(os.path.dirname(base))
+        # Made, never adopted: one already there (a link, another user's, a restart's leftover) stops the pod.
+        os.mkdir(base, 0o700)
+        kitcopy = os.path.join(base, "kit")
+        os.mkdir(kitcopy, 0o700)
+        st = os.lstat(base)
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077)
+    except (KeyError, OSError, ValueError):
+        sys.exit("Kit not started (kit_work_unsafe). The pod needs a non-root user and a private folder of its own in /tmp: "
+                 "a writable /tmp that is root-owned and sticky, with no earlier rightnow folder in it. A read-only root filesystem cannot hold it.")
 
 rows = []
 meta = set()
@@ -264,17 +340,22 @@ def visit(prefix):
             require(re.fullmatch(r"[A-Za-z0-9._/-]{1,240}", path))
             info = os.lstat(path)
             if stat.S_ISDIR(info.st_mode):
+                if COPY:
+                    os.mkdir(os.path.join(kitcopy, path), 0o700)
                 visit(path + "/")
                 continue
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
             if path in (".rightnow-manifest.json", ".rightnow-signature.json", ".rightnow-engine.json"):
                 meta.add(path)
+                require(info.st_size <= 67108864)
                 if path == ".rightnow-manifest.json":
-                    require(info.st_size <= 67108864 and digest(path, info) == "${kit.manifest_sha256}")
+                    require(checked(path, info) == "${kit.manifest_sha256}")
+                elif COPY:
+                    checked(path, info)
                 continue
             remaining -= info.st_size
             require(remaining >= 0 and len(rows) < ${files.length})
-            rows.append((path + "\t" + str(info.st_size) + "\t" + digest(path, info) + "\n").encode("ascii"))
+            rows.append((path + "\t" + str(info.st_size) + "\t" + checked(path, info) + "\n").encode("ascii"))
     require(len(rows) > first)
 
 try:
@@ -287,7 +368,9 @@ try:
     require(h.hexdigest() == "${inventory.digest("hex")}")
 except (OSError, ValueError):
     sys.exit("Kit not started. Check the read-only kit volume against the original signed folder.")
-
+`;
+  if (!optimized) {
+    return check + String.raw`
 try:
     os.makedirs(os.environ["KIT_CACHE"], exist_ok=True)
     require(not any(os.path.lexists(os.environ[k]) for k in ${markers}))
@@ -295,10 +378,65 @@ try:
 except (KeyError, OSError, ValueError):
     sys.exit("Kit not started. Check the shell and the private cache for this container.")
 `;
+  }
+  return check + String.raw`
+import signal, subprocess, time
+
+CLI = "${cli}"
+try:
+    model = os.environ["MODEL"]
+    require(not any(os.path.lexists(os.environ[k]) for k in ${markers}))
+    # One environment for the verify and the server: the same devices, read once. The CLI's home, temporary files and
+    # caches are this pod's own folders, never the image's or a volume's.
+    env = dict(os.environ)
+    for name, sub in (("HOME", "home"), ("TMPDIR", "tmp"), ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "run")):
+        os.mkdir(os.path.join(base, sub), 0o700)
+        env[name] = os.path.join(base, sub)
+except (KeyError, OSError, ValueError):
+    sys.exit("Kit not started (kit_work_unsafe). This container could not make its private folders in /tmp.")
+
+sys.stderr.write("rightnow: verifying kit ${kit.manifest_sha256} on this pod's GPUs before it serves; "
+                 "the server is not up until the verify ends (at most ${limitMin} min).\n")
+stopped = []
+started = time.monotonic()
+try:
+    child = subprocess.Popen([CLI, "kit", "verify", kitcopy, "--model", model, "--no-send"], env=env, stdin=subprocess.DEVNULL)
+except OSError:
+    sys.exit("Kit not started. The image holds no rightnow CLI at " + CLI + " that this user can run.")
+
+def forward(sig, frame):
+    # The first process of a container ignores a signal it does not handle: pass a stop on to the verify.
+    stopped.append(sig)
+    try:
+        child.send_signal(sig)
+    except OSError:
+        pass
+
+signal.signal(signal.SIGTERM, forward)
+signal.signal(signal.SIGINT, forward)
+code = child.wait()
+sys.stderr.write("rightnow: the verify of kit ${kit.manifest_sha256} ended after %d s with exit %d.\n" % (round(time.monotonic() - started), code))
+if stopped:
+    sys.exit("Kit not started: the pod was stopped during the kit's verify.")
+if code != 0:
+    sys.exit("Kit not started: the kit's verify did not pass on this pod's GPUs (its words are above). Nothing serves from this pod.")
+try:
+    # The startup probe's mark: the server's own process starts now, never a program of the verify.
+    open(os.path.join(base, "serving"), "x").close()
+    os.execve(CLI, [CLI, "kit", "serve", kitcopy, "--model", model, "--run", "--", *sys.argv[1:]], env)
+except OSError:
+    sys.exit("Kit not started. The image holds no rightnow CLI at " + CLI + " that this user can run.")
+`;
 }
 
 /** The Deployment and the Service for `kit`, as YAML with its notes as comments first, and the way back as one line. */
 export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
+  // A private kit's serve.sh listens on 127.0.0.1 alone and takes no --host: no pod could reach it, so none is printed.
+  if (kit.uk.private_model) {
+    throw new CliError("kit_local_only", "A private kit serves only on its own machine, so kit manifest prints nothing for it.", "refused",
+      "Nothing was printed or applied. Its engine listens on 127.0.0.1 only. Serve it with rightnow kit serve on the Linux machine with the GPUs, once its verify says verified there.",
+      { data: { run_id: kit.manifest.run_id } });
+  }
   const why = kubeRefusal(o);
   if (why !== null) throw new Error(why);
   const order = kit.manifest.order;
@@ -315,9 +453,15 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
       "No manifest was generated. Check the kit with an updated CLI.");
   }
   const gpu = resources[order.gpu_vendor];
+  const optimized = kit.uk.optimized;
   // The engine loads the model first: health answering is the start, the kit's word is readiness (startup never waits on it).
-  const startup: { [k: string]: Yaml } = health !== null ? { httpGet: { path: health, port } } : { tcpSocket: { port } };
-  const command = checkedStart(kit);
+  // An optimized pod verifies the kit first: its start is the server's own process (the mark the pod writes as it
+  // starts it) answering health, never a program of the verify, and its budget holds the copy and the verify's limit.
+  const startup: { [k: string]: Yaml } = !optimized
+    ? health !== null ? { httpGet: { path: health, port } } : { tcpSocket: { port } }
+    : { exec: { command: ["sh", "-c", `[ -f "\${RIGHTNOW_POD_DIR:?}/serving" ] || exit 1\n${readyProbe(null, port, health, false)}`] } };
+  const verifyS = optimized ? COPY_S + (programLimitS(kit, "verify") ?? 0) : 0;
+  const command = checkedStart(kit, o.cli ?? POD_CLI);
   const deployment: Yaml = {
     apiVersion: "apps/v1",
     kind: "Deployment",
@@ -325,7 +469,7 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
     spec: {
       replicas: o.replicas ?? 1,
       // Kubernetes reports a stalled rollout at the deadline. It does not undo the update.
-      progressDeadlineSeconds: Math.ceil(kit.uk.serve.ready_s) + 300,
+      progressDeadlineSeconds: Math.ceil(kit.uk.serve.ready_s + verifyS) + 300,
       minReadySeconds: 10,
       strategy: { type: "RollingUpdate", rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } },
       selector: { matchLabels: { "app.kubernetes.io/instance": name } },
@@ -339,6 +483,9 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
           },
         },
         spec: {
+          // An optimized pod runs the CLI and the kit's programs as a non-root user with no added rights, and needs no
+          // token of the cluster's API.
+          ...(optimized ? { automountServiceAccountToken: false, securityContext: { runAsNonRoot: true, seccompProfile: { type: "RuntimeDefault" } } } : {}),
           containers: [{
             name: "engine",
             image: o.image,
@@ -347,20 +494,23 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
             command: ["python3", "-I", "-S", "-B", "-c", command, "--host", "0.0.0.0", "--port", String(port)],
             env: [
               { name: "MODEL", value: "/model" },
-              { name: "RIGHTNOW_KIT_DIR", value: "/kit" },
+              { name: "RIGHTNOW_KIT_DIR", value: optimized ? `${POD_DIR}/kit` : "/kit" },
               { name: "RIGHTNOW_RUN_ID", value: kit.manifest.run_id },
               { name: "RIGHTNOW_KIT_ID", value: kit.manifest.kit_id },
               { name: "RIGHTNOW_STEP", value: "serve" },
-              { name: "KIT_CACHE", value: KIT_CACHE_DIR },
+              ...(optimized ? [{ name: "RIGHTNOW_POD_DIR", value: POD_DIR }] : []),
+              // An optimized kit's serve.sh, started by the CLI from the pod's copy, keeps its cache in the copy (cache/).
+              { name: "KIT_CACHE", value: optimized ? POD_CACHE : KIT_CACHE_DIR },
               // The marker files where the kit's serve.sh names them from KIT_CACHE; set here too for a serve.sh that does not.
-              { name: "KITOPS_MARKER", value: `${KIT_CACHE_DIR}/${MARKER_FILE.kitops}` },
-              { name: "KITGEN_MARKER", value: `${KIT_CACHE_DIR}/${MARKER_FILE.kitgen}` },
+              { name: "KITOPS_MARKER", value: `${optimized ? POD_CACHE : KIT_CACHE_DIR}/${MARKER_FILE.kitops}` },
+              { name: "KITGEN_MARKER", value: `${optimized ? POD_CACHE : KIT_CACHE_DIR}/${MARKER_FILE.kitgen}` },
               // No internet at run time: the weights come from the model volume, never from the Hugging Face Hub.
               { name: "HF_HUB_OFFLINE", value: "1" },
             ],
             ports: [{ name: "http", containerPort: port }],
+            ...(optimized ? { securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } } } : {}),
             resources: { limits: { [gpu]: order.gpu_count } },
-            startupProbe: { ...startup, periodSeconds: 10, failureThreshold: Math.ceil(kit.uk.serve.ready_s / 10) + 1 },
+            startupProbe: { ...startup, periodSeconds: 10, failureThreshold: Math.ceil((kit.uk.serve.ready_s + verifyS) / 10) + 1 },
             readinessProbe: { exec: { command: ["sh", "-c", probe] }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3 },
             volumeMounts: [{ name: "kit", mountPath: "/kit", readOnly: true }, { name: "model", mountPath: "/model", readOnly: true }],
           }],
@@ -396,13 +546,21 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
     "# Mount a clean, immutable copy with the signed files, .rightnow-manifest.json and .rightnow-signature.json.",
     "# Only .rightnow-engine.json is optional. Keep links, saved reports and extra files off this volume.",
     "# Each pod checks the mounted kit against the local signed list before starting. This check excludes the model volume.",
-    kit.uk.optimized ? "# The engine image needs python3, sh and awk." : "# The engine image needs python3 and sh.",
+    ...(optimized ? [
+      `# The image must hold the signed rightnow CLI at ${o.cli ?? POD_CLI} (installed with its signature check) and run as a non-root user: the pod sets runAsNonRoot.`,
+      `# Each pod copies the checked kit into its own /tmp and runs the kit's verify on its own GPUs before it serves (at most ${Math.ceil((programLimitS(kit, "verify") ?? 0) / 60)} min).`,
+      "# The server is not up until that verify passes, and a restart verifies again. The pod's log says how long the verify took.",
+      "# A pod whose verify does not pass serves nothing, and its log says why. Nothing falls back to stock.",
+      `# Each pod needs a writable /tmp of its own (no read-only root filesystem) with room for the kit's ${gib(kit)} GiB and the engine's caches.`,
+    ] : []),
+    optimized ? "# The engine image needs python3, sh and awk." : "# The engine image needs python3 and sh.",
     health === null ? "# TCP readiness needs python3." : "# " + HTTP_CLIENTS + " BusyBox wget alone is insufficient.",
     kit.uk.optimized
       ? kit.uk.ops?.length ? "# A pod needs a healthy engine and every signed operation active."
         : "# Readiness stays off. This CLI could not read the signed operations for the optimized kit."
       : "# A stock pod needs only a healthy engine.",
     "# Readiness does not confirm the measured gain or that every request used the kit.",
+    "# The Service does not limit who reaches the engine. Allow only your trusted clients, with a NetworkPolicy.",
     "# Nothing was applied. A stalled rollout does not roll back automatically.",
     "# Before updating, record the working Deployment revision and save the manifest.",
     "# Keep the old kit and model on unchanged claims. Use new claims for changed files.",

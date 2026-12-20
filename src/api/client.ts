@@ -9,7 +9,7 @@ import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../co
 import { TARGETS } from "../core/platform-targets.ts";
 import { VERSION } from "../core/version.ts";
 import { ID } from "../kit/manifest.ts";
-import { NOT_YET, notYetWords } from "../one-job.ts";
+import { gpuCountNotRun, NOT_YET, notYetWords, oneJobClosed, outputAdvice } from "../one-job.ts";
 
 /**
  * The one host the CLI talks to (contracts/cli-api.md). HTTPS always; plain HTTP only to this machine's loopback, for
@@ -18,9 +18,14 @@ import { NOT_YET, notYetWords } from "../one-job.ts";
 
 /** The console's own host, behind its sign-in rules and edge protections. */
 export const DEFAULT_API = "https://www.rightnowai.co/api/cli/v1";
+const API_HOST = new URL(DEFAULT_API).hostname;
 
 export function apiBase(env: Record<string, string | undefined> = process.env): string {
-  const raw = env.RIGHTNOW_API_URL ?? DEFAULT_API;
+  return checkedApiBase(env.RIGHTNOW_API_URL ?? DEFAULT_API);
+}
+
+/** The CLI session belongs to the website. Release and signed kit downloads have independent destinations. */
+export function checkedApiBase(raw: string): string {
   let u: URL;
   try {
     u = new URL(raw);
@@ -30,11 +35,18 @@ export function apiBase(env: Record<string, string | undefined> = process.env): 
   if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback(u.hostname))) {
     throw new CliError("config", "RIGHTNOW_API_URL must be https (plain http only to this machine).", "usage");
   }
-  // A sign-in is only ever sent to RightNow or to this machine: no setting can point the CLI at another host.
-  if (!isLoopback(u.hostname) && !isRightNowHost(u.hostname)) {
-    throw new CliError("config", "RIGHTNOW_API_URL must be a rightnowai.co address (or this machine, for a self-test).", "usage");
+  // URL normalizes an explicit HTTPS port 443 to the empty string.
+  if (!isLoopback(u.hostname) && (!isRightNowHost(u.hostname) || u.port)) {
+    throw new CliError("config", "Use https://www.rightnowai.co for the API or this machine for a self-test.", "usage");
   }
-  if (u.username || u.password || u.search || u.hash) throw new CliError("config", "RIGHTNOW_API_URL must be a plain address.", "usage");
+  // Check the supplied authority too. URL alone discards empty user info,
+  // normalizes other spellings of loopback and strips some control bytes.
+  const authority = /^https?:\/\/([^/]+)/i.exec(raw)?.[1]?.toLowerCase();
+  const defaultPort = u.protocol === "https:" ? "443" : "80";
+  if (u.username || u.password || /[?#\\\u0000-\u0020\u007f]/.test(raw) ||
+      (authority !== u.host && authority !== u.hostname + ":" + defaultPort)) {
+    throw new CliError("config", "RIGHTNOW_API_URL must be a plain address.", "usage");
+  }
   return u.origin + u.pathname.replace(/\/+$/, "");
 }
 
@@ -174,14 +186,15 @@ export const proxyStep = (e: unknown): ProxyStep | null => (typeof e === "object
  */
 function proxyRefused(asksSignIn: boolean): CliError {
   const data = { data: { cause: "proxy" } };
-  const step = asksSignIn
+  const kitHost = "Kit downloads use storage.googleapis.com over HTTPS on port 443.";
+  const step = (asksSignIn
     ? "This network's proxy wants its user and password. Put them in HTTPS_PROXY (http://user:password@proxy:port), or ask your IT team to let https://www.rightnowai.co through it."
-    : "This network's proxy or firewall refused the request. Ask your IT team to let https://www.rightnowai.co through it, or use another network.";
+    : "This network's proxy or firewall refused the request. Ask your IT team to let https://www.rightnowai.co through it, or use another network.") + " " + kitHost;
   const e = asksSignIn
     ? new CliError("network", "This network's proxy asks for its own sign-in, so the request never reached RightNow.", "network",
-      "Stop and tell the person: this network's proxy wants its user and password. They put them in HTTPS_PROXY (http://user:password@proxy:port), or their IT team lets https://www.rightnowai.co through the proxy. Then run the command again. Never set it yourself.", data)
+      "Stop and tell the person: this network's proxy wants its user and password. They put them in HTTPS_PROXY (http://user:password@proxy:port), or their IT team lets https://www.rightnowai.co through the proxy. " + kitHost + " Then run the command again. Never set it yourself.", data)
     : new CliError("network", "A proxy or firewall on the way refused the request, so it never reached RightNow.", "network",
-      "Stop and tell the person: this network's proxy or firewall refused the request. Their IT team lets https://www.rightnowai.co through it, or they use another network. Then run the command again. Never change the proxy settings yourself.", data);
+      "Stop and tell the person: this network's proxy or firewall refused the request. Their IT team lets https://www.rightnowai.co through it, or they use another network. " + kitHost + " Then run the command again. Never change the proxy settings yourself.", data);
   PROXY_STEPS.set(e, { signIn: asksSignIn, step });
   return Object.assign(e, { person: `${step} Then run the command again.` });
 }
@@ -256,7 +269,7 @@ export function isLoopback(host: string): boolean {
 }
 
 export function isRightNowHost(host: string): boolean {
-  return host === "rightnowai.co" || host.endsWith(".rightnowai.co");
+  return host === API_HOST;
 }
 
 /** The run a route is about, when it is one: the id after /optimizations/ (an ID, never anything else). */
@@ -419,7 +432,15 @@ const START_URL = /^https:\/\/www\.rightnowai\.co\/dashboard\/[0-9a-f]{8}-[0-9a-
 /** `v` when it is a Start address as RightNow names it (START_URL), else null: no other host, path or query is taken. */
 export const startUrlOf = (v: unknown): string | null => (typeof v === "string" && START_URL.test(v) ? v : null);
 
-/** RightNow takes no order from a terminal for this account (410 on the order routes, invalid_scope on a sign-in that may ask). */
+// Only the server can map the authenticated API workspace to its console UUID.
+// Check the exact wire string. A URL parser could silently normalize a different
+// path or authority. The query selects a view, never a sign-in or a submission.
+function privatePageOf(value: unknown): string | null {
+  const query = "?hf=private";
+  return typeof value === "string" && value.endsWith(query) && startUrlOf(value.slice(0, -query.length)) ? value : null;
+}
+
+/** The request was declined. A status alone does not identify an account restriction. */
 export function requestClosed(): CliError {
   return new CliError("request_closed", ERRORS.request_closed.meaning, "refused", ERRORS.request_closed.next);
 }
@@ -446,7 +467,8 @@ function modelNotRun(why: unknown): string | null {
  * same ask gets the same answer, so no line asks again, and no page sends the ask somewhere else.
  */
 export function notYetHint(word: string | null): string {
-  return `Nothing was asked or charged. ${word !== null ? `Show the person the reason: ${notYetWords(word)}.` : "Show the person this answer."}`;
+  const reason = word !== null ? `Show the person the reason: ${notYetWords(word)}.` : "Show the person this answer.";
+  return ["Nothing was asked or charged.", reason, outputAdvice(word, true)].filter(Boolean).join(" ");
 }
 
 function unlinkedRun(code: "request_open_exists" | "insufficient_scope", id: string | null, check = false): CliError {
@@ -536,6 +558,27 @@ export function utcTime(v: unknown): string | null {
   return new Date(t).toISOString().startsWith(v.slice(0, -1)) ? v : null;
 }
 
+export type StartStop = { start_stop: "shop_full" | "shop_closed" | "payer_only"; retry_at?: string };
+
+/** Only a full shop can name a time for a new check. This is never a transport retry. */
+export function startStop(code: unknown, at: unknown): StartStop | undefined {
+  if (code !== "shop_full" && code !== "shop_closed" && code !== "payer_only") return;
+  const time = code === "shop_full" && typeof at === "string" && at.length === 20 ? utcTime(at) : null;
+  return { start_stop: code, ...(time && { retry_at: time }) };
+}
+
+export function startStopHint(stop: StartStop): string {
+  const t = stop.retry_at;
+  return t ? `Check again no earlier than ${t.slice(0, 10)} ${t.slice(11, 19)} UTC. Do not submit again.`
+    : ERRORS[stop.start_stop].say;
+}
+
+export function startStopError(stop: StartStop): CliError {
+  const code = stop.start_stop;
+  return Object.assign(new CliError(code, ERRORS[code].meaning, "refused", ERRORS[code].next,
+    { retry: false, ...(stop.retry_at && { data: { retry_at: stop.retry_at } }) }), { person: startStopHint(stop) });
+}
+
 /**
  * The closed members of an error's data, under snake_case names: a UTC time in one fixed form under a name ending in
  * _utc (opens_utc), else a number or a flag (retry_after_s). A word, a sentence or anything nested is dropped, so no text
@@ -572,6 +615,12 @@ export function kitPayHint(code: "kit_not_bought" | "payment_not_cleared", id: s
     : `Nothing was downloaded. The payment's state is on ${page}. Run the same deploy again ${when}: ${o.again}.`;
 }
 
+// An older server denying this read never justifies asking for permission to order.
+function catalogDenied(code: "insufficient_scope" | "forbidden"): CliError {
+  return new CliError(code, "This sign-in cannot read the catalog.", "auth",
+    "Check read access in the original workspace. Leave the current sign-in unchanged.");
+}
+
 /**
  * Errors the API answers with, as the CLI's own closed codes (core/codes.ts) and its own fixed sentences. No sentence
  * or word the server wrote is ever printed or handed to an agent over MCP (the security rule: no free text that
@@ -583,7 +632,7 @@ export function kitPayHint(code: "kit_not_bought" | "payment_not_cleared", id: s
 /** The access a Hugging Face connection grants (data.scope of hf_scope_missing), in a person's words. */
 const HF_SCOPES = { "read-repos": "access to its private repositories", "gated-repos": "access to the gated repositories it was granted" } as const;
 
-export function toError(status: number, body: unknown, path = "", method = "GET"): CliError {
+export function toError(status: number, body: unknown, path = "", method = "GET", request?: unknown): CliError {
   const e = (body as { error?: unknown })?.error;
   const raw = typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
   const id = runOf(path);
@@ -655,17 +704,25 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   }
   // Asking for a run needs a sign-in the owner authorized for it: never `login --new`, which asks for the plain scope again.
   if (status >= 400 && status < 500 && raw === "insufficient_scope") {
+    if (path === "/catalog") return catalogDenied("insufficient_scope");
     // A prior run of this sign-in may belong to another request. Show it for review, never follow it.
     const ownRaw = path === "/optimizations" && method === "POST" ? (e as { data?: { order_id?: unknown } } | undefined)?.data?.order_id : undefined;
     const own = typeof ownRaw === "string" && ID.test(ownRaw) ? ownRaw : null;
     if (own !== null) return unlinkedRun("insufficient_scope", own);
     const permission = "Only with approval, use `rightnow login --request --json` and have the owner authorize it. Confirm the workspace with `rightnow whoami --json`. ";
-    return new CliError("insufficient_scope", path === "/catalog" ? "Reading the catalog needs a sign-in that may order." : "This sign-in may not ask RightNow for an optimization.", "auth",
-      permission + (path === "/catalog" ? "Then read the catalog again." : "Review a fresh `rightnow check` before preparing a new run. Never replay the old submission."),
+    return new CliError("insufficient_scope", "This sign-in may not ask RightNow for an optimization.", "auth",
+      permission + "Review a fresh `rightnow check` before preparing a new run. Never replay the old submission.",
       { next: [nextStep(["login"], null, { request: true })] });
+  }
+  if (status === 409 && raw === "gpu_count_not_run" && typeof e === "object" && method === "POST" && path === "/check") {
+    return gpuCountNotRun((e as { data?: { counts?: unknown } }).data?.counts, request);
   }
   if (status === 409 && raw === "revision_conflict" && method === "POST" && (path === "/check" || path === "/optimizations")) {
     return new CliError("revision_conflict", ERRORS.revision_conflict.meaning, "refused", ERRORS.revision_conflict.say);
+  }
+  if (status === 409 && method === "POST" && path === "/optimizations") {
+    const stop = startStop(raw, (e as { data?: { retry_at?: unknown } } | undefined)?.data?.retry_at);
+    if (stop) return startStopError(stop);
   }
   // The order ask while RightNow's Start is open (2.6.17): nothing is stored, and the run starts on the workspace's one
   // screen, the Start page, whose address RightNow names (data.start_url, a Start address only). The order command hands
@@ -695,6 +752,12 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       : notYet !== null
         ? { data: { ...kept, not_yet: notYet } }
         : withData;
+    // A confirmed result whose kit is not for sale cannot be unlocked by waiting or paying.
+    if (status === 409 && code === "kit_not_ready" && method === "GET" && id && KIT_LINK.test(path) &&
+        (e as { data?: { kit_lock?: unknown } }).data?.kit_lock === "sale_not_open") {
+      return new CliError(code, "This kit is not for sale.", "refused", "Nothing was downloaded. No action is needed.",
+        { data: { kit_lock: "sale_not_open" }, retry: false });
+    }
     // A kit not ready yet: the wait for the run's end comes next, then the same pull (its hint), never instant reads.
     const wait = code === "kit_not_ready" && id ? { next: [runUntilDone(id)] } : {};
     const refused = new CliError(code, REFUSALS[code], "refused", refusalHint(code, id, code === "not_yet" ? notYet ?? undefined : why), { ...data, ...wait });
@@ -702,7 +765,7 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     // A person reads the reason in the CLI's own words, when RightNow named a word the CLI knows.
     const person = code === "engine_cannot_run" && why === "engine_card"
       ? "RightNow cannot run this GPU type or engine. Check GPU types with rightnow catalog."
-      : model ?? (notYet !== null ? `Why: ${notYetWords(notYet)}.` : null);
+      : model ?? (notYet !== null ? [`Why: ${notYetWords(notYet)}.`, outputAdvice(notYet)].filter(Boolean).join(" ") : null);
     return person ? Object.assign(refused, { person }) : refused;
   }
   // A private or gated model needs the account's Hugging Face connection (both order endpoints, 422): the owner connects
@@ -710,17 +773,25 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   // hf_scope_missing names the access the connection lacks in data.scope, one of two closed words; any other is dropped.
   if (method === "POST" && (path === "/check" || path === "/optimizations") && status === 422
     && (raw === "hf_not_connected" || raw === "hf_scope_missing")) {
-    const scopeRaw = raw === "hf_scope_missing" ? (e as { data?: { scope?: unknown } } | undefined)?.data?.scope : undefined;
+    const detail = (e as { data?: { scope?: unknown; connect_url?: unknown } } | undefined)?.data;
+    const scopeRaw = raw === "hf_scope_missing" ? detail?.scope : undefined;
     const scope = typeof scopeRaw === "string" && Object.hasOwn(HF_SCOPES, scopeRaw) ? scopeRaw as keyof typeof HF_SCOPES : null;
-    const refused = raw === "hf_not_connected"
-      ? new CliError("hf_not_connected", "This model needs the account's Hugging Face connection. Nothing was asked or charged.", "refused",
-        "An owner of the account connects Hugging Face for themselves in the console (a connection serves only the owner who made it), then check again. Never ask the person for a Hugging Face token.")
-      : new CliError("hf_scope_missing", "The account's Hugging Face connection does not allow this model. Nothing was asked or charged.", "refused",
-        "The account's owner connects Hugging Face again in the console, allows the access in error.data.scope and ticks the model's organization, then check again. Never ask the person for a Hugging Face token.",
-        scope ? { data: { scope } } : {});
-    return Object.assign(refused, { person: raw === "hf_not_connected"
-      ? "Connect Hugging Face in the console to use a private model (an owner connects it for themselves), then check again."
-      : `Connect Hugging Face again in the console, allow ${scope ? HF_SCOPES[scope] : "the access this model needs"} and tick this model's organization (an owner connects it for themselves), then check again.` });
+    const page = privatePageOf(detail?.connect_url);
+    const access = raw === "hf_not_connected"
+      ? "Connect Hugging Face using your own account."
+      : `Connect Hugging Face again, allow ${scope ? HF_SCOPES[scope] : "the access this model needs"} and tick this model's organization.`;
+    const guidance = [
+      "In the console, confirm the original workspace. Only an owner can connect their own account.",
+      'Choose "Use a private model" on the Start page. If it is missing, stop here.',
+      access,
+      "Review the same model and revision before checking again. Do not submit an order.",
+    ].join("\n");
+    const person = page ? `${guidance}\n${page}` : guidance;
+    const handoff = page ? "Show the owner error.data.connect_url unchanged. Never open it.\n" : "";
+    const data = { ...(scope && { scope }), ...(page && { connect_url: page }) };
+    return Object.assign(new CliError(raw, ERRORS[raw].meaning, "refused",
+      `${handoff}${guidance}\nNever ask for or accept a Hugging Face token. Ask before checking again.`,
+      { retry: false, ...(scope || page ? { data } : {}) }), { person });
   }
   // Both order endpoints use 422 for an unreadable revision. They do not identify the cause.
   if (method === "POST" && (path === "/check" || path === "/optimizations") && status === 422 && raw === "model_unreadable") {
@@ -729,15 +800,15 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   }
   // The order routes: a 400 is an order RightNow does not take, and a 410 this account's order gate (not Optimizations as a whole).
   const ordering = (path === "/optimizations" && method === "POST") || path === "/catalog" || (path === "/check" && method === "POST");
-  // The one job's members while RightNow's switch is off (2.6.2: its own code; before, a plain 400). The order's own
-  // command replaces the hint with the same ask as today's order (one-job.ts oneJobClosed).
-  if (ordering && status === 400 && raw === "one_job_not_open") {
-    return new CliError("one_job_closed", "RightNow does not take a target or several GPU types in one run.", "refused",
-      "Nothing was asked. Show the person this answer. The same ask gets the same answer.");
-  }
+  if (ordering && status === 400 && raw === "one_job_not_open") return oneJobClosed();
   if (ordering && status === 400) {
     return new CliError("order_invalid", "RightNow could not accept the request. The response did not identify which setting to change.", "refused",
       "Review the model ID, GPU type, count and runtime with the person. Ask before checking a change.");
+  }
+  // An explicit service refusal is distinct from a closed request. Preserve
+  // the old fallback on order routes that return only a status.
+  if (ordering && (status === 404 || status === 410) && raw === "not_open") {
+    return new CliError("not_open", ERRORS.not_open.meaning, "refused", ERRORS.not_open.next);
   }
   if (ordering && status === 410) return requestClosed();
   if (method === "POST" && /^\/optimizations\/[^/]+\/withdraw$/.test(path) && status === 410) return requestClosed();
@@ -750,11 +821,12 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     return new CliError("stop_not_open", "Stopping a run from the CLI is not open yet.", "refused",
       `Nothing was sent. Stop it on the run's page: ${id ? runPage(id) : OPTIMIZATIONS_PAGE}`);
   }
+  if (status === 403 && path === "/catalog") return catalogDenied("forbidden");
   if (status === 403) return new CliError("forbidden", "This sign-in cannot do that.", "auth", "Run `rightnow whoami --json`. If the workspace is wrong or the scope is not optimizations, run `rightnow login --new --json`.");
   if (status === 404) return new CliError("not_found", "Not found, or not in your workspace.", "not_found", id ? "Check the run id: `rightnow runs --json` lists yours (data.items[].id)." : againInAMinute());
   if (status === 409 || status === 422) return new CliError("refused", "RightNow refused it.", "refused", updateThenAgain(id), withData);
   if (status === 410) {
-    return new CliError("not_open", "RightNow has not opened Optimizations yet, so its API answers no command.", "refused", "Nothing was sent. RightNow Optimizations are not open yet: the same command works once they open. Retrying or reinstalling will not help before then.");
+    return new CliError("not_open", ERRORS.not_open.meaning, "refused", ERRORS.not_open.next);
   }
   // Keyed on the status: the edge's own 413 may carry no JSON at all.
   if (status === 413) return new CliError("trace_too_big", "The trace is larger than RightNow takes in one upload (4.5 MB packed).", "refused", "Sending it again will not help: make it smaller.");
@@ -1228,7 +1300,7 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   const way = refusedOnTheWay(res, parsed);
   if (way) throw way;
   if (c.pass?.includes(res.status)) return { status: res.status, body: parsed as T, headers: res.headers };
-  const e = toError(res.status, parsed, c.path, c.method);
+  const e = toError(res.status, parsed, c.path, c.method, c.body);
   if (change && res.status >= 500) throw mark(uncertainChange(c.path, asked), "maybe");
   // Run writes above keep their uncertainty. The remaining routes keep their own refusal rules.
   const reach: Reach = c.method !== "GET" && res.status >= 500 && !(res.status === 503 && rightNowsError(parsed)) ? "maybe" : "answered";

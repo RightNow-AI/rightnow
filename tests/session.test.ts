@@ -1522,14 +1522,14 @@ describe("a sign-in file that does not read, or a keychain this session cannot r
     // Any command that needs the sign-in says the keychain, never "not signed in".
     const cur = await current(env, locked).then(() => null, (e: unknown) => e as Refused);
     expect(cur?.code).toBe("keychain_unread");
-    // No sign-in step is handed over: a new sign-in here, with the keychain still locked, would be saved to the file over
-    // the record that names the keychain entry, and that entry's live tokens would stay with no record naming them. A
-    // sign-in here comes only after the old session is ended on the console's Signed-in terminals page.
+    // Never replace the record naming a locked keychain entry or suggest ending a working session.
     for (const e of [err, none, cur]) {
       expect(e?.human).toBeUndefined();
       expect(e?.next).toBeUndefined();
       expect(e?.hint).toContain("Signed-in terminals (https://www.rightnowai.co/dashboard/settings/security#terminals)");
-      expect(e?.hint).toMatch(/first end the old session in the console.*then run `rightnow login --json`/);
+      expect(e?.hint).toContain("RIGHTNOW_CONFIG_DIR");
+      expect(e?.hint).toContain("owner approval");
+      expect(e?.hint).not.toMatch(/end the old session|rightnow login|rightnow logout|--request/);
     }
   });
 
@@ -1572,25 +1572,20 @@ describe("a sign-in file that does not read, or a keychain this session cannot r
     expect((JSON.parse(readFileSync(store.credentialsPath(env), "utf8")) as { keychain?: boolean }).keychain).toBe(true);
   });
 
-  test("a locked keychain over the binary: whoami and an order command hand the agent no sign-in, and the order's hint keeps --request", async () => {
+  test("a locked keychain over the binary: reads and direct orders leave the sign-in alone", async () => {
     const { vault } = standInVault();
     const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "keychain-locked-cli") };
     expect(await store.write(pairIn("ws_test01", "lockedcli"), env, vault)).toBe("keychain");
     // RIGHTNOW_KEYCHAIN=off: this session has no keychain to read, as over SSH.
     const off = { ...env, RIGHTNOW_KEYCHAIN: "off" };
-    const who = JSON.parse((await cli(off, "whoami", "--json")).out.trim()) as { error?: { code?: string; hint?: string }; human?: unknown; next?: unknown };
-    expect(who.error?.code).toBe("keychain_unread");
-    expect(who.human).toBeUndefined();
-    expect(who.next).toBeUndefined();
-    expect(who.error?.hint).toContain("Signed-in terminals");
-    // A command that orders names the sign-in that may order, and still hands over no sign-in step of its own.
-    const order = JSON.parse((await cli(off, "catalog", "--json")).out.trim()) as { error?: { code?: string; hint?: string }; human?: unknown; next?: unknown };
-    expect(order.error?.code).toBe("keychain_unread");
-    expect(order.human).toBeUndefined();
-    expect(order.next).toBeUndefined();
-    expect(order.error?.hint).toContain("Signed-in terminals");
-    expect(order.error?.hint).toContain("`rightnow login --request --json`");
-    expect(order.error?.hint).not.toContain("`rightnow login --json`");
+    for (const args of [["whoami"], ["catalog"], ["optimize", "org/model", "--gpu", "b200", "--count", "1"]]) {
+      const read = JSON.parse((await cli(off, ...args, "--json")).out.trim()) as { error?: { code?: string; hint?: string }; human?: unknown; next?: unknown };
+      expect(read.error?.code).toBe("keychain_unread");
+      expect(read.human).toBeUndefined();
+      expect(read.next).toBeUndefined();
+      expect(read.error?.hint).toContain("Signed-in terminals");
+      expect(read.error?.hint).not.toMatch(/rightnow login|rightnow logout|--request/);
+    }
     expect(existsSync(store.credentialsPath(env))).toBe(true);
   });
 

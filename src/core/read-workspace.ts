@@ -209,16 +209,19 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
           throw new CliError(e.code, e.message, e.exit, [...advice, first.line].filter(Boolean).join("\n"),
             { data: e.data, next: [first.step] });
         }
-        if (!isWorkspaceMismatch(e)) throw e;
+        const lostAccess = e instanceof CliError && (e.code === "token_expired" || e.code === "keychain_unread") &&
+          (read.id || read.slug) && ["run", "runs", "logs"].includes(p.words[0]!);
+        if (!isWorkspaceMismatch(e) && !lostAccess) throw e;
         // The existing command validates the run and cursor before any signed-in read.
         // Keep the original request without suggesting a login or an automatic retry.
         const id = read.id ?? read.verifiedId;
         const request = { ...(id && { id }), ...(read.slug && { slug: read.slug }) };
         const name = [read.slug, id].filter(Boolean).join(" / ");
         const position = read.cursor ? " Last log cursor: " + read.cursor : "";
-        const message = e.code === "other_workspace" ? "The workspace does not match." : "The workspace could not be confirmed.";
+        const message = lostAccess ? e.message : e.code === "other_workspace" ? "The workspace does not match." : "The workspace could not be confirmed.";
         const subject = read.run ? "run " + read.run : "the run list";
-        throw new CliError(e.code, message + " Stopped reading " + subject + (name ? " in " + name : "") + "." + position, e.exit, undefined, {
+        throw new CliError(e.code, message + " Stopped reading " + subject + (name ? " in " + name : "") + "." + position, e.exit, lostAccess ? e.hint : undefined, {
+          retry: e.retry,
           data: { ...e.data, ...(read.run && { id: read.run }), ...(name && { requested_workspace: request }), ...(read.cursor && { next: read.cursor }) },
         });
       }

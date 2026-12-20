@@ -96,6 +96,10 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
       expect(step, name).toContain("Before the first cursor, repeat without --after only after a successful empty read");
       expect(step, name).toContain("data.next null and unchanged arguments in next[0]");
       expect(step, name).toContain("Never reset a previous cursor");
+      expect(step, name).toContain("at most 10 minutes in all");
+      expect(step, name).toContain("including the wait in step 4");
+      expect(step, name).toContain("keep the last delivered cursor");
+      expect(step, name).toContain("end your turn with the run page");
       expect(step, name).not.toMatch(/[;–—]/);
     }
   });

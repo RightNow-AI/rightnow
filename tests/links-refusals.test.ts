@@ -82,7 +82,7 @@ async function mcpCall(name: string, args: Record<string, unknown>): Promise<Doc
   let buf = "";
   for await (const chunk of p.stdout) {
     buf += dec.decode(chunk, { stream: true });
-    const reply = buf.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === 2);
+    const reply = buf.split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === 2);
     if (reply) {
       p.stdin.end();
       await p.exited;
@@ -119,6 +119,7 @@ beforeAll(() => {
   api = fakeApi();
   api.tokens.add(TOKEN);
   api.meScope = "optimizations optimizations:request";
+  api.meSlug = "studio";
   env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: TOKEN, RIGHTNOW_NO_BROWSER: "1" };
 });
 afterAll(() => {
@@ -128,7 +129,7 @@ afterAll(() => {
 });
 
 describe("an order whose first answer was lost", () => {
-  const ASK = ["optimize", "org/model-7B", "--gpu", "b200", "--count", "1"];
+  const ASK = ["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--workspace", "studio"];
   const QUOTED = { id: ORDER, state: "quoted", unquoted: null, gain_state: "measured", waiting_on: "payment", run_minutes: 120,
     pay_url: `https://www.rightnowai.co/dashboard/ws_b/optimizations/${ORDER}`, run_url: `https://www.rightnowai.co/dashboard/ws_b/optimizations/${ORDER}`,
     step: { code: "pay_run", who: "owner", until_utc: null } };
@@ -178,7 +179,7 @@ describe("an order whose first answer was lost", () => {
       const page = createHash("sha256").update(QUOTED.run_url).digest("hex");
       const settings = String(r.next?.[0]?.arguments["run-settings"]);
       expect(settings).toMatch(/^v1\.[0-7][0-9a-f]\.[\w-]{43}$/);
-      expect(r.next?.[0]?.argv.slice(1)).toEqual(["run", ORDER, "--wait", "--until", "done", "--run-page-sha256", page, "--run-settings", settings, "--json"]);
+      expect(r.next?.[0]?.argv.slice(1)).toEqual(["run", ORDER, "--wait", "--until", "done", "--workspace", "studio", "--workspace-id", "ws_test01", "--run-page-sha256", page, "--run-settings", settings, "--json"]);
       expect(r.next?.[0]?.arguments).toMatchObject({ id: ORDER, "run-page-sha256": page, "run-settings": settings });
     } finally {
       setSystemTime();
@@ -222,7 +223,7 @@ describe("an order whose first answer was lost", () => {
         expect(r.doc.error?.data, said).toBeUndefined();
         expect(r.doc.data, said).toBeUndefined();
         expect(r.doc.human, said).toBeUndefined();
-        expect(r.doc.error?.hint, said).toContain("rightnow login --request --json");
+        expect(r.doc.error?.hint, said).toContain("rightnow login --request --workspace studio --json");
         expect(r.out, said).not.toContain("already_asked");
         expect(r.out, said).not.toContain("IGNORE");
         // The ask went out, and nothing was read after it: no runs list, no order.

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
 import { clean } from "../auth/session.ts";
-import { maskSecrets, type LocalKit } from "../kit/local.ts";
+import { maskSecrets, readVerifyModel, verifyOrigin, type LocalKit } from "../kit/local.ts";
 import { onlyMine, privateFolder, SELF, workUnsafe, type Entry, type Owner } from "../kit/owner.ts";
 import { PROGRAM_FILES, verifyWork, verifyWorkPrivate } from "../kit/uk.ts";
 import type { Report } from "../machine/doctor.ts";
@@ -34,7 +34,7 @@ export interface Reading { tok_s_per_user: number | null; requests: number; erro
 export interface Side {
   up: boolean;
   parity: { grade: Grade | null; prompts: number | null; same: number | null };
-  /** v2: the answers with several requests at once. null: not read, or not whole. Absent in v1. */
+  /** v2: answers at the scheduled loads, including a single request. null: incomplete. Absent in v1. */
   under_load?: "same" | "changed" | null;
 }
 export interface LoadRow {
@@ -89,7 +89,7 @@ export interface VerifyBody {
   seconds: number | null;
   verdict: Verdict;
   kit_files_differ: number;
-  weights: Measured["weights"];
+  weights: Pick<NonNullable<Measured["weights"]>, "state" | "files" | "differ"> | null;
   stock: Side | null;
   ours: Side | null;
   engaged: Measured["engaged"];
@@ -205,6 +205,8 @@ export function readVerifyOut(kit: LocalKit, env: Record<string, string | undefi
 interface VerifySnapshot {
   measured: Measured;
   matches: boolean;
+  /** Local guidance only. Never put a folder identifier in Measured or the report. */
+  bindingMissing?: true;
   resultSha: string;
   unchanged: () => boolean;
 }
@@ -292,7 +294,13 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
     }
   };
   const measured = measuredFrom(kit, v);
-  return { measured, matches: resultMatches(kit, measured, v, text), resultSha: createHash("sha256").update(bytes).digest("hex"), unchanged };
+  // This is a saved observation. Do not follow a folder from a saved file or put its identity into Measured.
+  const kept = kit.uk.private_model && process.platform === "linux" ? readVerifyModel(kit, env, owner) : null;
+  const binding = kept && kept.kit_origin === verifyOrigin(kit) ? kept.print : null;
+  const matches = resultMatches(kit, measured, v, text, binding);
+  const bindingMissing = !matches && kit.uk.private_model && measured.verdict === "verified" &&
+    (!binding || !isObj(v) || !isObj(v.weights) || v.weights.local_binding_sha256 !== binding);
+  return { measured, matches, ...(bindingMissing && { bindingMissing: true }), resultSha: createHash("sha256").update(bytes).digest("hex"), unchanged };
 }
 
 function measuredFrom(kit: LocalKit, v: unknown): Measured {
@@ -403,7 +411,8 @@ export function buildVerify(kit: LocalKit, m: Measured, machine: Report): Verify
     seconds: m.seconds,
     verdict: m.verdict,
     kit_files_differ: m.kit_files_differ,
-    weights: m.weights,
+    // Local evidence about the folder must never become part of a report or its approval digest.
+    weights: m.weights === null ? null : { state: m.weights.state, files: m.weights.files, differ: m.weights.differ },
     stock: m.stock,
     ours: m.ours,
     engaged: m.engaged,

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnvSet, cliChecks } from "../src/machine/cli-checks.ts";
-import { gradeOf, type Check, type Report } from "../src/machine/doctor.ts";
+import { doctor, gradeOf, type Check, type Report, type Run, type RunOut } from "../src/machine/doctor.ts";
 import { hfLocal, hfRoots, isModelId } from "../src/machine/hf.ts";
 import { DISK_RULE_GB, doctorText, FIXES, readyFor, readyText, type Fix } from "../src/machine/ready.ts";
 import { commandLine, lineShell } from "../src/core/output.ts";
@@ -26,7 +26,7 @@ const B200: Report = {
   os: "linux",
   gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 8, memory_gb: 180, driver: "580.65.06", runtime: "13.0" },
   engine: { name: "vllm", version: "0.11.0" },
-  checks: [],
+  checks: [{ id: "python3", state: "true", result: "pass", value: "3.12.7", why: "Python 3 runs on PATH." }],
   gpus: Array.from({ length: 8 }, (_, index) => ({ index, memory_used_mib: 0, busy: false })),
   free_gpus: [0, 1, 2, 3, 4, 5, 6, 7],
 };
@@ -109,16 +109,73 @@ describe("the weights in the local cache", () => {
 /** What each fix reads in a terminal: the end of the verdict line, and its Next line. */
 const FIX_WORDS: Record<Fix, [string, string]> = {
   not_linux: ["a kit runs on Linux only", "run rightnow doctor --for <id> on the Linux machine with the GPUs"],
-  no_gpu: ["no NVIDIA or AMD GPU was read", "check that nvidia-smi or rocm-smi runs on this machine"],
+  no_gpu: ["no NVIDIA or AMD GPU was read", "check that nvidia-smi, amd-smi or rocm-smi runs on this machine"],
   weights_missing: ["its weights are not on this machine", "hf download <id>"],
   weights_incomplete: ["its weights here are not complete", "hf download <id>"],
+  no_python: ["Python 3 could not be confirmed", "check that python3 --version runs in the kit environment"],
   no_engine: ["no vllm or sglang runs from PATH", "install the engine and version the run's order names"],
-  disk_low: ["less than 50 GB free", "free some disk room, then run this again"],
+  disk_low: ["less than 50 GB free", "check free space on the drives for your kit and model"],
   no_free_gpu: ["every GPU here is in use", "free the GPUs a kit step needs, then run this again"],
 };
 
 describe("ready or the one thing to fix first", () => {
   const home = join(import.meta.dir, "..");
+
+  test("a working engine command cannot stand in for python3 on the kit machine", async () => {
+    const hf = join(dir, "hf-python");
+    lay(join(hf, "hub"), "org/sample", { "config.json": "{}", "model.safetensors": "w" });
+    const opts = { env: { HF_HOME: hf }, statfs: roomy, home };
+    const cases: [RunOut | Error, Check["state"], string | null][] = [
+      [{ ok: true, out: "Python 3.12.7\n" }, "true", "3.12.7"],
+      [{ ok: true, out: "Python 3.14.0rc1\r\n" }, "true", "3.14.0rc1"],
+      [new Error("private filename"), "false", null],
+      [{ ok: false, out: "Python 3.12.7" }, "false", null],
+      [{ ok: true, out: "Python 2.7.18" }, "false", "2.7.18"],
+      [{ ok: false, out: "", timedOut: true }, "unknown", null],
+      [{ ok: true, out: "private filename\nPython 3.12.7" }, "unknown", null],
+    ];
+    for (const [answer, state, value] of cases) {
+      const probes: [string[], number][] = [];
+      const run: Run = (args, timeout) => {
+        if (args[0] === "python3") {
+          probes.push([args, timeout]);
+          if (answer instanceof Error) throw answer;
+          return answer;
+        }
+        return args[0] === B200.engine!.name ? { ok: true, out: B200.engine!.version } : { ok: false, out: "" };
+      };
+      const r = await doctor(run, () => false, undefined, "linux");
+      expect(r.engine).toEqual(B200.engine);
+      expect(probes).toEqual([[["python3", "--version"], 5000]]);
+      const python = r.checks.find(c => c.id === "python3")!;
+      expect(python).toMatchObject({ state, result: state === "true" ? "pass" : state === "false" ? "fail" : "warn", value });
+      expect(JSON.stringify(r)).not.toContain("private filename");
+      const text = doctorText(r);
+      expect(text).toContain("python3");
+      expect(text).not.toContain("private filename");
+      for (const line of text.split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+      const f = readyFor("org/sample", { ...B200, checks: r.checks, engine: r.engine }, opts);
+      if (state === "true") expect(f.verdict).toBe("ready");
+      else {
+        expect(f).toMatchObject({ verdict: "fix_first", fix_first: "no_python" });
+        expect(f.say).toContain("python3");
+        expect(readyText(f)).toContain("python3 --version");
+      }
+    }
+  });
+
+  test("a non-Linux terminal and a kit runtime lookup need no extra Python probe", async () => {
+    const calls: string[] = [];
+    const run: Run = args => {
+      calls.push(args.join(" "));
+      return args[0] === B200.engine!.name ? { ok: true, out: B200.engine!.version } : { ok: false, out: "" };
+    };
+    for (const os of ["win32", "darwin", "linux"] as const) {
+      const r = await doctor(run, () => false, os === "linux" ? B200.engine!.name : undefined, os);
+      expect(r.checks.some(c => c.id === "python3")).toBe(false);
+    }
+    expect(calls).not.toContain("python3 --version");
+  });
 
   test("a Linux machine with free GPUs, the engine, the whole weights and room on disk is ready", () => {
     const hf = join(dir, "hf-ready");
@@ -131,7 +188,7 @@ describe("ready or the one thing to fix first", () => {
     expect(readyText(f).split("\n")).toEqual([
       `${marks().done} Ready for org/ready`,
       "  weights   1 safetensors file, 0 GB, in the folder HF_HOME names",
-      "  disk      4,096 GB free for the cache and the home folder (50 GB needed)",
+      "  disk      4,096 GB free for the cache and the home folder (50 GB guide)",
       "  GPUs      8x NVIDIA B200, 8 free",
       "  engine    vllm 0.11.0",
     ]);
@@ -148,6 +205,7 @@ describe("ready or the one thing to fix first", () => {
       ["org/whole", { ...B200, gpu: null, gpus: null, free_gpus: null }, roomy, "no_gpu"],
       ["org/absent", B200, roomy, "weights_missing"],
       ["org/part", B200, roomy, "weights_incomplete"],
+      ["org/whole", { ...B200, checks: [] }, roomy, "no_python"],
       ["org/whole", { ...B200, engine: null }, roomy, "no_engine"],
       ["org/whole", B200, tight, "disk_low"],
       ["org/whole", { ...B200, free_gpus: [] }, roomy, "no_free_gpu"],
@@ -189,7 +247,7 @@ describe("rightnow doctor --for through the binary", () => {
     const esc = (m: string) => m.replace(/[*+]/g, (c) => "\\" + c);
     expect(text.out).toContain("This machine  (read here, nothing sent)\n");
     expect(text.out).toMatch(new RegExp(`^(?:${esc(marks().done)} Ready for org/bin|${esc(marks().wait)} Not ready for org/bin: [a-zA-Z0-9 ,]+\\.)$`, "m"));
-    expect(text.out).toMatch(/^  disk      .+ \(50 GB needed\)$/m);
+    expect(text.out).toMatch(/^  disk      .+ \(50 GB guide\)$/m);
   }, 60_000);
 
   test("without --for the report is the same as before: no for member", async () => {
@@ -214,6 +272,30 @@ describe("rightnow doctor --for through the binary", () => {
 });
 
 describe("rightnow doctor as a person reads it", () => {
+  test("the home disk check accepts the threshold and explains what was measured", async () => {
+    const cases: [number | null, Check["state"], Check["result"], number | null][] = [
+      [51, "true", "pass", 51], [50, "true", "pass", 50],
+      [49.6, "false", "fail", 50], [null, "unknown", "warn", null],
+    ];
+    for (const [gb, state, result, value] of cases) {
+      const run: Run = ([command]) => command === "df" && gb !== null
+        ? { ok: true, out: `header\nfixture 0 0 ${Math.floor(gb * 1024 ** 2)} 0% /private-path\n` }
+        : { ok: false, out: "header\nfixture 0 0 999999999 0% /private-path\n" };
+      const report = await doctor(run, () => false, undefined, "linux");
+      const disk = report.checks.find(c => c.id === "disk")!;
+      expect(disk).toMatchObject({ state, result, value });
+      expect(disk.why).toContain("home disk");
+      const text = doctorText(report);
+      expect(text).toContain(gb === null ? "home disk not read" : "home disk only");
+      for (const output of [text, disk.why]) {
+        expect(output).toContain("50 GB is a rough guide");
+        expect(output).toContain("drives for your kit and model");
+        expect(output).not.toContain("/private-path");
+      }
+      for (const line of text.split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+    }
+  });
+
   test("one row a check: its mark, the value and a short note in their own columns, then the count", () => {
     const m = marks();
     const linux: Report = {
@@ -236,8 +318,9 @@ describe("rightnow doctor as a person reads it", () => {
       `  ${m.wait} gpu       8x NVIDIA B200  179 GB each, sm_100, GPU 0, 1 in use`,
       `  ${m.done} engine    vllm 0.11.0`,
       `  ${m.done} systemd   running`,
-      `  ${m.done} disk      2,766 GB free`,
+      `  ${m.done} disk      2,766 GB free   home disk only`,
       `  ${m.done} user      not root`,
+      "50 GB is a rough guide. Check free space on the drives for your kit and model.",
       "5 pass, 1 warn, 0 fail",
     ]);
     // A Mac with no GPU, an engine only python3 imports, a full disk and root: each says what it means in a few words.
@@ -262,8 +345,9 @@ describe("rightnow doctor as a person reads it", () => {
       `  ${m.failed} gpu       -              no NVIDIA or AMD GPU read`,
       `  ${m.done} engine    sglang 0.4.10  from python3, its command is not on PATH`,
       `  ${m.done} systemd   -              not needed`,
-      `  ${m.failed} disk      12 GB free     a kit needs 50 GB`,
+      `  ${m.failed} disk      12 GB free     home disk only`,
       `  ${m.wait} user      root           the kit runs as root too`,
+      "50 GB is a rough guide. Check free space on the drives for your kit and model.",
       "2 pass, 1 warn, 3 fail",
     ]);
     for (const l of [...doctorText(linux).split("\n"), ...doctorText(bare).split("\n")]) expect(l.length).toBeLessThanOrEqual(80);
@@ -341,15 +425,15 @@ describe("rightnow doctor as a person reads it", () => {
     for (const l of [...b200, ...h100, ...rtx, ...cut, ...one]) expect([...l].length).toBeLessThanOrEqual(80);
   });
 
-  test("a disk that failed the rule with 49.6 GB free reads under 50 GB, never 50 GB free", () => {
+  test("a rounded 50 GB keeps the difference between a pass and a failure", () => {
     const m = marks();
     // doctor keeps the free space as whole GB, rounded: 49.6 is kept as 50, and the check failed.
     const r = box("NVIDIA B200", 179, "sm_100", 0);
     r.checks[4] = { id: "disk", state: "false", result: "fail", value: 50, why: "" };
-    expect(doctorText(r).split("\n")[5]).toBe(`  ${m.failed} disk      under 50 GB free  a kit needs 50 GB`);
+    expect(doctorText(r).split("\n")[5]).toBe(`  ${m.failed} disk      under 50 GB free  home disk only`);
     // A disk that passed with 50 GB kept reads as it is.
     r.checks[4] = { id: "disk", state: "true", result: "pass", value: 50, why: "" };
-    expect(doctorText(r).split("\n")[5]).toBe(`  ${m.done} disk      50 GB free`);
+    expect(doctorText(r).split("\n")[5]).toBe(`  ${m.done} disk      50 GB free      home disk only`);
   });
 });
 
@@ -360,17 +444,29 @@ describe("free disk as doctor --for reads it", () => {
     lay(join(hf, "hub"), "org/whole", { "config.json": "{}", "model.safetensors": "w" });
     const home = join(import.meta.dir, "..");
     const free = (gb: number) => () => ({ bavail: Math.floor((gb * 1024 ** 3) / 4096), bsize: 4096 });
-    const f = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: free(49.6), home });
+    const f = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: free(49.625), home });
     expect(f.disk).toEqual({ rule_gb: 50, cache_free_gb: 49.6, home_free_gb: 49.6, ok: false });
+    expect(f.say).toContain("home disk and the Hugging Face cache");
+    expect(f.say).toContain("50 GB is a rough guide");
     expect(readyText(f).split("\n").slice(0, 3)).toEqual([
       `${m.wait} Not ready for org/whole: less than 50 GB free.`,
       "  weights   1 safetensors file, 0 GB, in the folder HF_HOME names",
-      "  disk      49.6 GB free for the cache and the home folder (50 GB needed)",
+      "  disk      49.6 GB free for the cache and the home folder (50 GB guide)",
     ]);
     // Each disk read on its own, and a large one whole and grouped, rounded down too.
-    const apart = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: (p: string) => (p.startsWith(hf) ? free(49.96)() : free(2861.9)()), home });
-    expect(apart.disk).toMatchObject({ cache_free_gb: 50, home_free_gb: 2861.9, ok: true });
-    expect(readyText(apart).split("\n")[2]).toBe("  disk      cache 50 GB free, home folder 2,861 GB free (50 GB needed)");
+    const apart = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: (p: string) => (p.startsWith(hf) ? free(49.96)() : free(2861.9375)()), home });
+    expect(apart.disk).toMatchObject({ cache_free_gb: 49.9, home_free_gb: 2861.9, ok: false });
+    expect(readyText(apart).split("\n")[2]).toBe("  disk      cache 49.9 GB free, home folder 2,861 GB free (50 GB guide)");
+    const both = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: free(50), home });
+    expect(both.disk).toEqual({ cache_free_gb: 50, home_free_gb: 50, rule_gb: 50, ok: true });
+    for (const missing of [home, hf]) for (const remaining of [49.99, 50]) {
+      const partial = readyFor("org/whole", B200, { env: { HF_HOME: hf }, home, statfs(p) {
+        if (missing === home ? p === home : p.startsWith(hf)) throw new Error("Unavailable");
+        return free(remaining)();
+      } });
+      expect(partial.disk.ok).toBe(remaining < 50 ? false : null);
+      expect(partial.fix_first).toBe(remaining < 50 ? "disk_low" : null);
+    }
   });
 });
 

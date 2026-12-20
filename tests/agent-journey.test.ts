@@ -173,7 +173,9 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       expect(r.doc.ok, argv.join(" ")).toBe(true);
       return r.doc;
     };
+    const first = api.seen.length;
     let doc = await step(["rightnow", "check", "Qwen/Qwen3-8B", "--gpu", "b200,h200", "--count", "1", "--target-ms", "12", "--at-load", "8", "--workspace", "studio", "--json"]);
+    expect(api.seen.slice(first).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/check"]]);
     expect(doc.next?.[0]?.arguments).toMatchObject({ workspace: "studio", "workspace-id": "ws_test01" });
     expect(doc.next?.[0]?.arguments["check-sha256"]).toMatch(/^[a-f0-9]{64}$/);
     let deployNext: { argv: string[]; tool: string; arguments: Record<string, unknown> } | null = null;
@@ -192,7 +194,11 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       expect(n.tool).toBe(`rightnow_${find(n.argv.slice(1).filter((a) => !a.startsWith("-")))!.cmd.words.join("_")}`);
       // The order is the person's to pay: the agent shows its human block, and the person pays while the agent waits.
       if (doc.command === "optimize") expect(doc.human?.action).toBe("pay");
+      const before = api.seen.length;
       doc = await step(n.argv);
+      if (n.tool === "rightnow_optimize") {
+        expect(api.seen.slice(before, before + 2).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
+      }
       expect(ran.length).toBeLessThan(10);
     }
     // The order names the one wait line, until done: one wait follows the run from the person's payment to its ready kit.
