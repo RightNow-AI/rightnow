@@ -1,0 +1,113 @@
+_rightnow_scan() {
+    local node='@' items prior name entry choice cur seen=' ' active=' ' waiting=0 mode='' codex=0
+    local IFS=' '
+    COMPREPLY=()
+    cur=$1
+    shift
+    while :; do
+        case "$node" in
+# TABLE
+            *) return 0 ;;
+        esac
+        # A group with one command accepts its flags directly.
+        if [[ $node != '@' && -n $items && $items != -* && $items != *' '* && ${1-$cur} == -* ]]; then
+            node="$node $items"
+            continue
+        fi
+        if (($# == 0)); then break; fi
+        prior=$1
+        shift
+        # Remove one literal quote pair. Never evaluate a token.
+        case "$prior" in \"*\"|\'*\') prior=${prior#?}; prior=${prior%?} ;; esac
+        # Bash may split an attached --name=-h at '='. Its value stays literal.
+        if ((waiting)) && [[ $name == --target && $prior == codex ]]; then codex=1; fi
+        if ((waiting == 2)); then waiting=0; continue; fi
+        if [[ ( $prior == --json || $prior == --human || $prior == --help || ( $prior == --* && " $items " == *" $prior "* ) ) && ${1-} == '=' ]]; then
+            (($# >= 2)) || return 0
+            prior="$prior=$2"
+            shift 2
+        fi
+        # Attached booleans can retain literal quotes around their value.
+        case "$prior" in
+            --*=\"*\"|--*=\'*\')
+                name=${prior%%=*}
+                prior=${prior#*=}
+                prior=${prior#?}
+                prior="$name=${prior%?}" ;;
+        esac
+        case "$prior" in
+            --help=false|--help=0) seen="$seen--help -h "; continue ;;
+            --|--help|--help=*|-h) return 0 ;;
+        esac
+        if ((waiting)); then
+            [[ $prior != --* ]] || return 0
+            if [[ $prior == '=' ]]; then waiting=2; else waiting=0; fi
+            continue
+        fi
+        case "$prior" in
+            --version) return 0 ;;
+            --json|--human|--json=true|--json=1|--human=true|--human=1)
+                mode=${prior%%=*}; seen="$seen$mode "; continue ;;
+            --json=false|--json=0|--human=false|--human=0)
+                seen="$seen${prior%%=*} "; continue ;;
+            -*)
+                name=${prior%%=*}
+                if [[ $prior == --target=codex ]]; then codex=1; fi
+                seen="$seen$name "
+                if [[ $prior != *=false && $prior != *=0 ]]; then active="$active$name "; fi
+                if [[ " $items " == *" $name= "* && $prior != *'='* ]]; then
+                    waiting=1
+                elif [[ " $items " != *" $name "* && " $items " != *" $name= "* ]]; then
+                    return 0
+                fi
+                continue ;;
+        esac
+        if [[ $items != -* && -n $items ]]; then
+            [[ " $items " == *" $prior "* && $prior != *" "* ]] || return 0
+            if [[ $node == '@' ]]; then node="$prior"; else node="$node $prior"; fi
+        fi
+    done
+    ((waiting == 0)) || return 0
+    if [[ $cur == -* || -z $items || $items == -* ]]; then
+        [[ $items == -* ]] || items=''
+        items="$items --json --human --help -h"
+        if [[ $node == '@' ]]; then items="$items --version"; fi
+    fi
+    # Review-only reads reject even a disabled action flag. Other modes depend on its value.
+    if [[ $node == run ]]; then
+        for name in --watch --wait --until --timeout --open; do
+            if [[ $seen == *" $name "* ]]; then seen="$seen--status-only "; break; fi
+        done
+        if [[ $active == *' --status-only '* ]]; then seen="$seen--watch --wait --until --timeout --open "; fi
+        if [[ $active == *' --watch '* ]]; then seen="$seen--wait --until --timeout "; fi
+        if [[ $active == *' --wait '* || $active == *' --until '* || $active == *' --timeout '* ]]; then seen="$seen--watch "; fi
+        if [[ $active == *' --open '* ]]; then seen="$seen--json "; fi
+        if [[ $mode == --json ]]; then seen="$seen--open "; fi
+    elif [[ $node == mcp ]]; then
+        if [[ $seen == *' --plan-only '* || $seen == *' --version-only '* ]]; then seen="$seen--plan-only --version-only "; fi
+    elif [[ $node == guide ]]; then
+        if [[ $active == *' --plan '* || $active == *' --check '* ]]; then seen="$seen--plan --check --step --part "; fi
+        if [[ $seen == *' --step '* || $seen == *' --part '* ]]; then seen="$seen--plan --check "; fi
+    elif [[ $node == check ]]; then
+        for name in COMPARISON_FLAGS; do
+            if [[ $seen == *' --dry-run '* ]]; then seen="$seen$name "
+            elif [[ $seen == *" $name "* ]]; then seen="$seen--dry-run "; break; fi
+        done
+    elif [[ $node == 'setup agent' ]]; then
+        if ((codex)) || [[ $seen == *' --plan-only '* ]]; then seen="$seen--remove --force --project --workspace "; fi
+        if ((!codex)); then seen="$seen--plan-only "; fi
+        if [[ $active == *' --dry-run '* || $active == *' --remove '* ]]; then seen="$seen--dry-run --remove "; fi
+    elif [[ $node == 'kit verify' ]]; then
+        if [[ $active == *' --last '* ]]; then seen="$seen--detach "; fi
+        if [[ $active == *' --detach '* ]]; then seen="$seen--last "; fi
+    fi
+    for entry in $items; do
+        choice=${entry%=}
+        [[ $choice == "$cur"* && $seen != *" $choice "* ]] || continue
+        if [[ $choice == --human && $mode == --json ]] || [[ $choice == --json && $mode == --human ]]; then
+            continue
+        fi
+        COMPREPLY+=("$choice")
+    done
+    return 0
+}

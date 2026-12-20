@@ -1,7 +1,7 @@
 import { nextLine, nextStep } from "../core/output.ts";
 import { BUN_RUNTIME_ENV } from "../core/packages.ts";
 import { VERSION } from "../core/version.ts";
-import { skillInPlace, skillOlder } from "../setup/agent.ts";
+import { skillInPlace, skillNewer, skillOlder, SKILL_DIFF, type InstalledSkill } from "../setup/agent.ts";
 import type { Check } from "./doctor.ts";
 
 /** The checks doctor adds on rightnow itself, beside the machine's: each warns when false, and never fails (gradeOf). */
@@ -29,8 +29,8 @@ const BUN_DOES: Readonly<Record<(typeof BUN_RUNTIME_ENV)[number], string>> = {
 /**
  * doctor's rows on rightnow itself, only when there is something to say:
  *
- * - agent_skill: our skill is in Claude Code's folder (setup agent's stamp). false when a rightnow older than this one
- *   wrote it: it may not name what this version does, and setup agent brings it up to date. No row without our skill.
+ * - agent_skill: our skill is in Claude Code's folder (setup agent's stamp). warn when a different version
+ *   wrote it. A newer skill can name options this CLI lacks. No row without our skill.
  *   Its reason names setup agent by the line a finished sign-in prints (nextLine): the binary's full path when the
  *   installer put it in place, so it runs where that folder is not on PATH.
  * - bun_env: a variable Bun reads before rightnow starts is set here to a value it acts on. Named, never its value. No
@@ -40,11 +40,17 @@ const BUN_DOES: Readonly<Record<(typeof BUN_RUNTIME_ENV)[number], string>> = {
 export function cliChecks(
   env: Record<string, string | undefined> = process.env,
   platform: string = process.platform,
-  skill: () => { from: string | null } | null = skillInPlace,
+  skill: () => InstalledSkill | null = skillInPlace,
 ): Omit<Check, "result">[] {
   const checks: Omit<Check, "result">[] = [];
-  const from = skill()?.from ?? null;
-  if (from !== null) {
+  const installed = skill();
+  const from = installed?.from ?? null;
+  if (from === VERSION && installed?.differentSetup) {
+    checks.push({ id: "agent_skill", state: "false", value: from, why: "This version wrote the Claude Code skill. " + SKILL_DIFF });
+  } else if (from !== null && skillNewer(from)) {
+    checks.push({ id: "agent_skill", state: "false", value: from,
+      why: `This CLI is ${VERSION}. RightNow ${from} wrote the Claude Code skill. Use the newer CLI's full path with --version, then check its options with --json.` });
+  } else if (from !== null) {
     checks.push(
       skillOlder(from)
         ? { id: "agent_skill", state: "false", value: from, why: `The RightNow skill in Claude Code's folder was written by rightnow ${from}, and this is ${VERSION}: it may not name what this version does. To bring it up to date, in your own terminal: ${nextLine(nextStep(["setup", "agent"], null))}.` }

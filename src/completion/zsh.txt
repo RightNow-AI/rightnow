@@ -1,0 +1,22 @@
+# Source this file after the shell's normal compinit.
+if (( ! $+functions[compdef] )); then
+    print -u2 -- 'RightNow completion needs an initialized Zsh completion system.'
+    return 1
+fi
+
+# SCANNER
+_rightnow_complete_zsh() {
+    emulate -L zsh
+    # Only split the trusted completion table. Input words stay quoted.
+    setopt localoptions shwordsplit
+    local -a previous COMPREPLY
+    local i
+    previous=()
+    for ((i=2; i<CURRENT; ++i)); do
+        previous+=("${words[i]}")
+    done
+    _rightnow_scan "$PREFIX" "${previous[@]}"
+    (( ${#COMPREPLY[@]} )) || return 1
+    compadd -Q -a COMPREPLY
+}
+compdef _rightnow_complete_zsh rightnow rightnow.exe

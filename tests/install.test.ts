@@ -122,6 +122,22 @@ itPosix("as shipped, the installer pins a release key and says so when a chosen 
 	expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
 });
 
+itPosix("target help explains the local version check and a build that cannot run keeps the old copy", () => {
+	const f = fixture();
+	const help = runInstall(shippedScript, f, ["--help"]);
+	expect(help.status, output(help)).toBe(0);
+	expect(output(help)).toMatch(/--target NAME[^\n]*\n\s+It must run on this machine for the --version check\./u);
+	const installed = path.join(f.install, "rightnow");
+	writeFileSync(installed, f.bytes, { mode: 0o755 });
+	writeMirror(f, "rightnow-linux-x64", "#!/bin/sh\nexit 126\n");
+	const failed = runInstall(shippedScript, f);
+	expect(failed.status, output(failed)).toBe(1);
+	expect(output(failed)).toContain("will not run here");
+	expect(output(failed)).toContain("Nothing has been replaced.");
+	expect(output(failed)).not.toContain("mcpServers");
+	expect(readFileSync(installed, "utf8")).toBe(f.bytes);
+});
+
 // Windows (Git Bash, MSYS2, Cygwin): the release file and the installed one carry .exe, an upgrade steps the old one
 // aside before the new one takes its name (Windows will not overwrite a running program), and the PATH advice adds the
 // PowerShell line. Run here with --target windows-x64, so the fixture's shell script stands in for the .exe.
@@ -312,6 +328,12 @@ itPosix("it ends with the MCP entry for a coding agent, naming the installed bin
 	const parsed = JSON.parse(entries[0]!);
 	expect(parsed).toEqual({ mcpServers: { rightnow: { command: doctor![1], args: ["mcp"] } } });
 	expect(text.indexOf(entries[0]!)).toBeGreaterThan(doctor!.index);
+	const preview = `  '${doctor![1]}' mcp --config --version-only --human`;
+	expect(text.indexOf(preview)).toBeGreaterThan(text.indexOf("' login\n"));
+	expect(text.slice(0, text.indexOf(preview))).toContain("Choose one entry.");
+	const choice = text.slice(text.indexOf(preview), text.indexOf(entries[0]!));
+	expect(choice).toContain("call rightnow_version");
+	expect(choice).toContain("full MCP tool list");
 	const folder = path.posix.dirname(doctor![1]!);
 	expect(text).toContain(`${folder} is not on your PATH: the entry names the full path, so it works anyway.`);
 	// Installed again with the folder on PATH, the entry stays and the line goes.
@@ -399,7 +421,10 @@ describe("another program named rightnow", () => {
 		expect(result.status, output(result)).toBe(0);
 		expect(output(result)).toContain("Another rightnow comes first on your PATH:");
 		expect(output(result)).toContain("It is an older, unrelated program (the Python package rightnow-cli 1.x).");
-		expect(output(result)).toContain("pip uninstall rightnow-cli");
+		expect(output(result)).not.toContain("pip uninstall");
+		expect(output(result)).toContain("Use the full path below to run the new copy.");
+		expect(output(result)).toContain(`Put ${shellPath(f.install)} before ${shellPath(earlier)} on your PATH`);
+		expect(output(result)).toContain(`'${shellPath(path.join(f.install, "rightnow"))}' doctor`);
 		expect(readFileSync(path.join(earlier, "rightnow"), "utf8")).toBe(OLDER_PIP);
 	});
 
@@ -489,24 +514,52 @@ describe("the line for Claude Code", () => {
 		expect(login, text).not.toBeNull();
 		const at = text.indexOf(`Then, for Claude Code:\n\n  '${login![1]}' setup agent\n`);
 		expect(at, text).toBeGreaterThan(login!.index);
+		const note = text.slice(login!.index, at);
+		expect(note).toContain("can write the skill");
+		expect(note).toContain("checks your sign-in with RightNow");
+		expect(note).toContain("may open your browser");
 		expect(text.indexOf('{"mcpServers"')).toBeGreaterThan(at);
 	});
 
 	it("an older skill names its version and this one; this version's, a newer one or the person's own file needs no line", () => {
 		const older = install(stamped("0.0.9"));
+		expect(older).toContain("checks your sign-in with RightNow");
 		expect(older).toMatch(/^The RightNow skill for Claude Code is from rightnow 0\.0\.9\. To bring it to 0\.1\.0:\n\n {2}'[^']+' setup agent$/mu);
 		// A Windows CRLF copy is read the same.
 		expect(install(stamped("0.0.9").replace(/\n/gu, "\r\n"))).toContain("is from rightnow 0.0.9. To bring it to 0.1.0:");
 		for (const skill of [stamped("0.1.0"), stamped("0.2.0"), "---\nname: rightnow\n---\nmine\n"]) {
-			expect(install(skill)).not.toContain("setup agent");
+			expect(install(skill)).not.toMatch(/setup agent|can write the skill/u);
 		}
 	});
 
 	// Run with --target windows-x64, so the fixture's shell script stands in for the .exe (as above, POSIX only).
 	itPosix("the Windows build names the PowerShell line: Git Bash's own window gives rightnow no terminal", () => {
-		const text = install(null, ["--target", "windows-x64"]);
-		expect(text).toMatch(/^Then, for Claude Code, in PowerShell:\n\n {2}& '[^']+rightnow\.exe' setup agent$/mu);
+		const folder = "O’Neil ‘tools’ ‚v2‛";
+		const text = install(null, ["--target", "windows-x64", "--install-dir", folder]);
+		const entry = text.split("\n").find((line) => line.trim().startsWith('{"mcpServers"'));
+		const exe = JSON.parse(entry!).mcpServers.rightnow.command as string;
+		expect(exe).toEndWith(`/${folder}/rightnow.exe`);
+		expect(text).toContain(`/${folder}/rightnow.exe' doctor`);
+		expect(text).toContain(`/${folder}/rightnow.exe' mcp --config --version-only --human`);
+		const ps = exe.replace(/['\u2018-\u201b]/gu, "$&$&");
+		expect(text).toContain(`Then, for Claude Code, in PowerShell:\n\n  & '${ps}' setup agent\n`);
+		expect(text).toContain(`+ ';${path.posix.dirname(ps)}', 'User')`);
+		expect(text).toContain("run this line in PowerShell.");
 	});
 });
 
 if (!existsSync(shippedScript)) throw new Error("run bun test from the repository root");
+
+describe("a company network in the way", () => {
+	it("names the two addresses to allow and the other way to install, and installs nothing", () => {
+		const f = fixture();
+		const env = { ...cleanedEnv(f.root), https_proxy: "http://127.0.0.1:9", HTTPS_PROXY: "http://127.0.0.1:9", RIGHTNOW_INSTALL_DIR: shellPath(f.install) };
+		for (const args of [[], ["--version", "999.0.0"]]) {
+			const r = spawnSync(shell, [shippedScript.replaceAll("\\", "/"), ...args], { cwd: f.root, encoding: "utf8", env, timeout: 60_000 });
+			expect(r.status).toBe(1);
+			expect(r.stderr).toContain("must allow releases.rightnowai.co and www.rightnowai.co.");
+			expect(r.stderr).toContain("npm i -g rightnow-cli");
+			expect(readdirSync(f.install)).toEqual([]);
+		}
+	}, 90_000);
+});

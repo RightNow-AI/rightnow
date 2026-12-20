@@ -1,37 +1,41 @@
+import { linkNotice, linkReview, runNotice, runReview } from "./start-review.ts";
 import { spawn } from "node:child_process";
+import { LOGIN_DETAILS } from "./agent/text.ts";
 import { createHash } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
-import { apiBase, call, mayHaveReached, repeatKey, requestClosed, startUrlOf, toError, unreadable4xx, utcTime } from "./api/client.ts";
+import { actionAdvice, apiBase, call, mayHaveReached, repeatKey, requestClosed, startUrlOf, unreadable4xx, upgradeAdvice, utcTime } from "./api/client.ts";
 import { BrowserEnded, ParRefused, REQUEST_ID, REQUEST_WINDOW_S, browserLines, browserHere, openBrowser, openRunPage, requestWindow, startBrowser, type BrowserOutcome, type BrowserWait } from "./auth/browser.ts";
-import { END_SESSION_URL, ERRORS, retrySafe } from "./core/codes.ts";
+import { END_SESSION_URL, ERRORS, retrySafe, TRACE_REVIEW } from "./core/codes.ts";
 import { signIn } from "./core/human.ts";
 import type { Env } from "./auth/session.ts";
 import type { BrowserPending } from "./auth/store.ts";
-import { defaultLabel, holdsOrderScope, LABEL, pendingHere, PLAIN_SCOPE, poll, spentHere, start, type Polled, type SignInScope } from "./auth/login.ts";
-import { authed, clean, current, endedSignIn, refusedPair, REQUEST_SCOPE, settleLegacy, signOut, type Admit, type Session } from "./auth/session.ts";
+import { defaultLabel, holdsOrderScope, LABEL, loginRetry, pendingHere, PLAIN_SCOPE, poll, signInEnded, spentHere, start, type LoginChoice, type Polled, type SignInScope } from "./auth/login.ts";
+import { authed, clean, current, endedSignIn, endOnServer, isKitKey, kitKeyOnly, kitKeySet, refusedPair, REQUEST_SCOPE, revokeResult, settleLegacy, signOut, type Admit, type Session } from "./auth/session.ts";
 import { agentShell, hostLabel } from "./core/agent.ts";
-import { askFlags, atMostCents, atMostData, candidateWords, NOT_YET, notYetNext, notYetWords, oneJobAsk, oneJobClosed, oneJobRows, orderBody, readCandidates, readQuote, readRunOneJob, runOneJobLines, TARGET_MS_MAX, type Candidate, type RunOneJob, type Target, targetWords } from "./one-job.ts";
+import { checkedWorkspaceId, checkRunPage, downloadCommand, expectedRunRevision, expectedWorkspace, matchesRunModel, observedSettings, orderFollowups, pinOf, readCommand, readPosition, readWorkspaceId, rememberPosition, rememberRead, rememberSettings, resolvedRevision, scopedRead, selectedRunModel, DOWNLOAD_WORKSPACE_PARAMS, READ_WORKSPACE_PARAMS, SLUG, type RunScope } from "./core/read-workspace.ts";
+import { hasRunDetail, runSettings as compareRunSettings } from "./core/run-settings.ts";
+import { askFlags, atMostCents, atMostData, candidatesOf, candidateWords, MAX_ORDER_CHOICES, NOT_YET, NOT_YET_REPOSITORY, notYetNext, notYetWords, oneJobAsk, oneJobClosed, oneJobRows, orderBody, readCandidates, readQuote, readRunOneJob, runOneJobLines, TARGET_MS_MAX, targetOf, type Candidate, type RunOneJob, type Target, targetWords } from "./one-job.ts";
 import { keychainUnread, store } from "./auth/store.ts";
 import { processStartedMs } from "./auth/winsec.ts";
 import type { Command } from "./commands.ts";
-import { bool, num, only, req, str, type Parsed } from "./core/args.ts";
-import { CliError, EXIT, OPTIMIZATIONS_PAGE, runPage, usage, writeLast, type ExitName } from "./core/errors.ts";
+import { bool, KIT_RUN_SELECTION_HINT, num, only, req, requireRunSelection, RUN_PLACEHOLDER, RUN_SELECTION_HINT, STATUS_SELECTION_HINT, str, type Parsed } from "./core/args.ts";
+import { CliError, EXIT, isRunMismatch, OPTIMIZATIONS_PAGE, runPage, usage, type ExitName } from "./core/errors.ts";
 import { pathArg, positional, readTraceFile } from "./core/files.ts";
-import { approveInBrowser, approveTerminal, orderPage, pay, runUntilDone, runWait, startPageSay, type OwnerPress } from "./core/human.ts";
+import { approveInBrowser, approveTerminal, orderPage, pay, runUntilDone, startPageSay, suppliedOrderPage, type OwnerPress } from "./core/human.ts";
 import { isModelId } from "./machine/hf.ts";
 import { readGpus, type Gpu } from "./machine/doctor.ts";
-import { approveLines, event, fmt, humanLines, MCP_CALL_WAIT_S, nextLine, nextStep, personHint, selfArgv, table, type Human, type Io, type Next, type Result } from "./core/output.ts";
+import { approveLines, event, fitHint, fmt, humanLines, humanLoginLine, humanWaitLine, MCP_CALL_WAIT_S, nextLine, nextStep, personHint, selfArgv, table, terminalWidth, type Human, type Io, type Next, type Result } from "./core/output.ts";
 import { colourOn, dimLine, marks, paintLines, rows } from "./core/style.ts";
 import { createHome, readHome } from "./kit/home.ts";
 import { ID } from "./kit/manifest.ts";
-import { downloadEvents, pullKit, shareLines, SHARED_PARAM, type Pulled } from "./kit/pull.ts";
-import { nowUtc, summarize, type Trace } from "./trace/trace.ts";
+import { downloadEvents, gpuNamed, pullKit, shareLines, SHARED_PARAM, type Pulled } from "./kit/pull.ts";
+import { nowUtc, type Trace } from "./trace/trace.ts";
 import { liveLine, type LiveLine, type LiveTerminal, type Ticker } from "./core/live.ts";
 import { monoOf, realClock, sleep, type WaitClock } from "./core/clock.ts";
 import type { Answer, Call } from "./api/client.ts";
-import { backLine, lostLine, pageFrom, passing, RECONNECT_FIRST_MS, RECONNECT_GIVE_UP_MS, RECONNECT_MAX_MS, RUN_STAGES, RUN_STATUSES, RUN_STEPS, type RunEvent } from "./logs/logs.ts";
-import { bestRows, liveEnd, noGainWords, OUTPUTS_IDENTICAL, OUTPUTS_TINY, readBest, readRunLive, runLiveLines, stagePhrase, withIdenticalMeans, type LiveBest, type RunLive } from "./run-live.ts";
-import { skillInPlace, skillOlder } from "./setup/agent.ts";
+import { backLine, logsStep, lostLine, pageFrom, passing, restartLine, trackAttempts, RECONNECT_FIRST_MS, RECONNECT_GIVE_UP_MS, RECONNECT_MAX_MS, RUN_STAGES, RUN_STATUSES, RUN_STEPS, type RunEvent } from "./logs/logs.ts";
+import { bestRows, liveEnd, noGainWords, orderEnd, OUTPUTS_IDENTICAL, OUTPUTS_TINY, readBest, readRunLive, runLiveLines, stagePhrase, withIdenticalMeans, type LiveBest, type RunLive } from "./run-live.ts";
+import { skillInPlace, skillOlder, SKILL_DIFF, type InstalledSkill } from "./setup/agent.ts";
 
 export { runUntilDone };
 
@@ -43,7 +47,9 @@ export { runUntilDone };
 
 function runId(p: Parsed, at: number): string {
   const id = positional(p, at, "run id");
-  if (!ID.test(id)) throw usage("That is not a run id.", "Run `rightnow runs --json` for your runs (data.items[].id).");
+  const hint = kitKeySet(process.env) ? KIT_RUN_SELECTION_HINT : p.flags.has("status-only") ? STATUS_SELECTION_HINT : undefined;
+  requireRunSelection(id, hint);
+  if (!ID.test(id)) throw usage("That is not a run id.", hint ?? (scopedRead() ? RUN_SELECTION_HINT : "Run `rightnow runs --json` for your runs (data.items[].id)."));
   return id;
 }
 
@@ -60,13 +66,36 @@ const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : nul
  * the token and the pair was renewed or taken up from another process (authed). A call cancelled meanwhile sends nothing
  * more. Once sent, a request is never cut either.
  */
-async function sendUnlessStopped<T>(session: Session, io: Io, c: Omit<Call, "token" | "signal" | "beforeSend">): Promise<Answer<T>> {
+async function sendUnlessStopped<T>(session: Session, io: Io, c: Omit<Call, "token" | "signal" | "beforeSend">,
+  { traceWorkspace, sameSignIn }: { traceWorkspace?: { id: string; slug: string | null }; sameSignIn?: () => void } = {}): Promise<Answer<T>> {
+  // The sign-in guard runs before both preparation and sending. Only the final hook sees a real attempt.
+  let traceAttempted = false;
+  const request = c.method === "PUT" && c.path.endsWith("/trace")
+    ? { ...c, beforeSend: () => { traceAttempted = true; } } : c;
   const go = (): void => {
-    if (io.signal?.aborted) throw new CliError("call_cancelled", "The call was cancelled before its request was sent. Nothing was sent.", "stopped", ERRORS.call_cancelled.next);
+    if (!io.signal?.aborted) return;
+    if (traceAttempted) throw new CliError("call_cancelled", "The trace upload stopped after a send attempt.", "stopped", TRACE_REVIEW);
+    throw new CliError("call_cancelled", "The call was cancelled before its request was sent. Nothing was sent.", "stopped", ERRORS.call_cancelled.next);
   };
   // A call already cancelled starts no refresh either.
   go();
-  return authed<T>(session, c, go);
+  // A kit key is rejected locally by authed. Never use it for a workspace lookup here.
+  let verified: Session["creds"] | undefined;
+  if (traceWorkspace && !isKitKey(session)) {
+    await checkPin(session, traceWorkspace.slug, traceWorkspace.id);
+    verified = session.creds;
+  }
+  return authed<T>(session, request, () => {
+    go();
+    sameSignIn?.();
+    // A renewed or adopted sign-in cannot inherit the earlier workspace check.
+    if (verified && verified !== session.creds) {
+      throw new CliError("workspace_unverified", "The sign-in changed after the workspace check. Upload stopped.", "auth", TRACE_REVIEW);
+    }
+    // Leave credential renewal alone. Only a write that has reached the send
+    // boundary can be outstanding when an interrupt arrives.
+    if (c.method === "POST" && c.path === "/optimizations") io.order = "submitting";
+  });
 }
 
 // "waiting": the run has not started measuring yet (requested, quoted, being checked or queued for its GPU).
@@ -113,6 +142,9 @@ const DECLINED_REASONS = ["not_supported", "gpu_unavailable", "model_unreadable"
 const GPU_KIND = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ENGINE = /^[a-z][a-z0-9_-]{0,23}$/;
 const ENGINE_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/;
+// Run review compares these values with the requested runtime. A truncated prefix is never an identity.
+// "?" is the existing replacement for unreadable text and cannot be requested as a name or version.
+const runtimeField = (v: unknown, max: number) => typeof v === "string" && v.length > max ? "?" : s(v, max);
 // A preference as a word: which ones RightNow offers is the catalog's to say (GET /catalog preferences), never a list
 // held here. A word it does not offer is its own refusal (preference_not_offered, or a goal it does not take: not_yet),
 // with nothing asked or stored, so the CLI never offers a goal the server refuses.
@@ -121,21 +153,32 @@ const ORDER_STATES = ["requested", "quoted", "declined"] as const;
 // Why no run can take an order (the road's closed words), on a check and on an order declined at its ask; private_model
 // is the ask's own refusal of a private model. Any other word reads "unknown".
 const CANNOT_RUN_WHY = ["engine_card", "gated_model", "not_a_text_model", "weights_do_not_fit", "listing_files", "custom_code", "second_model",
-  "config_path", "gpus_do_not_split", "gpu_count_off_road", "params_over_limit", "private_model"] as const;
+  "config_path", "gpus_do_not_split", "gpu_count_off_road", "params_over_limit", "private_model", "weights_gguf_only",
+  "weights_pickle_only"] as const;
 // Each of those words as a person reads it, on a check's reach row and an order's declined row. The JSON keeps the code.
-const CANNOT_RUN_WORDS: Readonly<Record<(typeof CANNOT_RUN_WHY)[number], string>> = {
+type FileReason = "weights_format" | "listing_paths";
+function fileReason(word: string | null | undefined, why: unknown): why is FileReason {
+  return word === "pickle_weights" && (why === "weights_format" || why === "listing_paths");
+}
+
+const CANNOT_RUN_WORDS: Readonly<Record<(typeof CANNOT_RUN_WHY)[number] | FileReason, string>> = {
+  weights_format: "RightNow cannot use this weight format. Review the model's weight files",
+  listing_paths: "RightNow cannot use a file path. Review the paths in the model repository",
   engine_card: "RightNow does not run this GPU type or engine",
   gated_model: "the model is gated on Hugging Face",
-  private_model: "the model is private on Hugging Face",
+  private_model: notYetWords("internal"),
   not_a_text_model: "it is not a text model",
   weights_do_not_fit: "its weights do not fit these GPUs",
-  listing_files: "its files did not read on Hugging Face, check the name",
-  custom_code: "it needs its own code to load, which RightNow does not run",
+  listing_files: notYetWords("pickle_weights"),
+  custom_code: "the model configuration requests code this run cannot use",
   second_model: "it needs a second model",
   config_path: "its config is one RightNow does not read",
   gpus_do_not_split: "it does not split across this many GPUs",
   gpu_count_off_road: "RightNow does not run it on this many GPUs",
   params_over_limit: "it is larger than this run takes",
+  // A cannot-run row prints no Next line, so its words carry the step too.
+  weights_gguf_only: `${notYetWords("weights_gguf_only")}. Name ${NOT_YET_REPOSITORY.weights_gguf_only}`,
+  weights_pickle_only: `${notYetWords("weights_pickle_only")}. Name ${NOT_YET_REPOSITORY.weights_pickle_only}`,
 };
 // The cannot-run words another GPU count may answer differently: a check that meets one names the count to try.
 const OTHER_COUNT_WHY: readonly string[] = ["weights_do_not_fit", "gpus_do_not_split", "gpu_count_off_road"];
@@ -151,9 +194,14 @@ const GAIN_STATES = ["measured", "none_yet"] as const;
 const VENDORS = ["nvidia", "amd"] as const;
 const MAX_GPUS = 64;
 
+type CatalogGpu = { kind: string; name: string; vendor: (typeof VENDORS)[number] | null; counts: number[] };
+type VendorClaim = Pick<CatalogGpu, "kind" | "vendor">;
+
 export interface Catalog {
-  gpus: { kind: string; name: string; vendor: (typeof VENDORS)[number] | null; counts: number[] }[];
+  gpus: CatalogGpu[];
   preferences: string[];
+  /** For local matching only. A named but unrecognized vendor cannot match. */
+  readonly suppliedVendors?: readonly VendorClaim[];
 }
 
 const gpuCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_GPUS;
@@ -164,20 +212,24 @@ const objects = (v: unknown): Record<string, unknown>[] =>
 
 export function readCatalog(v: unknown): Catalog {
   const o = objects([v])[0] ?? {};
-  const gpus: Catalog["gpus"] = [];
+  const gpus: CatalogGpu[] = [];
+  const suppliedVendors: VendorClaim[] = [];
   for (const g of objects(o.gpus)) {
     const kind = kindOf(g.kind);
-    const counts = countsOf(g.counts);
-    if (kind === null || counts.length === 0 || gpus.some((x) => x.kind === kind)) continue;
+    if (kind === null) continue;
     const vendor = (VENDORS as readonly unknown[]).includes(g.vendor) ? (g.vendor as (typeof VENDORS)[number]) : null;
+    // Keep all supplied constraints, even when a duplicate or its counts would hide the row.
+    if (g.vendor != null) suppliedVendors.push({ kind, vendor });
+    const counts = countsOf(g.counts);
+    if (counts.length === 0 || gpus.some((x) => x.kind === kind)) continue;
     gpus.push({ kind, name: kind.toUpperCase(), vendor, counts });
   }
   const offered = Array.isArray(o.preferences) ? o.preferences : [];
-  return { gpus, preferences: [...new Set(offered.filter((p): p is string => typeof p === "string" && PREFERENCE_WORD.test(p)))].slice(0, 16) };
+  return { gpus, preferences: [...new Set(offered.filter((p): p is string => typeof p === "string" && PREFERENCE_WORD.test(p)))].slice(0, 16), suppliedVendors };
 }
 
-async function readCatalogOf(session: Session): Promise<Catalog> {
-  const r = await authed<unknown>(session, { method: "GET", path: "/catalog" });
+async function readCatalogOf(session: Session, signal?: AbortSignal): Promise<Catalog> {
+  const r = await authed<unknown>(session, { method: "GET", path: "/catalog", ...(signal && { signal }) });
   return readCatalog(r.body);
 }
 
@@ -185,12 +237,26 @@ const CATALOG_NEXT = (): Next => nextStep(["catalog"], null);
 
 /**
  * This machine's GPU as a GPU type, in RightNow's shape for one: its name as doctor reads it, in lower case, the vendor's
- * word dropped, every other character turned to "-", cut to 32 characters. NVIDIA T4 reads t4, AMD Instinct MI355X reads
- * instinct-mi355x. Null when nothing of the name is left in that shape.
+ * word dropped, every other character turned to "-". Never use a clipped prefix. NVIDIA T4 reads t4, AMD Instinct MI355X reads
+ * instinct-mi355x. Longer labels can still be used to look up a whole catalog kind.
  */
+function deviceLabel(name: string): string {
+  return name.toLowerCase().replace(/^\s*(?:nvidia|amd)\s+/, "").replace(/[^a-z0-9_-]+/g, "-").replace(/-+/g, "-").replace(/^[-_]+/, "").replace(/-+$/, "");
+}
+
 export function deviceKind(name: string): string | null {
-  const kind = name.toLowerCase().replace(/^\s*(?:nvidia|amd)\s+/, "").replace(/[^a-z0-9_-]+/g, "-").replace(/-+/g, "-").replace(/^[-_]+/, "").slice(0, 32).replace(/-+$/, "");
-  return GPU_KIND.test(kind) ? kind : null;
+  return kindOf(deviceLabel(name));
+}
+
+// A catalog kind must have a separate word in the device name for each part, including repeats.
+function matchesParts(parts: string[], words: string[]): boolean {
+  const remaining = [...words];
+  return parts.length > 0 && parts.every((part) => {
+    const index = remaining.indexOf(part);
+    if (index < 0) return false;
+    remaining.splice(index, 1);
+    return true;
+  });
 }
 
 /**
@@ -198,37 +264,43 @@ export function deviceKind(name: string): string | null {
  * every part of its name (a100-80gb reads A100 and 80GB) is a whole word of the device's name, the one with the most parts
  * when several match. With no such type, two that read equally well, or no catalog to read (a sign-in that may not read
  * it), the device's own kind is sent (deviceKind), and RightNow's own answer says whether a run starts on it. The CLI
- * holds no card list and refuses no type of its own. No GPU read, or two types on one machine, is refused: there is no
- * one type to name.
+ * holds no card list. Ask for an explicit choice when a full name contradicts the catalog, the machine is mixed or
+ * its name would be truncated.
  */
 export function gpuHere(c: Catalog | null, gpu: Gpu | null): { kind: string; count: number; device: string } {
   if (gpu === null) {
     throw new CliError("no_gpu", "No GPU was read on this machine, so --gpu here has nothing to name.", "machine",
       "Nothing was asked. Name the GPU type with --gpu, or run this on the machine with the GPUs.", { next: [CATALOG_NEXT()] });
   }
-  if (gpu.mixed === true) throw usage("This machine holds more than one GPU type, so --gpu here cannot pick one.", "Name the type with --gpu.");
-  const words = new Set(gpu.name.toUpperCase().split(/[\s_/-]+/u).filter(Boolean));
+  if (gpu.mixed === true) throw usage("GPU types or memory differ on this machine, so --gpu here cannot pick one.", "Choose the GPU type and count with --gpu KIND --count N.");
+  if (gpu.name === "unknown") throw usage("--gpu here could not read the full GPU name.", "Choose the GPU type and count with --gpu KIND --count N.");
+  const label = deviceLabel(gpu.name);
+  const words = label.split(/[_-]+/u).filter(Boolean);
+  const claims = c?.suppliedVendors ?? c?.gpus.filter((g) => g.vendor !== null) ?? [];
+  const conflicts = new Set(claims.filter((g) => g.vendor !== gpu.vendor).map((g) => g.kind));
   const hits = (c?.gpus ?? [])
-    .filter((g) => g.vendor === null || g.vendor === gpu.vendor)
-    .map((g) => ({ kind: g.kind, parts: g.kind.toUpperCase().split(/[_-]+/u).filter(Boolean) }))
-    .filter((h) => h.parts.length > 0 && h.parts.every((w) => words.has(w)));
+    .filter((g) => !conflicts.has(g.kind))
+    .map((g) => ({ kind: g.kind, parts: g.kind.split(/[_-]+/u).filter(Boolean) }))
+    .filter((h) => matchesParts(h.parts, words));
   const most = Math.max(0, ...hits.map((h) => h.parts.length));
   const best = hits.filter((h) => h.parts.length === most);
-  const kind = best.length === 1 ? best[0]!.kind : deviceKind(gpu.name);
-  if (kind === null) throw usage("This machine's GPU name does not read as a GPU type, so --gpu here cannot name one.", "Name the type with --gpu.");
+  const kind = best.length === 1 ? best[0]!.kind : kindOf(label);
+  // A shorter matching word cannot override an explicit conflict on the full device name.
+  if (kind === null || conflicts.has(label)) {
+    throw usage("--gpu here could not identify a single matching GPU type.", "Choose the GPU type and count with --gpu KIND --count N.");
+  }
   return { kind, count: gpu.count, device: gpu.name };
 }
 
 /**
  * Turns --gpu here into this machine's type (and its count unless --count names one), in place, before the ask is read.
- * Turns --gpu here into this machine's type (and its count unless --count names one), in place, before the ask is read.
  * Only the GPUs are read, with their own tool, while the catalog is asked: the engine has nothing to say about them.
  * A sign-in that may not read the catalog reads it as none: the device's own kind goes out.
  */
-export async function resolveGpuHere(p: Parsed, session: Session, read: () => Promise<Gpu | null> = async () => (await readGpus()).gpu): Promise<string | null> {
+export async function resolveGpuHere(p: Parsed, session: Session, read: () => Promise<Gpu | null> = async () => (await readGpus()).gpu, signal?: AbortSignal): Promise<string | null> {
   if (p.flags.get("gpu") !== "here") return null;
   const [catalog, gpu] = await Promise.all([
-    readCatalogOf(session).catch((e: unknown) => {
+    readCatalogOf(session, signal).catch((e: unknown) => {
       if (e instanceof CliError && e.code === "insufficient_scope") return null;
       throw e;
     }),
@@ -251,29 +323,18 @@ function catalogText(c: Catalog): string {
     // One GPU type a line: its name, the flag that names it, and how many of it a run takes at once.
     ...(c.gpus.length ? ["  GPUs:", ...c.gpus.map((g) => `    ${g.name} (--gpu ${g.kind}): ${countWords(g.counts)} at once`)] : ["  GPUs: none listed"]),
     `  preferences: ${c.preferences.length ? c.preferences.join(", ") : "none listed"}`,
-    // The check orders nothing. <org/name> is a placeholder, so this is a line for a person only.
-    ...(first ? [`Next: rightnow check <org/name> --gpu ${first.kind} --count ${first.counts[0]}`] : []),
+    ...(first ? ["Use your Hugging Face model ID for ORG/NAME.",
+      `Next: rightnow check ORG/NAME --gpu ${first.kind} --count ${first.counts[0]}`] : []),
   ].join("\n");
 }
 
 // ---- the order form's fields, as `optimize` sends them and `check` asks about them. Every field is checked here, so a
 // typo never reaches RightNow, and only these fields are sent.
-/** A workspace's public slug, the only shape --workspace takes and the only one read back from RightNow. */
-const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-
 const WORKSPACE_PARAM: Command["params"][number] = {
   name: "workspace",
   type: "string",
-  description: "The workspace this must run in, by its slug (the console's prompt carries it). A sign-in in any other workspace is refused (other_workspace, exit 4), and nothing is sent.",
+  description: "The workspace this must run in, by its slug (rightnow whoami --json shows it, data.workspace.slug). A sign-in in any other workspace is refused (other_workspace, exit 4), and nothing is sent.",
 };
-
-/** --workspace, checked for its shape, or null when not given. */
-function pinOf(p: Parsed): string | null {
-  const v = str(p, "workspace");
-  if (v === undefined) return null;
-  if (!SLUG.test(v)) throw usage("--workspace takes the workspace's slug, as the console's prompt gives it.");
-  return v;
-}
 
 /** The slug RightNow names for this sign-in's workspace (GET /me), or null when it does not say. */
 function slugOf(body: Record<string, unknown> | null | undefined): string | null {
@@ -286,10 +347,14 @@ function slugOf(body: Record<string, unknown> | null | undefined): string | null
  * --workspace names. A sign-in elsewhere is refused (other_workspace), and so is one RightNow does not name
  * (workspace_unverified): the call is never sent on a guess.
  */
-async function checkPin(session: Session, pin: string | null): Promise<void> {
-  if (pin === null) return;
-  const r = await authed<Record<string, unknown>>(session, { method: "GET", path: "/me" });
+async function checkPin(session: Session, pin: string | null, expectedId?: string, signal?: AbortSignal): Promise<string | undefined> {
+  if (pin === null && expectedId === undefined) return checkedWorkspaceId(session.creds.workspace.id);
+  const r = await authed<Record<string, unknown>>(session, { method: "GET", path: "/me", ...(signal && { signal }) });
   pinHolds(slugOf(r.body), pin);
+  const id = checkedWorkspaceId(obj(r.body?.workspace).id);
+  if (expectedId !== undefined && !id) throw new CliError("workspace_unverified", "Workspace ID unavailable. The command did not continue.", "auth", ERRORS.workspace_unverified.next);
+  if (expectedId !== undefined && id !== expectedId) throw new CliError("other_workspace", "The workspace ID changed. The command did not continue.", "auth", ERRORS.other_workspace.next);
+  return id;
 }
 
 /** The pin against the slug RightNow named for this sign-in (checkPin's refusals). */
@@ -312,17 +377,21 @@ const END_WORDS = {
  * page does it, or one new sign-in that may order, in this same workspace. login --request starts that sign-in because
  * this one does not hold the scope, so the advice never comes round again.
  */
-async function endScope(session: Session, pin: string | null, id: string, act: keyof typeof END_WORDS): Promise<string> {
+async function endScope(session: Session, pin: string | null, id: string, act: keyof typeof END_WORDS): Promise<{ keyWorkspace: string; read: RunScope }> {
   const r = await authed<Record<string, unknown>>(session, { method: "GET", path: "/me" });
   const slug = slugOf(r.body);
   pinHolds(slug, pin);
   // The workspace's id, as RightNow names it (RIGHTNOW_TOKEN holds none of its own), for a withdraw's key.
   const named = obj(r.body?.workspace).id;
-  if (scopesOf(r.body?.scope).includes(REQUEST_SCOPE)) return typeof named === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(named) ? named : session.creds.workspace.id;
+  if (scopesOf(r.body?.scope).includes(REQUEST_SCOPE)) {
+    // Preserve the existing withdrawal key. Only a checked /me ID belongs on a recovery command.
+    const keyWorkspace = typeof named === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(named) ? named : session.creds.workspace.id;
+    return { keyWorkspace, read: { "workspace-id": checkedWorkspaceId(named), workspace: slug ?? undefined } };
+  }
   const w = END_WORDS[act];
   if (session.fixed) {
     throw new CliError("insufficient_scope", w.needs, "auth",
-      `Nothing was sent. ${w.page}: ${runPage(id)}. Or unset RIGHTNOW_TOKEN and run \`rightnow login --request --json\`, or set a token from a sign-in made that way.`);
+      `Nothing was sent. Leave RIGHTNOW_TOKEN unchanged. Check the workspace and run ID on the page before deciding.\n${runPage(id)}`);
   }
   const login = nextStep(["login"], null, { request: true, workspace: pin ?? slug ?? undefined });
   const line = nextLine(login, true);
@@ -336,8 +405,21 @@ async function endScope(session: Session, pin: string | null, id: string, act: k
  * A stop or a withdraw RightNow refused for its scope after /me said this sign-in holds it: another sign-in would read
  * the same, so the run's page is the one way left, and no sign-in is advised (nothing comes round again).
  */
-function endRefused(e: unknown, id: string, act: keyof typeof END_WORDS): unknown {
-  if (e instanceof CliError && mayHaveReached(e, `/optimizations/${id}/${act}`)) return endUnknown(id, act, e.data);
+function endRefused(e: unknown, id: string, act: keyof typeof END_WORDS, scope: RunScope): unknown {
+  if (e instanceof CliError && mayHaveReached(e, `/optimizations/${id}/${act}`)) return endUnknown(id, act, scope, e.data);
+  if (act === "withdraw" && e instanceof CliError && (e.code === "idempotency_key_reused" || e.code === "request_not_open")) return endStatus(id, act, scope, e);
+  if (e instanceof CliError) {
+    const advice = actionAdvice(e);
+    if (advice || e.code === "rate_limited" || e.code === "server" || e.code === "network") {
+      const wait = e.data?.retry_after_s;
+      const note = typeof wait === "number" ? `Wait ${wait} s. ` : "";
+      const read = scope["workspace-id"] ? nextStep(["run"], { name: "id", value: id }, scope) : undefined;
+      const check = read ? nextLine(read, true) : runPage(id);
+      return new CliError(e.code, e.message, e.exit, note + (advice ? advice + " " : "") +
+        "Confirm the original workspace and check the run before deciding what to do.\n" + check,
+        { next: read ? [read] : undefined, data: e.data, retry: false });
+    }
+  }
   if (!(e instanceof CliError) || e.code !== "insufficient_scope") return e;
   const w = END_WORDS[act];
   return Object.assign(new CliError("insufficient_scope", w.needs, "auth", `Nothing changed. ${w.page}: ${runPage(id)}. Tell the person.`),
@@ -351,26 +433,74 @@ function endRefused(e: unknown, id: string, act: keyof typeof END_WORDS): unknow
  * retry_safe is false. Like every refusal of a stop or a withdraw it names no line that ends a run: the run's page,
  * where the person ends it if it did not end. The cause the call named, when it named one, stays in error.data.
  */
-function endUnknown(id: string, act: keyof typeof END_WORDS, data?: Record<string, unknown>): CliError {
-  const read = nextStep(["run"], { name: "id", value: id });
+function endUnknown(id: string, act: keyof typeof END_WORDS, scope: RunScope, data?: Record<string, unknown>): CliError {
+  const message = `The ${act} may have reached RightNow, but its answer did not come back whole.`;
+  return endStatus(id, act, scope, { code: "answer_lost", message, exit: "network", data });
+}
+
+function endStatus(id: string, act: keyof typeof END_WORDS, scope: RunScope, error: Pick<CliError, "code" | "message" | "exit" | "data">): CliError {
+  const { code, message, exit, data } = error;
+  if (!scope["workspace-id"]) {
+    const hint = `Confirm the original workspace and check run ${id} on its page: ${runPage(id)}`;
+    return Object.assign(new CliError(code, message, exit, hint, { data }), { person: hint });
+  }
+  const read = nextStep(["run"], { name: "id", value: id }, scope);
+  if (code === "request_not_open") return new CliError(code, message, exit, `See where it stands: ${nextLine(read)}`, { next: [read], data });
   const page = act === "stop" ? `If it still runs, stop it on its page: ${runPage(id)}` : `If it still waits to start, withdraw it on its page: ${runPage(id)}`;
   return Object.assign(
-    new CliError("answer_lost", `The ${act} may have reached RightNow, but its answer did not come back whole.`, "network", `Read the run first: ${nextLine(read, true)}. ${page}`, { next: [read], ...(data ? { data } : {}) }),
+    new CliError(code, message, exit, `Read the run first: ${nextLine(read, true)}\n${page}`, { next: [read], ...(data ? { data } : {}) }),
     { person: `See where it stands first: ${nextLine(read)}\n${page}` },
   );
 }
 
-/**
- * The run a stop or a withdraw answers with: RightNow's run read, a JSON object with its state. Anything else (an empty
- * 200 a middlebox made, a page) is no answer of RightNow's: the act may or may not have reached it (endUnknown).
- */
-function endAnswer(id: string, act: keyof typeof END_WORDS, body: unknown): Record<string, unknown> {
-  if (body !== null && typeof body === "object" && !Array.isArray(body) && typeof (body as { state?: unknown }).state === "string") return body as Record<string, unknown>;
-  throw endUnknown(id, act);
+/** A failed run alone does not confirm a withdrawal. Older replies may omit the run ID. */
+function endAnswer(id: string, body: unknown, scope: RunScope): RunData {
+  const b = obj(body);
+  if (Object.hasOwn(b, "id") && b.id !== id) throw endUnknown(id, "withdraw", scope);
+  // Validate the actual reply before the display hides stale payment steps on ended runs.
+  if (b.waiting_on != null && b.waiting_on !== "none") throw endUnknown(id, "withdraw", scope);
+  const run = runFrom(id, b);
+  if (run.state !== "failed" || run.step?.code !== "ended" || !run.withdrawn_reason || run.withdrawn_reason === "unknown" ||
+      (b.order_state != null && b.order_state !== "withdrawn") ||
+      run.declined_reason !== null || run.buyer_stopped || run.run_cancelled || run.kit_not_taken) {
+    throw endUnknown(id, "withdraw", scope);
+  }
+  return run;
 }
+
+/** Bind the validated console address independently of the API workspace ID. */
+function startAddressHash(address: string): string {
+  return createHash("sha256").update(address).digest("hex");
+}
+
+/** Local change detection only. The digest grants no permission or proof of a Start press. */
+function checkedAsk(api: string, id: string, slug: string | undefined, body: Record<string, unknown>, wait: boolean, start?: string): string {
+  return createHash("sha256").update(JSON.stringify([api, id, slug, body, wait, start])).digest("hex");
+}
+
+type OrderFlags = Awaited<ReturnType<typeof orderAsk>>["again"];
+
+/** Use only the checked slug or the original API ID, never an ID from a browser link. */
+function orderWorkspace(flags: OrderFlags): string {
+  return flags.workspace ? "Workspace: " + flags.workspace
+    : flags["workspace-id"] ? "API workspace ID: " + flags["workspace-id"] : "Workspace unconfirmed.";
+}
+
+/** Never read /me to produce a suggestion. A token alone has no saved workspace ID. */
+function continueOrder(session: Session, model: string, body: Record<string, unknown>, flags: OrderFlags, wait: boolean, address?: string | null): Next {
+  const id = flags["workspace-id"];
+  if (!id) return nextStep(["whoami"], null);
+  const start = address ? startAddressHash(address) : undefined;
+  return nextStep(["optimize"], { name: "model", value: model }, { ...flags,
+    "check-sha256": checkedAsk(session.base, id, flags.workspace, body, wait, start),
+    "start-sha256": start, wait: wait || undefined });
+}
+
+const REVISION_REVIEW = "This CLI cannot confirm the requested revision on the Start page. Keep the revision and stop here.";
 
 const ORDER_PARAMS: Command["params"] = [
   { name: "model", type: "string", positional: true, required: true, description: "The Hugging Face model, as org/name." },
+  { name: "revision", type: "string", description: "Only if explicitly chosen, the full Hugging Face commit (40 lowercase hexadecimal characters). Keep it on the same request. A requested revision does not confirm a run's commit." },
   { name: "gpu", type: "string", required: true, description: "The GPU type the kit is for, as rightnow catalog names it (b200), or here: this machine's GPU type and count, as rightnow doctor reads them. Up to four candidates, comma separated (b200,h200, or b200:1,h200:2 with each count): RightNow answers each with its fit, and proposes the best fit." },
   { name: "count", type: "number", description: "How many GPUs of that type. Needed unless each --gpu entry carries its own count." },
   { name: "target-ms", type: "number", description: `The target, with --at-load: the ms a token a user should see (0.1 to ${TARGET_MS_MAX}). An input and a stop rule, never a promise.` },
@@ -385,16 +515,72 @@ const ORDER_PARAMS: Command["params"] = [
   WORKSPACE_PARAM,
 ];
 
-function orderAsk(p: Parsed, extra: readonly string[] = []) {
-  only(p, ["gpu", "count", "preference", "engine", "engine-version", "workspace", "target-ms", "at-load", "yours-today", "today-gpu", "today-engine", "today-engine-version", ...extra]);
+// A typed preview never resolves a file or device. Keep its allowlist shared
+// with the restricted MCP view. Workspace selectors only guard service calls.
+export const PREVIEW_SETTINGS = ["revision", "gpu", "count", "preference", "engine", "engine-version", "target-ms", "at-load"] as const;
+export const COMPARISON_FLAGS = ["yours-today", "today-gpu", "today-engine", "today-engine-version"] as const;
+
+/** Explain an unsupported measure only when it was the argument actually refused.
+ * Never turn it into a supported target or infer numbers for the person. */
+export function previewGoalHint(name: string): string | undefined {
+  const timing = /^(?:p[1-9]\d?|percentile|first-(?:visible(?:-text)?|output|token)|ttft)(?:-ms)?$/;
+  const arrivals = /^(?:rps|(?:requests|rate)-per-sec(?:ond)?)$/;
+  if (!timing.test(name) && !arrivals.test(name)) return;
+  return "Leave rates, percentiles and first-output deadlines in your plan. A target pairs ms per output token after the first with requests in flight.";
+}
+
+/** Describe only the typed inputs the local builder reads. The restricted
+ * tool supplies dry-run itself and cannot accept workspace selectors. */
+export function previewParams(params: Command["params"], surface: "cli" | "tool"): Command["params"] {
+  const wording: Record<string, string> = {
+    gpu: "One to four GPU types in the order given, separated by commas. Use --count for all types or give each as kind:N. Use only types the person named.",
+    count: `Whole number of GPUs from 1 to ${MAX_GPUS} for each type. Omit only when every GPU type includes its own count.`,
+    "target-ms": `With --at-load, the requested milliseconds per generated token from 0.1 to ${TARGET_MS_MAX}, with at most one decimal place.`,
+    "at-load": "With --target-ms, the whole number of requests in flight at once from 1 to 256. Keep requests per second separate.",
+    preference: "Requested preference. The default is speed_per_user. Availability is unknown.",
+    engine: "Requested serving engine, only if the person named one. Compatibility is unknown.",
+    workspace: "Optional workspace slug. Only the format is checked.",
+    "workspace-id": "Optional API workspace ID. Only the format is checked.",
+    "dry-run": "Preview locally. No sign-in, file or GPU lookup. Ask before sharing.",
+  };
+  return params.filter(p => p.name === "model" || PREVIEW_SETTINGS.some(name => name === p.name) ||
+    (surface === "cli" && ["dry-run", "workspace", "workspace-id"].includes(p.name)))
+    .map(p => ({ ...p, description: wording[p.name] ?? p.description }));
+}
+
+/** Validate the typed settings before any sign-in, hardware lookup or comparison file read. */
+function orderInput(p: Parsed, action: "check" | "optimize" | "preview") {
+  const checking = action !== "optimize";
+  const extra = action === "preview" ? ["dry-run"] : [...COMPARISON_FLAGS, ...(checking ? [] : ["wait", "timeout", "check-sha256", "start-sha256"])];
+  if (action === "preview") {
+    if (!bool(p, "dry-run")) throw usage("A local preview requires --dry-run.", "Leave off the value. Nothing was sent.");
+    if (COMPARISON_FLAGS.some(name => p.flags.has(name))) {
+      throw usage("A local preview cannot include a benchmark comparison.", "Leave out the comparison options. No file was read.");
+    }
+    if (str(p, "gpu")?.split(",").some(part => part.split(":")[0]!.trim().toLowerCase() === "here")) {
+      throw usage("A local preview cannot use --gpu here.", "Name the GPU type and count. No hardware was read.");
+    }
+  }
+  only(p, [...PREVIEW_SETTINGS, "workspace", "workspace-id", ...extra], action === "preview" ? name => {
+    const goal = previewGoalHint(name);
+    return goal && "Keep --dry-run. " + goal;
+  } : undefined);
+  const revision = str(p, "revision");
+  if (revision !== undefined && !resolvedRevision(revision)) {
+    throw usage("--revision takes the full Hugging Face commit.", "Use exactly 40 lowercase hexadecimal characters.");
+  }
+  const here = p.flags.get("gpu") === "here";
+  if (here && p.words.length === 1) throw usage("Name the model.", "Use org/name before --gpu here.");
   const model = positional(p, 1, "model");
   if (model.length > 193 || !isModelId(model)) throw usage("That is not a Hugging Face model name.", "Give it as org/name, as on its Hugging Face page.");
   const gpuArg = req(p, "gpu", "the GPU type, such as b200");
   const countArg = num(p, "count", 1, MAX_GPUS);
   if (countArg !== undefined && !Number.isInteger(countArg)) throw usage("--count takes a whole number of GPUs.");
-  if (countArg === undefined && !gpuArg.includes(":")) throw usage("--count is required: how many GPUs of that type, such as --count 1.");
+  if (!here && countArg === undefined && !gpuArg.includes(":")) throw usage("--count is required: how many GPUs of that type, such as --count 1.");
   const preference = str(p, "preference") ?? "speed_per_user";
-  if (!PREFERENCE_WORD.test(preference)) throw usage("--preference takes one word that rightnow catalog lists, such as speed_per_user.");
+  if (!PREFERENCE_WORD.test(preference)) throw usage(action === "preview"
+    ? "--preference takes up to 32 lowercase letters, digits or underscores. Start with a letter. Availability is unchecked."
+    : "--preference takes one word that rightnow catalog lists, such as speed_per_user.");
   // The kit's engine: only the one the person names (--engine). The engine Yours today was measured on has flags of its
   // own (--today-engine, --today-engine-version, as rightnow detect reads them) and goes with Yours today alone.
   const engine = str(p, "engine");
@@ -406,20 +592,130 @@ function orderAsk(p: Parsed, extra: readonly string[] = []) {
   if ((todayEngine !== undefined || todayVersion !== undefined) && str(p, "yours-today") === undefined) throw usage("--today-engine and --today-engine-version go with --yours-today.");
   if (todayEngine !== undefined && !ENGINE.test(todayEngine)) throw usage("--today-engine takes an engine's name, as rightnow detect reads it.");
   if (todayVersion !== undefined && (todayEngine === undefined || !ENGINE_VERSION.test(todayVersion))) throw usage("--today-engine-version takes a version, and only with --today-engine.");
-  const ask = oneJobAsk(p, gpuArg, countArg, todayEngine, todayVersion);
-  const gpu = ask.candidates[0]!.gpu_kind;
-  const count = ask.candidates[0]!.gpu_count;
-  if (!GPU_KIND.test(gpu)) throw usage("--gpu takes a GPU type as RightNow names it, such as b200.");
-  const body = orderBody({ hf_repo: model, preference, ...(engine ? { engine } : {}), ...(engineVersion ? { engine_version: engineVersion } : {}) }, ask);
-  // What the order takes besides the GPU, as it was read: the preference when not the default, the engine and its
-  // version, and the workspace pin, which guards the order as it guarded the check.
-  const kept = { preference: preference === "speed_per_user" ? undefined : preference, engine, "engine-version": engineVersion, workspace: pinOf(p) ?? undefined };
-  // The same ask again, every flag as it was read, for check's next: following it orders the body this check sent. Yours
-  // today goes by its full path, with the engine it was measured on, so the line runs from any folder and over MCP.
+  const local = action === "preview" ? "preview" : undefined;
+  const workspace = pinOf(p, local);
+  const expected = expectedWorkspace(p, local);
+  const reviewed = str(p, "check-sha256");
+  if (revision && reviewed && bool(p, "wait")) throw usage("This CLI cannot resume a Start wait for a selected revision.",
+    "A run may have started. Confirm the original workspace and run ID. Do not submit again.");
+  const addressHash = str(p, "start-sha256");
+  if (addressHash !== undefined && (!reviewed || !/^[a-f0-9]{64}$/.test(addressHash))) throw usage("Keep --start-sha256 with the checked command.");
+  if (reviewed && bool(p, "wait") && !addressHash) throw usage("Keep the original Start address digest with the wait command.");
+  if (!checking && (expected === undefined) !== (reviewed === undefined)) throw usage("Keep --workspace-id and --check-sha256 together from the original command.");
+  if (here && reviewed !== undefined) throw usage("Keep the GPU type and count from the original command. No hardware was read.");
+  if (reviewed !== undefined && !/^[a-f0-9]{64}$/.test(reviewed)) throw usage("--check-sha256 takes the digest from the checked command.");
   const yoursToday = str(p, "yours-today");
-  const today = ask.yoursToday !== null ? { "today-engine": todayEngine, "today-engine-version": todayVersion } : {};
-  const again = { ...askFlags(ask, yoursToday !== undefined ? resolve(pathArg(yoursToday)) : undefined), ...today, ...kept };
-  return { model, gpu, count, preference, body, ask, again, kept };
+  const todayGpu = str(p, "today-gpu");
+  if (todayGpu !== undefined && yoursToday === undefined) throw usage("--today-gpu goes with --yours-today.");
+  // With --gpu here the target GPU is the only part of the input needing the catalog or this machine.
+  if (here) {
+    targetOf(p);
+    if (yoursToday !== undefined && (!todayEngine || !todayVersion)) {
+      throw usage("--yours-today needs --today-engine and --today-engine-version.");
+    }
+    if (todayGpu !== undefined) {
+      if (todayGpu.includes(",")) throw usage("--today-gpu takes one measured GPU type and count, such as kind:2.");
+      candidatesOf(todayGpu, todayGpu.includes(":") ? undefined : countArg);
+    }
+  }
+  // A service call can resolve "here" first. A preview reaches only this builder with typed values.
+  const build = () => {
+    const ask = oneJobAsk(p, here ? str(p, "gpu")! : gpuArg, countArg, todayEngine, todayVersion);
+    const gpu = ask.candidates[0]!.gpu_kind;
+    const count = ask.candidates[0]!.gpu_count;
+    if (!GPU_KIND.test(gpu)) throw usage("--gpu takes a GPU type as RightNow names it, such as b200.");
+    // Bind the exact explicit choice to both the checked request and the order key.
+    const body = orderBody({ hf_repo: model, ...(revision ? { hf_revision: revision } : {}), preference, ...(engine ? { engine } : {}), ...(engineVersion ? { engine_version: engineVersion } : {}) }, ask);
+    // What the order takes besides the GPU, as it was read: the preference when not the default, the engine and its
+    // version, and the workspace pin, which guards the order as it guarded the check.
+    const kept = { revision, preference: preference === "speed_per_user" ? undefined : preference, engine, "engine-version": engineVersion, workspace: workspace ?? undefined };
+    // The same ask again, every flag as it was read, for check's next: following it orders the body this check sent. Yours
+    // today goes by its full path, with the engine it was measured on, so the line runs from any folder and over MCP.
+    const today = ask.yoursToday !== null ? { "today-engine": todayEngine, "today-engine-version": todayVersion } : {};
+    return { model, gpu, count, preference, body, ask, kept, today, yoursToday };
+  };
+  return { here, workspace, expected, reviewed, addressHash, build };
+}
+
+export function checkPreview(p: Parsed, io?: Io): Result {
+  const { body, ask, preference } = orderInput(p, "preview").build();
+  // The proposed body includes a default even when the person left the goal open.
+  const namedGoal = p.flags.has("preference");
+  const unspecified = [
+    !p.flags.has("revision") && "revision",
+    !p.flags.has("engine") ? "runtime" : !p.flags.has("engine-version") && "runtime version",
+    !ask.target && "target, load",
+  ].filter(Boolean);
+  const width = !io?.json && io?.tty?.out ? terminalWidth(io.tty.outColumns) : undefined;
+  // A full-width device name leaves no room for a comma.
+  const hardware = width && ask.candidates.some(c => c.gpu_kind.length >= width)
+    ? ask.candidates.map(c => candidateWords([c])).join(" or ") : candidateWords(ask.candidates);
+  const prose = (line: string) => width ? fitHint(line, width) : line;
+  const previewRow = (prefix: string, value: string) => {
+    if (!width || prefix.length + value.length <= width) return prefix + value;
+    const room = width - prefix.length;
+    const lines = fitHint(value, room).split("\n");
+    // Keep a long name intact below its label instead of splitting it.
+    if (lines.some(line => line.length > room)) return prefix.trimEnd() + "\n" + fitHint(value, width);
+    return prefix + lines.join("\n" + " ".repeat(prefix.length));
+  };
+  return {
+    command: "check",
+    data: { dry_run: true, sent: false, workspace_checked: false, body },
+    text: [
+      prose("Local preview. Nothing sent."),
+      ...rows([
+        ["Hardware", hardware],
+        ["Goal", namedGoal ? preference + " (availability unchecked)" : "Faster generation per user (default)"],
+        ["Target", ask.target ? `${ask.target.value} ms per output token after the first` : null],
+        ["Load", ask.target ? `${ask.target.at_load} ${ask.target.at_load === 1 ? "request" : "requests"} in flight` : null],
+        ["Not set", unspecified.join(", ")],
+      ], "  ", previewRow),
+      "",
+      ...(ask.target ? [prose("No percentile is specified. Keep any percentile goal separate.")] : []),
+      prose("Workspace, fit and cost unchecked."),
+      prose("The CLI saves no draft. To edit, reuse your full --dry-run command."),
+      "",
+      prose("Proposed RightNow check body"),
+      JSON.stringify(body, null, 2),
+    ].join("\n"),
+  };
+}
+
+async function orderAsk(p: Parsed, action: "check" | "optimize", signal?: AbortSignal) {
+  const checking = action === "check";
+  const { here, workspace, expected, reviewed, addressHash, build } = orderInput(p, action);
+  // Check the original API identity before resolving "here". The catalog can
+  // refresh the sign-in, so keep the identity that actually passed /me.
+  const early = here ? await current() : null;
+  if (early && isKitKey(early)) throw kitKeyOnly();
+  signal?.throwIfAborted();
+  const pinned = early ? await checkPin(early, workspace, expected, signal) : undefined;
+  const earlyIdentity = early?.creds;
+  signal?.throwIfAborted();
+  const machineLine = early ? await resolveGpuHere(p, early, undefined, signal) : null;
+  signal?.throwIfAborted();
+  const { model, gpu, count, preference, body, ask, kept, today, yoursToday } = build();
+  const session = early ?? await current();
+  if (isKitKey(session)) throw kitKeyOnly();
+  const saved = !session.fixed && workspace === null && !(checking && expected) ? checkedWorkspaceId(session.creds.workspace.id) : undefined;
+  if (saved && expected && saved !== expected) throw new CliError("other_workspace", "The workspace ID changed. Nothing was submitted.", "auth", ERRORS.other_workspace.next);
+  if (expected && reviewed && reviewed !== checkedAsk(session.base, expected, kept.workspace, body, bool(p, "wait"), addressHash)) {
+    throw usage("The checked request, destination or action changed. Nothing was submitted.",
+      "Review the current settings and measurements before sharing them. Run rightnow check again only with permission.");
+  }
+  signal?.throwIfAborted();
+  const workspaceId = early ? pinned : saved ?? await checkPin(session, workspace, expected, signal);
+  const identity = earlyIdentity ?? session.creds;
+  // authed also calls this before retrying a rejected token. A replacement
+  // sign-in does not inherit permission to receive these model details.
+  const sameSignIn = workspace || expected ? () => {
+    if (session.creds !== identity) throw new CliError("workspace_unverified",
+      "The sign-in changed after the workspace check. The command stopped.", "auth", ERRORS.workspace_unverified.next);
+  } : undefined;
+  const again = { ...askFlags(ask, yoursToday !== undefined ? resolve(pathArg(yoursToday)) : undefined), ...today, ...kept,
+    "workspace-id": workspaceId };
+  return { model, gpu, count, preference, body, ask, again, kept, session, workspaceId, machineLine, addressHash, guarded: reviewed !== undefined, sameSignIn };
 }
 
 /**
@@ -427,7 +723,12 @@ function orderAsk(p: Parsed, extra: readonly string[] = []) {
  * GPU types it does not take in one run (one_job_closed) is said as RightNow's answer, with nothing to run in its place:
  * the CLI never hands on a narrower ask than the one the person approved.
  */
-function closedFor(e: unknown, ask: ReturnType<typeof oneJobAsk>): unknown {
+function closedFor(e: unknown, ask: ReturnType<typeof oneJobAsk>, revision?: string): unknown {
+  // A browser link without the selected commit would silently change the request.
+  if (revision && e instanceof CliError && (e.code === "request_closed" || e.code === "start_open")) {
+    return new CliError(e.code, REVISION_REVIEW, "refused", "Do not submit again or remove the revision.",
+      { data: { requested_revision: revision, review_required: true } });
+  }
   const out = oneJobClosed(e, ask.oneJob, "");
   if (!(out instanceof CliError) || out.code !== "one_job_closed") return out;
   return new CliError("one_job_closed", out.message, out.exit, ONE_JOB_CLOSED_HINT);
@@ -436,18 +737,15 @@ function closedFor(e: unknown, ask: ReturnType<typeof oneJobAsk>): unknown {
 /** What a one_job_closed refusal hands on: the answer itself, with no line that asks again. */
 export const ONE_JOB_CLOSED_HINT = "Nothing was asked. Show the person this answer. The same ask gets the same answer.";
 
-/** The console's page that starts a new run, with this model filled in. */
-export const newRunPage = (model: string): string => `${NEW_RUN_PAGE}?model=${model}`;
-
-/** A run whose price is set on its run page goes on from the console, as a person reads it: one line, one page. */
-const goOnLine = (model: string): string => `Next: continue this run at ${newRunPage(model)}`;
-
 /**
  * The one line a person reads after a reason RightNow named for a run it does not start: what stops it, and that nothing
  * was asked. The reason is RightNow's own closed word, said in the CLI's words (one-job.ts notYetWords).
  */
-export function notYetSay(word: string | null): string {
-  const why = word !== null && word !== "unknown" ? `: ${notYetWords(word)}` : "";
+export function notYetSay(word: string | null, detail?: CheckData["why"]): string {
+  if (fileReason(word, detail)) {
+    return CANNOT_RUN_WORDS[detail] + ". Nothing was asked.";
+  }
+  const why = word !== null && word !== "unknown" ? ": " + notYetWords(word) : "";
   return `RightNow does not start this run${why}. Nothing was asked.`;
 }
 
@@ -457,45 +755,18 @@ export function notYetSay(word: string | null): string {
  * size of the model (over_size). Any other reason has no next step: the same ask gets the same answer. `flags` is the
  * ask's own preference, engine and workspace pin, kept on a check line. A line for a person only: it holds placeholders.
  */
-export function notYetStep(word: string, model: string, flags: Record<string, string | undefined> = {}): string | null {
+export function notYetStep(word: string, model: string, flags: Record<string, string | number | undefined> = {}): string | null {
   const kind = notYetNext(word);
-  if (kind === "gpu") return `Next: check another GPU type rightnow catalog lists: ${nextLine(nextStep(["check"], { name: "model", value: model }, { gpu: "<kind>", count: "<n>", ...flags }))}`;
-  if (kind === "size") return `Next: check a smaller size of the model: ${nextLine(nextStep(["check"], { name: "model", value: "<smaller model>" }, { gpu: "<kind>", count: "<n>", ...flags }))}`;
+  if (kind === "size" && flags.revision) {
+    return "Choose a smaller model and confirm its own revision and measurements before checking it.";
+  }
+  if (kind === "size" && flags["yours-today"]) {
+    return "Choose a smaller model. Review a comparison for the new model before checking it.";
+  }
+  if (kind === "gpu") return `Next: check another GPU type rightnow catalog lists: ${nextLine(nextStep(["check"], { name: "model", value: model }, { gpu: "KIND", count: "N", ...flags }))}`;
+  if (kind === "size") return `Next: check a smaller size of the model: ${nextLine(nextStep(["check"], { name: "model", value: "ORG/NAME" }, { gpu: "KIND", count: "N", ...flags }))}`;
+  if (kind === "repository") return `Next: check ${NOT_YET_REPOSITORY[word]}: ${nextLine(nextStep(["check"], { name: "model", value: "ORG/NAME" }, { gpu: "KIND", count: "N", ...flags }))}`;
   return null;
-}
-
-/**
- * A check of a model that already has an open order (409 request_open_exists): the check's own words, with that order
- * to follow as its next, by the one wait line every run that exists is followed with, or the runs list when RightNow
- * does not name it. data.order_id stays as it came.
- */
-function openOrderOnCheck(e: unknown): unknown {
-  if (!(e instanceof CliError) || e.code !== "request_open_exists") return e;
-  const raw = e.data?.order_id;
-  const id = typeof raw === "string" && ID.test(raw) ? raw : null;
-  const follow = id !== null ? runUntilDone(id) : nextStep(["runs"], null);
-  const out = new CliError("request_open_exists", "A run for this model is open.", "refused",
-    id !== null ? `Nothing was asked. Follow that run: ${nextLine(follow, true)}.` : "Nothing was asked. Find that run with rightnow runs --json.",
-    { next: [follow], ...(e.data ? { data: e.data } : {}) });
-  return Object.assign(out, { person: `${id !== null ? "Follow it with" : "Find it with"}: ${nextLine(follow)}` });
-}
-
-/**
- * An order ask for a model that already has an open order (409 request_open_exists, such as a retry from a new sign-in
- * after a lost answer): that order is the one to follow, as next, never a second ask (S2). The runs list when
- * RightNow does not name it. The refusal's own words and data stay as they came.
- */
-function openOrderOnAsk(e: unknown): unknown {
-  if (!(e instanceof CliError) || e.code !== "request_open_exists") return e;
-  const raw = e.data?.order_id;
-  const id = typeof raw === "string" && ID.test(raw) ? raw : null;
-  const follow = id !== null ? runUntilDone(id) : nextStep(["runs"], null);
-  // The hint names the same line as next: the wait for the end, never a wait for one move, also once the runs list
-  // finds the run when RightNow does not name it.
-  const hint = id !== null ? `Nothing was asked. Follow that run: ${nextLine(follow, true)}.`
-    : `Nothing was asked. Find that run with ${nextLine(follow, true)} and follow it with rightnow run <id> --wait --until done --json.`;
-  const out = new CliError(e.code, e.message, e.exit, hint, { next: [follow], ...(e.data ? { data: e.data } : {}) });
-  return Object.assign(out, { person: `${id !== null ? "Follow it with" : "Find it with"}: ${nextLine(follow)}` });
 }
 
 // ---- what an ask would get, asked without asking (POST /check, 2.2.0): the same decision the order ask makes, with
@@ -515,7 +786,7 @@ export interface CheckData {
   gpu: string | null;
   count: number | null;
   reach: (typeof REACH)[number] | "unknown";
-  why: (typeof CANNOT_RUN_WHY)[number] | "unknown" | null;
+  why: (typeof CANNOT_RUN_WHY)[number] | FileReason | "unknown" | null;
   declined_reason: (typeof DECLINED_REASONS)[number] | "unknown" | null;
   unquoted: (typeof UNQUOTED)[number] | "unknown" | null;
   gain_state: (typeof GAIN_STATES)[number] | "unknown" | null;
@@ -545,6 +816,10 @@ const orNull = <T extends string>(v: unknown, list: readonly T[]): T | "unknown"
 const runPrice = (b: Record<string, unknown>): number | null => cents(obj(b.quote).run_cents);
 
 export function readCheck(b: Record<string, unknown>): CheckData {
+  if (b.open_order_id != null && (typeof b.open_order_id !== "string" || !ID.test(b.open_order_id))) {
+    throw new CliError("request_open_exists", "The check returned an invalid open run ID.", "refused",
+      "Confirm the run ID in the original workspace. Do not submit again.");
+  }
   return {
     model: typeof b.model === "string" && b.model.length <= 193 && isModelId(b.model) ? b.model : null,
     gpu: kindOf(b.gpu),
@@ -557,12 +832,110 @@ export function readCheck(b: Record<string, unknown>): CheckData {
     step: readStep(b.step),
     // Added members, kept only when RightNow sends them, so an answer without them reads as before.
     ...(b.not_yet !== undefined ? { not_yet: orNull(b.not_yet, NOT_YET) } : {}),
-    ...(b.open_order_id !== undefined ? { open_order_id: typeof b.open_order_id === "string" && ID.test(b.open_order_id) ? b.open_order_id : null } : {}),
+    ...(b.open_order_id !== undefined ? { open_order_id: b.open_order_id } : {}),
     ...(typeof b.start_open === "boolean" ? { start_open: b.start_open } : {}),
     ...(b.start_url !== undefined ? { start_url: startUrlOf(b.start_url) } : {}),
     ...(typeof b.model_public === "boolean" ? { model_public: b.model_public } : {}),
   };
 }
+
+/** A check need not echo a commit. It cannot substitute another for a chosen commit. */
+function revisionAgrees(raw: Record<string, unknown>, chosen?: string): boolean {
+  return !chosen || [raw.hf_revision, raw.model_revision].every(value => value === undefined || value === chosen);
+}
+
+const requestedCommit = (revision?: string) => revision ? { requested_revision: revision } : {};
+const requestLine = (revision?: string) => revision ? "Requested revision " + revision + "\nThe check does not confirm the run's revision." : null;
+
+/** A quote or Start may omit echoes. Every identity it does give must describe the original ask. */
+function checkDecision(raw: Record<string, unknown>, model: string, ask: ReturnType<typeof oneJobAsk>, start = false, revision?: string) {
+  const wanted = ask.candidates;
+  const revisionMatches = revisionAgrees(raw, revision);
+  // Older replies omit the target. A returned timing must use the requested metric and load.
+  const echo = obj(raw.target);
+  const targetMatches = raw.target == null || (ask.target !== null &&
+    echo.metric === ask.target.metric && echo.value === ask.target.value && echo.at_load === ask.target.at_load);
+  // A check names catalog kinds, never device display names. Match ASCII case only, never prefixes.
+  const kind = (k: unknown) => typeof k === "string" && k.length <= 32 ? k.replace(/[A-Z]/g, ch => ch.toLowerCase()) : k;
+  const read = readCheck({ ...raw, gpu: kind(raw.gpu) });
+  const rows = raw.candidates;
+  const candidates = readCandidates(Array.isArray(rows) && rows.length <= wanted.length
+    ? rows.map(row => ({ ...obj(row), gpu_kind: kind(obj(row).gpu_kind) })) : rows);
+  // A candidate reason belongs to that candidate. Name a shared cause only when all rows agree.
+  const reasons = new Set<string | null>();
+  for (const c of candidates ?? []) {
+    c.not_yet = orNull(c.not_yet, NOT_YET);
+    if (c.level === "not_yet") reasons.add(c.not_yet);
+  }
+  // The first pair gets the answer when an older check omits its selection.
+  const selected = wanted.find(c => (raw.gpu == null || read.gpu === c.gpu_kind) && (raw.count == null || read.count === c.gpu_count));
+  const selectedRow = candidates?.find(c => c.gpu_kind === selected?.gpu_kind && c.gpu_count === selected?.gpu_count);
+  // A subset may be returned in any order. Never combine counts across rows or ignore a truncated tail.
+  const seen = new Set<string>();
+  const listed = rows == null || (Array.isArray(rows) && rows.length <= wanted.length && candidates !== null && candidates.every(row => {
+    if (!row.gpu_kind || seen.has(row.gpu_kind)) return false;
+    seen.add(row.gpu_kind);
+    return wanted.some(c => c.gpu_kind === row.gpu_kind && c.gpu_count === row.gpu_count);
+  }));
+  const matches = revisionMatches && targetMatches && (raw.model == null || read.model?.toLowerCase() === model.toLowerCase()) && !!selected && listed;
+  const first = !!read.model && read.gpu === wanted[0]?.gpu_kind && read.count === wanted[0]?.gpu_count;
+  // An unavailable alternative can sit beside a genuine quote for the first pair.
+  const priced = atMostCents(readQuote(raw.quote_v2 ?? raw.quote), runPrice(raw)) !== null;
+  const firstQuoted = first && read.reach === "quote_at_once" && priced;
+  const allUnavailable = candidates !== null && candidates.length > 0 &&
+    (!firstQuoted || !!selectedRow) && candidates.every(c => c.level === "not_yet");
+  const notYet = read.reach === "not_yet" || allUnavailable;
+  const notYetWord = read.not_yet ?? (allUnavailable && reasons.size === 1 ? orNull(candidates?.[0]?.not_yet, NOT_YET) : null);
+  const noRun = notYet || read.reach === "cannot_run" || read.step?.code === "cannot_run" || read.unquoted === "engine_cannot_run";
+  const refusal = read.why != null || read.declined_reason != null || read.not_yet != null;
+  // An unpriced v2 answer with no lines or amount is not itself a quote.
+  const quoted = [raw.quote, raw.quote_v2].some(q => q != null &&
+    (!readQuote(q)?.unpriced || obj(q).hold_cents != null || obj(q).run_cents != null || obj(q).lines != null));
+  const selectedUnavailable = selectedRow?.level === "not_yet" || selectedRow?.not_yet != null;
+  // A missing answer stays unknown. A complete set with no possible fit
+  // cannot also offer an order. Keep any existing run for review only.
+  const noFit = listed && candidates?.length === wanted.length &&
+    candidates.some(c => c.fit.verdict === "does_not_fit") &&
+    candidates.every(c => c.fit.verdict === "does_not_fit" || c.level === "not_yet" || c.not_yet != null);
+  const conflict = (!noRun && (refusal || selectedUnavailable || noFit)) || (noRun && quoted) ||
+    (selectedRow?.not_yet != null && selectedRow.level !== "not_yet") ||
+    (read.not_yet != null && selectedRow?.not_yet != null && selectedRow.not_yet !== read.not_yet) ||
+    (noRun && (selectedRow?.level === "instant" || selectedRow?.level === "assisted"));
+  // A valid open ID is still useful for review. Keep unrelated settings and amounts out of the answer.
+  const reviewOnly = !!read.open_order_id && (!matches || noRun || refusal || conflict);
+  if (!read.open_order_id && !revisionMatches) {
+    throw new CliError("order_invalid", "The check did not match the requested model revision.", "refused",
+      "Keep the original repository and commit. Do not submit again.", { data: { ...requestedCommit(revision), review_required: true } });
+  }
+  if (!read.open_order_id && !targetMatches) {
+    throw new CliError("order_invalid", "The check did not match the requested target and load.", "refused",
+      "Check the original timing and simultaneous requests. Do not submit again.");
+  }
+  if (!read.open_order_id && (start || noRun || priced || rows != null || read.reach === "quote_at_once" || read.reach === "quote_by_hand")) {
+    if (!matches) {
+      throw new CliError("order_invalid", "The check does not match the requested model or GPU settings.", "refused",
+        "Confirm the original model, GPU types and counts. Do not submit again.");
+    }
+    if (conflict) {
+      if (noFit && !noRun) {
+        throw new CliError("order_invalid", "The offer conflicts with the GPU fit results.", "refused",
+          "None of the requested GPU choices can run this model according to the check. Review the GPU types and counts.");
+      }
+      throw new CliError("order_invalid", "The check returned conflicting results.", "refused",
+        "Confirm the original settings before checking a change. Do not submit again.");
+    }
+    // A partial answer cannot distinguish a path from a weight format. No check confirms a revision.
+    if (first && (!ask.target || raw.target != null) && read.reach === "not_yet" && read.step?.code === "cannot_run" && raw.quote === null &&
+        read.unquoted === "engine_cannot_run" && fileReason(read.not_yet, raw.why) &&
+        candidates?.length === wanted.length && candidates[0]?.level === "not_yet" && candidates[0].not_yet === read.not_yet &&
+        candidates.every((c, i) => c.gpu_kind === wanted[i]?.gpu_kind && c.gpu_count === wanted[i]?.gpu_count)) {
+      read.why = raw.why;
+    }
+  }
+  return { read, candidates, noRun, notYet, notYetWord, reviewOnly };
+}
+
+const UNREAD_MODEL = "the model could not be read. Check the model ID and revision";
 
 /**
  * A check's reach as a person reads it: a run RightNow does not start says so, with its reason on its own line below
@@ -571,9 +944,30 @@ export function readCheck(b: Record<string, unknown>): CheckData {
 function reachWords(c: CheckData, notYet: boolean): string {
   if (notYet || c.reach === "not_yet") return REACH_WORDS.not_yet;
   const why = c.why !== null && c.why !== "unknown" ? ` (${CANNOT_RUN_WORDS[c.why]})` : "";
-  // No run takes it, for no reason it names: the catalog lists the GPU types a run can be asked on.
-  if (c.reach === "cannot_run" && why === "") return `${REACH_WORDS.cannot_run}: rightnow catalog lists the GPU types a run can be asked on`;
+  // An unnamed cause cannot identify the GPU, a file or a weight format.
+  if (c.reach === "cannot_run" && why === "") return c.declined_reason === "model_unreadable"
+    ? UNREAD_MODEL
+    : "the run cannot start. The check did not confirm why";
   return `${c.reach === "unknown" ? "unknown" : REACH_WORDS[c.reach]}${why}`;
+}
+
+// A quote does not establish fit. Match each requested pair to its own returned verdict.
+// The local benchmark records concurrency only here. An equal load says nothing about the metric or result.
+function checkCoverage(ask: ReturnType<typeof oneJobAsk>, reported: ReturnType<typeof readCandidates>) {
+  const unconfirmed = ask.candidates.filter(pair => !reported?.some(row =>
+    row.gpu_kind === pair.gpu_kind && row.gpu_count === pair.gpu_count && row.fit.verdict !== "unknown"));
+  const loads = ask.yoursToday?.loads;
+  const concurrency = Array.isArray(loads) ? loads.flatMap(row => {
+    const n = obj(row).concurrency;
+    return typeof n === "number" ? [n] : [];
+  }) : [];
+  return {
+    ...(unconfirmed.length ? { unconfirmed_fits: unconfirmed } : {}),
+    ...(concurrency.length ? { yours_today_loads: {
+      concurrency,
+      ...(ask.target ? { target_concurrency: ask.target.at_load, includes_target_concurrency: concurrency.includes(ask.target.at_load) } : {}),
+    } } : {}),
+  };
 }
 
 /**
@@ -581,22 +975,36 @@ function reachWords(c: CheckData, notYet: boolean): string {
  * this model already has, when RightNow names one. A run RightNow does not start (`notYet`) reads under the neutral mark:
  * its reason is RightNow's answer, never a failure of the check.
  */
-function checkText(c: CheckData, asked: { model: string; candidates: readonly Candidate[]; target: Target | null }, notYet: boolean, extra: readonly string[] = []): string {
+function checkText(c: CheckData & ReturnType<typeof checkCoverage>, asked: { model: string; candidates: readonly Candidate[]; target: Target | null }, notYet: boolean, extra: readonly string[], unresolved: boolean, reviewRevision = false): string {
   // The step an order would take next: no order exists yet, so it reads as what follows once ordered, and a check no
   // run can take (or that does not start) names none.
   const noRun = notYet || c.reach === "cannot_run" || c.reach === "not_yet" || c.step?.code === "cannot_run";
-  const step = c.step && !noRun ? stepLine(c.step) : null;
+  const step = c.step && !noRun && !c.open_order_id && !reviewRevision ? stepLine(c.step) : null;
+  const canQuote = !noRun && c.reach === "quote_at_once";
+  const reach = reviewRevision ? "confirm the revision before Start"
+    : canQuote && c.open_order_id ? "confirm the existing run"
+    : canQuote && unresolved ? "confirm the workspace first"
+    : canQuote && c.at_most_cents === undefined ? "price unavailable. Review At most before Start"
+    : canQuote && c.unconfirmed_fits ? "estimate available. Review GPU fit before Start"
+    : reachWords(c, notYet);
+  const mark = c.reach === "cannot_run" ? marks().failed : notYet || c.reach === "not_yet" || c.unconfirmed_fits ? marks().going : marks().done;
+  const heading = c.unconfirmed_fits ? `Check for ${asked.model} with` : `Checked ${asked.model} on`;
+  const loads = c.yours_today_loads;
+  const note = loads?.includes_target_concurrency === false ? `. No measurement at the target load of ${loads.target_concurrency}.`
+    : loads?.includes_target_concurrency === true ? ". This check does not evaluate the target." : "";
   return [
-    `${c.reach === "cannot_run" ? marks().failed : notYet || c.reach === "not_yet" ? marks().going : marks().done} Checked ${asked.model} on ${candidateWords(asked.candidates)}. Nothing was asked or stored.`,
+    `${mark} ${heading} ${candidateWords(asked.candidates)}. No order placed.`,
+    ...rows([["Fit unconfirmed", c.unconfirmed_fits?.map(pair => candidateWords([pair])).join(", ")]]),
     ...rows([
       // What was asked about, in the run's own words: the target is an input and a stop rule.
       ["target", asked.target ? targetWords(asked.target) : null],
-      ["reach", reachWords(c, notYet)],
+      ["Yours today", loads ? `${loads.concurrency.join(", ")} in flight${note}` : null],
+      ["reach", reach],
       ["gain", c.gain_state === "measured" ? "measured on this model" : null],
       ["once ordered", step === null ? null : step.replace(/^\s*next step: /, "")],
     ]),
     ...extra,
-    ...(c.open_order_id ? [`This model already has an open run. Follow it with: ${nextLine(runUntilDone(c.open_order_id))}`] : []),
+    ...(c.open_order_id ? ["Open run " + c.open_order_id + ". Confirm the run ID in the original workspace before continuing."] : []),
   ].join("\n");
 }
 
@@ -623,17 +1031,20 @@ const ORDER_STATE_WORDS: Readonly<Record<OrderData["state"], string>> = { reques
 
 /** A stored order as the CLI hands it on. An answer without an order id the CLI can use is no answer. */
 export function readOrder(b: Record<string, unknown>): OrderData {
-  if (typeof b.id !== "string" || !ID.test(b.id)) throw new CliError("server", "RightNow's answer to the ask was not complete.", "network", writeLast("Check with rightnow runs --json whether the run was stored before you run it again."));
+  if (typeof b.id !== "string" || !ID.test(b.id)) throw new CliError("server", "The response did not confirm a run ID.", "network",
+    "Confirm the original workspace and run ID. Do not submit again.", { data: { start_unconfirmed: true } });
   const opt = <T extends string>(v: unknown, list: readonly T[]) => (v === undefined || v === null ? null : word(v, list));
+  const page = suppliedOrderPage(b.pay_url, b.id, b.run_url);
+  const view = orderPage(b.run_url ?? page?.replace(/\?tab=kit#run-kit$/, ""), b.id);
   return {
     id: b.id,
     state: word(b.state, ORDER_STATES),
     unquoted: opt(b.unquoted, UNQUOTED),
     gain_state: opt(b.gain_state, GAIN_STATES),
     waiting_on: waitingOn(b.waiting_on),
-    link: orderPage(b.pay_url, b.id),
+    link: page ?? view,
     step: readStep(b.step),
-    run_url: orderPage(b.run_url, b.id),
+    run_url: view,
     why: opt(b.why, CANNOT_RUN_WHY),
     declined_reason: opt(b.declined_reason, DECLINED_REASONS),
   };
@@ -660,8 +1071,8 @@ export const TRACE_MAX_UNPACKED = 25_165_824;
 
 /** The hint of an upload refused for its size, by how the trace was made: a log is imported again, a window made again. */
 function traceSmaller(source: Trace["source"]): string {
-  if (source === "import") return "Nothing was sent. Cut the request log to fewer hours, run rightnow trace import <shorter log> --out <new file> --json, and upload that file.";
-  return `Nothing was sent. Run the same rightnow trace ${source} line with fewer --seconds and a new --out, and upload that file.`;
+  if (source === "import") return "Nothing was sent. Cut the request log to fewer hours, then run rightnow trace import SHORTER_LOG --out NEW_FILE --json. Review that file before approving any upload.";
+  return `Nothing was sent. Run the same rightnow trace ${source} line with fewer --seconds and a new --out. Review that file before approving any upload.`;
 }
 
 /** How to make a trace that fits one upload, by how this one was made. */
@@ -671,10 +1082,10 @@ function shorterTrace(source: Trace["source"]): string {
   return "import a shorter window of the request log into a new file";
 }
 
-/** The exact body trace upload sends for a trace (the checked trace as compact JSON), and its gzip. */
-function uploadBody(t: Trace): { body: Buffer; gz: Uint8Array } {
+/** Hash the entire validated compact request, before compression. A preview may show only its first rows. */
+export function tracePayload(t: Trace): { body: Buffer<ArrayBuffer>; sha256: string } {
   const body = Buffer.from(JSON.stringify(t), "utf8");
-  return { body, gz: Bun.gzipSync(body) };
+  return { body, sha256: createHash("sha256").update(body).digest("hex") };
 }
 
 /** How a trace's upload measures against what RightNow takes in one upload: its size unpacked and packed, and the limits. */
@@ -687,9 +1098,10 @@ export interface UploadSize {
   too_big: boolean;
 }
 
-export function uploadSize(t: Trace): UploadSize {
-  const { body, gz } = uploadBody(t);
-  return { bytes: body.length, gzip_bytes: gz.length, max_bytes: TRACE_MAX_UNPACKED, max_gzip_bytes: TRACE_MAX_PACKED, too_big: body.length > TRACE_MAX_UNPACKED || gz.length > TRACE_MAX_PACKED };
+export function uploadSize(t: Trace): UploadSize & { sha256: string } {
+  const { body, sha256 } = tracePayload(t);
+  const gz = Bun.gzipSync(body);
+  return { sha256, bytes: body.length, gzip_bytes: gz.length, max_bytes: TRACE_MAX_UNPACKED, max_gzip_bytes: TRACE_MAX_PACKED, too_big: body.length > TRACE_MAX_UNPACKED || gz.length > TRACE_MAX_PACKED };
 }
 
 /**
@@ -703,6 +1115,8 @@ export function uploadSizeText(u: UploadSize, source: Trace["source"]): string {
 
 export interface RunRow {
   id: string;
+  /** Resolved model commit only. A list row cannot establish a requested pin. */
+  hf_revision?: string;
   model: string | null;
   gpu_name: string | null;
   gpu_count: number | null;
@@ -716,6 +1130,7 @@ export interface RunRow {
   step: Step;
   created_utc: string | null;
   /** As on a run read (RunData), when the list row says it. */
+  held_at?: string;
   buyer_stopped?: true;
   run_cancelled?: true;
   kit_not_taken?: true;
@@ -724,7 +1139,7 @@ export interface RunRow {
 /**
  * How a run ended, as RightNow's own closed facts, each present only when it holds:
  * - buyer_stopped: the buyer's Stop ended it. The run host says so in its own last event (events: source host, step
- *   host_ended, action buyer_stopped), whatever else was stored of the end, or the order's hold settled as a stop
+ *   host_ended, action buyer_stopped) if the order has no stronger reason, or the order's hold settled as a stop
  *   (stop_settle.reason stopped), or the order read's own end says `stopped`, where the read carries it.
  * - run_cancelled: the buyer cancelled it before it started (the order's own run_cancelled, or its end
  *   `run_cancelled`), where the read carries it.
@@ -733,31 +1148,41 @@ export interface RunRow {
  * A result's end `cancelled` alone is no proof of either: RightNow stores it for its own cancel too.
  */
 function endFacts(b: Record<string, unknown>): { buyer_stopped?: true; run_cancelled?: true; kit_not_taken?: true } {
-  const stopped = objects(b.events).some((e) => e.source === "host" && e.step === "host_ended" && e.action === "buyer_stopped") || obj(b.stop_settle).reason === "stopped" || b.end === "stopped";
-  return {
-    ...(stopped ? { buyer_stopped: true as const } : {}),
-    ...(b.run_cancelled === true || b.end === "run_cancelled" ? { run_cancelled: true as const } : {}),
-    ...(b.end === "kit_not_taken" ? { kit_not_taken: true as const } : {}),
-  };
+  // A stop requested after a gain was confirmed can leave that result intact. Only a failed run
+  // takes its reason from the host event. An explicit end or settled stop still rules out a kit action.
+  // An earlier host can have stopped before the current attempt. Only the
+  // last host event can explain the end, and never over the order's own reason.
+  const host = b.state === "failed" ? objects(b.events).findLast(e => e.source === "host") : undefined;
+  const hostStop = host?.step === "host_ended" && host.action === "buyer_stopped" &&
+    b.end == null && b.run_cancelled !== true && obj(b.stop_settle).reason == null &&
+    obj(obj(b.result).end).result !== "failed_ours" &&
+    (b.attempt == null || host.attempt == null || host.attempt === b.attempt);
+  return hostStop ? { buyer_stopped: true } : orderEnd(b);
 }
 
 function runRow(x: Record<string, unknown>): RunRow | null {
   if (typeof x.id !== "string" || !ID.test(x.id)) return null;
-  const step = readStep(x.step);
-  return {
+  const revision = resolvedRevision(x.hf_revision);
+  const malformed = x.hf_revision != null && !revision;
+  const step = malformed ? null : readStep(x.step);
+  const held = utcTime(x.held_at);
+  return currentKit<RunRow>({
     id: x.id,
-    model: s(x.model, 120),
+    // A valid owner/name can be 193 characters. Keep it whole for JSON, MCP and terminal disambiguation.
+    model: typeof x.model === "string" && x.model.length <= 193 && isModelId(x.model) ? x.model : s(x.model, 120),
+    ...(revision && { hf_revision: revision }),
     gpu_name: s(x.gpu_name, 64),
     gpu_count: n(x.gpu_count),
-    engine: s(x.engine, 16),
-    engine_version: s(x.engine_version, 40),
+    engine: runtimeField(x.engine, 24),
+    engine_version: runtimeField(x.engine_version, 40),
     state: stateNow(word(x.state, STATES), step),
-    kit_state: kitNow(word(x.kit_state, KIT_STATES), step),
+    kit_state: malformed ? "unknown" : word(x.kit_state, KIT_STATES),
     waiting_on: waitingOn(x.waiting_on),
     step,
     created_utc: s(x.created_utc, 24),
+    ...(held ? { held_at: held } : {}),
     ...endFacts(x),
-  };
+  });
 }
 
 /**
@@ -766,14 +1191,6 @@ function runRow(x: Record<string, unknown>): RunRow | null {
  */
 function stateNow(state: (typeof STATES)[number] | "unknown", step: Step): (typeof STATES)[number] | "unknown" {
   return state === "verified" && step?.code === "check_below" ? "confirmed" : state;
-}
-
-/**
- * A kit's state as its step says it: a run whose step is pull_kit has a kit to pull (its payment cleared and no lock
- * holds it), so it reads ready, whatever the older kit_state word says. Every other kit state as RightNow sent it.
- */
-function kitNow<T extends string>(state: T, step: Step): T | "ready" {
-  return step?.code === "pull_kit" ? "ready" : state;
 }
 
 const obj = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
@@ -851,6 +1268,7 @@ export function runResult(v: unknown): RunResult | null {
     grade: maybe(obj(r.grade).word, GRADES),
     headline: r.headline === undefined || r.headline === null ? null : resultRow(r.headline),
     rows,
+    // The event's reason can differ from the settled order. Only read its outcome here.
     end: maybe(obj(r.end).result, RUN_ENDS),
     ...(typeof r.identical_on_tested === "boolean" ? { identical_on_tested: r.identical_on_tested } : {}),
     ...(best !== null ? { best } : {}),
@@ -860,6 +1278,11 @@ export function runResult(v: unknown): RunResult | null {
 
 /** A person's sign-in lines on stderr, painted on a real terminal only (core/style.ts). */
 const toPerson = (io: Io, lines: readonly string[]): void => io.err(paintLines(lines.join("\n"), colourOn(io.tty?.err === true)));
+
+/** Only once the browser flow starts. Never repeat a name on the terminal. */
+export function browserLabelNotice(io: Pick<Io, "json" | "err">, explicitLabel: boolean): void {
+  if (explicitLabel && !io.json) io.err("--label is sent on new sign-ins. Use --device to show it on the code page.");
+}
 
 /** Until when a code works, as HH:MM UTC for a person in a terminal; null when its expiry does not read. */
 export function untilUtc(expiresUtc: string): string | null {
@@ -877,58 +1300,70 @@ const codeLines = (pd: { verification_uri: string; user_code: string; expires_ut
 
 /**
  * After a sign-in, in a terminal: setup agent for Claude Code, when no skill is in Claude Code's folder or ours there is
- * from an older rightnow. null when ours is up to date, or the file there is not ours.
+ * from an older rightnow. At the same version, flag differing generated instructions without suggesting a replacement.
+ * Return null when ours is up to date, or the file there is not ours.
  */
-export function agentSkillLine(here: { from: string | null } | null = skillInPlace()): string | null {
+export function agentSkillLine(here: InstalledSkill | null = skillInPlace()): string | null {
+  if (here?.differentSetup) return SKILL_DIFF;
   const line = nextLine(nextStep(["setup", "agent"], null));
   if (here === null) return line;
   return here.from !== null && skillOlder(here.from) ? `its skill is from ${here.from}: ${line}` : null;
 }
 
 /** A sign-in that finished, in a terminal: the workspace it is in, the skill for Claude Code when it needs one, then the runs. */
-const signedInText = (workspace: string): string => [`${marks().done} Signed in to ${workspace}`, ...rows([["Claude Code", agentSkillLine()]]), NEXT_RUNS()].join("\n");
+function signedInText(workspace: { name: string; id: string }, io: Io, again: Next): string {
+  const slug = again.arguments.workspace;
+  return [
+    `${marks().done} Signed in to ${workspace.name}`,
+    ...rows([["Claude Code", agentSkillLine()]]),
+    workspaceRuns(io, workspace.id, typeof slug === "string" ? slug : null),
+  ].join("\n");
+}
 
 /**
  * A sign-in that waited and is still not approved, in a terminal: its block is already on stderr above. It names the
  * step that has not happened yet (the Allow, the code's approval), never a refusal.
  */
-const notYet = (same: "code" | "page", again: Next): string =>
-  `${marks().going} ${same === "page" ? "Authorize not pressed yet" : "Code not authorized yet"}: the next login picks up the same ${same}\nThen run: ${nextLine(again)}`;
+const notYet = (same: "code" | "page", line: string): string =>
+  `${marks().going} ${same === "page" ? "Authorize not pressed yet" : "Code not authorized yet"}: the next login picks up the same ${same}\nThen run: ${line}`;
 
 /** Over MCP, the seconds a login's poll leaves before the call's end, so its last token call ends in time. */
 const POLL_MARGIN_S = 5;
 
 /**
  * The call that finishes a pending sign-in: the same code, with --new kept when this sign-in replaces a working one.
- * With `device`, the wait for a code shown on a machine that could open a browser (--device, or a browser that could
- * not start): --device keeps that call on this very code, so a browser that starts working later never replaces a code
- * the person is typing. `workspace` is login's --workspace: the wait checks the same pin (S1).
+ * Always keep an issued code on the device flow. A wait copied from SSH to a desktop must
+ * never open a new page. A browser link requested for manual opening also stays manual.
  */
-function loginAgain(renew: boolean, request = false, device = false, workspace: string | null = null): Next {
-  const n = nextStep(["login"], null, { device: device || undefined, wait: "90", new: renew || undefined, request: request || undefined, workspace: workspace ?? undefined });
-  return { ...n, arguments: { ...(device ? { device: true } : {}), wait: MCP_CALL_WAIT_S, ...(renew ? { new: true } : {}), ...(request ? { request: true } : {}), ...(workspace !== null ? { workspace } : {}) } };
+function loginAgain(renew: boolean, request: boolean, method: "device" | "no-browser" | undefined, workspace: string | null): Next {
+  const n = nextStep(["login"], null, {
+    ...(method && { [method]: true as const }), wait: 90, new: renew || undefined,
+    request: request || undefined, workspace: workspace ?? undefined,
+  });
+  return { ...n, arguments: { ...n.arguments, wait: MCP_CALL_WAIT_S } };
 }
 
 /**
- * The sign-in to start again after one ended (turned down, expired, allowed in another workspace): the same --new,
+ * The sign-in to start again after one ended (turned down or expired): the same --new,
  * --request and --workspace as the call that started it, so the owner is asked for the same permission once and the
  * sign-in lands in the same workspace (rules 5 and 6).
  */
 interface Retry {
   next: Next;
-  request: boolean;
-  workspace: string | null;
+  device: string;
 }
 
-const retryOf = (renew: boolean, request: boolean, workspace: string | null): Retry =>
-  ({ next: nextStep(["login"], null, { new: renew || undefined, request: request || undefined, workspace: workspace ?? undefined }), request, workspace });
+const loginMethod = (p: Parsed): LoginChoice["method"] =>
+  bool(p, "device") ? "device" : bool(p, "no-browser") ? "no-browser" : undefined;
 
-/** The code sign-in of the same scope and workspace, as a person types it: the browser block's way out (rule 5). */
-const deviceLine = (retry: Retry): string =>
-  nextLine(nextStep(["login"], null, { device: true, request: retry.request || undefined, workspace: retry.workspace ?? undefined }));
+const retryOf = (renew: boolean, request: boolean, workspace: string | null, manual: boolean): Retry => ({
+  next: loginRetry({ renew, method: manual ? "no-browser" : undefined }, request, workspace),
+  device: humanLoginLine(loginRetry({ method: "device", renew }, request, workspace)),
+});
 
 /** The line that tries the browser sign-in again, as a person types it: what a code shown as a fallback names. */
-const browserAgain = (renew: boolean, request: boolean, workspace: string | null = null): string => nextLine(retryOf(renew, request, workspace).next);
+const browserAgain = (choice: LoginChoice, request: boolean, workspace: string | null, io: Io): string =>
+  shellLine(loginRetry({ renew: choice.renew, method: choice.method === "no-browser" ? "no-browser" : undefined }, request, workspace), io);
 
 /**
  * login --workspace's check of a pair RightNow just issued, before it is saved (session.ts Admit): the workspace RightNow
@@ -1044,7 +1479,7 @@ function keeperGone(r: BrowserPending): boolean {
  * from any terminal on this config folder) is this page's record gone: its outcome, link and scope are never read,
  * cleared or handed back here.
  */
-async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: number, again: Next, io: Io, deviceFlag: boolean, before: string | null, link: string, retry: Retry): Promise<Result> {
+async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: number, again: Next, io: Io, explicitLabel: boolean, before: string | null, link: string, retry: Retry): Promise<Result> {
   const end = callEnd(io);
   const deadline = Math.min(Date.now() + waitS * 1000, end ?? Infinity);
   const page = requestIdOf(link);
@@ -1053,15 +1488,17 @@ async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: n
     const r = store.readPending(env);
     return r !== null && "method" in r && r.link === link ? r : null;
   };
+  const gone = () => pageGone(base, env, scope, again, retry.next, io, end, before, page);
   const record = own();
   // The page this call came to watch is already gone: its answer is the sign-in saved, or none. Never a code instead.
-  if (record === null || !stillWaits(record, env)) return pageGone(base, env, scope, again, io, end, before, page);
+  if (record === null || !stillWaits(record, env)) return gone();
+  if (!record.outcome) browserLabelNotice(io, explicitLabel);
   // A person: the page already open (checked like every block, so never a page off the site), and the wait. With no
   // wait, the pending answer shows the same block on stdout.
-  if (!io.json && waitS > 0) toPerson(io, browserLines(approveInBrowser(record.link, base, again).link, waitS, true, deviceLine(retry)));
+  if (!record.outcome && !io.json && waitS > 0) toPerson(io, browserLines(approveInBrowser(record.link, base, again).link, waitS, again.arguments["no-browser"] !== true, retry.device));
   for (;;) {
     const r = own();
-    if (r === null) return pageGone(base, env, scope, again, io, end, before, page);
+    if (r === null) return gone();
     if (r.outcome) {
       store.clearPending(env);
       throw browserError(r.outcome, again, retry);
@@ -1069,14 +1506,14 @@ async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: n
     if (keeperGone(r)) {
       // The keeper may have written its answer, or saved its sign-in, in the moment the look took: that is read first.
       const now = own();
-      if (now === null) return pageGone(base, env, scope, again, io, end, before, page);
+      if (now === null) return gone();
       if (now.outcome) {
         store.clearPending(env);
         throw browserError(now.outcome, again, retry);
       }
       // The keeper is gone and left no answer: the sign-in failed, and its record goes.
       store.clearPending(env);
-      throw new CliError("server", "The sign-in ended without signing in.", "network", `Run the sign-in again: ${nextLine(again)}.`);
+      throw signInEnded(again);
     }
     if (Date.now() >= deadline) {
       // The same pending answer again: the keeper keeps waiting its own window.
@@ -1086,7 +1523,6 @@ async function watchBrowser(base: string, env: Env, scope: SignInScope, waitS: n
     if (io.signal?.aborted) {
       return browserPendingResult(base, env, r, again, io, false, waitS > 0);
     }
-    void deviceFlag;
   }
 }
 
@@ -1109,15 +1545,14 @@ function requestIdOf(link: string): string | null {
  * whatever is saved here now), and `already` is true when the saved sign-in is the one that was here when the login
  * command began (`before`), never one this call made.
  */
-async function pageGone(base: string, env: Env, scope: SignInScope, again: Next, io: Io, end: number | null, before: string | null, page: string | null): Promise<Result> {
-  const againHint = `Run the sign-in again: ${nextLine(again)}.`;
+async function pageGone(base: string, env: Env, scope: SignInScope, again: Next, retry: Next, io: Io, end: number | null, before: string | null, page: string | null): Promise<Result> {
   const creds = page === null ? null : await store.readRedeemed(page, env);
   if (creds && creds.api === base) {
-    if (scope === REQUEST_SCOPE) await byEnd(end, (signal) => holdsOrderScope(base, creds, signal, againHint), again, io.signal);
+    if (scope === REQUEST_SCOPE) await byEnd(end, (signal) => holdsOrderScope(base, creds, retry, signal), again, io.signal);
     const already = before !== null && creds.refresh_token === before;
-    return { command: "login", data: { state: "signed_in", already, workspace: creds.workspace, expires_utc: creds.expires_utc }, text: signedInText(creds.workspace.name) };
+    return { command: "login", data: { state: "signed_in", already, workspace: creds.workspace, expires_utc: creds.expires_utc }, text: signedInText(creds.workspace, io, again) };
   }
-  throw new CliError("server", "The sign-in ended without signing in.", "network", againHint);
+  throw signInEnded(again);
 }
 
 /**
@@ -1125,7 +1560,10 @@ async function pageGone(base: string, env: Env, scope: SignInScope, again: Next,
  * person reads the block once: on stdout, or on stderr above when this call `waited` on it.
  */
 function browserPendingResult(base: string, env: Env, r: BrowserPending, again: Next, io: Io, fresh: boolean, waited = false): Result {
-  const next: Next = { ...again, arguments: { ...again.arguments, wait: 50 } };
+  // The page already exists. Repeating --new would abandon it, even if the
+  // owner pressed Authorize between this response and the next invocation.
+  const next = again.arguments.new === true ? loginAgain(false, r.scope === REQUEST_SCOPE,
+    again.arguments["no-browser"] === true ? "no-browser" : undefined, r.workspace ?? null) : again;
   const data = {
     state: "pending",
     method: "browser",
@@ -1140,7 +1578,8 @@ function browserPendingResult(base: string, env: Env, r: BrowserPending, again: 
   };
   const human = approveInBrowser(r.link, base, next);
   if (io.json) return { command: "login", data, human, next: [next] };
-  const text = waited ? notYet("page", next) : [...approveLines(human.link, null), `Then run: ${nextLine(next)}`].join("\n");
+  const line = humanWaitLine(human.wait_command, io);
+  const text = waited ? notYet("page", line) : [...approveLines(human.link, null), `Then run: ${line}`].join("\n");
   return { command: "login", data, text, next: [next] };
 }
 
@@ -1151,9 +1590,9 @@ function browserPendingResult(base: string, env: Env, r: BrowserPending, again: 
  * --workspace) the keeper is handed the same pin, and the pair is checked against it before it is saved (pinAdmit). The
  * request lives as long as this listener waits (60 to 600 s), so the console's page ends with it (S10).
  */
-async function runBrowser(base: string, env: Env, scope: SignInScope, label: string | undefined, waitS: number, again: Next, io: Io, end: number | null, renew: boolean, request: boolean, deviceFlag: boolean, noBrowser: boolean, before: string | null, pin: string | null = null): Promise<Result> {
+async function runBrowser(base: string, env: Env, scope: SignInScope, label: string | undefined, waitS: number, again: Next, io: Io, end: number | null, renew: boolean, request: boolean, explicitLabel: boolean, noBrowser: boolean, before: string | null, pin: string | null = null): Promise<Result> {
   const who = label ?? defaultLabel(process.platform, process.arch, env);
-  const retry = retryOf(renew, request, pin);
+  const retry = retryOf(renew, request, pin, noBrowser);
   // --json without a keeper running: start one. The keeper waits the whole window, and this call answers with the
   // page at once. With a wait, this same call then watches it until the Allow (one call for an agent); the page's
   // link goes to stderr first, as a progress event.
@@ -1164,7 +1603,7 @@ async function runBrowser(base: string, env: Env, scope: SignInScope, label: str
     if (waitS > 0 && io.waitCapS === undefined && d.state === "pending" && d.method === "browser" && typeof d.link === "string") {
       event(io, { event: "sign_in_waits", method: "browser", link: d.link });
       // The page this call answered with is the one it watches, even if its keeper ends before the watch begins.
-      return watchBrowser(base, env, scope, waitS, again, io, deviceFlag, before, d.link, retry);
+      return watchBrowser(base, env, scope, waitS, again, io, explicitLabel, before, d.link, retry);
     }
     return started;
   }
@@ -1172,13 +1611,14 @@ async function runBrowser(base: string, env: Env, scope: SignInScope, label: str
   let bw: BrowserWait;
   const quiet = askingRightNow(io);
   try {
-    bw = await startBrowser(base, env, scope, who, Date.now(), undefined, nextLine(retry.next), { windowS: waitClamped, admit: pinAdmit(base, pin), workspace: pin });
+    bw = await startBrowser(base, env, scope, who, Date.now(), undefined, shellLine(retry.next, io), { windowS: waitClamped, admit: pinAdmit(base, pin), workspace: pin });
   } catch (e) {
     throw new BrowserNotStarted(e);
   } finally {
     quiet();
   }
-  if (!io.json) toPerson(io, browserLines(bw.link, waitClamped, !noBrowser, deviceLine(retry)));
+  browserLabelNotice(io, explicitLabel);
+  if (!io.json) toPerson(io, browserLines(bw.link, waitClamped, !noBrowser, retry.device));
   if (!noBrowser) openBrowser(bw.link, base, env);
   const bounded = Math.min(waitClamped, end === null ? waitClamped : Math.max(0, end - Date.now() - POLL_MARGIN_S));
   const timer = setTimeout(() => {
@@ -1187,7 +1627,7 @@ async function runBrowser(base: string, env: Env, scope: SignInScope, label: str
   try {
     const creds = await bw.wait();
     clearTimeout(timer);
-    if (!io.json) return { command: "login", data: { state: "signed_in", already: false, workspace: creds.workspace, expires_utc: creds.expires_utc }, text: signedInText(creds.workspace.name) };
+    if (!io.json) return { command: "login", data: { state: "signed_in", already: false, workspace: creds.workspace, expires_utc: creds.expires_utc }, text: signedInText(creds.workspace, io, again) };
     return { command: "login", data: { state: "signed_in", already: false, workspace: creds.workspace, expires_utc: creds.expires_utc } };
   } catch (e) {
     clearTimeout(timer);
@@ -1198,15 +1638,13 @@ async function runBrowser(base: string, env: Env, scope: SignInScope, label: str
 
 /**
  * The CliError of a browser wait that ended without a sign-in. A turn-down and an expiry name the sign-in to start
- * again (`retry`) with the same --request and --workspace, in the hint, the human block and next (S10); one
- * allowed in another workspace names it too (session.ts refusedPair). Any other end names the wait line `again`.
+ * again (`retry`) with the same --request and --workspace. A workspace refusal stops the handoff.
  */
 function browserError(outcome: BrowserOutcome, again: Next, retry: Retry): CliError {
-  const ws = retry.workspace ?? undefined;
-  if (outcome === "access_denied") return endedSignIn("access_denied", "The sign-in was turned down in the browser.", retry.request, ws, retry.next);
-  if (outcome === "expired") return endedSignIn("code_expired", "The sign-in expired before it was authorized.", retry.request, ws, retry.next, signIn(retry.request, ws));
-  if (outcome === "other_workspace" || outcome === "workspace_unverified") return refusedPair(outcome, retry.next);
-  return new CliError("server", "The sign-in ended without signing in.", "network", `Run the sign-in again: ${nextLine(again)}.`);
+  if (outcome === "access_denied") return endedSignIn("access_denied", "The sign-in was turned down in the browser.", retry.next);
+  if (outcome === "expired") return endedSignIn("code_expired", "The sign-in expired before it was authorized.", retry.next);
+  if (outcome === "other_workspace" || outcome === "workspace_unverified") return refusedPair(outcome);
+  return signInEnded(again);
 }
 
 /**
@@ -1253,8 +1691,24 @@ async function startKeeper(base: string, env: Env, scope: SignInScope, label: st
     // moment (two agents sharing one config folder), so neither call turns the other's open page into a code. A keeper
     // for another scope never answers: its Allow would sign in without the scope this call asked for. Nor does one for
     // another --workspace pin, or none: its pair is checked against that pin, never this call's.
-    if (r !== null && "method" in r && r.api === base && r.scope === scope && samePin(r, pin) && r.pid !== process.pid && !keeperGone(r)) {
-      return browserPendingResult(base, env, r, loginAgain(false, scope === REQUEST_SCOPE, false, pin), io, true);
+    if (r !== null && "method" in r && r.api === base && r.scope === scope && samePin(r, pin) && r.pid !== process.pid) {
+      // A final answer can land before this first read, even if the keeper already exited.
+      // Only consume our child's answer, and leave a newer page alone under the lock.
+      const outcome = r.outcome;
+      if (outcome) {
+        if (r.pid === child.pid) {
+          await store.dropPending(() => {
+            const now = store.readPending(env);
+            return now !== null && "method" in now && now.pid === r.pid && now.link === r.link && now.outcome === outcome
+              && now.api === base && now.scope === scope && samePin(now, pin);
+          }, env).catch(() => false);
+          const request = scope === REQUEST_SCOPE;
+          throw browserError(outcome, loginAgain(renew, request, noBrowser ? "no-browser" : undefined, pin),
+            retryOf(renew, request, pin, noBrowser));
+        }
+      } else if (!keeperGone(r)) {
+        return browserPendingResult(base, env, r, loginAgain(false, scope === REQUEST_SCOPE, noBrowser ? "no-browser" : undefined, pin), io, true);
+      }
     }
     if (keeper.ended || Date.now() - started > 5_000) break;
     await Bun.sleep(100);
@@ -1276,21 +1730,23 @@ async function startKeeper(base: string, env: Env, scope: SignInScope, label: st
  * (codeLines), never the link that carries the code. A code shown because the browser could not start says so, with
  * the line that tries the browser again: never a silent switch.
  */
-async function runDevice(base: string, env: Env, scope: SignInScope, label: string | undefined, waitS: number, again: Next, io: Io, end: number | null, why: "device_flag" | "no_browser" | "fallback", renew: boolean, request: boolean, pin: string | null = null): Promise<Result> {
+async function runDevice(base: string, env: Env, scope: SignInScope, label: string | undefined, waitS: number, again: Next, io: Io, end: number | null, why: "device_flag" | "no_browser" | "fallback", choice: LoginChoice, request: boolean, pin: string | null = null): Promise<Result> {
   try {
-    return await deviceOnce(base, env, scope, label, waitS, again, io, end, why, renew, request, pin);
+    return await deviceOnce(base, env, scope, label, waitS, again, io, end, why, choice, request, pin);
   } catch (e) {
     // The code was spent by a sign-in on this machine whose CLI stopped hard before its save: its record is gone, so a
     // new code starts at once, said in one plain line. Once only.
     if (!spentHere(e)) throw e;
     if (!io.json) toPerson(io, [`${marks().going} The last code was used by a sign-in that did not finish here, so here is a new code.`]);
-    return deviceOnce(base, env, scope, label, waitS, again, io, end, why, renew, request, pin);
+    return deviceOnce(base, env, scope, label, waitS, again, io, end, why, choice, request, pin);
   }
 }
 
-async function deviceOnce(base: string, env: Env, scope: SignInScope, label: string | undefined, waitS: number, again: Next, io: Io, end: number | null, why: "device_flag" | "no_browser" | "fallback", renew: boolean, request: boolean, pin: string | null): Promise<Result> {
+async function deviceOnce(base: string, env: Env, scope: SignInScope, label: string | undefined, waitS: number, again: Next, io: Io, end: number | null, why: "device_flag" | "no_browser" | "fallback", choice: LoginChoice, request: boolean, pin: string | null): Promise<Result> {
   // A code this machine already holds is picked up with no call; a new one is asked of RightNow, said first.
-  const quiet = pendingHere(base, env, Date.now(), scope, pin) === null ? askingRightNow(io) : () => {};
+  const quiet = pendingHere(base, env, Date.now(), scope, pin) === null
+    ? askingRightNow(io, why === "fallback" ? "Getting a device code..." : undefined)
+    : () => {};
   let started: Awaited<ReturnType<typeof start>>;
   try {
     started = await byEnd(end, () => start(base, env, label, undefined, scope, why, pin), again, io.signal);
@@ -1298,14 +1754,20 @@ async function deviceOnce(base: string, env: Env, scope: SignInScope, label: str
     quiet();
   }
   const pd = started.pending;
-  const retry = pd.why === "fallback" ? browserAgain(renew, request, pin) : null;
-  // login --workspace: an approved pair is checked against the pin before it is saved (S1).
-  const pinned = { admit: pinAdmit(base, pin), workspace: pin };
+  const retry = pd.why === "fallback" ? browserAgain(choice, request, pin, io) : null;
   // A new code shown as a fallback under --json (and over MCP) is answered at once, whatever the wait: the person must
   // see it before anything waits on it. A code already shown is waited on for the seconds asked.
   const waitFor = retry !== null && started.fresh && io.json ? 0 : waitS;
-  // A person: the block and the wait on stderr. With no wait, the pending answer shows the same block on stdout.
-  if (!io.json && waitFor > 0) toPerson(io, [...codeLines(pd, retry), `${marks().going} Waiting up to ${waitFor} s for the owner to press Authorize...`]);
+  // Show a fresh code immediately. A resumed code may already have an answer.
+  // Its first regular poll must confirm it still needs the owner before we repeat it.
+  let shown = false;
+  const showCode = () => {
+    if (shown || io.json || waitFor <= 0 || io.signal?.aborted) return;
+    shown = true;
+    toPerson(io, [...codeLines(pd, retry), `${marks().going} Waiting up to ${waitFor} s for the owner to press Authorize...`]);
+  };
+  if (started.fresh) showCode();
+  const pinned = { ...choice, admit: pinAdmit(base, pin), workspace: pin, onPending: showCode };
   let r: Polled;
   if (end === null) r = await poll(base, env, started, waitFor, undefined, io.signal, pinned);
   else {
@@ -1333,10 +1795,11 @@ async function deviceOnce(base: string, env: Env, scope: SignInScope, label: str
     const human = approveTerminal(pd, next[0]!, retry);
     if (io.json) return { command: "login", data, human, next };
     // A person reads the block once, with until when the code works: on stdout, or on stderr above after a wait.
-    const text = waitFor > 0 ? notYet("code", again) : [...codeLines(pd, retry), `Then run: ${nextLine(again)}`].join("\n");
+    const line = humanWaitLine(human.wait_command, io);
+    const text = waitFor > 0 ? notYet("code", line) : [...codeLines(pd, retry), `Then run: ${line}`].join("\n");
     return { command: "login", data, text, next };
   }
-  return { command: "login", data: { state: "signed_in", already: false, workspace: r.creds.workspace, expires_utc: r.creds.expires_utc }, text: signedInText(r.creds.workspace.name) };
+  return { command: "login", data: { state: "signed_in", already: false, workspace: r.creds.workspace, expires_utc: r.creds.expires_utc }, text: signedInText(r.creds.workspace, io, again) };
 }
 
 /** A scope word as the CLI hands it on: lower-case letters, digits and . _ : - only, so no server sentence passes. */
@@ -1349,23 +1812,58 @@ export function scopesOf(v: unknown): string[] {
 }
 
 /** The workspace this machine is signed in to, when its saved sign-in still works here; null when it does not. */
-async function signedIn(base: string, signal?: AbortSignal): Promise<{ session: Session; workspace: { id: string | null; name: string | null }; scopes: string[] } | null> {
+async function signedIn(base: string, signal?: AbortSignal): Promise<{ session: Session; workspace: { id: string | null; name: string | null }; slug: string | null; scopes: string[] } | null> {
   const creds = await store.read();
   if (!creds || creds.api !== base) return null;
   try {
     const session = await current();
     const r = await authed<Record<string, unknown>>(session, { method: "GET", path: "/me", ...(signal ? { signal } : {}) });
     const ws = obj(r.body?.workspace);
-    return { session, workspace: { id: s(ws.id, 64), name: s(ws.name, 120) }, scopes: scopesOf(r.body?.scope) };
+    return { session, workspace: { id: checkedWorkspaceId(ws.id) ?? null, name: s(ws.name, 120) }, slug: slugOf(r.body), scopes: scopesOf(r.body?.scope) };
   } catch (e) {
-    if (e instanceof CliError && e.exit === "auth") return null;
+    // Only a confirmed sign-out warrants opening a new authorization. A
+    // workspace change during this read must reach the caller unchanged.
+    if (e instanceof CliError && e.exit === "auth" && e.code === "signed_out" && e.human?.action === "sign_in") return null;
     throw e;
   }
+}
+
+// Keep the validated owner address and detail state private to this one read.
+// Neither the MCP handler's structured result nor terminal JSON should carry them.
+type RunAccess = {
+  page?: string;
+  suppliedView?: string;
+  omittedEnd?: true;
+  cancelExcluded?: true;
+  detailed?: true;
+  pending?: true;
+  invalidRows?: true;
+  invalidSelection?: true;
+  incompleteKitIdentity?: true;
+  omittedResult?: true;
+  measurementReview?: MeasurementReview;
+  hideComparison?: true;
+  costConflict?: true;
+  returnConflict?: true;
+  orderTarget?: Target;
+  orderChoices?: Candidate[];
+  offerSuppressed?: true;
+  orderState?: "kit_paid" | "kit_delivered" | "result_confirmed" | "run_failed" | null;
+  noGainOrder?: boolean;
+};
+const runAccess = new WeakMap<RunData, RunAccess>();
+function markAccess(d: RunData, values: RunAccess): RunData {
+  runAccess.set(d, { ...runAccess.get(d), ...values });
+  return d;
 }
 
 /** One run as `rightnow run` hands it on: the members named here, as closed words and numbers. */
 export interface RunData {
   id: string;
+  /** Resolved model commit from this status. Never a default for another request. */
+  hf_revision?: string;
+  /** Valid repository from this run itself. No inference from a previous check or list. */
+  model?: string;
   order: { gpu_vendor: string | null; gpu_name: string | null; gpu_count: number | null; engine: string | null; engine_version: string | null };
   state: (typeof STATES)[number] | "unknown";
   kit_state: (typeof KIT_STATES)[number] | "unknown";
@@ -1404,10 +1902,115 @@ export interface RunData {
   live?: RunLive;
 }
 
+/** An optional read can be unavailable. A reply for a different run must stop the caller. */
+function optionalRunFailure(e: unknown): null {
+  if (isRunMismatch(e)) throw e;
+  return null;
+}
+
+/** Keep an ID the order response confirmed, even when its follow-up read cannot be trusted. */
+async function orderReadback(session: Session, recorded: Extract<Io["order"], object>, ask: ReturnType<typeof oneJobAsk>, io: Io, signal?: AbortSignal): Promise<RunData | null> {
+  const { id } = recorded;
+  const startTarget = ask.target;
+  try {
+    const run = await readRun(session, id, { signal });
+    // A status already received can outlive the wait for its detail. Keep only
+    // the checked state, never a stale action from an interrupted read.
+    recorded.state = run.state;
+    if (!ask.oneJob && !needsKitDetail(run)) return finalReading(run);
+    // Start's target and load are in /detail, not the status reply. Read once after finding the ID.
+    // If both replies give a target, neither may erase evidence of a different request.
+    const detail = await withDetail(session, run, signal, { requireTarget: startTarget !== null });
+    const first = run.one_job?.target;
+    if (startTarget && first && (first.value !== startTarget.value || first.at_load !== startTarget.at_load)) {
+      return markAccess({ ...detail, one_job: { ...(detail.one_job ?? run.one_job!), target: first } }, runAccess.get(detail) ?? {});
+    }
+    return detail;
+  } catch (e) {
+    if (!(e instanceof CliError)) return null;
+    const pause = e.data?.retry_after_s;
+    if (e.exit === "network" && typeof pause === "number" && Number.isSafeInteger(pause) && pause >= 0) {
+      const next = nextStep(["run"], { name: "id", value: id }, { "status-only": true, ...recorded.scope });
+      const advice = `Do not submit again. Wait ${pause} seconds, then check this run.\n`;
+      const delayed = new CliError(e.code, "RightNow recorded the order (" + id + "). Its status is unavailable.", e.exit,
+        advice + nextLine(next, true), { data: { order_id: id, retry_after_s: pause }, next: [next] });
+      throw Object.assign(delayed, { person: advice + shellLine(next, io) });
+    }
+    if (e.code !== "run_identity_mismatch") return null;
+    throw new CliError(e.code, "RightNow recorded the order (" + id + "). The status reply could not confirm the original run.", "failed",
+      `Do not submit again. Check run ${id} in the console before continuing.`, { data: { order_id: id } });
+  }
+}
+
+function suppliedRunView(b: Record<string, unknown>, id: string): string | undefined {
+  const view = suppliedOrderPage(b.run_url, id) ?? suppliedOrderPage(b.pay_url, id, b.run_url);
+  return view?.replace(/\?tab=kit#run-kit$/, "");
+}
+
+function runViewHash(view: string | undefined, id: string, checkedStart?: string): string | undefined {
+  if (!view) return undefined;
+  if (checkedStart) {
+    // The Start digest identifies the original console address, never the run ID.
+    const start = startUrlOf(view.slice(0, -id.length) + "new");
+    if (!start || startAddressHash(start) !== checkedStart) return undefined;
+  }
+  return createHash("sha256").update(view).digest("hex");
+}
+
+function revisionMismatch(id: string) {
+  return new CliError("run_identity_mismatch", "The model and revision could not be confirmed for this run.", "failed",
+    "Check the original run and model revision in the console before continuing.", { data: { id } });
+}
+
 /** GET /optimizations/{id}, read member by member. `signal` cancels the read (a wait that gave up on it). */
 export async function readRun(session: Session, id: string, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<RunData> {
   const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${id}`, ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(o.signal ? { signal: o.signal } : {}) });
-  return runFrom(id, r.body ?? {});
+  const b = r.body ?? {};
+  // Check before opening the page, producing an owner event, or using this poll.
+  // Only a validated, explicitly supplied address can establish a console scope.
+  const suppliedView = suppliedRunView(b, id);
+  const expected = expectedRunRevision(id);
+  if ((expected && b.hf_revision !== expected) || (b.hf_revision != null && !resolvedRevision(b.hf_revision))) throw revisionMismatch(id);
+  if (b.model != null && !matchesRunModel(id, b.model)) throw revisionMismatch(id);
+  checkRunPage(id, runViewHash(suppliedView, id));
+  const data = runFrom(id, b);
+  return suppliedView ? markAccess(data, { suppliedView }) : data;
+}
+
+function runSettings(d: RunData, previous?: string, requireDetail = false): string | undefined {
+  const access = runAccess.get(d);
+  return compareRunSettings(d, previous, requireDetail, access?.orderTarget, access?.orderChoices);
+}
+
+// A payment or download step may be vetoed by the current GPU's sale row.
+// Check it before the first terminal line, progress event or tool result.
+// Ordinary polls, log filtering and withdrawal checks need no extra read.
+const needsKitDetail = (d: RunData) => d.step?.code === "buy_kit" || d.step?.code === "pull_kit" || d.step?.code === "verify_kit";
+async function readForAction(session: Session, id: string, o: { timeoutMs?: number; signal?: AbortSignal; settings?: string; detail?: boolean; opening?: boolean } = {}): Promise<RunData> {
+  const d = await readRun(session, id, o);
+  // The same commit may occur in two repositories. An ordinary read of a
+  // requested commit needs the repository too. Restricted status has no actions.
+  if (expectedRunRevision(id) && !d.model) throw revisionMismatch(id);
+  const previous = o.settings ?? observedSettings(id);
+  const current = runSettings(d, previous);
+  // Check the summary before any owner step. An interrupted detail can
+  // still preserve settings that were already visible on the summary.
+  rememberSettings(id, current);
+  const requireDetail = hasRunDetail(previous) && !!(o.detail || o.opening || unpaid(d) || atResult(d) ||
+    noKitEnd(d) || needsKitDetail(d) || d.result || d.kit_state === "payment_pending");
+  // A ready summary without a named kit can only be settled after checking
+  // detail. Share the original read budget even when the wait is one second.
+  const unnamed = coarseReady(d);
+  if (!o.detail && !requireDetail && !needsKitDetail(d) && !unnamed) return d;
+  const read = await withDetail(session, d, o.signal, { timeoutMs: o.timeoutMs, requireTarget: requireDetail,
+    ...(unnamed && { retry: false as const }) });
+  // A single legacy response can contain a disputed measurement beside an
+  // independently owned kit. Preserve that distinction on the original read.
+  const access = runAccess.get(read);
+  if (requireDetail || !access?.measurementReview) {
+    rememberSettings(id, runSettings(read, current, requireDetail));
+  }
+  return read;
 }
 
 /** A run read as the API answers it (GET /optimizations/{id}, and the withdraw's answer): only the members named here. */
@@ -1415,26 +2018,65 @@ function runFrom(id: string, b: Record<string, unknown>): RunData {
   const order = obj(b.order);
   const trace = b.trace === null || b.trace === undefined ? null : obj(b.trace);
   const step = readStep(b.step);
+  const page = suppliedOrderPage(b.pay_url, id, b.run_url);
+  const revision = resolvedRevision(b.hf_revision);
   const d: RunData = {
     id,
-    order: { gpu_vendor: s(order.gpu_vendor, 8), gpu_name: s(order.gpu_name, 64), gpu_count: n(order.gpu_count), engine: s(order.engine, 16), engine_version: s(order.engine_version, 40) },
+    ...(revision && { hf_revision: revision }),
+    ...(typeof b.model === "string" && b.model.length <= 193 && isModelId(b.model) ? { model: b.model } : {}),
+    order: { gpu_vendor: s(order.gpu_vendor, 8), gpu_name: s(order.gpu_name, 64), gpu_count: n(order.gpu_count), engine: runtimeField(order.engine, 24), engine_version: runtimeField(order.engine_version, 40) },
     state: stateNow(word(b.state, STATES), step),
-    kit_state: kitNow(word(b.kit_state, KIT_STATES), step),
+    kit_state: word(b.kit_state, KIT_STATES),
     waiting_on: waitingOn(b.waiting_on),
     held_at: utcTime(b.held_at),
-    trace: trace ? { accepted: trace.accepted === true, rows: n(trace.rows) } : null,
+    trace: trace ? { accepted: trace.accepted === true,
+      rows: typeof trace.rows === "number" && Number.isSafeInteger(trace.rows) && trace.rows >= 0 ? trace.rows : null } : null,
     result: runResult(b.result),
-    // The run's newest kit is the one its step names: a pull_kit step reads it ready too.
-    kit: typeof obj(b.kit).kit_id === "string" && ID.test(obj(b.kit).kit_id as string) ? { kit_id: obj(b.kit).kit_id as string, state: kitNow(word(obj(b.kit).state, KIT_STATES), step) } : null,
+    kit: typeof obj(b.kit).kit_id === "string" && ID.test(obj(b.kit).kit_id as string) ? { kit_id: obj(b.kit).kit_id as string, state: word(obj(b.kit).state, KIT_STATES) } : null,
     step,
-    run_url: orderPage(b.run_url, id),
+    run_url: orderPage(b.run_url ?? page?.replace(/\?tab=kit#run-kit$/, ""), id),
     withdrawn_reason: maybe(b.withdrawn_reason, WITHDRAWN_REASONS),
     declined_reason: maybe(b.declined_reason, DECLINED_REASONS),
     terms_version: typeof b.terms_version === "string" && TERMS_VERSION.test(b.terms_version) ? b.terms_version : null,
     ...endFacts(b),
     ...withOneJob(b),
   };
-  return { ...d, under_review: underReview(d) };
+  // A missing observation can be reviewed with the owner. An explicitly unreadable one cannot confirm a choice.
+  const name = order.gpu_name;
+  if (name != null && (typeof name !== "string" || !d.order.gpu_name?.trim() || d.order.gpu_name !== name.slice(0, 64))) {
+    d.order.gpu_name = null;
+  } else if (typeof name === "string" && d.order.gpu_name && /[a-z0-9]{2}/i.test(name.slice(63, 65))) {
+    // The display limit cut a word. Never turn its prefix into a complete GPU type.
+    d.order.gpu_name = d.order.gpu_name.replace(/[a-z0-9]+$/i, "?");
+  }
+  for (const field of ["engine", "engine_version"] as const) {
+    if (!d.order[field]?.trim()) d.order[field] = null;
+  }
+  const invalidSelection = (b.model != null && !d.model) || (b.order != null && b.order !== order) ||
+    (order.engine != null && order.engine !== d.order.engine) ||
+    (order.engine_version != null && order.engine_version !== d.order.engine_version) ||
+    (name != null && !d.order.gpu_name) || (order.gpu_count != null && !gpuCount(order.gpu_count));
+  if (invalidSelection && (unpaid(d) || needsKitDetail(d))) markAccess(d, { invalidSelection: true });
+  if (!Object.hasOwn(b, "result")) markAccess(d, { omittedResult: true });
+  if (page) markAccess(d, { page });
+  if (d.state === "no_gain" && b.order_state !== undefined) {
+    markAccess(d, { noGainOrder: b.order_state === "no_gain" && b.id === id });
+  }
+  if (d.state === "failed") markAccess(d, {
+    ...(!Object.hasOwn(b, "end") && { omittedEnd: true }),
+    ...(b.run_cancelled === false && { cancelExcluded: true }),
+  });
+  // Old snapshots can omit the run ID. A paired order view identifies the
+  // run on both reads, and a malformed registered kit is not an absent one.
+  if (needsKitDetail(d) && ((b.order_state !== undefined && b.id !== id) || (obj(b.kit).kit_id != null && !d.kit))) {
+    markAccess(d, { incompleteKitIdentity: true });
+  }
+  if (b.order_state !== undefined && (d.kit_not_taken || needsKitDetail(d))) {
+    const state = b.order_state;
+    markAccess(d, { orderState: state === "kit_paid" || state === "kit_delivered" || state === "result_confirmed" || state === "run_failed" ? state : null });
+  }
+  checkUnsoldReturn(d, b.cost);
+  return currentKit(Object.assign(d, { under_review: underReview(d) }), b.kits);
 }
 
 function withOneJob(b: Record<string, unknown>): { one_job?: RunOneJob } {
@@ -1446,60 +2088,490 @@ function withOneJob(b: Record<string, unknown>): { one_job?: RunOneJob } {
  * The run's detail (GET /optimizations/{id}/detail): its one-job members (target, best fit, fit table, cost, kits per GPU
  * type) and the run as its page shows it (`live`, optimization-run-live.v1: run-live.ts readRunLive) when RightNow sends
  * them. A run the live view says was cancelled before it started, or stopped, reads so (run_cancelled, buyer_stopped),
- * so it ends as that end, never as failed. Read beside the run read only where a person or an agent reads the whole run,
- * never on every poll. A detail that does not answer leaves the run read as it is.
+ * so it ends as that end, never as failed. A failed detail can be omitted from a status summary.
+ * Before a sale, delivery or explicit GPU selection it has to answer. A 404 is lost access.
  */
-export async function withDetail(session: Session, d: RunData): Promise<RunData> {
+export async function withDetail(session: Session, d: RunData, signal?: AbortSignal, options: { timeoutMs?: number; selectedGpu?: boolean; requireTarget?: boolean; retry?: false } = {}): Promise<RunData> {
+  if (runAccess.get(d)?.detailed) return d;
   try {
-    const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${d.id}/detail`, timeoutMs: 15_000 });
-    return detailOf(d, r.body ?? {});
-  } catch {
-    return d;
+    const timeoutMs = Math.min(15_000, options.timeoutMs ?? 15_000);
+    const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${d.id}/detail`, timeoutMs, signal, ...(options.retry === false ? { retry: false } : {}) });
+    const read = detailOf(d, r.body ?? {}, options.requireTarget);
+    if (!options.selectedGpu && needsKitDetail(read) && !consistentKitAdvice(d, read)) {
+      // An earlier purchase can coexist with a locked replacement. Retain
+      // both facts without offering the new purchase or an unqualified pull.
+      if (read.step?.code === "buy_kit" && read.kit_state === "ready" && read.kit?.state === "locked") {
+        read.step = null;
+        return markAccess(read, { pending: true });
+      }
+      return pendingKit(read);
+    }
+    return read;
+  } catch (e) {
+    // Let the original wait own the retry budget, including Retry-After.
+    if (isRunMismatch(e) || needsKitDetail(d) || coarseReady(d) || unpaid(d) || options.selectedGpu || options.requireTarget) throw e;
+    return finalReading(d);
   }
 }
 
-/** A run read with what its detail adds: its one-job members and its live view, each only when it reads. */
-export function detailOf(d: RunData, body: Record<string, unknown>): RunData {
-  const one = body.one_job;
-  const j = typeof one === "object" && one !== null && !Array.isArray(one) ? readRunOneJob(one as Record<string, unknown>) : null;
-  const live = readRunLive(body.live);
-  const end = liveEnd(live);
-  return {
-    ...d,
-    ...(j !== null ? { one_job: j } : {}),
-    ...(live !== null ? { live } : {}),
-    ...(end === "cancelled" ? { run_cancelled: true as const } : end === "stopped" ? { buyer_stopped: true as const } : {}),
-  };
+/** The order is authoritative. Never present the end of an earlier attempt
+ * as part of a new one, or override an explicit cancellation or stop. */
+export function matchesLiveState(d: RunData, live: RunLive): boolean {
+  const kind = endedKind(d);
+  if (d.state === "no_gain") return live.phase === "ended" && live.result === "no_gain";
+  if (kind === "cancelled" || kind === "stopped") return live.phase === "ended" && liveEnd(live) === kind;
+  if (kind !== null) return false;
+  if (d.kit_not_taken) {
+    // Some owner reads carry a full return only in the matching live view.
+    // Never promote an older partial return, a different end or an absent amount.
+    const money = live.money;
+    return d.state === "failed" && d.step?.code === "no_kit" && runAccess.get(d)?.orderState === "run_failed" &&
+      live.phase === "ended" && live.result === "ended_ours" && money !== null &&
+      money.return_reason === "our_fault" && money.charged_cents === 0 && money.returned_cents === money.held_cents;
+  }
+  if (d.state === "failed") {
+    if (live.phase !== "ended" || (live.result === "cancelled" && runAccess.get(d)?.cancelExcluded)) return false;
+    // On older summaries that omit the order end, the live order can establish
+    // a Stop even when the attempt itself failed. An explicit end stays authoritative.
+    if (d.result?.end === "failed_ours") return live.result === "ended_ours" ||
+      (live.result === "stopped" && runAccess.get(d)?.omittedEnd === true);
+    return live.result !== "gain_confirmed" && live.result !== "no_gain";
+  }
+  if (atResult(d)) return live.phase === "ended" && live.result === "gain_confirmed";
+  return live.phase !== "ended";
 }
 
-/** A GPU type or name as letters and digits alone: "NVIDIA B200" and "b200" read b200, "RTX PRO 6000" and "rtx-pro-6000" the same. */
-const gpuKey = (s: string): string => s.toLowerCase().replace(/^(?:nvidia|amd)\s+/, "").replace(/[^a-z0-9]/g, "");
+/** Detail stores the original pair first, ahead of any alternatives. Never
+ * filter a bad first row out and promote the next one. Only retain identity. */
+function orderChoices(value: unknown): Candidate[] | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > MAX_ORDER_CHOICES) return;
+  const result: Candidate[] = [];
+  for (const row of value) {
+    const { gpu_kind, gpu_count } = obj(row);
+    const kind = kindOf(gpu_kind);
+    if (!kind || !gpuCount(gpu_count) || result.some(c => c.gpu_kind === kind)) return;
+    result.push({ gpu_kind: kind, gpu_count });
+  }
+  return result;
+}
+
+/** A failed, unsold run can have a full return, never an old partial settlement.
+ * Never infer a missing charge or repeat the same return from two snapshots. */
+function checkUnsoldReturn(d: RunData, rawCost: unknown, summary?: RunData, view?: RunLive | null): void {
+  if (!d.kit_not_taken || d.state !== "failed") return;
+  const cost = d.one_job?.cost, first = summary?.one_job?.cost, money = view?.money;
+  const held = first?.held_cents ?? cost?.held_cents ?? money?.held_cents;
+  const raw = obj(rawCost);
+  const conflict = runAccess.get(d)?.returnConflict ||
+    (cost?.held_cents != null && cost.held_cents !== held) ||
+    (money && (money.held_cents !== held || (money.returned_cents !== null && !d.live))) ||
+    ((raw.charged_cents != null || raw.returned_cents != null) &&
+      (raw.charged_cents !== 0 || cost?.held_cents == null || cost.returned_cents !== cost.held_cents));
+  if (conflict) {
+    markAccess(d, { returnConflict: true });
+    if (cost && d.one_job) d.one_job = { ...d.one_job, cost: { ...cost, charged_cents: null, returned_cents: null } };
+  }
+  if (conflict) delete d.live;
+}
+
+/** A run read with what its detail adds: its one-job members and its live view, each only when it reads. */
+export function detailOf(d: RunData, body: Record<string, unknown>, requireTarget = false): RunData {
+  // Detail need not repeat the commit. It may never substitute another for the status.
+  if (body.hf_revision != null && (!resolvedRevision(body.hf_revision) ||
+      (d.hf_revision && body.hf_revision !== d.hf_revision))) throw revisionMismatch(d.id);
+  if (body.model != null && !matchesRunModel(d.id, body.model)) throw revisionMismatch(d.id);
+  if (d.hf_revision && d.model && body.model != null &&
+      (typeof body.model !== "string" || d.model.toLowerCase() !== body.model.toLowerCase())) throw revisionMismatch(d.id);
+  const one = body.one_job;
+  const rawChoices = obj(one).candidates;
+  const choices = orderChoices(rawChoices);
+  const invalid = rawChoices !== undefined && (!choices || (d.order?.gpu_count != null && choices[0]!.gpu_count !== d.order.gpu_count));
+  const j = typeof one === "object" && one !== null && !Array.isArray(one) ? readRunOneJob(one as Record<string, unknown>) : null;
+  const view = readRunLive(body.live, d.id);
+  // Keep both sides of a disagreement for the independent kit access check.
+  const live = view && ((atResult(d) && endedKind(d) === null) || matchesLiveState(d, view)) ? view : null;
+  const end = d.state === "failed" ? liveEnd(live) : null;
+  const read = currentKit(markAccess({
+    ...d,
+    // A requested target must come from detail even when the first summary included it.
+    ...(j !== null ? { one_job: j } : requireTarget ? { one_job: undefined } : {}),
+    ...(live !== null ? { live } : {}),
+    ...(end === "cancelled" ? { run_cancelled: true as const } : end === "stopped" ? { buyer_stopped: true as const } : {}),
+  }, { ...runAccess.get(d), detailed: true, ...(choices && { orderChoices: choices }),
+    ...(invalid && { invalidSelection: true }) }), one === undefined ? undefined : obj(one).kits ?? null, body);
+  checkUnsoldReturn(read, obj(one).cost, d, view);
+  compareAmounts(read);
+  return compareMeasurement(d, read, body);
+}
+
+// These are two readings of one order. A charge so far is not a final
+// charge. Compare the holds when present and like-for-like final amounts.
+// Keep the actual readings separate even if they differ by only one cent.
+function compareAmounts(d: RunData): void {
+  const live = d.live?.money, cost = d.one_job?.cost;
+  if (!live || !cost || awaitingSettlement(d) || d.kit_not_taken) return;
+  const held = cost.held_cents != null && live.held_cents !== cost.held_cents;
+  const final = live.returned_cents != null && cost.returned_cents != null &&
+    (live.returned_cents !== cost.returned_cents ||
+      (cost.charged_cents != null && live.charged_cents !== cost.charged_cents));
+  if (!held && !final) return;
+  markAccess(d, { costConflict: true });
+  if (!unpaid(d)) return;
+  // Do not revoke a separately purchased kit or turn a refused offer into
+  // an instruction to download a different kit from the same order.
+  d.step = null;
+  if (d.waiting_on === "payment") d.waiting_on = "none";
+  if (d.live?.kit === "for_sale") d.live = { ...d.live, kit: null };
+  markAccess(d, { offerSuppressed: true });
+}
+
+const REVIEW_WORDS = {
+  target: "The target and measured result do not agree.",
+  load: "The reported loads do not match.",
+  incomplete: "The comparison is incomplete.",
+  outputs: "The output check does not confirm a match on the tested requests.",
+  timing: "The reported times do not confirm a speedup.",
+  times: "The run and live times do not agree.",
+  gain: "The reported gains disagree.",
+  candidate: "The run's hardware and measured load could not be confirmed.",
+  sample: "The candidate times and live reading do not agree.",
+  kit: "The kit does not match the measured result.",
+  end: "The run status and result differ.",
+} as const;
+type MeasurementReason = keyof typeof REVIEW_WORDS;
+const baseline = (b?: LiveBest | null) => b ? { stock_ms_per_token: b.stock_ms_per_token, at_load: b.at_load } : null;
+type MeasurementReview = { reason: MeasurementReason; run: ReturnType<typeof baseline>; live: ReturnType<typeof baseline> };
+
+// A kit's deployment quantity is independent of the device count used for
+// measurement. Use only the measured candidate and the original order here.
+function candidateIssue(d: RunData, raw: Record<string, unknown>, best: LiveBest, sale: boolean): MeasurementReason | null {
+  const choices = runAccess.get(d)?.orderChoices;
+  const choice = choices?.[0];
+  const candidate = obj(Array.isArray(raw.candidates) && raw.candidates[0]);
+  if (!choice || !Array.isArray(raw.candidates) || raw.candidates.slice(1).some(c => obj(c).stage === "confirmed") ||
+      choice.gpu_count !== d.order.gpu_count ||
+      !d.order.gpu_name || !matchesParts(choice.gpu_kind.split(/[_-]+/), deviceLabel(d.order.gpu_name).split(/[_-]+/)) ||
+      candidate.stage !== "confirmed" || candidate.grade !== best.outputs ||
+      obj(candidate.stock).at_load !== best.at_load || obj(candidate.best).at_load !== best.at_load) return "candidate";
+  // Only the order's own p50 row repeats this measurement. The fit table
+  // can describe other loads and a different rounding convention.
+  if (obj(obj(candidate.stock).ms_per_token).p50 !== best.stock_ms_per_token ||
+      obj(obj(candidate.best).ms_per_token).p50 !== best.best_ms_per_token) return "sample";
+  const kit = obj(Array.isArray(raw.kits) && raw.kits[0]);
+  if (!sale && (kit.state === "not_offered" || (kit.grade == null && kit.confirmed_gain_pct == null))) return null;
+  if (!Array.isArray(raw.kits) || raw.kits.length !== 1 || kit.gpu_kind !== choice.gpu_kind ||
+      kit.grade !== best.outputs || kit.confirmed_gain_pct !== best.gain_pct) return "kit";
+  return null;
+}
+
+function readingIssue(best: LiveBest, load?: number): MeasurementReason | null {
+  if (!best.confirmed || best.gain_pct == null || best.gain_pct <= 0) return "incomplete";
+  if (load !== undefined && best.at_load !== load) return "load";
+  const ms = best.best_ms_per_token;
+  return ms == null || ms <= 0 || ms > best.stock_ms_per_token ? "timing" : null;
+}
+
+// An older summary can omit the entire result. Its page is read-only.
+// Flag contradictory detail even when the first reading is absent.
+function legacyOfferIssue(d: RunData, raw: Record<string, unknown>, one: Record<string, unknown>, load?: number): MeasurementReason | null {
+  const kit = obj(Array.isArray(one.kits) && one.kits[0]);
+  if (!Object.hasOwn(raw, "best") && !Object.hasOwn(one, "candidates") &&
+      kit.grade == null && kit.confirmed_gain_pct == null &&
+      !d.one_job?.fit_table.some(row => row.stock_ms !== null || row.ours_ms !== null) &&
+      !d.live?.tries.some(t => t.gain_pct != null)) return null;
+  const best = d.live?.best;
+  if (!best) return "incomplete";
+  if (best.outputs !== "identical") return "outputs";
+  return readingIssue(best, load) ?? candidateIssue(d, one, best, true);
+}
+
+/** Each snapshot describes the same confirmed comparison. Never derive a
+ * percentage from rounded times, or pair event rows to fill a missing best. */
+function comparisonIssue(d: RunData, one: unknown, sale: boolean, load?: number): MeasurementReason | null {
+  const r = d.result, a = r?.best, b = d.live?.best;
+  if (!r || !a || !b || (sale && r.end !== "gain_confirmed")) return "incomplete";
+  const issue = readingIssue(a, load) ?? readingIssue(b, a.at_load);
+  if (issue) return issue;
+  const exact = r.grade === "exact" && r.identical_on_tested === true && a.outputs === "identical";
+  const tiny = !sale && r.grade === "tiny" && r.identical_on_tested !== true && a.outputs === "near_identical";
+  if (a.outputs !== b.outputs || (!exact && !tiny)) return "outputs";
+  if (a.gain_pct !== b.gain_pct) return "gain";
+  if (a.stock_ms_per_token !== b.stock_ms_per_token || a.best_ms_per_token !== b.best_ms_per_token) return "times";
+  return sale || one != null ? candidateIssue(d, obj(one), b, sale) : null;
+}
+
+/** The target verdict belongs to the live reading. The summary and live
+ * comparison repeat the same observation, including both times and load. */
+function compareMeasurement(summary: RunData, read: RunData, detail: Record<string, unknown>): RunData {
+  const live = read.live;
+  if (!atResult(read) || endedKind(read) !== null || kitOnHold(read) || conflictingKitEnd(read)) return read;
+  const first = summary.one_job?.target, job = read.one_job?.target;
+  const raw = obj(detail.live), fromJob = obj(detail.one_job);
+  const target = live?.target;
+  const asked = first ?? job;
+  const different = !!(first && job && (first.value !== job.value || first.at_load !== job.at_load)) ||
+    !!(target && asked && (target.value_tenths_ms / 10 !== asked.value || target.at_load !== asked.at_load));
+  // Legacy summaries may omit either target. A supplied target must be readable.
+  const invalid = (fromJob.target != null && !job) || !!(live && raw.target != null && !target) ||
+    !!(live && ((target && fromJob.target === null) || (job && raw.target === null)));
+  const verdict = raw.target_verdict;
+  const judged = !!live && (verdict === "met" || verdict === "missed");
+  const best = live?.best, ms = best?.best_ms_per_token;
+  // The live reader compares hundredths of a millisecond. The target uses tenths.
+  const measured = ms == null ? null : Math.round(ms * 100);
+  const inconsistent = judged && (!target || !best?.confirmed || !best.outputs ||
+    measured == null || measured <= 0 || best.at_load !== target.at_load ||
+    (verdict === "met" ? measured > target.value_tenths_ms * 10 : measured <= target.value_tenths_ms * 10));
+  const sale = !hideKitSteps(read) && (summary.step?.code === "buy_kit" || raw.kit === "for_sale");
+  // Old replies can omit result entirely. They cannot establish a current
+  // payer or a measured comparison. Keep only the ordinary run page.
+  const legacy = runAccess.get(summary)?.omittedResult === true;
+  const pending = awaitingSettlement(read) && !read.result?.best && !live?.best;
+  const check = sale || !!read.result?.best || !!live?.best || read.result?.identical_on_tested === true ||
+    live?.result === "gain_confirmed";
+  const load = asked?.at_load ?? target?.at_load;
+  const reason = !pending && resultContradictsKit(read) && (read.result || sale) ? "end" :
+    different || invalid || inconsistent ? "target" :
+    legacy && sale ? legacyOfferIssue(read, raw, fromJob, load) :
+    legacy || pending || !check ? null : comparisonIssue(read, detail.one_job, sale, load);
+  if (!reason && !legacy && !pending) return read;
+
+  // Keep independently checked ownership. An offer is never permission to charge.
+  const offer = (!!reason && summary.step?.code === "buy_kit") || (legacy && read.step?.code === "buy_kit");
+  if (offer) {
+    read.step = null;
+    if (read.waiting_on === "payment") read.waiting_on = "none";
+    if (reason === "end" && read.kit_state !== "ready") pendingKit(read);
+  }
+  if (read.one_job) read.one_job = { ...read.one_job, best_fit: null, fit_table: [],
+    target: different || invalid ? null : read.one_job.target,
+    kits: read.one_job.kits.map(k => ({ ...k, gain_pct: null })) };
+  if (live) read.live = { ...live, target: different || invalid ? null : live.target,
+    target_verdict: null, best: null, tries: live.tries.map(t => ({ ...t, gain_pct: null })),
+    kit: (reason || offer) && live.kit === "for_sale" ? null : live.kit };
+  // The order target is independent of the live measurement. Keep the original
+  // validated target for local continuity checks even when neither is displayed.
+  return markAccess(read, { hideComparison: true,
+    ...(reason && { measurementReview: { reason, run: baseline(read.result?.best), live: baseline(live?.best) } }),
+    ...(job && { orderTarget: job }), ...(offer && { offerSuppressed: true }) });
+}
+
+// A short wait, interruption or optional detail failure can end with the
+// summary alone. Never give it more authority than a completed two-part read.
+function finalReading(d: RunData): RunData {
+  const access = runAccess.get(d);
+  if (access?.detailed || access?.hideComparison || !atResult(d) || (!d.result?.best && !d.result?.identical_on_tested)) return d;
+  return compareMeasurement(d, markAccess({ ...d }, { ...access }), {});
+}
+
+export const hideComparison = (d: RunData) => runAccess.get(d)?.hideComparison === true || conflictingKitEnd(d);
+const offerSuppressed = (d: RunData) => runAccess.get(d)?.offerSuppressed === true;
+const disputedOffer = (d: RunData) => offerSuppressed(d) && (runAccess.get(d)?.costConflict === true || hideComparison(d));
+
 
 /**
  * --gpu on kit pull: a GPU type this run made a kit for (its detail's kits, else its own GPU), or a refusal. The type is
  * matched whole, never as a part of another: h20 is not h200, and b20 is not b200.
  */
-async function kitFor(session: Session, id: string, gpu: string): Promise<void> {
-  const run = await withDetail(session, await readRun(session, id));
-  const kinds = run.one_job?.kits.map((k) => k.gpu_kind) ?? [];
+async function kitFor(session: Session, id: string, gpu: string, noSend: boolean): Promise<void> {
+  const run = await withDetail(session, await readRun(session, id), undefined, { selectedGpu: true });
+  const rows = run.one_job?.kits ?? [];
+  const kinds = rows.filter((k) => k.state !== "not_offered").map((k) => k.gpu_kind);
   const own = run.order.gpu_name;
-  if (kinds.length ? kinds.includes(gpu) : own !== null && gpuKey(own) !== "" && gpuKey(own) === gpuKey(gpu)) return;
-  const have = kinds.length ? kinds.join(", ") : run.order.gpu_name ?? "its own GPU";
-  throw new CliError("kit_not_offered", `This run has no kit for ${gpu}. Its kit is for ${have}.`, "refused", `Pull the kit it has: rightnow kit pull ${id}`);
+  const access = runAccess.get(run);
+  const original = access?.orderChoices?.[0];
+  if (!noKitEnd(run) && !access?.invalidRows && !access?.invalidSelection && !access?.pending &&
+      (rows.length ? kinds.includes(gpu) : original ? original.gpu_kind === gpu : own !== null && gpuNamed(gpuWords(own), gpu))) return;
+  // A different GPU or a newer kit needs its own selection. Do not suggest an unqualified pull.
+  const keep = noSend ? " Keep --no-send on any later approved download." : "";
+  throw new CliError("kit_not_offered", `This run has no kit for ${gpu}.`, "refused",
+    `Nothing was downloaded.${keep} Check kit availability for this run with ${nextLine(nextStep(["run"], { name: "id", value: id }), true)}`);
 }
 
-/**
- * The step that takes the kit, when it is ready or its payment clears. On a machine that serves kits (`here`: Linux
- * with a GPU) the pull delivers a paid kit once its payment clears: it is the pull into ~/rightnow/RUN, and it answers
- * payment_not_cleared until then. Anywhere else a clearing payment has no step of its own: the machine cannot serve the
- * kit, so the step is the until-done wait, which keeps waiting while the payment clears, ends exit 0 once the kit is
- * ready and names the deploy then, or ends exit 6 at its time limit.
- */
+// Measurement can finish before settlement. The feed cannot establish the
+// final amounts or tell a buyer why a kit has not been offered.
+export function awaitingSettlement(d: RunData | RunRow): boolean {
+  return atResult(d) && endedKind(d) === null && (d.step?.code === "settling" ||
+    ("kit" in d && d.kit_not_taken === true && runAccess.get(d)?.orderState === "result_confirmed"));
+}
+
+/** These runs cannot offer a kit, even if an earlier state still says ready or clearing. */
+function noKitEnd(d: RunRow | RunData): boolean {
+  return d.kit_not_taken === true || d.state === "no_gain" || d.state === "failed" || endedKind(d) !== null || d.step?.code === "no_kit";
+}
+
+/** A paused run is distinct from the review of a result. Neither offers a kit action. */
+export function kitOnHold(d: RunRow | RunData): boolean {
+  return d.waiting_on === "review" || d.step?.code === "held" || d.step?.code === "in_review" || d.held_at != null;
+}
+
+/** Before a run starts, a pending review has no paused work or measured result. */
+function waitingReview(d: RunRow | RunData): boolean {
+  return d.state === "waiting" && d.held_at == null && d.step?.code !== "held" &&
+    (d.waiting_on === "review" || d.step?.code === "in_review");
+}
+
+function hideKitSteps(d: RunRow | RunData): boolean {
+  return noKitEnd(d) || kitOnHold(d) || awaitingSettlement(d);
+}
+
+function atResult(d: RunRow | RunData): boolean {
+  return d.state === "confirmed" || d.state === "verified";
+}
+
+/** A measured result without a sale has its own end. A bare no_kit step
+ * beside a confirmed result cannot tell us which reading is current. */
+function conflictingKitEnd(d: RunRow | RunData): boolean {
+  return atResult(d) && d.step?.code === "no_kit" && !d.kit_not_taken && endedKind(d) === null;
+}
+
+function pendingKit<T extends RunData>(d: T): T {
+  d.step = null;
+  d.kit_state = "unknown";
+  if (d.kit) d.kit = { ...d.kit, state: "unknown" };
+  markAccess(d, { pending: true });
+  return d;
+}
+
+// Check advice after both reads. Keep the explicit download's access checks
+// independent of a stale suggestion, including for a kit already purchased.
+function resultContradictsKit(d: RunData): boolean {
+  // The latest attempt can report an ending even without a live view. Neither
+  // reading can authorize a kit action over the other's contradictory result.
+  if (d.result?.end != null && d.result.end !== "gain_confirmed") return true;
+  return !!d.live && (d.live.phase !== "ended" || d.live.result !== "gain_confirmed");
+}
+
+function consistentKitAdvice(summary: RunData, detail: RunData): boolean {
+  if (runAccess.get(summary)?.incompleteKitIdentity || resultContradictsKit(detail)) return false;
+  const earlier = summary.one_job?.kits[0], later = detail.one_job?.kits[0];
+  if (earlier?.kit_id && later?.kit_id && earlier.kit_id !== later.kit_id) return false;
+  const first = runAccess.get(detail)?.orderChoices?.[0];
+  if (first) return [earlier, later].every(row => !row || row.gpu_kind === first.gpu_kind);
+  const words = deviceLabel(summary.order.gpu_name ?? "").split(/[_-]+/).filter(Boolean);
+  return [earlier, later].every(row => !row || matchesParts(row.gpu_kind.toLowerCase().split(/[_-]+/).filter(Boolean), words));
+}
+
+// The two reads can straddle a payment, lock or return. A detail can rule
+// out the earlier action, never supply a new one. Old readers omitted live.
+function agreesWithKit(d: RunData, raw: unknown, action: "buy_kit" | "pull_kit" | "verify_kit", detail?: Record<string, unknown>): boolean {
+  const state = runAccess.get(d)?.orderState;
+  const required = action === "buy_kit" ? "result_confirmed" : action === "pull_kit" ? "kit_paid" : "kit_delivered";
+  if (state !== undefined && state !== required) return false;
+  if (detail?.state !== undefined && detail.state !== required) return false;
+  const current = readStep(detail?.step);
+  const step = current?.code;
+  if (detail?.step !== undefined && (step !== action || current?.who !== STEP_WHO_OF[action])) return false;
+  if (detail && state !== undefined && (detail.id !== d.id || step !== action || detail.state !== state)) return false;
+  // The CLI step view checks actual locks but may omit kit facts. A paid
+  // run can therefore have an explicit null and a fallback locked GPU row.
+  // Only a matching pair of paid reads can disambiguate that row.
+  const paid = action === "pull_kit" && step === action && detail?.id === d.id &&
+    state === "kit_paid" && detail.state === state;
+  if (detail?.live !== undefined) {
+    const missingFacts = paid && d.live != null && obj(detail.live).kit === null;
+    if (!missingFacts && d.live?.kit !== (action === "buy_kit" ? "for_sale" : "ready")) return false;
+  }
+  // Check raw length too: readRunOneJob drops unreadable rows on display.
+  if (raw === undefined) return true;
+  const rows = d.one_job?.kits ?? [];
+  if (!Array.isArray(raw) || raw.length !== 1 || rows.length !== 1) return false;
+  const row = rows[0]!;
+  const first = runAccess.get(d)?.orderChoices?.[0];
+  if (first ? first.gpu_kind !== row.gpu_kind : d.order.gpu_name && !gpuNamed(gpuWords(d.order.gpu_name), row.gpu_kind)) return false;
+  if (row.kit_id && d.kit && row.kit_id !== d.kit.kit_id) return false;
+  if (obj(raw[0]).kit_id != null && !row.kit_id) return false;
+  if (action !== "buy_kit" && !row.kit_id) return false;
+  if (paid && row.state === "locked") return true;
+  return row.state === (action === "buy_kit" ? "locked" : "ready");
+}
+
+/** Normalize one response before deriving terminal, progress, JSON and MCP output. */
+function currentKit<T extends RunRow | RunData>(d: T, rawKits?: unknown, detail?: Record<string, unknown>): T {
+  const blocked = hideKitSteps(d);
+  const code = d.step?.code;
+  const setup = code === "pay_run" || code === "start_run" || code === "add_funds";
+  const requiresPage = code === "pay_run" || code === "start_run" || code === "buy_kit";
+  const hasPage = "kit" in d && runAccess.get(d)?.page;
+  const needsActor = code && code !== "unknown" && (OWNER_PRESSES.includes(code) || code === "pull_kit" || code === "verify_kit");
+  const wrongActor = needsActor && d.step?.who !== STEP_WHO_OF[code];
+  // An order page is also a read link. With both amounts explicitly
+  // withheld, it cannot support Buy. Older replies can omit either field.
+  const withheld = code === "buy_kit" && obj(detail?.one_job).cost === null && obj(detail?.live).money === null;
+  // Apply the same action rule on a later read of the run, including its detail.
+  const invalidSelection = "kit" in d && runAccess.get(d)?.invalidSelection;
+  if (wrongActor || withheld || invalidSelection || (setup && (d.state !== "waiting" || d.waiting_on === "start")) ||
+      (requiresPage && (!hasPage || (setup && hasPage.endsWith("?tab=kit#run-kit"))))) {
+    d.step = null;
+    if (code === "buy_kit" && d.waiting_on === "payment") d.waiting_on = "none";
+    // Retiring a stale owner step must not expose a different kit action from the summary.
+    if (d.kit_state === "ready" || d.kit_state === "payment_pending") d.kit_state = "unknown";
+    if ("kit" in d && d.kit) d.kit = null;
+  }
+  if (blocked || !atResult(d)) {
+    if (awaitingSettlement(d)) {
+      if (d.step?.code === "no_kit") d.step = null;
+      if (d.waiting_on === "payment") d.waiting_on = "none";
+      // Preserve the hold and measurement, but neither source can finalize the money yet.
+      if ("one_job" in d && d.one_job?.cost) d.one_job = { ...d.one_job, cost: { ...d.one_job.cost, charged_cents: null, returned_cents: null } };
+      if ("live" in d && d.live?.money) d.live = { ...d.live, money: { ...d.live.money, charged_cents: null, returned_cents: null, return_reason: null } };
+    }
+    if (noKitEnd(d) && d.waiting_on === "payment") d.waiting_on = "none";
+    if (code && ((blocked && OWNER_PRESSES.includes(code)) || ["kit_locked", "buy_kit", "pull_kit", "verify_kit", "kit_clearing", "check_below", "done"].includes(code))) d.step = null;
+    if (d.kit_state === "ready" || d.kit_state === "payment_pending") d.kit_state = "unknown";
+    if ("kit" in d && d.kit !== null) d.kit = null;
+    return d;
+  }
+  if (!("kit" in d)) {
+    // List entries have neither the exact kit nor the payment link. Read the run first.
+    if (code === "pull_kit") d.step = null;
+    if (code === "buy_kit" && d.kit_state === "ready") d.kit_state = "unknown";
+    return d;
+  }
+  if (rawKits !== undefined && (!Array.isArray(rawKits) || rawKits.length === 0 || rawKits.length !== d.one_job?.kits.length ||
+      d.one_job.kits.some(k => k.state === "unknown"))) markAccess(d, { invalidRows: true });
+  if (code === "buy_kit" || code === "pull_kit" || (code === "verify_kit" && runAccess.get(d)?.orderState !== undefined)) {
+    if (!d.step || d.state !== "confirmed" || !agreesWithKit(d, rawKits, code, detail)) {
+      pendingKit(d);
+    } else if (code === "verify_kit") {
+      if (d.kit_state !== "ready" || d.kit?.state !== "ready") pendingKit(d);
+    } else if (code === "pull_kit") {
+      // Both coarse fields still say payment_pending on an unlocked purchase.
+      // A null kit, a closed status or an unreadable ID cannot imply delivery.
+      if (!d.kit || !["ready", "payment_pending"].includes(d.kit.state) ||
+          !["ready", "payment_pending"].includes(d.kit_state)) pendingKit(d);
+      else {
+        d.kit = { ...d.kit, state: "ready" };
+        d.kit_state = "ready";
+      }
+    }
+  }
+  // The step may already have been withdrawn on the summary, before
+  // detail supplied the listing. Do not leave an agent a second offer.
+  if (d.live?.kit === "for_sale" && d.step?.code !== "buy_kit") d.live = { ...d.live, kit: null };
+  return d;
+}
+
+/** A later offer or lock can coexist with a kit the buyer already owns. Keep its facts but
+ * do not recommend a run-wide pull or end the wait as though the new kit were open. */
+function latestKitPending(d: RunRow | RunData): boolean {
+  return d.step?.code === "kit_clearing" || ("kit" in d && (d.kit?.state === "locked" || d.kit?.state === "payment_pending"));
+}
+
+function readyKit(d: RunRow | RunData): boolean {
+  return atResult(d) && d.kit_state === "ready" && !hideKitSteps(d) && !unpaid(d) && !latestKitPending(d);
+}
+
+/** A delivered copy can be missing on this machine. A completed check is historical. */
 function pullNext(d: RunData, here = true): Next[] {
-  const pullable = d.kit_state === "ready" || d.kit_state === "payment_pending";
-  if (!pullable) return [];
-  if (d.kit_state === "payment_pending" && !here) return [runUntilDone(d.id)];
-  return [here ? nextStep(["kit", "pull"], { name: "id", value: d.id }, { dir: runFolder(d.id) }) : nextStep(["deploy"], { name: "id", value: d.id })];
+  if (!d.kit || !readyKit(d)) return [];
+  const copy = d.step?.code === "verify_kit" && runAccess.get(d)?.orderState === "kit_delivered" && runAccess.get(d)?.detailed;
+  if (!copy && d.step?.code !== "pull_kit") return [];
+  // Reading a run gives no permission to share measurements or download errors.
+  const run = { name: "id", value: d.id };
+  return [here || copy
+    ? nextStep(["kit", "pull"], run, { dir: runFolder(d.id), "no-send": true })
+    : nextStep(["deploy"], run, { "no-send": true })];
 }
 
 /** How a person reads the step that takes a ready kit on a machine that cannot serve one. */
@@ -1509,31 +2581,59 @@ export const ON_GPU_MACHINE = "Run this on the Linux machine with the GPUs:";
 export const NEW_RUN_PAGE = `${OPTIMIZATIONS_PAGE}/new`;
 
 /** After a sign-in, in a terminal: the runs come next. */
-const NEXT_RUNS = () => `Next: ${nextLine(nextStep(["runs"], null))}`;
+const NEXT_RUNS = (io?: Io, workspace?: string, id?: string) => `Next: ${shellLine(nextStep(["runs"], null, { workspace, "workspace-id": id }), io)}`;
 
-/**
- * After `runs`, in a terminal: take the newest run whose kit is ready, else read the newest run whose kit's payment
- * clears (its read says when it opens), else read the newest run, else start one in the console. Newest by created_utc
- * when the server gives it, else the server's own order. A ready kit is pulled on a machine that serves kits (`here`),
- * and anywhere else it is the deploy, a step for the Linux machine with the GPUs, as `rightnow run` says it.
- */
-export function runsNext(items: readonly RunRow[], here = true): string {
-  if (items.length === 0) return `Next: start one on ${NEW_RUN_PAGE}`;
-  const newest = [...items].sort(newestFirst);
-  const ready = newest.find((x) => x.kit_state === "ready");
-  if (ready) {
-    return here ? `Next: ${personLine(nextStep(["kit", "pull"], { name: "id", value: ready.id }, { dir: runFolder(ready.id) }))}`
-      : `${ON_GPU_MACHINE} ${personLine(nextStep(["deploy"], { name: "id", value: ready.id }))}`;
+// A pasted hint can land in a different profile. A slug can be reused. Bind the
+// list to the original API workspace even when an older response has no slug.
+function workspaceRuns(io: Io | undefined, id: unknown, slug: string | null): string {
+  const original = checkedWorkspaceId(id);
+  if (!original) return `Workspace ID unavailable. Confirm it before continuing.\nNext: ${nextLine(nextStep(["whoami"], null), true)}`;
+  return NEXT_RUNS(io, slug && SLUG.test(slug) ? slug : undefined, original);
+}
+
+/** Preserve a person's choice in an agent shell. Machine steps keep their original arguments. */
+function shellLine(step: Next, io?: Io): string {
+  return humanWaitLine(nextLine(step, true), io);
+}
+
+/** A list cannot tell a person which run an interrupted Start created. */
+const CONFIRM_RUN = "Confirm the workspace and exact run ID.";
+type ListScope = { workspace: string; "workspace-id": string };
+function selectRunExample(scope?: ListScope, io?: Io) {
+  const line = shellLine(nextStep(["run"], { name: "id", value: RUN_PLACEHOLDER }, scope), io);
+  return `${CONFIRM_RUN}\nReplace ${RUN_PLACEHOLDER} with that ID.\n${line}`;
+}
+
+/** Offer an inspection example, never a kit action or a guess at the original run. */
+export function runsNext(items: readonly RunRow[], _here = true, scope?: ListScope, showLocalHelp = false, io?: Io): string {
+  if (items.length === 0) {
+    if (scope) return CONFIRM_RUN;
+    // An empty list never proves nothing started. Offer only local help in the terminal.
+    const help = showLocalHelp ? ["Local help for a model check", shellLine(nextStep(["check"], null, { help: true }), io), "Or use the dashboard"] : [];
+    const unsure = "Unsure if a run started?" + (showLocalHelp ? "\n" : " ") + "Do not retry.";
+    return [unsure, "Check the original workspace.", "For a new run only", ...help, NEW_RUN_PAGE].join("\n");
   }
-  const read = newest.find((x) => x.kit_state === "payment_pending") ?? newest[0]!;
-  return `Next: ${personLine(nextStep(["run"], { name: "id", value: read.id }))}`;
+  const newest = [...items].sort(newestFirst);
+  const ready = newest.find(readyKit);
+  const kit = ready ?? newest.find((x) => x.kit_state === "payment_pending" && !hideKitSteps(x));
+  if (!kit && items.length > 1) return selectRunExample(scope, io);
+  const read = kit ?? newest[0]!;
+  const next = `Next: ${shellLine(nextStep(["run"], { name: "id", value: read.id }, scope), io)}`;
+  const example = items.length === 1 ? "" : ready ? "Example for a ready kit\n" : "Example for a pending payment\n";
+  return `${CONFIRM_RUN}\n${example}${next}`;
 }
 
 /** Newest first by created_utc when the server gives it; rows without one keep the server's order, after the rest. */
-const newestFirst = (a: RunRow, b: RunRow): number => (b.created_utc ?? "").localeCompare(a.created_utc ?? "");
+function createdAt(row: RunRow): number {
+  const time = row.created_utc;
+  // Compare instants across UTC timestamps with minute, second or millisecond precision.
+  if (!time || !utcTime(time.replace(/(:\d{2}:\d{2})\.\d{1,3}Z$/, "$1Z"))) return Number.MIN_SAFE_INTEGER;
+  return Date.parse(time);
+}
+const newestFirst = (a: RunRow, b: RunRow): number => createdAt(b) - createdAt(a);
 
 // Who a waiting run in the list waits on, in a word that fits its State cell.
-const ROW_WAITING: Readonly<Record<Exclude<(typeof WAITING_ON)[number], "none">, string>> = { quote: "price", review: "review", payment: "pay", start: "GPU" };
+const ROW_WAITING: Readonly<Record<Exclude<(typeof WAITING_ON)[number], "none" | "payment">, string>> = { quote: "price", review: "review", start: "GPU" };
 
 /**
  * `rightnow runs` as a person reads it: newest first, each row led by its mark (done, the person's step, failed, or
@@ -1544,32 +2644,34 @@ const ROW_WAITING: Readonly<Record<Exclude<(typeof WAITING_ON)[number], "none">,
  * `width` is the terminal's, given only when stdout is one: a pipe, a file, --json and MCP give none and get every row
  * whole. On a terminal narrower than the rows, it tries in turn: the whole table, then without Created, then the model
  * cut in the middle (its org/ part and its tail kept, never under RUNS_MODEL_FLOOR characters). If a row still does not
- * fit, each run becomes a card of two lines. A run id is never shortened, so it can always be copied whole.
+ * fit or two model names would look the same, use as many lines as needed. Keep the run ID whole for copying.
  */
 export function runsTable(items: readonly RunRow[], width?: number): string {
   const m = marks();
   const newest = [...items].sort(newestFirst);
-  const ended = (x: RunRow) => x.state === "no_gain" || x.state === "failed" || endedKind(x) !== null;
   const mark = (x: RunRow): string => {
     // No gain, and a run that ended before a result, are ends with an outcome, not failures: they stay plain, and only
     // a failed run is red.
-    if (x.state === "no_gain" || endedKind(x) !== null) return m.going;
+    if (x.state === "no_gain" || x.kit_not_taken || endedKind(x) !== null || kitOnHold(x)) return m.going;
     if (x.state === "failed") return m.failed;
-    // The API's step decides, as unpaid() does for one run; an API that names no step falls back to waiting_on. The
-    // person's step comes before done, as on `rightnow run`: a ready kit whose newer kit waits on a payment is theirs.
-    const code = x.step && x.step.code !== "unknown" ? x.step.code : null;
-    const person = x.kit_not_taken !== true && (code !== null ? OWNER_PRESSES.includes(code) : x.waiting_on === "payment" || (x.state === "confirmed" && x.kit_state === "locked"));
-    if (person) return m.wait;
-    return x.kit_state === "ready" || x.state === "verified" ? m.done : m.going;
+    if (hideKitSteps(x)) return m.going;
+    if (unpaid(x)) return m.wait;
+    return readyKit(x) ? m.done : m.going;
   };
   const state = (x: RunRow): string => {
     const kind = endedKind(x);
     if (kind !== null) return ENDED_WORDS[kind];
+    if (waitingReview(x)) return "waiting: review";
+    if (kitOnHold(x)) return atResult(x) || x.state === "provisional" ? "under review" : "paused";
+    if (conflictingKitEnd(x)) return "unconfirmed";
+    if (awaitingSettlement(x)) return "settling";
+    if (x.state === "failed" && x.kit_not_taken) return "ended";
     // A cell of the table: "no gain" stays short there, and the run's own block leads with "no gain confirmed".
-    return x.state === "waiting" && x.waiting_on !== null && x.waiting_on !== "none" && x.waiting_on !== "unknown" ? `waiting: ${ROW_WAITING[x.waiting_on]}` : x.state.replace(/_/g, " ");
+    return x.state === "waiting" && x.waiting_on !== null && x.waiting_on !== "none" && x.waiting_on !== "payment" && x.waiting_on !== "unknown" ? `waiting: ${ROW_WAITING[x.waiting_on]}` : x.state.replace(/_/g, " ");
   };
   const kit = (x: RunRow): string | null =>
-    x.kit_state === "ready" ? "ready" : x.kit_state === "payment_pending" ? "clearing" : ended(x) || x.kit_not_taken === true ? "none" : x.kit_state === "locked" ? null : "unknown";
+    noKitEnd(x) ? "none" : kitOnHold(x) ? null : readyKit(x) ? "ready"
+      : x.step?.code === "kit_clearing" ? "clearing" : x.kit_state === "payment_pending" ? "pending" : x.kit_state === "unknown" ? "unknown" : null;
   const created = (c: string | null): string | null => (c !== null && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(c) ? `${c.slice(5, 10)} ${c.slice(11, 16)}` : null);
   const gpu = (x: RunRow): string | null => (x.gpu_name ? `${x.gpu_count ?? 1}x ${gpuWords(x.gpu_name)}` : null);
   const drawn = (cut: number | null, withCreated: boolean): string => {
@@ -1582,6 +2684,13 @@ export function runsTable(items: readonly RunRow[], width?: number): string {
   };
   // The old Windows console draws no ellipsis: it gets the plain characters, as it gets the plain marks.
   const ell = m.done === "+" ? "..." : "…";
+  // Different model IDs can have the same prefix and suffix. Keep one compact label for repeated runs of
+  // the same model, but never ask someone to pick between two different models with identical labels.
+  const distinct = (name: string, limit: number): string | null => {
+    const short = modelCut(name, limit, ell);
+    if (short === name) return name;
+    return newest.some(x => x.model !== null && x.model !== name && modelCut(x.model, limit, ell) === short) ? null : short;
+  };
   const whole = drawn(null, true);
   if (width === undefined || fitsWidth(whole, width)) return whole;
   const lean = drawn(null, false);
@@ -1589,7 +2698,9 @@ export function runsTable(items: readonly RunRow[], width?: number): string {
   const longest = Math.max(0, ...newest.map((x) => x.model?.length ?? 0));
   for (let cut = longest - 1; cut >= RUNS_MODEL_FLOOR; cut--) {
     const t = drawn(cut, false);
-    if (fitsWidth(t, width)) return t;
+    if (!fitsWidth(t, width)) continue;
+    if (newest.some(x => x.model !== null && distinct(x.model, cut) === null)) break;
+    return t;
   }
   // Cards: the mark and the whole run id, then its state and the kit while they fit beside it. Four spaces in, the model,
   // the GPUs, what did not fit above and when the run was asked, on one line while the model keeps RUNS_MODEL_FLOOR
@@ -1610,10 +2721,23 @@ export function runsTable(items: readonly RunRow[], width?: number): string {
       const rest = [gpu(x), ...below, when === null ? null : `${when} UTC`].filter((v): v is string => v !== null);
       const restWidth = rest.reduce((a, v) => a + v.length + 2, 0);
       if (x.model !== null && room - restWidth >= Math.min(x.model.length, RUNS_MODEL_FLOOR)) {
-        return [head, `    ${[modelCut(x.model, room - restWidth, ell), ...rest].join("  ")}`];
+        const compact = distinct(x.model, room - restWidth);
+        if (compact !== null) return [head, "    " + [compact, ...rest].join("  ")];
       }
       const lines: string[] = [];
-      for (const piece of [...(x.model === null ? [] : [modelCut(x.model, Math.max(RUNS_CARD_MODEL_FLOOR, room), ell)]), ...rest]) {
+      if (x.model !== null) {
+        const cap = Math.max(RUNS_CARD_MODEL_FLOOR, room);
+        let model = distinct(x.model, cap) ?? x.model;
+        // Only a collision can need extra lines. Prefer a break at a separator and keep every character.
+        while (model.length > cap) {
+          const end = Math.max(model.lastIndexOf("-", cap - 1), model.lastIndexOf("_", cap - 1), model.lastIndexOf("/", cap - 1)) + 1;
+          const take = end > cap / 2 ? end : cap;
+          lines.push(model.slice(0, take));
+          model = model.slice(take);
+        }
+        lines.push(model);
+      }
+      for (const piece of rest) {
         const last = lines.at(-1);
         if (last !== undefined && last.length + 2 + piece.length <= room) lines[lines.length - 1] = `${last}  ${piece}`;
         else lines.push(piece);
@@ -1672,7 +2796,7 @@ const END_IN_GIT_BASH = "Nothing was sent. Git Bash's own window gives rightnow 
  * no terminal to ask, and --json: a program reads that answer, so a question there would read as a hang, and a program
  * in a pseudo-terminal could answer it. Called before current(), so a refusal reads no sign-in either.
  */
-function endByPerson(io: Io, id: string): void {
+function endByPerson(io: Io, id: string, workspace: string | null): void {
   const host = hostLabel(process.env) !== null;
   // Any AI_AGENT counts, whatever its length: agentShell reads only a sane one, and a person never sets it.
   const agent = io.json || io.entry === "mcp" || agentShell() || host || (process.env.AI_AGENT ?? "") !== "";
@@ -1680,10 +2804,15 @@ function endByPerson(io: Io, id: string): void {
   if (!agent && terminal) return;
   const link = runPage(id);
   const e = new CliError("end_needs_person", "Only the person withdraws a run, so nothing was sent.", "refused",
-    END_NEEDS_PERSON_HINT, { human: { action: "end_run", run: id, link, say: `Press Withdraw on the run's page, ${link}, if you want it never to start. This cannot be undone.`, wait_command: nextLine(runUntilDone(id), true) } });
+    END_NEEDS_PERSON_HINT, { human: { action: "end_run", run: id, link, say: `Press Withdraw on the run's page, ${link}, if you want it never to start. This cannot be undone.`, wait_command: endWait(id, workspace) } });
   // The person's own line (output.ts personHint): never in --json or over MCP, where the hint stays as it is.
   const person = host ? END_IN_HOST_TERMINAL : !agent && process.platform === "win32" ? END_IN_GIT_BASH : null;
   throw person !== null ? Object.assign(e, { person }) : e;
+}
+
+/** This handoff reads no account. Carry the slug the person supplied into its status check. */
+function endWait(id: string, workspace: string | null): string {
+  return orderFollowups(id, workspace ? { workspace } : undefined)(() => nextLine(runUntilDone(id), true));
 }
 
 /**
@@ -1691,10 +2820,10 @@ function endByPerson(io: Io, id: string): void {
  * page only, by the person. Nothing is read, asked or sent: the answer is the run page as the person's step, as an agent's
  * stop gets it, with the one wait line that follows the run. Its words are the code's own, a stop's and a withdraw's alike.
  */
-function stopOnPage(id: string): CliError {
+function stopOnPage(id: string, workspace: string | null): CliError {
   const link = runPage(id);
   return new CliError("end_needs_person", "A run is stopped on its run page only, so nothing was sent.", "refused", END_NEEDS_PERSON_HINT, {
-    human: { action: "end_run", run: id, link, say: `Press Stop run on the run's page, ${link}, if you want it to end now. It stops before its end, and this cannot be undone.`, wait_command: nextLine(runUntilDone(id), true) },
+    human: { action: "end_run", run: id, link, say: `Press Stop run on the run's page, ${link}, if you want it to end now. It stops before its end, and this cannot be undone.`, wait_command: endWait(id, workspace) },
   });
 }
 
@@ -1723,13 +2852,15 @@ const ASK_WAITING: Readonly<Record<Exclude<(typeof WAITING_ON)[number], "none">,
  * The two reads go one after the other, never at once: a sign-in at its end is refreshed by the first call, and the
  * refresh token rotates on every use, so a second refresh sent beside it would carry the token just used up.
  */
-async function withdrawAsked(session: Session, id: string, io: Io): Promise<Result | null> {
+async function withdrawAsked(session: Session, id: string, io: Io, scope: RunScope): Promise<Result | null> {
   const signal = AbortSignal.timeout(6_000);
-  const d = await readRun(session, id, { signal }).catch(() => null);
+  const d = await readRun(session, id, { signal }).catch(optionalRunFailure);
   if (d !== null && d.state !== "waiting" && d.state !== "unknown") {
     const ended = d.state === "failed" || d.state === "no_gain" || endedKind(d) !== null;
-    const hint = toError(409, { error: { code: "request_not_open" } }, `/optimizations/${id}/withdraw`, "POST").hint;
-    throw new CliError("request_not_open", `The run ${id} ${ended ? "already ended" : "has started"}: ${stateWords(d)}. Nothing was sent.`, "refused", hint);
+    throw endStatus(id, "withdraw", scope, {
+      code: "request_not_open", exit: "refused", data: undefined,
+      message: `The run ${id} ${ended ? "already ended" : "has started"}: ${stateWords(d)}. Nothing was sent.`,
+    });
   }
   const list = await authed<{ items?: unknown }>(session, { method: "GET", path: "/optimizations", signal }).catch(() => null);
   const items: unknown[] = list !== null && Array.isArray(list.body?.items) ? list.body.items : [];
@@ -1761,17 +2892,9 @@ async function answeredYes(question: string): Promise<boolean> {
   }
 }
 
-/**
- * A run whose gain is confirmed and whose kit is not paid yet: the person pays on the run's page. RightNow answers
- * confirmed with a locked kit for that state alone (a run past it reads payment_pending or ready).
- */
-// An order that waits on its payment before it runs (waiting_on payment), or a measured kit still locked.
-/**
- * The pay block of a run read: a quoted order not yet measuring starts once paid, a confirmed run's kit opens once paid.
- * Its link is the run's page as the run read named it (run_url, checked by orderPage), so a run of another workspace
- * than the person's default opens in its own. `wait` is the one wait line next names beside it.
- */
-const payFor = (d: RunData, wait?: Next) => pay(d.id, d.run_url, d.state === "waiting", pressOf(d.step), wait);
+/** Keep the validated owner link, including the original workspace and Kit tab. */
+const ownerPage = (d: RunData) => ["start_run", "pay_run", "buy_kit"].includes(d.step?.code ?? "") ? runAccess.get(d)?.page ?? d.run_url : d.run_url;
+const payFor = (d: RunData, wait?: Next) => pay(d.id, ownerPage(d), d.state === "waiting", pressOf(d.step), wait);
 
 /**
  * Which press of the owner's a step asks for: Start, funds added to the balance first, the payment of a paid kit that is
@@ -1780,19 +2903,9 @@ const payFor = (d: RunData, wait?: Next) => pay(d.id, d.run_url, d.state === "wa
 const pressOf = (st: Step | null | undefined): OwnerPress =>
   st?.code === "start_run" ? "start" : st?.code === "add_funds" ? "funds" : st?.code === "kit_locked" ? "sort" : "pay";
 
-// The steps where the owner's press on the run's page comes next. The API's step decides (settling is RightNow's to
-// settle, with nothing to pay); only an API that names no step falls back to the older waiting_on word.
-// buy_kit (2.6.2): a run paid with its own hold, its hold settled, waits on the kit's own payment on the run's page.
-// add_funds: the owner adds funds to the balance before the run's price is set, a press only they take, as paying is.
+// A legacy waiting_on or kit_state alone cannot establish an owner step.
 const OWNER_PRESSES: readonly string[] = ["pay_run", "start_run", "add_funds", "kit_locked", "buy_kit"];
-export const unpaid = (d: RunData) => {
-  // A result no kit is sold for asks no payment, whatever its state and kit_state still read.
-  if (d.kit_not_taken === true) return false;
-  const step = d.step ?? null;
-  return step !== null && step.code !== "unknown"
-    ? OWNER_PRESSES.includes(step.code)
-    : d.waiting_on === "payment" || (d.state === "confirmed" && d.kit_state === "locked");
-};
+export const unpaid = (d: RunData | RunRow) => !hideKitSteps(d) && OWNER_PRESSES.includes(d.step?.code ?? "");
 
 /** A run that ended with no gain, under the terms of 2026-12-05: there is no kit, and the payment stays as credit. */
 export const NO_GAIN_TEXT = "No gain confirmed, so there is no kit. Your payment stays as credit.";
@@ -1806,15 +2919,15 @@ const TERMS_VERSION = /^\d{4}-\d{2}-\d{2}\.\d{1,3}$/;
 const creditTerms = (d: { terms_version?: string | null } | null | undefined): boolean => (d?.terms_version ?? null)?.startsWith("2026-12-05.") === true;
 
 /**
- * What a run with no gain says: why, as its live view names it (run-live.ts noGainWords: no faster version passed the
- * checks, our side cut it short, or nothing was tested), when a detail read brought one and `why` is not said already,
+ * What a run with no gain says: the order's own explanation, when not said already,
  * then the payment in the words of the terms its order was placed under. Every version of 2026-12-05 keeps the payment as
  * credit. Any other version, and a run that names none, reads the run page's own words, so the CLI never states a rule
- * the order's terms may not hold. With no live view it says no reason: the CLI never guesses that stock was fastest.
+ * the order's terms may not hold. A missing reason never tells us which checks ran.
  */
 export function noGainText(d: { terms_version?: string | null; live?: RunLive | null }, why = true): string {
-  if (!why || !d.live) return creditTerms(d) ? NO_GAIN_TEXT : NO_GAIN_TEXT_PAGE;
-  return `No gain confirmed. ${noGainWords(d.live.no_gain_why)} There is no kit. ${creditTerms(d) ? "Your payment stays as credit." : "The run page says what happens to your payment."}`;
+  const reason = d.live?.no_gain_why;
+  if (!why || !reason) return creditTerms(d) ? NO_GAIN_TEXT : NO_GAIN_TEXT_PAGE;
+  return `No gain confirmed. ${noGainWords(reason)} There is no kit. ${creditTerms(d) ? "Your payment stays as credit." : "The run page says what happens to your payment."}`;
 }
 /** A paid run RightNow could not complete (result.end failed_ours): after our own retries the payment returns to the balance once. */
 export const FAILED_TEXT = "The run did not finish, so there is no kit. Your payment went back to your balance.";
@@ -1853,7 +2966,7 @@ const ENDED_WORDS: Readonly<Record<EndedKind, string>> = {
 
 /** What each end says under the run's block: no kit, and where the money stands, by the run page where the CLI cannot see it. */
 const ENDED_SAY: Readonly<Record<EndedKind, string>> = {
-  quote_ended: "It ended before it was paid, so nothing was charged. To start it again, run rightnow login --request and have the workspace owner authorize it, then run the same rightnow optimize line.",
+  quote_ended: "It ended before it was paid, so nothing was charged. For a new run, confirm the workspace with rightnow whoami. With the owner's approval, use rightnow login --new --request for that workspace. Confirm it again and review a fresh rightnow check. Never replay the old submission.",
   withdrawn: "Withdrawn before it started, so it never runs and nothing is charged for it.",
   declined: "RightNow declined it and charged nothing. rightnow check shows what it takes.",
   stopped: "Stopped before its end, so there is no kit. Its run page says what was charged and what went back to your balance.",
@@ -1862,13 +2975,12 @@ const ENDED_SAY: Readonly<Record<EndedKind, string>> = {
 };
 
 /**
- * What an end says under the run's block, read by a sign-in that is `fixed` (RIGHTNOW_TOKEN) or not. A quote that ended
- * names the new sign-in that may ask again, which login refuses while RIGHTNOW_TOKEN is set: for such a token the way on
- * is to unset it or set a token from that sign-in, as the ask's own refusal says (orderEnded).
+ * A machine sign-in must not be replaced as a side effect of looking at an expired quote.
  */
 const endedSay = (kind: EndedKind, fixed: boolean): string =>
-  kind === "quote_ended" && fixed
-    ? "It ended before it was paid, so nothing was charged. To start it again, unset RIGHTNOW_TOKEN and run rightnow login --request, or set a token from a sign-in made that way, then run the same rightnow optimize line."
+  kind === "quote_ended" && scopedRead() ? "It ended before it was paid, so nothing was charged."
+  : kind === "quote_ended" && fixed
+    ? "It ended before it was paid, so nothing was charged. This shell uses RIGHTNOW_TOKEN. For a new run, use a separate terminal without that setting. Have the owner authorize rightnow login --new --request for the original workspace. Confirm it with rightnow whoami and review a fresh rightnow check. Never replay the old submission."
     : ENDED_SAY[kind];
 
 /**
@@ -1885,6 +2997,8 @@ export function endedKind(d: { state: string; step?: Step | null; withdrawn_reas
   if (reason(d.declined_reason)) return "declined";
   if (d.state === "failed" && d.run_cancelled === true) return "cancelled";
   if (d.state === "failed" && d.buyer_stopped === true) return "stopped";
+  // Conflicting state and end: no specific cause or money claim. The run page is the way back.
+  if (d.run_cancelled === true || d.buyer_stopped === true) return "ended";
   const code = d.step?.code ?? null;
   if (code === "quote_ended") return "quote_ended";
   if (code === "cannot_run") return "declined";
@@ -1927,7 +3041,7 @@ const STEP_WORDS: Readonly<Record<StepCode, string>> = {
   cannot_run: "none: no run can take it. rightnow catalog lists the GPU types a run can be asked on",
   pay_run: "the owner pays on the run's page",
   start_run: "press Start on the run's page; your credit pays it",
-  quote_ended: "it ended before it was paid: to start it again, the owner authorizes a new sign-in (rightnow login --request), then run the same optimize line",
+  quote_ended: "expired before payment. A new request needs a fresh check and owner approval",
   in_review: "RightNow reviews this run before it starts; nothing is charged until it starts",
   queued: "the run waits for its GPUs",
   held: "paused on our side",
@@ -1993,10 +3107,15 @@ const DECLINED_WORDS: Readonly<Record<(typeof DECLINED_REASONS)[number], string>
  */
 const stateWords = (d: RunData): string => {
   if (underReview(d)) return UNDER_REVIEW;
+  if (conflictingKitEnd(d)) return "result unconfirmed";
+  if (awaitingSettlement(d)) return "settling";
+  if (runAccess.get(d)?.measurementReview || (runAccess.get(d)?.pending && resultContradictsKit(d))) return "result unconfirmed";
   const kind = endedKind(d);
   if (kind === "withdrawn" && d.withdrawn_reason !== null && d.withdrawn_reason !== "unknown") return `withdrawn (${WITHDRAWN_WORDS[d.withdrawn_reason]})`;
   if (kind === "declined" && d.declined_reason !== null && d.declined_reason !== "unknown") return `declined (${DECLINED_WORDS[d.declined_reason]})`;
   if (kind !== null) return ENDED_WORDS[kind];
+  if (d.state === "failed" && d.kit_not_taken) return "ended";
+  if (d.state === "measuring" && d.live?.phase === "waiting" && d.live.started_again) return "waiting";
   return d.state === "no_gain" ? "no gain confirmed" : d.state.replace(/_/g, " ");
 };
 
@@ -2006,28 +3125,50 @@ const stateWords = (d: RunData): string => {
  * an end with an outcome: neither is a failure, so both stay plain.
  */
 function runMark(d: RunData, m: MarkSet): string {
-  if (endedKind(d) !== null || d.state === "no_gain" || underReview(d)) return m.going;
+  if (endedKind(d) !== null || d.state === "no_gain" || d.kit_not_taken === true || kitOnHold(d) || reviewResultOnly(d)) return m.going;
   if (d.state === "failed") return m.failed;
   // The person's step comes before done: a ready kit whose newer kit waits on their payment is still theirs to move. An
   // order that ended with no kit is settled, never done.
   return unpaid(d) ? m.wait : settled(d) && !endedStep(d) ? m.done : m.going;
 }
 
+/** Keep the end reason and suppress an out-of-date kit or payment step in both run and watch. */
+function visibleStep(d: RunData, st: Step): string | null {
+  if ((d.kit_not_taken || awaitingSettlement(d)) && st?.code === "settling") return null;
+  if (!st || (hideKitSteps(d) && (OWNER_PRESSES.includes(st.code) || ["pull_kit", "verify_kit", "kit_clearing", "check_below"].includes(st.code)))) return null;
+  return stepLine(st);
+}
+
 /** The kit as a word or two: ready, clearing (paid), none on a run that ended, not ready, or unknown. */
 function kitWords(d: RunData): string {
-  if (d.kit_state === "ready") return "ready";
-  if (d.kit_state === "payment_pending") return "clearing";
-  if (d.state === "no_gain" || d.state === "failed" || endedKind(d) !== null || d.kit_not_taken === true) return "none";
+  if (noKitEnd(d)) return "none";
+  if (waitingReview(d) && !underReview(d)) return "not ready";
+  if (kitOnHold(d)) return underReview(d) ? "under review" : "paused";
+  if (runAccess.get(d)?.pending || (reviewResultOnly(d) && coarseReady(d))) return "access unconfirmed";
+  if (readyKit(d)) return "ready";
+  if (d.step?.code === "kit_clearing") return "clearing";
+  if (d.kit_state === "payment_pending") return "access unconfirmed";
+  if (latestKitPending(d) || unpaid(d)) return "not ready";
   return d.kit_state === "locked" ? "not ready" : "unknown";
 }
 
 /**
  * The Next line after a run whose kit is ready to pull, or null. On a machine that cannot serve a kit it is a stated
- * step for the Linux machine with the GPUs: "Run this on the Linux machine with the GPUs: rightnow deploy RUN".
+ * step for the Linux machine with the GPUs: "Run this on the Linux machine with the GPUs: rightnow deploy RUN --no-send".
  */
-function pullLine(d: RunData, here = true): string | null {
+function pullLine(d: RunData, here = true, width?: number): string | null {
   const next = pullNext(d, here);
   if (d.kit_state !== "ready" || unpaid(d) || underReview(d) || !next.length) return null;
+  if (d.step?.code === "verify_kit" && d.kit) {
+    const prose = (text: string) => width ? fitHint(text, width) : text;
+    return [
+      prose(`Use the folder for kit ${d.kit.kit_id} on the Linux machine with the GPUs.`),
+      prose("If you need a copy, download it with") + (width ? "\n" : " ") + personLine(next[0]!),
+      prose("Use that exact kit folder for KIT and the approved model folder for MODEL_DIR."),
+      prose("After checking the kit and warming it if needed, verify once on idle GPUs."),
+      "  rightnow kit verify KIT --model MODEL_DIR --json",
+    ].join("\n");
+  }
   return here ? `Next: ${personLine(next[0]!)}` : `${ON_GPU_MACHINE} ${personLine(next[0]!)}`;
 }
 
@@ -2041,23 +3182,77 @@ export const UNDER_REVIEW = "Result under review";
  * is paused on our side, as before.
  */
 export function underReview(d: RunData): boolean {
-  const held = d.step?.code === "held" || d.waiting_on === "review" || d.held_at !== null;
+  const held = kitOnHold(d);
   const r = d.result;
   const result = d.state === "provisional" || d.state === "confirmed" || d.state === "verified"
     || (r !== null && (r.headline !== null || r.rows.length > 0 || r.grade !== null || r.end !== null || r.best !== undefined));
   return held && result;
 }
 
-/**
- * The outputs row of a run's result: identical on the tested requests only when RightNow says so (result.identical_on_tested
- * true) on an exact grade, a tiny difference on a tiny grade, and nothing otherwise. Only of a run whose result reads
- * confirmed or verified, never of one under review, and never from a try, a provisional row or the live view.
- */
+// A settlement without a sale can close the order as failed while the
+// latest attempt still explicitly confirms the measured result.
+function unsoldMeasurement(d: RunData): boolean {
+  return d.kit_not_taken === true && d.state === "failed" && endedKind(d) === null && d.result?.end === "gain_confirmed";
+}
+
+/** Outputs are identical on the tested requests only with an explicit
+ * identical_on_tested and an exact grade on the current measurement.
+ * A try, a provisional row and the live view cannot confirm that. */
 export function outputsWords(d: RunData): string | null {
   const r = d.result;
-  if (r === null || underReview(d) || (d.state !== "confirmed" && d.state !== "verified")) return null;
+  if (r === null || underReview(d) || conflictingKitEnd(d) || hideComparison(d) || !atResult(d)) return null;
   if (r.grade === "tiny") return OUTPUTS_TINY;
   return r.grade === "exact" && r.identical_on_tested === true ? OUTPUTS_IDENTICAL : null;
+}
+
+/** Project only the current attempt into the human and agent reports. Keep
+ * the original readings for the independent state, access and polling checks. */
+function reportedResult(d: RunData): RunResult | null {
+  const r = d.result;
+  if (!r || underReview(d) || conflictingKitEnd(d)) return null;
+  if (hideComparison(d)) return r.end && r.end !== "gain_confirmed"
+    ? { end: r.end, grade: null, rows: [], headline: null } : null;
+  const kind = endedKind(d);
+  if (d.state === "failed" || d.state === "no_gain" || kind !== null) {
+    // A closed sale can still carry the measured end and a stock reading.
+    // Do not restore an old speedup, fit table or output claim from it.
+    const unsold = unsoldMeasurement(d);
+    const end = unsold || r.end !== "gain_confirmed" ? r.end : null;
+    // The last attempt can fail its output check yet still have a measured
+    // baseline. That time proves neither identical outputs nor a speedup.
+    const same = unsold || (kind === "stopped" ? r.end === null || r.end === "cancelled"
+      : kind === null && (r.end === "failed_ours" || (d.state === "no_gain" && (r.end === null || r.end === "no_kernel_gain"))));
+    // An attempt kept before the order ended without a gain can leave its
+    // output label beside stock. It says nothing about the final result.
+    const stock = same && runAccess.get(d)?.noGainOrder !== false && !d.live?.best && r.best && !r.best.confirmed &&
+      r.best.best_ms_per_token === null && r.best.gain_pct === null && (r.best.outputs === null || d.state === "no_gain")
+      ? { ...r.best, outputs: null } : null;
+    return end || stock ? { end, grade: unsold ? r.grade : null, headline: null, rows: [],
+      ...(stock && { best: stock }) } : null;
+  }
+  if (d.live?.started_again && d.live.phase !== "ended") return null;
+  if (!atResult(d) && (r.end !== null || r.best?.confirmed)) return null;
+  return r;
+}
+
+/** The detail can still carry a table from an earlier attempt. Keep the
+ * requested target, settlement and any independent, current measurement. */
+function reportedJob(d: RunData): RunOneJob | undefined {
+  const job = d.one_job;
+  if (!job || !hideKitSteps(d)) return job;
+  if (kitOnHold(d) || d.state === "failed" || d.state === "no_gain" || endedKind(d) !== null) {
+    return { ...job, best_fit: null, fit_table: [], kits: [] };
+  }
+  // A measured result can stand even when there is no kit for sale.
+  return { ...job, kits: job.kits.filter(k => k.state === "not_offered" && k.kit_id === null && k.gain_pct === null) };
+}
+
+function reportedLive(d: RunData): RunLive | undefined {
+  const live = d.live;
+  if (!live || !hideKitSteps(d)) return live;
+  if (!kitOnHold(d)) return live.kit === "not_for_sale" ? live : { ...live, kit: null };
+  return { ...live, result: null, no_gain_why: null, best: null, target_verdict: null, kit: null,
+    tries: live.tries.map(t => ({ ...t, gain_pct: null })) };
 }
 
 /**
@@ -2072,55 +3267,92 @@ function runBlock(d: RunData, view = true, here = true, fixed = false): string {
   const kind = endedKind(d);
   // The run as its page shows it, once a detail read brought it: what it does now or how it ended, the tries, the best
   // beside stock and the target, and the money. Never a step code: those stay in --json.
-  const live = d.live ?? null;
+  // Do not merge a stale gain or parity claim into a conflicting live result.
+  // Keep the two readings separate in structured output for a subsequent read.
+  const measurement = runAccess.get(d)?.measurementReview;
+  const costConflict = runAccess.get(d)?.costConflict;
+  const conflict = !!measurement || (runAccess.get(d)?.pending && resultContradictsKit(d));
+  const visibleLive = reportedLive(d);
+  const live = conflict && visibleLive ? { ...visibleLive, best: null, target_verdict: null } : visibleLive ?? null;
   const review = underReview(d);
-  const outputs = outputsWords(d);
+  const result = reportedResult(d);
+  const outputs = conflict || !result ? null : outputsWords(d);
   // A pair of rates only from the result's best, on the gain's own basis; the live view's best says its gain alone.
-  const rated = d.result?.best ?? null;
-  const liveLines = live !== null ? runLiveLines(live, { best: rated, outputs, review }) : [];
+  const rated = conflict ? null : result?.best ?? null;
+  const liveLines = live !== null ? runLiveLines(live, { best: rated, outputs, costConflict, settling: awaitingSettlement(d),
+    review: review || ((conflict === true || hideComparison(d)) && live.result === "gain_confirmed") }) : [];
   const ended = d.state === "no_gain" || d.state === "failed" || kind !== null;
   const person = unpaid(d);
   const pull = pullLine(d, here) !== null;
   const m = marks();
   // The GPUs and the engine, each only once RightNow has set it: never a lone "?" for a part not picked yet.
   const machine = [
-    d.order.gpu_count !== null && d.order.gpu_name !== null ? `${d.order.gpu_count}x ${gpuWords(d.order.gpu_name)}` : null,
+    gpuCount(d.order.gpu_count) && d.order.gpu_name !== null ? `${d.order.gpu_count}x ${gpuWords(d.order.gpu_name)}` : null,
     d.order.engine !== null ? `${d.order.engine} ${d.order.engine_version ?? ""}`.trim() : null,
     // The driver the run measured on, once RightNow read it on the run's machine: a kit is judged against it.
-    d.result?.driver_version ? `driver ${d.result.driver_version}` : null,
+    result?.driver_version ? `driver ${result.driver_version}` : null,
   ].filter((x): x is string => x !== null).join(", ");
   const st = d.step && d.step.code !== "unknown" ? d.step : null;
-  const step = st ? stepLine(st) : null;
-  const job = d.one_job ? runOneJobLines(d.one_job) : null;
+  const step = visibleStep(d, st);
+  // The short detail's locked placeholder is not a second lock on a
+  // confirmed pull. Keep the server's row intact in structured output.
+  const visibleJob = reportedJob(d);
+  const displayJob = conflict && visibleJob ? { ...visibleJob, best_fit: null, fit_table: [],
+    kits: visibleJob.kits.map(k => ({ ...k, gain_pct: null })) } : visibleJob;
+  // The same settlement arrives in two views. Keep the hold on its own
+  // row and the return reason with the live amounts. The JSON keeps both.
+  const money = live?.money, cost = displayJob?.cost;
+  const repeated = money && cost && money.charged_cents !== null && money.returned_cents !== null &&
+    money.held_cents === cost.held_cents && money.charged_cents === cost.charged_cents &&
+    money.returned_cents === cost.returned_cents;
+  const job = displayJob ? runOneJobLines({ ...displayJob, ...(live?.target && { target: null }),
+    ...(repeated && { cost: { ...cost, charged_cents: null, returned_cents: null } }),
+    ...(d.kit_not_taken && live?.money?.returned_cents != null && { cost: null }) }, pull) : null;
+  // Identify a single conflicting GPU row as a listing, not an instruction.
+  if (job && d.one_job?.kits.length === 1 && runAccess.get(d)?.pending) {
+    const listing = job.rows.find(([name]) => name.startsWith("kit "));
+    if (listing?.[1]) listing[1] = "listed as " + listing[1];
+  }
   // A result under review names no kit, no gain and no fit that meets a target: its money and its target stay.
-  const oneJob = job !== null && review ? { rows: job.rows.filter(([k]) => !k.startsWith("kit ") && k !== "best fit"), table: null } : job;
+  const invalidSelection = runAccess.get(d)?.invalidSelection === true;
+  const oneJob = job !== null && (hideKitSteps(d) || invalidSelection || (reviewResultOnly(d) && coarseReady(d)))
+    ? { rows: job.rows.filter(([k]) => !k.startsWith("kit ") && (!review || k !== "best fit")), table: review ? null : job.table }
+    : job;
   // A step the state or the end's own sentence already says (the order ended, its quote ended, no kit, the kit is
   // verified, or a result under review, which its marked line says: its held step or its review).
   const quietStep = st !== null && ((ended && (st.code === "ended" || st.code === "quote_ended" || st.code === "no_kit")) || st.code === "done"
+    || (d.state === "measuring" && st.code === "measuring" && !st.until_utc && !whoSuffix(st.who))
     || (review && (st.code === "held" || st.code === "in_review")));
   // The person's step comes in its own block, and a ready kit's pull on the Next line: neither is said again here.
   const until = person && st?.until_utc ? `${st.until_utc.slice(0, 10)} ${st.until_utc.slice(11, 16)} UTC` : null;
-  const clearingNext = d.kit_state === "payment_pending" ? pullNext(d, here)[0] ?? null : null;
-  const kit = clearingNext !== null ? here ? `paid, the payment is clearing: ${personLine(clearingNext)} downloads it once it clears`
-    : `paid, the payment is clearing: ${personLine(clearingNext)} ends once it clears`
+  const clearing = d.step?.code === "kit_clearing" && atResult(d) && !hideKitSteps(d) && !person;
+  const kit = clearing ? `paid, the payment is clearing: ${personLine(runUntilDone(d.id))} ends once it clears`
     : withdrawn(d) || declined(d) || review || (d.kit_state === "locked" && !ended && d.kit_not_taken !== true) ? null : kitWords(d);
   const pairs: [string, string | null][] = [
+    ["run stock", measurement?.run ? `${measurement.run.stock_ms_per_token.toFixed(2)} ms a token at ${measurement.run.at_load}` : null],
+    ["live stock", measurement?.live ? `${measurement.live.stock_ms_per_token.toFixed(2)} ms a token at ${measurement.live.at_load}` : null],
     // With no live view, the result's best: stock beside ours on the gain's own basis. The headline's two rates are
     // never a pair here: they are not on that basis, and can disagree with the gain. The live view says its own.
     ...(live === null && !review ? bestRows(rated, true, ended) : []),
     // The outputs, as the result says them, said in the live view's rows when there is one.
     ["outputs", live === null ? outputs : null],
     ["kit", kit],
+    ["model", d.model ?? null],
+    ["model commit", d.hf_revision ?? null],
+    ["settings", invalidSelection ? "Check the recorded settings on the original run." : null],
     ["waiting on", !person && !review && st === null && d.waiting_on && d.waiting_on !== "none" && d.waiting_on !== "unknown" && d.waiting_on !== "payment" ? WAITING_WORDS[d.waiting_on] : null],
-    // The person's own step stays named here (Start, the kit's payment, buying the kit): the Your step block below
-    // says only "pay", which is the step's own words for pay_run alone.
+    // The Your step block names the action. Keep its deadline here.
     // A newest verify below RightNow's numbers (check_below) is said beside the pull: the kit is there, and its numbers
     // here are the person's to read.
-    ["next step", (person && st?.code === "pay_run") || (pull && st?.code !== "check_below") || quietStep || step === null ? null : step.replace(/^\s*next step: /, "")],
+    ["next step", person || (pull && st?.code !== "check_below") || quietStep || step === null ? null : step.replace(/^\s*next step: /, "")],
     [review ? "under review since" : "paused since", d.held_at ? `${d.held_at.slice(0, 10)} ${d.held_at.slice(11, 16)} UTC` : null],
     [byWord(st?.code), until],
-    ["trace", d.trace ? `${d.trace.accepted ? "accepted" : "not accepted"}, ${fmt(d.trace.rows ?? 0)} rows` : null],
-    ...(oneJob ? oneJob.rows : []),
+    ["trace", d.trace ? [
+      d.trace.accepted ? "accepted" : "not accepted",
+      d.trace.rows == null ? "row count unknown" : `${fmt(d.trace.rows)} ${d.trace.rows === 1 ? "row" : "rows"}`,
+    ].join(", ") : null],
+    ...(oneJob ? oneJob.rows.map(([label, value]): [string, string | null] =>
+      [costConflict && ["held", "charged", "returned"].includes(label) ? "order " + label : label, value]) : []),
   ];
   // One value column for the marked line and the rows: the keys are padded so the rows' values start where the
   // machine does (two spaces in, the key, three spaces), and never left of it.
@@ -2133,12 +3365,17 @@ function runBlock(d: RunData, view = true, here = true, fixed = false): string {
   return [
     ...(view ? [`View the run at ${d.run_url}`] : []),
     machine === "" ? head : `${kept.length ? head.padEnd(2 + width + 3) : `${head}  `}${machine}`,
+    ...(costConflict ? ["The amounts disagree. Read this run again before acting."] : []),
+    ...(offerSuppressed(d) && !measurement && !costConflict && runAccess.get(d)?.omittedResult
+      ? ["Check the run page for kit availability."] : []),
     ...liveLines,
+    ...(measurement ? [REVIEW_WORDS[measurement.reason] + " Check this run again."]
+      : conflict ? ["The run status and result differ. Check this run again."] : []),
     ...kept,
     // The one job's fit table, one GPU type a line: the numbers under their heads.
     ...(oneJob?.table ? ["", ...table(oneJob.table.head, oneJob.table.rows).split("\n").map((l) => `  ${l}`)] : []),
     ...(review ? [] : d.state === "no_gain" ? [noGainText(d, live?.result !== "no_gain")] : kind !== null ? (endSaid ? [] : [endedSay(kind, fixed)])
-      : d.kit_not_taken === true ? [KIT_NOT_TAKEN_TEXT]
+      : d.kit_not_taken === true ? [unsoldMeasurement(d) ? "An earlier measurement showed a gain. " + KIT_NOT_TAKEN_TEXT : KIT_NOT_TAKEN_TEXT]
       : d.state === "failed" ? [d.result?.end === "failed_ours" ? failedText(d) : ENDED_TEXT] : []),
   ].join("\n");
 }
@@ -2147,51 +3384,104 @@ function runBlock(d: RunData, view = true, here = true, fixed = false): string {
 const byWord = (code: string | undefined): string => (code === "start_run" ? "start by" : code === "add_funds" ? "add funds by" : "pay by");
 
 /** `rightnow run`: the run's block, then the step that takes a ready kit as the one Next line. */
-function runText(d: RunData, here = true, fixed = false): string {
-  const pull = pullLine(d, here);
-  return pull ? `${runBlock(d, true, here, fixed)}\n${pull}` : runBlock(d, true, here, fixed);
+function runText(d: RunData, here = true, fixed = false, width?: number): string {
+  const pull = pullLine(d, here, width);
+  const block = runBlock(d, true, here, fixed);
+  if (pull) return `${block}\n${pull}`;
+  if (awaitingSettlement(d)) return block + "\nNext: " + nextLine(runUntilDone(d.id));
+  // Keep a normal read passive. A person can follow the same active run without retyping its scope.
+  const measuring = d.state === "measuring" && (!d.step || d.step.code === "measuring") &&
+    (d.waiting_on === "none" || d.waiting_on === null);
+  const queued = d.state === "waiting" && d.step?.code === "queued" && d.waiting_on === "start";
+  if (width !== undefined && (measuring || queued) && !hideKitSteps(d) && !offerSuppressed(d) &&
+      !d.result?.end && !runAccess.get(d)?.invalidSelection) {
+    return [block, "", "Follow this run", "Ctrl C pauses updates here.", nextLine(runWatch(d.id))].join("\n");
+  }
+  return block;
+}
+
+// A review refresh cannot confirm the original settings in a new process.
+function reviewStatus(d: RunData, width?: number): Result {
+  const { id, state, held_at, buyer_stopped, run_cancelled, kit_not_taken, withdrawn_reason, declined_reason } = d;
+  return {
+    command: "run", exit: "refused",
+    data: { id, state, review_required: true, under_review: underReview(d), held_at, withdrawn_reason, declined_reason,
+      ...(d.hf_revision && { hf_revision: d.hf_revision }),
+      ...(buyer_stopped ? { buyer_stopped } : {}), ...(run_cancelled ? { run_cancelled } : {}),
+      ...(kit_not_taken ? { kit_not_taken } : {}) },
+    text: "Run " + id + "  " + stateWords(d) + "\n" +
+      (d.hf_revision ? "Model commit " + d.hf_revision + "\n" : "") +
+      fitHint("Check the original request in the same workspace. Do not submit again.", width ?? 80),
+  };
+}
+
+/** Keep the server's order state and ownership, but do not give a disputed result to an agent. */
+function reportedRun(d: RunData) {
+  d = finalReading(d);
+  const data = { ...d, result: reportedResult(d), ...(awaitingSettlement(d) && { settled: false }),
+    ...(d.one_job && { one_job: reportedJob(d) }), ...(d.live && { live: reportedLive(d) }) };
+  const measurement = runAccess.get(d)?.measurementReview;
+  return { ...data, ...((measurement || disputedOffer(d)) && { review_required: true }),
+    ...(measurement && { measurement_review: measurement }),
+    ...(hideComparison(d) && data.live?.result === "gain_confirmed" && { live: { ...data.live, result: null } }) };
+}
+
+// A final detail can contradict a measurement after a summary already reported readiness.
+// Keep a named ready kit, a completed verification and an existing payment independent.
+const coarseReady = (d: RunData) => d.state === "confirmed" && readyKit(d) && d.kit?.state !== "ready";
+const deferFinalLine = (d: RunData) => d.state === "failed" || coarseReady(d);
+// A kit can be ready before the final detail confirms the result. Delay only
+// the person's line. Keep the independent kit event at the original move.
+const pendingKitDetail = (d: RunData) => readyKit(d) && !runAccess.get(d)?.detailed;
+const clearingKit = (d: RunData) => atResult(d) && !hideKitSteps(d) && (d.kit_state === "payment_pending" || d.step?.code === "kit_clearing");
+function reviewResultOnly(d: RunData): boolean {
+  return conflictingKitEnd(d) || offerSuppressed(d) || (!!runAccess.get(d)?.measurementReview &&
+    !awaitingSettlement(d) && !unpaid(d) && !clearingKit(d) && (!readyKit(d) || coarseReady(d)));
 }
 
 function runResultOf(d: RunData, text: string, here = true): Result {
+  if (conflictingKitEnd(d)) return reviewStatus(d);
+  if (reviewResultOnly(d)) return { command: "run", data: reportedRun(d), text, exit: "refused" };
   // An unpaid kit: the person pays on the run's page, and the agent waits on the run until it is done, the one wait
-  // that both human.wait_command and next name. A plain read names no new sign-in for a quote that ended: only the wait
-  // on the agent's own run does (askAgainNext), so an agent that reads an old run never starts a sign-in the person did
-  // not ask for.
-  const next = unpaid(d) ? [runUntilDone(d.id)] : pullNext(d, here);
-  return { command: "run", data: d, text, ...(unpaid(d) ? { human: payFor(d) } : {}), ...(next.length ? { next } : {}) };
+  // that both human.wait_command and next name. Reading an old run never starts a new sign-in.
+  const next = unpaid(d) || clearingKit(d) || awaitingSettlement(d) ? [runUntilDone(d.id)] : pullNext(d, here);
+  const human = unpaid(d) ? payFor(d) : undefined;
+  const shownOrderPage = (d.step?.code === "pay_run" || d.step?.code === "start_run") && human?.link === d.run_url
+    ? d.run_url : undefined;
+  return { command: "run", data: reportedRun(d), text, ...(human ? { human } : {}),
+    ...(shownOrderPage ? { shownOrderPage } : {}), ...(next.length ? { next } : {}) };
 }
 
 /**
- * The step after a quote that ended before it was paid: the same ask is refused from the sign-in that made it (it stored
- * its one order), so the next step is a sign-in that may ask again, which the workspace owner authorizes. Nothing for any
- * other run, nor for a RIGHTNOW_TOKEN (`fixed`), which login refuses while it is set.
+ * A saved login can still have the request scope after its order ended. Plain
+ * login --request would reuse it. Never suggest replacing it automatically.
  */
-function askAgainNext(d: RunData, fixed: boolean): Next[] {
-  return endedKind(d) === "quote_ended" && !fixed ? [nextStep(["login"], null, { request: true })] : [];
+function expiredNext(d: RunData, fixed: boolean): Next[] {
+  return endedKind(d) === "quote_ended" && !fixed && !scopedRead() ? [nextStep(["whoami"], null)] : [];
 }
 
-/** Whether an order's answer names the owner's payment (or Start) as its next step: its step, else its waiting_on. */
-function ownerPaysNext(o: OrderData): boolean {
-  const step = o.step !== null && o.step.code !== "unknown" ? o.step : null;
-  return step !== null ? step.code === "pay_run" || step.code === "start_run" || step.code === "add_funds" : o.waiting_on === "payment";
+/** Compare only console addresses. An API workspace ID is in a different namespace. */
+function sameConsoleRun(receipt: Record<string, unknown>, d: RunData, checked?: string): boolean {
+  // Ignore an absent legacy field. Never repair an explicitly contradictory receipt into an invitation.
+  if ((checked || unpaid(d) || needsKitDetail(d)) &&
+      [receipt.run_url, receipt.pay_url].some(v => v != null && !suppliedOrderPage(v, d.id))) return false;
+  const addresses = [receipt.run_url, receipt.pay_url, d.run_url]
+    .map(v => suppliedOrderPage(v, d.id)?.replace(/\?tab=kit#run-kit$/, ""))
+    .filter((v): v is string => v !== undefined);
+  const named = addresses.filter(v => v !== runPage(d.id));
+  if (new Set(named).size > 1) return false;
+  // An unscoped link cannot replace a named workspace, even on the Kit tab.
+  if ((unpaid(d) || needsKitDetail(d)) && named.length && addresses.length !== named.length) return false;
+  if (!checked) return true;
+  const page = named[0];
+  if (!page) return !unpaid(d) && !needsKitDetail(d);
+  const start = startUrlOf(page.slice(0, -d.id.length) + "new");
+  return start !== null && startAddressHash(start) === checked;
 }
 
-/** Whether `url` is a run page RightNow named (orderPage kept it), not the CLI's own fallback address for the run. */
-const named = (url: string, id: string): boolean => url !== runPage(id);
-
-/**
- * An order's answer with what its run read says now: who it waits on, its step, and its page when the read names one. Its ask-time words (state, unquoted, gain_state, why, declined_reason) stay as RightNow answered them.
- */
+/** A replay carries the current run's action and address, never an old payment link. */
 function orderNow(o: OrderData, d: RunData): OrderData {
-  const page = named(d.run_url, o.id) ? d.run_url : null;
-  return { ...o, waiting_on: d.waiting_on, step: d.step, ...(page ? { link: page, run_url: page } : {}) };
-}
-
-/** An order as its run read names it, when no answer of the ask is at hand: requested while it waits on its quote, else quoted. */
-function orderFromRun(d: RunData): OrderData {
-  const quoting = d.state === "waiting" && (d.waiting_on === "quote" || d.step?.code === "quote_by_hand" || d.step?.code === "add_funds");
-  return { id: d.id, state: quoting ? "requested" : "quoted", unquoted: null, gain_state: null, waiting_on: d.waiting_on,
-    link: d.run_url, step: d.step, run_url: d.run_url, why: null, declined_reason: d.declined_reason };
+  return { ...o, waiting_on: d.waiting_on, step: d.step, link: ownerPage(d), run_url: d.run_url };
 }
 
 /**
@@ -2201,37 +3491,33 @@ function orderFromRun(d: RunData): OrderData {
 const overNoKit = (d: RunData): boolean => (d.state === "no_gain" || d.state === "failed" || endedStep(d) || endedKind(d) !== null) && d.kit_state !== "ready";
 
 /**
- * The scope refusal of an ask whose order, the one this sign-in stored, is over with no kit to come (`d`, its run read
- * now). RightNow keeps the first answer of an ask for good and a sign-in stores one order, so asking again from this
- * sign-in only gives that order back, never a new one: the one way on is a sign-in the owner approves to ask again. The
- * ended order is named (data.order_id, and its page in the hint) for the person to see. A RIGHTNOW_TOKEN cannot sign in
- * again in place (login refuses while it is set), so its way on is a new token, as the scope refusal of such a token says.
+ * A repeated submission can return an old order even after it ended. Keep its ID
+ * and page visible. A new request needs a separate decision and a fresh check.
+ * A fixed token cannot sign in again here. Never offer a login as an automatic next step.
  */
 export function orderEnded(d: RunData, fixed: boolean): CliError {
   const way = fixed
-    ? "Unset RIGHTNOW_TOKEN and run `rightnow login --request --json`, or set a token from a sign-in made that way."
-    : "To ask again, ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner authorizes a sign-in that may ask. Then run the same command again.";
+    ? "Keep RIGHTNOW_TOKEN unchanged. For a new run, use a separate terminal without that setting."
+    : "Confirm the original workspace with `rightnow whoami --json`.";
   return new CliError("insufficient_scope", `This sign-in's one run, ${d.id}, has ended with no kit to come, so this sign-in may not ask again.`, "auth",
-    `Nothing new was asked. Show the person the ended run: ${d.run_url}. ${way}`,
-    { data: { order_id: d.id, run_state: d.state }, ...(fixed ? {} : { next: [nextStep(["login"], null, { request: true })] }) });
+    `No new run was requested. View the ended run at ${d.run_url} ${way} Only for a new run, have the owner authorize ` +
+    "`rightnow login --new --request --json` for that workspace. Confirm the workspace again and review a fresh `rightnow check`. Never replay the old submission.",
+    { data: { order_id: d.id, run_state: d.state }, ...(fixed ? {} : { next: [nextStep(["whoami"], null)] }) });
 }
 
 /**
  * An order this ask made before, handed on as it stands now (`d`, its run read): RightNow gave back the first answer
- * and the run has moved on since, or it refused the ask for its scope and named this sign-in's own order
- * (data.order_id). Nothing new was asked, and no second approval is needed. The run's own block and pay block, as
- * `rightnow run` gives them, under one line that says so, and the one wait line while it still moves (the pull once its
- * kit is ready). data is the order (`stored`, the answer RightNow gave back, else read from the run) as it stands now,
+ * and the run has moved on since. The current status determines any payment or kit action.
  * with already_asked and the run's own state word (run_state).
  */
-function askedBefore(d: RunData, model: string, here: boolean, stored?: OrderData): Result {
+function askedBefore(d: RunData, model: string, here: boolean, stored: OrderData): Result {
   const over = settled(d) || endedStep(d);
   const person = unpaid(d);
   const next = person || !over ? [runUntilDone(d.id)] : pullNext(d, here);
   const pull = pullLine(d, here);
   // A step only the person takes comes alone, after the block (emit adds it): no second "next" line beside it.
   const tail = pull !== null ? [pull] : person || over ? [] : [`Next: ${nextLine(runWatch(d.id))}`];
-  const order = stored ? orderNow(stored, d) : orderFromRun(d);
+  const order = orderNow(stored, d);
   return {
     command: "optimize",
     data: { ...order, already_asked: true, run_state: d.state },
@@ -2255,6 +3541,14 @@ const START_RETRY_AFTER_MAX_MS = START_WAIT_MAX_S * 1000;
 /** How a wait for Start ended: the run the check named, a stop (Ctrl-C, an MCP cancel), or its time ran out. */
 export type StartWaitEnd = { id: string } | { stopped: true } | { timed_out: true };
 
+function startRetryDelay(e: unknown, pause: number): number {
+  if (!(e instanceof CliError) || !retrySafe(e.code)) throw e;
+  const requested = e.data?.retry_after_s;
+  return typeof requested === "number" && requested > 0
+    ? Math.min(requested * 1000, START_RETRY_AFTER_MAX_MS)
+    : Math.min(pause * 2, START_PAUSE_MAX_MS);
+}
+
 /**
  * Reads the check until it names a run, `capS` seconds at most, on `clock` (a test's stand-in, else the real one). The
  * first read is the caller's, at 0; this reads every RUN_POLL_MS after it. A read RightNow did not answer (retrySafe)
@@ -2262,26 +3556,30 @@ export type StartWaitEnd = { id: string } | { stopped: true } | { timed_out: tru
  * START_PAUSE_MAX_MS; any other refusal ends the wait as itself. The time left is read again on every wake, so no read
  * goes out at or past the limit: a 1 s wait reads only the caller's read at 0.
  */
-export async function startWait(o: { capS: number; clock?: WaitClock; signal?: AbortSignal; read: (signal?: AbortSignal) => Promise<CheckData> }): Promise<StartWaitEnd> {
+export async function startWait(o: { capS: number; firstPauseMs?: number; clock?: WaitClock; signal?: AbortSignal; read: (signal?: AbortSignal) => Promise<CheckData> }): Promise<StartWaitEnd> {
   const clock = o.clock ?? realClock;
   const tick = monoOf(clock);
-  const start = tick();
-  const left = () => o.capS * 1000 - (tick() - start);
-  let pause = RUN_POLL_MS;
-  while (left() > 0) {
-    await clock.sleep(Math.min(pause, left()), o.signal);
+  const deadline = tick() + o.capS * 1000;
+  let pause = o.firstPauseMs ?? RUN_POLL_MS;
+  while (tick() < deadline) {
+    // Timers can wake slightly early. Keep the full delay, including a server's Retry-After.
+    const due = Math.min(deadline, tick() + pause);
+    for (let ms = due - tick(); ms > 0 && !o.signal?.aborted; ms = due - tick()) {
+      await clock.sleep(Math.ceil(ms), o.signal);
+    }
     if (o.signal?.aborted) return { stopped: true };
-    if (left() <= 0) break;
+    const left = deadline - tick();
+    if (left <= 0) break;
     try {
-      const c = await o.read(o.signal);
+      // /check is a read. A stalled status reply must not keep a cancelled or expired wait alive.
+      const c = await within((signal) => o.read(signal), left, o.signal);
+      if (c === LATE) return o.signal?.aborted ? { stopped: true } : { timed_out: true };
       if (c.open_order_id) return { id: c.open_order_id };
       pause = RUN_POLL_MS;
     } catch (e) {
       if (o.signal?.aborted) return { stopped: true };
       // A refusal that will not change ends the wait as itself; only a read RightNow could not answer waits on.
-      if (!(e instanceof CliError) || !retrySafe(e.code)) throw e;
-      const asked = typeof e.data?.retry_after_s === "number" && e.data.retry_after_s > 0 ? Math.min(e.data.retry_after_s * 1000, START_RETRY_AFTER_MAX_MS) : null;
-      pause = asked ?? Math.min(pause * 2, START_PAUSE_MAX_MS);
+      pause = startRetryDelay(e, pause);
     }
   }
   return { timed_out: true };
@@ -2308,86 +3606,179 @@ export function startLink(base: string, c: Pick<CheckData, "model" | "gpu" | "co
   return s === "" ? base : `${base}?${s}`;
 }
 
-/** The run the person started on the Start page, as the order command hands it on: its block, its next step. */
-function startedRun(d: RunData, model: string, here: boolean): Result {
-  const over = settled(d) || endedStep(d);
-  const person = unpaid(d);
-  const next = person || !over ? [runUntilDone(d.id)] : pullNext(d, here);
-  const pull = pullLine(d, here);
-  const tail = pull !== null ? [pull] : person || over ? [] : [`Next: ${nextLine(runUntilDone(d.id))}`];
-  return {
-    command: "optimize",
-    data: { ...orderFromRun(d), started_on_start_page: true, run_state: d.state },
-    text: [`View the run at ${d.run_url}`, `${marks().done} The run for ${model} started on the Start page: ${d.id}.`, runBlock(d, false, here), ...tail].join("\n"),
-    ...(person ? { human: payFor(d) } : {}),
-    ...(next.length ? { next } : {}),
-  };
+// A wait counts all elapsed time, including preparation and a submission.
+// Only reads use the timer. An in-flight order must keep its original answer.
+function startWindow(io: Io, wait: boolean, timeoutS?: number) {
+  const tick = monoOf(realClock), begin = tick();
+  const end = begin + Math.min(timeoutS ?? START_WAIT_DEFAULT_S, io.waitCapS ?? Infinity) * 1000;
+  const left = () => end - tick();
+  const waited = () => Math.round((tick() - begin) / 1000);
+  async function read<T>(work: (signal?: AbortSignal) => Promise<T>): Promise<T | typeof LATE> {
+    if (io.signal?.aborted) return LATE;
+    if (!wait) return work(io.signal);
+    const ms = left();
+    return ms <= 0 ? LATE : within(work, ms, io.signal);
+  }
+  return { wait, left, waited, read };
 }
 
 /**
  * The order ask while RightNow's Start is open (2.6.17, POST /optimizations answered start_open: nothing was stored).
  * The run starts on the workspace's Start page, so the person gets that page filled in with what the check confirmed
  * (startLink), in one human block (start_run), and the agent gets the same ask with --wait as its one next step. A
- * model that already has an open run is that run, never a second: it is said as an open run, since the CLI cannot know
- * it came from Start (it may be older, or wait on its payment). With `wait`, the check is read again every few seconds
- * until it names a run, which is the one the person started (started_on_start_page), handed on; or the time runs out
- * (exit 7) or Ctrl-C stops the wait (exit 130), with the same wait as next. A read RightNow does not answer (the
- * network, a busy RightNow: retrySafe) waits on, for the time RightNow asked (up to an hour) or twice the last pause up
+ * matching open run could belong to another request. With wait, poll the check
+ * until an open run needs the person's confirmation, the time runs out
+ * (exit 7) or Ctrl-C stops the wait (exit 130). Without an ID, only list runs in the same workspace, never ask again.
+ * A read RightNow does not answer (the network, a busy RightNow: retrySafe) waits on, for the time RightNow asked (up to an hour) or twice the last pause up
  * to a minute (startWait); any other refusal (signed out, forbidden, closed) will not change, so it ends the wait as that
  * error. Before the wait the person's step goes out once: as text at a terminal, as the run_waits_on_person event
  * (action start_run) to an agent. Without an address RightNow named, the refusal stands as it came.
  */
 async function startHandoff(o: {
-  session: Session; io: Io; model: string; body: Record<string, unknown>; target: Target | null;
-  again: Record<string, string | undefined>; here: boolean; refusal: CliError; wait: boolean; timeoutS: number | undefined;
+  session: Session; io: Io; model: string; body: Record<string, unknown>; ask: ReturnType<typeof oneJobAsk>;
+  sameSignIn?: () => void;
+  again: OrderFlags; refusal: CliError | null; window: ReturnType<typeof startWindow>;
+  workspaceId: string | undefined; addressHash: string | undefined;
 }): Promise<Result> {
-  const check = async (signal?: AbortSignal): Promise<CheckData | null> => {
+  o.io.order = "checking";
+  const { read, wait, left, waited } = o.window;
+  const check = async (signal?: AbortSignal) => {
     try {
-      const r = await authed<Record<string, unknown>>(o.session, { method: "POST", path: "/check", body: o.body, ...(signal ? { signal } : {}) });
-      return readCheck(r.body ?? {});
-    } catch {
-      return null;
+      const r = await authed<Record<string, unknown>>(o.session, { method: "POST", path: "/check", body: o.body, signal }, o.sameSignIn);
+      const { read, noRun, notYet, notYetWord } = checkDecision(r.body ?? {}, o.model, o.ask, true, o.again.revision);
+      return { ...read, noRun, notYet, notYetWord };
+    } catch (error) {
+      // The first status read can fail in the original command, before there is a generated wait.
+      if (error instanceof CliError) throw Object.assign(error, { startRead: true });
+      throw error;
     }
   };
-  const found = async (id: string, started: boolean): Promise<Result> => {
-    const d = await readRun(o.session, id).catch(() => null);
-    if (d !== null) return started ? startedRun(d, o.model, o.here) : askedBefore(d, o.model, o.here);
-    const said = started ? `The run for ${o.model} started on the Start page: ${id}.` : `This model already has an open run: ${id}. No second run was made.`;
-    return { command: "optimize", data: { id, ...(started ? { started_on_start_page: true } : { already_asked: true }) }, text: `${marks().done} ${said}\nNext: ${nextLine(runUntilDone(id))}`, next: [runUntilDone(id)] };
-  };
-  const first = await check();
-  if (first?.open_order_id) return found(first.open_order_id, false);
-  const named = startUrlOf(o.refusal.data?.start_url);
+  const named = startUrlOf(o.refusal?.data?.start_url);
+  const changedAddress = () => new CliError("other_workspace", "The Start page does not match this workspace.",
+    "auth", "Check the signed-in workspace before continuing.");
+  if (o.addressHash && named && startAddressHash(named) !== o.addressHash) throw changedAddress();
+  let firstPauseMs = RUN_POLL_MS;
+  const initial = await read(check).catch((e) => {
+    firstPauseMs = startRetryDelay(e, RUN_POLL_MS);
+    return null;
+  });
+  const first = initial === LATE ? null : initial;
   const base = first?.start_url ?? named;
-  if (base === null || base === undefined) throw o.refusal;
-  const link = startLink(base, first, o.target);
-  const waitLine = nextStep(["optimize"], { name: "model", value: o.model }, { ...o.again, wait: true, ...(o.timeoutS !== undefined ? { timeout: String(o.timeoutS) } : {}) });
-  const human: Human = { action: "start_run", link, say: startPageSay(link), wait_command: nextLine(waitLine, true) };
-  const data = { asked: false, start_open: true, start_url: link, model: o.model };
+  // These validated addresses identify a console workspace. The saved sign-in has an API workspace id,
+  // in a different namespace. Its --workspace pin was checked separately against the slug from /me.
+  const checkWorkspace = (c: CheckData | null) => {
+    const address = c?.start_url;
+    if (address && ((o.addressHash && startAddressHash(address) !== o.addressHash) ||
+        (named && named !== address) || (base && base !== address))) {
+      throw changedAddress();
+    }
+  };
+  checkWorkspace(first);
+  const review = linkReview(o, first);
+  function unconfirmed(stopped: boolean, unlinked = false): Result {
+    const elapsed = waited();
+    const workspace = o.again.workspace;
+    const lookup = o.workspaceId ? nextStep(["runs"], null, { workspace, "workspace-id": o.workspaceId }) : null;
+    const text = [
+      `${marks().going} ${stopped ? "Stopped waiting" : "Wait ended"} after ${span(elapsed)}. No run ID was confirmed.`,
+      ...(unlinked ? ["An open run was found. Its ID could not be linked to this Start."] : []),
+      "A run may have started. Do not submit again.",
+      lookup ? "Check this workspace for the run ID. Confirm it before continuing." : "Confirm the original workspace and run ID before continuing.",
+      ...(lookup ? [shellLine(lookup, o.io)] : []),
+    ].join("\n");
+    return {
+      command: "optimize", text, exit: stopped ? "stopped" : "network",
+      data: { asked: false, start_open: true, model: o.model, start_review: review, waited_s: elapsed, started: null,
+        ...(unlinked ? { review_required: true } : {}),
+        ...(stopped ? { stopped: true, start_unconfirmed: true } : {}), ...(lookup ? { lookup_requires_permission: true } : {}) },
+      ...(lookup ? { next: [lookup] } : {}),
+    };
+  }
+  // An interrupted submission can receive start_open just as the user leaves.
+  // A new browser action would invite a second attempt.
+  if (o.io.signal?.aborted) return unconfirmed(true);
+  if (!o.refusal) {
+    // A transient first failure carries no address to compare. Continue the same read-only
+    // wait after its retry delay. A delivered reply without an address cannot be used.
+    if (first && !first.start_url) return unconfirmed(o.io.signal?.aborted === true);
+    if (first?.open_order_id) return unconfirmed(o.io.signal?.aborted === true, true);
+    return waitForOpen();
+  }
+  if (first?.open_order_id) {
+    // A check only identifies a model's open run. It never proves which request created it.
+    const open = first.open_order_id;
+    return { command: "optimize", exit: "refused",
+      data: { asked: false, started: null, open_order_id: open, review_required: true, start_review: review },
+      text: "Open run " + open + ". Confirm the run ID in the original workspace. Do not submit again." };
+  }
+  // This is the first invitation, before any browser step or progress event. A later refusal overrides
+  // the earlier start_open address. A generated wait and any pre-existing run were handled above.
+  if (first?.noRun) {
+    const hint = "Do not submit again. Review the settings before checking a change.";
+    if (first.notYet) {
+      const reason = first.notYetWord;
+      // Only the matching Check can supply a file detail. A direct refusal cannot.
+      const detail = fileReason(reason, first.why) ? { why: first.why } : {};
+      throw new CliError("not_yet", notYetSay(reason, first.why), "refused", hint,
+        reason && reason !== "unknown" ? { data: { not_yet: reason, ...detail } } : {});
+    }
+    const why = first.why;
+    const reason = why && why !== "unknown" ? " because " + CANNOT_RUN_WORDS[why]
+      : first.reach === "cannot_run" && first.declined_reason === "model_unreadable" ? " because " + UNREAD_MODEL : "";
+    throw new CliError("engine_cannot_run", "The latest check ruled out this run" + reason + ".", "refused", hint);
+  }
+  if (first?.start_open === false) {
+    throw new CliError("request_closed", "The latest check says the Start page is closed.", "refused",
+      "Do not submit again. If you already started a run, confirm its ID in the original workspace.");
+  }
+  if (!base) throw o.refusal;
+  const notice = linkNotice(review);
+  // Do not put a different model or a combination of type and count that was never requested into the Start link.
+  const selected = first && { ...first, ...(review.different.includes("model") ? { model: null } : {}),
+    ...(review.different.includes("hardware") ? { gpu: null, count: null } : {}) };
+  const link = startLink(base, selected, o.ask.target);
+  const waitLine = wait ? null : continueOrder(o.session, o.model, o.body, o.again, true, base);
+  const human: Human = { action: "start_run", link, say: [notice, startPageSay(link)].filter(Boolean).join(" "), wait_command: waitLine ? nextLine(waitLine, true) : "" };
+  const data = { asked: false, start_open: true, start_url: link, model: o.model, start_review: review };
   const m = marks();
-  const head = `${m.going} RightNow starts this run on the Start page. Nothing was asked here.`;
-  if (!o.wait) return { command: "optimize", data, text: head, human, next: [waitLine] };
+  const head = waitLine?.tool === "rightnow_optimize"
+    ? [m.going + " " + orderWorkspace(o.again) + " · No order", linkNotice(review, true)].filter(Boolean).join("\n")
+    : [m.going + " No order was created here. Review At most and the terms.", notice, orderWorkspace(o.again)].filter(Boolean).join("\n");
+  if (waitLine) {
+    const text = o.workspaceId ? head : head + "\nCheck the workspace ID and slug first, with permission. Stop if either is missing. Do not submit again.";
+    return { command: "optimize", data, text, human, next: [waitLine] };
+  }
   // The person's step comes before the wait, which can take minutes: at a terminal as text, to an agent as the one
   // structured event a run waiting on a person sends (on stderr under --json, a progress note over MCP), never a
   // second document on stdout.
-  if (!o.io.json) o.io.err([head, ...humanLines(human).slice(0, 2), `${m.going} Waiting for Start. Ctrl-C stops waiting, never a run.`].join("\n"));
-  event(o.io, { event: "run_waits_on_person", action: "start_run", link });
-  const capS = Math.min(o.timeoutS ?? START_WAIT_DEFAULT_S, o.io.waitCapS ?? Infinity);
-  const started = Date.now();
-  const waited = () => Math.round((Date.now() - started) / 1000);
-  const end = await startWait({
-    capS,
-    ...(o.io.signal ? { signal: o.io.signal } : {}),
-    read: async (signal) => readCheck((await authed<Record<string, unknown>>(o.session, { method: "POST", path: "/check", body: o.body, ...(signal ? { signal } : {}) })).body ?? {}),
-  });
-  if ("id" in end) return found(end.id, true);
-  if ("stopped" in end) return { command: "optimize", data: { ...data, waited_s: waited(), stopped: true }, text: `${m.going} Stopped waiting after ${span(waited())}. Nothing was asked: the Start page still starts the run.\nNext: ${nextLine(waitLine)}`, human, next: [waitLine], exit: "stopped" };
-  return { command: "optimize", data: { ...data, waited_s: waited(), started: false }, text: `${m.going} Not started after ${span(waited())}. ${WAIT_ENDED}`, human, next: [waitLine], exit: "network" };
+  if (initial !== LATE && !o.io.signal?.aborted && left() > 0) {
+    if (!o.io.json) o.io.err([head, ...humanLines(human).slice(0, 2), `${m.going} Waiting for Start. Ctrl-C stops waiting, never a run.`].join("\n"));
+    event(o.io, { event: "run_waits_on_person", action: "start_run", link });
+  }
+  return waitForOpen();
+
+  async function waitForOpen(): Promise<Result> {
+    const end: StartWaitEnd = o.io.signal?.aborted ? { stopped: true } : initial === LATE ? { timed_out: true } : await startWait({
+      capS: left() / 1000, firstPauseMs,
+      ...(o.io.signal ? { signal: o.io.signal } : {}),
+      read: async (signal) => {
+        const reply = await check(signal);
+        checkWorkspace(reply);
+        if (!o.refusal && !reply.start_url) throw new CliError("workspace_unverified",
+          "The Start address could not be verified.", "auth", "Confirm the original workspace and run ID. Do not submit again.");
+        return reply;
+      },
+    });
+    // A later open order may be someone else's, even after an identical check. Never read or act on it here.
+    if ("id" in end) return unconfirmed(o.io.signal?.aborted === true, true);
+    // The page may have started a run even when the last check returned no ID. No second Start or optimize.
+    return unconfirmed("stopped" in end);
+  }
 }
 
 /** What marks a run's progress: its state, its kit's state, who it waits on and since when it is held, its trace, its result's end, grade, rows and yes on identical outputs, its newest kit, its next step, and whether no kit is sold for it. */
 export function progressKey(d: RunData): string {
-  return JSON.stringify([d.state, d.kit_state, d.waiting_on, d.held_at, d.trace?.accepted ?? null, d.result?.end ?? null, d.result?.grade ?? null, d.result?.rows.map((r) => r.state) ?? null, d.result?.identical_on_tested ?? null, d.kit?.kit_id ?? null, d.kit?.state ?? null, d.step?.code ?? null, d.step?.until_utc ?? null, d.kit_not_taken ?? null]);
+  return JSON.stringify([d.state, d.kit_state, d.waiting_on, d.held_at, d.trace?.accepted ?? null, d.trace?.rows ?? null, d.result?.end ?? null, d.result?.grade ?? null, d.result?.rows.map((r) => r.state) ?? null, d.result?.identical_on_tested ?? null, d.kit?.kit_id ?? null, d.kit?.state ?? null, d.step?.code ?? null, d.step?.until_utc ?? null, d.kit_not_taken ?? null, d.buyer_stopped ?? null, d.run_cancelled ?? null]);
 }
 
 /**
@@ -2395,9 +3786,10 @@ export function progressKey(d: RunData): string {
  * its order's step, says so), or its kit is ready to pull (or verified) and no newer kit waits on a payment.
  */
 export function settled(d: RunData): boolean {
-  if (d.state === "no_gain" || d.state === "failed" || endedStep(d) || endedKind(d) !== null || d.kit_not_taken === true) return true;
-  const newerWaits = d.kit !== null && (d.kit.state === "locked" || d.kit.state === "payment_pending");
-  return (d.kit_state === "ready" || d.state === "verified") && !newerWaits;
+  if (awaitingSettlement(d)) return false;
+  if (noKitEnd(d)) return true;
+  if (kitOnHold(d)) return false;
+  return readyKit(d);
 }
 
 /** Steps that end an order without a kit to come: nothing on RightNow's side moves it any more. */
@@ -2415,7 +3807,8 @@ export const endedStep = (d: { step?: Step | null }): boolean => (d.step ?? null
  */
 export function waitEnds(d: RunData, first: RunData): boolean {
   if (settled(d)) return true;
-  if (d.kit_state === "payment_pending" && first.kit_state !== "payment_pending") return true;
+  if (!kitOnHold(d) && (d.kit_state === "payment_pending" || d.step?.code === "kit_clearing")
+      && first.kit_state !== "payment_pending" && first.step?.code !== "kit_clearing") return true;
   return unpaid(d) && progressKey(d) !== progressKey(first);
 }
 
@@ -2455,7 +3848,15 @@ async function within<T>(work: (signal: AbortSignal) => Promise<T>, ms: number, 
   p.catch(() => {});
   try {
     const r = await Promise.race<T | typeof LATE>([p, sleep(Math.min(ms, 2_147_483_647), timer.signal).then((): typeof LATE => LATE)]);
-    if (r === LATE) reads.abort();
+    if (r === LATE) {
+      reads.abort();
+      if (outer?.aborted) {
+        // An interrupt can beat the parser of a reply already in memory. Let that turn finish
+        // before suggesting a resume. Never wait on I/O or treat late success as an approval.
+        const parsed = p.then(() => {}, (e: unknown) => { if (isRunMismatch(e)) throw e; });
+        await Promise.race([parsed, new Promise<void>((done) => setImmediate(done))]);
+      }
+    }
     return r;
   } finally {
     timer.abort();
@@ -2498,21 +3899,30 @@ export interface Waited {
  * not say), the cursor past the events read, whether more wait to be read, and the page's events, each read member by
  * member as `rightnow logs` reads them (logs/logs.ts pageFrom: one reader, not two).
  */
-interface Pace {
-  order_state: string;
-  poll_after_s: number | null | undefined;
-  next: string | null;
-  more: boolean;
-  events: RunEvent[];
-}
+type Pace = ReturnType<typeof pageFrom>;
+type Attempt = Pick<Pace, "attempt" | "restarted">;
 
 async function readPace(session: Session, id: string, after: string | null, o: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Pace> {
   const q = new URLSearchParams();
   if (after !== null) q.set("after", after);
   q.set("limit", "200");
   const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${id}/events?${q}`, ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(o.signal ? { signal: o.signal } : {}) });
-  const page = pageFrom(r.body ?? {});
-  return { order_state: page.order_state, poll_after_s: page.poll_after_s, next: page.next, more: page.more, events: page.events };
+  return pageFrom(r.body ?? {});
+}
+
+/** A first-attempt end can predate a restart. An optional read gets at most
+ * one second of the current MCP wait. Never use it to authorize an action. */
+async function runningAgain(session: Session, id: string, ms: number, outer?: AbortSignal): Promise<boolean> {
+  const answer = await within(signal => authed<Record<string, unknown>>(session, {
+    method: "GET", path: "/optimizations/" + id + "/detail", timeoutMs: ms, retry: false, signal,
+  }).catch(optionalRunFailure), ms, outer);
+  if (!answer || answer === LATE || answer.body?.id !== id) return false;
+  const raw = obj(answer.body.live);
+  const live = readRunLive(raw, id);
+  // The detail's stage and last event can lag the lease. Only use the
+  // matching live identity, start time and explicit running restart.
+  return raw.id === id && live?.phase === "running" && live.started_again && live.started_at !== null &&
+    raw.ended_at === null && raw.result === null && !live.stop.requested_at;
 }
 
 /** The pace RightNow asks for, kept between 1 s and 5 minutes whatever it says. */
@@ -2527,11 +3937,25 @@ export const RUN_SAFETY_MS = 300_000;
  */
 export interface RunFeed {
   cursor: string | null;
+  /** Keep the latest known attempt with the cursor across watch rounds. */
+  newestAttempt?: number;
+  /** The latest accepted attempt across concurrent waits for this exact run. */
+  sharedAttempt?: { latest: number };
   order_state: string | null;
   /** The events read is not there (404), refused or does not say its pace, or said nothing moves any more: the run is read every RUN_POLL_MS. */
   off: boolean;
   /** When the events read is due next by the wait's clock (RightNow's pace after the last one), so the next wait keeps it. */
   due_at?: number;
+  /** A failed read still pending across watch rounds. Times are on the wait's forward-only clock. */
+  retry?: { error: CliError; run: boolean; at: number; final: boolean };
+}
+
+/** A timer can wake early. The deadline, or cancellation, releases the next request. */
+async function sleepTo(clock: WaitClock, at: number, signal?: AbortSignal): Promise<void> {
+  const tick = monoOf(clock);
+  do {
+    await clock.sleep(Math.max(0, Math.ceil(at - tick())), signal);
+  } while (!signal?.aborted && tick() < at);
 }
 
 /**
@@ -2559,8 +3983,10 @@ export async function waitForRun(o: {
   until?: "move" | "settled";
   /** A watch's place in the events read, kept from one wait to the next. With it, a wait for one move follows the events read too. */
   feed?: RunFeed;
+  /** Pause a redirected watch before polling for more output. */
+  watchDrain?: () => Promise<boolean>;
   /** The events each read of the events read brings, oldest first, as `rightnow logs` reads them. */
-  onEvents?: (events: RunEvent[]) => void;
+  onEvents?: (events: RunEvent[], page: Attempt) => void;
   /** Each read of the run itself, as it comes back. */
   onRead?: (d: RunData) => void;
   /** How long the wait sleeps before its first read (default RUN_POLL_MS): a watch reads the events at once. */
@@ -2575,6 +4001,12 @@ export async function waitForRun(o: {
    * wait pauses by its own pace.
    */
   onLost?: (e: CliError) => number;
+  /** A non-interactive watch limits a lost connection from its last answer, even across rounds. */
+  reconnectEnd?: () => number;
+  /** Return the changed reading to a waiting caller before any owner prompt. A watch keeps following. */
+  stopOnConflict?: boolean;
+  /** A scoped MCP wait may have just lost the previous process's attempt history. */
+  checkFirstEnd?: boolean;
   /** Each read that RightNow answered (a watch says it is back after a loss). */
   onBack?: () => void;
 }): Promise<Waited> {
@@ -2585,8 +4017,8 @@ export async function waitForRun(o: {
   const deadline = started + o.capS * 1000;
   const key = progressKey(o.first);
   let last = o.first;
-  // Set by lost() and answered() below: typed so that no narrowing from this first null survives their calls.
-  let failed = null as CliError | null;
+  let settings = observedSettings(o.id) ?? runSettings(o.first);
+  let retry = o.feed?.retry;
   let still = false;
   const done = (): Waited => ({ data: last, changed: progressKey(last) !== key, previous_state: o.first.state, waited_s: Math.max(0, Math.round((tick() - started) / 1000)), settled: settled(last), ...(still ? { still } : {}) });
   // The same end the loop below checks, before its first sleep: a wait whose run is already there ends without one.
@@ -2594,6 +4026,9 @@ export async function waitForRun(o: {
   const feed = o.feed;
   let paced = feed ? !feed.off : o.until === "settled";
   let cursor: string | null = feed?.cursor ?? null;
+  let newestAttempt = feed?.newestAttempt ?? 0;
+  let firstEnd = false;
+  const superseded = (attempt: number) => attempt < Math.max(newestAttempt, feed?.sharedAttempt?.latest ?? 0);
   let orderState: string | null = feed?.order_state ?? null;
   let runReadAt = started;
   const runEveryMs = o.runEveryMs ?? RUN_SAFETY_MS;
@@ -2606,15 +4041,19 @@ export async function waitForRun(o: {
   // The run's last read moved or ended on a wake for the run read alone: it is said only after the events read, so the
   // stages since the last one come before it.
   let pending = false;
-  // The pause onLost asked for after the last read that failed, or null.
-  let lostPause: number | null = null;
-  const lost = (e: CliError): void => {
-    failed = e;
-    lostPause = o.onLost ? o.onLost(e) : null;
+  // Keep the failed endpoint and its full delay together. An events success cannot reset a run outage.
+  const lost = (e: CliError, run = false): void => {
+    const asked = e.data?.retry_after_s;
+    const floor = typeof asked === "number" ? asked * 1000 : 0;
+    // Keep the server's pause even if onLost ends a watch while we hold its final run read.
+    retry = { error: e, run, at: tick() + floor, final: run && stop };
+    if (feed) feed.retry = retry;
+    const pause = o.onLost?.(e) ?? (typeof asked === "number" ? 0 : delay || RUN_POLL_MS);
+    retry.at = Math.max(retry.at, tick() + pause);
   };
   const answered = (): void => {
-    failed = null;
-    lostPause = null;
+    retry = undefined;
+    if (feed) delete feed.retry;
     o.onBack?.();
   };
   const timeoutFor = (left: number): number => Math.max(1_000, Math.min(30_000, left));
@@ -2642,9 +4081,18 @@ export async function waitForRun(o: {
     }
     if (p === LATE) return LATE;
     eventsAt = tick();
+    // An earlier attempt cannot change the cursor or end this feed. Keep
+    // checking the run itself even if the events endpoint stays behind.
+    if (p && p.attempt !== null && superseded(p.attempt)) {
+      answered();
+      delay = Math.max(RUN_POLL_MS, delay);
+      if (feed) feed.due_at = eventsAt + delay;
+      return tick() - runReadAt >= runEveryMs;
+    }
     if (p === null || p.poll_after_s === undefined) {
       paced = false;
       if (feed) feed.off = true;
+      rememberPosition(null);
       delay = RUN_POLL_MS;
       return true;
     }
@@ -2653,17 +4101,23 @@ export async function waitForRun(o: {
     // that says more but brings nothing, or names the same place again, keeps the pace (at least PACE_MIN_MS), so a
     // pager that moves nowhere is never read in a tight loop.
     const onward = p.more && p.events.length > 0 && p.next !== null && p.next !== cursor;
+    firstEnd = o.checkFirstEnd === true && cursor === null && newestAttempt === 0 && p.id === o.id &&
+      p.attempt === 1 && !p.restarted && !p.more && !p.more_expected && p.poll_after_s === null;
     if (p.next !== null) cursor = p.next;
+    rememberPosition(cursor);
     stop = p.poll_after_s === null;
     const readNow = stop || p.order_state !== orderState || tick() - runReadAt >= runEveryMs;
     orderState = p.order_state;
     delay = onward ? 0 : p.poll_after_s === null ? RUN_POLL_MS : Math.min(o.paceMaxMs ?? PACE_MAX_MS, Math.max(PACE_MIN_MS, p.poll_after_s * 1000));
+    newestAttempt = p.attempt ?? newestAttempt;
     if (feed) {
+      feed.newestAttempt = newestAttempt;
+      if (feed.sharedAttempt) feed.sharedAttempt.latest = Math.max(newestAttempt, feed.sharedAttempt.latest);
       feed.cursor = cursor;
       feed.order_state = orderState;
       feed.due_at = eventsAt + delay;
     }
-    if (p.events.length) o.onEvents?.(p.events);
+    if (p.events.length || p.restarted) o.onEvents?.(p.events, p);
     return readNow;
   };
   /**
@@ -2675,43 +4129,39 @@ export async function waitForRun(o: {
     try {
       return await readEvents(left);
     } catch (e) {
-      if (pending && e instanceof CliError) return HELD;
+      if (pending && e instanceof CliError && !isRunMismatch(e)) return HELD;
       throw e;
     }
   };
   for (;;) {
-    let left = deadline - tick();
-    if (left <= 0 || o.signal?.aborted) break;
-    const retry = failed?.data?.retry_after_s;
-    // A watch reads the run itself by runEveryMs, however long RightNow's pace for the events read is, and the events
-    // read only at that pace, however often the run is read.
-    const runDue = paced && o.runEveryMs !== undefined ? Math.max(0, runReadAt + runEveryMs - tick()) : Infinity;
-    const eventsDue = paced ? Math.max(0, eventsAt + delay - tick()) : delay;
-    // A wake for the run read alone: the events read is not due yet, and no read failed (after one, both are read).
-    const runOnly = failed === null && runDue < eventsDue;
-    // After a read that failed, the wait pauses by its pace (RUN_POLL_MS while it has none, as on its first read), or as
-    // onLost asked, never at once, whatever read is due: a RightNow that answers an error at once is never read in a
-    // tight loop.
-    const pause = typeof retry === "number" ? Math.max(retry * 1000, lostPause ?? 0) : failed !== null ? lostPause ?? (delay || RUN_POLL_MS) : Math.min(eventsDue, runDue);
-    await clock.sleep(Math.min(pause, left), o.signal);
+    if (o.watchDrain && !await o.watchDrain()) return done();
+    const by = retry ? Math.min(deadline, o.reconnectEnd?.() ?? Infinity) : deadline;
+    const now = tick();
+    if (now >= by || o.signal?.aborted) break;
+    const runAt = paced && o.runEveryMs !== undefined ? runReadAt + runEveryMs : Infinity;
+    const eventsDue = paced ? eventsAt + delay : now + delay;
+    // During a retry, neither endpoint is due before the full pause. Retry the failed read first.
+    const runOnly = paced && (retry ? retry.run : Math.max(now, runAt) < Math.max(now, eventsDue));
+    await sleepTo(clock, Math.min(by, retry?.at ?? Math.min(eventsDue, runAt)), o.signal);
     // The first sleep is the caller's (firstSleepMs). Without the events read to pace it, every later read of the run
     // is RUN_POLL_MS apart, never at once.
     if (!paced) delay = RUN_POLL_MS;
-    left = deadline - tick();
+    let left = by - tick();
     if (left <= 0 || o.signal?.aborted) break;
-    stop = false;
+    stop = retry?.final ?? false;
     if (paced && !runOnly) {
       const r = await readEventsHeld(left);
       if (r === HELD) return done();
       if (r === "lost") continue;
       if (r === LATE) break;
       if (!r && !pending) continue;
+      if (o.watchDrain && !await o.watchDrain()) return done();
       left = deadline - tick();
       if (left <= 0 || o.signal?.aborted) break;
     }
     let d: RunData | typeof LATE;
     try {
-      d = await within((signal) => readRun(o.session, o.id, { timeoutMs: timeoutFor(left), signal }), left, o.signal);
+      d = await within((signal) => readForAction(o.session, o.id, { timeoutMs: timeoutFor(left), signal, settings }), left, o.signal);
     } catch (e) {
       // A wait RightNow asked for, or a read that did not get through, is waited out. Anything else ends the wait, a 4xx
       // with no code the CLI can read included (the same read gets it again, so waiting it out would only blind the
@@ -2719,21 +4169,23 @@ export async function waitForRun(o: {
       if (!(e instanceof CliError)) throw e;
       try {
         if (e.exit !== "network" || unreadable4xx(e)) throw e;
-        lost(e);
+        lost(e, true);
       } catch (x) {
-        if (pending && x instanceof CliError) return done();
+        if (pending && x instanceof CliError && !isRunMismatch(x)) return done();
         throw x;
       }
       continue;
     }
     if (d === LATE) break;
     answered();
+    settings = observedSettings(o.id) ?? runSettings(d, settings);
     last = d;
     runReadAt = tick();
     pending = false;
     o.onRead?.(d);
+    if ((o.stopOnConflict && offerSuppressed(d)) || disputedOffer(d)) return done();
     const ends = (o.until !== "settled" && progressKey(d) !== key) || (o.until === "settled" ? waitEnds(d, o.first) : settled(d));
-    if (ends && runOnly) {
+    if (ends && runOnly && !stop && o.runEveryMs !== undefined) {
       // Seen on the run read alone: the events read comes first, so the stages since the last one are said before the
       // move or the end, and none is missed at the end. Lost on the way, both are read again after the pause.
       left = deadline - tick();
@@ -2744,14 +4196,42 @@ export async function waitForRun(o: {
     }
     if (ends) return done();
     // RightNow says nothing moves this order any more: the run read is as final as it gets.
-    if (stop) {
+    // A parallel wait can learn of a restart during the final run read.
+    if (stop && !superseded(newestAttempt)) {
+      if (awaitingSettlement(d)) {
+        // A finished feed cannot close the order. Follow status at the usual
+        // interval within this same deadline, without polling the feed again.
+        if (feed) feed.off = true;
+        paced = false;
+        delay = RUN_POLL_MS;
+        continue;
+      }
+      // After a server restart the first page alone cannot disprove a later
+      // attempt. Only the same run's explicit live restart can contradict it.
+      const ms = Math.min(1_000, deadline - tick());
+      if (firstEnd && feed && ms > 0 && !o.signal?.aborted && o.first.state === "measuring" &&
+          d.state === "measuring" && (!d.step || d.step.code === "measuring") && !d.result?.end && !kitOnHold(d)) {
+        // A cancelled check must not commit the disputed page.
+        feed.cursor = cursor = null;
+        feed.order_state = null;
+        rememberPosition(null);
+        const restarted = await runningAgain(o.session, o.id, ms, o.signal);
+        if (superseded(newestAttempt)) continue;
+        if (restarted) {
+          // Reuse the summary-only wait. Never infer an attempt number.
+          feed.off = true;
+          paced = false;
+          delay = RUN_POLL_MS;
+          continue;
+        }
+      }
       still = true;
       return done();
     }
   }
   // The time passed while the events read stayed lost after the run read showed a move or an end: the wait ends with
   // it, never with the failure (the next wait reads on from the same place in the events).
-  if (failed && !pending && !o.signal?.aborted) throw failed;
+  if (retry && !pending && !o.signal?.aborted) throw retry.error;
   return done();
 }
 
@@ -2767,7 +4247,7 @@ export async function waitForRun(o: {
  * RUN_POLL_MS), so a person's terminal is never blank while it waits. `until` and spent_ms are on the clock the rest of
  * the wait counts on, its forward-only one (monoOf), so a wall clock set back or on never stretches the first read.
  */
-export async function firstRead(o: { session: Session; id: string; until: number; again: Next; signal?: AbortSignal; clock?: WaitClock; onLost?: (e: CliError, pauseMs: number) => void }): Promise<{ first: RunData; spent_ms: number }> {
+export async function firstRead(o: { session: Session; id: string; until: number; again: Next; signal?: AbortSignal; opening?: boolean; clock?: WaitClock; onLost?: (e: CliError, pauseMs: number) => void }): Promise<{ first: RunData; spent_ms: number }> {
   const clock = o.clock ?? realClock;
   const tick = monoOf(clock);
   const started = tick();
@@ -2777,7 +4257,7 @@ export async function firstRead(o: { session: Session; id: string; until: number
     if (left <= 0 || o.signal?.aborted) break;
     let d: RunData | typeof LATE;
     try {
-      d = await within((signal) => readRun(o.session, o.id, { timeoutMs: Math.max(1_000, Math.min(30_000, left)), signal }), left, o.signal);
+      d = await within((signal) => readForAction(o.session, o.id, { timeoutMs: Math.max(1_000, Math.min(30_000, left)), signal, opening: o.opening }), left, o.signal);
     } catch (e) {
       if (!(e instanceof CliError) || e.exit !== "network" || unreadable4xx(e)) throw e;
       failed = e;
@@ -2786,12 +4266,7 @@ export async function firstRead(o: { session: Session; id: string; until: number
       o.onLost?.(e, pause);
       // A pause that reaches the wait's end is slept to that end, and the wait ends with this answer: no read goes out
       // at the edge of its time.
-      const rest = Math.max(0, o.until - tick());
-      if (pause >= rest) {
-        await clock.sleep(rest, o.signal);
-        break;
-      }
-      await clock.sleep(pause, o.signal);
+      await sleepTo(clock, Math.min(o.until, tick() + pause), o.signal);
       continue;
     }
     if (d === LATE) break;
@@ -2812,11 +4287,45 @@ function lostWords(e: CliError, pauseMs: number): string {
 }
 
 /**
- * Where the last wait for the end in this process stood in each run's events read (by API and run): the next wait on the
- * same run (the next call of an MCP server) reads on from there, never the whole log again from its first event. A
- * cursor RightNow refused is let go. A terminal that shows the run's stages reads them all, and keeps none.
+ * Resume the next MCP wait from the last event in the same API, known workspace and run.
+ * An unnamed workspace starts each call from the first page. A refused cursor is discarded.
+ * A terminal that shows the run's stages reads them all and keeps none.
  */
-const WAIT_CURSORS = new Map<string, string>();
+const WAIT_CURSORS = new Map<string, {
+  cursor: string | null; attempt: number; shared: { latest: number }; readers: number; revision: number;
+}>();
+
+/** Within an attempt the first completed read wins, even if the cursor text
+ * is unchanged. A confirmed newer attempt supersedes an older one in either order. */
+function waitCursor(key: string | null) {
+  const entry = key ? WAIT_CURSORS.get(key) ?? { cursor: null, attempt: 0, shared: { latest: 0 }, readers: 0, revision: 0 } : null;
+  const revision = entry?.revision;
+  if (entry && key) {
+    entry.readers++;
+    WAIT_CURSORS.set(key, entry);
+  }
+  const feed: RunFeed = {
+    cursor: entry?.cursor ?? null, newestAttempt: entry?.attempt ?? 0, sharedAttempt: entry?.shared,
+    order_state: null, off: false,
+  };
+  return {
+    feed,
+    finish() {
+      if (!entry || !key) return;
+      // An ignored page sets the next poll time but never supplies an order state.
+      const attempt = feed.newestAttempt ?? 0;
+      if ((feed.off || feed.order_state !== null) && attempt === entry.shared.latest &&
+          (entry.revision === revision || attempt > entry.attempt)) {
+        entry.cursor = feed.off ? null : feed.cursor;
+        entry.attempt = attempt;
+        entry.revision++;
+      }
+      // An empty first page of a restart can have no cursor. Keep its attempt
+      // so a delayed terminal page cannot settle the next wait.
+      if (--entry.readers === 0 && entry.cursor === null && entry.attempt <= 1) WAIT_CURSORS.delete(key);
+    },
+  };
+}
 
 /**
  * How a `run --wait --until done` ended, as a closed word, each with its exit code from the CLI's closed list: the kit
@@ -2837,15 +4346,18 @@ export function outcomeOf(w: Waited): Exclude<Outcome, "stopped"> {
   if (d.state === "no_gain") return "no_gain";
   // A run that ended before a result (its quote ended, withdrawn, declined, stopped, cancelled): its own end, never failed.
   if (endedKind(d) !== null) return "ended";
-  // A result no kit is sold for: nothing comes after it, and nothing failed.
+  if (awaitingSettlement(d)) return "timeout";
+  // A final result no kit is sold for needs no further action.
   if (d.kit_not_taken === true) return "ended";
   if (d.state === "failed") return "failed";
   // An order that ended with no kit to come, whatever its state still reads: no_kit is the no-gain end, the rest end it.
   // It is settled too, so it comes before the kit's end.
   if (endedStep(d)) return d.step?.code === "no_kit" ? "no_gain" : "ended";
+  if (kitOnHold(d)) return w.still === true ? "still" : "timeout";
   if (w.settled) return d.state === "verified" ? "verified" : "kit_ready";
-  const newerWaits = d.kit !== null && (d.kit.state === "locked" || d.kit.state === "payment_pending");
-  if (unpaid(d) || d.kit_state === "payment_pending" || ((d.kit_state === "ready" || d.state === "verified") && newerWaits)) return "payment";
+  // A locked kit alone does not mean a payment is due or clearing.
+  if (unpaid(d) || d.kit_state === "payment_pending" ||
+      (atResult(d) && (d.step?.code === "kit_clearing" || d.kit?.state === "payment_pending"))) return "payment";
   // RightNow said nothing moves this order any more, and the run read does not say how it ended: no wait moves it.
   if (w.still === true) return "still";
   return "timeout";
@@ -2873,7 +4385,7 @@ export const STILL_TEXT = "RightNow says nothing moves on this run any more. Its
  * rightnow read more of it. The kit's state is left out: one this CLI does not list (a run with no kit can read so) says
  * nothing new about where the run stands.
  */
-export const STILL_UNREAD_TEXT = "RightNow says nothing moves on this run any more, in a state this rightnow cannot read. Its run page says where it stands. Update rightnow with its installer to read it here.";
+export const STILL_UNREAD_TEXT = `RightNow reports no further changes. This CLI cannot read the run state or next step. Check the run page. ${upgradeAdvice()}`;
 
 /** Whether a run read holds a state or a step whose word this CLI does not know. */
 const unreadRun = (d: RunData): boolean => d.state === "unknown" || d.step?.code === "unknown";
@@ -2883,9 +4395,7 @@ const unreadRun = (d: RunData): boolean => d.state === "unknown" || d.step?.code
  * is the person's), else for one move. Over MCP a call that asked for a longer wait (`timeout`) keeps asking for it.
  */
 function waitAgain(id: string, until: boolean, timeout?: number): Next {
-  const n = nextStep(["run"], { name: "id", value: id }, { wait: true, ...(until ? { until: "done" } : {}), ...(timeout !== undefined ? { timeout: String(timeout) } : {}) });
-  // The tool takes timeout as a number, as its schema says: the argv keeps the text a shell takes.
-  return timeout === undefined ? n : { ...n, arguments: { ...n.arguments, timeout } };
+  return nextStep(["run"], { name: "id", value: id }, { wait: true, until: until ? "done" : undefined, timeout });
 }
 
 /**
@@ -2893,23 +4403,21 @@ function waitAgain(id: string, until: boolean, timeout?: number): Next {
  * the deploy for the Linux machine with the GPUs.
  */
 function waitedResult(w: Waited, until = false, shown: { viewed?: boolean; watched?: boolean; timeout?: number; here?: boolean; fixed?: boolean } = {}): Result {
+  w = { ...w, data: finalReading(w.data) };
   const id = w.data.id;
   const here = shown.here !== false;
+  if (reviewResultOnly(w.data)) return runResultOf(w.data, runText(w.data, here, shown.fixed === true), here);
   const outcome = until ? outcomeOf(w) : null;
   // A run RightNow says nothing moves any more, read in a state this CLI does not know: settled for an agent that waits
   // while data.settled is false, and said as still, so no wait is named again.
   const still = outcome === "still";
-  const data = { ...w.data, changed: w.changed, previous_state: w.previous_state, waited_s: w.waited_s, settled: w.settled || still, ...(still ? { still: true } : {}), ...(outcome ? { outcome } : {}) };
-  // While a kit's payment clears on a machine that cannot serve it, the wait (this call) is itself the step that takes
-  // the kit: pullNext names it again, and it must not be said twice beside itself.
-  const clearing = !here && w.data.kit_state === "payment_pending";
-  const pull = clearing ? [] : pullNext(w.data, here);
+  const data = { ...reportedRun(w.data), changed: w.changed, previous_state: w.previous_state, waited_s: w.waited_s, settled: w.settled || still, ...(still ? { still: true } : {}), ...(outcome ? { outcome } : {}) };
+  const pull = pullNext(w.data, here);
   const person = unpaid(w.data);
   const again = waitAgain(id, until || person, shown.timeout);
-  // Until the run settles, the same wait stays a next step: after a move there can be another. An order that ended has
-  // none, and a quote that ended names the sign-in that may ask again.
+  // A settled run needs no more polling. After an unpaid expiry, only offer a workspace read.
   const over = w.settled || still || endedStep(w.data) || w.data.state === "no_gain" || w.data.state === "failed" || endedKind(w.data) !== null;
-  const next = over ? [...pull, ...askAgainNext(w.data, shown.fixed === true)] : [...pull, again];
+  const next = over ? [...pull, ...expiredNext(w.data, shown.fixed === true)] : [...pull, again];
   // In a terminal: the run's block (its page only when the wait did not say it already), one marked line for how the
   // wait ended, then the one Next line. A wait for the end that stops on the person's step says so under their mark,
   // and their step comes in its own block after it (emit adds it), so no second command to wait with is printed beside
@@ -2930,7 +4438,7 @@ function waitedResult(w: Waited, until = false, shown: { viewed?: boolean; watch
     : still ? `${m.going} Stopped waiting after ${after}. ${unreadRun(w.data) ? STILL_UNREAD_TEXT : STILL_TEXT}` : null;
   // A wait for the end on a kit whose payment clears ends when the payment starts clearing, or at its time limit: the
   // line says what it waits for, true either way, never that the time limit was reached.
-  const notDone = w.data.kit_state === "payment_pending" ? `${m.going} Not done after ${after}: ${STEP_WORDS.kit_clearing}.` : `${m.going} Not done after ${after}. ${WAIT_ENDED}`;
+  const notDone = !kitOnHold(w.data) && w.data.step?.code === "kit_clearing" ? `${m.going} Not done after ${after}: ${STEP_WORDS.kit_clearing}.` : `${m.going} Not done after ${after}. ${WAIT_ENDED}`;
   const lines = outcome
     ? over
       ? shown.watched || ending === null ? [] : [ending]
@@ -2956,42 +4464,63 @@ function waitedResult(w: Waited, until = false, shown: { viewed?: boolean; watch
   };
 }
 
+// Stopping a local read does not tell us whether the run started or is still active.
+function afterLocalStop(d: RunData | null): string {
+  if (!d) return "No status received. No stop request was sent.";
+  return settled(d) || endedStep(d) ? "Check the run page for the final status." : "No stop request was sent.";
+}
+
 /**
- * A wait the person stopped with Ctrl-C: the run goes on, and the same wait follows it again. It never says the wait
+ * A wait the person stopped with Ctrl-C offers the exact same wait again. It never says the wait
  * reached its time limit. data.stopped says it was stopped, a wait for the end says so as its outcome (stopped), and it
  * exits 130 (EXIT.stopped).
  */
 function stoppedWait(w: Waited, until: boolean, timeout?: number): Result {
-  const again = waitAgain(w.data.id, until || unpaid(w.data), timeout);
+  // A normal owner handoff can wait until done. An interruption must preserve even the shorter one-change wait.
+  const again = waitAgain(w.data.id, until, timeout);
   return {
     command: "run",
-    data: { ...w.data, changed: w.changed, previous_state: w.previous_state, waited_s: w.waited_s, settled: w.settled, ...(until ? { outcome: "stopped" } : {}), stopped: true },
-    text: `${marks().going} Stopped waiting after ${span(w.waited_s)}. The run keeps going on RightNow.\nNext: ${nextLine(again)}`,
+    data: { ...reportedRun(w.data), changed: w.changed, previous_state: w.previous_state, waited_s: w.waited_s, settled: w.settled, ...(until ? { outcome: "stopped" } : {}), stopped: true },
+    text: `${marks().going} Stopped waiting after ${span(w.waited_s)}. ${afterLocalStop(w.data)}\nNext: ${nextLine(again)}`,
     next: [again],
     exit: "stopped",
   };
 }
 
 /**
- * A wait the person stopped before its first read came back: nothing was read, the run goes on, and `again` follows it.
+ * A wait the person stopped before its first read came back. The run status is unknown.
  * A wait for the end (`until`) says stopped as its outcome too.
  */
 function stoppedEarly(id: string, again: Next, until = false): Result {
-  return { command: "run", data: { id, ...(until ? { outcome: "stopped" } : {}), stopped: true }, text: `${marks().going} Stopped. The run keeps going on RightNow.\nNext: ${nextLine(again)}`, next: [again], exit: "stopped" };
+  return { command: "run", data: { id, ...(until ? { outcome: "stopped" } : {}), stopped: true }, text: `${marks().going} Stopped. ${afterLocalStop(null)}\nNext: ${nextLine(again)}`, next: [again], exit: "stopped" };
 }
 
 /**
- * A watch the person stopped with Ctrl-C, or an MCP cancel (main.ts exits 130 after it): the run goes on, and the block
+ * A watch the person stopped with Ctrl-C, or an MCP cancel (main.ts exits 130 after it). The block
  * says how to come back, as the reference CLI's detached run does. The run's page, the line that follows it again, and
- * its log. A watch holds no event cursor, so the log line reads it from the start.
+ * its log from the last complete event page.
  */
-function stoppedWatch(id: string, d: RunData | null, m: MarkSet): Result {
-  const logs = nextStep(["logs"], { name: "id", value: id }, { follow: true });
+function stoppedWatch(id: string, d: RunData | null, m: MarkSet, io: Io): Result {
+  const watch = runWatch(id);
+  const after = readPosition();
+  const logs = logsStep(id, true, null, after);
+  const notice = `${m.going} Stopped following. ${afterLocalStop(d)}`;
+  const links = [
+    ["View", d?.run_url ?? (scopedRead() ? null : runPage(id))],
+    ["Follow", nextLine(watch)],
+    ["Logs", nextLine(logs)],
+  ] as const;
+  const width = !io.json && io.tty?.out ? terminalWidth(io.tty.outColumns) : undefined;
+  const compact = rows(links);
+  // Keep the page and each command intact on a line of their own when the labels no longer fit.
+  const choices = width && compact.some(line => Bun.stringWidth(line) > width)
+    ? links.flatMap(([label, value]) => value ? [label + ":", value] : []) : compact;
   return {
     command: "run",
-    data: d ? { ...d, following: false } : { id, following: false },
-    text: [`${m.going} Stopped following. The run keeps going on RightNow.`, ...rows([["View", d?.run_url ?? runPage(id)], ["Follow", nextLine(runWatch(id))], ["Logs", nextLine(logs)]])].join("\n"),
-    next: [runWatch(id)],
+    data: d ? { ...reportedRun(d), following: false } : { id, following: false },
+    text: [width ? fitHint(notice, width) : notice, ...choices].join("\n"),
+    // A new watch replays the stages. Only logs can continue after a confirmed event page.
+    next: after ? [watch, logs] : [watch],
     exit: "stopped",
   };
 }
@@ -3004,7 +4533,7 @@ const namesWatch = (e: CliError): boolean => (e.next ?? []).some((n) => n.argv.i
  * next step (the run lives on RightNow, so following it again loses nothing), and that line for a person under the hint.
  */
 function watchEnds(e: unknown, id: string): unknown {
-  if (!(e instanceof CliError) || namesWatch(e)) return e;
+  if (!(e instanceof CliError) || isRunMismatch(e) || namesWatch(e)) return e;
   // A sign-in the CLI cannot make by itself (a fixed RIGHTNOW_TOKEN, refused with no human block): the watch ends with
   // the error as it is, and no next step. Following the run again would answer the same sign-in error at once.
   if ((e.code === "signed_out" || e.code === "token_expired") && e.human === undefined) return e;
@@ -3023,10 +4552,10 @@ export const runWatch = (id: string): Next => ({ ...nextStep(["run"], { name: "i
 // Steps a watch line need not repeat: its state says them, or the run's own block and Next line do at the end.
 const WATCH_QUIET: readonly string[] = ["measuring", "ended", "quote_ended", "no_kit", "done", "pull_kit"];
 
-/** The step of a run that waits on a person, under the person's mark: the step's own words, else the pay on its page. */
+/** The person's step. After a result, a missing step cannot confirm an offer. */
 const personStep = (d: RunData, m: MarkSet): string => {
   const code = d.step && d.step.code !== "unknown" ? d.step.code : null;
-  return `${m.wait} Your step: ${code !== null ? STEP_WORDS[code] : "pay on the run's page"}`;
+  return `${m.wait} Your step: ${code !== null ? STEP_WORDS[code] : "check the run page"}`;
 };
 
 /**
@@ -3037,8 +4566,12 @@ const personStep = (d: RunData, m: MarkSet): string => {
  */
 function watchLine(d: RunData, m: MarkSet, person = false): string {
   const st = d.step && d.step.code !== "unknown" && !WATCH_QUIET.includes(d.step.code) && !unpaid(d) ? d.step : null;
-  const step = st ? stepLine(st) : null;
-  const line = `${runMark(d, m)} ${stateWords(d)}, kit ${kitWords(d)}${step ? `, ${step.replace(/^\s*next step: /, "")}` : ""}`;
+  const step = visibleStep(d, st);
+  const kit = kitWords(d);
+  const status = kit === "ready" && runAccess.get(d)?.measurementReview
+    ? `kit ${d.state === "verified" ? "verified" : "ready"}, result unconfirmed`
+    : `${stateWords(d)}, kit ${kit}`;
+  const line = `${runMark(d, m)} ${status}${step ? `, ${step.replace(/^\s*next step: /, "")}` : ""}`;
   return person && unpaid(d) ? `${line}\n${personStep(d, m)}` : line;
 }
 
@@ -3120,7 +4653,8 @@ export interface StageLine {
  * anywhere else. A line names the stage's phrase, its status, the time left and its GPUs: never a step's own word, which
  * stays in --json and in rightnow logs --json.
  */
-export function stageList(m: MarkSet) {
+export function stageList(m: MarkSet, onRestart?: (attempt: number | null) => void) {
+  const track = trackAttempts();
   const keys = new Set<string>();
   const seen = new Map<string, StageSeen>();
   const said = new Set<string>();
@@ -3142,7 +4676,17 @@ export function stageList(m: MarkSet) {
     `  ${mark} ${phase.padEnd(STAGE_W)}  ${parts.filter((x): x is string => x !== null).join("  ")}`.trimEnd();
   return {
     /** Takes a read's events, each once. True when one of them was new. */
-    add(events: readonly RunEvent[]): boolean {
+    add(events: readonly RunEvent[], page?: Attempt): boolean {
+      // A new attempt can return to an earlier stage. The restart flag can stay set across pages.
+      const progress = page && track(page);
+      if (progress === "previous") return false;
+      if (progress === "restart") {
+        keys.clear();
+        seen.clear();
+        said.clear();
+        goingSaid = "";
+        onRestart?.(page!.attempt);
+      }
       let fresh = false;
       for (const e of events) {
         const phase = phaseOf(e.stage);
@@ -3170,7 +4714,7 @@ export function stageList(m: MarkSet) {
       return fresh;
     },
     /** The lines of the stages finished since the last call, in order. `all`: the run ended, so every stage is. */
-    finished(all: boolean, failedEnd = false): StageLine[] {
+    finished(all: boolean, lastMark = m.done): StageLine[] {
       const cur = current();
       const out: StageLine[] = [];
       for (const phase of PHASES) {
@@ -3178,8 +4722,8 @@ export function stageList(m: MarkSet) {
         if (s === undefined || said.has(phase)) continue;
         if (phase === cur && !all) break;
         said.add(phase);
-        const failed = s.failed || (failedEnd && phase === cur);
-        out.push({ line: line(failed ? m.failed : m.done, phase, [phase === PHASES[0] && !failed ? s.gpu : null, took(s)]), at: s.last });
+        const mark = s.failed ? m.failed : phase === cur ? lastMark : m.done;
+        out.push({ line: line(mark, phase, [phase === PHASES[0] && mark === m.done ? s.gpu : null, took(s)]), at: s.last });
       }
       return out;
     },
@@ -3209,6 +4753,7 @@ export function stageList(m: MarkSet) {
  */
 function waitingText(frame: string, d: RunData, sinceMs: number, m: MarkSet, stage: string | null): string {
   const time = span(Math.max(0, Math.round(sinceMs / 1_000)));
+  if (deferFinalLine(d) || pendingKitDetail(d)) return `${frame} Checking final status  ${time}`;
   if (unpaid(d)) return `${m.wait} Waiting on your step  ${time}`;
   return stage ?? `${frame} ${stateWords(d)}, kit ${kitWords(d)}  ${time}`;
 }
@@ -3224,8 +4769,8 @@ const stamp = (at: number): string => `${new Date(at).toISOString().slice(11, 19
 
 /**
  * The re-attach of the reference CLI, in our words: `rightnow run RUN --watch` follows a run until it ends. The run's
- * page comes first, then one line each time the run moves (its mark, the state, the kit, the next step), the pay page
- * once when a person must pay, and the run's stages as they finish, as a tree under it (stageList). The run lives on
+ * page comes first, then one line each time the run moves (its mark, the state, the kit, the next step), the page for
+ * each distinct owner action and the run's stages as they finish, as a tree under it (stageList). The run lives on
  * RightNow: Ctrl-C stops following, never the run, and the same line follows it again from any machine. It ends as
  * `run --wait --until done` does, by outcome: 0 kit ready or verified, 3 no gain, 1 failed, 9 ended before a result
  * (its quote ended, withdrawn, declined, stopped or cancelled), and with the run's page.
@@ -3236,6 +4781,8 @@ const stamp = (at: number): string => `${new Date(at).toISOString().slice(11, 19
  */
 export async function watchRun(o: { session: Session; id: string; first: RunData; io: Io; clock?: WaitClock; env?: Env; platform?: string; term?: LiveTerminal; ticker?: Ticker }): Promise<Result> {
   const { io, id } = o;
+  const reviewOffer = (d: RunData) => runResultOf(d, runText(d, io.servesKits !== false, o.session.fixed));
+  if (disputedOffer(o.first)) return reviewOffer(o.first);
   const env = o.env ?? process.env;
   const platform = o.platform ?? process.platform;
   const m = marks(env, platform);
@@ -3255,24 +4802,42 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
   let last = o.first;
   // The run's page as its read named it (run_url, checked by orderPage): the page of the run's own workspace.
   say(`View the run at ${last.run_url}`);
-  say(watchLine(last, m));
-  let paySaid = false;
-  const payOnce = (): void => {
-    if (paySaid || !unpaid(last)) return;
-    paySaid = true;
-    // The person's step: its mark paints it as theirs.
-    say(`${personStep(last, m)}: ${last.run_url}`);
-    event(io, { event: "run_waits_on_person", action: "pay", link: last.run_url });
+  if (!deferFinalLine(last) && !pendingKitDetail(last)) say(watchLine(last, m));
+  let announced: { step: string; link: string } | undefined;
+  const sayOwnerStep = (): void => {
+    if (!unpaid(last) || !last.step) {
+      announced = undefined;
+      return;
+    }
+    const step = last.step.code, link = ownerPage(last);
+    if (announced?.step === step && announced.link === link) return;
+    announced = { step, link };
+    say(`${personStep(last, m)}: ${link}`);
+    event(io, { event: "run_waits_on_person", action: "pay", link });
   };
-  payOnce();
-  const stages = stageList(m);
+  sayOwnerStep();
   const feed: RunFeed = { cursor: null, order_state: null, off: false };
-  const started = clock.now();
   const startedTick = tick();
-  let movedAt = started;
-  status.set((frame) => waitingText(frame, last, clock.now() - movedAt, m, stages.live(frame, clock.now())));
-  const onEvents = (events: RunEvent[]): void => {
-    if (!stages.add(events)) return;
+  let movedAt = startedTick;
+  const stages = stageList(m, (attempt) => {
+    movedAt = tick();
+    say(restartLine(m.going, attempt));
+    event(io, { event: "run_restarted", attempt: attempt ?? 0 });
+  });
+  const sayMove = (d: RunData, showStatus = true) => {
+    const end = endedKind(d);
+    if (settled(d) || endedStep(d)) {
+      // A cancelled stage did not finish. Preserve explicitly failed stages.
+      const mark = end !== null || d.kit_not_taken ? m.going : d.state === "failed" ? m.failed : m.done;
+      for (const f of stages.finished(true, mark)) say(f.line, f.at);
+    }
+    if (showStatus) say(watchLine(d, m));
+    const state = end === "stopped" || end === "cancelled" ? end : d.state;
+    event(io, { event: "run_move", state, kit_state: reviewResultOnly(d) ? "unknown" : d.kit_state ?? null, step: d.step?.code ?? null, at: nowUtc() });
+  };
+  status.set((frame) => waitingText(frame, last, tick() - movedAt, m, stages.live(frame, clock.now())));
+  const onEvents = (events: RunEvent[], page: Attempt): void => {
+    if (!stages.add(events, page)) return;
     for (const f of stages.finished(false)) say(f.line, f.at);
     // The stage under way is the live line in a terminal. Without one, each new step of it is a line of its own.
     const g = stages.going();
@@ -3285,13 +4850,13 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
   // after the last read that answered. A failure that ends it names the same watch (watchEnds).
   const endless = live(io);
   let lastOk = clock.now();
+  let lastOkTick = startedTick;
+  const reconnectEnd = () => endless ? Infinity : lastOkTick + RECONNECT_GIVE_UP_MS;
   let lostAt: number | null = null;
   let tries = 0;
-  let retryAt = 0;
   const quiet = (line: string): void => say(live(io) ? dimLine(line, colourOn(true)) : line);
   const onLost = (e: CliError): number => {
-    const gone = clock.now() - lastOk;
-    if (!passing(e) || (!endless && gone >= RECONNECT_GIVE_UP_MS)) throw watchEnds(e, id);
+    if (!passing(e) || tick() >= reconnectEnd()) throw watchEnds(e, id);
     tries++;
     if (lostAt === null) {
       lostAt = clock.now();
@@ -3299,14 +4864,11 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
       quiet(lostLine(live(io) ? lostAt : null, endless));
     }
     event(io, { event: "reconnecting", attempt: tries, last_ok_utc: `${new Date(lastOk).toISOString().slice(0, 19)}Z` });
-    const asked = typeof e.data?.retry_after_s === "number" ? e.data.retry_after_s * 1000 : 0;
-    const pause = Math.max(asked, Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** (tries - 1)));
-    const wait = endless ? pause : Math.min(pause, RECONNECT_GIVE_UP_MS - gone);
-    retryAt = clock.now() + wait;
-    return wait;
+    return Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** (tries - 1));
   };
   const onBack = (): void => {
     lastOk = clock.now();
+    lastOkTick = tick();
     if (lostAt === null) return;
     lostAt = null;
     tries = 0;
@@ -3315,53 +4877,66 @@ export async function watchRun(o: { session: Session; id: string; first: RunData
   };
   let w: Waited = { data: last, changed: false, previous_state: last.state, waited_s: 0, settled: settled(last) };
   let firstWait = true;
+  let pipeOpen = true;
+  const drain = io.watchDrain;
+  const watchDrain = drain ? async () => (pipeOpen = await drain()) : undefined;
   try {
     while (!w.settled && !endedStep(w.data) && !io.signal?.aborted) {
       // While RightNow is lost, the next round waits out the pause the last failed read asked for, then reads on. After a
       // move it keeps RightNow's pace for the events read, never a fresh first sleep.
       const paceLeft = feed.due_at !== undefined && !feed.off ? { firstSleepMs: Math.max(0, feed.due_at - tick()) } : {};
-      const first = lostAt !== null ? { firstSleepMs: Math.max(0, retryAt - clock.now()) } : firstWait ? { firstSleepMs: 0 } : paceLeft;
+      const first = firstWait ? { firstSleepMs: 0 } : paceLeft;
       try {
-        w = await waitForRun({ session: o.session, id, first: last, capS: 600, signal: io.signal, clock: o.clock, until: "move", feed, onEvents, runEveryMs: WATCH_RUN_MS, paceMaxMs: WATCH_PACE_MAX_MS, onLost, onBack, ...first });
+        w = await waitForRun({ session: o.session, id, first: last, capS: 600, signal: io.signal, clock: o.clock, until: "move", feed, onEvents, watchDrain, runEveryMs: WATCH_RUN_MS, paceMaxMs: WATCH_PACE_MAX_MS, onLost, onBack, reconnectEnd, ...first });
       } catch (e) {
+        if (isRunMismatch(e)) throw e;
         if (io.signal?.aborted) break;
         if (e instanceof CliError && namesWatch(e)) throw e;
         // The round's time passed while RightNow was lost: the next round reads on from the same place.
-        if (passing(e) && (endless || clock.now() - lastOk < RECONNECT_GIVE_UP_MS)) continue;
+        if (passing(e) && tick() < reconnectEnd()) continue;
         throw watchEnds(e, id);
       }
+      if (!pipeOpen) return stoppedWatch(id, last, m, io);
+      if (disputedOffer(w.data)) return reviewOffer(w.data);
       firstWait = false;
       // RightNow said nothing moves any more, and the run did not end: it is followed by its own reads from here.
       if (w.still && !w.changed) feed.off = true;
       last = w.data;
       if (w.changed) {
-        movedAt = clock.now();
-        // The run ended: every stage it went through is finished, the one it ended in failed when the run failed.
-        if (w.settled || endedStep(last)) for (const f of stages.finished(true, last.state === "failed" && endedKind(last) === null)) say(f.line, f.at);
-        say(watchLine(last, m));
-        event(io, { event: "run_move", state: last.state, kit_state: last.kit_state ?? null, step: last.step?.code ?? null, at: nowUtc() });
+        movedAt = tick();
+        if (!deferFinalLine(last)) sayMove(last, !pendingKitDetail(last));
       }
-      payOnce();
+      sayOwnerStep();
     }
   } catch (e) {
-    // A Ctrl-C that lands mid-read cancels that read: it is a stop, never a fault.
-    if (!io.signal?.aborted) throw e;
+    if (!io.signal?.aborted || isRunMismatch(e)) throw e;
   } finally {
     status.stop();
   }
   const total = Math.max(0, Math.round((tick() - startedTick) / 1000));
   // Stopped from outside (Ctrl-C, or an MCP cancel): the run goes on, and the same line follows it again.
-  if (!w.settled && !endedStep(w.data)) return stoppedWatch(id, last, m);
+  if (io.signal?.aborted || (!w.settled && !endedStep(w.data))) return stoppedWatch(id, last, m, io);
+  if (drain && !await drain()) return stoppedWatch(id, last, m, io);
   // The run ended: it is read once more in full, as a wait's end is, so its result reads as its page shows it (the live
   // view: how it ended, the best beside stock, the money) and a cancel before the start ends as that, never as failed.
-  const data = await withDetail(o.session, w.data);
+  // A held final result can outlive a lost events read. Its optional detail must respect the same delay.
+  const data = feed.retry && tick() < feed.retry.at ? w.data : await withDetail(o.session, w.data, io.signal);
+  if (io.signal?.aborted) return stoppedWatch(id, last, m, io);
+  if (deferFinalLine(w.data) || pendingKitDetail(w.data)) {
+    if (w.changed && deferFinalLine(w.data)) sayMove(data);
+    else say(watchLine(data, m));
+    if (io.signal?.aborted) return stoppedWatch(id, data, m, io);
+  }
   return waitedResult({ ...w, data, previous_state: o.first.state, waited_s: total }, true, { viewed: shown, watched: shown, here: io.servesKits !== false, fixed: o.session.fixed });
 }
 
 export interface PullCommandOptions {
+  /** Internal to deploy --start on a shared home. No archive or home changes. */
+  existingOnly?: boolean;
   id: string;
   dir: string;
   io: Io;
+  noSend?: boolean;
   session?: Session;
   /** --shared: other users of this machine may read the kit (kit/pull.ts PullOptions). */
   shared?: boolean;
@@ -3372,7 +4947,7 @@ export interface PullCommandOptions {
 }
 
 export interface PulledHere extends Pulled {
-  /** The kit home (`--dir`), when it names this run's kit in use: give it to every kit command and to `rightnow update`. */
+  /** The kit home for updates, when it belongs to this run. For this exact download, use kit_dir. */
   home: string | null;
   /** The kit the home names in use, when it is not the one just pulled (`rightnow update` switches it after verify). */
   home_current: string | null;
@@ -3384,16 +4959,21 @@ export interface PulledHere extends Pulled {
  * already names a kit is never switched here: `rightnow update` does that, after warm and verify.
  */
 export async function pullCommand(o: PullCommandOptions): Promise<Result> {
+  const session = o.session ?? (await current());
+  const key = isKitKey(session);
   const k = await pullKit({
-    session: o.session ?? (await current()),
+    session,
     id: o.id,
     dir: o.dir,
     keys: o.keys,
     signal: o.io.signal,
     progress: downloadEvents(o.io),
+    existingOnly: o.existingOnly,
+    noSend: o.noSend,
     ...(o.shared ? { shared: true } : {}),
     ...(o.gpu !== undefined ? { gpu: o.gpu } : {}),
   });
+  if (o.existingOnly) return { command: "kit pull", data: k };
   const folder = dirname(k.kit_dir);
   const name = basename(k.kit_dir);
   let home: string | null = null;
@@ -3411,7 +4991,8 @@ export async function pullCommand(o: PullCommandOptions): Promise<Result> {
     home = null;
   }
   const data: PulledHere = { ...k, home, home_current: homeCurrent };
-  const at = home !== null && homeCurrent === null ? home : k.kit_dir;
+  // A later update may change the selected folder before the printed line or MCP step is used.
+  const at = k.kit_dir;
   const next = [nextStep(["kit", "check"], { name: "dir", value: at })];
   const lines = k.already
     ? [`The kit is already here: ${k.kit_dir}`]
@@ -3420,10 +5001,17 @@ export async function pullCommand(o: PullCommandOptions): Promise<Result> {
   const share = o.shared === true && k.already ? shareLines(k.kit_dir) : [];
   if (share.length > 0) lines.push("  Other users cannot read it yet: it keeps the access it was pulled with. To let them, run:", ...share.map((l) => `    ${l}`));
   if (k.moved_aside) lines.push(`  The folder that had changed is kept aside: ${k.moved_aside}`);
-  if (homeCurrent) lines.push(`  ${folder} still serves ${homeCurrent}. rightnow update switches it after the new kit's verify.`);
-  else if (home) lines.push(`  Give ${home} to every kit command: it names this kit, and rightnow update switches it later.`);
-  lines.push(...copyText(at));
-  lines.push(`Next: ${nextLine(next[0]!)}`);
+  lines.push(`  Use ${at} to keep working with this kit.`);
+  if (homeCurrent) lines.push(`  ${folder} still selects ${homeCurrent}. Pulling a new kit leaves that selection unchanged.`);
+  if (home && !key) {
+    if (o.noSend) {
+      const inspect = nextStep(["update"], { name: "dir", value: home }, { check: true, "no-send": true });
+      lines.push(`  To check the run for updates without switching kits, use ${shellLine(inspect, o.io)}`);
+    } else lines.push(`  Use ${home} with rightnow update to follow verified updates.`);
+  }
+  if (key) lines.push("  A key for a server only downloads kits. Keep --no-send on any further pull or deploy.");
+  lines.push(...copyText(at, key || o.noSend === true));
+  lines.push(`Next: ${shellLine(next[0]!, o.io)}`);
   return { command: "kit pull", data, text: lines.join("\n"), next };
 }
 
@@ -3433,75 +5021,152 @@ export async function pullCommand(o: PullCommandOptions): Promise<Result> {
  * The copy must be byte for byte, hidden files and the programs' run permission included, owned by the user who runs
  * rightnow and writable by no other user (kit/owner.ts). Sending numbers (--post) and rightnow update call RightNow.
  */
-const copyText = (folder: string) => [
+const copyText = (folder: string, local: boolean) => [
   `  Another of your own Linux machines with the same GPU type and engine version can use this kit too. Install rightnow there, then copy ${folder} whole, with its hidden files and file modes.`,
   "  The copy must belong to the user who runs rightnow there, and no other user may write to it.",
-  "  kit check, warm, verify and serve need no sign-in there. Sending numbers (--post) and rightnow update need one.",
+  local ? "  kit check, warm, verify and serve need no sign-in there. Keep verification results local."
+    : "  kit check, warm, verify and serve need no sign-in there. Sending numbers (--post) and rightnow update need one.",
 ];
 
-/**
- * Sign out here (signOut), and what that says: ended on the server, only here (the console ends it), a record that did
- * not read, or nothing to do. RIGHTNOW_TOKEN is the logout command's own to add.
- */
+/** Sign out locally. An empty server acknowledgement says nothing about which session matched. */
 async function logout(): Promise<Result> {
-  const next = [nextStep(["login"], null)];
-  // An older CLI's keychain sign-in is ended on RightNow only once it is proved this folder's own (O4). Offline,
-  // nothing is proved: nothing is revoked, its tokens still leave this machine, and the answer names the console.
+  const fixed = !!process.env.RIGHTNOW_TOKEN;
   const out = await signOut(process.env);
-  if (out === null) {
-    return { command: "logout", data: { signed_out: true, revoked: null }, text: `${marks().going} Not signed in: nothing to do`, next };
-  }
   const m = marks();
-  // A sign-in file that did not read: it is gone from this machine, and whether its session ended is not known, so
-  // the console's page ends it. Never "nothing to do".
-  if (out === "unreadable") {
-    return {
-      command: "logout",
-      data: { signed_out: true, revoked: false, unreadable: true, end_session_url: END_SESSION_URL },
-      text: [
-        `${m.going} Signed out on this machine`,
-        `${m.wait} The saved sign-in could not be read, so its session was not ended on the server: end it in the console, in Settings, Security, Signed-in terminals`,
-        ...rows([["Open", END_SESSION_URL], ["Then", "pick this terminal's workspace there and end its session"]]),
-      ].join("\n"),
-      next,
-    };
+  const lines: string[] = [];
+  if (out === null) {
+    lines.push(fixed ? `${m.going} No sign-in is saved on this machine` : `${m.going} Not signed in: nothing to do`);
+  } else {
+    lines.push(fixed
+      ? `${m.going} The sign-in saved on this machine was deleted.`
+      : `${out === true ? m.done : m.going} Signed out on this machine.`);
+    if (out === true) {
+      lines.push("  If this sign-in may have been copied, open Settings, Security, Signed-in terminals and end any sessions you do not recognize.",
+        ...rows([["Open", END_SESSION_URL]]));
+    } else {
+      const why = out === "unreadable" ? "The saved sign-in could not be read." : "The sign-out request did not complete.";
+      lines.push(`${m.wait} ${why} End the session in Settings, Security, Signed-in terminals.`,
+        ...rows([["Open", END_SESSION_URL], ["Then", "pick this terminal's workspace there and end its session"]]));
+    }
   }
-  const revoked = out;
-  // Not reached: the session still works on the server, so nothing here reads as done (no green line). The
-  // neutral mark says what changed on this machine, and the person's step to end it comes next.
+  if (fixed) {
+    const unset = process.platform === "win32"
+      ? "Remove it from this shell with Remove-Item Env:RIGHTNOW_TOKEN in PowerShell, or set RIGHTNOW_TOKEN= in cmd, and from wherever it was set (a profile, a .env file, setx)."
+      : "Remove it from this shell with unset RIGHTNOW_TOKEN, and from wherever it was set (a profile or a .env file).";
+    lines.push(`${m.wait} RIGHTNOW_TOKEN is set, so every rightnow command in this shell still signs in with it. ${unset}`);
+  }
   return {
     command: "logout",
-    data: { signed_out: true, revoked, ...(revoked ? {} : { end_session_url: END_SESSION_URL }) },
-    text: revoked
-      ? `${m.done} Signed out. The session ended on the server.`
-      : [
-        `${m.going} Signed out on this machine`,
-        `${m.wait} The server was not reached: end the session in the console, in Settings, Security, Signed-in terminals`,
-        ...rows([["Open", END_SESSION_URL], ["Then", "pick this terminal's workspace there and end its session"]]),
-      ].join("\n"),
-    next,
+    data: {
+      signed_out: !fixed, ...(fixed ? { token_from_env: true } : {}),
+      ...(out === null ? { revoked: null } : revokeResult(out === true)),
+      ...(out === "unreadable" ? { unreadable: true } : {}),
+    },
+    text: lines.join("\n"),
+    ...(fixed ? {} : { next: [nextStep(["login"], null)] }),
   };
+}
+
+// A null run explicitly covers the workspace. Never infer that grant from an incomplete answer.
+function kitKeyOf(body: Record<string, unknown>) {
+  const key = Object.hasOwn(body, "kit_key") ? obj(body.kit_key) : {};
+  const name = s(key.name, 64);
+  const run = Object.hasOwn(key, "run") ? key.run : undefined;
+  // An explicit uncertainty must survive even if another field looks like a broad grant.
+  if (key.run_scope !== "unknown" && (run === null || (typeof run === "string" && run !== RUN_PLACEHOLDER && ID.test(run)))) return { name, run };
+  return { name, run_scope: "unknown" as const };
+}
+
+export function whoamiResult(body: Record<string, unknown>, source: "kit_key" | "fixed" | "session", io?: Io): Result {
+  const ws = obj(body.workspace);
+  // A kit key can only identify itself and download a kit, even if /me describes a wider sign-in.
+  const scopes = scopesOf(body.scope).filter(scope => source !== "kit_key" || scope === "kit");
+  const data = {
+    // The ID is used as a selector. Never shorten or rewrite one into a different ID.
+    workspace: { id: checkedWorkspaceId(ws.id) ?? null, name: s(ws.name, 120), slug: slugOf(body) },
+    scope: scopes.length ? scopes.join(" ") : null,
+    scopes,
+    can_request: scopes.includes(REQUEST_SCOPE),
+    expires_utc: s(body.expires_utc, 24),
+    role: source !== "kit_key" && (body.role === "owner" || body.role === "admin") ? body.role : null,
+    kit_key: source === "kit_key" ? kitKeyOf(body) : null,
+  };
+  const name = data.workspace.name ?? "?";
+  if (data.kit_key) {
+    const { name: called, run } = data.kit_key;
+    const access = run === undefined ? "unconfirmed" : run === null ? "every paid kit of this workspace" : `the kit of run ${run}`;
+    const next = run === undefined ? "Ask the workspace owner which kits this key opens."
+      : run === null ? "Choose a paid kit and use its exact run ID with rightnow kit pull and --no-send."
+      : shellLine(nextStep(["kit", "pull"], { name: "id", value: run }, { "no-send": true }), io);
+    const text = [
+      `${marks().done} RIGHTNOW_TOKEN holds a key for a server of ${name}${called ? `: ${called}` : ""}`,
+      ...rows([["kit access", access], ["it ends", data.expires_utc ?? "?"]]),
+      `Next: ${next}`,
+    ].join("\n");
+    return { command: "whoami", data, text };
+  }
+  // An ordinary sign-in is enough to check or resume. Requesting a new run is optional.
+  const text = [
+    `${marks().done} Signed in to ${data.workspace.slug ? `${name} (${data.workspace.slug})` : name}`,
+    ...(data.role === "admin" ? rows([["signed in as", "an admin: it reads this workspace's runs and downloads its paid kits"]]) : rows([["can order", data.can_request ? "yes" : "no"]])),
+    ...(data.role === "admin" || data.can_request || source === "fixed" ? []
+      : ["An ordinary sign-in is enough to check a model or follow a run.",
+        data.workspace.id
+          ? `For a new run or the catalog: ${shellLine(nextStep(["login"], null, { request: true, workspace: data.workspace.slug ?? undefined }), io)}`
+          : "Confirm the workspace before requesting access for a new run."]),
+    workspaceRuns(io, data.workspace.id, data.workspace.slug),
+  ].join("\n");
+  return { command: "whoami", data, text };
+}
+
+/**
+ * `rightnow login` on a machine whose RIGHTNOW_TOKEN holds a key for a server (kit-01, 2026-12-19): the key stands in
+ * for a sign-in, so the answer is the key's own whoami and `rightnow login && rightnow kit ...` goes on. A key never
+ * signs in, orders or changes workspace: --request, --new and another --workspace are refused with nothing sent. Any
+ * other fixed token keeps the old answer: a sign-in here would not be used.
+ */
+async function keyInPlace(p: Parsed, io: Io): Promise<Result> {
+  if (!kitKeySet(process.env)) {
+    // A key cut short or with a stray line end: the session's own reading says so (set the whole key), nothing sent.
+    if ((process.env.RIGHTNOW_TOKEN ?? "").startsWith("rnkit_")) await current();
+    throw usage("RIGHTNOW_TOKEN is set, so a sign-in here would not be used.", "Unset it first.");
+  }
+  if (bool(p, "request") || bool(p, "new")) {
+    throw usage("RIGHTNOW_TOKEN holds a key for a server, which never signs in or orders.", "Nothing was sent. Only a workspace owner orders, from a sign-in of their own.");
+  }
+  const session = await current();
+  const r = await authed<Record<string, unknown>>(session, { method: "GET", path: "/me" });
+  const who = whoamiResult(obj(r.body), "kit_key", io);
+  const data = who.data as Record<string, unknown> & { workspace: { slug: string | null } };
+  const wanted = str(p, "workspace");
+  if (wanted !== undefined && data.workspace.slug === null) {
+    throw new CliError("workspace_unverified", "RightNow did not say which workspace this key for a server is in, so nothing was downloaded.", "auth", ERRORS.workspace_unverified.next);
+  }
+  if (wanted !== undefined && data.workspace.slug !== wanted) {
+    throw new CliError("other_workspace", "The key for a server in RIGHTNOW_TOKEN is for another workspace.", "auth", "Nothing was downloaded. Confirm the workspace with a workspace owner.");
+  }
+  return { ...who, command: "login", data: { ...data, state: "kit_key" }, text: `${who.text}\nNo sign-in is needed on this machine: it downloads with its key for a server.` };
 }
 
 export const REMOTE_COMMANDS: Command[] = [
   {
     words: ["login"],
-    summary: "Sign in from this machine: a page opens in its browser and the workspace owner presses Authorize there. Where no browser can open, a code is shown for the owner to authorize. Sends no machine details. Already signed in: says so and starts nothing.",
+    summary: "Sign in from this machine. The workspace owner presses Authorize on the RightNow page. For a browser sign-in, the owner opens the returned link on this computer if needed. For a device sign-in, the owner enters the code on the page. " + LOGIN_DETAILS + " Reuses a matching sign-in unless you ask for a new one or need additional access. With a key for a server in RIGHTNOW_TOKEN it signs nothing in: it reads GET /me and answers data.state kit_key with whoami's fields; --request and --new are refused.",
     params: [
-      { name: "wait", type: "number", description: "Seconds to wait for the owner to press Authorize (default 600 in a terminal; 0 with --json, over MCP or with no terminal: return the sign-in at once, then call login again with --wait to finish)." },
-      { name: "label", type: "string", description: "A name for this machine shown on the Authorize page, if you want one (letters, numbers, spaces, . _ -)." },
+      { name: "wait", type: "number", description: "Seconds to wait for the owner to press Authorize. The default is 600 in a terminal and 0 with --json, over MCP or without a terminal. While pending, use the latest human.wait_command unchanged. Stop on error or a missing wait." },
+      { name: "label", type: "string", description: "Both browser and device sign-ins send this label when started, even if you enter a machine name. The Authorize page shows it for device codes only. Use --device for a code. Use up to 64 ASCII letters, digits, spaces, dots, dashes or underscores." },
       { name: "new", type: "boolean", description: "Start a new sign-in even when this machine is signed in." },
-      { name: "request", type: "boolean", description: "A sign-in that may also ask RightNow for an optimization (rightnow optimize). The owner authorizes it like any other, and it never pays. Ask the person first. A machine signed in without it starts a new sign-in." },
+      { name: "request", type: "boolean", description: "Ask the person first. The owner can authorize access to the catalog and one run. This permission ends after one order and can expire sooner. It never pays. A sign-in without it needs fresh approval. Use ordinary access for a check or to follow an existing run." },
       { name: "device", type: "boolean", description: "Always the code flow, never the browser: for a terminal over SSH or a machine with no browser. The wait a code names carries it, so that wait stays on the same code." },
       { name: "no-browser", type: "boolean", description: "Show the browser sign-in's link instead of opening it: you open it yourself on this computer. With no browser here it means the code flow." },
-      { ...WORKSPACE_PARAM, description: "The workspace this sign-in must be in, by its slug (the console's prompt carries it). Once signed in, a sign-in in any other workspace is refused (other_workspace, exit 4)." },
+      { ...WORKSPACE_PARAM, description: "The workspace this sign-in must be in, by its slug (rightnow whoami --json shows it, data.workspace.slug). Once signed in, a sign-in in any other workspace is refused (other_workspace, exit 4)." },
     ],
     booleans: ["new", "request", "device", "no-browser"],
     readOnly: false,
     async run(p, io) {
       only(p, ["wait", "label", "new", "request", "device", "no-browser", "workspace"]);
       const base = apiBase();
-      if (process.env.RIGHTNOW_TOKEN !== undefined && process.env.RIGHTNOW_TOKEN !== "") throw usage("RIGHTNOW_TOKEN is set, so a sign-in here would not be used.", "Unset it first.");
+      if (process.env.RIGHTNOW_TOKEN !== undefined && process.env.RIGHTNOW_TOKEN !== "") return keyInPlace(p, io);
       const given = str(p, "label");
       if (given !== undefined && !LABEL.test(given)) throw usage("--label takes letters, numbers, spaces, dots, dashes and underscores, at most 64.");
       // No --label: the coding agent this runs inside names the terminal, as a claim (Claude Code, Cursor, VS Code, Codex).
@@ -3511,12 +5176,13 @@ export const REMOTE_COMMANDS: Command[] = [
       const end = callEnd(io);
       const renew = bool(p, "new");
       const request = bool(p, "request");
-      const deviceFlag = bool(p, "device");
+      const method = loginMethod(p);
+      const deviceFlag = method === "device";
       const noBrowser = bool(p, "no-browser");
       const scope: SignInScope = request ? REQUEST_SCOPE : PLAIN_SCOPE;
       // --workspace rides along every step of this sign-in: the keeper, the wait it names, and the sign-in to run again.
       const pin = pinOf(p);
-      const again = loginAgain(renew, request, false, pin);
+      const again = loginAgain(renew, request, method, pin);
       const asked = num(p, "wait", 0, 900);
       // A keychain sign-in an older CLI saved is settled first (O4): kept as this folder's own when RightNow names
       // the same workspace for it, else let go, so it is never read as this machine's sign-in on a guess.
@@ -3528,13 +5194,12 @@ export const REMOTE_COMMANDS: Command[] = [
       // The sign-in saved before this call starts anything: a page's record that goes is answered with `already` by it.
       const before = "creds" in held ? held.creds.refresh_token : null;
       // A start (no --wait) on a browser sign-in that already ended by itself (its window ran out, or its exchange
-      // failed) begins afresh: that end was an earlier call's answer, and no call waits on it now. A turned-down
-      // sign-in stays the answer, so an agent asks the person before it starts again. So does a page whose keeper is gone
-      // with no answer (a Ctrl-C, a closed terminal): nothing waits on it. A watcher (--wait) reads every end.
+      // failed) begins afresh, as does a page whose keeper is gone with no answer. A turn-down or workspace
+      // refusal stays the answer until read. A watcher (--wait) reads every end.
       if (asked === undefined && process.env.RIGHTNOW_LOGIN_KEEPER !== "1") {
         const ended = store.readPending(process.env);
         if (ended !== null && "method" in ended && ended.pid !== process.pid
-          && ((ended.outcome !== undefined && ended.outcome !== "access_denied") || (ended.outcome === undefined && keeperGone(ended)))) {
+          && (ended.outcome === "expired" || ended.outcome === "failed" || (ended.outcome === undefined && keeperGone(ended)))) {
           store.clearPending(process.env);
         }
       }
@@ -3550,13 +5215,15 @@ export const REMOTE_COMMANDS: Command[] = [
         } finally {
           quiet();
         }
-        // Asked for a sign-in that may order: a session without that scope is no answer, so a new sign-in starts.
+        // Never ask for more access over a different or unknown workspace.
+        // Only a separately chosen --new may start over a mismatched sign-in.
+        if (now) pinHolds(now.slug, pin);
         if (now && (!request || now.scopes.includes(REQUEST_SCOPE))) {
-          const fresh = nextStep(["login"], null, { new: true });
+          const fresh = loginRetry({ method, renew: true }, request, pin);
           return {
             command: "login",
             data: { state: "signed_in", already: true, workspace: now.workspace, expires_utc: now.session.creds.expires_utc },
-            text: [`${marks().done} Already signed in to ${now.workspace.name ?? "?"}`, ...rows([["new sign-in", nextLine(fresh)], ["Claude Code", agentSkillLine()]]), NEXT_RUNS()].join("\n"),
+            text: [`${marks().done} Already signed in to ${now.workspace.name ?? "?"}`, ...rows([["new sign-in", shellLine(fresh, io)], ["Claude Code", agentSkillLine()]]), workspaceRuns(io, now.workspace.id, pin ?? now.slug)].join("\n"),
           };
         }
       }
@@ -3590,7 +5257,7 @@ export const REMOTE_COMMANDS: Command[] = [
       // A later call on a page already open, under --json in a shell, waits for the Allow (up to JSON_BROWSER_WAIT_S)
       // unless it names its own wait. Over MCP a call never waits past its own cap.
       const browserWait = Math.min(asked ?? (io.json && io.waitCapS === undefined ? JSON_BROWSER_WAIT_S : wait), io.waitCapS ?? Infinity);
-      if (browserLive && !deviceFlag) return watchBrowser(base, process.env, scope, browserWait, again, io, deviceFlag, before, browserLive.link, retryOf(renew, request, pin));
+      if (browserLive && !deviceFlag) return watchBrowser(base, process.env, scope, browserWait, again, io, given !== undefined, before, browserLive.link, retryOf(renew, request, pin, noBrowser));
       // The method: --device always the code; no browser here, the code (--no-browser on such a machine too).
       // Else the browser, always first: a code this machine still holds, whatever its why, never holds it back. That
       // code is shown again only when the browser cannot start, and the wait handed on for it carries --device.
@@ -3600,7 +5267,7 @@ export const REMOTE_COMMANDS: Command[] = [
         // agent shows the person the page, then runs the wait it names). A call that names its own wait waits too.
         const startWait = io.json && asked === undefined ? 0 : browserWait;
         try {
-          return await runBrowser(base, process.env, scope, label, startWait, again, io, end, renew, request, deviceFlag, noBrowser, before, pin);
+          return await runBrowser(base, process.env, scope, label, startWait, again, io, end, renew, request, given !== undefined, noBrowser, before, pin);
         } catch (e) {
           // Only a browser that could not start falls back. An expiry, a denial, a failed exchange or a keeper gone
           // is that answer, thrown as it is.
@@ -3611,40 +5278,19 @@ export const REMOTE_COMMANDS: Command[] = [
       }
       // A keeper never runs the device flow: it ends, and the call that started it shows the code (startKeeper).
       if (process.env.RIGHTNOW_LOGIN_KEEPER === "1") throw keeperNotStarted();
-      // The code. On a machine that could open a browser, it is the code of --device or a stated fallback, and the wait
-      // handed on carries --device: it waits on this very code.
+      // A fresh login can prefer a browser. A returned wait follows this very code.
       const why = deviceFlag ? "device_flag" : browserOpen ? "fallback" : "no_browser";
-      return runDevice(base, process.env, scope, label, wait, browserOpen ? loginAgain(renew, request, true, pin) : again, io, end, why, renew, request, pin);
+      return runDevice(base, process.env, scope, label, wait, loginAgain(renew, request, "device", pin), io, end, why, { renew, method }, request, pin);
     },
   },
   {
     words: ["logout"],
-    summary: "Sign out: end this machine's session on the server, then delete the saved sign-in.",
+    summary: "Delete the saved sign-in here and ask RightNow to end its session. RIGHTNOW_TOKEN stays set in this shell.",
     params: [],
     readOnly: false,
     async run(p) {
       only(p, []);
-      const r = await logout();
-      // RIGHTNOW_TOKEN signs every command of this shell in, whatever is saved here, and a logout cannot unset it: the
-      // saved sign-in still goes, and the answer says the variable still signs in, never "signed out".
-      const token = process.env.RIGHTNOW_TOKEN;
-      if (token === undefined || token === "") return r;
-      const m = marks();
-      const unset = process.platform === "win32"
-        ? "Remove it from this shell with Remove-Item Env:RIGHTNOW_TOKEN in PowerShell, or set RIGHTNOW_TOKEN= in cmd, and from wherever it was set (a profile, a .env file, setx)."
-        : "Remove it from this shell with unset RIGHTNOW_TOKEN, and from wherever it was set (a profile or a .env file).";
-      const was = r.data as Record<string, unknown>;
-      // What ended is the sign-in saved here, never this shell's: no line reads as signed out.
-      const saved = was.revoked === null
-        ? `${m.going} No sign-in is saved on this machine`
-        : was.revoked === true
-          ? `${m.going} The sign-in saved on this machine was deleted, and its session ended on the server`
-          : (r.text ?? "").replace(`${m.going} Signed out on this machine`, `${m.going} The sign-in saved on this machine was deleted`);
-      return {
-        command: "logout",
-        data: { ...was, signed_out: false, token_from_env: true },
-        text: [saved, `${m.wait} RIGHTNOW_TOKEN is set, so every rightnow command in this shell still signs in with it. ${unset}`].join("\n"),
-      };
+      return logout();
     },
   },
   {
@@ -3652,132 +5298,232 @@ export const REMOTE_COMMANDS: Command[] = [
     summary: "The workspace this machine is signed in to, every scope its sign-in holds, and can_request: whether it may ask RightNow for an optimization.",
     params: [],
     readOnly: true,
-    async run(p) {
+    async run(p, io) {
       only(p, []);
       const session = await current();
       const r = await authed<Record<string, unknown>>(session, { method: "GET", path: "/me" });
-      const ws = obj(r.body?.workspace);
-      const scopes = scopesOf(r.body?.scope);
-      const data = {
-        workspace: { id: s(ws.id, 64), name: s(ws.name, 120), slug: slugOf(r.body) },
-        scope: scopes.length ? scopes.join(" ") : null,
-        scopes,
-        can_request: scopes.includes(REQUEST_SCOPE),
-        expires_utc: s(r.body?.expires_utc, 24),
-      };
-      // The scopes stay in data for an agent: a person reads whether this sign-in can order, and a sign-in that cannot
-      // is pointed at the one that can. A RIGHTNOW_TOKEN is never replaced by a sign-in here (login refuses while it is
-      // set, session.ts fixedRefused), so it keeps the runs.
-      const name = data.workspace.name ?? "?";
-      const text = [
-        `${marks().done} Signed in to ${data.workspace.slug ? `${name} (${data.workspace.slug})` : name}`,
-        ...rows([["can order", data.can_request ? "yes" : "no"]]),
-        data.can_request || session.fixed ? NEXT_RUNS() : `Next: ${nextLine(nextStep(["login"], null, { request: true }))}`,
-      ].join("\n");
-      return { command: "whoami", data, text };
+      return whoamiResult(obj(r.body), isKitKey(session) ? "kit_key" : session.fixed ? "fixed" : "session", io);
     },
   },
   {
     words: ["optimize"],
-    summary: "Ask RightNow to optimize a Hugging Face model for a GPU type and count. It only asks: nothing is paid and nothing starts. The workspace owner pays or presses Start on the run's page, and the run starts then. A reason RightNow gives that the run does not start comes back as its answer. Needs a sign-in made with rightnow login --request. Ask the person first.",
+    summary: "Ask RightNow to optimize a Hugging Face model for a GPU type and count. The workspace owner pays or presses Start on the run's page. A new submission needs a sign-in made with rightnow login --request. Ask the person first. A generated Start wait only reads status and uses a plain sign-in in the original workspace.",
     params: [
       ...ORDER_PARAMS,
-      { name: "wait", type: "boolean", description: `Only while RightNow starts runs on the Start page: after showing its link, wait until Start is pressed there, then hand on the run it started. Over MCP one call waits at most ${MCP_CALL_WAIT_S} s: call it again while it has not started. Ctrl-C stops waiting, never a run, and exits 130.` },
-      { name: "timeout", type: "number", description: `Seconds --wait waits at most: default ${START_WAIT_DEFAULT_S}, at most ${START_WAIT_MAX_S}. The wait it names again keeps it.` },
+      { name: "workspace-id", type: "string", description: "Verify the original workspace ID before submitting. Keep it from the checked command." },
+      { name: "check-sha256", type: "string", description: "Keep the checked request digest. Stop if the settings or comparison changed. This grants no permission." },
+      { name: "start-sha256", type: "string", description: "Keep the original Start address digest. This does not confirm a run ID." },
+      { name: "wait", type: "boolean", description: `Only while RightNow starts runs on the Start page: after showing its link, wait for an open run. A generated wait checks status only and cannot confirm which run started. Over MCP one call waits at most ${MCP_CALL_WAIT_S} s. Use the generated wait once. If no ID is confirmed, ask for the workspace and exact run ID. Ask before listing runs. Ctrl-C stops waiting, never a run, and exits 130.` },
+      { name: "timeout", type: "number", description: `Seconds --wait waits at most: default ${START_WAIT_DEFAULT_S}, at most ${START_WAIT_MAX_S}. If no run ID is confirmed, ask before listing runs in the same workspace. Never submit again.` },
     ],
     readOnly: false,
     sendsOut: true,
     async run(p, io) {
-      const early = p.flags.get("gpu") === "here" ? await current() : null;
-      const machineLine = early ? await resolveGpuHere(p, early) : null;
-      const { model, body, ask, again } = orderAsk(p, ["wait", "timeout"]);
       const startWait = bool(p, "wait");
       const startTimeout = num(p, "timeout", 1, START_WAIT_MAX_S);
       if (startTimeout !== undefined && !startWait) throw usage("--timeout goes with --wait.");
+      const window = startWindow(io, startWait, startTimeout);
+      // Ctrl-C can arrive in the very turn the local sign-in resolves, before
+      // the timer race has had a chance to cancel its own reads.
+      const prepared = await window.read(signal => orderAsk(p, "optimize",
+        startWait && signal && io.signal ? AbortSignal.any([signal, io.signal]) : signal));
+      function beforeOrderEnded(): Result {
+        // No verified workspace is available for a follow-up after a timed-out lookup.
+        const checking = p.flags.has("start-sha256"), stopped = io.signal?.aborted === true;
+        const end = stopped ? "Stopped waiting." : "Wait ended.";
+        return { command: "optimize", exit: stopped ? "stopped" : "network",
+          data: { asked: false, waited_s: window.waited(), ...(stopped && { stopped: true }),
+            ...(checking && { started: null, start_unconfirmed: true }) },
+          text: end + (checking ? " Confirm the original workspace and run ID. Do not submit again." : " No order was submitted.") };
+      }
+      if (prepared === LATE) return beforeOrderEnded();
+      const { model, body, ask, again, session, workspaceId, machineLine, addressHash, guarded, sameSignIn } = prepared;
       // Whether a run starts on these GPUs is RightNow's to say: the CLI refuses no GPU type, count or preference of its
       // own, and RightNow's own refusal (not_yet, an ask it does not take) comes back as its answer, with nothing stored.
-      const session = early ?? await current();
-      await checkPin(session, pinOf(p));
       const here = io.servesKits !== false;
+      // The person already received Start. A generated wait only reads status.
+      if (startWait && guarded) {
+        return startHandoff({ session, io, model, body, ask, again, workspaceId, addressHash, sameSignIn, refusal: null, window });
+      }
       // The order ask is idempotent by key (2.2.0): the same body from the same sign-in, sent again whenever after a lost
       // answer, gets the first answer back, never a second order. The key is our own closed value, never anything of the
       // machine.
-      let r: { body: Record<string, unknown> | null };
+      // Credential renewal can use the rest of the wait. Check once more before
+      // dispatch, but never discard a reply or change an in-flight order's retry key.
+      const beforeOrder = () => {
+        sameSignIn?.();
+        if (!startWait || window.left() > 0) return;
+        if (io.order !== "submitting" && io.order !== "rate_limited") throw LATE;
+        // A 401 can trigger a successful refresh after the first attempt.
+        // Keep the saved sign-in, without a late send or a claim we never tried.
+        throw new CliError("network", "The wait ended before another attempt.", "network",
+          "Check the original workspace and review your request. Do not submit again automatically.", { retry: false });
+      };
+      // A 429 precedes admission. After a 503 even a later refusal leaves
+      // the first attempt unresolved. Each actual resend restores submitting.
+      let uncertain = false;
+      const response = (status: 429 | 503) => {
+        if (status === 503) uncertain = true;
+        else if (!uncertain) io.order = "rate_limited";
+      };
+      let r: Answer<Record<string, unknown>>;
       try {
-        r = await sendUnlessStopped<Record<string, unknown>>(session, io, { method: "POST", path: "/optimizations", body, idempotencyKey: idempotencyKey(body) });
+        r = await sendUnlessStopped<Record<string, unknown>>(session, io, {
+          method: "POST", path: "/optimizations", body, idempotencyKey: idempotencyKey(body),
+          retryWindow: { left: startWait ? window.left : undefined, signal: io.signal, response },
+        }, { sameSignIn: beforeOrder });
       } catch (e) {
-        // Refused for its scope: this sign-in may not ask, or it stored its one order already. The same ask from the
-        // same sign-in never lands here (RightNow gives its first answer back by key), so no other order of the
-        // workspace is ever taken for this ask. Only the order RightNow names as this sign-in's own (data.order_id, a
-        // checked id) is handed on, read now: over with no kit to come, the refusal names it. Without one, or when
-        // its read does not come back, the refusal stands.
+        if (e === LATE) return beforeOrderEnded();
         // RightNow starts runs on the Start page (2.6.17): nothing was stored, and the person gets that page filled in.
-        if (e instanceof CliError && e.code === "start_open") {
-          return startHandoff({ session, io, model, body, target: ask.target, again, here, refusal: e, wait: startWait, timeoutS: startTimeout });
+        if (!again.revision && e instanceof CliError && e.code === "start_open") {
+          return startHandoff({ session, io, model, body, ask, again, workspaceId, addressHash, sameSignIn, refusal: e, window });
         }
-        const own = e instanceof CliError && e.code === "insufficient_scope" && typeof e.data?.order_id === "string" ? e.data.order_id : null;
-        const now = own !== null ? await readRun(session, own).catch(() => null) : null;
-        if (now !== null) {
-          if (overNoKit(now)) throw orderEnded(now, session.fixed);
-          return askedBefore(now, model, here);
-        }
-        throw closedFor(openOrderOnAsk(e), ask);
+        throw closedFor(e, ask, again.revision);
       }
-      let order = readOrder(r.body ?? {});
+      // Only a 201 (including the same idempotency key's original answer) links an ID to this request.
+      let order = readOrder(r.status === 201 ? r.body ?? {} : {});
+      // Preserve every confirmed constraint. A saved sign-in may only name the API ID.
+      const revision = again.revision;
+      const requested = requestedCommit(revision);
+      const scope: RunScope = { workspace: again.workspace, "workspace-id": workspaceId,
+        ...(revision && selectedRunModel(order.id, model, revision)),
+        "run-page-sha256": runViewHash(suppliedRunView(r.body ?? {}, order.id), order.id, addressHash) };
+      const recorded: Extract<Io["order"], object> = { id: order.id, scope };
+      io.order = recorded;
+      const reviewRead = () => nextStep(["run"], { name: "id", value: order.id }, { "status-only": true, ...scope });
+      // The ID is known even when an old response describes a different selection.
+      const receiptModel = r.body?.model;
+      if (revision && (!revisionAgrees(r.body ?? {}, revision) || (receiptModel != null &&
+          (typeof receiptModel !== "string" || receiptModel.toLowerCase() !== model.toLowerCase())))) {
+        return { command: "optimize", exit: "refused",
+          data: { id: order.id, ...requested, review_required: true },
+          text: "Run " + order.id + " was recorded. Confirm the original model and commit. Do not submit again.",
+          next: [reviewRead()] };
+      }
       const oneJob = { candidates: readCandidates(r.body?.candidates), quote: readQuote(r.body?.quote_v2 ?? r.body?.quote) };
-      // RightNow answers a repeat of the same key with the answer it kept from the first ask, word for word and for good:
-      // its payment line may be long past, and its order may have ended since. So every answer is read as its order
-      // stands now. An order over with no kit to come is this sign-in's one order spent: asking again here would only
-      // give it back, so the scope refusal names it (an answer that itself says it was declined at its ask, or that no
-      // run takes it, is shown as it came: nothing in it asks again). An order that started, or no longer waits on the
-      // owner, was asked before (its first answer lost) and has moved on: it is handed on as it stands, with the run's
-      // own pay block only when it names one now. A read that does not come back leaves the answer as it came.
-      const now = await readRun(session, order.id).catch(() => null);
-      const declinedAtAsk = order.state === "declined" || order.step?.code === "cannot_run";
-      if (now !== null && !declinedAtAsk && overNoKit(now)) throw orderEnded(now, session.fixed);
-      if (now !== null && ownerPaysNext(order)) {
-        if (now.state !== "waiting" || !unpaid(now)) return askedBefore(now, model, here, order);
+      // A terminal answer has no follow-up. A stale step cannot reopen it, even if a status read would stall.
+      const terminal = order.state === "declined" || endedStep(order);
+      if (terminal) order = { ...order, waiting_on: "none", step: endedStep(order) ? readStep(order.step?.code) : null };
+      // An idempotent replay can carry an old payment step. Check only the acknowledged run before offering it.
+      const confirmed = (signal?: AbortSignal) => orderReadback(session, recorded, ask, io, signal);
+      const now = terminal ? null : await window.read(confirmed);
+      const request = { model, body, ask };
+      const follow = orderFollowups(order.id, scope);
+      if (now === LATE || (!terminal && (now === null || io.signal?.aborted))) {
+        const next = reviewRead();
+        const state = recorded.state ? " Last state: " + recorded.state.replaceAll("_", " ") + "." : "";
+        return { command: "optimize", exit: io.signal?.aborted ? "stopped" : "network",
+          data: { id: order.id, ...requested, review_required: true, start_review: runReview(request, null, gpuWords),
+            ...(io.signal?.aborted ? { stopped: true } : {}), ...(recorded.state ? { run_state: recorded.state } : {}) },
+          text: "Run " + order.id + " was recorded." + state + " Check its status. Do not submit again.\n" + shellLine(next, io),
+          next: [next] };
+      }
+      const choices = now ? runAccess.get(now)?.orderChoices : undefined;
+      const review = runReview(request, now, gpuWords, choices);
+      const missingChoices = ask.oneJob && !choices;
+      if (missingChoices && !review.different.includes("hardware") && !review.unconfirmed.includes("hardware")) review.unconfirmed.push("hardware");
+      if (now !== null && !sameConsoleRun(r.body ?? {}, now, addressHash)) {
+        return { command: "optimize", exit: "refused",
+          data: { id: order.id, ...requested, run_state: now.state, review_required: true, start_review: review },
+          text: "Run " + order.id + " was recorded. Confirm the original console workspace and run ID. Do not submit again.",
+          next: [reviewRead()] };
+      }
+      // An older receipt may omit the address. Only learn it from an agreeing status,
+      // never from a generated fallback or from the other side of a mismatch.
+      if (now !== null) scope["run-page-sha256"] ??= runViewHash(runAccess.get(now)?.suppliedView, order.id, addressHash);
+      const missingModel = revision && review.unconfirmed.some(k => k === "model" || k === "hf_revision");
+      if (now !== null && (review.different.length || missingModel)) {
+        return { command: "optimize", exit: "refused",
+          data: { id: order.id, ...requested, run_state: now.state, review_required: true, start_review: review },
+          text: [runNotice(review), ...(missingModel && !review.different.length ? ["Check the model and commit. Do not submit again."] : []),
+            "View the run at " + now.run_url].join("\n"),
+          next: [reviewRead()] };
+      }
+      if (now !== null && overNoKit(now)) throw orderEnded(now, session.fixed);
+      const identity = { ...requested, ...(revision && now?.hf_revision && { hf_revision: now.hf_revision }) };
+      if (now !== null) {
+        const access = runAccess.get(now);
+        const invalid = access?.invalidSelection || missingChoices;
+        const measurement = access?.measurementReview;
+        if (invalid || measurement || offerSuppressed(now) || (ask.target && !now.one_job?.target && (unpaid(now) || needsKitDetail(now)))) {
+          const confirm = invalid ? "Check the recorded settings on the original run." :
+            measurement ? REVIEW_WORDS[measurement.reason] + " Check this run again." :
+            access?.costConflict ? "The amounts disagree. Check this run again." : "Confirm the target and load on the original run.";
+          return { command: "optimize", exit: "refused",
+            data: { id: order.id, ...requested, run_state: now.state, review_required: true, start_review: review,
+              ...(measurement && { measurement_review: measurement }) },
+            text: [runNotice(review), confirm + " Do not submit again.", "View the run at " + now.run_url].join("\n"),
+            next: [reviewRead()] };
+        }
+        const stale = !unpaid(now) && OWNER_PRESSES.includes(order.step?.code ?? "");
+        if (!unpaid(now) && (now.state === "waiting" || now.state === "unknown") &&
+            (!now.step || now.step.code === "unknown") && (stale || now.waiting_on === "payment")) {
+          return { command: "optimize", exit: "refused",
+            data: { id: order.id, ...requested, run_state: now.state, review_required: true, start_review: review },
+            text: [runNotice(review), "Run " + order.id + " was recorded. Check its current status in the original workspace. Do not submit again."].filter(Boolean).join("\n"),
+            next: [reviewRead()] };
+        }
+        // Observations cannot select a commit or become arguments of a new order.
+        scope["run-settings"] = runSettings(now);
+        if (now.state !== "waiting" || stale) {
+          const result = follow(() => askedBefore(now, model, here, order));
+          return { ...result, data: { ...obj(result.data), ...identity, start_review: review },
+            text: [result.text, runNotice(review)].filter(Boolean).join("\n") };
+        }
         order = orderNow(order, now);
       }
       const step = order.step !== null && order.step.code !== "unknown" ? order.step : null;
-      const ownerPays = ownerPaysNext(order);
-      const human = ownerPays ? pay(order.id, order.link, true, pressOf(step)) : undefined;
+      const ownerPays = now !== null && unpaid(now);
+      // A current owner step may still leave requested settings unknown. Show them before the person acts.
+      const showReview = ownerPays && review.unconfirmed.length > 0;
+      const shownOrderPage = ownerPays && (step?.code === "pay_run" || step?.code === "start_run") && order.link === order.run_url
+        ? order.link : undefined;
+      const reviewWidth = showReview && shownOrderPage && !io.json && io.tty?.out ? terminalWidth(io.tty.outColumns) : undefined;
+      // The person's wait and the agent's next point to the same run in the same workspace.
+      const next = terminal ? [] : [follow(() => runUntilDone(order.id))];
+      const human = ownerPays ? pay(order.id, order.link, true, pressOf(step), next[0]) : undefined;
       const declined = order.state === "declined";
-      // An order that ended at its ask (declined, or its step says no run takes it): nothing moves on it any more, so no
-      // wait is handed on and no Next line names one.
-      const ended = declined || endedStep(order);
-      // The one wait line while the person pays: the same line the pay block names as its wait_command.
-      const next = ended ? [] : [runUntilDone(order.id)];
+      const stateWords = declined ? ORDER_STATE_WORDS.declined
+        : step?.code === "cannot_run" ? "cannot run" : step?.code === "quote_ended" ? "quote expired"
+        : step?.code === "no_kit" ? "ended without a kit" : terminal ? "ended" : ORDER_STATE_WORDS[order.state];
       const waits = declined ? "nothing: RightNow declined it and charged nothing. rightnow check shows what it takes"
         : ownerPays ? "the payment on the run's page" : order.waiting_on === "quote" ? "its price on the run's page"
         : order.waiting_on === "none" ? "nothing: no run can take it" : "unknown";
-      // The order's own next step in the run's words, once RightNow names one. The owner's payment is the Your step
-      // block's to ask, with its deadline here; funds to add first stay named, since that block says only "pay". An API
-      // that names no step keeps the waiting words.
-      const stepWords = step !== null && (!ownerPays || step.code === "add_funds") ? stepLine(step)?.replace(/^\s*next step: /, "") ?? null : null;
+      // The Your step block names the owner's action once. Keep its deadline here.
+      // If the API names no step, show what the run is waiting for.
+      const stepWords = step?.code === "quote_ended" ? "none"
+        : step !== null && !ownerPays ? stepLine(step)?.replace(/^\s*next step: /, "") ?? null : null;
       const until = ownerPays && step?.until_utc ? `${step.until_utc.slice(0, 10)} ${step.until_utc.slice(11, 16)} UTC` : null;
       const reason = order.why !== null && order.why !== "unknown" ? CANNOT_RUN_WORDS[order.why]
         : order.declined_reason !== null && order.declined_reason !== "unknown" ? DECLINED_WORDS[order.declined_reason] : null;
       const m = marks();
       const text = [
         `View the run at ${order.link}`,
-        `${declined ? m.failed : m.done} Asked for ${model} on ${candidateWords(ask.candidates)}. Nothing was paid or started.`,
+        `${declined || step?.code === "cannot_run" ? m.failed : m.done} Asked for ${model} on ${candidateWords(ask.candidates)}.` +
+          (terminal && !declined && step?.code !== "cannot_run" ? "" : " Nothing was paid or started."),
         ...rows([
           ["run", order.id],
-          ["state", ORDER_STATE_WORDS[order.state]],
+          ["state", stateWords],
           ["declined", declined ? reason : null],
           // The payment is asked once, by the Your step block emit adds after the rows.
+          ["requested commit", revision ?? null],
+          ["model commit", revision ? now?.hf_revision ?? null : null],
           ["waiting on", human || stepWords !== null ? null : waits],
           ["next step", stepWords],
           [byWord(step?.code), until],
           ["target", ask.target ? targetWords(ask.target) : null],
           ...oneJobRows(oneJob.candidates, oneJob.quote),
         ]),
+        ...(showReview ? [runNotice(review, reviewWidth)] : []),
         // A step only the person takes comes alone, after the rows (emit adds it): no second "next" line beside it.
-        ...(human || ended ? [] : [`Next: ${nextLine(runWatch(order.id))}`]),
+        ...(human || terminal ? [] : [`Next: ${shellLine(follow(() => runWatch(order.id)), io)}`]),
       ].join("\n");
-      const data = { ...order, ...(oneJob.candidates ? { candidates: oneJob.candidates } : {}), ...atMostData(oneJob.quote) };
-      return { command: "optimize", data, text: machineLine ? `${machineLine}\n${text}` : text, ...(human ? { human } : {}), ...(next.length ? { next } : {}) };
+      const data = { ...order, ...identity, ...(oneJob.candidates ? { candidates: oneJob.candidates } : {}), ...atMostData(oneJob.quote),
+        ...(showReview ? { start_review: review } : {}),
+        ...(terminal && io.signal?.aborted ? { stopped: true } : {}) };
+      return { command: "optimize", data, text: machineLine ? `${machineLine}\n${text}` : text, ...(human ? { human } : {}),
+        ...(shownOrderPage ? { shownOrderPage } : {}),
+        ...(terminal && io.signal?.aborted ? { exit: "stopped" as const } : {}), ...(next.length ? { next } : {}) };
     },
   },
   {
@@ -3787,100 +5533,157 @@ export const REMOTE_COMMANDS: Command[] = [
     readOnly: true,
     async run(p) {
       only(p, []);
-      const c = await readCatalogOf(await current());
+      const { gpus, preferences } = await readCatalogOf(await current());
+      const c = { gpus, preferences };
       return { command: "catalog", data: c, text: catalogText(c) };
     },
   },
   {
     words: ["check"],
-    summary: "Check a model on GPU types, asking nothing: for each type whether the model fits it, At most (the most the run can cost), and any reason RightNow gives that it does not start. Nothing is asked or stored. Any sign-in may check.",
-    params: ORDER_PARAMS,
-    readOnly: true,
-    async run(p) {
-      const early = p.flags.get("gpu") === "here" ? await current() : null;
-      const machineLine = early ? await resolveGpuHere(p, early) : null;
-      const { model, gpu, body, ask, again, kept } = orderAsk(p);
-      const session = early ?? await current();
-      await checkPin(session, pinOf(p));
+    summary: "Set dry-run to true for a local preview. Otherwise send the model ID and settings to RightNow to check fit on each GPU type. Shows At most (the most the run can cost) and any reason a run cannot start. Creates no order. Sending requires an ordinary sign-in. A key for a server cannot check a model.",
+    params: [...ORDER_PARAMS, { name: "workspace-id", type: "string",
+      description: "Check the original data.workspace.id from whoami before sending model details. The browser ID can differ. With workspace, both must match." },
+    { name: "dry-run", type: "boolean", description: "Set true to preview the proposed check in data.body locally. No file, GPU, sign-in or service is read. Use an explicit GPU type and count without --yours-today. This does not check the workspace, fit or cost. Ask before sharing." }],
+    booleans: ["dry-run"],
+    // A host may auto-approve a read. This tool can share the model and local measurements.
+    // Only the separate plan-only preview always stays on this machine.
+    readOnly: false,
+    async run(p, io) {
+      if (p.flags.has("dry-run")) return checkPreview(p, io);
+      const { model, gpu, body, ask, again, kept, session, machineLine, sameSignIn } = await orderAsk(p, "check");
       let r: { body: Record<string, unknown> | null };
       try {
-        r = await authed<Record<string, unknown>>(session, { method: "POST", path: "/check", body });
+        r = await authed<Record<string, unknown>>(session, { method: "POST", path: "/check", body, signal: io.signal }, sameSignIn);
       } catch (e) {
-        throw closedFor(openOrderOnCheck(e), ask);
+        if (kept.revision && e instanceof CliError && e.code === "server") {
+          const seconds = e.data?.retry_after_s;
+          const delay = typeof seconds === "number" ? "Wait " + seconds + " s. " : "";
+          throw new CliError(e.code, "RightNow could not complete the check.", e.exit,
+            delay + "Only with permission, repeat the same check with the selected revision.",
+            { data: { ...e.data, requested_revision: kept.revision } });
+        }
+        throw closedFor(e, ask, again.revision);
       }
-      const read = readCheck(r.body ?? {});
-      const cands = readCandidates(r.body?.candidates);
+      const revision = kept.revision;
+      const { read, candidates: cands, noRun, notYet, notYetWord, reviewOnly } = checkDecision(r.body ?? {}, model, ask, false, revision);
+      if (read.open_order_id && (revision || reviewOnly)) {
+        const data = { ...readCheck({ open_order_id: read.open_order_id }), ...requestedCommit(revision), review_required: true };
+        const line = "Open run " + read.open_order_id + ". Confirm the run ID in the original workspace before continuing.";
+        return { command: "check", data, text: [machineLine, orderWorkspace(again), requestLine(revision), line].filter(Boolean).join("\n") };
+      }
       // RightNow answers the one job's quote as quote_v2 (optimization-quote.v2), beside the order's own quote.
       const quote = readQuote(r.body?.quote_v2 ?? r.body?.quote);
       const price = runPrice(r.body ?? {});
-      const c = { ...read, ...atMostData(quote, price), ...(cands ? { candidates: cands } : {}) };
-      // A model that already has an open order: that order is the next to read, never a second ask. Else the order of
-      // exactly what was checked, when RightNow says it starts: every GPU type, the target, Yours today and the pin. An
-      // agent that follows next orders the job the person approved, never a narrower one.
+      // A check does not confirm a commit. Never turn a server echo into a new selection.
+      const c = { ...read, ...atMostData(quote, price), ...(cands ? { candidates: cands } : {}),
+        ...requestedCommit(revision), ...checkCoverage(ask, cands) };
+      // A model match does not identify the user's request. Only an explicit run ID authorizes following it.
       const open = read.open_order_id ?? null;
-      // A run RightNow does not start, by its reason: the check's own reason, else the first candidate's that has one.
-      const notYetWord = read.not_yet ?? cands?.find((x) => x.level === "not_yet" && x.not_yet !== null)?.not_yet ?? null;
-      // It does not start on any GPU type asked: the check's own reach, or each candidate's level when the answer names them.
-      const notYet = read.reach === "not_yet" || (cands !== null && cands.length > 0 && cands.every((x) => x.level === "not_yet"));
-      // One GPU type no run takes at this count, for a reason the count decides: the same check at another count, for a
-      // person to fill in, with the preference, engine and workspace pin as asked. The count is a placeholder, so it is
-      // never a JSON next.
-      const noRun = read.reach === "cannot_run" || notYet || read.step?.code === "cannot_run";
-      const otherCount = ask.candidates.length === 1 && noRun && read.why !== null && OTHER_COUNT_WHY.includes(read.why)
-        ? [`Try another count: ${nextLine(nextStep(["check"], { name: "model", value: model }, { gpu, count: "<n>", ...kept }))}`] : [];
+      // A different GPU count changes neither the target nor the machine that produced the comparison.
+      // A different request needs fresh approval. Keep any explicit workspace
+      // selection on its example, never the digest of the old request.
+      const measured = ask.todayGpu ?? ask.candidates[0]!;
+      const retry = { ...kept, "workspace-id": str(p, "workspace-id"), "target-ms": again["target-ms"], "at-load": again["at-load"],
+        ...(ask.yoursToday ? { "yours-today": again["yours-today"], "today-gpu": `${measured.gpu_kind}:${measured.gpu_count}`,
+          "today-engine": again["today-engine"], "today-engine-version": again["today-engine-version"] } : {}) };
+      const otherCount = open === null && ask.candidates.length === 1 && noRun && read.why !== null && OTHER_COUNT_WHY.includes(read.why)
+        ? [`Try another count: ${shellLine(nextStep(["check"], { name: "model", value: model }, { gpu, count: "N", ...retry }), io)}`] : [];
       // The order is next only for a run RightNow says starts at once. A run it does not start names no order: the same
       // ask would get the same answer. Nor does a price not set at once (its run page is the person's), nor a count the
       // person is told to change.
-      const next = open !== null ? [runUntilDone(open)]
-        : !notYet && otherCount.length === 0 && c.reach === "quote_at_once" ? [nextStep(["optimize"], { name: "model", value: model }, again)] : [];
+      const reviewRevision = !!revision && open === null && !noRun &&
+        (read.reach === "quote_by_hand" || read.start_open === true || r.body?.start_url != null);
+      if (reviewRevision) c.step = null;
+      const next = !reviewRevision && open === null && !noRun && otherCount.length === 0 && c.reach === "quote_at_once" ? [continueOrder(session, model, body, again, false, read.start_url)] : [];
+      const unresolved = next[0]?.tool === "rightnow_whoami";
+      const resolveWorkspace = kept.workspace ? "RightNow did not confirm the workspace ID. Stop here." :
+        "To prepare a run, first confirm the workspace ID and slug with rightnow whoami. " +
+        "With permission, repeat the same check using --workspace-id WORKSPACE_ID --workspace SLUG. Stop if access is denied or either value is missing.";
+      if (unresolved && kept.workspace) next.length = 0;
       // A run RightNow does not start: its reason on a line of its own, said once, and nothing asked.
-      const reason = notYet ? [notYetSay(notYetWord)] : [];
-      const extra = [...rows(oneJobRows(cands, quote, price)), ...(atMostCents(quote, price) !== null ? [`  ${ESTIMATE_TEXT}`] : []), ...reason, ...otherCount];
+      const reason = notYet ? [notYetSay(notYetWord, read.why)] : [];
+      const extra = [...rows(oneJobRows(cands, quote, price, ask.candidates.length)), ...(atMostCents(quote, price) !== null ? [`  ${ESTIMATE_TEXT}`] : []), ...reason, ...otherCount];
       // A person reads the same next step as the agent: the very order next names, every flag of the check kept. A reason
       // about the GPUs or the size names the check to run with another type or a smaller model, and any other reason
-      // nothing. A price not set at once names the console's page with this model.
-      const ownStep = open !== null || otherCount.length > 0 ? null
-        : notYet ? (notYetWord !== null && notYetWord !== "unknown" ? notYetStep(notYetWord, model, kept) : null)
+      // nothing. A price not set at once can name the console's page.
+      // A generic link opens the viewer's default workspace. Never send a pinned or
+      // targeted request there. A named page can carry the same five fields as Start.
+      const pricePage = !reviewRevision && open === null && !noRun && read.reach === "quote_by_hand";
+      const plain = !kept.workspace && !p.flags.has("workspace-id") && !ask.oneJob && !kept.engine && !kept.preference && ask.candidates[0]!.gpu_count === 1;
+      const pageOpen = r.body?.start_open === undefined || read.start_open === true;
+      const available = pricePage && pageOpen;
+      const review = available && read.start_url && (plain || again["workspace-id"]) ? linkReview({ model, body, ask }, read) : null;
+      const link = review && !review.different.length && read.start_url ? startLink(read.start_url, read, ask.target) : null;
+      // Do not return an old page alongside a refusal, an existing run or a request for identity.
+      // A separate review below can return a confirmed page with the selected settings.
+      if (revision || unresolved || !pageOpen || !next.length) delete c.start_url;
+      const generic = available && r.body?.start_url === undefined && plain;
+      const ownStep = reviewRevision ? REVISION_REVIEW
+        : open !== null || otherCount.length > 0 ? null
+        : notYet ? (notYetWord !== null && notYetWord !== "unknown" ? notYetStep(notYetWord, model, retry) : null)
+        : noRun ? null
         : next.length || c.reach === "quote_at_once" ? null
-        : read.reach === "quote_by_hand" ? goOnLine(model) : null;
-      // The open order's line ends checkText and is its Next line already.
-      const text = checkText(read, { model, candidates: ask.candidates, target: ask.target }, notYet, extra)
-        + (ownStep !== null ? `\n${ownStep}` : next.length && open === null && otherCount.length === 0 ? `\nNext: ${nextLine(next[0]!)}` : "");
-      return { command: "check", data: c, text: machineLine ? `${machineLine}\n${text}` : text, ...(next.length ? { next } : {}) };
+        : review && link ? [linkNotice(review, true),
+          ask.target ? "Confirm the workspace, target, simultaneous requests and GPUs on the page. Stop if any differ."
+            : "Confirm the workspace and GPUs on the page. Stop if either differs.",
+          "Next: continue this run at " + link].filter(Boolean).join("\n")
+        : generic ? "Check the default workspace and GPU settings first.\nNext: continue this run at " +
+          startLink(NEW_RUN_PAGE, { ...read, gpu: null, count: null }, null)
+        : available && !again["workspace-id"] ? resolveWorkspace
+        : pricePage ? "No workspace Start link was confirmed. Keep the original settings and check the workspace before continuing." : null;
+      // Show the open ID for confirmation without an executable suggestion.
+      const display = noRun && !notYet ? { ...c, reach: "cannot_run" as const } : c;
+      const text = checkText(display, { model, candidates: ask.candidates, target: ask.target }, notYet, extra, unresolved, reviewRevision)
+        + (ownStep !== null ? `\n${ownStep}` : "");
+      const step = next[0];
+      const action = !step ? unresolved ? resolveWorkspace : null
+        : unresolved ? `With permission, confirm the workspace ID and slug.\nNext: ${nextLine(step, true)}\nStop if either is missing. With permission, check again using --workspace-id WORKSPACE_ID --workspace SLUG.`
+        : `Preview only. After approval, run the exact command once.\nNext: ${shellLine(step, io)}`;
+      const answer = [machineLine, orderWorkspace(again), requestLine(revision), text, action].filter(Boolean).join("\n");
+      return { command: "check", data: unresolved ? { ...c, workspace_help: resolveWorkspace }
+        : link && review ? { ...c, start_url: link, start_review: review, review_required: true }
+        : available && !plain && !again["workspace-id"] ? { ...c, review_required: true, workspace_help: resolveWorkspace }
+        : open || reviewRevision || pricePage ? { ...c, review_required: true } : c,
+        text: answer, ...(next.length ? { next } : {}) };
     },
   },
   {
     words: ["withdraw"],
-    summary: "Withdraw a run before it is paid: one that waits on its price or its payment. It ends the run before it starts, and it cannot be undone. Needs a sign-in made with rightnow login --request. Only the person withdraws a run, on its run page or by answering y in their own terminal: a coding agent or a script gets the run page to hand them (end_needs_person).",
+    summary: "Only a person can withdraw a run before payment. In their own terminal this requires confirmation and a sign-in made with rightnow login --request. Agents, pipes and --json only return the run page (end_needs_person). Check the workspace and run ID there. Withdrawal cannot be undone.",
     params: [
       { name: "id", type: "string", positional: true, required: true, description: "The run's id (rightnow runs --json, data.items[].id)." },
-      WORKSPACE_PARAM,
+      { ...WORKSPACE_PARAM, description: "Check this workspace slug before a terminal withdrawal. A page handoff keeps the slug for the status check only." },
     ],
     readOnly: false,
-    sendsOut: true,
+    sendsOut: false, // Over MCP, endByPerson returns the page before the session is read.
     ends: true,
     async run(p, io) {
       only(p, ["workspace"]);
       const id = endId(p);
       // Only the person ends a run, in their own terminal: an agent, a pipe or a script gets the run page and sends nothing.
-      endByPerson(io, id);
+      const pin = pinOf(p);
+      endByPerson(io, id, pin);
       const session = await current();
       // The pin, and a sign-in that may withdraw: read before the question, so nobody says yes to a call that cannot go.
-      const workspace = await endScope(session, pinOf(p), id, "withdraw");
-      // The person is always asked first, --json too (the question on stderr), and nothing is sent before their yes.
-      const no = await withdrawAsked(session, id, io);
+      const workspace = await endScope(session, pin, id, "withdraw");
+      // Only the person's terminal reaches the question. JSON and agents get the page above.
+      const no = await withdrawAsked(session, id, io, workspace.read);
       if (no !== null) return no;
       let r: { body: Record<string, unknown> | null };
       try {
         // The person's own send carries the key of this run in this workspace: sent again after a lost answer, RightNow
         // gives back its first answer instead of a refusal of what it already did. A call cancelled first sends nothing.
-        r = await sendUnlessStopped<Record<string, unknown>>(session, io, { method: "POST", path: `/optimizations/${id}/withdraw`, idempotencyKey: repeatKey("w", `${id}:${workspace}`) });
+        r = await sendUnlessStopped<Record<string, unknown>>(session, io, { method: "POST", path: `/optimizations/${id}/withdraw`, idempotencyKey: repeatKey("w", `${id}:${workspace.keyWorkspace}`) });
       } catch (e) {
-        throw endRefused(e, id, "withdraw");
+        throw endRefused(e, id, "withdraw", workspace.read);
       }
-      const d = runFrom(id, endAnswer(id, "withdraw", r.body));
-      // The person's own act, done: the run's page, then one done line. Its state (failed, withdrawn) stays in --json.
-      return { command: "withdraw", data: d, text: `View the run at ${d.run_url}\n${marks().done} Withdrew run ${id}. It never starts.` };
+      const d = endAnswer(id, r.body, workspace.read);
+      // A late withdrawal can carry the reason the quote or request expired.
+      const why = d.withdrawn_reason === "quote_lapsed" ? "The quote expired."
+        : d.withdrawn_reason === "unquoted_lapsed" ? "The request expired before it was priced."
+        : d.withdrawn_reason === "replaced" ? "A newer request replaced it." : null;
+      const done = why ? `Run ${id} was withdrawn. ${why}` : `Withdrew run ${id}. It never starts.`;
+      return { command: "withdraw", data: d, text: `View the run at ${d.run_url}\n${marks().done} ${done}` };
     },
   },
   {
@@ -3888,35 +5691,47 @@ export const REMOTE_COMMANDS: Command[] = [
     summary: "A run is stopped on its run page only, by the person. This sends nothing and asks nothing: it hands over the run's page (end_needs_person), where only the person stops a run, if they want it stopped.",
     params: [
       { name: "id", type: "string", positional: true, required: true, description: "The run's id (rightnow runs --json, data.items[].id)." },
-      WORKSPACE_PARAM,
+      { ...WORKSPACE_PARAM, description: "Keep this slug for the status check. The link does not check the workspace." },
     ],
     readOnly: false,
-    sendsOut: true,
+    sendsOut: false, // Only the person can stop the run on its page.
     ends: true,
     async run(p) {
       only(p, ["workspace"]);
-      pinOf(p);
+      const pin = pinOf(p);
       // A stop is the run page's alone: RightNow takes no stop from a terminal, so nothing is read, asked or sent, for any
       // caller. The person's own terminal gets the same page as an agent does.
-      throw stopOnPage(endId(p));
+      throw stopOnPage(endId(p), pin);
     },
   },
   {
     words: ["runs"],
     summary: "Your newest optimization runs (50 unless you ask for more) and whether each kit is ready.",
     params: [
+      { ...WORKSPACE_PARAM, description: "Check the original workspace slug before listing runs. With --workspace-id, both must match." },
+      { name: "workspace-id", type: "string", description: "Ask permission first. Check the original data.workspace.id with rightnow whoami --json. The browser link can use a different ID. Confirm the exact run ID with the person before following it." },
       { name: "limit", type: "number", description: `The most runs to list, the newest ones: 1 to ${RUNS_MAX} (default ${RUNS_DEFAULT}).` },
       { name: "state", type: "string", enum: [...STATES], description: "Only the runs in this state." },
     ],
     readOnly: true,
-    async run(p, io) {
-      only(p, ["limit", "state"]);
+    run: readCommand(async (p, io) => {
+      only(p, ["limit", "state", "workspace", "workspace-id"]);
+      const workspace = pinOf(p) ?? undefined;
+      const expected = expectedWorkspace(p);
       const limit = num(p, "limit", 1, RUNS_MAX) ?? RUNS_DEFAULT;
       if (!Number.isInteger(limit)) throw usage("--limit must be a whole number.");
       const state = str(p, "state");
       if (state !== undefined && !(STATES as readonly string[]).includes(state)) throw usage("--state is not a state a run reads.", `The states: ${STATES.join(", ")}.`);
-      const r = await authed<{ items?: unknown }>(await current(), { method: "GET", path: "/optimizations" });
-      const all = (Array.isArray(r.body?.items) ? r.body.items : []).map((x) => runRow((x ?? {}) as Record<string, unknown>)).filter((x): x is RunRow => x !== null);
+      const session = await current();
+      // Use the same scoped read as run and logs. A renewed sign-in is checked before the list is read again.
+      const r = await authed<{ items?: unknown }>(session, { method: "GET", path: "/optimizations", signal: io.signal });
+      const verified = readWorkspaceId();
+      if (scopedRead() && !verified) throw new CliError("workspace_unverified", "The workspace could not be confirmed.", "auth");
+      const rows = r.body?.items;
+      const all = (Array.isArray(rows) ? rows : []).map((x) => runRow((x ?? {}) as Record<string, unknown>)).filter((x): x is RunRow => x !== null);
+      if (!Array.isArray(rows) || (rows.length > 0 && all.length === 0)) {
+        throw new CliError("server", "RightNow returned an unreadable run list.", "network", "Retry the same list in a minute.");
+      }
       const matched = state === undefined ? all : all.filter((x) => x.state === state);
       // The newest `limit` of them, kept in the server's own order: one result an agent reads stays small, however many
       // runs the workspace has.
@@ -3926,26 +5741,47 @@ export const REMOTE_COMMANDS: Command[] = [
       // The table fits the terminal it prints on: a pipe, a file, --json and MCP read every row whole.
       const width = !io.json && io.tty?.out === true && process.stdout.columns > 0 ? process.stdout.columns : undefined;
       const here = io.servesKits !== false;
-      const rest = more ? `\nShowing the newest ${items.length} of ${matched.length}. All of them: ${nextLine(nextStep(["runs"], null, { limit: String(RUNS_MAX), state }))}` : "";
-      const none = state === undefined ? "No runs yet." : "No run reads that state.";
-      return { command: "runs", data: { items, more }, text: items.length ? `${runsTable(items, width)}${rest}\n${runsNext(items, here)}` : `${none}\n${state === undefined ? runsNext(items, here) : NEXT_RUNS()}` };
-    },
+      const expand = () => shellLine(nextStep(["runs"], null, { limit: String(RUNS_MAX), state, workspace, "workspace-id": verified }), io);
+      const rest = !more ? "" : `\nShowing the newest ${items.length} of ${matched.length}. ` +
+        (limit < RUNS_MAX ? `Show up to ${RUNS_MAX}: ${expand()}` : "Use the exact run ID from your run page.");
+      const data = { items, more, ...(verified && { workspace: { id: verified, ...(workspace && { slug: workspace }) } }) };
+      if (expected !== undefined) {
+        const text = [items.length ? runsTable(items, width) + rest : "No matching runs were listed.", CONFIRM_RUN].join("\n");
+        return { command: "runs", data, text };
+      }
+      const scope = workspace && verified ? { workspace, "workspace-id": verified } : undefined;
+      const none = state === undefined ? "No runs listed." : "No runs match that state.";
+      const showLocalHelp = !io.json && io.tty?.out === true && p.flags.size === 0;
+      const next = !items.length && state !== undefined ? NEXT_RUNS(io, workspace, verified)
+        : more ? selectRunExample(scope, io) : runsNext(items, here, scope, showLocalHelp, io);
+      return { command: "runs", data, text: `${items.length ? runsTable(items, width) + rest : none}\n${next}` };
+    }),
   },
   {
     words: ["run"],
-    summary: "One run: its GPUs, its state, its measured headline, its kit and its page. With --wait, it waits until the run moves (its state, its kit, its trace or its result), then returns changed. With --wait --until done, it waits until the run is done, and its exit code says how it ended. A ready kit's next is its kit pull on a Linux machine with a GPU, and rightnow deploy RUN, for the Linux machine with the GPUs, anywhere else.",
+    summary: "One run: its GPUs, its state, its measured headline, its kit and its page. With --wait, it waits until the run moves (its state, its kit, its trace or its result), then returns changed. Use --wait --until done for an outcome. Read data.outcome before interpreting the exit code. A ready kit can suggest kit pull or deploy on the intended Linux GPU machine. Keep --no-send unless the person approves sharing.",
     params: [
       { name: "id", type: "string", positional: true, required: true, description: "The run id." },
-      { name: "wait", type: "boolean", description: "Read the run, then wait until it moves or the timeout passes. data.changed says whether it moved. Over MCP one call waits at most 50 s, or up to 600 s when its timeout asks for longer: while changed is false, call it again. Ctrl-C stops waiting, not the run, and exits 130." },
+      ...READ_WORKSPACE_PARAMS,
+      { name: "status-only", type: "boolean", description: "Read the current state once for review. Keep this option when supplied. A successful read returns data.review_required true and exit 3. No outcome, wait, link, payment or kit action." },
+      { name: "revision", type: "string", description: "Check the expected 40-character lowercase model commit on this run. Keep it on run retries. A missing or different commit stops the read. No new order." },
+      { name: "run-model-sha256", type: "string", description: "Keep this value and revision from the original run command. Checks the selected model locally. Never add it to logs or kit commands." },
+      { name: "run-page-sha256", type: "string", description: "Keep this value from the original run command. A changed or missing run page stops this read." },
+      { name: "run-settings", type: "string", description: "Keep this value on run reads only. Locally checks the model, hardware, runtime and target already observed. A mismatch stops the read." },
+      { name: "wait", type: "boolean", description: "Read the run, then wait until it moves or the timeout passes. data.changed says whether it moved. Over MCP one call waits at most 50 s, or up to 600 s when its timeout asks for longer: while data.changed is false and data.settled is false, call it again. Ctrl-C stops waiting, not the run, and exits 130." },
       { name: "timeout", type: "number", description: "Seconds --wait waits at most: default 600, at most 3600. With --until done, default 21600 (6 hours), at most 86400, so a run of hours is waited out in one call. The wait next names again, and a human block's wait_command, keep it. Over MCP one call waits at most 50 s, or as long as this asks up to 600 s." },
-      { name: "watch", type: "boolean", mcp: false, description: "Follow the run until it ends: the run page first, then one line each time it moves, its stages as they finish, and the pay page once when a person must pay. It outlives a lost connection as logs --follow does, and a failure that ends it names the same watch in next. Ctrl-C stops following, never the run, and exits 130. Exit 0 when its kit is ready or verified, 3 when it ends with no gain, 1 when it fails, 9 when it ended before a result (it was not paid in time, or it was withdrawn, declined, stopped or cancelled). Not over MCP: use --wait --until done there." },
+      { name: "watch", type: "boolean", mcp: false, description: "Follow a run to its end. See the run page, each change, completed stages and a link once per owner decision. The watch reconnects after a dropped connection. If it fails, next repeats the watch. Ctrl-C leaves the run going and exits 130. Exit 0 when its kit is ready or verified, 3 when it ends with no gain, 1 when it fails, 9 for an ended run, a result without a kit or an unknown ending. Over MCP use --wait --until done." },
       { name: "open", type: "boolean", mcp: false, description: "Open the run's page in this computer's browser, from your own shell only. The page is printed either way. Not with --json and not over MCP." },
-      { name: "until", type: "string", enum: ["done"], description: "With --wait: done keeps waiting past each move and returns when the run is done (kit ready with no newer kit waiting, verified, no_gain or failed, or it ended before a result), when it comes to wait on the person (a payment or Start on its page), when its kit's payment starts clearing, or when the timeout passes. Run it as a background task where your host has one: it tells you when the run needs you. data.outcome names where it stands, and the exit code follows it: 0 kit_ready or verified, 3 no_gain, 1 failed, 9 ended (it was not paid in time, or it was withdrawn, declined, stopped or cancelled) or still (RightNow says nothing moves on it any more and the run read does not say how it ended: show the person the run page), 6 payment (show the person the run page, then run the same wait again), 7 timeout (run it again), 130 stopped (Ctrl-C stopped the wait, never the run: run it again)." },
+      { name: "until", type: "string", enum: ["done"], description: "With --wait, wait through progress until completion, Start, payment or timeout. Read error.code on failure. Only interpret the exit when data.outcome is present. 0 kit_ready or verified, 3 no_gain, 1 failed, 9 ended or still. During review only an approved settlement read can continue. For a timeout or no outcome, require data.settled false and either a settling step or data.kit_not_taken true. Use only the unchanged run wait in next for the same ID and workspace. For still, show the run page and stop. 6 payment can mean Start or clearing. Ask for no second payment. 7 timeout, 130 stopped. Resume a wait only for the same confirmed run and workspace." },
     ],
-    booleans: ["wait", "watch", "open"],
+    booleans: ["wait", "watch", "open", "status-only"],
     readOnly: true,
-    async run(p, io) {
-      only(p, ["wait", "timeout", "until", "watch", "open"]);
+    run: readCommand(async (p, io) => {
+      only(p, ["wait", "timeout", "until", "watch", "open", "workspace", "workspace-id", "run-page-sha256", "status-only", "revision", "run-model-sha256", "run-settings"]);
+      const statusOnly = bool(p, "status-only");
+      if (statusOnly && ["wait", "timeout", "until", "watch", "open"].some(flag => p.flags.has(flag))) {
+        throw usage("Use --status-only without --wait, --timeout, --until, --watch or --open.");
+      }
       const id = runId(p, 1);
       const waits = bool(p, "wait");
       // The run's page in the person's own browser: their own shell only, never for an agent or over MCP. Only a page
@@ -3953,20 +5789,23 @@ export const REMOTE_COMMANDS: Command[] = [
       const open = bool(p, "open");
       if (open && (io.json || io.entry !== "shell")) throw usage("--open opens the run's page for a person in their own shell, so it goes without --json.", "Leave --open out: the run's page is in data.run_url.");
       const openPage = (d: RunData, s: Session): void => {
-        if (open) openRunPage(d.run_url, id, s.base);
+        if (open && !io.signal?.aborted) openRunPage(d.run_url, id, s.base);
       };
       if (bool(p, "watch")) {
         if (waits || str(p, "until") !== undefined || p.flags.has("timeout")) {
-          throw usage("--watch follows the run until it ends, so it goes with no --wait, --until or --timeout.", `Follow the run: ${nextLine(runWatch(id))}`);
+          throw usage("--watch follows the run until it ends, so it goes with no --wait, --until or --timeout.", p.flags.has("timeout")
+            ? "Keep the original --timeout, run ID and workspace. For a bounded wait, use --wait without --watch."
+            : `Follow the run: ${nextLine(runWatch(id))}`);
         }
         if (io.waitCapS !== undefined) throw usage("--watch is not a tool call: one call over MCP waits a bounded time.", `Over MCP, follow a run with: ${nextLine(runUntilDone(id))}`);
+        rememberRead(() => runWatch(id), nextLine);
         const session = await current();
         let first: RunData;
         try {
-          first = await readRun(session, id, io.signal ? { signal: io.signal } : {});
+          first = await readForAction(session, id, { signal: io.signal, opening: open });
         } catch (e) {
-          // A Ctrl-C during the first read cancels that read: a stop, never a fault.
-          if (io.signal?.aborted) return stoppedWatch(id, null, marks());
+          if (isRunMismatch(e)) throw e;
+          if (io.signal?.aborted) return stoppedWatch(id, null, marks(), io);
           // RightNow not reached, or a sign-in to make first: the same watch follows the run once it can.
           throw e instanceof CliError && (e.exit === "network" || e.exit === "auth") ? watchEnds(e, id) : e;
         }
@@ -3976,26 +5815,23 @@ export const REMOTE_COMMANDS: Command[] = [
       const until = str(p, "until");
       // A wait for the run's end lasts as long as a run does (hours, its queue included); a wait for one move stays short.
       const timeout = num(p, "timeout", 1, until === "done" ? UNTIL_DONE_MAX_S : 3600);
-      if (until !== undefined && until !== "done") throw usage("--until takes done.", `Wait until the run is done: ${nextLine(runUntilDone(id))}`);
-      if (until !== undefined && !waits) throw usage("--until goes with --wait.", `Wait until the run is done: ${nextLine(runUntilDone(id))}`);
-      if (timeout !== undefined && !waits) throw usage("--timeout goes with --wait.", `Wait on the run: ${nextLine(runWait(id))}`);
-      // A wait given --timeout keeps it in the step that names the same wait again (next, and the person's block
-      // beside it), so an agent that waits in short rounds is never handed the six-hour wait. Over MCP a call keeps it
-      // only when it asked for a longer wait than MCP_CALL_WAIT_S (mcp.ts lets it, up to its own cap).
-      const keep = timeout !== undefined && (io.waitCapS === undefined || timeout > MCP_CALL_WAIT_S) ? timeout : undefined;
-      const again = waitAgain(id, until !== undefined, keep);
+      if (until !== undefined && until !== "done") throw usage("--until takes done.", `Wait until the run is done: ${nextLine(waitAgain(id, true, timeout))}`);
+      if (until !== undefined && !waits) throw usage("--until goes with --wait.", `Wait until the run is done: ${nextLine(waitAgain(id, true, timeout))}`);
+      if (timeout !== undefined && !waits) throw usage("--timeout goes with --wait.", `Wait on the run: ${nextLine(waitAgain(id, false, timeout))}`);
+      // Keep explicit short waits too. Otherwise the next MCP call can take the default 50 seconds.
+      const again = rememberRead(() => waits ? waitAgain(id, until !== undefined, timeout)
+        : nextStep(["run"], { name: "id", value: id }, statusOnly ? { "status-only": true } : {}), nextLine);
       // Over MCP a wait ends by io.waitCapS as one whole call: the sign-in check and the first read count, and the wait
       // gets the time left. A first read that is not back by then is cancelled, and the same wait is named again. In a
       // terminal a Ctrl-C cancels it.
-      const end = waits ? callEnd(io) : null;
-      const waitS = timeout ?? (until ? UNTIL_DONE_DEFAULT_S : 600);
-      // In a terminal a --timeout bounds the whole call from here, the first read and the end's last read included, on
-      // a clock no wall-clock step moves: a wait sized to a host's tool limit ends within it. The wait's own time (waitEnd)
-      // is counted on the same clock, with or without --timeout, so a first read read again while RightNow is lost takes
-      // its time out of the wait's, never a separate wall clock.
       const mono = monoOf(realClock);
-      const waitEnd = mono() + waitS * 1000;
-      const budget = waits && end === null && timeout !== undefined ? waitEnd : null;
+      const started = mono();
+      const end = waits && io.waitCapS !== undefined ? started + io.waitCapS * 1000 : null;
+      const waitS = timeout ?? (until ? UNTIL_DONE_DEFAULT_S : 600);
+      // Both interfaces spend one explicit timeout, including a successful first
+      // read. The host cap can shorten it. Keep the cap separate for retry reporting.
+      const waitEnd = started + waitS * 1000;
+      const budget = waits && timeout !== undefined ? Math.min(waitEnd, end ?? Infinity) : end;
       // In a terminal the wait is never silent, its first read included: while RightNow is not reached or asks to wait,
       // the run's page and why the wait goes on, once, on stderr. Nothing of it in a pipe, under --json or over MCP.
       let lostSaid = false;
@@ -4004,7 +5840,7 @@ export const REMOTE_COMMANDS: Command[] = [
         lostSaid = true;
         const m = marks();
         const sayNow = sayTo(io, m);
-        sayNow(`View the run at ${runPage(id)}`);
+        if (!scopedRead()) sayNow(`View the run at ${runPage(id)}`);
         sayNow(`${m.going} ${lostWords(e, pauseMs)}, for at most ${span(waitS)}. Ctrl-C stops waiting, not the run.`);
       };
       let got: { session: Session; first: RunData; spent_ms: number };
@@ -4012,34 +5848,45 @@ export const REMOTE_COMMANDS: Command[] = [
         got = await byEnd(
           end,
           async (signal) => {
-            // In a terminal a --timeout's budget bounds the sign-in check here, and the first read below by its own
-            // deadline, the same budget, so the first read ends with its own answer when the budget runs out.
-            const session = budget === null ? await current() : await byEnd(budget, () => current(), again, io.signal, mono);
             const stop = signal ?? io.signal;
+            // The outer deadline already covers sign-in unless the caller asked for less.
+            const session = budget === end ? await current() : await byEnd(budget, () => current(), again, stop, mono);
             // A wait's first read is read again within the wait's time when RightNow is not reached or asks to wait, as
             // its later reads are: never an end at once, and never past the wait's time (waitEnd, which is the budget
             // when --timeout is given). It counts on the wait's forward-only clock. Over MCP it gives up a second
             // before the call's end, so a read RightNow keeps refusing ends with its own code (rate_limited and its
             // retry_after_s), never as a call RightNow did not answer.
-            const by = Math.min(waitEnd, end === null ? Infinity : mono() + (end - Date.now()) - 1_000);
-            if (waits) return { session, ...(await firstRead({ session, id, until: by, again, onLost, ...(stop ? { signal: stop } : {}) })) };
-            return { session, first: await readRun(session, id, stop ? { signal: stop } : {}), spent_ms: 0 };
+            const by = Math.min(waitEnd, end === null ? Infinity : end - 1_000);
+            if (waits) return { session, ...(await firstRead({ session, id, until: by, again, onLost, opening: open, ...(stop ? { signal: stop } : {}) })) };
+            const first = statusOnly ? await readRun(session, id, { signal: stop })
+              : await readForAction(session, id, { signal: stop, detail: true });
+            if (statusOnly && observedSettings(id)) runSettings(first, observedSettings(id));
+            return { session, first, spent_ms: 0 };
           },
           again,
           io.signal,
+          mono,
         );
       } catch (e) {
+        if (isRunMismatch(e)) throw e;
         if (waits && end === null && io.signal?.aborted) return stoppedEarly(id, again, until !== undefined);
         throw e;
       }
       const { session, first } = got;
-      openPage(first, session);
-      if (!waits) {
-        const read = await withDetail(session, first);
-        const here = io.servesKits !== false;
-        return runResultOf(read, runText(read, here, session.fixed), here);
+      const width = !io.json && io.tty?.out ? terminalWidth(io.tty.outColumns) : undefined;
+      if (statusOnly) {
+        // Only a failed summary can need detail to distinguish a stop or cancellation.
+        return reviewStatus(first.state === "failed" ? await withDetail(session, first, io.signal) : first, width);
       }
-      const left = end !== null ? Math.max(0, (end - Date.now()) / 1000) : budget !== null ? Math.max(0, (budget - mono()) / 1000) : Infinity;
+      if (waits && reviewResultOnly(first)) return runResultOf(first, runText(first, io.servesKits !== false, session.fixed, width));
+      if (!waits) {
+        // The one-shot read has checked detail before opening the browser.
+        openPage(first, session);
+        const here = io.servesKits !== false;
+        return runResultOf(first, runText(first, here, session.fixed, width), here);
+      }
+      openPage(first, session);
+      const left = budget === null ? Infinity : Math.max(0, (budget - mono()) / 1000);
       // A first read that had to be read again took its time out of the wait's (with a budget, left already holds it).
       const capS = Math.min(Math.max(0, waitS - got.spent_ms / 1000), left);
       // In a terminal the wait is never silent: the run's page, what it waits for and for how long at most, where the
@@ -4050,21 +5897,24 @@ export const REMOTE_COMMANDS: Command[] = [
       const status = liveLine(io);
       const say = sayTo(io, m, status);
       // The run's page once: a first read that had to wait already named it, unless the run read names its workspace's.
-      if (!lostSaid || first.run_url !== runPage(id)) say(`View the run at ${first.run_url}`);
+      if (!lostSaid || scopedRead() || first.run_url !== runPage(id)) say(`View the run at ${first.run_url}`);
       if (!settled(first) && !(until && endedStep(first))) say(`${m.going} Waiting ${until ? "until it is done" : "for it to move"} (at most ${span(Math.round(capS))}). Ctrl-C stops waiting, not the run.`);
-      say(watchLine(first, m, true));
+      // Leave an ambiguous ending to the same bounded final detail read as the result.
+      if (!deferFinalLine(first) && !pendingKitDetail(first)) say(watchLine(first, m, true));
       // A step only the person takes that the run already waits on is said once, now, to an agent too: a wait started
       // again on it (a new session) never sits silent until its time is up. The wait then goes on without saying it again.
-      if (unpaid(first)) event(io, { event: "run_waits_on_person", action: "pay", link: first.run_url });
+      if (unpaid(first)) event(io, { event: "run_waits_on_person", action: "pay", link: ownerPage(first) });
       const stages = until !== undefined && status.on ? stageList(m) : null;
-      // A wait for the end that shows no stages reads on in the run's events from where this process's last wait on it
-      // stopped (an MCP server's earlier call), never the whole log again.
-      const feedKey = `${session.base} ${id}`;
-      const feed: RunFeed | null = until !== undefined && stages === null ? { cursor: WAIT_CURSORS.get(feedKey) ?? null, order_state: null, off: false } : null;
+      // An MCP server can outlive the current sign-in. Resume only within the same known workspace.
+      const workspaceId = readWorkspaceId() ?? checkedWorkspaceId(session.creds.workspace.id);
+      const feedKey = workspaceId ? `${session.base} ${workspaceId} ${id}` : null;
       let last = first;
       let movedAt = mono();
       status.set((frame) => waitingText(frame, last, mono() - movedAt, m, stages?.live(frame, Date.now()) ?? null));
       let w: Waited;
+      const resume = until !== undefined && stages === null ? waitCursor(feedKey) : null;
+      // A renewed sign-in can fail before the first new page confirms another cursor.
+      if (resume && readWorkspaceId()) rememberPosition(resume.feed.cursor);
       try {
         w = await waitForRun({
           session,
@@ -4073,60 +5923,114 @@ export const REMOTE_COMMANDS: Command[] = [
           capS,
           signal: io.signal,
           until: until ? "settled" : "move",
+          stopOnConflict: true,
+          checkFirstEnd: io.entry === "mcp" && !!readWorkspaceId(),
           onRead: (d) => {
             if (progressKey(d) !== progressKey(last)) movedAt = mono();
             last = d;
           },
           // A person's terminal reads the events at once, so the live line names the stage under way from the start.
-          ...(stages ? { onEvents: (events: RunEvent[]) => void stages.add(events), firstSleepMs: 0 } : {}),
-          ...(feed ? { feed } : {}),
+          ...(stages ? { onEvents: stages.add, firstSleepMs: 0 } : {}),
+          ...(resume ? { feed: resume.feed } : {}),
         });
       } finally {
         status.stop();
-        if (feed?.off) WAIT_CURSORS.delete(feedKey);
-        else if (feed?.cursor) WAIT_CURSORS.set(feedKey, feed.cursor);
+        resume?.finish();
       }
-      // Stopped with Ctrl-C: the run goes on, and the wait says so, never that it reached its time limit.
-      if (end === null && io.signal?.aborted) return stoppedWait(w, until !== undefined, keep);
+      // Stopped with Ctrl-C. Preserve the wait and never report that it timed out.
+      if (end === null && io.signal?.aborted) return stoppedWait(w, until !== undefined, timeout);
       // A run that ended is read once more in full: its best fit, fit table and kits (the detail) go with the news.
       const ended = w.settled || endedStep(w.data) || w.data.state === "no_gain" || w.data.state === "failed";
       // Within what a --timeout leaves: once it is spent, the run read the wait ended on is the answer.
       const detailed = async (): Promise<Waited> => {
-        if (budget === null) return { ...w, data: await withDetail(session, w.data) };
+        // MCP needs one bounded read to distinguish a failed summary from a stop.
+        // Never retry optional detail or spend beyond the caller's original wait.
+        if (end !== null) {
+          const ambiguous = w.data.state === "failed" && endedKind(w.data) === null;
+          const stock = (w.data.state === "no_gain" || w.data.state === "failed") && reportedResult(w.data)?.best;
+          // The detail carries a no-gain baseline or the target for a confirmed result.
+          // An offer has already had its mandatory read. Other final measurements
+          // get at most one optional read inside the original wait.
+          const remaining = Math.min(waitEnd, end) - mono();
+          // A settled order can explain no gain even without an attempt.
+          // A bare legacy status or conflicting end does not justify a probe.
+          const noGain = runAccess.get(w.data)?.noGainOrder;
+          const attempt = w.data.result?.end;
+          const missingStock = w.data.state === "no_gain" && !stock && !kitOnHold(w.data) && noGain !== false &&
+            (attempt === "no_kernel_gain" || attempt === "failed_ours" || (noGain && attempt == null));
+          const gain = atResult(w.data) && (w.data.result?.end === "gain_confirmed" || w.data.result?.best?.confirmed);
+          // Check a stated target even when less than a second is left.
+          // Optional measurements alone still need a full second to spare.
+          const needsResult = atResult(w.data) && w.data.one_job?.target;
+          const measured = !w.data.under_review && (needsResult || (remaining > 1_000 && (missingStock || gain)));
+          if ((!ambiguous && !stock && !measured) || io.signal?.aborted) return w;
+          const ms = Math.min(1_000, remaining);
+          if (ms <= 0) return w;
+          const data = await within(signal => withDetail(session, w.data, signal, { timeoutMs: ms, retry: false }), ms, io.signal);
+          return data === LATE ? w : { ...w, data };
+        }
+        if (budget === null) return { ...w, data: await withDetail(session, w.data, io.signal) };
         const rest = budget - mono();
-        const d = rest > 0 ? await within(() => withDetail(session, w.data), rest) : LATE;
+        const d = rest > 0 ? await within((signal) => withDetail(session, w.data,
+          io.signal ? AbortSignal.any([io.signal, signal]) : signal), rest) : LATE;
         return d === LATE ? w : { ...w, data: d };
       };
       // The run's page stays on stdout unless the same terminal already shows it, so stdout sent to a file keeps it.
-      return waitedResult(ended && end === null ? await detailed() : w, until !== undefined, { viewed: saidHere(io), timeout: keep, here: io.servesKits !== false, fixed: session.fixed });
-    },
+      const final = ended ? await detailed() : w;
+      if (end === null && io.signal?.aborted) return stoppedWait(w, until !== undefined, timeout);
+      if (pendingKitDetail(first)) say(watchLine(final.data, m, true));
+      return waitedResult(final, until !== undefined, { viewed: saidHere(io), timeout, here: io.servesKits !== false, fixed: session.fixed });
+    }),
   },
   {
     words: ["trace", "upload"],
-    summary: "Send a checked trace (numbers and a few fixed words, never a prompt or an output) to a run that has not started. Check it first with `trace show`.",
+    summary: "Send a checked trace to a run that has not started. Review the summary and a sample with trace check and trace show. Get separate approval for the full trace before uploading. Keep the reviewed SHA256, workspace ID and run ID. Never resend automatically.",
     params: [
       { name: "file", type: "string", positional: true, required: true, description: "The trace file (rightnow-trace.v1)." },
       { name: "run", type: "string", required: true, description: "The run id." },
+      { name: "workspace-id", type: "string", description: "Check the original API workspace ID before sending. Keep data.workspace.id from whoami. The browser ID can differ. A dry run checks no sign-in." },
+      { name: "workspace", type: "string", description: "With workspace-id, also check the original workspace slug. Both must match." },
+      { name: "trace-sha256", type: "string", description: "Use the same data.sha256 from trace check and trace show. Stop locally if the upload body differs. This grants no permission." },
       { name: "dry-run", type: "boolean", description: "Print the exact body that would be sent, and send nothing." },
     ],
     booleans: ["dry-run"],
     readOnly: false,
     async run(p, io) {
-      only(p, ["run", "dry-run"]);
-      const trace = readTraceFile(positional(p, 2, "trace file"));
+      only(p, ["run", "dry-run", "trace-sha256", "workspace-id", "workspace"]);
+      const file = positional(p, 2, "trace file");
       const id = req(p, "run", "the run id");
+      requireRunSelection(id);
       if (!ID.test(id)) throw usage("--run is not a run id.");
-      // Exactly the checked object, so nothing the check did not see can leave.
-      const { body, gz } = uploadBody(trace);
+      const expected = expectedWorkspace(p);
+      const slug = pinOf(p);
+      if (slug && !expected) throw usage("Keep --workspace-id with --workspace for a trace upload.");
+      const scope = expected ? { id: expected, slug } : undefined;
+      const reviewed = str(p, "trace-sha256");
+      if (reviewed !== undefined && !/^[a-f0-9]{64}$/.test(reviewed)) throw usage("--trace-sha256 takes the full lowercase SHA256 from trace check and trace show.",
+        "Keep the original run ID, --workspace-id and any --workspace. Compare both digests before asking for fresh approval. Never substitute a new digest automatically.");
+      const trace = readTraceFile(file);
+      // Compare once, before even reading the local sign-in. Send this same buffer throughout the call.
+      const { body, sha256: sha } = tracePayload(trace);
+      if (reviewed !== undefined && reviewed !== sha) throw new CliError("trace_changed", "The trace differs from the reviewed SHA256. Nothing was sent.", "refused", ERRORS.trace_changed.next);
       if (body.length > TRACE_MAX_UNPACKED) throw new CliError("trace_too_big", "The trace is larger than RightNow takes in one upload (24 MiB unpacked).", "refused", traceSmaller(trace.source));
-      const sha = createHash("sha256").update(body).digest("hex");
+      const gz = Bun.gzipSync(body);
       const tooBig = gz.length > TRACE_MAX_PACKED;
       if (bool(p, "dry-run")) {
+        const width = terminalWidth(io.tty?.out ? io.tty.outColumns : undefined);
+        const header = [
+          "Trace preview. Nothing was sent.",
+          ...(tooBig ? ["This trace is too large to upload. The limit is 4.5 MB packed."] : []),
+          `Run ${id}`,
+          ...(scope ? [`Expected workspace ${scope.id}${scope.slug ? " (" + scope.slug + ")" : ""}. Sign-in unchecked.`] : []),
+          `${fmt(trace.rows.length)} ${trace.rows.length === 1 ? "row" : "rows"}. ${fmt(body.length)} bytes unpacked. ${fmt(gz.length)} bytes packed.`,
+          "SHA256",
+        ].map(line => fitHint(line, width));
         return {
           command: "trace upload",
-          data: { dry_run: true, run: id, bytes: body.length, gzip_bytes: gz.length, too_big: tooBig, sha256: sha, body: trace },
-          text: `Nothing was sent. This is the exact body (${fmt(body.length)} bytes, ${fmt(gz.length)} packed, sha256 ${sha.slice(0, 12)}):
-${body.toString("utf8")}${tooBig ? `\nIt is larger than RightNow takes in one upload (4.5 MB packed): ${shorterTrace(trace.source)}.` : ""}`,
+          data: { dry_run: true, run: id, ...(scope && { expected_workspace: { ...scope, checked: false } }), bytes: body.length, gzip_bytes: gz.length, too_big: tooBig, sha256: sha, body: trace },
+          text: [...header, sha, "Exact upload body", body.toString("utf8"),
+            ...(tooBig ? [`It is larger than RightNow takes in one upload (4.5 MB packed): ${shorterTrace(trace.source)}.`] : []),
+          ].join("\n"),
         };
       }
       if (tooBig) throw new CliError("trace_too_big", "The trace is larger than RightNow takes in one upload (4.5 MB packed).", "refused", traceSmaller(trace.source));
@@ -4138,10 +6042,23 @@ ${body.toString("utf8")}${tooBig ? `\nIt is larger than RightNow takes in one up
         // up to about half a MB before it takes the next part, so only an uplink under about 4 KB/s is cut while it sends.
         sendIdleMs: 120_000,
         timeoutMs: 120_000,
+      }, { traceWorkspace: scope }).catch((e: unknown) => {
+        if (!scope || !(e instanceof CliError)) throw e;
+        if (e.code === "quote_first" || e.code === "run_started") {
+          const read = nextStep(["run"], { name: "id", value: id }, { "workspace-id": scope.id, workspace: scope.slug ?? undefined });
+          throw new CliError(e.code, e.message, e.exit, TRACE_REVIEW + "\n" + nextLine(read, true), { data: e.data });
+        }
+        if (e.code === "not_found" || e.code === "insufficient_scope" || e.code === "forbidden") {
+          throw new CliError(e.code, "The run or workspace could not be accessed.", e.exit,
+            "Confirm access to the original workspace and run ID. Leave the current sign-in unchanged. Never resend automatically.");
+        }
+        throw e;
       });
-      if (r.body?.sha256 !== sha) throw new CliError("trace_upload_mismatch", "The server's copy of the trace differs from this one.", "network", "Run the upload again.");
-      const sum = summarize(trace);
-      return { command: "trace upload", data: { run: id, accepted: r.body?.accepted === true, rows: n(r.body?.rows), sha256: sha }, text: `Trace sent to run ${id}: ${fmt(sum.requests)} requests, sha256 ${sha.slice(0, 12)}.` };
+      // Neither a successful HTTP status nor a digest alone confirms that the run took the whole trace.
+      if (r.body?.sha256 !== sha || r.body.accepted !== true || r.body.rows !== trace.rows.length) {
+        throw new CliError("trace_upload_mismatch", "The reply did not confirm this trace upload.", "network", TRACE_REVIEW);
+      }
+      return { command: "trace upload", data: { run: id, accepted: true, rows: trace.rows.length, sha256: sha }, text: `Trace sent to run ${id}: ${fmt(trace.rows.length)} requests, sha256 ${sha.slice(0, 12)}.` };
     },
   },
   kitPullCommand(),
@@ -4167,11 +6084,8 @@ ${body.toString("utf8")}${tooBig ? `\nIt is larger than RightNow takes in one up
     } catch (e) {
       // A sign-in this call just made in another workspace is ended at once, on RightNow and here: commands that take
       // no pin (runs, kit pull, deploy) must never act in it. A session that was here before, or that another call saved
-      // since, is left as it was, and the sign-in that moves this machine names the same scope and workspace (rule 6).
-      const ended = e instanceof CliError && e.code === "other_workspace" && ours && (await endIssued(session));
-      if (e instanceof CliError && e.code === "other_workspace") {
-        throw new CliError(e.code, e.message, e.exit, e.hint, { data: e.data, human: e.human, next: [retryOf(!ended || bool(p, "new"), bool(p, "request"), pin).next] });
-      }
+      // since, stays as it was. Never suggest replacing that sign-in.
+      if (e instanceof CliError && e.code === "other_workspace" && ours) await endIssued(session);
       throw e;
     }
     return r;
@@ -4179,7 +6093,7 @@ ${body.toString("utf8")}${tooBig ? `\nIt is larger than RightNow takes in one up
 }
 
 /**
- * Ends the sign-in a login call issued (`session`, read right after it): revoked on RightNow when it answers, and
+ * Ends the sign-in a login call issued (`session`, read right after it): requested on RightNow, and
  * deleted here whatever it answers, only while the sign-in saved here is still that pair, under the settle lock, so a
  * sign-in another call saves meanwhile is never revoked or deleted. A sign-in still waiting in a browser or on a code
  * is not this call's, and stays. True once it is ended here.
@@ -4194,12 +6108,9 @@ async function endIssued(session: Session): Promise<boolean> {
   }
   try {
     const now = await store.read(session.env).catch(() => null);
-    if (now === null || now.api !== session.base || now.refresh_token !== session.creds.refresh_token) return false;
-    try {
-      await call(session.base, { method: "POST", path: "/token/revoke", body: { token: session.creds.refresh_token }, timeoutMs: 10_000 });
-    } catch {
-      // Deleted here even so: the console's Signed-in terminals page ends it on RightNow.
-    }
+    if (now === null || now.api !== session.base || now.refresh_token !== session.creds.refresh_token ||
+        now.access_token !== session.creds.access_token || now.workspace.id !== session.creds.workspace.id) return false;
+    await endOnServer(session.env, now);
     await store.clearCredentials(session.env);
     return true;
   } finally {
@@ -4211,21 +6122,24 @@ async function endIssued(session: Session): Promise<boolean> {
  * `rightnow kit pull`. The CLI's own takes no deps: the pinned keys and the signed-in session. Tests make the same
  * command with their own key and session, as they pass them to pullKit (there is no setting that adds a key).
  */
-export function kitPullCommand(d: { keys?: Readonly<Record<string, string>>; session?: () => Promise<Session> } = {}): Command {
+export function kitPullCommand(d: { keys?: Readonly<Record<string, string>>; session?: () => Promise<Session>; existingOnly?: boolean } = {}): Command {
   return {
     words: ["kit", "pull"],
-    summary: "Download a paid kit, check its signature and every file, and unpack it into a folder that becomes its kit home. Installs nothing.",
+    summary: "Download a paid kit, check its signature and every file, and unpack it into a folder that becomes its kit home. Installs nothing. A failed integrity check can send an error code to RightNow. Use --no-send to keep it here.",
     params: [
       { name: "id", type: "string", positional: true, required: true, description: "The run id." },
-      { name: "dir", type: "string", description: "The folder to put the kit in (default: the current folder). It becomes the kit home: give it to every kit command and to rightnow update." },
+      { name: "dir", type: "string", description: "Download into this folder (default: the current folder). Use data.kit_dir for this exact kit and data.home for updates when available." },
       { name: "gpu", type: "string", description: "The GPU type whose kit to pull, one kit per GPU type (default: the run's best fit)." },
+      { name: "no-send", type: "boolean", description: "Download and check the kit without reporting an error code to RightNow." },
+      ...DOWNLOAD_WORKSPACE_PARAMS,
       SHARED_PARAM,
     ],
-    booleans: [SHARED_PARAM.name],
+    booleans: ["no-send", SHARED_PARAM.name],
     readOnly: false,
-    async run(p, io) {
-      only(p, ["dir", "gpu", SHARED_PARAM.name]);
+    run: downloadCommand(async (p, io) => {
+      only(p, ["dir", "gpu", "no-send", "workspace", "workspace-id", SHARED_PARAM.name]);
       const id = runId(p, 2);
+      const noSend = bool(p, "no-send");
       const gpu = str(p, "gpu")?.toLowerCase();
       if (gpu !== undefined && !GPU_KIND.test(gpu)) throw usage("--gpu takes a GPU type as RightNow names it, such as b200.");
       // Windows drops a dot or a space at the end of a folder's name, so the folder made would not be the one named,
@@ -4235,13 +6149,15 @@ export function kitPullCommand(d: { keys?: Readonly<Record<string, string>>; ses
       if (process.platform === "win32" && last !== "." && last !== ".." && /[. ]$/.test(last)) {
         throw usage("--dir ends in a dot or a space, which Windows drops from a folder's name.", "Give the folder without the dot or the space at its end.");
       }
-      const session = d.session ? await d.session() : undefined;
-      // One kit per GPU type: RightNow serves a run's kit by its id alone today, so --gpu is checked here against the
-      // run's own kits (or its GPU), and a GPU type the run made no kit for is refused before anything downloads. The
-      // pull then checks the signed list's own GPU against it, so a kit for another type is never installed.
-      if (gpu !== undefined) await kitFor(session ?? (await current()), id, gpu);
+      let session = d.session ? await d.session() : undefined;
+      // A kit key can read the kit but cannot read the run. Keep the same session and --gpu
+      // for pullKit, which checks the signed GPU before downloading any archive.
+      if (gpu !== undefined) {
+        session ??= await current();
+        if (!isKitKey(session)) await kitFor(session, id, gpu, noSend);
+      }
       // A cancelled MCP call stops the download (the next pull resumes it), and its progress reaches the agent.
-      return pullCommand({ id, dir, io, session, keys: d.keys, shared: bool(p, SHARED_PARAM.name), ...(gpu !== undefined ? { gpu } : {}) });
-    },
+      return pullCommand({ id, dir, io, session, keys: d.keys, existingOnly: d.existingOnly, noSend, shared: bool(p, SHARED_PARAM.name), ...(gpu !== undefined ? { gpu } : {}) });
+    }, 2),
   };
 }

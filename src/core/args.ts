@@ -1,4 +1,19 @@
-import { usage, type CliError } from "./errors.ts";
+import { usage, CliError } from "./errors.ts";
+
+/** The docs use this token where there is no known run. It otherwise fits the ID syntax. */
+export const RUN_PLACEHOLDER = "RUN_ID";
+
+export const RUN_SELECTION_HINT = "Use the exact run ID from your run page. Ask before listing runs in the original workspace.";
+
+export const STATUS_SELECTION_HINT = "Keep --status-only and the original run ID, workspace and page check. Do not submit again.";
+
+export const KIT_RUN_SELECTION_HINT = "Use the exact run ID this key for a server opens. If you do not have it, ask a workspace owner.";
+
+export function requireRunSelection(id: string, hint = RUN_SELECTION_HINT): void {
+  if (id === RUN_PLACEHOLDER) {
+    throw usage("RUN_ID is a placeholder.", hint);
+  }
+}
 
 /** Parsed command line: the command words, the flags, and the rest after `--`. */
 export interface Parsed {
@@ -32,6 +47,21 @@ function notAFlag(arg: string, more = ""): CliError {
   return usage(`${shown === null ? "A flag given is not one this command reads." : `"${shown}" is not a flag this command reads.`}${more}`);
 }
 
+/** Keep help available after an unfinished option. Write a literal `-h` as `--name=-h`. */
+function takesValue(next: string | undefined): next is string {
+  return next !== undefined && next !== "-h" && !next.startsWith("--");
+}
+
+/** Let command-specific help identify a repeated option without parsing the wording or retaining the value. */
+export class RepeatedFlag extends CliError {
+  readonly flag: string | null;
+  constructor(arg: string) {
+    const flag = flagShown(arg);
+    super("usage", `${flag ?? "A flag"} was given twice.`, "usage");
+    this.flag = flag;
+  }
+}
+
 /**
  * A small, strict parser: `--name value`, `--name=value` and bare `--name` (true). A flag given twice is refused, so a
  * copied prompt that repeats a flag never runs with the wrong one silently. `--` ends the flags.
@@ -50,14 +80,14 @@ export function parse(argv: readonly string[], booleans: ReadonlySet<string> = n
       const eq = a.indexOf("=");
       const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
       if (!/^[a-z][a-z0-9-]*$/.test(name)) throw notAFlag(a);
-      if (flags.has(name)) throw usage(`${flagShown(`--${name}`) ?? "A flag"} was given twice.`);
+      if (flags.has(name)) throw new RepeatedFlag(a);
       if (eq !== -1) {
         flags.set(name, a.slice(eq + 1));
       } else if (booleans.has(name)) {
         flags.set(name, true);
       } else {
         const next = argv[i + 1];
-        if (next === undefined || next.startsWith("--")) {
+        if (!takesValue(next)) {
           flags.set(name, true);
         } else {
           flags.set(name, next);
@@ -103,7 +133,7 @@ export function wordsPast(head: readonly string[], booleans: ReadonlySet<string>
     const a = head[i]!;
     if (a.startsWith("--")) {
       const next = head[i + 1];
-      if (!a.includes("=") && !booleans.has(a.slice(2)) && next !== undefined && !next.startsWith("--")) i++;
+      if (!a.includes("=") && !booleans.has(a.slice(2)) && takesValue(next)) i++;
     } else if (a === "-" || !a.startsWith("-")) words.push(a);
   }
   return words;
@@ -130,23 +160,43 @@ export function bool(p: Parsed, name: string): boolean {
   throw usage(`--${name} takes no value.`);
 }
 
+/** Compare a parsed decimal with the value that would leave the CLI. Callers first validate
+ * the spelling as a command option or a JSON number. Equivalent exponents and zeros are fine. */
+export function exactDecimal(source: string, value: number): boolean {
+  if (!Number.isFinite(value)) return false;
+  const printed = String(value);
+  if (source === printed) return true;
+  const normalized = (text: string) => {
+    const [base, power = "0"] = text.toLowerCase().split("e");
+    const [whole, fraction = ""] = base!.replace(/^-/, "").split(".");
+    const digits = (whole! + fraction).replace(/^0+/, "");
+    let end = digits.length;
+    while (end > 0 && digits[end - 1] === "0") end--;
+    if (!end) return "0";
+    const exponent = Number(power) - fraction.length + digits.length - end;
+    return (text.startsWith("-") ? "-" : "") + digits.slice(0, end) + "e" + exponent;
+  };
+  return normalized(source) === normalized(printed);
+}
+
 export function num(p: Parsed, name: string, min: number, max: number): number | undefined {
   const v = str(p, name);
   if (v === undefined) return undefined;
   if (!/^[0-9]+(\.[0-9]+)?$/.test(v)) throw usage(`--${name} must be a number.`);
   const n = Number(v);
   if (n < min || n > max) throw usage(`--${name} must be between ${min} and ${max}.`);
+  if (!exactDecimal(v, n)) throw usage(`--${name} would lose precision. Use fewer significant digits.`);
   return n;
 }
 
-/** Refuse flags the command does not read, so a typo never silently changes nothing. The hint names the ones it reads. */
-export function only(p: Parsed, allowed: readonly string[]): void {
+/** Refuse the first unknown flag. A mode can give a specific hint for that flag alone. */
+export function only(p: Parsed, allowed: readonly string[], correction?: (name: string) => string | undefined): void {
   const ok = new Set([...allowed, "json", "help"]);
   for (const name of p.flags.keys()) {
     if (!ok.has(name)) {
       const hint = allowed.length ? `Flags of this command: ${[...allowed, "json"].map((f) => `--${f}`).join(", ")}.` : "This command takes no flags but --json.";
       const shown = flagShown(`--${name}`);
-      throw usage(shown === null ? "A flag given is not one this command reads." : `${shown} is not a flag of this command.`, hint);
+      throw usage(shown === null ? "A flag given is not one this command reads." : `${shown} is not a flag of this command.`, correction?.(name) ?? hint);
     }
   }
 }

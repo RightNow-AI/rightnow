@@ -1,13 +1,15 @@
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { GUIDE } from "../src/agent/text.ts";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
-import { parse, str, type Parsed } from "../src/core/args.ts";
+import { bool, parse, str, type Parsed } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
 import { emit, errorBody, type Io, type Result } from "../src/core/output.ts";
+import { downloadCommand } from "../src/core/read-workspace.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { checkKit } from "../src/kit/run.ts";
@@ -60,6 +62,7 @@ beforeAll(async () => {
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   api = fakeApi();
+  api.meSlug = "studio";
   await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: { "content-type": "application/json" } });
   api.approve();
   const t = (await (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: { "content-type": "application/json" } })).json()) as { access_token: string };
@@ -83,9 +86,11 @@ function deploySteps(machine: Report, calls: string[]): DeploySteps {
     throw new Error(`${name} must not run on a machine that cannot serve the kit`);
   };
   return {
-    pull: async (id, dir, io, gpu) => {
+    pull: async (id, dir, io, gpu, noSend) => {
+      expect(noSend).toBe(true);
       calls.push("pull");
-      return pull.run(parse(["kit", "pull", id, "--dir", dir, ...(gpu === undefined ? [] : ["--gpu", gpu])]), io);
+      return pull.run(parse(["kit", "pull", id, "--dir", dir, ...(gpu === undefined ? [] : ["--gpu", gpu]), "--no-send"],
+        new Set(["no-send"])), io);
     },
     check: async (dir, model) => {
       calls.push("check");
@@ -112,7 +117,8 @@ async function runLine(argv: readonly string[], machine: Report, system: StartSy
   const local: Record<string, (p: Parsed, io: Io) => Promise<Result>> = {
     "kit pull": (p, io) => pull.run(p, io),
     "kit check": (p) => checkKit(positional(p, 2, "kit folder"), { model: str(p, "model") }, { keys, machine: () => machine, env: {} }),
-    deploy: (p, io) => deploy({ id: positional(p, 1, "run id"), dir: str(p, "dir"), model: str(p, "model"), gpu: str(p, "gpu"), io }, deploySteps(machine, calls), system),
+    deploy: downloadCommand((p, io) => deploy({ id: positional(p, 1, "run id"), dir: str(p, "dir"), model: str(p, "model"), gpu: str(p, "gpu"),
+      noSend: bool(p, "no-send"), io }, deploySteps(machine, calls), system), 1),
   };
   const here = local[name];
   if (!here) {
@@ -136,7 +142,8 @@ async function runLine(argv: readonly string[], machine: Report, system: StartSy
 /** The run as RightNow answers it, read after read: the person's payment, then the run, then its kit ready to pull. */
 const PAY = { state: "waiting", waiting_on: "payment", kit_state: "locked", step: { code: "pay_run", who: "owner", until_utc: null } };
 const MEASURING = { state: "measuring", waiting_on: "none", kit_state: "locked", step: { code: "measuring", who: "timer", until_utc: null } };
-const READY = { state: "confirmed", waiting_on: "none", kit_state: "ready", step: { code: "pull_kit", who: "customer", until_utc: null } };
+const READY = { state: "confirmed", waiting_on: "none", kit_state: "payment_pending",
+  kit: { kit_id: "kit_" + ID, state: "payment_pending" }, step: { code: "pull_kit", who: "customer", until_utc: null } };
 
 describe("an agent that follows only next[] (check to a ready kit, then deploy where it cannot serve)", () => {
   test("every next runs as it is, the order is the body checked, a ready kit names deploy for the GPU machine, and deploy ends with exit 8 and nothing to run again", async () => {
@@ -149,7 +156,12 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     // The one wait (until done) starts on the person's payment, reads the run through its measuring, and ends when its kit is ready.
     api.runAnswers = new (class extends Map<string, Record<string, unknown>> {
       override get(k: string) {
-        return k === ID ? answers[Math.min(reads++, answers.length - 1)] : super.get(k);
+        if (k !== ID) return super.get(k);
+        const answer = answers[Math.min(reads++, answers.length - 1)];
+        if (answer === READY) api.detailAnswers.set(ID, { target: { metric: "ms_per_token", value: 12, at_load: 8 },
+          candidates: (api.orders.at(-1) as { candidates: unknown[] }).candidates,
+          kits: [{ gpu_kind: "b200", kit_id: "kit_" + ID, state: "ready" }] });
+        return answer;
       }
     })();
 
@@ -161,7 +173,9 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       expect(r.doc.ok, argv.join(" ")).toBe(true);
       return r.doc;
     };
-    let doc = await step(["rightnow", "check", "Qwen/Qwen3-8B", "--gpu", "b200,h200", "--count", "1", "--target-ms", "12", "--at-load", "8", "--json"]);
+    let doc = await step(["rightnow", "check", "Qwen/Qwen3-8B", "--gpu", "b200,h200", "--count", "1", "--target-ms", "12", "--at-load", "8", "--workspace", "studio", "--json"]);
+    expect(doc.next?.[0]?.arguments).toMatchObject({ workspace: "studio", "workspace-id": "ws_test01" });
+    expect(doc.next?.[0]?.arguments["check-sha256"]).toMatch(/^[a-f0-9]{64}$/);
     let deployNext: { argv: string[]; tool: string; arguments: Record<string, unknown> } | null = null;
     while (doc.next?.length) {
       const n = doc.next[0]!;
@@ -184,7 +198,21 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     // The order names the one wait line, until done: one wait follows the run from the person's payment to its ready kit.
     expect(ran.map((r) => r.tool)).toEqual(["rightnow_check", "rightnow_optimize", "rightnow_run", ...(gpuHere ? ["rightnow_kit_pull", "rightnow_kit_check"] : [])]);
     expect(ran[1]!.doc.next?.[0]?.argv.join(" ")).toBe(ran[1]!.doc.human?.wait_command);
-    expect(ran[1]!.doc.human?.wait_command).toBe(`rightnow run ${ID} --wait --until done --json`);
+    const view = "https://www.rightnowai.co/dashboard/ws_console1/optimizations/" + ID;
+    expect(ran[1]!.doc.human?.link).toBe(view);
+    const wait = ran[1]!.doc.next![0]!;
+    const settings = String(wait.arguments["run-settings"]);
+    expect(settings).toMatch(/^v2\.[0-7][0-3](?:\.[\w-]{43}){3}$/);
+    const page = createHash("sha256").update(view).digest("hex");
+    expect(wait.arguments).toEqual({ id: ID, wait: true, until: "done", workspace: "studio", "workspace-id": "ws_test01",
+      "run-page-sha256": page, "run-settings": settings });
+    expect(wait.argv).toEqual(["rightnow", "run", ID, "--wait", "--until", "done", "--workspace", "studio",
+      "--workspace-id", "ws_test01", "--run-page-sha256", page, "--run-settings", settings, "--json"]);
+    for (const { doc } of ran) for (const next of doc.next ?? []) {
+      if (next.tool === "rightnow_run") continue;
+      expect(next.argv).not.toContain("--run-settings");
+      expect(next.arguments).not.toHaveProperty("run-settings");
+    }
     expect(reads).toBe(4);
 
     // The order sent is the very body the check sent: both GPU types and the target, nothing dropped or added.
@@ -196,7 +224,11 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     const kitDir = join(home, "rightnow", ID);
     expect(ran[2]!.doc.data).toMatchObject({ kit_state: "ready", settled: true, outcome: "kit_ready" });
     // The guide's one line for steps 8 to 10, run as an agent runs it: again and again until something ends it.
-    const line = GUIDE.match(/`(rightnow deploy RUN --json)`/)![1]!.replace("RUN", ID).split(" ");
+    const line = GUIDE.match(/`(rightnow deploy RUN --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json)`/)![1]!
+      .replace("RUN", ID).replace("SLUG", "studio").replace("WORKSPACE_ID", "ws_test01").split(" ");
+    const download = { id: ID, "no-send": true, workspace: "studio", "workspace-id": "ws_test01" };
+    expect(ran[2]!.doc.next?.[0]?.arguments).toMatchObject(download);
+    expect(ran[2]!.doc.next?.[0]?.argv.slice(-6)).toEqual(line.slice(-6));
     if (gpuHere) {
       // A ready kit, pulled into ~/rightnow/RUN and checked as signed. The check's machine cannot run it, so kit check
       // names no next.
@@ -206,7 +238,7 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       expect(doc.next).toBeUndefined();
     } else {
       // Nothing was pulled into this machine: the ready kit's next is the guide's own deploy line, for the GPU machine.
-      expect(deployNext).toEqual({ argv: line, tool: "rightnow_deploy", arguments: { id: ID } });
+      expect(deployNext).toEqual({ argv: line, tool: "rightnow_deploy", arguments: download });
       expect(existsSync(kitDir)).toBe(false);
     }
     const asked = api.seen.length;

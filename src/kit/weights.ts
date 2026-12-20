@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { clean } from "../auth/session.ts";
@@ -27,9 +28,11 @@ const inside = (p: unknown): p is string =>
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-function listed(path: unknown, entry: unknown): Listed[] {
+function listed(path: unknown, entry: unknown, hashes?: Map<string, string>): Listed[] {
   if (!inside(path)) return [];
   const e = isObj(entry) ? entry : {};
+  const hash = typeof entry === "string" ? entry : e.sha256;
+  if (hashes && typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash)) hashes.set(path, hash);
   const size = e.bytes ?? e.size;
   return [{ path, bytes: typeof size === "number" && Number.isSafeInteger(size) && size >= 0 ? size : null }];
 }
@@ -38,10 +41,10 @@ function listed(path: unknown, entry: unknown): Listed[] {
  * The files under `files`, as a list of entries (`path`, or `name`, with `bytes`, or `size`) or as an object keyed by the
  * file's name. null when there is no such member or it holds no file: then nothing is checked.
  */
-export function modelList(doc: unknown): Listed[] | null {
+export function modelList(doc: unknown, hashes?: Map<string, string>): Listed[] | null {
   const files = isObj(doc) ? doc.files : undefined;
-  const out = Array.isArray(files) ? files.flatMap((f) => (isObj(f) ? listed(f.path ?? f.name, f) : listed(f, null)))
-    : isObj(files) ? Object.entries(files).flatMap(([name, f]) => listed(name, f)) : [];
+  const out = Array.isArray(files) ? files.flatMap((f) => (isObj(f) ? listed(f.path ?? f.name, f, hashes) : listed(f, null, hashes)))
+    : isObj(files) ? Object.entries(files).flatMap(([name, f]) => listed(name, f, hashes)) : [];
   return out.length > 0 ? out : null;
 }
 
@@ -58,10 +61,10 @@ export interface ModelFiles {
 }
 
 /** The kit's list as this CLI reads it; null when the kit carries none, or one that does not read. */
-function kitList(kit: Pick<LocalKit, "dir" | "manifest">): Listed[] | null {
+function kitList(kit: Pick<LocalKit, "dir" | "manifest">, hashes?: Map<string, string>): Listed[] | null {
   if (!kit.manifest.files.some((f) => f.path === MODEL_LIST)) return null;
   try {
-    return modelList(JSON.parse(readFileSync(join(kit.dir, MODEL_LIST), "utf8")));
+    return modelList(JSON.parse(readFileSync(join(kit.dir, MODEL_LIST), "utf8")), hashes);
   } catch {
     return null;
   }
@@ -73,6 +76,34 @@ function kitList(kit: Pick<LocalKit, "dir" | "manifest">): Listed[] | null {
  */
 export function modelListPaths(kit: Pick<LocalKit, "dir" | "manifest">): string[] | null {
   return kitList(kit)?.map((f) => f.path) ?? null;
+}
+
+/** Only hashes from the checked kit's signed file list, never from the model folder. */
+export function modelHashes(kit: LocalKit): Map<string, string> {
+  const hashes = new Map<string, string>();
+  kitList(kit, hashes);
+  return hashes;
+}
+
+/** A content comparison needs every entry, including ancillary files. A partial
+ * list that is useful for download advice cannot establish equality here. */
+export function signedModelFiles(kit: LocalKit): (Listed & { sha256: string })[] | null {
+  const member = kit.manifest.files.find(f => f.path === MODEL_LIST);
+  if (!member) return null;
+  try {
+    const raw = readFileSync(join(kit.dir, MODEL_LIST));
+    if (raw.length !== member.bytes || createHash("sha256").update(raw).digest("hex") !== member.sha256) return null;
+    const doc: unknown = JSON.parse(raw.toString("utf8"));
+    const files = isObj(doc) ? doc.files : null;
+    const count = Array.isArray(files) ? files.length : isObj(files) ? Object.keys(files).length : 0;
+    const hashes = new Map<string, string>();
+    const list = modelList(doc, hashes);
+    // modelList omits unknown paths. Duplicate names collapse in the hash map.
+    if (!list || list.length !== count || hashes.size !== count) return null;
+    return list.map(f => ({ ...f, sha256: hashes.get(f.path)! }));
+  } catch {
+    return null;
+  }
 }
 
 /** The files `folder` lacks of the kit's list; null when it holds them all, or the kit carries no list this CLI reads. */

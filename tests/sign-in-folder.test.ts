@@ -73,7 +73,8 @@ function acls(folder: string): string {
     "$p = $env:RN_ACLS_OF; $r = @('. ' + (Get-Acl -LiteralPath $p).Sddl); " +
     "Get-ChildItem -LiteralPath $p -Recurse -Force | Sort-Object FullName | ForEach-Object { $r += $_.FullName.Substring($p.Length) + ' ' + (Get-Acl -LiteralPath $_.FullName).Sddl }; " +
     "$r -join [char]10";
-  const p = childProcess.spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", env: { ...process.env, RN_ACLS_OF: folder }, windowsHide: true });
+  const host = join(SYSTEM32, "WindowsPowerShell", "v1.0");
+  const p = childProcess.spawnSync(join(host, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", env: { ...process.env, PSModulePath: join(host, "Modules"), RN_ACLS_OF: folder }, windowsHide: true });
   expect(p.status).toBe(0);
   return p.stdout.trim();
 }
@@ -111,6 +112,52 @@ async function cli(env: Record<string, string>, args: string[]) {
 }
 
 describe("the sign-in's default folder", () => {
+  test.if(!WIN)("a POSIX config folder shared with others keeps its permissions and files", () => {
+    const config = join(root, "shared-config");
+    const env = { RIGHTNOW_CONFIG_DIR: config, RIGHTNOW_KEYCHAIN: "off" };
+    mkdirSync(config);
+    writeFileSync(join(config, "project.txt"), "local");
+    fs.chmodSync(config, 0o750);
+    expect(() => store.prepareSave(env)).toThrow("holds other files");
+    expect(fs.statSync(config).mode & 0o777).toBe(0o750);
+    expect(readdirSync(config)).toEqual(["project.txt"]);
+    expect(readFileSync(join(config, "project.txt"), "utf8")).toBe("local");
+    // An already private folder may still contain unrelated files from an earlier installation.
+    fs.chmodSync(config, 0o700);
+    try {
+      store.prepareSave(env);
+      expect(readdirSync(config)).toEqual(["project.txt"]);
+    } finally {
+      store.endPrepared();
+    }
+  });
+
+  test.if(!WIN)("a POSIX config folder with just CLI records is made private, never through a link", () => {
+    const config = join(root, "old-config");
+    const link = join(root, "linked-config");
+    mkdirSync(config);
+    writeFileSync(join(config, "pending-sign-in.json"), "{}");
+    fs.chmodSync(config, 0o755);
+    fs.symlinkSync(config, link);
+    expect(() => store.prepareSave({ RIGHTNOW_CONFIG_DIR: link })).toThrow("not a plain directory");
+    expect(fs.statSync(config).mode & 0o777).toBe(0o755);
+    try {
+      store.prepareSave({ RIGHTNOW_CONFIG_DIR: config });
+      expect(fs.statSync(config).mode & 0o777).toBe(0o700);
+    } finally {
+      store.endPrepared();
+    }
+  });
+
+  test.if(!WIN)("an empty or relative XDG config path falls back to the home folder", () => {
+    const fallback = join(homedir(), ".config", "rightnow");
+    for (const value of ["", "conf", ".", "../config", "~/.config", "/%HOME%/config"]) {
+      expect(configDir({ XDG_CONFIG_HOME: value }), value).toBe(fallback);
+    }
+    expect(configDir({ XDG_CONFIG_HOME: "/custom/settings" })).toBe(join("/custom/settings", "rightnow"));
+    expect(() => configDir({ RIGHTNOW_CONFIG_DIR: "relative", XDG_CONFIG_HOME: "/custom" })).toThrow("RIGHTNOW_CONFIG_DIR is not a full path");
+  });
+
   test("macOS and Linux keep ~/.config/rightnow; Windows keeps a folder only the CLI uses", () => {
     if (WIN) {
       expect(configDir({ LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local", APPDATA: "C:\\Users\\u\\AppData\\Roaming" })).toBe("C:\\Users\\u\\AppData\\Local\\rightnow-cli");

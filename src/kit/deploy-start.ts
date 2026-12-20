@@ -1,5 +1,6 @@
+import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import type { ErrorCode } from "../core/codes.ts";
@@ -38,6 +39,7 @@ import { PROGRAM_FILES } from "./uk.ts";
  */
 
 export const SERVE_LOG = ".rightnow-serve.log";
+export const LOCAL_ONLY = "Only clients or a proxy on this machine can reach 127.0.0.1.";
 /** The record of the kit deploy started for one run, in the folder deploy was given. */
 export const deployRecord = (run: string): string => `.rightnow-deploy-${run}.json`;
 /** The one record an older CLI kept per folder. --stop still reads it, only when it names the same run. */
@@ -48,7 +50,7 @@ export const DEPLOY_RECORD = ".rightnow-deploy.json";
  * (a pid and a start time repeat across boots) and its session (the spawn makes the kit a session leader, so session ==
  * pid). The command line is kept for the person to read only: serve.sh execs the engine, so it changes after the spawn.
  */
-interface Recorded { pid: number; start: string; boot_id: string; session: number; cmdline: string; port: number; started_utc: string; run: string }
+interface Recorded { selection?: string; launch?: string; pid: number; start: string; boot_id: string; session: number; cmdline: string; port: number; started_utc: string; run: string }
 
 /**
  * The record as it stands from its reservation until the spawned pid is written over it: the CLI process that made it,
@@ -71,7 +73,7 @@ export interface StartSystem {
   reserve(path: string, text: string): boolean;
   /** The engine's environment, exactly as kit serve gives it (stepEnv over the opened kit). */
   serveEnv(kitDir: string, model: string): Promise<Record<string, string>>;
-  spawnDetached(argv: string[], o: { cwd: string; env: Record<string, string>; log: string }): number;
+  spawnDetached(argv: string[], o: { cwd: string; env: Record<string, string>; log: string; logOpened?: (fd: number) => void; logCloseFailed?: () => void }): number;
   proc(pid: number): { start: string; session: number; cmdline: string } | null;
   bootId(): string | null;
   stopGroup(pid: number): void;
@@ -98,7 +100,7 @@ export interface StartSystem {
   /** The first folder from `dir` up to / that is not root's, or that its group or other users may write; null when none. */
   unsafeAbove?: (dir: string) => string | null;
   /** Does `url` answer 200 now (asked of this machine, never through a proxy)? Absent: nothing is asked. */
-  answers?: (url: string) => Promise<boolean>;
+  answers?: typeof answers;
   sleep?: (ms: number) => Promise<void>;
   /** The GPU guard warm and verify run (gpu_busy, gpu_unread): it throws when a GPU the kit needs is in use. Absent: none. */
   guardGpus?: (need: number, again: Next, allowUnread: boolean) => void | Promise<void>;
@@ -133,6 +135,30 @@ export function containerFacts(read: (path: string) => string = readOr, exists: 
     const sep = f.indexOf("-");
     return f[4] === "/" && sep > 0 && f[sep + 1] === "overlay";
   });
+}
+
+/** Check the log and set its permissions on the same descriptor the child will inherit. */
+export function openServeLog(path: string): number {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | NO_FOLLOW | NO_WAIT, 0o600);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || (typeof process.getuid === "function" && st.uid !== process.getuid())) {
+      throw new Error("unsafe log");
+    }
+    fchmodSync(fd, 0o600);
+    return fd;
+  } catch (e) {
+    if (fd !== undefined) closeSync(fd);
+    const reason = localWriteReason(e);
+    if (reason === "disk_full") throw e;
+    const hint = "Nothing was started. Check that you own the kit folder and its log. " +
+      "If another user owns them, pull the kit with --dir into a new private folder you own and verify it there.";
+    if (reason === "not_writable") {
+      throw new CliError("local_write", `This user cannot write the kit log (${SERVE_LOG}).`, "machine", hint, { data: { reason } });
+    }
+    throw new CliError("kit_folder_unsafe", `The kit log (${SERVE_LOG}) could not be opened as a private file.`, "refused", hint);
+  }
 }
 
 export const REAL_SYSTEM: StartSystem = {
@@ -195,15 +221,20 @@ export const REAL_SYSTEM: StartSystem = {
   },
   serveEnv: async (kitDir, model) => stepEnv(process.env, await openKit(kitDir), "serve", model),
   spawnDetached: (argv, o) => {
-    const fd = openSync(o.log, "a", 0o600);
+    const fd = openServeLog(o.log);
     try {
-      chmodSync(o.log, 0o600);
+      o.logOpened?.(fd);
       const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env, detached: true, stdio: ["ignore", fd, fd] });
       child.unref();
       if (!child.pid) throw new CliError("start_failed", "The kit's engine did not start.", "machine", `Its log: ${o.log}`);
       return child.pid;
     } finally {
-      closeSync(fd);
+      // The child owns its output descriptors. Keep its PID or the original spawn failure.
+      try {
+        closeSync(fd);
+      } catch {
+        o.logCloseFailed?.();
+      }
     }
   },
   proc: (pid) => {
@@ -271,7 +302,16 @@ export const REAL_SYSTEM: StartSystem = {
 const LOGS_REQUESTS = /--enable-log-requests\b|--log-requests\b|--enable-log-outputs\b|VLLM_DEBUG_LOG_API_SERVER_RESPONSE/;
 
 /** The line that stops the kit: --dir names the folder its record is in, when deploy was given one. */
-export const stopLine = (id: string, dir: string | null) => nextStep(["deploy"], { name: "id", value: id }, { ...(dir !== null ? { dir } : {}), stop: true });
+export const stopLine = (id: string, dir: string | null, instance: string) =>
+  nextStep(["deploy"], { name: "id", value: id }, { ...(dir !== null ? { dir } : {}), stop: true, "stop-instance": instance });
+
+// A local selector, never a grant. Keep boot identity and process details out of printed commands.
+// Older records lack launch and can still be selected by their original process identity.
+function instanceOf(rec: Partial<Recorded>): string {
+  return createHash("sha256").update(JSON.stringify([
+    "deploy-stop-v1", rec.run, rec.pid, rec.start, rec.boot_id, rec.session, rec.started_utc, rec.launch ?? null,
+  ])).digest("hex").slice(0, 32);
+}
 
 /**
  * gpu_busy with fewer free GPUs than the kit needs (data.free_gpus shorter than data.needs): no wait and no other GPU
@@ -333,8 +373,18 @@ const notOwn = (act: "started" | "stopped"): CliError =>
 const underWay = (run: string, message: string, hint = "Nothing was started. Wait for that start to end, then read what it printed."): CliError =>
   new CliError("already_started", message, "refused", hint, { data: { run, pid: null, port: null } });
 
+// A local comparison for status only. The comparison adds neither plain path to the record.
+export const selectionOf = (kitDir: string, model: string): string =>
+  createHash("sha256").update(JSON.stringify([resolve(kitDir), resolve(model)])).digest("hex");
+
+// Earlier records can be incomplete. Keep the process stoppable even when its port is unknown.
+const managedPort = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : null;
+
 /** A kit `deploy` started for a run that still runs on this machine: its pid, and the port it was started on. */
 export interface Started {
+  selection?: string;
+  instance: string;
   pid: number;
   port: number | null;
 }
@@ -347,9 +397,19 @@ export function startedHere(dir: string, run: string, sys: StartSystem = REAL_SY
   for (const name of [deployRecord(run), DEPLOY_RECORD]) {
     const held = sys.readRecord(join(dir, name));
     const rec = held !== null && "text" in held ? recordOf(held.text, run) : null;
-    if (rec !== null && sameProcess(rec, sys)) return { pid: rec.pid!, port: typeof rec.port === "number" ? rec.port : null };
+    if (rec !== null && sameProcess(rec, sys)) return { selection: rec.selection, instance: instanceOf(rec), pid: rec.pid!, port: managedPort(rec.port) };
   }
   return null;
+}
+
+/** A home start records in the home, a printed start in the checked child. Never scan siblings. */
+export function relatedStart(dir: string, kitDir: string, model: string, run: string, sys: StartSystem): { dir: string; process: Started } | null {
+  const atHome = resolve(dir) !== resolve(kitDir);
+  const other = atHome ? resolve(kitDir) : dirname(kitDir);
+  const process = startedHere(other, run, sys);
+  // A parent may have been started for a different child. A legacy record has no selection.
+  if (!process || (!atHome && process.selection !== selectionOf(kitDir, model))) return null;
+  return { dir: other, process };
 }
 
 /**
@@ -358,16 +418,17 @@ export function startedHere(dir: string, run: string, sys: StartSystem = REAL_SY
  * under way. Run before the port is read, so the same start typed twice is told its kit runs, never that its port is
  * taken. True when this run's record is there and holds nothing that still runs: reserveRecord clears it.
  */
-function refuseIfHeld(dir: string, run: string, stop: Next, sys: StartSystem): boolean {
+function refuseIfHeld(dir: string, run: string, stopDir: string | null, sys: StartSystem): boolean {
   const held = sys.readRecord(join(dir, deployRecord(run)));
   if (held !== null && "foreign" in held) throw notOwn("started");
   const older = sys.readRecord(join(dir, DEPLOY_RECORD));
   for (const r of [held, older]) {
     const rec = r !== null && "text" in r ? recordOf(r.text, run) : null;
     if (rec !== null && sameProcess(rec, sys)) {
-      throw new CliError("already_started", "The kit deploy started for this run from this folder still runs, so nothing new was started.", "refused",
-        `Nothing was started. It runs${typeof rec.port === "number" ? ` on port ${rec.port}` : ""} (pid ${rec.pid}). To stop it first, in your own shell: ${nextLine(stop)}`,
-        { data: { run, pid: rec.pid ?? null, port: typeof rec.port === "number" ? rec.port : null } });
+      const port = managedPort(rec.port);
+      throw new CliError("already_started", "A process started by deploy is still running for this run and folder.", "refused",
+        `Nothing was started. The process has pid ${rec.pid}${port !== null ? ` and recorded port ${port}` : ""}. To stop it first, in your own shell: ${nextLine(stopLine(run, stopDir, instanceOf(rec)))}`,
+        { data: { run, pid: rec.pid ?? null, port } });
     }
   }
   if (held === null) return false;
@@ -387,9 +448,9 @@ function refuseIfHeld(dir: string, run: string, stop: Next, sys: StartSystem): b
  * where nothing is. The reservation's text is returned: the pid is written only over it (writePrivate), so of two starts
  * that cleared one stale record at once, the one whose reservation was taken stops its own engine.
  */
-function reserveRecord(dir: string, run: string, stop: Next, sys: StartSystem): string {
+function reserveRecord(dir: string, run: string, stopDir: string | null, sys: StartSystem): string {
   const path = join(dir, deployRecord(run));
-  if (refuseIfHeld(dir, run, stop, sys)) sys.remove(path);
+  if (refuseIfHeld(dir, run, stopDir, sys)) sys.remove(path);
   const starting: Starting = { state: "starting", run, cli_pid: process.pid, cli_start: sys.proc(process.pid)?.start ?? null, boot_id: sys.bootId(), started_utc: nowUtc() };
   const text = JSON.stringify(starting, null, 2);
   if (!sys.reserve(path, text)) throw underWay(run, "Another start of this run's kit from this folder took its record first, so nothing new was started.");
@@ -400,9 +461,11 @@ function reserveRecord(dir: string, run: string, stop: Next, sys: StartSystem): 
  * Remove the record at `path` only while it still holds `text`, this start's own reservation or record: a record another
  * start wrote there since is that start's, and stays.
  */
-function dropOwn(path: string, text: string, sys: StartSystem): void {
+function dropOwn(path: string, text: string, sys: StartSystem): boolean {
   const held = sys.readRecord(path);
-  if (held !== null && "text" in held && held.text === text) sys.remove(path);
+  if (held === null || !("text" in held) || held.text !== text) return false;
+  sys.remove(path);
+  return true;
 }
 
 /** Stop a child this start spawned and cannot keep track of. One already gone has nothing to stop. */
@@ -436,7 +499,8 @@ export async function startKit(o: {
   build?: string;
   /** The GPUs the kit needs, the line a refusal names, and --allow-unread-gpus: nothing starts on a GPU in use. */
   gpus?: { need: number; again: Next; allowUnread: boolean };
-  recheck: () => Promise<{ runId: string | null; gpuFits: boolean; verified: boolean; verifiedRunId: string | null }>;
+  /** Reject with a read-only recovery step when the reviewed selection no longer holds. */
+  recheck: () => Promise<void>;
 }, sys: StartSystem = REAL_SYSTEM): Promise<Result> {
   if (o.io.entry !== "shell") throw refuse("start_refused", "Starting a kit is a command in the person's own shell, never a tool call.", o.serveLine);
   // A person types --start --yes at a terminal. A shell whose stdin is not a terminal (an agent's command tool, a
@@ -458,17 +522,20 @@ export async function startKit(o: {
         "Nothing was started. As root inside a container, the kit folder and every folder above it must be root's, and no group or other user may write them.");
     }
   }
-  const port = o.port ?? o.kitPort;
-  if (port === null || !Number.isInteger(port) || port < 1024 || port > 65535) throw usage("--port takes a whole number from 1024 to 65535.");
+  const port = managedPort(o.port ?? o.kitPort);
+  if (port === null) throw usage("--port takes a whole number from 1024 to 65535.");
 
-  // Again, right before the start: every file as signed, and the kept verify for this very kit on this GPU.
-  const now = await o.recheck();
-  if (!now.verified || now.runId !== o.id || now.verifiedRunId !== now.runId) throw refuse("start_refused", "The kept verify is not a verified verify of this kit.", o.serveLine);
-  if (!now.gpuFits) throw refuse("start_refused", "This machine's GPU is not the one the kit was verified on.", o.serveLine);
-  const stop = stopLine(o.id, o.stopDir);
   // A kit deploy started for this run that still serves holds its own port and GPUs: the same start typed again is told
   // so, before the GPU guard would read those GPUs as busy.
-  refuseIfHeld(o.recordDir, o.id, stop, sys);
+  refuseIfHeld(o.recordDir, o.id, o.stopDir, sys);
+  const other = relatedStart(o.recordDir, o.kitDir, o.model, o.id, sys);
+  // A separate explicit port and record can intentionally run another copy of the same kit.
+  if (other && (other.process.port === port || other.process.port === null || o.port === null)) {
+    const stop = nextLine(stopLine(o.id, other.dir, other.process.instance));
+    throw new CliError("already_started", "This kit is already running.", "refused",
+      `Nothing was started. To stop that kit in your own shell: ${stop}`,
+      { data: { run: o.id, pid: other.process.pid, port: other.process.port } });
+  }
   // Nothing starts on a GPU in use: the same guard warm and verify run. Fewer free GPUs than the kit needs is the
   // person's step (needs_free_gpu): they stop what serves there, then run the start they typed again. The guard may
   // answer later (it reads the GPUs first): it is awaited inside the try, so its refusal never gets past it.
@@ -488,15 +555,20 @@ export async function startKit(o: {
   const argv = ["sh", PROGRAM_FILES.serve, "--host", "127.0.0.1", "--port", String(port)];
   const log = join(o.kitDir, SERVE_LOG);
   const env = await sys.serveEnv(o.kitDir, o.model);
+  // Again, right before the start: every file as signed, and the kept verify for this very kit on this GPU.
+  await o.recheck();
   const recordPath = join(o.recordDir, deployRecord(o.id));
   // The record is this start's before anything runs: no child is ever left that --stop could not find.
-  const reserved = reserveRecord(o.recordDir, o.id, stop, sys);
+  const launch = randomBytes(16).toString("hex");
+  const reserved = reserveRecord(o.recordDir, o.id, o.stopDir, sys);
   let pid: number;
-  let logFrom = 0;
+  let logFrom: ReturnType<typeof logEnd> = null;
+  let logCloseFailed = false;
   try {
-    // The log is appended over every start: only what this start writes from here on says whether the kit is on.
-    logFrom = logEnd(log);
-    pid = sys.spawnDetached(argv, { cwd: o.kitDir, env, log });
+    pid = sys.spawnDetached(argv, { cwd: o.kitDir, env, log,
+      logOpened: (fd) => { logFrom = logEnd(log, fd); },
+      logCloseFailed: () => { logCloseFailed = true; },
+    });
   } catch (e) {
     dropOwn(recordPath, reserved, sys);
     throw e;
@@ -511,7 +583,8 @@ export async function startKit(o: {
     throw new CliError("start_failed", seen === null ? "The kit's engine did not start." : "The kit's engine was stopped: this machine's boot id could not be read, so --stop could not find it.",
       "machine", `Nothing keeps running. Its log${seen === null ? " says why" : ""}: ${log}`);
   }
-  const record: Recorded = { pid, start: seen.start, boot_id: boot, session: seen.session, cmdline: seen.cmdline, port, started_utc: nowUtc(), run: o.id };
+  const record: Recorded = { selection: selectionOf(o.kitDir, o.model), launch, pid, start: seen.start, boot_id: boot, session: seen.session, cmdline: seen.cmdline, port, started_utc: nowUtc(), run: o.id };
+  const stop = stopLine(o.id, o.stopDir, instanceOf(record));
   const recordText = JSON.stringify(record, null, 2);
   try {
     sys.writePrivate(recordPath, recordText, reserved);
@@ -536,7 +609,7 @@ export async function startKit(o: {
   // address to ask, so when it serves is not known here. The process started; whether the engine serves is not read
   // here (it loads the model first): data.healthy stays null until its health address answers.
   const health = o.healthPath ? `http://127.0.0.1:${port}${o.healthPath}` : null;
-  // Started means serving: the engine loads the model first, so its health address is asked until the kit's own ready
+  // The process may start well before serving. Ask its health address until the kit's own ready
   // time. An answer counts only while the child this start spawned still runs: once it ended, another server that took
   // the port meanwhile would answer too. One that ends is a failed start, never a check mark. A child that still runs
   // does not prove the answer is its own: a process that took the port before the engine bound it answers as well, and
@@ -545,8 +618,11 @@ export async function startKit(o: {
   if (health !== null && sys.answers && sys.sleep) {
     const until = (o.readyS ?? 600) * 1000;
     if (!o.io.json) o.io.err(`Waiting for ${health} to answer (up to ${Math.round(until / 1000)} s)...`);
-    for (let waited = 0; waited <= until; waited += 2000) {
-      const answered = await sys.answers(health);
+    // Both the HTTP look and the wait between looks count against the kit's ready time.
+    const deadline = performance.now() + until;
+    for (;;) {
+      // Even after the last sleep, confirm that this child is still running. No late request.
+      const answered = performance.now() < deadline && await sys.answers(health, { deadline });
       const now = sys.proc(pid);
       if (now === null || now.start !== seen.start) {
         // What the engine started may outlive it: its process group is stopped, then this start's own record goes. Only
@@ -555,29 +631,34 @@ export async function startKit(o: {
         dropOwn(recordPath, recordText, sys);
         throw new CliError("start_failed", "The kit's engine started, then ended before it answered.", "machine", `Its log says why: ${log}`, { data: { log, pid } });
       }
+      const left = deadline - performance.now();
+      if (left <= 0) break;
       if (answered) {
         healthy = true;
         break;
       }
-      await sys.sleep(2000);
+      await sys.sleep(Math.min(2_000, Math.ceil(left)));
     }
     if (healthy === null) healthy = false;
   }
   // Once the engine answers, the kit's loader has said in its log whether the kit is on (on.ts): an engine build, a GPU or a
   // model the kit was not made for turns it off, and stock serves. "It answers" alone never reads as the kit's speed.
-  const on: KitOn | null = healthy === true ? readLog(log, o.ops ?? null, logFrom) : null;
+  // The two copies share one append log. In that case its messages cannot identify this launch.
+  const seenOn = healthy === true ? readLog(log, o.ops ?? null, other ? null : logFrom) : null;
+  const on: KitOn | null = logCloseFailed && seenOn?.on === true ? { on: null, why: null } : seenOn;
   const rootLine = inContainer ? ["Running as root inside a container."] : [];
   const where = o.inPlace === true ? "" : " beside your server,";
   const head = healthy === true
     ? `✓ Started the kit's engine${where} on 127.0.0.1:${port} (pid ${pid}), and it answers. Your server was not touched.`
     : `Started the kit's engine${where} on 127.0.0.1:${port} (pid ${pid}). Your server was not touched.`;
+  const routing = on?.part ? "Check which parts are active before moving traffic." : `Move your traffic to port ${port} when you are ready.`;
   const how = healthy === true
-    ? on!.on === true ? `${kitOnText(on!)} Move your traffic to port ${port} when you are ready.${o.build ? ` ${upgradeDay(o.build)}` : ""}`
-      : on!.on === false ? `${kitOnText(on!)} Moving your traffic now gives you stock's speed, not the kit's: its log says why.`
-      : `Whether the kit is on could not be read from its log yet: find the kit's ON or OFF line there before you move your traffic to port ${port}.`
-    : healthy === false ? `It is not answering ${health} yet. Read its log before you move any traffic.`
-    : health !== null ? `It serves once ${health} answers; it loads the model first. Then move your traffic to port ${port}.`
-    : `This kit names no health address, so when it serves is not known here. Read its log, then move your traffic to port ${port}.`;
+    ? on?.on === true ? `${kitOnText(on)} ${routing}${o.build ? ` ${upgradeDay(o.build)}` : ""}`
+      : on?.on === false ? `${kitOnText(on)} Moving your traffic now gives you stock's speed, not the kit's: its log says why.`
+      : `Whether the kit is on could not be read from its log yet. For an optimized kit, confirm it is on before moving traffic to port ${port}.`
+    : healthy === false ? `It is not answering ${health} yet. Check readiness. For an optimized kit, confirm it is on before moving traffic.`
+    : health !== null ? `Wait for ${health} to answer. For an optimized kit, confirm it is on before moving traffic to port ${port}.`
+    : "This kit names no health address, so when it serves is not known here. Check readiness. For an optimized kit, confirm it is on before moving traffic.";
   // The stop line is said, never a next step to run: once traffic is on the kit, stopping it stops the person's serving.
   return {
     command: "deploy",
@@ -586,7 +667,7 @@ export async function startKit(o: {
       // Whether the kit is on in the engine that answers (on.ts): true, false (stock serves) or null (its log does not say).
       kit_on: on?.on ?? null, ...(on?.on === false ? { kit_off_why: on.why } : {}), ...(on?.part ? { kit_on_part: true } : {}), ...(o.build ? { engine_build: o.build } : {}),
     },
-    text: [...rootLine, head, how, `Its log: ${log}`, `To stop only this kit: ${nextLine(stop)}`].join("\n"),
+    text: [...rootLine, head, LOCAL_ONLY, how, `Its log: ${log}`, `To stop only this kit: ${nextLine(stop)}`].join("\n"),
   };
 }
 
@@ -602,15 +683,18 @@ export function upgradeDay(build: string): string {
 /** How long --stop waits for the kit's engine to end after the signal. */
 const STOP_WAIT_MS = 30_000;
 
-export async function stopKit(o: { id: string; kitDir: string; io: Io }, sys: StartSystem = REAL_SYSTEM): Promise<Result> {
+export async function stopKit(o: { id: string; kitDir: string; io: Io; instance?: string }, sys: StartSystem = REAL_SYSTEM): Promise<Result> {
   if (o.io.entry !== "shell") throw new CliError("start_refused", "Stopping a kit is a command in the person's own shell, never a tool call.", "refused", "Nothing was stopped.");
   // This run's own record, else the one an older CLI kept for the whole folder. Either counts only when it names this
   // run: a record of another run that shares the folder is never read as this one's. Only a record that is this user's
   // own file is read at all: one another user wrote, or a link, could name any process.
+  let snapshot = "";
   const read = (path: string): (Partial<Recorded> & Partial<Starting>) | "foreign" | null => {
     const held = sys.readRecord(path);
     if (held === null) return null;
-    return "foreign" in held ? "foreign" : recordOf(held.text, o.id);
+    if ("foreign" in held) return "foreign";
+    snapshot = held.text;
+    return recordOf(snapshot, o.id);
   };
   let path = join(o.kitDir, deployRecord(o.id));
   let rec = read(path);
@@ -618,26 +702,53 @@ export async function stopKit(o: { id: string; kitDir: string; io: Io }, sys: St
     path = join(o.kitDir, DEPLOY_RECORD);
     rec = read(path);
   }
+  // Status can find an older live record behind an ended per-run one. Only a bound Stop
+  // may name it, and only by exact match. Manual Stop retains the original precedence.
+  if (o.instance !== undefined && rec !== null && rec !== "foreign" && instanceOf(rec) !== o.instance) {
+    const legacyPath = join(o.kitDir, DEPLOY_RECORD);
+    const legacy = read(legacyPath);
+    if (legacy !== null && legacy !== "foreign" && instanceOf(legacy) === o.instance) {
+      path = legacyPath;
+      rec = legacy;
+    }
+  }
   if (rec === "foreign") throw notOwn("stopped");
   // A record still reserved by a start under way names no kit yet.
   if (rec === null || typeof rec.pid !== "number" || !Number.isInteger(rec.pid) || rec.pid <= 1) {
     throw new CliError("not_found", "deploy started nothing for this run in this folder that is still recorded.", "not_found", "Nothing was stopped.");
   }
+  const changed = () => new CliError("stop_refused", "The saved Stop line no longer matches this start.", "refused",
+    "Nothing was stopped. Check the current process and use the Stop line for the start you intend to end.");
+  if (o.instance !== undefined && o.instance !== instanceOf(rec)) throw changed();
+  const port = managedPort(rec.port);
+  // The printed switch uses "Stop && stock". A successful signal alone must not run stock.
+  // Keep the original process outcome even when another launch took its place during the wait.
+  const finish = (state: "already_ended" | "stopped", text: string): Result => {
+    const data = { state, run: o.id, pid: rec.pid, ...(state === "stopped" && { port }) };
+    const removed = dropOwn(path, snapshot, sys);
+    const live = removed && startedHere(o.kitDir, o.id, sys);
+    if (!removed || (live && live.instance !== instanceOf(rec))) {
+      return { command: "deploy", data: { ...data, record_changed: true }, exit: "refused",
+        text: `The original process (pid ${rec.pid}) ended, but the local launch record changed. Check the current process before starting stock.` };
+    }
+    return { command: "deploy", data, text };
+  };
   if (sys.proc(rec.pid) === null) {
-    sys.remove(path);
-    return { command: "deploy", data: { state: "already_ended", run: o.id, pid: rec.pid }, text: `The kit's process (pid ${rec.pid}) had already ended. Nothing was stopped.` };
+    return finish("already_ended", `The kit's process (pid ${rec.pid}) had already ended. Nothing was stopped.`);
   }
   // The pid alone could be a new process that took the number: its start time, boot and session must match too.
   if (!sameProcess(rec, sys)) {
     throw new CliError("stop_refused", "The process with that pid is not the one deploy started.", "refused", "Nothing was stopped. deploy never stops a process it did not start.");
   }
+  // A concurrent restart must keep its own record, including during the wait below.
+  const held = sys.readRecord(path);
+  if (!held || !("text" in held) || held.text !== snapshot) throw changed();
   sys.stopGroup(rec.pid);
   // Stopped is said once the process is gone, never on the signal alone.
   for (let waited = 0; waited < STOP_WAIT_MS && sys.proc(rec.pid) !== null && sys.sleep; waited += 1000) await sys.sleep(1000);
   if (sys.sleep && sys.proc(rec.pid) !== null) {
-    return { command: "deploy", data: { state: "stopping", run: o.id, pid: rec.pid, port: rec.port },
-      text: `The kit's engine (pid ${rec.pid}) was asked to stop and is still running after ${STOP_WAIT_MS / 1000} s. Run the same --stop again in a minute. Your server was not touched.` };
+    return { command: "deploy", data: { state: "stopping", run: o.id, pid: rec.pid, port }, exit: "network",
+      text: `The kit's engine (pid ${rec.pid}) is still running after ${STOP_WAIT_MS / 1000} s. Wait before starting stock. Confirm the original process has ended and the port is free.` };
   }
-  sys.remove(path);
-  return { command: "deploy", data: { state: "stopped", run: o.id, pid: rec.pid, port: rec.port }, text: `✓ Stopped the kit deploy started (pid ${rec.pid}, port ${rec.port}). Your server was not touched.` };
+  return finish("stopped", `✓ Stopped the kit deploy started (pid ${rec.pid}${port === null ? "" : `, port ${port}`}). Your server was not touched.`);
 }

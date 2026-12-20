@@ -405,19 +405,21 @@ describe("a record that is not what it should be", () => {
     }
   });
 
-  test("a logout whose session ended on RightNow says so when a folder in its way stops the clear here", async () => {
+  test("an acknowledged request does not hide a failure to clear the local record", async () => {
     const { env, creds } = await ending("folder-after-revoke");
     mkdirSync(join(env.RIGHTNOW_CONFIG_DIR!, "pending-sign-in.json"));
     const revokedBefore = api.revoked.length;
     const e = await refused(signOut(env, null));
     expect(e).toBeInstanceOf(CliError);
     expect(e!.code).toBe("local_write");
-    expect(e!.data).toMatchObject({ revoked: true });
-    expect(e!.hint?.startsWith("The session ended on the server. The saved sign-in was deleted.")).toBe(true);
-    expect(api.revoked.slice(revokedBefore)).toEqual([creds.refresh_token]);
+    expect(e!.data).toMatchObject({ revoked: null, revocation_requested: true });
+    expect(e!.hint).toContain("The saved sign-in was deleted.");
+    expect(e!.hint).toContain("Signed-in terminals");
+    expect(e!.hint).not.toContain("ended on the server");
+    expect(api.revoked.slice(revokedBefore)).toEqual([creds.access_token, creds.refresh_token]);
   });
 
-  test("a damaged keychain record is still signed out on RightNow, and its keychain entry goes with it", async () => {
+  test("a damaged record still sends both saved tokens and clears its keychain entry", async () => {
     const { vault, box } = standInVault();
     const { env, creds } = await ending("vault-damaged", api.url, vault);
     // The sign-in's own entry, and the one that names it for this folder: an address and an id, never a token, and
@@ -432,7 +434,7 @@ describe("a record that is not what it should be", () => {
     writeFileSync(store.credentialsPath(env), Buffer.alloc(200));
     const revokedBefore = api.revoked.length;
     expect(await signOut(env, vault)).toBe(true);
-    expect(api.revoked.slice(revokedBefore)).toEqual([creds.refresh_token]);
+    expect(api.revoked.slice(revokedBefore)).toEqual([creds.access_token, creds.refresh_token]);
     expect(box.size).toBe(0);
     expect(readdirSync(env.RIGHTNOW_CONFIG_DIR!)).toEqual([]);
   });
@@ -451,24 +453,31 @@ describe("a record that is not what it should be", () => {
 
 describe("logout while RIGHTNOW_TOKEN is set", () => {
   test("the saved sign-in ends, and the answer says the variable still signs this shell in", async () => {
-    const { env } = await ending("logout-env-token");
+    const { env, creds } = await ending("logout-env-token");
     const token = "at_" + "z".repeat(40);
+    const before = api.revoked.length;
     const r = await cli({ ...env, RIGHTNOW_TOKEN: token }, "logout", "--json");
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.out);
-    expect(doc.data).toMatchObject({ signed_out: false, token_from_env: true, revoked: true });
+    expect(doc.data).toMatchObject({ signed_out: false, token_from_env: true, revoked: null, revocation_requested: true });
+    expect(api.revoked.slice(before)).toEqual([creds.access_token, creds.refresh_token]);
+    expect(doc.next).toBeUndefined();
     expect(r.out).not.toContain(token);
     expect(await store.read(env)).toBeNull();
     const text = await cli({ ...env, RIGHTNOW_TOKEN: token }, "logout");
     expect(text.out).toContain("RIGHTNOW_TOKEN is set, so every rightnow command in this shell still signs in with it.");
     expect(text.out).not.toContain("Not signed in: nothing to do");
+    expect(text.out).toContain("No sign-in is saved on this machine");
+    expect(api.revoked.slice(before)).toEqual([creds.access_token, creds.refresh_token]);
   }, 30_000);
 
   test("in a terminal's words, what ended is the sign-in saved here, never this shell's", async () => {
     const { env } = await ending("logout-env-token-text");
     const r = await cli({ ...env, RIGHTNOW_TOKEN: "at_" + "y".repeat(40) }, "logout");
     expect(r.code).toBe(0);
-    expect(r.out).toContain("The sign-in saved on this machine was deleted, and its session ended on the server");
+    expect(r.out).toContain("The sign-in saved on this machine was deleted.");
+    expect(r.out).not.toContain("ended on the server");
+    expect(r.out).toContain("Signed-in terminals");
     expect(r.out).not.toContain("Signed out");
     expect(await store.read(env)).toBeNull();
   }, 30_000);

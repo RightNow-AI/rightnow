@@ -21,6 +21,19 @@ export interface LiveTerminal {
   tty(): boolean;
 }
 
+// A terminal measures cells. Never leave half a grapheme on a narrow screen.
+function clipFrame(line: string, columns: number): string {
+  if (Bun.stringWidth(line) <= columns) return line;
+  let fit = "";
+  let room = columns;
+  for (const { segment } of new Intl.Segmenter("en", { granularity: "grapheme" }).segment(line)) {
+    room -= Bun.stringWidth(segment);
+    if (room < 0) break;
+    fit += segment;
+  }
+  return fit;
+}
+
 const STDERR: LiveTerminal = {
   write: (s) => {
     try {
@@ -96,17 +109,22 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
   let text: ((frame: string) => string) | null = null;
   let frame = 0;
   let drawn = false;
+  let prior = "";
   let stopped = false;
   const clear = (): void => {
     if (!drawn) return;
     term.write(ERASE);
     drawn = false;
+    prior = "";
   };
   const draw = (): void => {
     if (stopped || text === null) return;
     const plain = text(frames[frame % frames.length]!).replace(/[\r\n]+/g, " ");
     const width = term.columns();
-    const fit = width !== undefined && width > 1 && plain.length >= width ? plain.slice(0, width - 1) : plain;
+    if (width !== undefined && width < 2) return clear();
+    const fit = width === undefined ? plain : clipFrame(plain, width - 1);
+    if (drawn && prior === fit) return;
+    prior = fit;
     term.write(`${ERASE}${paint(fit)}`);
     drawn = true;
   };

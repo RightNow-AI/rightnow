@@ -6,10 +6,11 @@ import type { Io } from "../src/core/output.ts";
 import { readHome } from "../src/kit/home.ts";
 import { openKit } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
-import { serverKit, stepCommand, verifyCommand } from "../src/kit/run.ts";
+import { serverKit, stepCommand, verifyCommand, verifyKit } from "../src/kit/run.ts";
 import { updateKit, type UpdateOptions } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";
-import { fakeApi, makeKit, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { fakeApi, makeKit, sampleOp, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { withPlan } from "./verify-sample.ts";
 
 /**
  * The whole customer road after the run, chained in one test against the fake API: pull the paid kit, check it, serve
@@ -27,7 +28,7 @@ const io: Io = { out: () => {}, err: () => {}, json: true };
 const terminal: Io = { ...io, json: false };
 const keys = testKeys.keys;
 const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
-const UK = ukManifest("run_flow01");
+const { uk: UK, plan } = withPlan(ukManifest("run_flow01", { more: { loads: [32] } }));
 const OUT = {
   schema: "uk-verify-out.v1",
   kit: { run: "run_flow01", manifest_sha256: sha(UK) },
@@ -38,7 +39,7 @@ const OUT = {
   weights: { state: "same", files: 3, differs: [] },
   stock: { up: true, engine: "0.11.0", parity: { grade: "exact", prompts: 8, same: 8, same_ids: 8 }, loads: { "32": { tok_s_per_user: 80, requests: 640, errors: 0 } } },
   ours: { up: true, engine: "0.11.0", parity: { grade: "exact", prompts: 8, same: 8, same_ids: 8 }, loads: { "32": { tok_s_per_user: 98, requests: 640, errors: 0 } } },
-  engaged: { state: "on", why: "", ops: [{ id: "op_a", entry: "e", calls_in_compiled_code: 4 }] },
+  engaged: { state: "on", why: "", ops: [{ ...sampleOp, calls_in_compiled_code: 4 }] },
   loads: [{ load: 32, stock: 80, ours: 98, gain: 1.225, measured: { stock: 80, ours: 86, gain: 1.075 } }],
   parity: { stock: { grade: "exact" }, ours: { grade: "exact" }, sold: "exact" },
   verdict: "verified",
@@ -48,6 +49,7 @@ const OUT = {
 const sh = (s: string) => Buffer.from(`#!/bin/sh\n${s}\n`);
 const FILES: KitFile[] = [
   { path: "manifest.json", data: UK },
+  plan,
   { path: "serve.sh", data: sh('echo serving "$RIGHTNOW_KIT_ID" > "$RIGHTNOW_KIT_DIR/../state"; exec sleep 30') },
   { path: "serve-stock.sh", data: sh('echo stock > "$RIGHTNOW_KIT_DIR/../state"; exec sleep 30') },
   { path: "verify/verify.py", data: Buffer.from('import shutil; shutil.copy("verify/out.json", "uk-verify-out.v1")\n') },
@@ -132,6 +134,11 @@ test("pull, check, serve, verify --post, rollback, update, serve the new kit, --
   const upd = (o: Partial<UpdateOptions>): UpdateOptions => ({ check: false, back: false, verify: false, post: false, model, ...o });
   api.runKits.set("run_flow01", { kit_id: "kit_run_flow01", state: "ready", reason: "first", created_utc: "2026-12-03T22:00:00Z", gain: 1.225 });
   expect((await updateKit(pulled.kit_dir, upd({}), io, deps)).state).toBe("up_to_date");
+  const saved = await verifyKit(home, { last: true, post: false, model }, io, deps);
+  const checked = saved.next?.find((n) => n.tool === "rightnow_kit_serve")?.argv[3];
+  expect(checked).toBe(pulled.kit_dir);
+  const pinned = ((await serverKit("serve", checked!, { model, io }, deps)).data as { line: string }).line.split(" ");
+  expect(pinned.slice(0, 4)).toEqual(["rightnow", "kit", "serve", pulled.kit_dir]);
   api.verifies.delete("run_flow01");
   api.kits.set("run_flow01", makeKit("run_flow01", FILES, { kitId: "kit_run_flow01_b" }));
   api.runKits.set("run_flow01", { kit_id: "kit_run_flow01_b", state: "ready", reason: "kernels", created_utc: "2026-12-04T01:00:00Z", gain: 1.3 });
@@ -140,7 +147,10 @@ test("pull, check, serve, verify --post, rollback, update, serve the new kit, --
   expect(up).toMatchObject({ state: "switched", current: { kit_id: "kit_run_flow01_b" }, previous: { kit_id: "kit_run_flow01" }, verify: { verdict: "verified", posted: true, server: "verified" } });
   expect(readHome(home)).toMatchObject({ current: "kit-kit_run_flow01_b", previous: "kit-kit_run_flow01" });
   expect(api.verifies.has("run_flow01")).toBe(true);
-  // The line kit serve --json gives names the home: the process manager's next start serves the new kit.
+  // A command taken from the explicit verified kit stays on it even after the home switches.
+  await stepCommand(pinned[3]!, "serve", { io: terminal, model: pinned[5] }, deps);
+  expect(state()).toBe("serving kit_run_flow01");
+  // A process manager set up to follow the home still serves the new kit.
   const line = ((await serverKit("serve", home, { model, io }, deps)).data as { line: string }).line.split(" ");
   expect(line.slice(0, 4)).toEqual(["rightnow", "kit", "serve", home]);
   await stepCommand(line[3]!, "serve", { io: terminal, model: line[5] }, deps);

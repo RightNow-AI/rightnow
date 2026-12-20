@@ -99,7 +99,7 @@ export function kitFolderUnsafe(): CliError {
     "kit_folder_unsafe",
     "The kit folder, or a file or folder in it, belongs to another user or other users can change it, so nothing was run.",
     "refused",
-    "Pull the kit again with `rightnow kit pull <run id> --dir <folder>` into a folder only you can write to.",
+    "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send` into a folder only you can write to.",
   );
 }
 
@@ -108,7 +108,7 @@ export function kitAboveUnsafe(): CliError {
     "kit_folder_unsafe",
     "A folder that holds the kit folder belongs to another user, or other users can change it, so nothing was run.",
     "refused",
-    "Pull the kit again with `rightnow kit pull <run id> --dir <folder>` into a folder only you can write to (a sticky one like /tmp is fine).",
+    "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send` into a folder only you can write to (a sticky one like /tmp is fine).",
   );
 }
 
@@ -127,6 +127,6 @@ export function homeFileUnsafe(): CliError {
     "kit_folder_unsafe",
     "The kit home file rightnow-kit.json belongs to another user or other users can change it, so nothing was run.",
     "refused",
-    "Give the kit folder you serve (kit-<id>) instead; `rightnow update <kit folder>` writes the file again.",
+    "Give the kit folder you serve (kit-<id>) instead; `rightnow update KIT_DIR` writes the file again.",
   );
 }

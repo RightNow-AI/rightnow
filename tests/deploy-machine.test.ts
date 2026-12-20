@@ -98,10 +98,11 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
     const first = await refusal(deploy({ id: "run_dmh100", dir, io }, real(H100, calls), LINUX));
     expect([first.code, first.exit]).toEqual(["kit_does_not_fit", "machine"]);
     expect(first.message).toBe("The kit was made for 1x NVIDIA B200 with vllm 0.11.0.");
-    expect(first.data).toMatchObject({ state: "does_not_fit", run: "run_dmh100", kit_dir: dir, fits: { gpu: "false", engine: "true" }, made_for: { gpu: "sm_100", engine: "0.11.0" } });
+    expect(first.data).toMatchObject({ state: "does_not_fit", run: "run_dmh100", kit_dir: join(dir, "kit-kit_run_dmh100"), fits: { gpu: "false", engine: "true" }, made_for: { gpu: "sm_100", engine: "0.11.0" } });
     expect(first.data?.steps).toEqual([{ step: "pull", result: "done" }, { step: "check", result: "done" }]);
     const again = await refusal(deploy({ id: "run_dmh100", dir, io }, real(H100, calls), LINUX));
     expect([again.code, again.exit]).toEqual(["kit_does_not_fit", "machine"]);
+    expect(again.data?.kit_dir).toBe(first.data?.kit_dir);
     expect(again.data?.steps).toEqual([{ step: "pull", result: "skipped" }, { step: "check", result: "done" }]);
     expect(calls).toEqual(["pull", "check", "check"]);
   });
@@ -114,7 +115,7 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
     expect(calls).toEqual(["pull --gpu h200"]);
   });
 
-  test("a GPU mismatch hint names the machine with the kit's GPU, never --gpu: a kit signed for another type than --gpu is refused before it is used", async () => {
+  test("a signed GPU mismatch names the intended machine and asks for review without retrying a different selection", async () => {
     api.kits.set("run_dmgpu2", makeKit("run_dmgpu2", stdFiles()));
     // The run lists a kit for this machine's GPU type too, as the detail of a one-job run does.
     api.detailAnswers.set("run_dmgpu2", { kits: [{ gpu_kind: "b200", state: "ready" }, { gpu_kind: "h100", state: "ready" }] });
@@ -127,7 +128,11 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
     // it for h100 before anything is used, and names the machine the kit is for.
     const typed = await refusal(deploy({ id: "run_dmgpu2", dir, gpu: "h100", io }, real(H100, calls), LINUX));
     expect([typed.code, typed.exit]).toEqual(["kit_not_offered", "refused"]);
-    expect(typed.hint).toBe("Nothing was downloaded. This run's kit is for 1x NVIDIA B200: pull it on a Linux machine with that GPU, with rightnow kit pull run_dmgpu2.");
+    expect(typed.hint).toContain("1x NVIDIA B200");
+    expect(typed.hint).toContain("--gpu");
+    expect(typed.hint).toContain("--dir");
+    expect(typed.hint).not.toMatch(/rightnow (kit pull|deploy)/);
+    expect(typed.next).toBeUndefined();
     expect(typed.data).toMatchObject({ gpu: "h100", kit_gpu: "NVIDIA B200", kit_gpu_count: 1 });
     expect(calls).toEqual(["pull", "check", "pull --gpu h100"]);
   });

@@ -270,7 +270,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(out.stdout).not.toContain("older program");
 	});
 
-	itWin("a rightnow earlier on PATH is named, the older program with how to remove it, and neither is touched", () => {
+	itWin("a rightnow earlier on PATH is named with how to select the new copy, without uninstalling either", () => {
 		for (const [body, line] of [
 			[OLDER_BAT, "It is an older, unrelated program (the Python package rightnow-cli 1.x)."],
 			["@echo off\r\necho other\r\n", "Typing rightnow runs that one, not this one."],
@@ -283,6 +283,12 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			expect(out.status, out.stdout + out.stderr).toBe(0);
 			expect(out.stdout).toContain(`Another rightnow comes first on your PATH: ${path.join(earlier, "rightnow.bat")}`);
 			expect(out.stdout).toContain(line);
+			expect(out.stdout).not.toContain("pip uninstall");
+			if (body === OLDER_BAT) {
+				expect(out.stdout).toContain("Use the full paths below to run the new copy.");
+				expect(out.stdout).toContain(`Put ${m.install} before ${earlier} on your PATH`);
+				expect(out.stdout).toContain(`'${path.join(m.install, "rightnow.exe")}' doctor`);
+			}
 			expect(readFileSync(path.join(earlier, "rightnow.bat"), "utf8")).toBe(body);
 		}
 	});
@@ -318,7 +324,12 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 
 	itWin("it ends with the MCP entry for a coding agent, naming the installed binary by its full path, as JSON that parses", () => {
 		const m = mirror();
-		const out = install(m);
+		m.install += " O’Neil's ‘tools’ ‚v2‛";
+		// Preserve the actual characters when Windows PowerShell writes to the test's pipe.
+		const out = run(powershell!, [
+			"-Command",
+			"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & $env:TEST_SCRIPT -BaseUrl $env:TEST_MIRROR -InstallDir $env:TEST_FOLDER",
+		], { TEST_SCRIPT: pinned, TEST_MIRROR: m.url, TEST_FOLDER: m.install, CLAUDE_CONFIG_DIR: path.join(m.install, "empty") });
 		expect(out.status, out.stdout + out.stderr).toBe(0);
 		const lines = out.stdout.split(/\r?\n/u);
 		const entry = lines.filter((line) => line.trim().startsWith('{"mcpServers"'));
@@ -326,6 +337,20 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const parsed = JSON.parse(entry[0]!.trim());
 		expect(parsed).toEqual({ mcpServers: { rightnow: { command: path.join(m.install, "rightnow.exe"), args: ["mcp"] } } });
 		expect(lines.indexOf(entry[0]!)).toBeGreaterThan(lines.findIndex((line) => line.trim().endsWith("' login")));
+		// Only PowerShell needs doubled apostrophes. The MCP entry and cmd keep the actual filename.
+		const original = path.join(m.install, "rightnow.exe");
+		const exe = original.replace(/['\u2018-\u201b]/gu, "$&$&");
+		for (const step of ["doctor", "login --request", "login", "setup agent"]) {
+			expect(lines).toContain(`  & '${exe}' ${step}`);
+		}
+		expect(lines).toContain(`Every command: & '${exe}' --help`);
+		expect(lines).toContain(`  "${original}" doctor`);
+		const preview = lines.indexOf(`  & '${exe}' mcp --config --version-only --human`);
+		expect(preview).toBeGreaterThan(lines.findIndex((line) => line.trim().endsWith("' login")));
+		expect(lines.slice(0, preview).join("\n")).toContain("Choose one entry.");
+		const choice = lines.slice(preview, lines.indexOf(entry[0]!)).join("\n");
+		expect(choice).toContain("call rightnow_version");
+		expect(choice).toContain("full MCP tool list");
 		// The install folder is not on this user's PATH (no -AddToPath), and the entry works anyway.
 		expect(out.stdout).toContain(`${m.install} is not on your user PATH: the entry names the full path, so it works anyway.`);
 		// The command the entry names runs.
@@ -447,11 +472,16 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const fresh = withSkill(null);
 		const line = `Then, for Claude Code, in PowerShell:\n\n  & '${fresh.exe}' setup agent\n`;
 		expect(fresh.text).toContain(line);
+		const note = fresh.text.slice(fresh.text.indexOf(`"${fresh.exe}" login`), fresh.text.indexOf(line));
+		expect(note).toContain("can write the skill");
+		expect(note).toContain("checks your sign-in with RightNow");
+		expect(note).toContain("may open your browser");
 		expect(fresh.text.indexOf(line)).toBeGreaterThan(fresh.text.indexOf(`"${fresh.exe}" login`));
 		expect(fresh.text.indexOf('{"mcpServers"')).toBeGreaterThan(fresh.text.indexOf(line));
 		const older = withSkill(stamped("0.0.9").replace(/\n/gu, "\r\n"), true);
+		expect(older.text).toContain("checks your sign-in with RightNow");
 		expect(older.text).toContain(`The RightNow skill for Claude Code is from rightnow 0.0.9. To bring it to 0.1.0, in PowerShell:\n\n  & '${older.exe}' setup agent\n`);
-		for (const skill of [stamped("0.1.0"), "---\nname: rightnow\n---\nmine\n"]) expect(withSkill(skill).text).not.toContain("setup agent");
+		for (const skill of [stamped("0.1.0"), "---\nname: rightnow\n---\nmine\n"]) expect(withSkill(skill).text).not.toMatch(/setup agent|can write the skill/u);
 	});
 
 	itWin("in Constrained Language Mode it says why, installs nothing and leaves nothing in the window", () => {

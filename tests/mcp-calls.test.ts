@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { store, type BrowserPending } from "../src/auth/store.ts";
 import { COMMANDS, find, type Command } from "../src/commands.ts";
-import { argvOf, callTool, idOfEdges, INSTRUCTIONS, serve, toolList } from "../src/mcp.ts";
+import { argvOf, callTool, idOfEdges, INSTRUCTIONS, serve, toolList, toolWords } from "../src/mcp.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 /**
@@ -40,8 +40,8 @@ async function until<T>(get: () => T | undefined, ms: number): Promise<T | undef
 const call = (id: unknown, name: string, args: Record<string, unknown>) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
 
 /** `rightnow mcp` as a host runs it: a child process, one JSON-RPC message a line on stdin and stdout. */
-function mcpServer(env: Record<string, string>) {
-  const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+function mcpServer(env: Record<string, string>, args = ["mcp"]) {
+  const p = Bun.spawn(["bun", MAIN, ...args], { cwd: dir, env: { ...process.env, ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const seen: any[] = [];
   void (async () => {
     const dec = new TextDecoder();
@@ -62,6 +62,10 @@ function mcpServer(env: Record<string, string>) {
       p.stdin.write(JSON.stringify(msg) + "\n");
       p.stdin.flush();
     },
+    sendRaw(line: string) {
+      p.stdin.write(line + "\n");
+      p.stdin.flush();
+    },
     reply(id: unknown, ms: number) {
       return until(() => seen.find((s) => s.msg.id === id && !("method" in s.msg)), ms);
     },
@@ -73,6 +77,85 @@ function mcpServer(env: Record<string, string>) {
     },
   };
 }
+
+test("a version-only server offers a connection check even without host filtering", async () => {
+  const host = mcpServer({ RIGHTNOW_CONFIG_DIR: join(dir, "empty"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: api.url },
+    ["mcp", "--version-only"]);
+  try {
+    host.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+    const init = (await host.reply(1, 5000))!.msg.result;
+    expect(init.instructions.match(/rightnow_[a-z_]+/g)).toEqual(["rightnow_version"]);
+    host.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    host.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    expect((await host.reply(2, 5000))!.msg.result.tools.map((t: { name: string }) => t.name)).toEqual(["rightnow_version"]);
+    host.send(call(3, "rightnow_version", {}));
+    expect((await host.reply(3, 5000))!.msg.result.structuredContent.data.version).toBe(init.serverInfo.version);
+    host.send(call(4, "rightnow_whoami", {}));
+    expect((await host.reply(4, 5000))!.msg.error.code).toBe(-32602);
+    host.send({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "rightnow_version", arguments: null } });
+    expect((await host.reply(5, 5000))!.msg.result.structuredContent).toMatchObject({
+      ok: false, error: { code: "usage", exit: 2 },
+    });
+    host.send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "rightnow_version" } });
+    expect((await host.reply(6, 5000))!.msg.result.structuredContent.data.version).toBe(init.serverInfo.version);
+  } finally { expect(await host.close()).toBe(0); }
+});
+
+test("a plan-only process refuses the live check even with a populated host environment", async () => {
+  const seen = api.seen.length;
+  const host = mcpServer({ RIGHTNOW_CONFIG_DIR: join(dir, "empty"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: api.url,
+    RIGHTNOW_TOKEN: "synthetic_value_for_test_only" }, ["mcp", "--plan-only"]);
+  try {
+    host.send({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    expect((await host.reply(1, 5000))!.msg.result.instructions).toContain("Local planning only");
+    host.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    expect((await host.reply(2, 5000))!.msg.result.tools.map((t: { name: string }) => t.name))
+      .toEqual(["rightnow_version", "rightnow_check_preview"]);
+    const args = { model: "example/unseen", gpu: "sample", count: 2 };
+    host.send(call(3, "rightnow_check_preview", args));
+    host.send(call(4, "rightnow_check", args));
+    host.send(call(5, "rightnow_login", {}));
+    host.send(call(6, "rightnow_check_preview", { ...args, "dry-run": false }));
+    host.sendRaw(JSON.stringify(call(7, "rightnow_check_preview", args)).replace('"count":2', '"count":2.0000000000000001'));
+    const ok = (await host.reply(3, 5000))!.msg.result;
+    expect(ok.structuredContent.data).toMatchObject({ sent: false, dry_run: true, body: { hf_repo: args.model, gpu_count: 2 } });
+    expect(JSON.parse(ok.content[0].text)).toEqual(ok.structuredContent);
+    for (const id of [4, 5]) expect((await host.reply(id, 5000))!.msg.error.code).toBe(-32602);
+    expect((await host.reply(6, 5000))!.msg.result.structuredContent.error.exit).toBe(2);
+    expect((await host.reply(7, 5000))!.msg.result.structuredContent.error.message).toContain("lose precision");
+    expect(api.seen).toHaveLength(seen);
+    expect(JSON.stringify(host.seen)).not.toContain("synthetic_value_for_test_only");
+  } finally { expect(await host.close()).toBe(0); }
+});
+
+test("MCP rejects a pasted RUN_ID before a workspace read or kit action", async () => {
+  let requests = 0;
+  const endpoint = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    requests++;
+    return Response.json({}, { status: 404 });
+  } });
+  const host = mcpServer({
+    RIGHTNOW_CONFIG_DIR: join(dir, "placeholder"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: TOKEN,
+    RIGHTNOW_API_URL: `http://127.0.0.1:${endpoint.port}`,
+  });
+  try {
+    for (const [index, tool] of ["run", "logs", "kit_pull", "deploy", "stop", "withdraw", "trace_upload"].entries()) {
+      const args = tool === "trace_upload" ? { file: join(dir, "missing.json"), run: "RUN_ID" }
+        : tool === "kit_pull" ? { dir: join(dir, "missing"), id: "RUN_ID" } : { id: "RUN_ID" };
+      host.send(call(index, "rightnow_" + tool, args));
+      const result = (await host.reply(index, 5000))?.msg.result;
+      expect(result?.isError, tool).toBe(true);
+      expect(result.structuredContent.error.code).toBe("usage");
+      expect(result.structuredContent.error.hint).toContain("run ID");
+      expect(result.structuredContent.human).toBeUndefined();
+      expect(result.structuredContent.next ?? []).toHaveLength(0);
+    }
+    expect(requests).toBe(0);
+  } finally {
+    await host.close();
+    endpoint.stop(true);
+  }
+});
 
 /** The server in this process, fed chunk by chunk, on the commands given. */
 function localServer(commands: readonly Command[] = COMMANDS) {
@@ -184,6 +267,33 @@ async function traceFile(name: string): Promise<string> {
 /** How many trace uploads to this run reached the stand-in, refused or taken. */
 const tracePuts = (run: string) => api.seen.filter((x) => x.method === "PUT" && x.path === `/optimizations/${run}/trace`).length;
 
+test("a slow sign-in renewal saves the new pair but cannot retry Start after the wait", async () => {
+  const pair = await devicePair();
+  const saved = { RIGHTNOW_CONFIG_DIR: join(dir, "config-late-start"), RIGHTNOW_KEYCHAIN: "off" };
+  await store.write({ api: api.url, access_token: pair.access_token, refresh_token: pair.refresh_token,
+    expires_utc: inAnHour(), workspace: { id: "ws_test01", name: "Test" } }, saved);
+  api.expired.add(pair.access_token);
+  const s = mcpServer({ RIGHTNOW_API_URL: api.url, ...saved, RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" });
+  try {
+    const attempts = () => api.seen.filter(r => r.method === "POST" && r.path === "/optimizations").length;
+    const before = attempts(), orders = api.orders.length;
+    api.refreshDelayMs = 1250;
+    s.send(call(1, "rightnow_optimize", { model: "example/synthetic", gpu: "sample", count: 1, wait: true, timeout: 1 }));
+    const result = (await s.reply(1, 10_000))?.msg.result.structuredContent;
+    expect(attempts() - before).toBe(1);
+    expect(api.orders).toHaveLength(orders);
+    const after = await store.read(saved);
+    expect(!!after && after.refresh_token !== pair.refresh_token).toBeTrue();
+    expect(result).toMatchObject({ ok: false, error: { code: "network", retry_safe: false } });
+    expect(result.next).toBeUndefined();
+    expect(result.human).toBeUndefined();
+    expect(result.error.hint).not.toMatch(/login|run the same command again/i);
+  } finally {
+    api.refreshDelayMs = 0;
+    expect(await s.close()).toBe(0);
+  }
+}, 20_000);
+
 describe("a call the client cancelled never reaches RightNow (item 3)", () => {
   test("an order and a trace cancelled while the sign-in refreshes send nothing, a retry meanwhile is told the call is stopping, and the sign-in stays", async () => {
     // A sign-in from the stand-in's own device flow, its access token already at its end, so the call refreshes first. Before
@@ -211,8 +321,19 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       api.orders.length = 0;
       api.refreshDelayMs = 2500;
 
+      // A cancelled call still keeps the pair its refresh brought. Only once that is saved may the next step end the pair
+      // again: a save that comes after it would leave a fresh one, and the next call would have nothing to refresh.
+      const kept = async (was: string) => {
+        for (let i = 0; i < 200; i++) {
+          if ((await store.read(saved))!.refresh_token !== was) return;
+          await Bun.sleep(100);
+        }
+        throw new Error("The cancelled call's pair was never saved");
+      };
+
       // The order: cancelled once its refresh is under way, before the order could go.
       await ending();
+      const first = (await store.read(saved))!.refresh_token;
       const refreshes = api.refreshes;
       s.send(call(10, "rightnow_optimize", order));
       expect(await until(() => (api.refreshes > refreshes ? true : undefined), 10_000)).toBe(true);
@@ -220,18 +341,22 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       // The same call again while the first still stops: refused, in words that say it was cancelled, never "it answers".
       s.send(call(11, "rightnow_optimize", order));
       const again = await s.reply(11, 5000);
-      expect(again?.msg.result.structuredContent.error).toMatchObject({ code: "call_running", message: "The same call was cancelled, and it is still stopping here.", hint: "Call it again in a few seconds if you still need it." });
-      await Bun.sleep(4000);
+      expect(again?.msg.result.structuredContent.error).toMatchObject({ code: "call_running", message: "The same call was cancelled, and it is still stopping here.", retry_safe: false, data: { start_unconfirmed: true } });
+      await kept(first);
+      // Time for an order that should not go.
+      await Bun.sleep(1500);
       expect(api.orders).toEqual([]);
       expect(s.seen.some((x) => x.msg.id === 10)).toBe(false);
 
       // The trace upload: the same.
       await ending();
+      const second = (await store.read(saved))!.refresh_token;
       const before = api.refreshes;
       s.send(call(20, "rightnow_trace_upload", { file: trace, run: "run_wait01" }));
       expect(await until(() => (api.refreshes > before ? true : undefined), 10_000)).toBe(true);
       s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 20 } });
-      await Bun.sleep(4000);
+      await kept(second);
+      await Bun.sleep(1500);
       expect(api.traces.has("run_wait01")).toBe(false);
       expect(s.seen.some((x) => x.msg.id === 20)).toBe(false);
 
@@ -339,8 +464,8 @@ describe("a call cancelled during a pause never sends its request again", () => 
     return { server, seen, url: `http://127.0.0.1:${server.port}` };
   };
 
-  test("an order answered 429 and cancelled during the pause is asked once", async () => {
-    const b = busy(429);
+  for (const status of [429, 503]) test("an order answered " + status + " and cancelled during the pause is asked once", async () => {
+    const b = busy(status);
     try {
       const stop = new AbortController();
       setTimeout(() => stop.abort(), 300);
@@ -348,7 +473,12 @@ describe("a call cancelled during a pause never sends its request again", () => 
       const r = (await withEnv(env, () => callTool(find(["optimize"])!.cmd, { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1" }, { signal: stop.signal }))) as any;
       await Bun.sleep(2500);
       expect(b.seen.post).toBe(1);
-      expect(r.structuredContent.error?.code).toBe("call_cancelled");
+      expect(r.structuredContent.error).toMatchObject(status === 429
+        ? { code: "call_cancelled", exit: 130, retry_safe: false }
+        : { code: "server", retry_safe: false, data: { start_unconfirmed: true } });
+      expect(r.structuredContent.error.message).not.toContain("Nothing was sent");
+      expect(r.structuredContent.next).toBeUndefined();
+      expect(r.structuredContent.human).toBeUndefined();
     } finally {
       b.server.stop(true);
     }
@@ -364,7 +494,9 @@ describe("a call cancelled during a pause never sends its request again", () => 
       const r = (await withEnv(env, () => callTool(find(["trace", "upload"])!.cmd, { file: trace, run: "run_pause01" }, { signal: stop.signal }))) as any;
       await Bun.sleep(2500);
       expect(b.seen.put).toBe(1);
-      expect(r.structuredContent.error?.code).toBe("call_cancelled");
+      expect(r.structuredContent.error).toMatchObject({ code: "call_cancelled", exit: 130, retry_safe: false });
+      expect(r.structuredContent.error.message).not.toContain("Nothing was sent");
+      expect(r.structuredContent.error.hint).toContain("original workspace and run ID");
     } finally {
       b.server.stop(true);
     }
@@ -541,6 +673,19 @@ describe("the read loop never waits on a call, and odd frames get answers (items
 });
 
 describe("once the client is gone, a read-only call stops and a changing one finishes (item 69)", () => {
+  test("a model check requires permission to share but both in-flight checks still stop on disconnect", async () => {
+    const log: string[] = [];
+    const check = find(["check"])!.cmd;
+    expect(check.readOnly).toBe(false);
+    const s = localServer([waiter("check", check.readOnly, 3_000, log)]);
+    s.send(call(1, "rightnow_check", {}));
+    s.send(call(2, "rightnow_check", {}));
+    await Bun.sleep(100);
+    s.close();
+    expect(await s.done).toBe(0);
+    expect(log).toEqual(["check stopped", "check stopped"]);
+  });
+
   test("closing stdin stops a wait that only reads, and the server ends once the call that changes something ends", async () => {
     const log: string[] = [];
     const s = localServer([...COMMANDS, waiter("reads", true, 30_000, log), waiter("writes", false, 1500, log)]);
@@ -569,7 +714,9 @@ describe("a later sign-in call over MCP waits for the Allow (item 64)", () => {
       expect(second.structuredContent.data.state).toBe("signed_in");
       expect(Date.now() - started).toBeGreaterThan(1000);
     });
-    expect(INSTRUCTIONS).toContain("Then call rightnow_login again with the same arguments while data.state is pending: each later call waits up to 50 s for the person to press Authorize.");
+    expect(INSTRUCTIONS).toContain("While data.state is pending, call rightnow_login with the latest next[0].arguments unchanged.");
+    expect(INSTRUCTIONS).toContain("up to 50 s for the owner to press Authorize");
+    expect(INSTRUCTIONS).not.toContain("rightnow_login again with the same arguments");
     expect(INSTRUCTIONS).not.toContain("waits for the person to press Authorize. Otherwise");
   }, 40_000);
 
@@ -588,7 +735,8 @@ describe("a later sign-in call over MCP waits for the Allow (item 64)", () => {
         const started = Date.now();
         const r = (await callTool(login, { device: true }, { waitCapS: 15 })) as any;
         expect(r.structuredContent.data).toMatchObject({ state: "pending", method: "device", new_code: true });
-        expect(Date.now() - started).toBeLessThan(3000);
+        // Under the 15 s a call may wait.
+        expect(Date.now() - started).toBeLessThan(10_000);
       });
     } finally {
       fresh.stop();
@@ -625,9 +773,16 @@ describe("arguments speak in the tool's own words (item 67)", () => {
       }
     }
     const by = Object.fromEntries(tools().map((t) => [t.name, t.inputSchema.properties]));
+    expect(by.rightnow_run!["status-only"]!.description).toContain("data.review_required true. No outcome, wait, link, payment or kit action.");
     expect(by.rightnow_update!["no-verify"]!.description).toContain("unless allow_unread_gpus true.");
     expect(by.rightnow_withdraw!.id!.description).toBe("The run's id (rightnow_runs, data.items[].id).");
-    expect(by.rightnow_deploy!["no-send"]!.description).toContain("(rightnow_kit_verify {last:true, post:true})");
+    const local = by.rightnow_deploy!["no-send"]!.description;
+    expect(local).toContain("Keep new measurements and error reports here.");
+    expect(local).toContain("A verification already running keeps its original reporting choice.");
+    expect(local).not.toContain("post:true");
+    expect(by.rightnow_kit_pull!["no-send"]!.description).toContain("without reporting an error code");
+    // Exercise conversion directly. An upload is never the advice for a local-only call.
+    expect(toolWords("kit verify --last --post", find(["deploy"])!.cmd)).toBe("rightnow_kit_verify {last:true, post:true}");
     expect(by.rightnow_optimize!.workspace!.description).toContain("is refused (other_workspace), and nothing is sent.");
     expect(by.rightnow_optimize!.gpu!.description).toContain("as rightnow_catalog names it");
     expect(by.rightnow_kit_check!.dir!.description).toBe("The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).");

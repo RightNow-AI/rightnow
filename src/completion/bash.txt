@@ -1,0 +1,25 @@
+# Source in Bash. Completion uses shell builtins and constant strings only.
+# SCANNER
+_rightnow_complete() {
+    local cur=${COMP_WORDS[COMP_CWORD]-} index=$COMP_CWORD i
+    # Just before '=' Bash points at the separator, but $2 is the flag.
+    if [[ $cur == '=' && ${2-} == --* && ${COMP_WORDS[index-1]-} == "${2-}" ]]; then
+        cur=$2
+        index=$((index - 1))
+    fi
+    # Readline replaces only the prefix. Leave a word with a suffix intact.
+    if [[ ${2-$cur} != "$cur" && $cur == "${2-}"?* ]]; then COMPREPLY=(); return 0; fi
+    local -a args=("${COMP_WORDS[@]:1:index-1}")
+    _rightnow_scan "$cur" "${args[@]}"
+    # Blank positions can offer flags too. Leave command menus and pending values alone.
+    if (( ! ${#COMPREPLY[@]} )) || [[ ${COMPREPLY[0]} != -* ]]; then return 0; fi
+    i=$((index + 1))
+    if [[ ${COMP_WORDS[i]-} == '=' ]]; then ((i+=2)); fi
+    if (( i >= ${#COMP_WORDS[@]} )); then return 0; fi
+    for ((; i<${#COMP_WORDS[@]}; ++i)); do
+        case "${COMP_WORDS[i]}" in --|\'--\'|\"--\") break ;; esac
+        args+=("${COMP_WORDS[i]}")
+    done
+    _rightnow_scan "$cur" "${args[@]}"
+}
+complete -F _rightnow_complete rightnow rightnow.exe

@@ -1,3 +1,4 @@
+import { CliError } from "./core/errors.ts";
 import { rows } from "./core/style.ts";
 import { usd, utcWords } from "./one-job.ts";
 
@@ -124,7 +125,7 @@ export function readBest(v: unknown): LiveBest | null {
   const b = obj(v);
   const stock = numIn(b?.stock_ms_per_token, 0, MS_MAX);
   const load = intIn(b?.at_load, 1, LOAD_MAX);
-  if (b === null || stock === null || load === null) return null;
+  if (b === null || stock === null || stock <= 0 || load === null) return null;
   return { stock_ms_per_token: stock, best_ms_per_token: numIn(b.best_ms_per_token, 0, MS_MAX), gain_pct: gainOf(b.gain_pct), at_load: load,
     outputs: oneOf(b.outputs, OUTPUTS), confirmed: b.confirmed === true };
 }
@@ -146,13 +147,30 @@ function readMoney(v: unknown): RunLive["money"] {
 }
 
 /** The run's live view, member by member, or null when it is not optimization-run-live.v1 or names no phase this CLI reads. */
-export function readRunLive(v: unknown): RunLive | null {
+export function readRunLive(v: unknown, runId?: string): RunLive | null {
   const o = obj(v);
   if (o === null || o.schema !== RUN_LIVE_SCHEMA) return null;
+  // Older views omit the nested ID. A supplied ID must identify the same run.
+  if (runId !== undefined && o.id !== undefined && o.id !== runId) {
+    throw new CliError("run_identity_mismatch", "The live view did not match this run.", "failed",
+      "Check the original run in the console before continuing.");
+  }
   const phase = oneOf(o.phase, LIVE_PHASES);
   if (phase === null) return null;
   const stop = obj(o.stop);
   const budget = obj(o.add_budget);
+  const result = phase === "ended" ? oneOf(o.result, LIVE_RESULTS) : null;
+  const queued = phase === "waiting" && o.started_again === true;
+  const stopped = result === "stopped";
+  const target = readTarget(o.target);
+  const verdict = oneOf(o.target_verdict, TARGET_VERDICTS);
+  const best = queued || result === "cancelled" ? null : readBest(o.best);
+  // The stock and the candidate share one measured load. A kept try alone
+  // cannot supply that load. A stopped attempt never confirms a comparison.
+  const stockOnly = (phase === "ended" && !stopped && result !== "gain_confirmed") ||
+    (stopped && best?.best_ms_per_token != null &&
+    (best.best_ms_per_token <= 0 || best.best_ms_per_token >= best.stock_ms_per_token));
+  const tries = queued || result === "cancelled" ? [] : readTries(o.tries);
   return {
     phase,
     stage: oneOf(o.stage, LIVE_STAGES),
@@ -162,13 +180,16 @@ export function readRunLive(v: unknown): RunLive | null {
     ended_at: timeOf(o.ended_at),
     ends_by: timeOf(o.ends_by),
     updated_at: timeOf(o.updated_at),
-    target: readTarget(o.target),
-    target_verdict: oneOf(o.target_verdict, TARGET_VERDICTS),
-    tries: readTries(o.tries),
-    best: readBest(o.best),
+    target,
+    target_verdict: queued || stopped || stockOnly || !best || (!target && verdict !== "unknown") ? null : verdict,
+    tries: !best || stockOnly ? tries.map(t => ({ ...t, gain_pct: null })) : tries,
+    best: best === null ? null : stockOnly
+      ? { ...best, best_ms_per_token: null, gain_pct: null, confirmed: false, outputs: null }
+      : stopped || (o.started_again === true && phase === "running")
+        ? { ...best, confirmed: false, outputs: null } : best,
     money: readMoney(o.money),
     stop: { can: stop?.can === true, requested_at: timeOf(stop?.requested_at) },
-    result: oneOf(o.result, LIVE_RESULTS),
+    result,
     no_gain_why: oneOf(o.no_gain_why, LIVE_NO_GAIN_WHY),
     kit: oneOf(o.kit, LIVE_KIT),
     ...(budget !== null && typeof budget.can === "boolean" ? { add_budget: { can: budget.can } } : {}),
@@ -240,17 +261,13 @@ export function withIdenticalMeans(lines: readonly string[]): string[] {
   return lines.flatMap((l) => (l.endsWith(`   ${OUTPUTS_IDENTICAL}`) ? [l, `  ${IDENTICAL_MEANS}`] : [l]));
 }
 
-/**
- * Why a run found no gain, in one sentence: tested and none kept, our side cut it short, nothing was tested, the
- * optimized version's outputs were not identical to stock's (a tested result: stock alone is its figure, and no speed
- * is claimed of it), or stock's own outputs changed between repeated checks, so identity could not be verified.
- */
+/** No gain alone establishes neither what was tested nor why the run ended. */
 export function noGainWords(why: string | null): string {
   if (why === "kernel_work_cut") return "Our side cut this run short.";
   if (why === "answers_changed") return "The optimized version did not keep its outputs identical to stock.";
   if (why === "identity_unprovable") return "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.";
   if (why === "nothing_judged") return "No optimization was tested in this run.";
-  return "No faster version passed the checks.";
+  return "The reason was not reported.";
 }
 
 /** What the run does now, as one phrase, while it waits or runs; null once it ended. */
@@ -266,20 +283,27 @@ export function liveEnd(live: RunLive | null): "cancelled" | "stopped" | null {
   return live?.result === "cancelled" || live?.result === "stopped" ? live.result : null;
 }
 
+/** Read the order's explicit end consistently in status, lists and kit updates.
+ * A cancelled attempt alone cannot establish that the buyer cancelled the run. */
+export function orderEnd(b: Record<string, unknown>): { buyer_stopped?: true; run_cancelled?: true; kit_not_taken?: true } {
+  return {
+    ...(obj(b.stop_settle)?.reason === "stopped" || b.end === "stopped" ? { buyer_stopped: true as const } : {}),
+    ...(b.run_cancelled === true || b.end === "run_cancelled" ? { run_cancelled: true as const } : {}),
+    ...(b.end === "kit_not_taken" ? { kit_not_taken: true as const } : {}),
+  };
+}
+
 const msWords = (ms: number): string => ms.toFixed(2);
 /** A gain as a person reads it beside stock: faster, or slower when the figure is below zero. */
 const gainWords = (pct: number): string => (pct >= 0 ? `${pct.toFixed(2)}% faster than stock` : `${(-pct).toFixed(2)}% slower than stock`);
 /** A difference in ms with at most two decimals and no trailing zero: 0.5, not 0.50. */
 const diffWords = (ms: number): string => String(Math.round(ms * 100) / 100);
 
-/**
- * One try in the one word the run page says of it. Of a run that ended with no gain, a kept try did not repeat, or was
- * not kept where the end is about outputs (the final candidate's, or stock's own), never a word the try did not earn.
- */
+/** An unconfirmed try does not establish that the comparison was repeated. */
 function tryWord(t: RunLiveTry, live: RunLive, review: boolean): string {
   // A result under review says no gain: a kept try reads kept, with no figure.
   if (t.kept && review) return "kept";
-  if (t.kept && live.result === "no_gain") return live.no_gain_why === "kernel_work_cut" ? "not confirmed" : live.no_gain_why === "answers_changed" || live.no_gain_why === "identity_unprovable" ? "not kept" : "did not repeat";
+  if (t.kept && live.result === "no_gain") return live.no_gain_why === "answers_changed" || live.no_gain_why === "identity_unprovable" ? "not kept" : "not confirmed";
   if (t.kept) return t.gain_pct !== null ? `kept, ${gainWords(t.gain_pct)}` : "kept";
   return t.why === "not_faster" ? "not faster" : t.why === "answers_changed" ? "answers changed" : "dropped";
 }
@@ -306,8 +330,20 @@ function targetRow(live: RunLive, rated: LiveBest | null, review: boolean): stri
   const said = `${ms} ms a token at ${t.at_load}`;
   if (review) return said;
   const best = rated !== null && rated.at_load === t.at_load ? (rated.best_ms_per_token ?? null) : null;
+  // A summary and its later detail can report different measurements. Never
+  // use one snapshot to explain the distance or verdict of the other.
+  const current = live.best?.best_ms_per_token;
+  if (live.result === "gain_confirmed" && live.best?.confirmed && live.best.at_load === t.at_load &&
+      current != null && rated && (best === null || best !== current) &&
+      (live.target_verdict === "met" || live.target_verdict === "missed")) {
+    return `${said}, ${live.target_verdict} in the live reading (${msWords(current)} ms)`;
+  }
   if (live.target_verdict === "met") return `${said}, met`;
-  if (live.target_verdict === "missed") return best !== null && best > ms ? `${said}, ${diffWords(best - ms)} ms from target` : `${said}, missed`;
+  if (live.target_verdict === "missed") {
+    // Use the displayed rate for the gap. A rounded tie keeps the supplied verdict.
+    const shown = best === null ? null : Number(msWords(best));
+    return shown !== null && shown > ms ? `${said}, ${diffWords(shown - ms)} ms from target` : `${said}, missed`;
+  }
   return said;
 }
 
@@ -331,6 +367,10 @@ export function bestRows(b: LiveBest | null, rated: boolean, ended: boolean): [s
 
 /** What the run read adds to its live view's lines. */
 export interface LiveSay {
+  /** The matching order explicitly says it is settling, even when financial details are hidden. */
+  settling?: boolean;
+  /** Two views disagree on this order's amounts. Neither can establish a return. */
+  costConflict?: boolean;
   /** The run read's result.best: its two rates on the gain's own basis, the one source of a pair of rates. */
   best?: LiveBest | null;
   /** The outputs row, as the run read's result says it (remote.ts outputsWords): this view's own outputs word is never said. */
@@ -351,24 +391,36 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   const rated = said.best ?? null;
   const m = live.money;
   const settled = m !== null && m.charged_cents !== null && m.returned_cents !== null;
+  // A hold can hide the result after settlement. A restricted view can
+  // also omit money altogether. Neither establishes a pending charge.
+  const pending = ended && live.result === null && m !== null && !settled;
+  const settling = pending || (said.settling === true && m === null);
+  // Show a stopped attempt's own time by itself when no percentage was supplied.
+  const time = live.result === "stopped" && !rated && live.best?.best_ms_per_token != null && live.best.gain_pct === null
+    ? msWords(live.best.best_ms_per_token) + " ms a token at " + live.best.at_load + ", not confirmed" : null;
   const pairs: [string, string | null][] = [
-    review ? ["result", null] : ended ? ["result", live.result !== null ? RESULT_HEAD[live.result] : "Settling"] : ["now", liveNow(live)],
+    review ? ["result", null] : ended ? ["result", live.result !== null ? RESULT_HEAD[live.result]
+      : settling ? "Settling" : "Not reported"] : ["now", liveNow(live)],
     // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
     // does not read it again) never passes for what the run does later.
     ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],
     ["ends by", !ended && !review && live.ends_by !== null ? utcWords(live.ends_by) : null],
     ...(review ? [] : bestRows(rated ?? live.best, rated !== null, ended)),
+    ["yours so far", review ? null : time],
     ["outputs", review ? null : said.outputs ?? null],
     ["target", targetRow(live, rated, review)],
     ["at most", m !== null && !settled ? usd(m.at_most_cents) : null],
-    ["charged", settled ? usd(m.charged_cents!) : null],
-    ["returned", settled ? `${usd(m.returned_cents!)}${m.return_reason !== null ? ` (${RETURN_WORDS[m.return_reason]})` : ""}` : null],
+    ["live held", said.costConflict && m ? usd(m.held_cents) : null],
+    [said.costConflict ? "live charged" : "charged", settled ? usd(m.charged_cents!) : null],
+    [said.costConflict ? "live returned" : "returned", settled ? `${usd(m.returned_cents!)}${m.return_reason !== null ? ` (${RETURN_WORDS[m.return_reason]})` : ""}` : null],
   ];
   const say: string[] = [
-    ...(!ended && live.started_again ? ["Started again on our side. The lost time is not charged."] : []),
-    ...(ended && live.result === null ? ["This run ended. Its money is settling."] : []),
+    ...(!ended && live.started_again ? [live.phase === "waiting" || live.started_at === null
+      ? "The last attempt stopped on our side. The lost time is not charged."
+      : "Started again on our side. The lost time is not charged."] : []),
+    ...(pending ? ["The run has ended. The final amounts are still pending."] : []),
     ...(review ? [] : live.result === "no_gain" ? [noGainWords(live.no_gain_why)] : live.result !== null && live.result !== "gain_confirmed" ? [RESULT_SAY[live.result]] : []),
-    ...(ended && settled && m.held_cents > 0 && m.returned_cents === m.held_cents ? ["The whole amount is back on your balance."] : []),
+    ...(!said.costConflict && ended && settled && m.held_cents > 0 && m.returned_cents === m.held_cents ? ["The whole amount is back on your balance."] : []),
   ];
   const shown = live.tries.slice(-TRIES_SHOWN);
   const earlier = live.tries.length - shown.length;

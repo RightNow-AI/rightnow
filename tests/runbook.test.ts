@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -43,6 +44,7 @@ beforeAll(() => {
   api.tokens.add(TOKEN);
   // The token here may order: stop and withdraw read that first (S3), as RightNow names it for a sign-in made with --request.
   api.meScope = "optimizations optimizations:request";
+  api.meSlug = "studio";
   env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "" };
 });
 afterAll(() => {
@@ -76,16 +78,35 @@ describe("the first real run, rehearsed against the fake API", () => {
       const gpus = (cat.doc.data?.gpus ?? []) as Array<Record<string, unknown>>;
       expect(gpus.some((g) => g.kind === "b200" && g.name === "B200")).toBe(true);
 
-      // 3. The check answers quoted at once (its step arrives as a bare code) and hands on the optimize ask.
+      // 3. A token alone cannot identify the workspace. With permission, read it and repeat the check there.
       api.checkAnswer = { status: 200, body: { model: "Qwen/Qwen3-4B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null,
         quote: { run_cents: 100000, kit_cents: 100000, kit_less_run_cents: 0, run_minutes: 120 }, unquoted: null, gain_state: "measured", step: "pay_run" } };
-      const ck = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["check", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--json"]);
+      const check = ["check", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1"];
+      const before = api.seen.length;
+      const offline = await cli({}, [...check, "--dry-run", "--json"]);
+      expect(offline.code).toBe(0);
+      expect(offline.doc.data).toMatchObject({ dry_run: true, workspace_checked: false, sent: false });
+      expect(offline.doc.next ?? offline.doc.human).toBeUndefined();
+      expect(api.seen).toHaveLength(before);
+      const first = await cli({ RIGHTNOW_TOKEN: TOKEN }, [...check, "--json"]);
+      expect(first.code).toBe(0);
+      expect(first.doc.data?.workspace_help).toContain("--workspace SLUG");
+      expect(first.doc.next?.map(n => n.argv)).toEqual([["rightnow", "whoami", "--json"]]);
+      const who = await cli({ RIGHTNOW_TOKEN: TOKEN }, first.doc.next![0]!.argv.slice(1));
+      expect(who.code).toBe(0);
+      const workspace = who.doc.data?.workspace as { id: string; slug: string };
+      expect(workspace).toMatchObject({ id: "ws_test01", slug: "studio" });
+      const ck = await cli({ RIGHTNOW_TOKEN: TOKEN }, [...check, "--workspace-id", workspace.id, "--workspace", workspace.slug, "--json"]);
       expect(ck.code).toBe(0);
       expect(ck.doc.ok).toBe(true);
       expect(ck.doc.command).toBe("check");
       expect(ck.doc.data).toEqual({ model: "Qwen/Qwen3-4B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null,
+        unconfirmed_fits: [{ gpu_kind: "b200", gpu_count: 1 }],
         unquoted: null, gain_state: "measured", step: { code: "pay_run", who: "owner", until_utc: null }, at_most_cents: 100000 });
-      expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--json"]);
+      expect(api.checks.at(-1)).toEqual(offline.doc.data?.body);
+      expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", ...check.slice(1), "--workspace", workspace.slug,
+        "--workspace-id", workspace.id, "--check-sha256", expect.stringMatching(/^[a-f0-9]{64}$/), "--json"]);
+      expect(api.orders).toHaveLength(0);
 
       // 4. The ask goes out exactly as the last answer named it, under an idempotency key, and the person is handed the pay step.
       api.orderAnswer = { status: 201, body: { id: RUN_ID, state: "quoted", unquoted: null, gain_state: "measured", waiting_on: "payment", run_minutes: 120,
@@ -101,11 +122,39 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(or.doc.human?.action).toBe("pay");
       expect(or.doc.human?.link).toBe(RUN_PAGE);
       // The one wait line: the same as the pay block's wait_command.
-      expect(or.doc.next?.[0]?.argv).toEqual(["rightnow", "run", RUN_ID, "--wait", "--until", "done", "--json"]);
-      expect(or.doc.human?.wait_command).toBe(`rightnow run ${RUN_ID} --wait --until done --json`);
+      const page = createHash("sha256").update(RUN_PAGE).digest("hex");
+      const resume = or.doc.next![0]!;
+      const settings = resume.arguments["run-settings"];
+      expect(settings).toMatch(/^v1\.[0-7][0-9a-f]\.[A-Za-z0-9_-]{43}$/);
+      expect(resume.argv).toEqual(["rightnow", "run", RUN_ID, "--wait", "--until", "done", "--workspace", workspace.slug,
+        "--workspace-id", workspace.id, "--run-page-sha256", page, "--run-settings", String(settings), "--json"]);
+      expect(resume.arguments).toMatchObject({ id: RUN_ID, workspace: workspace.slug, "workspace-id": workspace.id, "run-page-sha256": page });
+      expect(or.doc.human?.wait_command).toBe(or.doc.next![0]!.argv.join(" "));
       const post = api.seen.find((x) => x.path === "/optimizations" && x.method === "POST");
       expect(post).toBeDefined();
       expect(post!.key).toMatch(/^o[0-9a-f]{40}$/);
+      expect(api.orders).toHaveLength(1);
+
+      // The copied wait reopens only the page and workspace just approved, even across processes.
+      const start = api.seen.length;
+      const moved = RUN_PAGE.replace("/dashboard/", "/dashboard/other/");
+      const ready = { state: "confirmed", kit_state: "ready", kit: { kit_id: "kit_" + RUN_ID, state: "ready" },
+        waiting_on: "none", step: { code: "pull_kit", who: "customer", until_utc: null } };
+      for (const url of [moved, null]) {
+        api.runAnswers.set(RUN_ID, { ...ready, run_url: url, pay_url: null });
+        const rejected = await cli({ RIGHTNOW_TOKEN: TOKEN }, resume.argv.slice(1));
+        expect(rejected.doc.error?.code).toBe("run_identity_mismatch");
+        expect(rejected.doc.human).toBeUndefined();
+        expect(rejected.doc.next ?? []).toEqual([]);
+        expect(rejected.out).not.toContain(moved);
+      }
+
+      // The ID and page alone cannot authorize a different hardware count.
+      api.runAnswers.set(RUN_ID, { ...ready, run_url: RUN_PAGE, order: { gpu_name: "NVIDIA B200", gpu_vendor: "nvidia",
+        gpu_count: 2, engine: "vllm", engine_version: "0.11.0" } });
+      const changed = await cli({ RIGHTNOW_TOKEN: TOKEN }, resume.argv.slice(1));
+      expect(changed.doc.error?.code).toBe("run_identity_mismatch");
+      expect(changed.doc.next ?? changed.doc.human).toBeUndefined();
 
       // 5. While the run measures there is nothing for the person to do.
       api.runAnswers.set(RUN_ID, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "timer", until_utc: null } });
@@ -117,12 +166,20 @@ describe("the first real run, rehearsed against the fake API", () => {
 
       // 6. Once the kit is ready, the pull is the next command on a machine that serves kits, and the deploy for the
       // Linux machine with the GPUs anywhere else (the binary reads the machine the tests run on).
-      api.runAnswers.set(RUN_ID, { state: "confirmed", kit_state: "ready", step: { code: "pull_kit", who: "customer", until_utc: null } });
-      const rdy = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", RUN_ID, "--json"]);
+      api.runAnswers.set(RUN_ID, { ...ready, run_url: RUN_PAGE, pay_url: null });
+      const rdy = await cli({ RIGHTNOW_TOKEN: TOKEN }, resume.argv.slice(1));
+      expect(rdy.doc.data).toMatchObject({ id: RUN_ID, outcome: "kit_ready" });
+      expect(api.seen.slice(start).every(call => call.method === "GET")).toBe(true);
+      expect(api.orders).toHaveLength(1);
       expect(rdy.code).toBe(0);
       expect(rdy.doc.ok).toBe(true);
       expect(rdy.doc.human).toBeUndefined();
-      expect(rdy.doc.next?.[0]?.argv.slice(0, 4)).toEqual(servesKits() ? ["rightnow", "kit", "pull", RUN_ID] : ["rightnow", "deploy", RUN_ID, "--json"]);
+      const download = ["--no-send", "--workspace", workspace.slug, "--workspace-id", workspace.id, "--json"];
+      expect(rdy.doc.next?.[0]?.argv).toEqual(servesKits()
+        ? ["rightnow", "kit", "pull", RUN_ID, "--dir", "~/rightnow/" + RUN_ID, ...download]
+        : ["rightnow", "deploy", RUN_ID, ...download]);
+      expect(rdy.doc.next?.[0]?.arguments).toMatchObject({ id: RUN_ID, "no-send": true,
+        workspace: workspace.slug, "workspace-id": workspace.id });
 
       // 7. A settling run (RightNow settles its own result) never asks for payment, whatever waiting_on reads: the step decides.
       api.runAnswers.set(RUN_ID, { state: "confirmed", kit_state: "locked", waiting_on: "payment", step: { code: "settling", who: "us", until_utc: null } });

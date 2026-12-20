@@ -1,9 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { childEnv } from "../core/child.ts";
 import { END_SESSION_URL } from "../core/codes.ts";
 import { CliError, localWriteReason } from "../core/errors.ts";
 import { heldAnswer, whileHeld } from "../core/held.ts";
@@ -138,7 +139,9 @@ export function configDir(env: Env = process.env): string {
   // On Windows a folder only the CLI uses: the older default, %APPDATA%\rightnow, is also where the old RightNow editor
   // keeps its user data (Windows names ignore case), and the CLI never changes that folder's access list.
   if (process.platform === "win32") return join(profileFolder(env.LOCALAPPDATA, "Local"), "rightnow-cli");
-  return join(env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "rightnow");
+  // An empty or relative XDG path must never put a sign-in in the working directory.
+  const xdg = env.XDG_CONFIG_HOME;
+  return join(xdg && fullPath(xdg) ? xdg : join(homedir(), ".config"), "rightnow");
 }
 
 /**
@@ -236,14 +239,14 @@ const system32 = (): string => join(process.env.SystemRoot ?? process.env.windir
 
 /** This user's SID, from whoami (null when it cannot be read: nothing is then saved). */
 function currentUserSid(): string | null {
-  const r = spawnSync(join(system32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true, timeout: 15_000 });
+  const r = spawnSync(join(system32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true, timeout: 15_000, env: childEnv() });
   const m = r.status === 0 && typeof r.stdout === "string" ? /"(S-1-[0-9]+(?:-[0-9]+)+)"/.exec(r.stdout) : null;
   return m ? m[1]! : null;
 }
 
 /** One icacls call on the folder; true when it ended with exit 0. */
 function icacls(args: string[]): boolean {
-  const r = spawnSync(join(system32(), "icacls.exe"), [...args, "/q"], { stdio: "ignore", windowsHide: true, timeout: 15_000 });
+  const r = spawnSync(join(system32(), "icacls.exe"), [...args, "/q"], { stdio: "ignore", windowsHide: true, timeout: 15_000, env: childEnv() });
   return r.status === 0;
 }
 
@@ -335,9 +338,13 @@ export function setOwnerRead(how?: "powershell"): void {
 function folderOwner(dir: string): string | null {
   const sid = ownerByPowerShell ? null : ownerSid(dir);
   if (sid !== null) return sid;
-  const r = spawnSync(join(system32(), "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RIGHTNOW_OWNER_OF).Sddl"], {
+  // A parent PowerShell 7 may supply a module path that cannot load the Windows PowerShell Get-Acl.
+  const host = join(system32(), "WindowsPowerShell", "v1.0");
+  const env = childEnv();
+  for (const key of Object.keys(env)) if (key.toUpperCase() === "PSMODULEPATH") delete env[key];
+  const r = spawnSync(join(host, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RIGHTNOW_OWNER_OF).Sddl"], {
     encoding: "utf8",
-    env: { ...process.env, RIGHTNOW_OWNER_OF: dir },
+    env: { ...env, PSModulePath: join(host, "Modules"), RIGHTNOW_OWNER_OF: dir },
     windowsHide: true,
     timeout: 30_000,
   });
@@ -349,23 +356,23 @@ function folderOwner(dir: string): string | null {
 const MACHINE_OWNERS = new Set(["BA", "S-1-5-32-544", "SY", "S-1-5-18"]);
 
 /**
- * Make the folder this Windows user's alone: grant this user full control first (so no step after it can lock them
- * out), then remove the inherited entries, then any entry left for someone else, then make this user its owner. True
- * once a read back shows the DACL protected with only this user in it and the owner is set.
+ * Change inheritance and grant this user full control in the same call. A pull can die between two calls and a
+ * late inheritance-only change can otherwise lock its replacement out of a newly created folder.
+ * Never strip denials on sign-in. Only a kit's inherited entries may go with the old inheritance.
  */
-function makePrivateWindows(dir: string, sid: string): boolean {
+function makePrivateWindows(dir: string, sid: string, kind: "sign-in" | "kit"): boolean {
   const me = userNames(sid);
   const before = readDacl(dir);
-  if (before === null || !ownerOnly(before, me)) {
-    if (!icacls([dir, "/grant:r", `*${sid}:(OI)(CI)F`])) return false;
-    if (!icacls([dir, "/inheritance:r"])) return false;
+  if (before === null) return false;
+  if (!ownerOnly(before, me)) {
+    if (before.aces.some((a) => a.type !== "A" &&
+      !(kind === "kit" && a.type === "D" && a.flags.match(/../g)?.includes("ID")))) return false;
+    if (!icacls([dir, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`])) return false;
     const now = readDacl(dir);
-    if (now === null) return false;
+    if (now === null || now.aces.some((a) => a.type !== "A")) return false;
     if (!ownerOnly(now, me)) {
       const others = [...new Set(now.aces.filter((a) => !me.has(a.sid)).map((a) => `*${a.sid}`))];
       if (others.length > 0 && !icacls([dir, "/remove", ...others])) return false;
-      // A deny entry for this user would lock them out of their own sign-in.
-      if (now.aces.some((a) => me.has(a.sid) && a.type !== "A") && !icacls([dir, "/remove:d", `*${sid}`])) return false;
       const after = readDacl(dir);
       if (after === null || !ownerOnly(after, me)) return false;
     }
@@ -384,7 +391,7 @@ function makePrivateWindows(dir: string, sid: string): boolean {
 export function ownerOnlyFolder(dir: string): boolean {
   if (process.platform !== "win32") return true;
   const sid = currentUserSid();
-  return sid !== null && makePrivateWindows(resolve(dir), sid);
+  return sid !== null && makePrivateWindows(resolve(dir), sid, "kit");
 }
 
 /** Whether a process with this pid still runs (EPERM: it runs as another user). */
@@ -525,10 +532,8 @@ function ensureDir(dir: string, named: boolean): void {
   let made = false;
   try {
     if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      made = true;
+      made = mkdirSync(dir, { recursive: true, mode: 0o700 }) !== undefined;
     }
-    if (process.platform !== "win32") chmodSync(dir, 0o700);
   } catch (e) {
     throw refusedWrite(e);
   }
@@ -541,15 +546,31 @@ function ensureDir(dir: string, named: boolean): void {
       if (owner === null) throw notSaved("The CLI could not read who owns the sign-in's folder, so the sign-in was not saved.");
       if (!userNames(sid).has(owner) && !MACHINE_OWNERS.has(owner)) throw notSaved("The sign-in's folder belongs to another user, so the sign-in was not saved.");
     }
-    if (!makePrivateWindows(resolve(dir), sid)) throw notSaved("The sign-in's folder could not be made private to this user, so the sign-in was not saved.");
-  } else if (typeof process.getuid === "function") {
-    let owner: number;
+    if (!makePrivateWindows(resolve(dir), sid, "sign-in")) throw notSaved("The sign-in's folder could not be made private to this user, so the sign-in was not saved.");
+  } else {
+    // Do not close a shared project folder to its other users. A private folder already in use needs no chmod.
+    let fd: number | undefined;
     try {
-      owner = statSync(dir).uid;
+      const st = statSync(dir);
+      if (st.uid !== process.getuid?.()) throw notSaved("The sign-in's folder belongs to another user, so the sign-in was not saved.");
+      if ((st.mode & 0o777) !== 0o700) {
+        if (!lstatSync(dir).isDirectory()) throw notSaved("The sign-in's folder is not a plain directory, so the sign-in was not saved.");
+        if (!made && !onlyRecords(dir)) throw notSaved("The sign-in's folder holds other files, so the CLI left it as it is and did not save the sign-in.");
+        // Bind the change to the directory we checked, even if a different entry takes its place.
+        fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        const opened = fstatSync(fd);
+        if (opened.uid !== st.uid || opened.dev !== st.dev || opened.ino !== st.ino || !opened.isDirectory()) {
+          throw notSaved("The sign-in's folder changed, so the sign-in was not saved.");
+        }
+        fchmodSync(fd, 0o700);
+        if ((fstatSync(fd).mode & 0o777) !== 0o700) throw notSaved("The sign-in's folder could not be made private to this user, so the sign-in was not saved.");
+      }
     } catch (e) {
+      if (e instanceof CliError) throw e;
       throw refusedWrite(e);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
     }
-    if (owner !== process.getuid()) throw notSaved("The sign-in's folder belongs to another user, so the sign-in was not saved.");
   }
   sweepStale(dir);
 }

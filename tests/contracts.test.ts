@@ -4,21 +4,12 @@ import { join } from "node:path";
 import { toError } from "../src/api/client.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { EXIT } from "../src/core/errors.ts";
+import { expectClosedContract } from "./closed-contract.ts";
 import { REPORT_CODES } from "../src/kit/report.ts";
 
 /** What leaves a customer's machine must have no field that can carry free text. */
 const DIR = join(import.meta.dir, "../contracts");
-const OUTBOUND = ["rightnow-trace.v1.schema.json", "rightnow-verify.v1.schema.json", "rightnow-kit-report.v1.schema.json"];
-
-function walk(node: unknown, path: string, out: string[]): void {
-  if (Array.isArray(node)) return node.forEach((n, i) => walk(n, `${path}[${i}]`, out));
-  if (typeof node !== "object" || node === null) return;
-  const o = node as Record<string, unknown>;
-  const types = Array.isArray(o.type) ? o.type : [o.type];
-  if (types.includes("string") && !("pattern" in o) && !("enum" in o) && !("const" in o)) out.push(path);
-  if (o.type === "object" && o.additionalProperties !== false && path !== "") out.push(`${path} (open object)`);
-  for (const [k, v] of Object.entries(o)) walk(v, `${path}/${k}`, out);
-}
+const OUTBOUND = ["rightnow-trace.v1.schema.json", "rightnow-verify.v1.schema.json", "rightnow-verify.v2.schema.json", "rightnow-kit-report.v1.schema.json"];
 
 describe("contracts", () => {
   test("every schema parses", () => {
@@ -29,11 +20,7 @@ describe("contracts", () => {
 
   for (const f of OUTBOUND) {
     test(`${f}: every string is a pattern, a closed word or a constant, and every object is closed`, () => {
-      const loose: string[] = [];
-      const s = JSON.parse(readFileSync(join(DIR, f), "utf8"));
-      expect(s.additionalProperties).toBe(false);
-      walk(s, "", loose);
-      expect(loose).toEqual([]);
+      expectClosedContract(join(DIR, f));
     });
   }
 

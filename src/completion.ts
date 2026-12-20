@@ -1,0 +1,80 @@
+import type { Command } from "./commands.ts";
+import { usage } from "./core/errors.ts";
+import { COMPARISON_FLAGS } from "./remote.ts";
+import bash from "./completion/bash.txt" with { type: "text" };
+import zsh from "./completion/zsh.txt" with { type: "text" };
+import fish from "./completion/fish.txt" with { type: "text" };
+import powershell from "./completion/powershell.txt" with { type: "text" };
+import scanner from "./completion/scanner.txt" with { type: "text" };
+
+export const SHELLS = ["bash", "zsh", "fish", "powershell"] as const;
+type Subject = Pick<Command, "words" | "params">;
+type Row = [string, string[]];
+
+function token(value: string): string {
+  if (typeof value !== "string" || value.length > 48 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value)) throw new Error("Invalid completion metadata.");
+  return value;
+}
+
+// Nothing from the user's line, a description, an example or a default becomes shell source.
+// A trailing '=' is internal to the scanner. It marks a flag that consumes its next word.
+function rows(commands: readonly Subject[]): Row[] {
+  const roots = new Set<string>();
+  const families = new Map<string, string[]>();
+  const leaves = new Map<string, string[]>();
+  for (const c of commands) {
+    const words = c.words.map(token);
+    const name = words.join(" ");
+    if (!words.length || words.length > 2 || leaves.has(name)) throw new Error("Invalid completion metadata.");
+    const root = words[0]!;
+    if (root === "help") throw new Error("Invalid completion metadata.");
+    roots.add(root);
+    if (words[1]) families.set(root, [...(families.get(root) ?? []), words[1]]);
+    const seen = new Set(["json", "human", "help", "version"]);
+    const flags = c.params.filter((p) => !p.positional).map((p) => {
+      const key = token(p.name);
+      if (seen.has(key)) throw new Error("Invalid completion metadata.");
+      seen.add(key);
+      return "--" + key + (p.type === "boolean" ? "" : "=");
+    });
+    leaves.set(name, flags.sort());
+  }
+  // The dispatcher accepts help for any command or group, including help itself.
+  const names = [...roots, "help"].sort();
+  const result: Row[] = [["@", names], ["help", names], ["help help", []]];
+  for (const name of [...families.keys()].sort()) {
+    if (leaves.has(name)) throw new Error("Invalid completion metadata.");
+    const members = families.get(name)!.sort();
+    result.push([name, members], ["help " + name, members]);
+  }
+  for (const name of [...leaves.keys()].sort()) {
+    // A help page accepts only global output/help flags, never the command's own options.
+    result.push(["help " + name, []]);
+    const flags = leaves.get(name)!;
+    if (name === "completion") {
+      // The only positional values offered are the four fixed shell names.
+      result.push([name, [...SHELLS]]);
+      for (const shell of SHELLS) result.push([name + " " + shell, flags]);
+    } else result.push([name, flags]);
+  }
+  return result;
+}
+
+export function completionScript(shell: string, commands: readonly Subject[]): string {
+  if (!SHELLS.some((s) => s === shell)) throw usage("Choose bash, zsh, fish or powershell.");
+  const tree = rows(commands);
+  const comparison = COMPARISON_FLAGS.map(name => "--" + token(name)).join(" ");
+  const fill = (source: string, marker: string, text: string) => source.replace(/\r\n/g, "\n").trimEnd()
+    .replace("COMPARISON_FLAGS", comparison).replace(marker, () => text);
+  if (shell === "powershell") {
+    const table = tree.map(([name, items]) => "        '" + name + "' = '" + items.join(" ") + "'").join("\n");
+    return fill(powershell, "# TABLE", table) + "\n";
+  }
+  if (shell === "fish") {
+    const table = tree.map(([name, items]) => "            case '" + name + "'\n                set -- items" +
+      items.map((item) => " '" + item + "'").join("")).join("\n");
+    return fill(fish, "# TABLE", table) + "\n";
+  }
+  const table = tree.map(([name, items]) => "            '" + name + "') items='" + items.join(" ") + "' ;;").join("\n");
+  return fill(shell === "bash" ? bash : zsh, "# SCANNER", fill(scanner, "# TABLE", table)) + "\n";
+}

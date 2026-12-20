@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { withBackground } from "./deploy-background.ts";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { commandHelp, find } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { emit, emitError, errorBody, nextLine, shellQuote, type Io, type Result } from "../src/core/output.ts";
+import { pathWord } from "./path-word.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { toError } from "../src/api/client.ts";
 import { marks } from "../src/core/style.ts";
@@ -15,7 +17,7 @@ import { unreadHint } from "../src/kit/local.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { argvOf, toolList } from "../src/mcp.ts";
 
-// `rightnow deploy RUN`, part 1: one line run again until the kit is ready, never starting a server. Each step is the
+// `rightnow deploy RUN`, part 1: follow the original verification until it ends, never starting a server. Each step is the
 // kit command's own code in the CLI; here they are stand-ins, so every case is read on its own.
 
 const RUN = "run_deploy01";
@@ -29,14 +31,14 @@ const m = marks();
 const textLines = (r: Result) => r.text!.split(String.fromCharCode(10));
 /** A Linux machine with a GPU, as deploy reads it: every case below runs as on the machine with the GPUs, wherever it runs. The
  * GPU's presence is said, never read from the real file system (these run on a laptop too); the Linux case without one has its own test. */
-const LINUX: StartSystem = { ...REAL_SYSTEM, platform: "linux", gpuPresent: () => true };
+const LINUX: StartSystem = { ...REAL_SYSTEM, platform: "linux", gpuPresent: () => true, isRoot: () => false, portFree: async () => true };
 const deploy = (o: Parameters<typeof deployOn>[0], s: DeploySteps, sys: StartSystem = LINUX) => deployOn(o, s, sys);
 
-function steps(over: Partial<DeploySteps> & { verify?: "none" | "running" | "verified" | "regressed" } = {}) {
+function steps(over: Partial<DeploySteps> & { gpuName?: string; verify?: "none" | "running" | "verified" | "regressed" } = {}) {
   const calls: string[] = [];
   const base: DeploySteps = {
     pull: async () => { calls.push("pull"); return ok({ home: null, kit_dir: join(root, "pulled") }); },
-    check: async () => { calls.push("check"); return ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: true }); },
+    check: async (_dir, model) => { calls.push("check"); return ok({ run_id: RUN, order: { gpu_name: over.gpuName ?? "NVIDIA B200" }, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: model ?? "/models/m", warm: true }); },
     warm: async () => { calls.push("warm"); return ok({ warmed: true }); },
     verifyLast: async () => {
       calls.push("verifyLast");
@@ -54,7 +56,8 @@ function steps(over: Partial<DeploySteps> & { verify?: "none" | "running" | "ver
         : { line: "rightnow kit rollback /k --model /models/m --run" });
     },
   };
-  return { calls, steps: { ...base, ...over } as DeploySteps };
+  const steps: DeploySteps = { ...base, ...over };
+  return { calls, steps: over.verify === "none" || over.verify === "running" ? withBackground(steps) : steps };
 }
 
 /** A kit folder given with --dir itself (its signed list names the run): it is never pulled into. */
@@ -86,12 +89,17 @@ describe("rightnow deploy", () => {
     expect(s.calls).toEqual([]);
   });
 
-  test("an empty folder: pull, check, warm, then verify started in the background, and next is the same deploy line", async () => {
+  test("an empty folder: pull, check, warm and return a status read for the background verification", async () => {
     const s = steps({ verify: "none" });
     const r = await deploy({ id: RUN, dir: join(root, "empty"), io }, s.steps);
     expect(s.calls).toEqual(["pull", "check", "verifyLast", "warm", "verifyStart"]);
+    expect(r.data).toMatchObject({ verification_started_now: true, post: true });
+    expect(r.text).not.toContain("--no-send keeps them here");
     expect((r.data as { state: string }).state).toBe("verifying");
     expect(r.next?.[0]?.argv.slice(1, 3)).toEqual(["deploy", RUN]);
+    expect(r.next?.[0]?.arguments).toMatchObject({
+      id: RUN, dir: join(root, "pulled"), model: "/models/m", "resume-kit": expect.stringMatching(/^[0-9a-f]{64}$/), "no-send": true,
+    });
     expect(textLines(r)).toEqual([
       `${m.done} Pulled    the kit`,
       `${m.done} Checked   all as signed`,
@@ -105,12 +113,13 @@ describe("rightnow deploy", () => {
 
   test("deploy says before its verify runs that the verify sends its numbers to the run when it ends", () => {
     const cmd = find(["deploy"])!.cmd;
-    expect(cmd.summary).toContain("When the verify it starts ends, it sends the numbers to the run.");
-    // The help wraps within 80 columns: read as one text.
-    expect(commandHelp(cmd).replace(/\s+/g, " ")).toContain("When its verify ends, it sends the numbers to your run.");
+    for (const text of [cmd.summary, commandHelp(cmd).replace(/\s+/g, " ")]) {
+      expect(text).toContain("By default, a new verification sends its measurements to your run.");
+      expect(text).toContain("Use --no-send to keep measurements and error reports here.");
+    }
   });
 
-  test("a person reads each step as a row, from what pull and check returned, then the same deploy line as next", async () => {
+  test("a person reads each step as a row, then the same status command as an agent", async () => {
     const s = steps({
       verify: "none",
       pull: async () => ok({ home: null, kit_dir: join(root, "pulled"), kit_id: "kit_run_deploy01", files: 6 }),
@@ -125,7 +134,7 @@ describe("rightnow deploy", () => {
       `${m.going} Verify    started in the background, up to 120 min`,
       "            sends its numbers to the run when it ends",
       ...SENDS_WHAT.map((w) => `            ${w}`),
-      `Next: rightnow deploy ${RUN} --dir ${shellQuote(join(root, "rows"))}`,
+      `Next: ${nextLine(r.next![0]!)}`,
     ]);
   });
 
@@ -138,11 +147,20 @@ describe("rightnow deploy", () => {
     expect(textLines(r)).toEqual([
       `${m.done} Checked   all as signed`,
       `${m.going} Verify    still runs in the background, it can take hours`,
-      `Next: rightnow deploy ${RUN} --dir ${shellQuote(kitFolder("b"))}`,
+      "            Reporting choice unknown.",
+      `Next: ${nextLine(r.next![0]!)}`,
     ]);
-    // A running verify started with --post (deploy's own) says it sends its numbers; one started without says nothing of it.
-    const posting = await deploy({ id: RUN, dir: kitFolder("b"), io }, steps({ verifyLast: async () => ok({ state: "running", post: true }) }).steps);
-    expect(textLines(posting).slice(2, 5)).toEqual(["            sends its numbers to the run when it ends", ...SENDS_WHAT.map((w) => `            ${w}`)]);
+    expect(r.data).toMatchObject({ verification_started_now: false, post: null });
+    const legacy = await deploy({ id: RUN, dir: kitFolder("b"), io },
+      steps({ verify: "running", verifyLast: async () => ok({ state: "running", post: false, post_unrecorded: true }) }).steps);
+    expect(legacy.data).toMatchObject({ verification_started_now: false, post: null });
+    expect(legacy.text).toContain("Reporting choice unknown.");
+    // The current worker's choice is independent of the status read.
+    const posting = await deploy({ id: RUN, dir: kitFolder("b"), io }, steps({ verify: "running", verifyLast: async () => ok({ state: "running", post: true }) }).steps);
+    expect(textLines(posting).slice(2, -1)).toEqual(["            sends its numbers to the run when it ends", ...SENDS_WHAT.map((w) => `            ${w}`)]);
+    expect(posting.data).toMatchObject({ verification_started_now: false, post: true });
+    expect(posting.text).toContain("The status command sends nothing. It cannot change that choice.");
+    expect(posting.next![0]!.arguments["no-send"]).toBe(true);
   });
 
   test("a verified kit: ready, with the serve line, the port, the health address and the rollback line, and nothing ran", async () => {
@@ -158,7 +176,7 @@ describe("rightnow deploy", () => {
   test("ready names its three lines: Start beside (the person's own terminal), Move traffic (theirs) and Roll back", async () => {
     const r = await deploy({ id: RUN, dir: kitFolder("named"), io }, steps({ verify: "verified" }).steps);
     expect((r.data as { lines: unknown }).lines).toEqual([
-      { name: "start_beside", line: `rightnow deploy ${RUN} --dir ${shellQuote(kitFolder("named"))} --model /models/m --start --yes`, theirs: false },
+      { name: "start_beside", line: `rightnow deploy ${RUN} --dir ${pathWord(kitFolder("named"))} --model /models/m --start --yes`, theirs: false },
       { name: "move_traffic", line: null, theirs: true },
       { name: "roll_back", line: "rightnow kit rollback /k --model /models/m --run", theirs: false },
     ]);
@@ -170,12 +188,14 @@ describe("rightnow deploy", () => {
 
   test("ready fits each row within 80 columns: only a long folder in a line, or the health address, runs its own row longer", async () => {
     const r = await deploy({ id: RUN, dir: kitFolder("narrow"), io }, steps({ verify: "verified" }).steps);
-    const start = `  Start beside   rightnow deploy ${RUN} --dir ${shellQuote(kitFolder("narrow"))} --model /models/m --start --yes`;
+    const start = `  Start beside   rightnow deploy ${RUN} --dir ${pathWord(kitFolder("narrow"))} --model /models/m --start --yes`;
     expect(textLines(r)).toEqual([
       `${m.done} Kit verified on this machine. Its numbers were sent to the run.`,
       start,
       "                 runs in your own terminal, and it never stops your server",
+      "                 Only clients or a proxy on this machine can reach 127.0.0.1.",
       "  Move traffic   yours: when http://127.0.0.1:8001/health answers,",
+      "                 confirm any expected optimizations in this start's log, then",
       "                 point your traffic at port 8001",
       "  Roll back      rightnow kit rollback /k --model /models/m --run",
       "                 starts the stock engine in this terminal;",
@@ -196,18 +216,18 @@ describe("rightnow deploy", () => {
   test("the Start beside line carries the folder, the model and the GPU type this deploy used, so run as printed it starts the kit that was verified", async () => {
     const dir = kitFolder("start-flags");
     const r = await deploy({ id: RUN, dir, model: "/data/models/x", gpu: "b200", io }, steps({ verify: "verified" }).steps);
-    const line = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --model /data/models/x --gpu b200 --start --yes`;
+    const line = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /data/models/x --gpu b200 --start --yes`;
     expect((r.data as { lines: unknown[] }).lines[0]).toEqual({ name: "start_beside", line, theirs: false });
     expect(textLines(r)[1]).toBe(`  Start beside   ${line}`);
     // A folder given relative to the agent's shell is named whole: the person's shell may stand in another folder.
     const rel = await deploy({ id: RUN, dir, model: "models/x", io }, steps({ verify: "verified" }).steps);
-    expect((rel.data as { lines: { line: string }[] }).lines[0]!.line).toBe(`rightnow deploy ${RUN} --dir ${shellQuote(dir)} --model ${shellQuote(resolve("models/x"))} --start --yes`);
+    expect((rel.data as { lines: { line: string }[] }).lines[0]!.line).toBe(`rightnow deploy ${RUN} --dir ${pathWord(dir)} --model ${pathWord(resolve("models/x"))} --start --yes`);
     // Run as printed (with --model), the needs_model loop never comes back. Without it, needs_model keeps --start --yes in
     // the person's own Next line, with the model's folder to fill in.
     const none = steps({ check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: null, warm: false }) });
     const asked = await deploy({ id: RUN, dir, io: { ...io, entry: "shell" }, start: true, yes: true, port: 8123 }, none.steps);
     expect((asked.data as { state: string }).state).toBe("needs_model");
-    expect(textLines(asked).at(-1)).toBe(`Next: rightnow deploy ${RUN} --dir ${shellQuote(dir)} --model <model folder> --start --yes --port 8123`);
+    expect(textLines(asked).at(-1)).toBe(`Next: rightnow deploy ${RUN} --dir ${pathWord(dir)} --model MODEL_DIR --start --yes --port 8123`);
     // The agent gets no step to run: the one value missing is asked for, and its line never runs as it is.
     expect(asked.next).toBeUndefined();
   });
@@ -239,7 +259,7 @@ describe("rightnow deploy", () => {
 
   test("fewer free GPUs here than the kit needs: needs_free_gpu, the person's step to stop what serves, and the same deploy line", async () => {
     const dir = kitFolder("busy-all");
-    const same = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --json`;
+    const same = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --json`;
     // gpu_busy as the warm and the verify deploy starts throw it on a machine whose GPUs serve (kit/local.ts gpuGuard).
     const busy = (free: number[], busyGpus: number[], needs: number) => new CliError("gpu_busy", "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", "machine",
       `The kit needs ${needs} free GPU and ${free.length} are free. Run it when enough are free, or ask the person.`, { data: { free_gpus: free, busy_gpus: busyGpus, needs } });
@@ -285,7 +305,7 @@ describe("rightnow deploy", () => {
     expect(said).toContain(`${m.failed} The kit needs 1 free GPU here, and none is free.`);
     expect(said).toContain(ERRORS.needs_free_gpu.say);
     expect(said).toContain("Your step: stop what serves on the GPUs the kit needs.");
-    expect(said).toContain(`Then run: rightnow deploy ${RUN} --dir ${shellQuote(dir)}`);
+    expect(said).toContain(`Then run: rightnow deploy ${RUN} --dir ${pathWord(dir)}`);
     expect(said).not.toMatch(/the person|human\.|--json/);
   });
 
@@ -293,7 +313,7 @@ describe("rightnow deploy", () => {
     const order = { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 2, engine: "vllm", engine_version: "0.11.0" };
     const check = (machineGpus: number | null) => async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false, order, machine_gpus: machineGpus });
     const dir = kitFolder("switch");
-    const start = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --model /models/m --start --yes`;
+    const start = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --start --yes`;
     const r = await deploy({ id: RUN, dir, io }, steps({ verify: "verified", check: check(2) }).steps);
     expect(r.data).toMatchObject({ state: "ready", switch: true, port: 8001 });
     expect((r.data as { lines: unknown }).lines).toEqual([
@@ -304,11 +324,13 @@ describe("rightnow deploy", () => {
     ]);
     expect(textLines(r)).toEqual([
       `${m.done} Kit verified on this machine. Its numbers were sent to the run.`,
+      "                  Only clients or a proxy on this machine can reach 127.0.0.1.",
       "  Stop serving    yours: the kit needs every GPU here, so first stop",
       "                  anything that serves on them",
       `  Start the kit   ${start}`,
       "                  runs in your own terminal, once those GPUs are free",
       "  Move traffic    yours: when http://127.0.0.1:8001/health answers,",
+      "                  confirm any expected optimizations in this start's log, then",
       "                  point your traffic at port 8001",
       "  Roll back       rightnow kit rollback /k --model /models/m --run",
       "                  starts stock vllm 0.11.0 in this terminal;",
@@ -357,12 +379,12 @@ describe("rightnow deploy", () => {
     expect(textLines(r)).toEqual([
       `${m.done} Checked   all as signed`,
       `${m.going} Give the model's local folder. The CLI never downloads weights.`,
-      `Next: rightnow deploy ${RUN} --dir ${shellQuote(kitFolder("e"))} --model <model folder>`,
+      `Next: rightnow deploy ${RUN} --dir ${pathWord(kitFolder("e"))} --model MODEL_DIR`,
     ]);
     expect(textLines(r).some((l) => l.startsWith(`${m.wait} `) || l.includes("Your step"))).toBe(false);
     // No runnable next: the same line without --model would only come back here (U9). data.input asks for the folder.
     expect(r.next).toBeUndefined();
-    expect((r.data as { input: unknown }).input).toEqual({ name: "model", flag: "--model", value: "model_dir", line: `rightnow deploy ${RUN} --dir ${shellQuote(kitFolder("e"))} --model <model folder>` });
+    expect((r.data as { input: unknown }).input).toEqual({ name: "model", flag: "--model", value: "model_dir", line: `rightnow deploy ${RUN} --dir ${pathWord(kitFolder("e"))} --model MODEL_DIR` });
   });
 
   test("a kit made for another GPU: kit_does_not_fit with exit 8, what it was made for, and nothing runs after the check", async () => {
@@ -393,7 +415,7 @@ describe("rightnow deploy", () => {
     const s = steps({ check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "false" }, runs_here: true, model_folder: "/m", warm: false, order }) });
     const e = (await deploy({ id: RUN, dir: kitFolder("f-engine"), gpu: "b200", io }, s.steps).catch((x) => x)) as CliError;
     expect([e.code, e.exit]).toEqual(["kit_does_not_fit", "machine"]);
-    expect(e.hint).toBe(`Nothing was started. This machine's engine is not the one the kit was made for. Install vllm 0.11.0 on this machine, then run the same line again: rightnow deploy ${RUN} --dir ${shellQuote(kitFolder("f-engine"))} --gpu b200 --json`);
+    expect(e.hint).toBe(`Nothing was started. This machine's engine is not the one the kit was made for. Install vllm 0.11.0 on this machine, then run the same line again: rightnow deploy ${RUN} --dir ${pathWord(kitFolder("f-engine"))} --gpu b200 --json`);
     // A check that names no order still says what to read.
     const bare = (await deploy({ id: RUN, dir: kitFolder("f-bare"), io }, steps({ check: async () => ok({ run_id: RUN, fits: { gpu: "false", engine: "unknown" }, runs_here: true, model_folder: null, warm: false }) }).steps).catch((x) => x)) as CliError;
     expect(bare.message).toBe("The kit does not fit this machine.");
@@ -402,13 +424,12 @@ describe("rightnow deploy", () => {
 
   test("a kit the pull could not open yet: the person's pay block, the one wait line, and the same deploy line, never the kit pull", async () => {
     const dir = join(root, "unpaid-deploy");
-    const same = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --json`;
+    const same = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --json`;
     const wait = { argv: ["rightnow", "run", RUN, "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: RUN, wait: true, until: "done" } };
     // The last member: whether the person has a step (a pay block). A payment that is clearing has none.
     const cases: [Record<string, unknown>, string, boolean][] = [
-      [{ error: { code: "payment_not_cleared" } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again once it has cleared: ${same}.`, true],
       [{ error: { code: "payment_not_cleared", data: { opens_utc: "2026-12-08T10:00:00Z" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again then: ${same}.`, false],
-      [{ error: { code: "kit_not_bought" } }, `Nothing was downloaded. Buy the kit on https://www.rightnowai.co/dashboard/optimizations/${RUN}, then run the same deploy again: ${same}.`, true],
+      [{ error: { code: "kit_not_bought", data: { pay_url: `https://www.rightnowai.co/dashboard/optimizations/${RUN}` } } }, `Nothing was downloaded. Buy the kit on https://www.rightnowai.co/dashboard/optimizations/${RUN}, then run the same deploy again: ${same}.`, true],
       [{ error: { code: "payment_not_cleared", data: { kit_lock: "clearing" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again once it has cleared: ${same}.`, false],
     ];
     for (const [body, hint, pays] of cases) {
@@ -431,13 +452,42 @@ describe("rightnow deploy", () => {
       expect(err.join("\n")).not.toContain("kit pull");
       // A clearing payment never asks the person to pay.
       if (!pays) expect(err.join("\n")).not.toContain("Your step");
-      expect(err.join("\n").replace(/\s+/g, " ")).toContain(`rightnow deploy ${RUN} --dir ${shellQuote(dir)}`);
+      expect(err.join("\n").replace(/\s+/g, " ")).toContain(`rightnow deploy ${RUN} --dir ${pathWord(dir)}`);
+    }
+    for (const pay_url of [undefined, null, "https://www.rightnowai.co/dashboard/optimizations/run_wrong1"]) {
+      const refused = toError(402, { error: { code: "kit_not_bought", data: { pay_url } } }, `/optimizations/${RUN}/kit`);
+      const e = await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw refused; } }).steps).catch((x) => x) as CliError;
+      expect(e.human).toBeUndefined();
+      expect(e.hint).not.toMatch(/https?:|Buy the kit|rightnow deploy/i);
+      expect(e.next).toEqual([wait]);
+    }
+    for (const data of [{}, { kit_lock: "invalid" }]) {
+      const refused = toError(402, { error: { code: "payment_not_cleared", data } }, `/optimizations/${RUN}/kit`);
+      const e = await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw refused; } }).steps).catch((x) => x) as CliError;
+      expect(e.human?.say).toContain("Check kit access");
+      expect(e.next).toEqual([wait]);
+      expect(errorBody("deploy", e)).toEqual(errorBody("deploy", refused));
+    }
+    // The reader may be an admin or an owner who does not pay.
+    for (const code of ["kit_not_bought", "payment_not_cleared"]) {
+      const admins = toError(402, { error: { code, data: { owner_only: "true" } } }, `/optimizations/${RUN}/kit`);
+      const a = (await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw admins; } }).steps).catch((x) => x)) as CliError;
+      expect([a.code, a.message, a.human, a.data]).toEqual([code, admins.message, undefined, { owner_only: true }] as never);
+      expect(a.hint).toBe(admins.hint);
+      expect(a.next).toBeUndefined();
+      expect(errorBody("deploy", a)).toEqual(errorBody("deploy", admins));
+      const read: string[] = [];
+      emitError({ out: () => {}, err: (x) => void read.push(x), json: false }, "deploy", a);
+      expect(read.join("\n").replace(/\s+/g, " ")).toContain("Ask whoever pays for this workspace to check kit access.");
+      expect(read.join("\n")).not.toMatch(/Your step|Buy the kit|Check the payment|https?:/);
     }
     // A kit shut until the owner sorts out its payment: waiting alone will not open it, and the hint says only that.
     const shut = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "disputed" } } }, `/optimizations/${RUN}/kit`);
     const e = (await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw shut; } }).steps).catch((x) => x)) as CliError;
     expect(e.hint).toBe(shut.hint);
     expect(e.data).toEqual({ kit_lock: "disputed" });
+    expect(e.next).toEqual([wait]);
+    expect(errorBody("deploy", e)).toEqual(errorBody("deploy", shut));
     // That one is the owner's step, so its pay block stays.
     expect(e.human).toMatchObject({ action: "pay", run: RUN });
   });
@@ -523,11 +573,13 @@ describe("rightnow deploy", () => {
   test("--gpu goes with the line in next, and a folder that holds a kit is still pulled for it (the pull checks the GPU type)", async () => {
     const pulls: (string | undefined)[] = [];
     const home = kitHome("gpu-home");
-    const s = steps({ verify: "running", pull: async (_id, _dir, _io, gpu) => { pulls.push(gpu); return ok({ home: null, kit_dir: kitFolder("gpu-kit"), already: true }); } });
+    const s = steps({ gpuName: "NVIDIA H200", verify: "running", pull: async (_id, _dir, _io, gpu) => { pulls.push(gpu); return ok({ home: null, kit_dir: kitFolder("gpu-kit"), already: true }); } });
     const r = await deploy({ id: RUN, dir: home, gpu: "h200", io }, s.steps);
     expect(pulls).toEqual(["h200"]);
-    expect(r.next?.[0]?.argv).toEqual(["rightnow", "deploy", RUN, "--dir", home, "--gpu", "h200", "--json"]);
-    expect(r.next?.[0]?.arguments).toEqual({ id: RUN, dir: home, gpu: "h200" });
+    const ref = String(r.next![0]!.arguments["resume-kit"]);
+    expect(ref).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.next?.[0]?.argv).toEqual(["rightnow", "deploy", RUN, "--dir", kitFolder("gpu-kit"), "--model", "/models/m", "--resume-kit", ref, "--gpu", "h200", "--no-send", "--json"]);
+    expect(r.next?.[0]?.arguments).toEqual({ id: RUN, dir: kitFolder("gpu-kit"), model: "/models/m", "resume-kit": ref, gpu: "h200", "no-send": true });
     // A pull that found the kit already there is no step of its own.
     expect((r.data as { steps: unknown }).steps).toEqual([{ step: "pull", result: "skipped" }, { step: "check", result: "done" }, { step: "verify", result: "started" }]);
     // Without --gpu, a folder that holds this run's kit is not pulled again.
@@ -575,7 +627,7 @@ describe("rightnow deploy", () => {
     ] as const) {
       const home = kitHome(name, name === "beside-other" ? "run_other99" : RUN);
       const r = await deploy({ id: RUN, dir: home, gpu: "b200", io }, steps({ verify: "verified", pull: async () => ok({ ...pulled, already: true }) }).steps);
-      expect((r.data as { lines: { line: string }[] }).lines[0]!.line, name).toBe(`rightnow deploy ${RUN} --dir ${shellQuote(ours)} --model /models/m --gpu b200 --start --yes`);
+      expect((r.data as { lines: { line: string }[] }).lines[0]!.line, name).toBe(`rightnow deploy ${RUN} --dir ${pathWord(ours)} --model /models/m --gpu b200 --start --yes`);
     }
   });
 
@@ -587,7 +639,8 @@ describe("rightnow deploy", () => {
       const e = (await deploy({ id: RUN, dir, io, ...o }, s.steps).catch((x) => x)) as CliError;
       expect([e.code, e.exit]).toEqual(["kit_other_run", "refused"]);
       expect(e.message).toBe("That folder holds the kit of another run.");
-      expect(e.hint).toBe(`Nothing was started. Give another folder with --dir, or leave it out: rightnow deploy ${RUN} --json`);
+      expect(e.hint).toContain("Keep --dir");
+      expect(e.hint).not.toContain("rightnow deploy");
       expect(e.data).toEqual({ run: RUN, kit_dir: dir, kit_run: "run_other99" });
       // A kit folder itself is never pulled into, and nothing runs after the check.
       expect(s.calls).toEqual(["check"]);
@@ -599,7 +652,7 @@ describe("rightnow deploy", () => {
     const dir = kitFolder("unread");
     const unread = (words: string[]) => new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine",
       unreadHint({ argv: ["rightnow", ...words, "/k", "--model", "/models/m", "--json"], tool: "x", arguments: {} }), { data: { needs: 1 } });
-    const same = `rightnow deploy ${RUN} --dir ${shellQuote(dir)} --allow-unread-gpus --json`;
+    const same = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --allow-unread-gpus --json`;
     for (const [warm, words] of [[true, ["kit", "warm"]], [false, ["kit", "verify"]]] as const) {
       const s = steps({
         verify: "none",
@@ -654,7 +707,7 @@ describe("rightnow deploy", () => {
     for (const said of [e.message, ERRORS.not_open_yet.meaning, ERRORS.not_open_yet.say, cmd.summary, on]) expect(said.toLowerCase(), said).toContain("coming soon");
     // The person's own deploy --help says the same, and its --start promises no place beside a server the kit may need.
     const help = commandHelp(cmd);
-    expect(help).toContain("RightNow GPUs, coming soon");
+    expect(help.replace(/\s+/g, " ")).toContain("RightNow GPUs, coming soon");
     expect(help).not.toContain("beside your running server");
     const all = [...texts, e.message, e.hint ?? "", ERRORS.not_open_yet.meaning, ERRORS.not_open_yet.next, ERRORS.not_open_yet.say, cmd.summary, on, help].join("\n");
     expect(all).not.toMatch(/not open yet|\btoday\b/i);
@@ -675,16 +728,94 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
     expect(r.text).not.toContain("Start beside");
   });
 
-  test("a verify whose numbers were not sent: ready, its three verdict fields apart, and next sends the kept numbers without measuring again, for the model folder checked", async () => {
+  test("a confirmed background send with a missing local receipt is never offered again", async () => {
+    for (const verdict of ["verified", "below_our_measure"]) {
+      const s = kept({ program: { verdict: "verified" }, posted: true, receipt_saved: false, verdict });
+      const r = await deploy({ id: RUN, dir: kitFolder("receipt-" + verdict), io }, s.steps);
+      expect(r.data).toMatchObject({ state: verdict === "verified" ? "ready" : "not_verified",
+        verdict: "verified", server_verdict: verdict, posted: true, receipt_saved: false });
+      expect(r.text).toContain("RightNow received the report");
+      expect(r.text).not.toContain("--post");
+      expect(r.next).toBeUndefined();
+      if (verdict !== "verified") expect(s.calls).not.toContain("line:serve");
+    }
+  });
+
+  test("a background report without a reply offers a run read instead of another send", async () => {
+    const dir = kitFolder("unconfirmed-post");
+    for (const noSend of [true, false]) for (const verdict of ["verified", "failed"]) {
+      const s = kept({ run_id: RUN, kit_dir: dir, verified_folder: "/models/m", sha256: "a".repeat(64),
+        program: { verdict }, posted: false, post_unconfirmed: true, retry_after_s: 12 });
+      const r = await deploy({ id: RUN, dir, io, noSend }, s.steps);
+      expect(r.data).toMatchObject({ state: verdict === "verified" ? "ready" : "not_verified",
+        posted: false, post_unconfirmed: true, retry_after_s: 12 });
+      expect(r.text).toContain("may already have received");
+      expect(r.text).toContain("12 s");
+      expect(r.text).not.toMatch(/--post|Nothing was sent|numbers were not sent/);
+      if (noSend) expect(r.next).toBeUndefined();
+      else expect(r.next).toMatchObject([{ tool: "rightnow_run", arguments: { id: RUN } }]);
+    }
+  });
+
+  test("a verify whose numbers were not sent: ready, and the next step names the reviewed report", async () => {
     const dir = kitFolder("u4-unsent");
-    const r = await deploy({ id: RUN, dir, io }, kept({ program: { verdict: "verified" }, posted: false, verdict: null }).steps);
+    const sha256 = "a".repeat(64);
+    const r = await deploy({ id: RUN, dir, io }, kept({ run_id: RUN, kit_dir: dir, verified_folder: "/models/m", sha256, program: { verdict: "verified" }, posted: false, verdict: null }).steps);
     expect(r.data).toMatchObject({ state: "ready", verdict: "verified", server_verdict: null, posted: false, why: null });
-    expect(r.next).toEqual([{ argv: ["rightnow", "kit", "verify", dir, "--model", "/models/m", "--last", "--post", "--json"], tool: "rightnow_kit_verify", arguments: { dir, model: "/models/m", last: true, post: true } }]);
-    expect(r.text).toContain(`Its numbers were not sent to the run. Send them: rightnow kit verify ${shellQuote(dir)} --model /models/m --last --post`);
-    // Sent: nothing more to run.
+    expect(r.next).toEqual([{ argv: ["rightnow", "kit", "verify", dir, "--model", "/models/m", "--last", "--post", "--report-sha256", sha256, "--json"], tool: "rightnow_kit_verify", arguments: { dir, model: "/models/m", last: true, post: true, "report-sha256": sha256 } }]);
+    expect(r.text).toContain(`Its numbers were not sent to the run. Send them: rightnow kit verify ${pathWord(dir)} --model /models/m --last --post --report-sha256 ${sha256}`);
     const sent = await deploy({ id: RUN, dir, io }, kept({ program: { verdict: "verified" }, posted: true, verdict: "verified" }).steps);
     expect(sent.next).toBeUndefined();
     expect(sent.data).toMatchObject({ state: "ready", server_verdict: "verified", posted: true });
+  });
+
+  test("deploy report selection follows the checked child, even if the home switches before output", async () => {
+    const home = join(root, "report home");
+    const child = join(home, "kit-checked1");
+    const model = join(root, "measured model");
+    const sha256 = "12".repeat(32);
+    for (const name of ["kit-checked1", "kit-second02"]) mkdirSync(join(home, name), { recursive: true });
+    writeHome(home, { run_id: RUN, current: "kit-checked1", previous: null });
+    const s = steps({
+      check: async () => ok({ run_id: RUN, kit_dir: child, model_folder: model, fits: { gpu: "true", engine: "true" } }),
+      verifyLast: async () => {
+        writeHome(home, { run_id: RUN, current: "kit-second02", previous: "kit-checked1" });
+        return ok({ run_id: RUN, kit_dir: child, model_folder: null, verified_folder: model, sha256, program: { verdict: "verified" }, posted: false });
+      },
+    });
+    const r = await deploy({ id: RUN, dir: home, model: "model-alias", io }, s.steps);
+    expect(r.data).toMatchObject({ state: "ready", posted: false });
+    expect(r.next?.[0]?.arguments).toEqual({ dir: child, model, last: true, post: true, "report-sha256": sha256 });
+    expect(r.text).toContain(`rightnow kit verify ${pathWord(child)} --model ${pathWord(model)} --last --post --report-sha256 ${sha256}`);
+    expect(s.calls).toEqual(["line:rollback", "line:serve"]);
+  });
+
+  test("deploy report selection offers review only when the saved identity is missing or inconsistent", async () => {
+    const dir = kitFolder("review-only");
+    const model = "/models/m";
+    const report = { run_id: RUN, kit_dir: dir, verified_folder: model, sha256: "a".repeat(64), program: { verdict: "verified" }, posted: false };
+    for (const bad of [
+      { sha256: undefined }, { sha256: "a".repeat(63) }, { sha256: "Z".repeat(64) }, { sha256: 1 },
+      { kit_dir: undefined }, { kit_dir: join(root, "other") }, { run_id: "run_other" }, { posted: undefined },
+      { verified_folder: null }, { verified_folder: "/elsewhere" }, { model_folder: "/elsewhere" },
+      { serve_withheld: "weights_changed" }, { serve_withheld: "folder_unknown" },
+    ]) {
+      const r = await deploy({ id: RUN, dir, io }, kept({ ...report, ...bad }).steps);
+      // A missing upload digest withholds Send. A changed kit or model also withholds Start.
+      const changed = bad.kit_dir || bad.run_id || "verified_folder" in bad || bad.model_folder || bad.serve_withheld;
+      expect(r.data).toMatchObject({ state: changed ? "not_verified" : "ready", posted: false });
+      if (changed) {
+        expect(r.exit).toBe("refused");
+        expect(r.text).not.toContain("--start");
+      }
+      expect(r.next).toEqual([{ argv: ["rightnow", "kit", "verify", dir, "--model", model, "--last", "--json"], tool: "rightnow_kit_verify", arguments: { dir, model, last: true } }]);
+      expect(r.text).toContain(`rightnow kit verify ${pathWord(dir)} --model /models/m --last --json`);
+      expect(r.text).not.toContain("--post");
+    }
+    const local = await deploy({ id: RUN, dir, io, noSend: true }, kept({ ...report, sha256: undefined }).steps);
+    expect(local.next).toBeUndefined();
+    expect(local.text).toContain("--last --json");
+    expect(local.text).not.toContain("--post");
   });
 
   test("a load the kit was priced on that the verify did not measure fails the check: not_verified, why priced_load_missing", async () => {
@@ -726,6 +857,7 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
   test("a kept verify of other weights reads as none (verify_not_run from --last --model): a new verify starts for this folder", async () => {
     const asked: string[] = [];
     const s = steps({
+      verify: "none",
       verifyLast: async (_dir, model) => { asked.push(model); throw notRun(); },
       verifyStart: async (_dir, model) => { asked.push(`start ${model}`); return ok({ state: "running" }); },
     });
@@ -735,7 +867,7 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
   });
 
   test("verifying carries where the verify is, how long it has run, its limit and when to read again", async () => {
-    const running = steps({ verifyLast: async () => ok({ state: "running", phase: "measuring", seconds: 754, limit_s: 7200 }) });
+    const running = steps({ verify: "running", verifyLast: async () => ok({ state: "running", phase: "measuring", seconds: 754, limit_s: 7200 }) });
     const r = await deploy({ id: RUN, dir: kitFolder("u9-running"), io }, running.steps);
     expect(r.data).toMatchObject({ state: "verifying", phase: "measuring", seconds: 754, limit_s: 7200, poll_after_s: 60 });
     expect(textLines(r)[1]).toBe(`${m.going} Verify    still runs in the background, measuring, 12 min in, up to 120 min`);

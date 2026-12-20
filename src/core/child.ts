@@ -12,6 +12,14 @@ export interface ChildOut {
 }
 
 /**
+ * The environment for a program that is not this CLI: this one's own, without the token a person or a deploy system gave it.
+ * A browser keeps the environment it was started with for as long as it runs, and hands it to everything it starts.
+ * (The kit's programs and the machine's readers get a closed list of names instead: kit/local.ts STEP_ENV, doctor.ts.)
+ */
+export const childEnv = (env: Record<string, string | undefined> = process.env): Record<string, string | undefined> =>
+  Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "RIGHTNOW_TOKEN"));
+
+/**
  * Run one program and read what it prints, for at most `timeoutMs`, without holding this process: the MCP server answers
  * a ping, a cancel or another call meanwhile, and a recording keeps forwarding the person's traffic. At the time limit
  * the program is stopped and its output is no longer read, so a program it left running that still holds that output
@@ -20,7 +28,7 @@ export interface ChildOut {
 export async function runChild(argv: readonly string[], o: { timeoutMs: number; env?: Record<string, string | undefined> }): Promise<ChildOut> {
   let p: Bun.Subprocess<"ignore", "pipe", "ignore">;
   try {
-    p = Bun.spawn([...argv], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true, ...(o.env ? { env: o.env } : {}) });
+    p = Bun.spawn([...argv], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true, env: o.env ?? childEnv() });
   } catch {
     return { code: null, out: "", timedOut: false };
   }

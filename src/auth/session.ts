@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
 import { apiBase, call, type Answer, type Call } from "../api/client.ts";
-import { SIGN_IN_HINT } from "../core/codes.ts";
-import { CliError, writeLast } from "../core/errors.ts";
-import { signIn } from "../core/human.ts";
-import { nextLine, nextStep, type Human, type Next } from "../core/output.ts";
+import { END_SESSION_URL, ERRORS, SIGN_IN_HINT } from "../core/codes.ts";
+import { CliError, isWorkspaceMismatch, writeLast } from "../core/errors.ts";
+import { checkReadWorkspace } from "../core/read-workspace.ts";
+import { signIn, signInStep } from "../core/human.ts";
+import { humanLoginLine, nextLine, type Next } from "../core/output.ts";
 import { marks } from "../core/style.ts";
 import { configDir, keychainUnread, osVault, SAVE_HELD_MS, store, type Credentials, type Vault } from "./store.ts";
 
@@ -32,6 +33,21 @@ export interface Session {
 const vaultOf = (s: Session): Vault | null => (s.vault === undefined ? osVault(s.env) : s.vault);
 
 const TOKEN = /^[\x21-\x7e]{16,4096}$/;
+
+/**
+ * A kit key (2.6.19): made by an owner in the console for a machine that deploys, set as RIGHTNOW_TOKEN from its secret
+ * store. It downloads the kits it was made for and says whose it is, and opens nothing else.
+ */
+const KIT_KEY = /^rnkit_[A-Za-z0-9_-]{43}$/;
+export const isKitKey = (s: Pick<Session, "fixed" | "creds">): boolean => s.fixed && KIT_KEY.test(s.creds.access_token);
+/** The same, read before any session is made: a long step that would end in a send a kit key may not make. */
+export const kitKeySet = (env: Env): boolean => KIT_KEY.test(env.RIGHTNOW_TOKEN ?? "");
+const KIT_KEY_OPENS = /^\/(?:me|optimizations\/[^/]+\/kit)$/;
+const ASK_AN_OWNER = "Ask an owner of the workspace for a new one, and set it in your deploy system's secret store.";
+
+/** What the CLI says itself, with nothing sent: RightNow would only refuse it, and count the refusal. */
+export const kitKeyOnly = (): CliError =>
+  new CliError("kit_key_only", "RIGHTNOW_TOKEN holds a key for a server, and that key only downloads kits.", "refused", "Nothing was sent. Keep the key for a server in place. Ask a workspace owner about this action.");
 
 /** The hint after a sign-in that failed on the server's side: start again, and update rightnow if it repeats. */
 export const SIGN_IN_AGAIN = writeLast(`${SIGN_IN_HINT} If it repeats, update rightnow with its installer.`);
@@ -70,6 +86,8 @@ export async function current(env: Env = process.env, vault: Vault | null = osVa
   const base = apiBase(env);
   const t = env.RIGHTNOW_TOKEN;
   if (t !== undefined && t !== "") {
+    // A key cut short by a copy is said here: RightNow would only answer that it knows no such key.
+    if (t.startsWith("rnkit_") && !KIT_KEY.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN starts like a key for a server and is not a whole one.", "usage", "Set the whole key, or unset RIGHTNOW_TOKEN. Nothing was sent.");
     if (!TOKEN.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN is not a token.", "usage", "Unset RIGHTNOW_TOKEN, or set a current one. Nothing was sent.");
     return { base, env, fixed: true, creds: { api: base, access_token: t, refresh_token: "", expires_utc: "9999-12-31T00:00:00Z", workspace: { id: "", name: "" } } };
   }
@@ -290,11 +308,9 @@ async function movedMeanwhile(old: Credentials, env: Env, vault: Vault | null): 
 }
 
 /**
- * Sign out here (logout): the sign-in is ended on RightNow when it answers, and deleted here whatever it answers. True:
- * RightNow ended it. False: it did not (not reached, or the sign-in is another address's), so the console's Signed-in
- * terminals page ends it. "unreadable": a sign-in file was here but did not read (zero-filled, cut short), so nothing
- * could be sent to end it: it is deleted, and the console's page ends the session (true instead when the keychain tokens
- * it left, store.orphan, were ended on RightNow). Null: nothing was signed in here. A
+ * Sign out here (logout). True means the saved pair's requests were acknowledged. The server deliberately does
+ * not say whether either token matched. False means we could not complete the requests. "unreadable" means a
+ * damaged record could not be used, even via store.orphan. Null means there was no sign-in. A
  * sign-in whose tokens a keychain holds that this session cannot read is never read as none: nothing is deleted, and
  * keychain_unread is thrown, so its tokens never stay behind with no record that names them.
  *
@@ -321,44 +337,66 @@ export async function signOut(env: Env, vault: Vault | null = osVault(env)): Pro
     if ("miss" in read) {
       if (read.miss === "keychain_unread") throw keychainUnread();
       // A record that no longer reads may still have left its tokens in the keychain, named for this folder there
-      // (store.orphan): that sign-in is ended on RightNow too, so a damaged record never leaves a live session behind.
+      // (store.orphan). Ask RightNow to end that sign-in too.
       const orphan = read.miss === "unreadable" ? await store.orphan(env, vault).catch(() => null) : null;
-      const ended = orphan !== null && (await endOnServer(env, orphan));
-      await clearAfter(env, vault, ended);
-      return ended ? true : read.miss === "unreadable" ? "unreadable" : null;
+      const requested = orphan !== null && (await endOnServer(env, orphan));
+      await clearAfter(env, vault, requested);
+      return requested ? true : read.miss === "unreadable" ? "unreadable" : null;
     }
-    const revoked = await endOnServer(env, read.creds);
-    await clearAfter(env, vault, revoked);
-    return revoked;
+    const requested = await endOnServer(env, read.creds);
+    await clearAfter(env, vault, requested);
+    return requested;
   } finally {
     release();
   }
 }
 
-/** End a sign-in on RightNow (POST /token/revoke) when it is this address's: true once RightNow answered. */
-async function endOnServer(env: Env, creds: Credentials): Promise<boolean> {
+/** The saved login only. Even a valid saved login may belong to another API address. */
+export async function endOnServer(env: Env, creds: Credentials): Promise<boolean> {
   try {
     const base = apiBase(env);
     if (creds.api !== base) return false;
-    await call(base, { method: "POST", path: "/token/revoke", body: { token: creds.refresh_token }, timeoutMs: 10_000 });
-    return true;
+    return await requestPairEnd(base, creds, 10_000, env.RIGHTNOW_TOKEN);
   } catch {
     return false;
   }
 }
 
 /**
- * The sign-out's clear here, after its session was ended on RightNow or not (`revoked`). A clear this machine refused (a
- * record another program holds, a folder in its place) is said as it is, with error.data.revoked, so a session already
- * ended is never reported as one that may still work.
+ * A saved refresh token may already have rotated. Try the saved access token first, then the refresh token
+ * under the same deadline, once each. An empty 200 is the same for known and unknown tokens.
  */
-async function clearAfter(env: Env, vault: Vault | null, revoked: boolean): Promise<void> {
+async function requestPairEnd(base: string, pair: Pick<Credentials, "access_token" | "refresh_token">, bound: number, fixed?: string): Promise<boolean> {
+  const until = performance.now() + bound;
+  let complete = true;
+  for (const token of new Set([pair.access_token, pair.refresh_token])) {
+    const timeoutMs = Math.floor(until - performance.now());
+    if (timeoutMs <= 0) return false;
+    if (token === fixed || !TOKEN.test(token)) {
+      complete = false;
+      continue;
+    }
+    const reply = await call(base, { method: "POST", path: "/token/revoke", body: { token }, timeoutMs, retry: false }).catch(() => null);
+    if (reply?.status !== 200 || !reply.body || typeof reply.body !== "object" || Array.isArray(reply.body) || Object.keys(reply.body).length) complete = false;
+  }
+  return complete;
+}
+
+/** Keep the legacy key. Even a successful submission proves no server-side match. */
+export function revokeResult(requested: boolean) {
+  return requested
+    ? { revoked: null, revocation_requested: true, end_session_url: END_SESSION_URL }
+    : { revoked: false, end_session_url: END_SESSION_URL };
+}
+
+/** A local write error stays visible even when the server answered both requests. */
+async function clearAfter(env: Env, vault: Vault | null, requested: boolean): Promise<void> {
   try {
     await store.clear(env, vault, true);
   } catch (e) {
     if (!(e instanceof CliError)) throw e;
-    const said = revoked ? "The session ended on the server. " : "";
-    throw new CliError(e.code, e.message, e.exit, `${said}${e.hint ?? ""}`.trim(), { data: { ...e.data, revoked } });
+    const hint = `${e.hint ?? ""} Check Settings, Security, Signed-in terminals (${END_SESSION_URL}).`.trim();
+    throw new CliError(e.code, e.message, e.exit, hint, { data: { ...e.data, ...revokeResult(requested) } });
   }
 }
 
@@ -372,15 +410,16 @@ function errorCode(body: unknown): string {
 export const REVOKE_BOUND_MS = 3_000;
 
 /**
- * A new sign-in saved here replaced `old` (`login --new`, `login --request`, another workspace): its refresh token is
- * held nowhere on this machine any more, so it is revoked on RightNow too, as logout revokes one. Only a sign-in for
+ * A new sign-in saved here replaced `old` (`login --new`, `login --request`, another workspace). Ask RightNow
+ * to end the old pair as logout does. Only a sign-in for
  * this same address, and never the new one. Any failure is ignored: the console's Signed-in terminals page ends it.
  * It is best effort, so it is bounded short (REVOKE_BOUND_MS): a sign-in already saved never waits long on it, and a
  * wait over MCP still answers signed_in inside its margin.
  */
 export async function revokeReplaced(base: string, old: Credentials | null, now: Credentials): Promise<void> {
-  if (old === null || old.api !== base || typeof old.refresh_token !== "string" || old.refresh_token === "" || old.refresh_token === now.refresh_token) return;
-  await revoke(base, old.refresh_token);
+  if (old === null || old.api !== base || now.api !== base || !old.refresh_token) return;
+  if ([old.access_token, old.refresh_token].some((t) => t === now.access_token || t === now.refresh_token)) return;
+  await requestPairEnd(base, old, REVOKE_BOUND_MS);
 }
 
 /** Revoke one refresh token on RightNow, best effort and bounded short (REVOKE_BOUND_MS). Any failure is ignored. */
@@ -398,29 +437,14 @@ export type Refusal = "other_workspace" | "workspace_unverified";
 /** A check of a pair the server just issued, run before it is saved: null lets it in. */
 export type Admit = (creds: Credentials) => Promise<Refusal | null>;
 
-/**
- * The sign-in hint for a sign-in of this scope and workspace: SIGN_IN_HINT's own lines, with --request and --workspace
- * kept, so the next sign-in asks for the same permission once and lands in the same workspace (rules 5 and 6).
- */
-export function signInHint(request: boolean, workspace?: string | null): string {
-  if (!request && !workspace) return SIGN_IN_HINT;
-  return SIGN_IN_HINT.replaceAll("rightnow login --json", `rightnow login${request ? " --request" : ""}${workspace ? ` --workspace ${workspace}` : ""} --json`);
-}
-
-/**
- * A pair this call refused before it was saved (Admit): what happened, and the sign-in to run again with the same
- * scope and workspace. The sign-in saved here stays as it was. `retry` is that sign-in's own line.
- */
-export function refusedPair(why: Refusal, retry: Next): CliError {
-  const line = nextLine(retry, true);
-  const person = nextLine(retry);
-  if (why === "other_workspace") {
-    return Object.assign(new CliError("other_workspace", "That sign-in is in another workspace than --workspace names, so it was ended and not saved. The sign-in here stays as it was.", "auth",
-      `Nothing was sent. Stop and tell the person: the owner authorized it in another workspace. With their yes, run ${line} and have the owner of the right workspace authorize it.`,
-      { next: [retry] }), { person: `That sign-in was in another workspace, so it was not kept. Run ${person} and authorize it in the right one.` });
-  }
-  return Object.assign(new CliError("workspace_unverified", "RightNow did not say which workspace that sign-in is in, so it was ended and not saved. The sign-in here stays as it was.", "auth",
-    `Nothing was sent. Run ${line} again later.`, { next: [retry] }), { person: `The workspace could not be checked, so that sign-in was not kept. Run ${person} again later.` });
+/** A refused workspace ends this attempt. A new authorization is a separate decision. */
+export function refusedPair(why: Refusal): CliError {
+  const reason = why === "other_workspace"
+    ? "That sign-in was for another workspace."
+    : "RightNow could not confirm the workspace for that sign-in.";
+  return Object.assign(new CliError(why, reason + " The new sign-in was not saved.", "auth",
+    ERRORS[why].next + " Ask before starting a new sign-in."),
+    { person: "Check the original workspace before you continue." });
 }
 
 /**
@@ -428,15 +452,17 @@ export function refusedPair(why: Refusal, retry: Next): CliError {
  * all name the same sign-in again (`retry`), with its scope and workspace kept, so the owner is asked for the same
  * permission once more and nothing else (rules 5 and 6).
  */
-export function endedSignIn(code: "access_denied" | "code_expired", message: string, request: boolean, workspace: string | null | undefined, retry: Next, human?: Human): CliError {
-  const hint = signInHint(request, workspace);
-  const line = nextLine(retry);
+export function endedSignIn(code: "access_denied" | "code_expired", message: string, retry: Next): CliError {
+  // Keep the local executable in argv and the wait command, out of the general error text.
+  const example = nextLine({ ...retry, argv: ["rightnow", ...retry.argv.slice(1)] }, true);
+  const hint = SIGN_IN_HINT.replaceAll("rightnow login --json", () => example);
+  const line = humanLoginLine(retry);
   if (code === "access_denied") {
     return Object.assign(new CliError("access_denied", message, "auth", `Ask the person before you start again. ${hint}`, { next: [retry] }),
-      { person: `The sign-in was turned down. Run ${line} to start again.` });
+      { person: `If you want to try again, run\n${line}` });
   }
-  return Object.assign(new CliError("code_expired", message, "auth", hint, { next: [retry], ...(human ? { human } : {}) }),
-    { person: `Run ${line} for a new sign-in, and authorize it before it expires.` });
+  return Object.assign(new CliError("code_expired", message, "auth", hint, { next: [retry], human: signInStep(retry) }),
+    { person: `To start a new sign-in, run\n${line}` });
 }
 
 /**
@@ -757,8 +783,8 @@ const otherWorkspaceRefresh = (): CliError =>
 function changedHere(was: { id: string; name: string }, now: Credentials | null, base: string): CliError {
   if (now !== null && now.api === base && now.workspace.id !== was.id) {
     return new CliError("other_workspace", "This machine was signed in to another workspace while this command ran.", "auth",
-      "Nothing was sent. Stop and tell the person: what this command followed is in the workspace this command began in (error.data.workspace), which this machine left. Only with their yes, run `rightnow login --new --request --json` and have the owner of that workspace press Authorize, then run the same command again.",
-      { next: [nextStep(["login"], null, { new: true, request: true })], data: { workspace: { id: was.id, name: was.name }, signed_in_to: { id: now.workspace.id, name: now.workspace.name } } });
+      ERRORS.other_workspace.next,
+      { data: { workspace: { id: was.id, name: was.name }, signed_in_to: { id: now.workspace.id, name: now.workspace.name } } });
   }
   return new CliError("signed_out", "The sign-in on this machine changed while this command ran.", "auth", SIGN_IN_HINT, { human: signIn() });
 }
@@ -786,6 +812,7 @@ function changedHere(was: { id: string; name: string }, now: Credentials | null,
  */
 async function rotate(base: string, env: Env, vault: Vault | null, used: string, workspace: { id: string; name: string }, refused: () => void, gone: () => boolean, turn: Turn): Promise<Credentials> {
   const workspaceId = workspace.id;
+  let unauthorized = false;
   // A pair saved here since this session read its own: same address, same workspace, not the one that held `used`.
   const theirs = (c: Credentials | null): Credentials | null =>
     c !== null && c.api === base && c.workspace.id === workspaceId && c.refresh_token !== used ? c : null;
@@ -805,6 +832,7 @@ async function rotate(base: string, env: Env, vault: Vault | null, used: string,
     store.prepareSave(env);
     turn.sentAt = Date.now();
     const r = await issue<unknown>(base, { method: "POST", path: "/token/refresh", body: { refresh_token: used, client_id: CLIENT_ID }, retry: false, pass: [400, 401] });
+    unauthorized = r.status === 401;
     if (r.status === 200) {
       const creds = toCredentials(base, r.body);
       // A refresh renews this sign-in's own workspace, never another one: an answer that names another is ended and
@@ -861,14 +889,22 @@ async function rotate(base: string, env: Env, vault: Vault | null, used: string,
   // older CLI wrote beside a moved sign-in is proved at once (savedNow).
   const until = Date.now() + ADOPT_WAIT_MS;
   for (let look = 0; ; look++) {
-    const again = theirs(await savedNow(env, vault, look === 0, { refresh: used, current: false }));
+    const saved = await savedNow(env, vault, look === 0, { refresh: used, current: false });
+    const again = theirs(saved);
     if (again !== null) return again;
     if (gone()) throw stopped();
+    if (saved !== null && saved.api === base && saved.workspace.id !== workspaceId) throw changedHere(workspace, saved, base);
     if (Date.now() >= until) break;
     await Bun.sleep(ADOPT_STEP_MS);
   }
   // Nothing is deleted: a refusal may be another process's refresh still on its way, and a sign-in that did end is
   // replaced by the next sign-in here.
+  if (unauthorized) {
+    const review = "If you did not sign out, end this session in Settings, Security, Signed-in terminals.";
+    const human = signIn();
+    throw new CliError("signed_out", "Signed out. If unexpected, check Settings, Security, Signed-in terminals.", "auth",
+      `${review} ${END_SESSION_URL} ${SIGN_IN_HINT}`, { human: { ...human, say: `${review} ${human.say}` }, data: { end_session_url: END_SESSION_URL } });
+  }
   throw new CliError("signed_out", "The sign-in has ended.", "auth", SIGN_IN_HINT, { human: signIn() });
 }
 
@@ -881,8 +917,8 @@ async function rotate(base: string, env: Env, vault: Vault | null, used: string,
  */
 async function endOwnBeforeAdopted(base: string, env: Env, vault: Vault | null, used: string, creds: Credentials): Promise<void> {
   const own = await store.ownEntryPair(env, vault).catch(() => null);
-  if (own === null || own.refresh_token === used || own.refresh_token === creds.refresh_token) return;
-  if (await ownCurrent(base, own.access_token).catch(() => false)) await revoke(base, own.refresh_token);
+  if (own === null || [own.access_token, own.refresh_token].some(t => t === used || t === creds.refresh_token || t === creds.access_token)) return;
+  if (await ownCurrent(base, own.access_token).catch(() => false)) await requestPairEnd(base, own, REVOKE_BOUND_MS);
 }
 
 /**
@@ -918,30 +954,93 @@ async function adoptSaved(s: Session, signal?: AbortSignal): Promise<boolean> {
   }
 }
 
+/** A call about one run. */
+const A_RUN = /^\/optimizations\/[^/]+(?:\/|$)/;
+
 /**
  * One API call as the signed-in workspace. `go`, when given, runs right before each send, the one after a renewed or
  * taken-up pair included, and throws to send nothing more: a call stopped from outside while the sign-in is renewed
  * (seconds) or while another process's pair is waited on (up to ADOPT_WAIT_MS) never sends its request again.
  */
 export async function authed<T>(s: Session, c: Omit<Call, "token">, go?: () => void): Promise<Answer<T>> {
+  const key = isKitKey(s);
+  if (key && !(c.method === "GET" && KIT_KEY_OPENS.test(c.path))) throw kitKeyOnly();
   await freshen(s, c.signal);
-  go?.();
+  const send = async (): Promise<Answer<T>> => {
+    go?.();
+    // Check the very sign-in used for this read, including on the second attempt.
+    // The lookup carries no run ID or cursor. Do not re-enter authed from /me.
+    if (c.method === "GET" && (c.path === "/optimizations" || A_RUN.test(c.path))) {
+      for (;;) {
+        const identity = s.creds;
+        const checked = checkReadWorkspace(identity, async () => {
+          try {
+            const me = await call<{ workspace?: { id?: unknown; slug?: unknown } }>(s.base, {
+              method: "GET", path: "/me", token: identity.access_token,
+              signal: c.signal, timeoutMs: c.timeoutMs, beforeSend: go,
+            });
+            return me.body?.workspace;
+          } catch (e) {
+            if (e instanceof CliError && e.code === "not_found") return undefined;
+            throw e;
+          }
+        });
+        if (!checked) break;
+        await checked;
+        go?.();
+        if (c.signal?.aborted) throw new CliError("call_cancelled", "The read was cancelled.", "stopped");
+        if (identity === s.creds) break;
+      }
+    }
+    // The session guard also runs before request preparation and identity reads.
+    // A caller's final send hook belongs only to the actual request, after that guard.
+    const commit = c.beforeSend;
+    const beforeSend = go && commit ? () => { go(); commit(); } : go ?? commit;
+    return await call<T>(s.base, { ...c, token: s.creds.access_token, beforeSend });
+  };
   try {
-    return await call<T>(s.base, { ...c, token: s.creds.access_token, beforeSend: go });
+    return await send();
   } catch (e) {
-    if (!(e instanceof CliError) || e.exit !== "auth") throw e;
-    // A token that may not order is not a refused token: it is one made without that scope. The order it already
-    // stored, when RightNow names it (data.order_id, checked by toError), stays with the refusal.
+    if (isWorkspaceMismatch(e)) throw e;
+    if (key && e instanceof CliError && e.exit === "auth") {
+      throw new CliError("signed_out", "The key for a server in RIGHTNOW_TOKEN was refused: it was ended, it ran out, or RightNow knows no such key.", "auth", `Nothing was downloaded. ${ASK_AN_OWNER}`);
+    }
+    if (key && e instanceof CliError && e.code === "not_found") {
+      throw new CliError("not_found", "This key for a server opens no such kit.", "not_found", "Nothing was downloaded. A key made for one run opens that run's kit alone: `rightnow whoami --json` says which (data.kit_key). Check the run id.");
+    }
+    if (!(e instanceof CliError)) throw e;
+    // Even when the reply omits owner_only, a kit key cannot read the run or buy a kit.
+    if (key && e.data?.owner_only !== true && (e.code === "kit_not_bought" || e.code === "payment_not_cleared")) {
+      throw new CliError(e.code, "The kit is not open yet.", e.exit,
+        "Nothing was downloaded. Ask an owner of this workspace to check kit access.", { data: e.data });
+    }
+    // The wait a person is told of reads the run, and a key may not: no next step names it.
+    if (key && e.code === "kit_not_ready") {
+      throw new CliError(e.code, e.message, e.exit, "Nothing was downloaded. Run the same kit pull again in a few minutes. An owner of the workspace can see on the run's page whether it has ended.", e.data ? { data: e.data } : {});
+    }
+    // The end of a run with no kit is read on its page: the run read itself is closed to a key.
+    if (key && e.code === "no_kit") {
+      throw new CliError(e.code, e.message, e.exit, "Nothing was downloaded, and there is no kit to pull. An owner of the workspace can see on the run's page how it ended.", e.data ? { data: e.data } : {});
+    }
+    // The display name belongs in marked data. The same fixed message goes to JSON and MCP.
+    if (e.code === "not_found" && A_RUN.test(c.path) && typeof s.creds.workspace.name === "string" && s.creds.workspace.name !== "") {
+      throw new CliError("not_found", "Not found in the workspace this machine is signed in to.", "not_found",
+        "Check the run id: `rightnow runs --json` lists this workspace's (data.items[].id). If the run is in another workspace, sign in to that one: `rightnow login --new --json`.",
+        { data: { ...e.data, workspace: { name: clean(s.creds.workspace.name) } } });
+    }
+    if (e.exit !== "auth") throw e;
+    // A previous order does not identify this request. Keep the confirmation hint for both sign-in methods.
+    if (e.code === "insufficient_scope" && typeof e.data?.order_id === "string") throw e;
+    // A token without ordering scope needs different advice from a signed-out session.
     if (s.fixed && e.code === "insufficient_scope") {
-      throw new CliError("insufficient_scope", "RIGHTNOW_TOKEN may not ask RightNow for an optimization.", "auth", "Unset RIGHTNOW_TOKEN and run `rightnow login --request --json`, or set a token from a sign-in made that way.",
+      throw new CliError("insufficient_scope", "RIGHTNOW_TOKEN may not ask RightNow for an optimization.", "auth", "Leave this shell unchanged. Only with approval, use a separate terminal without RIGHTNOW_TOKEN for `rightnow login --request --json`. Confirm the workspace with `rightnow whoami --json` and review a fresh `rightnow check` before a new run. Never replay the old submission.",
         e.data ? { data: e.data } : {});
     }
     if (s.fixed) throw fixedRefused(e.code === "token_expired" || e.code === "forbidden" ? e.code : "signed_out");
     // Another process's refresh, not a sign-out: the call goes again once, with the pair it saved.
     if (e.code === "signed_out" && (await adoptSaved(s, c.signal))) {
       await freshen(s, c.signal);
-      go?.();
-      return call<T>(s.base, { ...c, token: s.creds.access_token, beforeSend: go });
+      return send();
     }
     // Not another process's refresh: the sign-in this session held was ended. When the person signed this machine in
     // to another workspace of this address meanwhile (login --new or --request ends the sign-in it replaces at once),
@@ -954,7 +1053,6 @@ export async function authed<T>(s: Session, c: Omit<Call, "token">, go?: () => v
     if (e.code !== "token_expired") throw e;
     // RightNow knows this access token and says only that it ended: the pair is the current one (proveUnnamed).
     await refresh(s, c.signal, true);
-    go?.();
-    return call<T>(s.base, { ...c, token: s.creds.access_token, beforeSend: go });
+    return send();
   }
 }

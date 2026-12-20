@@ -28,6 +28,19 @@ export interface Trace {
 }
 
 export const MAX_ROWS = 1_000_000;
+
+/** Metadata from the saved trace. Rows are returned only on an explicit preview. */
+export function traceFields(t: Trace) {
+  return { schema: t.schema, source: t.source, arrivals: t.arrivals, counts: t.counts,
+    engine: t.engine, created_utc: t.created_utc, cli_version: t.cli_version, duration_s: t.duration_s };
+}
+
+/** Import and metrics require a complete read. The recorder has its own rule for finishing pending replies. */
+export function requireActiveTrace(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new CliError("trace_stopped", "Stopped before the trace was complete.", "failed",
+    "Nothing was written. Ask before starting a new trace.");
+}
+
 const MAXES: readonly number[] = [2_678_400_000, 10_000_000, 10_000_000, 1_000_000, 1, 100_000_000, 100_000_000, 10_000_000];
 const KEYS = ["schema", "source", "arrivals", "counts", "engine", "created_utc", "cli_version", "duration_s", "columns", "rows"];
 const UTC = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
@@ -85,11 +98,21 @@ function safeName(k: string): string {
 export interface Summary {
   requests: number;
   duration_s: number;
+  /** Last retained arrival minus the first. This need not equal the trace duration. */
+  arrival_span_ms: number;
+  /** Rows per second across the trace duration only. Zero is a placeholder when unavailable. */
   rate_per_s: number;
+  rate_available: boolean;
   input_tokens: Pcts;
   output_tokens: Pcts;
+  /** Fraction of stored input tokens marked cached. Zero when there is no denominator. */
   cached_share: number;
+  /** Rows where a cache count was unavailable and v1 stores zero. Unknown on a later read. */
+  cache_defaulted: number | null;
+  /** Share of stored stream bits set to 1, including defaults. */
   stream_share: number;
+  /** Number of inserted stream flags (1 for import or metrics, 0 for record). A saved v1 trace does not carry this count. */
+  stream_defaulted: number | null;
   sessions: number;
   prefix_groups: number;
 }
@@ -107,18 +130,23 @@ export function pcts(values: number[]): Pcts {
   return { p50: at(0.5), p90: at(0.9), p99: at(0.99), max: s[s.length - 1] ?? 0 };
 }
 
-export function summarize(t: Trace): Summary {
+export function summarize(t: Trace, streamDefaulted: number | null = null, cacheDefaulted: number | null = null): Summary {
+  const rate = t.duration_s > 0 ? t.rows.length / t.duration_s : 0;
   const input = t.rows.map((r) => r[1]);
   const inSum = input.reduce((a, b) => a + b, 0);
   const cached = t.rows.reduce((a, r) => a + r[2], 0);
   return {
     requests: t.rows.length,
     duration_s: t.duration_s,
-    rate_per_s: t.duration_s > 0 ? t.rows.length / t.duration_s : 0,
+    arrival_span_ms: t.rows[t.rows.length - 1]![0] - t.rows[0]![0],
+    rate_per_s: Number.isFinite(rate) ? rate : 0,
+    rate_available: Number.isFinite(rate) && rate > 0,
     input_tokens: pcts(input),
     output_tokens: pcts(t.rows.map((r) => r[3])),
     cached_share: inSum > 0 ? cached / inSum : 0,
-    stream_share: t.rows.filter((r) => r[4] === 1).length / t.rows.length,
+    cache_defaulted: cacheDefaulted,
+    stream_share: t.rows.reduce((sum, row) => sum + row[4], 0) / t.rows.length,
+    stream_defaulted: streamDefaulted,
     sessions: new Set(t.rows.map((r) => r[5]).filter((s) => s !== 0)).size,
     prefix_groups: new Set(t.rows.map((r) => r[6]).filter((g) => g !== 0)).size,
   };

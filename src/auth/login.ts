@@ -1,7 +1,7 @@
 import { call, isLoopback, requestClosed } from "../api/client.ts";
 import { CliError, writeLast } from "../core/errors.ts";
-import { barePage, OFF_SITE_STEP, signIn, SITE_ORIGIN } from "../core/human.ts";
-import { nextStep } from "../core/output.ts";
+import { barePage, OFF_SITE_STEP, SITE_ORIGIN } from "../core/human.ts";
+import { humanLoginLine, nextLine, nextStep, type Next } from "../core/output.ts";
 import { CLIENT_ID, endedSignIn, holdStops, issue, refusedPair, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, SIGN_IN_AGAIN, toCredentials, type Admit, type Env } from "./session.ts";
 import { store, type Credentials, type DevicePending, type Pending } from "./store.ts";
 
@@ -238,26 +238,42 @@ function errorWord(body: Record<string, unknown> | undefined): string {
   return typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
 }
 
-/**
- * A sign-in redeemed with a code or a page that asked to order holds that scope only when RightNow says so (GET /me
- * with that sign-in's own access token, never whatever is saved here now, and never a pair refreshed from it). Throws
- * otherwise: a token RightNow no longer takes reads as the sign-in ended, with `again` as the hint.
- */
-export async function holdsOrderScope(base: string, creds: Credentials, signal?: AbortSignal, again: string = SIGN_IN_AGAIN): Promise<void> {
+/** Leave a complete, copyable command on its own line in the terminal. */
+export function signInEnded(again: Next) {
+  return Object.assign(new CliError("server", "The sign-in ended without signing in.", "network",
+    `Run the sign-in again: ${nextLine(again, true)}`),
+    { person: `To try again, run\n${humanLoginLine(again)}` });
+}
+
+/** Check the scope on the sign-in issued for this page or code, never a later or refreshed pair. */
+export async function holdsOrderScope(base: string, creds: Credentials, retry: Next, signal?: AbortSignal): Promise<void> {
   let scopes: string[];
   try {
     const r = await call<Record<string, unknown>>(base, { method: "GET", path: "/me", token: creds.access_token, ...(signal ? { signal } : {}) });
     const words = r.body?.scope;
     scopes = typeof words === "string" ? words.slice(0, 1024).split(/\s+/) : [];
   } catch (e) {
-    if (e instanceof CliError && e.exit === "auth") throw new CliError("server", "The sign-in ended without signing in.", "network", again);
+    if (e instanceof CliError && e.exit === "auth") throw signInEnded(retry);
     throw e;
   }
   if (!scopes.includes(REQUEST_SCOPE)) {
     throw new CliError("insufficient_scope", "The sign-in saved here may not ask RightNow for an optimization.", "auth",
-      "Ask the person first. Then run `rightnow login --request --json` and show them its human block: the workspace owner authorizes a sign-in that may ask.",
-      { next: [nextStep(["login"], null, { request: true })] });
+      "Ask the person before requesting run access. Only with approval, run:\n" + nextLine(retry, true),
+      { next: [retry] });
   }
+}
+
+export interface LoginChoice {
+  renew?: boolean;
+  method?: "device" | "no-browser";
+}
+type PollOptions = LoginChoice & { admit?: Admit; workspace?: string | null; onPending?: () => void };
+
+/** Build a fresh login only after approval. Never reuse a pending page's timer or label. */
+export function loginRetry({ method, renew }: LoginChoice, request: boolean, workspace?: string | null) {
+  return nextStep(["login"], null, {
+    ...(method && { [method]: true as const }), new: renew || undefined, request: request || undefined, workspace: workspace ?? undefined,
+  });
 }
 
 /**
@@ -272,7 +288,7 @@ export async function holdsOrderScope(base: string, creds: Credentials, signal?:
  * pair it refuses is revoked, the code's record goes, and the sign-in saved here stays as it was. A turn-down or an
  * expiry names the sign-in to run again with this code's scope and `o.workspace` kept (rule 6).
  */
-export async function poll(base: string, env: Env, s: Started, waitS: number, clock: Clock = realClock, signal?: AbortSignal, o: { admit?: Admit; workspace?: string | null } = {}): Promise<Polled> {
+export async function poll(base: string, env: Env, s: Started, waitS: number, clock: Clock = realClock, signal?: AbortSignal, o: PollOptions = {}): Promise<Polled> {
   try {
     return await pollCode(base, env, s, waitS, clock, signal, o);
   } finally {
@@ -282,12 +298,14 @@ export async function poll(base: string, env: Env, s: Started, waitS: number, cl
   }
 }
 
-async function pollCode(base: string, env: Env, s: Started, waitS: number, clock: Clock, signal: AbortSignal | undefined, o: { admit?: Admit; workspace?: string | null }): Promise<Polled> {
+async function pollCode(base: string, env: Env, s: Started, waitS: number, clock: Clock, signal: AbortSignal | undefined, o: PollOptions): Promise<Polled> {
   const pending = s.pending;
   const request = pending.scope === REQUEST_SCOPE;
   const workspace = o.workspace ?? undefined;
-  /** The sign-in to run again after this code ended: its scope, its workspace, and --device when the person asked for it. */
-  const retry = nextStep(["login"], null, { device: pending.why === "device_flag" || undefined, request: request || undefined, workspace });
+  // A pending code keeps its original reason. The current wait can explicitly
+  // choose --device even if the code began without a browser on another machine.
+  const method = o.method ?? (pending.why === "device_flag" ? "device" : undefined);
+  const retry = loginRetry({ method, renew: o.renew }, request, workspace);
   const expires = Date.parse(pending.expires_utc);
   const until = Math.min(clock.now() + waitS * 1000, expires);
   let interval = pending.interval;
@@ -349,7 +367,7 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
       if (refused !== null) {
         await revoke(base, creds.refresh_token);
         await dropOurs();
-        throw refusedPair(refused, retry);
+        throw refusedPair(refused);
       }
       const saved = await saveIfOurs(base, creds, env, pending.device_code, ours, () => store.clearPending(env));
       if (!saved.saved) throw replacedSignIn();
@@ -387,24 +405,24 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
     await dropOurs();
     if (theirs !== null) {
       // A code that asked to order is answered only by a sign-in RightNow says holds that scope.
-      if (pending.scope === REQUEST_SCOPE) await holdsOrderScope(base, theirs, signal);
+      if (pending.scope === REQUEST_SCOPE) await holdsOrderScope(base, theirs, retry, signal);
       return { state: "signed_in", creds: theirs };
     }
     // Spent by a poll of another CLI here that stopped hard before its save: not a refusal. The record is gone, and the
     // login starts a new code at once (spentHere).
     if (word === "invalid_grant" && diedHere) {
-      throw Object.assign(endedSignIn("code_expired", "This sign-in's code was used by a sign-in on this machine that did not finish, so it cannot sign in.", request, workspace, retry, signIn(request, workspace)),
+      throw Object.assign(endedSignIn("code_expired", "This sign-in's code was used by a sign-in on this machine that did not finish, so it cannot sign in.", retry),
         { spentHere: true });
     }
     // Used by this poll's own answer, lost on the way, where RightNow could not answer the repeat with its pair, or by
     // an earlier poll here whose answer and repeat were both lost (pending.lost): no refusal either. The record is gone,
     // and the login starts a new code at once (spentHere).
     if (word === "invalid_grant" && (lostAnswer || pending.lost === true)) {
-      throw Object.assign(endedSignIn("code_expired", "This sign-in's code was used by an answer that was lost on the way, so it cannot sign in.", request, workspace, retry, signIn(request, workspace)),
+      throw Object.assign(endedSignIn("code_expired", "This sign-in's code was used by an answer that was lost on the way, so it cannot sign in.", retry),
         { spentHere: true });
     }
-    if (word === "access_denied") throw endedSignIn("access_denied", "The sign-in was turned down in the browser.", request, workspace, retry);
-    if (word === "expired_token") throw endedSignIn("code_expired", "The sign-in code expired before it was authorized.", request, workspace, retry, signIn(request, workspace));
+    if (word === "access_denied") throw endedSignIn("access_denied", "The sign-in was turned down in the browser.", retry);
+    if (word === "expired_token") throw endedSignIn("code_expired", "The sign-in code expired before it was authorized.", retry);
     throw new CliError("server", "The server refused the sign-in.", "network", SIGN_IN_AGAIN);
   };
   for (;;) {
@@ -417,6 +435,7 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
     wait = true;
     const a = await ask();
     if (typeof a !== "string") return a;
+    if ((a === "authorization_pending" || a === "slow_down") && clock.now() < expires - 1000) o.onPending?.();
     if (a === "authorization_pending") continue;
     if (a === "slow_down") {
       interval = Math.min(60, interval + 5);

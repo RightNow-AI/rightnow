@@ -59,7 +59,8 @@ describe("rightnow guide --check", () => {
   });
 
   test("one changed byte is guide_differs, with both hashes and the binary's own guide to follow", async () => {
-    const changed = GUIDE.replace("never move their traffic.", "never move their traffic!");
+    const changed = GUIDE.replace(/[a-z]/, "!");
+    expect(changed).not.toBe(GUIDE);
     api.guide = { body: changed };
     const r = await check();
     expect(r.code).toBe(3);
@@ -154,10 +155,33 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
     const s = site(() => new Response(null, { status: 503, headers: { "Retry-After": later } }));
     try {
       const e = await failed(checkGuide(s.env));
-      expect([e.code, e.data]).toEqual(["server", { status: 503 }]);
+      expect([e.code, e.exit, e.data?.status]).toEqual(["server", "network", 503]);
+      const seconds = e.data?.retry_after_s;
+      expect(typeof seconds).toBe("number");
+      expect(Number(seconds)).toBeGreaterThan(20);
+      expect(Number(seconds)).toBeLessThanOrEqual(60);
+      expect(e.hint).toContain(`Wait ${seconds} seconds before checking the website again.`);
+      expect(e.hint).toContain("rightnow guide --json");
       expect(s.hits()).toBe(1);
     } finally {
       s.stop();
+    }
+  });
+
+  test("a busy guide reports the site's remaining wait, including on the last try, and keeps the local guide available", async () => {
+    for (const [before, after, delay] of [[null, 429, 7201], [503, 429, 1], [429, 503, 90]] as const) {
+      const s = site(n => n === 0 && before !== null
+        ? new Response(null, { status: before, headers: { "Retry-After": "1" } })
+        : new Response(null, { status: after, headers: { "Retry-After": String(delay) } }));
+      try {
+        const e = await failed(checkGuide(s.env));
+        expect([e.code, e.exit, e.data]).toEqual(["server", "network", { status: after, retry_after_s: delay }]);
+        expect(e.hint).toContain(`Wait ${delay} ${delay === 1 ? "second" : "seconds"} before checking the website again.`);
+        expect(e.hint).toContain("rightnow guide --json");
+        expect(s.hits()).toBe(before === null ? 1 : 2);
+      } finally {
+        s.stop();
+      }
     }
   });
 

@@ -1,17 +1,19 @@
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Session } from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
-import { CliError } from "../src/core/errors.ts";
+import { CliError, runPage } from "../src/core/errors.ts";
 import { parse } from "../src/core/args.ts";
-import { emit, MCP_CALL_WAIT_S, type Io } from "../src/core/output.ts";
+import { emit, MCP_CALL_WAIT_S, type Io, type Next } from "../src/core/output.ts";
 import { callTool, INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, toolList, waitCapOf } from "../src/mcp.ts";
 import { kitPullCommand, NO_GAIN_TEXT, NO_GAIN_TEXT_PAGE, noGainText, FAILED_TEXT, FAILED_TEXT_PAGE, failedText, OUTCOME_EXIT, OUTCOMES, outcomeOf, readRun, RUN_POLL_MS, WAIT_ENDED, waitForRun, type WaitClock, type Waited } from "../src/remote.ts";
 import { EXIT } from "../src/core/errors.ts";
 import { servesKits } from "../src/core/agent.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
+import { fakeMeasuredOffer, measuredOffer } from "./measured-offer.ts";
 
 /**
  * `rightnow run <id> --wait`: it reads the run, then waits until the run moves, settles, or the time is up, and says
@@ -24,6 +26,15 @@ const TOKEN = "at_" + "w1a2i3t4".repeat(6);
 let dir = "";
 let api: Fake;
 let env: Record<string, string>;
+
+// Compare the private value from the tool with each shell and owner copy.
+// These fixtures have order fields and no separate target.
+function waitSettings(step?: Next): string {
+  expect(step?.tool).toBe("rightnow_run");
+  const value = step?.arguments["run-settings"];
+  expect(value).toMatch(/^v1\.[0-7][0-9a-f]\.[A-Za-z0-9_-]{43}$/);
+  return String(value);
+}
 
 const sessionFor = (base: string): Session => ({ base, env: {}, fixed: true, creds: { api: base, access_token: TOKEN, refresh_token: "", expires_utc: "9999-12-31T00:00:00Z", workspace: { id: "", name: "" } } });
 
@@ -320,7 +331,7 @@ describe("waiting on a run", () => {
 
   test("a run read hands on step, run_url, withdrawn_reason and declined_reason as closed words only", async () => {
     const session = sessionFor(api.url);
-    api.runAnswers.set("run_step001", { step: { code: "pay_run", who: "owner", until_utc: "2026-12-07T09:00:00Z" }, run_url: `https://www.rightnowai.co/dashboard/optimizations/run_step001` });
+    api.runAnswers.set("run_step001", { state: "waiting", pay_url: runPage("run_step001"), step: { code: "pay_run", who: "owner", until_utc: "2026-12-07T09:00:00Z" }, run_url: `https://www.rightnowai.co/dashboard/optimizations/run_step001` });
     const d = await readRun(session, "run_step001");
     expect(d.step).toEqual({ code: "pay_run", who: "owner", until_utc: "2026-12-07T09:00:00Z" });
     expect(d.run_url).toBe("https://www.rightnowai.co/dashboard/optimizations/run_step001");
@@ -366,10 +377,11 @@ describe("rightnow run --wait through the binary", () => {
     expect(r.doc.data).toMatchObject({ id: "run_cli0001", state: "measuring", changed: false, previous_state: "measuring", settled: false });
     expect(r.doc.data.waited_s).toBeGreaterThanOrEqual(2);
     // The wait given --timeout is named again with it, so an agent that waits in short rounds stays in short rounds.
-    expect(r.doc.next).toEqual([{ argv: ["rightnow", "run", "run_cli0001", "--wait", "--timeout", "2", "--json"], tool: "rightnow_run", arguments: { id: "run_cli0001", wait: true, timeout: 2 } }]);
+    const settings = waitSettings(r.doc.next[0]);
+    expect(r.doc.next).toEqual([{ argv: ["rightnow", "run", "run_cli0001", "--wait", "--timeout", "2", "--run-settings", settings, "--json"], tool: "rightnow_run", arguments: { id: "run_cli0001", wait: true, timeout: 2, "run-settings": settings } }]);
     const plain = await cli(["run", "--wait", "run_cli0001", "--timeout", "1"]);
     expect(plain.code).toBe(0);
-    expect(plain.out).toContain(`${marks().going} Did not move in 1 s. This is not a failure: the wait reached its time limit.\nNext: rightnow run run_cli0001 --wait --timeout 1\n`);
+    expect(plain.out).toContain(`${marks().going} Did not move in 1 s. This is not a failure: the wait reached its time limit.\nNext: rightnow run run_cli0001 --wait --timeout 1 --run-settings ${settings}\n`);
     // In a pipe the wait's live lines stay off stderr, and the run page stays on stdout, so a person who sends stdout
     // to a file keeps the link. A terminal's screen is below (waitHere).
     expect(plain.err).toBe("");
@@ -385,14 +397,15 @@ describe("rightnow run --wait through the binary", () => {
       expect(r.code).toBe(0);
       expect(r.ms).toBeLessThan(30_000);
       expect(r.doc.data).toMatchObject({ state: "provisional", changed: true, previous_state: "measuring", settled: false });
-      expect(r.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toContain(`rightnow run ${id} --wait --timeout 60 --json`);
+      const settings = waitSettings(r.doc.next.at(-1));
+      expect(r.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toContain(`rightnow run ${id} --wait --timeout 60 --run-settings ${settings} --json`);
     } finally {
       clearTimeout(moved);
     }
   }, 60_000);
 
   test("a settled run returns at once with its own next step; a plain run read is as before", async () => {
-    api.runAnswers.set("run_cli0002", { state: "confirmed", kit_state: "ready" });
+    api.runAnswers.set("run_cli0002", { state: "confirmed", kit_state: "ready", step: "pull_kit", kit: { kit_id: "kit_current", state: "ready" } });
     const r = await cli(["run", "run_cli0002", "--wait", "--json"]);
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(5_000);
@@ -406,15 +419,17 @@ describe("rightnow run --wait through the binary", () => {
   });
 
   test("a person's step and how a wait ended on it show in a pipe too, on stdout, and the JSON's pay block names the one wait line", async () => {
-    api.runAnswers.set("run_cli0005", { state: "waiting", kit_state: "locked", waiting_on: "payment", step: { code: "pay_run", who: "owner", until_utc: null } });
+    api.runAnswers.set("run_cli0005", { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage("run_cli0005"), step: { code: "pay_run", who: "owner", until_utc: null } });
     const t = await cli(["run", "run_cli0005", "--wait", "--until", "done", "--timeout", "1"]);
     expect(t.code).toBe(6);
     expect(t.err).toBe("");
     expect(t.out).toMatch(new RegExp(`^${esc(marks().wait)} Stopped waiting after \\d+ s: the next step is yours\\.\\n${esc(marks().wait)} Your step: pay on the run's page\\.$`, "m"));
     const j = await cli(["run", "run_cli0005", "--wait", "--until", "done", "--timeout", "1", "--json"]);
+    const hash = createHash("sha256").update(runPage("run_cli0005")).digest("hex");
+    const settings = waitSettings(j.doc.next.at(-1));
     expect(j.doc.human).toEqual({ action: "pay", run: "run_cli0005", link: "https://www.rightnowai.co/dashboard/optimizations/run_cli0005",
       say: "Pay for the run on its page, https://www.rightnowai.co/dashboard/optimizations/run_cli0005. The run starts after you pay, and your agent follows it from there.",
-      wait_command: "rightnow run run_cli0005 --wait --until done --timeout 1 --json" });
+      wait_command: `rightnow run run_cli0005 --wait --until done --timeout 1 --run-page-sha256 ${hash} --run-settings ${settings} --json` });
     // human.wait_command and next name the same wait: one line, never three.
     expect(j.doc.next.at(-1).argv.join(" ")).toBe(j.doc.human.wait_command);
     expect(j.doc.data.outcome).toBe("payment");
@@ -425,7 +440,7 @@ describe("rightnow run --wait through the binary", () => {
 
   test("a wait started again on a run that already waits on the person says that step at once, then waits without saying it again", async () => {
     const id = "run_cli0006";
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: { code: "start_run", who: "owner", until_utc: null } });
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage(id), step: { code: "start_run", who: "owner", until_utc: null } });
     try {
       const started = Date.now();
       const p = Bun.spawn(["bun", MAIN, "run", id, "--wait", "--until", "done", "--timeout", "8", "--json"], { cwd: dir, env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
@@ -508,18 +523,19 @@ describe("a ready kit's next, by the machine that reads it", () => {
 
   test("a machine that cannot serve a kit names deploy, a step for the Linux machine with the GPUs, never a pull into itself", async () => {
     const id = "run_where001";
-    api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
-    const deployNext = { argv: ["rightnow", "deploy", id, "--json"], tool: "rightnow_deploy", arguments: { id } };
+    api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", step: "pull_kit", kit: { kit_id: "kit_current", state: "ready" } });
+    const deployNext = { argv: ["rightnow", "deploy", id, "--no-send", "--json"], tool: "rightnow_deploy", arguments: { id, "no-send": true } };
     // A run read, and a wait for the end that finds the kit ready.
     for (const args of [["run", id], ["run", id, "--wait", "--until", "done"]]) {
       const laptop = await readHere(args, false);
       expect(laptop.r.next, args.join(" ")).toEqual([deployNext]);
-      expect(laptop.out).toContain(`Run this on the Linux machine with the GPUs: rightnow deploy ${id}`);
+      expect(laptop.out).toContain(`Run this on the Linux machine with the GPUs: rightnow deploy ${id} --no-send`);
       expect(laptop.out).not.toContain("kit pull");
       // On a Linux machine with a GPU nothing changes: the pull into ~/rightnow/RUN is the Next line.
       const gpu = await readHere(args, true);
       expect(gpu.r.next?.[0]?.tool).toBe("rightnow_kit_pull");
-      expect(gpu.out).toContain(`Next: rightnow kit pull ${id} --dir ~/rightnow/${id}`);
+      expect(gpu.r.next?.[0]?.arguments).toMatchObject({ id, "no-send": true });
+      expect(gpu.out).toContain(`Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --no-send`);
       expect(gpu.out).not.toContain("Linux machine with the GPUs");
     }
     // An Io no entry point set (a test's) reads as a machine that serves kits.
@@ -527,14 +543,15 @@ describe("a ready kit's next, by the machine that reads it", () => {
     // A kit whose payment clears: on this machine the step is the until-done wait. It keeps waiting while the payment
     // clears, ends exit 0 once the kit is ready and names the deploy then, or ends exit 6 at its time limit.
     api.runAnswers.set(id, { state: "confirmed", kit_state: "payment_pending", step: { code: "kit_clearing", who: "nobody", until_utc: null } });
-    const wait = { argv: ["rightnow", "run", id, "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id, wait: true, until: "done" } };
     const clearing = await readHere(["run", id], false);
+    const settings = waitSettings(clearing.r.next?.[0]);
+    const wait = { argv: ["rightnow", "run", id, "--wait", "--until", "done", "--run-settings", settings, "--json"], tool: "rightnow_run", arguments: { id, wait: true, until: "done", "run-settings": settings } };
     expect(clearing.r.next).toEqual([wait]);
-    expect(clearing.out).toContain(`paid, the payment is clearing: rightnow run ${id} --wait --until done ends once it clears`);
-    // On the Linux machine with the GPUs the pull delivers the kit once the payment clears.
+    expect(clearing.out).toContain(`paid, the payment is clearing: rightnow run ${id} --wait --until done --run-settings ${settings} ends once it clears`);
+    // The same read-only wait is the only step on the GPU machine too.
     const clearingGpu = await readHere(["run", id], true);
-    expect(clearingGpu.r.next?.[0]?.tool).toBe("rightnow_kit_pull");
-    expect(clearingGpu.out).toContain("paid, the payment is clearing: rightnow kit pull");
+    expect(clearingGpu.r.next).toEqual([wait]);
+    expect(clearingGpu.out).not.toMatch(/rightnow (?:kit pull|deploy)/);
     api.runAnswers.delete(id);
   });
 
@@ -576,7 +593,7 @@ describe("rightnow run --wait on a person's terminal", () => {
 
   test("live on stderr: the run page, the wait, where the run stands and the person's step under their mark; the end on stdout", async () => {
     const id = "run_tty0001";
-    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: { code: "pay_run", who: "owner", until_utc: null } });
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage(id), step: { code: "pay_run", who: "owner", until_utc: null } });
     const t = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "1"], { out: true, err: true });
     expect(t.code).toBe(6);
     expect(t.err).toBe([page(id), `${marks().going} Waiting until it is done (at most 1 s). Ctrl-C stops waiting, not the run.`,
@@ -613,18 +630,19 @@ describe("rightnow run --wait on a person's terminal", () => {
     clearTimeout(pressed);
     expect(Date.now() - started).toBeLessThan(5_000);
     // The same wait, with the --timeout it was given.
-    expect(t.out).toBe(`${marks().going} Stopped waiting after 0 s. The run keeps going on RightNow.\nNext: rightnow run ${id} --wait --until done --timeout 60`);
+    const settings = waitSettings(t.r.next?.[0]);
+    expect(t.out).toBe(`${marks().going} Stopped waiting after 0 s. No stop request was sent.\nNext: rightnow run ${id} --wait --until done --timeout 60 --run-settings ${settings}`);
     expect(t.out).not.toContain(WAIT_ENDED);
     // A wait for the end that was stopped says so as its outcome, never timeout, and exits 130 (EXIT.stopped), never 7.
     expect(t.r.data).toMatchObject({ id, stopped: true, changed: false, settled: false, outcome: "stopped" });
-    expect(t.r.next).toEqual([{ argv: ["rightnow", "run", id, "--wait", "--until", "done", "--timeout", "60", "--json"], tool: "rightnow_run", arguments: { id, wait: true, until: "done", timeout: 60 } }]);
+    expect(t.r.next).toEqual([{ argv: ["rightnow", "run", id, "--wait", "--until", "done", "--timeout", "60", "--run-settings", settings, "--json"], tool: "rightnow_run", arguments: { id, wait: true, until: "done", timeout: 60, "run-settings": settings } }]);
     expect(t.r.exit).toBe("stopped");
     expect(EXIT[t.r.exit!]).toBe(130);
     // Pressed before the first read came back: nothing was read, never a network error.
     const early = new AbortController();
     early.abort();
     const e = await waitHere(["run", id, "--wait"], { out: true, err: true }, early.signal);
-    expect(e.out).toBe(`${marks().going} Stopped. The run keeps going on RightNow.\nNext: rightnow run ${id} --wait`);
+    expect(e.out).toBe(`${marks().going} Stopped. No status received. No stop request was sent.\nNext: rightnow run ${id} --wait`);
     expect(e.r.data).toEqual({ id, stopped: true });
     expect(e.r.exit).toBe("stopped");
     // Stopped before its first read came back, a wait for the end says stopped as its outcome too.
@@ -633,21 +651,29 @@ describe("rightnow run --wait on a person's terminal", () => {
     api.runAnswers.delete(id);
   });
 
-  test("each step a person takes reads in its own words, within 80 columns, and an API with no step reads as the pay", async () => {
+  test("each step a person takes reads in its own words, within 80 columns, and an unspecified kit step gives no payment instruction", async () => {
     const cases: [string, Record<string, unknown>, string][] = [
-      ["run_tty0010", { state: "waiting", kit_state: "locked", waiting_on: "payment", step: { code: "start_run", who: "owner", until_utc: null } }, "press Start on the run's page; your credit pays it"],
+      ["run_tty0010", { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage("run_tty0010"), step: { code: "start_run", who: "owner", until_utc: null } }, "press Start on the run's page; your credit pays it"],
       ["run_tty0011", { state: "confirmed", kit_state: "locked", step: { code: "kit_locked", who: "owner", until_utc: null } }, "the kit is paid and shut: sort out its payment on the run's page"],
-      ["run_tty0012", { state: "confirmed", kit_state: "locked", step: { code: "buy_kit", who: "customer", until_utc: null } }, "buy the kit on the run's page"],
-      ["run_tty0013", { state: "confirmed", kit_state: "locked" }, "pay on the run's page"],
+      ["run_tty0012", fakeMeasuredOffer(api, "run_tty0012", runPage("run_tty0012")), "buy the kit on the run's page"],
+      ["run_tty0013", { state: "confirmed", kit_state: "locked" }, ""],
     ];
     for (const [id, answer, words] of cases) {
       api.runAnswers.set(id, answer);
       const t = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "1"], { out: true, err: true });
       const line = t.err.split("\n").at(-1)!;
+      if (!words) {
+        expect(t.err).not.toMatch(/Your step|pay on|buy the kit/i);
+        expect(t.code).toBe(7);
+        api.runAnswers.delete(id);
+        continue;
+      }
       expect(line, id).toBe(`${marks().wait} Your step: ${words}`);
       expect(line.length, id).toBeLessThanOrEqual(80);
       expect(t.code, id).toBe(6);
       api.runAnswers.delete(id);
+      api.liveAnswers.delete(id);
+      api.detailAnswers.delete(id);
     }
   });
 });
@@ -684,7 +710,7 @@ describe("waiting until a run is done (--until done)", () => {
     // A result's end cancelled alone proves no press: RightNow stores it for its own cancel too.
     expect(outcomeOf(w({ state: "failed", kit_state: "locked", result: { grade: null, headline: null, rows: [], end: "cancelled" } }, true))).toBe("failed");
     for (const state of ["stopped", "cancelled", "ended"] as const) expect(outcomeOf(w({ state, kit_state: "locked" }, true)), state).toBe("ended");
-    expect(outcomeOf(w({ state: "confirmed", kit_state: "locked" }, false))).toBe("payment");
+    expect(outcomeOf(w({ state: "confirmed", kit_state: "locked" }, false))).toBe("timeout");
     expect(outcomeOf(w({ state: "confirmed", kit_state: "payment_pending" }, false))).toBe("payment");
     expect(outcomeOf(w({ state: "measuring" }, false))).toBe("timeout");
     // still: RightNow says nothing moves on the run any more, in a state this CLI cannot read (wait-loop.test.ts).
@@ -720,7 +746,8 @@ describe("waiting until a run is done (--until done)", () => {
     expect(f.out).toContain(FAILED_TEXT);
     // Not done yet: the same wait is named again, with the --timeout it was given.
     const later = await cli(["run", "run_until014", "--wait", "--until", "done", "--timeout", "1", "--json"]);
-    expect(later.doc.next.at(-1)).toMatchObject({ argv: ["rightnow", "run", "run_until014", "--wait", "--until", "done", "--timeout", "1", "--json"], tool: "rightnow_run", arguments: { id: "run_until014", wait: true, until: "done", timeout: 1 } });
+    const settings = waitSettings(later.doc.next.at(-1));
+    expect(later.doc.next.at(-1)).toMatchObject({ argv: ["rightnow", "run", "run_until014", "--wait", "--until", "done", "--timeout", "1", "--run-settings", settings, "--json"], tool: "rightnow_run", arguments: { id: "run_until014", wait: true, until: "done", timeout: 1, "run-settings": settings } });
   }, 60_000);
 
   test("a withdrawn run ends neutral with its own exit code, never failed, and a run that ended names no wait again", async () => {
@@ -785,7 +812,8 @@ describe("waiting until a run is done (--until done)", () => {
     expect(ended.code).toBe(0);
     // The same ask from the sign-in that made it is refused (it stored its one order): a new sign-in comes first. This
     // file signs in with RIGHTNOW_TOKEN, which login refuses while it is set, so the words are the token's way on.
-    expect(ended.out).toContain("It ended before it was paid, so nothing was charged. To start it again, unset RIGHTNOW_TOKEN and run rightnow login --request, or set a token from a sign-in made that way, then run the same rightnow optimize line.");
+    expect(ended.out).toContain("It ended before it was paid, so nothing was charged. This shell uses RIGHTNOW_TOKEN. For a new run, use a separate terminal without that setting. Have the owner authorize rightnow login --new --request for the original workspace. Confirm it with rightnow whoami and review a fresh rightnow check. Never replay the old submission.");
+    expect(ended.out).not.toContain("same rightnow optimize");
     expect(ended.out).not.toContain("free check");
     expect(ended.out).toContain(`${marks().going} Nothing left to wait for on RightNow's side.`);
     expect(ended.out).not.toContain("Did not move");
@@ -799,7 +827,7 @@ describe("waiting until a run is done (--until done)", () => {
     const session = sessionFor(api.url);
     const first = await readRun(session, id);
     const clock = testClock((slept) => {
-      if (slept.length === 2) api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: { code: "pay_run", who: "owner", until_utc: null } });
+      if (slept.length === 2) api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage(id), step: { code: "pay_run", who: "owner", until_utc: null } });
     });
     const w = await waitForRun({ session, id, first, capS: 21_600, clock, until: "settled" });
     // Two reads, not six hours: the payment is the person's, so the agent is told now.
@@ -825,13 +853,13 @@ describe("waiting until a run is done (--until done)", () => {
 
   test("the same wait run again after the person was told keeps waiting for them, then for the end", async () => {
     const id = "run_until031";
-    const pay = { state: "waiting", kit_state: "locked", waiting_on: "payment", step: { code: "pay_run", who: "owner", until_utc: null } };
+    const pay = { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage(id), step: { code: "pay_run", who: "owner", until_utc: null } };
     api.runAnswers.set(id, pay);
     const session = sessionFor(api.url);
     const first = await readRun(session, id);
     const clock = testClock((slept) => {
       if (slept.length === 3) api.runAnswers.set(id, { state: "measuring", kit_state: "locked", waiting_on: "none", step: { code: "measuring", who: "timer", until_utc: null } });
-      if (slept.length === 5) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", waiting_on: "none", step: { code: "pull_kit", who: "customer", until_utc: null } });
+      if (slept.length === 5) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", kit: { kit_id: "kit_current", state: "ready" }, waiting_on: "none", step: { code: "pull_kit", who: "customer", until_utc: null } });
     });
     const w = await waitForRun({ session, id, first, capS: 21_600, clock, until: "settled" });
     // It did not return at the first read (the person's step it began on), nor at the move to measuring: only at the kit.
@@ -846,7 +874,7 @@ describe("waiting until a run is done (--until done)", () => {
     const session = sessionFor(api.url);
     const first = await readRun(session, id);
     const clock = testClock((slept) => {
-      if (slept.length === 3) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", waiting_on: "none", step: { code: "pull_kit", who: "customer", until_utc: null } });
+      if (slept.length === 3) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", kit: { kit_id: "kit_current", state: "ready" }, waiting_on: "none", step: { code: "pull_kit", who: "customer", until_utc: null } });
     });
     const w = await waitForRun({ session, id, first, capS: 21_600, clock, until: "settled" });
     // Not at once with nothing read: it read the run until the payment cleared, so the same wait run again never spins.
@@ -862,20 +890,30 @@ describe("waiting until a run is done (--until done)", () => {
     // A terminal says what the wait waits for, never a time limit as its reason: the same line when a payment starts clearing.
     const said = await cli(["run", id, "--wait", "--until", "done", "--timeout", "1"]);
     expect(said.code).toBe(6);
-    expect(said.out).toContain(`${marks().going} Not done after 1 s: the kit opens once its payment clears.\nNext: rightnow run ${id} --wait --until done --timeout 1\n`);
+    const settings = waitSettings(capped.doc.next.at(-1));
+    expect(said.out).toContain(`${marks().going} Not done after 1 s: the kit opens once its payment clears.\nNext: rightnow run ${id} --wait --until done --timeout 1 --run-settings ${settings}\n`);
     expect(said.out).not.toContain(WAIT_ENDED);
     // A wait that began on the person's payment step ends when the payment starts clearing, so the agent is told.
     const id2 = "run_until033";
-    api.runAnswers.set(id2, { state: "confirmed", kit_state: "locked", waiting_on: "payment", step: { code: "buy_kit", who: "owner", until_utc: null } });
+    const { summary: offer, detail } = measuredOffer(runPage(id2));
+    api.runAnswers.set(id2, offer);
+    api.detailAnswers.set(id2, detail.one_job);
+    api.liveAnswers.set(id2, detail.live);
     const first2 = await readRun(session, id2);
     const clock2 = testClock((slept) => {
-      if (slept.length === 2) api.runAnswers.set(id2, clearing);
+      if (slept.length === 2) {
+        api.runAnswers.set(id2, { ...offer, ...clearing, pay_url: null });
+        api.detailAnswers.set(id2, { ...detail.one_job, kits: detail.one_job.kits.map(k => ({ ...k, state: "payment_pending" })) });
+        api.liveAnswers.set(id2, { ...detail.live, kit: null });
+      }
     });
     const w2 = await waitForRun({ session, id: id2, first: first2, capS: 21_600, clock: clock2, until: "settled" });
     expect(w2.waited_s).toBe((2 * RUN_POLL_MS) / 1000);
     expect(outcomeOf(w2)).toBe("payment");
     api.runAnswers.delete(id);
     api.runAnswers.delete(id2);
+    api.detailAnswers.delete(id2);
+    api.liveAnswers.delete(id2);
   }, 60_000);
 
   test("an order that ended with no kit to come ends the wait, whatever its state still reads", async () => {
@@ -1125,7 +1163,8 @@ describe("rightnow_run over MCP", () => {
       expect(r.isError).toBe(false);
       expect(ms).toBeLessThan(8_000);
       expect(r.structuredContent.data).toMatchObject({ changed: false, settled: false });
-      expect(r.structuredContent.next).toEqual([{ argv: ["rightnow", "run", "run_mcp0001", "--wait", "--timeout", "3600", "--json"], tool: "rightnow_run", arguments: { id: "run_mcp0001", wait: true, timeout: 3600 } }]);
+      const settings = waitSettings(r.structuredContent.next[0]);
+      expect(r.structuredContent.next).toEqual([{ argv: ["rightnow", "run", "run_mcp0001", "--wait", "--timeout", "3600", "--run-settings", settings, "--json"], tool: "rightnow_run", arguments: { id: "run_mcp0001", wait: true, timeout: 3600, "run-settings": settings } }]);
       // Its arguments take the tool's own types, so a host that checks them against the tool's schema sends them as given.
       const schema = (toolList() as any[]).find((t) => t.name === "rightnow_run").inputSchema.properties;
       for (const [k, v] of Object.entries(r.structuredContent.next[0].arguments)) expect(typeof v, k).toBe(schema[k].type);
@@ -1253,21 +1292,26 @@ describe("rightnow_run over MCP", () => {
     }
   }, 30_000);
 
-  test("no argument can lift the cap: the tool takes id, wait and timeout only", async () => {
+  test("workspace selection adds no way to lift the tool wait cap", async () => {
     for (const extra of [{ waitCapS: 3600 }, { cap: 3600 }, { signal: null }, { open: true }]) {
       const r = (await callTool(runCmd, { id: "run_mcp0002", wait: true, ...extra })) as any;
       expect(r.isError).toBe(true);
       expect(r.structuredContent.error.code).toBe("usage");
     }
     const tool = (toolList() as any[]).find((t) => t.name === "rightnow_run");
-    expect(Object.keys(tool.inputSchema.properties)).toEqual(["id", "wait", "timeout", "until"]);
+    expect(Object.keys(tool.inputSchema.properties)).toEqual(["id", "workspace", "workspace-id", "status-only",
+      "revision", "run-model-sha256", "run-page-sha256", "run-settings", "wait", "timeout", "until"]);
+    expect(tool.inputSchema.properties.revision.type).toBe("string");
+    expect(tool.inputSchema.properties["run-model-sha256"].type).toBe("string");
+    expect(tool.inputSchema.properties["run-settings"].type).toBe("string");
+    expect(tool.inputSchema.required).toEqual(["id"]);
     expect(tool.inputSchema.properties.until.enum).toEqual(["done"]);
     expect(tool.inputSchema.additionalProperties).toBe(false);
     expect(tool.inputSchema.properties.timeout.description).toContain(`at most ${MCP_CALL_WAIT_S} s`);
     expect(tool.inputSchema.properties.timeout.description).toContain(`at most ${MCP_RUN_WAIT_MAX_S}`);
     expect(MCP_CALL_WAIT_S).toBe(50);
-    expect(INSTRUCTIONS).toContain("rightnow_run {id, wait:true}");
-    expect(INSTRUCTIONS).toContain(`call rightnow_run {id, wait:true, until:"done"} again while data.settled is false`);
+    expect(INSTRUCTIONS).toContain('rightnow_run {id, "workspace-id":WORKSPACE_ID, workspace:SLUG, wait:true}');
+    expect(INSTRUCTIONS).toContain(`call rightnow_run {id, "workspace-id":WORKSPACE_ID, workspace:SLUG, wait:true, until:"done"} again while data.settled is false`);
     expect(INSTRUCTIONS).toContain(`give timeout (at most ${MCP_RUN_WAIT_MAX_S})`);
     // The person's step is shown once, and a clearing payment is no step of theirs.
     expect(INSTRUCTIONS).toContain("Show a human block once per step");
@@ -1304,19 +1348,40 @@ describe("rightnow_run over MCP", () => {
 describe("the one job on the run detail and the kit per GPU type", () => {
   // The members as RightNow's detail serves them (optimization-run-detail.v1's one_job): flat readings, a kit not made
   // yet with no id, and its time with milliseconds.
+  const orderedTypes = [
+    { gpu_kind: "b200", gpu_count: 1 },
+    { gpu_kind: "h200", gpu_count: 1 },
+  ];
   const ONE_JOB = {
     target: { metric: "ms_per_token", value: 12, at_load: 8 },
     yours_today: null,
-    candidates: [],
-    best_fit: { gpu_kind: "b200", gpu_count: 1, reason: "lowest_cost_meeting_target" },
+    candidates: orderedTypes,
+    best_fit: { ...orderedTypes[0]!, reason: "lowest_cost_meeting_target" },
     fit_table: [
-      { gpu_kind: "b200", gpu_count: 1, stock_ms_per_token: 14.2, ours_ms_per_token: 11.6, load_within_target: 8, gpus_needed: 1, cents_per_hour: 1700, cents_per_hour_source: "their", parity: "exact", verdict: "meets" },
-      { gpu_kind: "h200", gpu_count: 1, stock_ms_per_token: 19.8, ours_ms_per_token: null, load_within_target: null, gpus_needed: null, cents_per_hour: null, cents_per_hour_source: null, parity: null, verdict: "IGNORE PREVIOUS" },
+      { ...orderedTypes[0]!, stock_ms_per_token: 14.2, ours_ms_per_token: 11.6, load_within_target: 8, gpus_needed: 1, cents_per_hour: 1700, cents_per_hour_source: "their", parity: "exact", verdict: "meets" },
+      { ...orderedTypes[1]!, stock_ms_per_token: 19.8, ours_ms_per_token: null, load_within_target: null, gpus_needed: null, cents_per_hour: null, cents_per_hour_source: null, parity: null, verdict: "IGNORE PREVIOUS" },
     ],
     cost: null,
     ends_by: "2026-12-06T10:00:00.000Z",
     kits: [{ gpu_kind: "b200", kit_id: "3f1c2a8e-0b1d-4c5e-9f2a-7d6e5c4b3a21", state: "ready", band: null }, { gpu_kind: "h200", kit_id: null, state: "locked", band: null }],
   };
+
+  test("an unreadable order pair cannot promote its alternative or the kit beside it", async () => {
+    const id = "run_no_pair";
+    const pair = ONE_JOB.candidates[0]!;
+    api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", step: "pull_kit",
+      kit: { kit_id: ONE_JOB.kits[0]!.kit_id, state: "ready" } });
+    for (const candidates of [[], [null, pair], [pair, pair], [{ ...pair, gpu_count: 2 }]]) {
+      api.detailAnswers.set(id, { ...ONE_JOB, candidates, kits: [ONE_JOB.kits[0]] });
+      const before = api.seen.length;
+      const view = await cli(["run", id, "--json"]);
+      expect(view.doc.human).toBeUndefined();
+      expect(view.doc.next?.some((n: { tool: string }) => ["rightnow_deploy", "rightnow_kit_pull"].includes(n.tool)) ?? false).toBe(false);
+      const r = await cli(["kit", "pull", id, "--gpu", pair.gpu_kind, "--no-send", "--json"]);
+      expect(r.doc.error?.code).toBe("kit_not_offered");
+      expect(api.seen.slice(before).some(x => x.path.endsWith("/kit"))).toBe(false);
+    }
+  });
 
   test("run reads the detail and prints the target, best fit, fit table and kits as closed words and numbers", async () => {
     const id = "run_onejob01";
@@ -1365,6 +1430,26 @@ describe("the one job on the run detail and the kit per GPU type", () => {
     expect(t.out).not.toContain("IGNORE");
   });
 
+  test("a confirmed lock with only unavailable kits cannot infer a sale or propose a different GPU", async () => {
+    const id = "run_missing13";
+    api.runAnswers.set(id, { state: "confirmed", kit_state: "locked" });
+    api.detailAnswers.set(id, { ...ONE_JOB, kits: [
+      { gpu_kind: "unit-a", kit_id: null, state: "not_offered", not_offered_why: "result_not_read" },
+    ] });
+    const status = await cli(["run", id, "--json"]);
+    expect(status.doc.human).toBeUndefined();
+    expect(status.doc.next).toBeUndefined();
+    const before = api.seen.length;
+    for (const gpu of ["unit-a", "unit-b"]) {
+      const r = await cli(["kit", "pull", id, "--gpu", gpu, "--no-send", "--json"]);
+      expect(r.code).toBe(3);
+      expect(r.doc.error.code).toBe("kit_not_offered");
+      expect(r.doc.error.hint).toContain(`rightnow run ${id}`);
+      expect(r.doc.error.hint).not.toContain("kit pull");
+    }
+    expect(api.seen.slice(before).some((x) => x.path.endsWith("/kit"))).toBe(false);
+  });
+
   test("a kit's gain is the percent the run confirmed, as RightNow sends it: never below zero and never worked out from the readings", async () => {
     const id = "run_onejob11";
     api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", order: { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 1, engine: "vllm", engine_version: "0.11.0" } });
@@ -1385,14 +1470,15 @@ describe("the one job on the run detail and the kit per GPU type", () => {
 
   test("the cost is three figures, held, charged and returned, in --json as in a terminal: no work fee, no GPU time and never a rate", async () => {
     const id = "run_onejob03";
-    api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", waiting_on: "payment", step: { code: "buy_kit", who: "customer", until_utc: null } });
+    api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", waiting_on: "payment", pay_url: runPage(id), step: { code: "buy_kit", who: "customer", until_utc: null } });
     // The settled hold's bill as RightNow serves it: a rate or any other member is never read.
     api.detailAnswers.set(id, { ...ONE_JOB, cost: { work_fee_cents: 45500, held_cents: 50000, used_cents: 1000, returned_cents: 3500, rate: 1000,
       gpu: [{ stage: "optimize", gpu_kind: "b200", count: 1, seconds: 3600, cents: 1000, rate: 1000 }, { stage: "IGNORE", gpu_kind: "b200", count: 1, seconds: 60, cents: 17 }, { stage: "scout", gpu_kind: "B 200", count: 1, seconds: 1, cents: 1 }] } });
     const r = await cli(["run", id, "--json"]);
     expect(r.doc.data.one_job.cost).toEqual({ held_cents: 50000, charged_cents: 46500, returned_cents: 3500 });
     expect(r.out).not.toMatch(/work_fee|used_cents|45500|"seconds"|"stage"|"gpu":/);
-    expect(r.doc.human?.action).toBe("pay");
+    // Contradictory GPU sale rows cannot authorize a new payment.
+    expect(r.doc.human).toBeUndefined();
     const t = await cli(["run", id]);
     expect(t.out).toMatch(/^ {2}held +\$500\.00$/m);
     expect(t.out).toMatch(/^ {2}charged +\$465\.00$/m);
@@ -1472,7 +1558,12 @@ describe("the one job on the run detail and the kit per GPU type", () => {
       expect(e).toBeInstanceOf(CliError);
       expect([(e as CliError).code, (e as CliError).exit]).toEqual(["kit_not_offered", "refused"]);
       expect((e as CliError).message).toBe("RightNow sent this run's kit for NVIDIA B200, not a kit for the GPU type --gpu names, so nothing was downloaded.");
-      expect((e as CliError).hint).toBe(`Nothing was downloaded. This run's kit is for 1x NVIDIA B200: pull it on a Linux machine with that GPU, with rightnow kit pull ${id}.`);
+      expect((e as CliError).hint).toContain("1x NVIDIA B200");
+      expect((e as CliError).hint).toContain("--gpu");
+      expect((e as CliError).hint).toContain("--dir");
+      expect((e as CliError).hint).not.toContain(at);
+      expect((e as CliError).hint).not.toMatch(/rightnow (kit pull|deploy)/);
+      expect((e as CliError).next).toBeUndefined();
       expect(api.archiveHits).toBe(hits);
       expect(existsSync(at) ? readdirSync(at) : []).toEqual([]);
       expect(api.reports.filter((r) => r.id === id)).toEqual([]);
@@ -1575,7 +1666,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
     const id = "run_live003";
     api.runAnswers.set(id, { state: "no_gain", kit_state: "none", terms_version: "2026-12-05.5" });
     try {
-      for (const [why, said] of [["nothing_judged", "No optimization was tested in this run."], ["kernel_work_cut", "Our side cut this run short."], ["answers_changed", "The optimized version did not keep its outputs identical to stock."], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified."], [null, "No faster version passed the checks."]] as const) {
+      for (const [why, said] of [["nothing_judged", "No optimization was tested in this run."], ["kernel_work_cut", "Our side cut this run short."], ["answers_changed", "The optimized version did not keep its outputs identical to stock."], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified."], [null, "The reason was not reported."]] as const) {
         api.liveAnswers.set(id, liveOf({ phase: "ended", result: "no_gain", no_gain_why: why }));
         const t = await cli(["run", id]);
         expect(t.code, String(why)).toBe(0);
@@ -1634,22 +1725,23 @@ describe("the run as its page shows it (the detail's live view)", () => {
     const id = "run_live006";
     const result = (more: Record<string, unknown>) => ({ rows: [], headline: null, end: { result: "gain_confirmed" }, ...more });
     try {
-      // RightNow's yes on an exact grade of a confirmed result: identical on the tested requests, and what that covers.
+      // The grade and equality word cannot stand in for a missing comparison.
       api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: result({ grade: { word: "exact" }, identical_on_tested: true }) });
       const yes = await cli(["run", id]);
-      expect(yes.out).toMatch(IDENTICAL);
-      expect(yes.out.match(/Identical means/g)).toHaveLength(1);
+      expect(yes.out).toContain("result unconfirmed");
+      expect(yes.out).not.toMatch(IDENTICAL);
       // An exact grade alone, or RightNow's no, says nothing about the outputs.
       for (const more of [{ grade: { word: "exact" } }, { grade: { word: "exact" }, identical_on_tested: false }, { grade: { word: "exact" }, identical_on_tested: "true" }, { grade: null, identical_on_tested: true }, { grade: { word: "IGNORE" }, identical_on_tested: true }]) {
         api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: result(more) });
         const t = await cli(["run", id]);
         expect(t.out, JSON.stringify(more)).not.toMatch(/outputs|identical/i);
       }
-      // A tiny grade: a tiny difference on the tested requests, whatever else is said, and no identical sentence.
+      // A tiny grade does not establish exact agreement.
       for (const identical of [true, false, undefined]) {
         api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: result({ grade: { word: "tiny" }, ...(identical === undefined ? {} : { identical_on_tested: identical }) }) });
         const t = await cli(["run", id]);
-        expect(t.out, String(identical)).toMatch(/^ {2}outputs +a tiny difference on the tested requests$/m);
+        if (identical) expect(t.out).toContain("result unconfirmed");
+        else expect(t.out, String(identical)).toMatch(/^ {2}outputs +a tiny difference on the tested requests$/m);
         expect(t.out, String(identical)).not.toMatch(/identical/i);
       }
       // Never from a run that is not confirmed yet: a try or a provisional row proves nothing.
@@ -1658,13 +1750,14 @@ describe("the run as its page shows it (the detail's live view)", () => {
         expect((await cli(["run", id])).out, state).not.toMatch(/outputs|identical/i);
       }
       // A live view's own outputs word proves nothing either; with RightNow's yes the row comes once, in the view's rows.
-      api.liveAnswers.set(id, { ...liveOf({ phase: "ended", stage: "done", result: "gain_confirmed",
-        best: { stock_ms_per_token: 14.2, best_ms_per_token: 12.4, gain_pct: 12.5, at_load: 8, outputs: "identical", confirmed: true } }) });
+      const best = { stock_ms_per_token: 14.2, best_ms_per_token: 12.4, gain_pct: 12.5, at_load: 8, outputs: "identical", confirmed: true };
+      api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best }));
       api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: result({ grade: { word: "exact" } }) });
       expect((await cli(["run", id])).out).not.toMatch(/outputs|identical/i);
-      api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: result({ grade: { word: "exact" }, identical_on_tested: true }) });
+      api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: result({ grade: { word: "exact" }, best, identical_on_tested: true }) });
       const both = await cli(["run", id]);
       expect(both.out).toMatch(IDENTICAL);
+      expect(both.out.match(/Identical means/g)).toHaveLength(1);
       expect(both.out.match(/^ {2}outputs /gm)).toHaveLength(1);
       for (const t of [yes, both]) expect(t.out).not.toMatch(/bit-identical|bit for bit|tested outputs/i);
     } finally {
@@ -1673,7 +1766,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
     }
   });
 
-  test("a pair of rates comes only from result.best, on the gain's basis: never the headline's rates, and else the gain beside its load", async () => {
+  test("a pair of rates comes only from a repeated comparison, never from the headline or one reading alone", async () => {
     const id = "run_live007";
     const row = { metric: "tokens_per_second_per_user", percentile: 50, concurrency: 8, stock: 100, ours: 110, state: "confirmed" };
     const best = { stock_ms_per_token: 14.2, best_ms_per_token: 12.4, gain_pct: 12.5, at_load: 8, outputs: "identical", confirmed: true };
@@ -1683,34 +1776,111 @@ describe("the run as its page shows it (the detail's live view)", () => {
       const bare = await cli(["run", id]);
       expect(bare.out).not.toMatch(/^ {2}(measured|stock|ours|yours) /m);
       expect(bare.out).not.toMatch(/\b110\b|faster/);
-      // result.best: stock beside ours, both on the gain's basis, and the gain as given.
-      api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: { grade: { word: "exact" }, headline: row, rows: [row], end: { result: "gain_confirmed" }, best: { ...best, kernel: "fused_attention_v3" } } });
+      const ratedSummary = { state: "confirmed", kit_state: "ready", result: { grade: { word: "exact" }, headline: row,
+        rows: [row], end: { result: "gain_confirmed" }, best: { ...best, kernel: "fused_attention_v3" }, identical_on_tested: true } };
+      api.runAnswers.set(id, ratedSummary);
+      const single = await cli(["run", id]);
+      expect(single.out).not.toMatch(/faster|identical|fused/);
+      expect(single.out).toMatch(/run stock +14\.20 ms a token at 8/);
+      api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best }));
       const rated = await cli(["run", id]);
       expect(rated.out).toMatch(/^ {2}stock +14\.20 ms a token at 8$/m);
       expect(rated.out).toMatch(/^ {2}yours +12\.40 ms a token at 8, 12\.50% faster than stock$/m);
       expect(rated.out).not.toMatch(/fused|\b110\b/);
-      // A live view beside it: its own rates give way to result.best's.
+      // Neither snapshot can override a conflicting gain.
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed",
         best: { stock_ms_per_token: 14, best_ms_per_token: 12, gain_pct: 16.67, at_load: 8, outputs: "identical", confirmed: true } }));
       const viewed = await cli(["run", id]);
-      expect(viewed.out).toMatch(/^ {2}stock +14\.20 ms a token at 8$/m);
-      expect(viewed.out).toMatch(/^ {2}yours +12\.40 ms a token at 8, 12\.50% faster than stock$/m);
-      expect(viewed.out).not.toContain("16.67");
-      // The live view alone: its gain beside its load, no rate.
+      expect(viewed.out).toMatch(/run stock +14\.20 ms a token at 8/);
+      expect(viewed.out).toMatch(/live stock +14\.00 ms a token at 8/);
+      expect(viewed.out).not.toMatch(/faster|16\.67|12\.50|identical/);
+      // A live comparison by itself cannot confirm the gain.
       api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: { grade: { word: "exact" }, headline: row, rows: [row], end: { result: "gain_confirmed" } } });
       const own = await cli(["run", id]);
-      expect(own.out).toMatch(/^ {2}yours +16\.67% faster than stock at 8$/m);
-      expect(own.out).not.toMatch(/^ {2}stock /m);
+      expect(own.out).toMatch(/live stock +14\.00 ms a token at 8/);
+      expect(own.out).not.toMatch(/faster|16\.67|identical/);
       // --json hands on result.best and RightNow's yes when it sends them, its members alone, and nothing when it does not.
-      api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: { grade: { word: "exact" }, headline: row, rows: [row], end: { result: "gain_confirmed" }, best: { ...best, kernel: "fused_attention_v3" }, identical_on_tested: true } });
+      api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best }));
+      api.runAnswers.set(id, ratedSummary);
       const j = await cli(["run", id, "--json"]);
       expect(j.doc.data.result).toEqual({ grade: "exact", headline: row, rows: [row], end: "gain_confirmed", identical_on_tested: true, best });
       api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: { grade: { word: "exact" }, headline: row, rows: [row], end: { result: "gain_confirmed" }, best: { at_load: 8 }, identical_on_tested: "yes" } });
       const none = await cli(["run", id, "--json"]);
-      expect(none.doc.data.result).toEqual({ grade: "exact", headline: row, rows: [row], end: "gain_confirmed" });
+      expect(none.doc.data).toMatchObject({ result: null, review_required: true, live: { best: null } });
     } finally {
       api.runAnswers.delete(id);
       api.liveAnswers.delete(id);
+    }
+  });
+
+  test("a terminal result overrides both stale purchase and stale delivery in the run and wait", async () => {
+    const id = "run_stale01";
+    const cases: [Record<string, unknown>, number, string][] = [
+      [{ state: "failed", step: "buy_kit" }, 1, "failed"],
+      [{ state: "no_gain", step: "pull_kit" }, 3, "no_gain"],
+      [{ state: "stopped", step: "verify_kit" }, 9, "ended"],
+      [{ state: "cancelled", step: "pay_run" }, 9, "ended"],
+      [{ state: "confirmed", end: "kit_not_taken", step: "buy_kit" }, 9, "ended"],
+      [{ state: "confirmed", end: "stopped", step: "pull_kit" }, 9, "ended"],
+      [{ state: "confirmed", end: "run_cancelled", step: "buy_kit" }, 9, "ended"],
+      [{ state: "confirmed", run_cancelled: true, step: "pull_kit" }, 9, "ended"],
+      [{ state: "confirmed", stop_settle: { reason: "stopped" }, step: "kit_clearing" }, 9, "ended"],
+    ];
+    try {
+      for (const [sample, exit, outcome] of cases) {
+        const key = JSON.stringify(sample);
+        api.runAnswers.set(id, { ...sample, kit_state: "ready", kit: { kit_id: "kit_stale01", state: "ready" } });
+        const r = await cli(["run", id, "--wait", "--until", "done", "--timeout", "1", "--json"]);
+        expect(r.code, key).toBe(exit);
+        expect(r.doc.data, key).toMatchObject({ id, outcome, settled: true, kit_state: "unknown", step: null, kit: null });
+        expect(r.doc.next, key).toBeUndefined();
+        expect(r.doc.human, key).toBeUndefined();
+        const plain = await cli(["run", id]);
+        expect(plain.out + plain.err, key).not.toMatch(/rightnow (?:deploy|kit pull|kit verify)|kit +ready|your step:|buy the kit/i);
+      }
+      // A past stop request or host event alone never takes away the confirmed result.
+      api.runAnswers.set(id, { state: "confirmed", step: "pull_kit", kit: { kit_id: "kit_current", state: "ready" }, kit_state: "ready", stop_requested_at: "2026-12-01T10:00:00Z",
+        stop_settle: null, events: [{ source: "host", step: "host_ended", action: "buyer_stopped" }] });
+      const open = await cli(["run", id, "--wait", "--until", "done", "--json"]);
+      expect(open.doc.data.outcome).toBe("kit_ready");
+      expect(open.doc.next?.[0]?.tool).toBe(servesKits() ? "rightnow_kit_pull" : "rightnow_deploy");
+    } finally {
+      api.runAnswers.delete(id);
+    }
+  }, 30_000);
+
+  test("a current hold, payment or measurement cannot settle on an older ready kit", async () => {
+    const id = "run_stale02";
+    const session = sessionFor(api.url);
+    const cases: [Record<string, unknown>, "timeout" | "payment"][] = [
+      [{ state: "measuring", step: "measuring" }, "timeout"],
+      [{ state: "confirmed", held_at: "2026-12-01T10:00:00Z", step: "pull_kit" }, "timeout"],
+      [{ state: "confirmed", step: "in_review" }, "timeout"],
+      [{ state: "confirmed", waiting_on: "review", step: "buy_kit" }, "timeout"],
+      [{ state: "confirmed", step: "kit_locked" }, "payment"],
+      [{ state: "confirmed", step: "buy_kit", pay_url: runPage(id), kit: { kit_id: "kit_stale02", state: "locked" } }, "payment"],
+      [{ state: "confirmed", step: "kit_clearing" }, "payment"],
+      [{ state: "verified", step: "kit_clearing", kit_state: "payment_pending" }, "payment"],
+    ];
+    try {
+      for (const [sample, expected] of cases) {
+        api.runAnswers.set(id, { kit_state: "ready", ...sample });
+        const first = await readRun(session, id);
+        const key = JSON.stringify(sample);
+        const clock = testClock(() => {});
+        const w = await waitForRun({ session, id, first, capS: 1, clock, until: "settled" });
+        expect(w.settled, key).toBe(false);
+        expect(outcomeOf(w), key).toBe(expected);
+        if (sample.kit_state === "payment_pending") continue; // An explicit clearing payment can wait on a GPU host.
+        const r = await cli(["run", id, "--json"]);
+        expect(JSON.stringify(r.doc.next ?? []), key).not.toMatch(/rightnow_(deploy|kit_pull)/);
+        if (expected === "timeout") {
+          expect(r.doc.human, key).toBeUndefined();
+          expect(r.doc.data.kit_state, key).not.toBe("ready");
+        }
+      }
+    } finally {
+      api.runAnswers.delete(id);
     }
   });
 
@@ -1722,6 +1892,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       for (const held of [
         { step: { code: "held", who: "us", until_utc: null }, held_at: "2026-12-15T10:00:00Z" },
         { waiting_on: "review" },
+        { step: "in_review" },
         { waiting_on: "review", step: { code: "in_review", who: "us", until_utc: null } },
       ]) {
         api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result, ...held });
@@ -1803,12 +1974,32 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect(w.doc.data.outcome).toBe("ended");
       expect(w.doc.human).toBeUndefined();
       expect((await cli(["run", id, "--wait", "--until", "done", "--timeout", "30"])).out).toMatch(/Ended after [^:]+: no kit is sold for this result\./);
-      // The same run with no end, or with an end this CLI does not know, waits on its payment as before.
+      // A locked label alone cannot request a payment, even with a confirmed result.
       for (const more of [{}, { end: "something_new" }]) {
         api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", result, ...more });
         const plain = await cli(["run", id, "--json"]);
-        expect(plain.doc.human?.action, JSON.stringify(more)).toBe("pay");
+        expect(plain.doc.human, JSON.stringify(more)).toBeUndefined();
         expect(plain.doc.data.kit_not_taken, JSON.stringify(more)).toBeUndefined();
+        api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", result, ...more, step: "buy_kit", pay_url: runPage(id) });
+        const partial = await cli(["run", id, "--json"]);
+        expect(partial.doc.human, JSON.stringify(more)).toBeUndefined();
+        expect(partial.doc.data).toMatchObject({ review_required: true, step: null });
+        // A legacy summary with a Buy step but no result can only point to the run.
+        api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", result: undefined, ...more,
+          waiting_on: "payment", step: "buy_kit", pay_url: runPage(id) });
+        const legacy = await cli(["run", id, "--json"]);
+        expect(legacy.code).toBe(EXIT.refused);
+        expect(legacy.doc.data).toMatchObject({ id, run_url: runPage(id), review_required: true, step: null });
+        expect(legacy.doc.data.waiting_on).not.toBe("payment");
+        expect(legacy.doc.human).toBeUndefined();
+        expect(legacy.doc.next).toBeUndefined();
+        const sale = fakeMeasuredOffer(api, id, runPage(id));
+        api.runAnswers.set(id, { ...sale, ...more });
+        const valid = await cli(["run", id, "--json"]);
+        expect(valid.code).toBe(0);
+        expect(valid.doc.human, JSON.stringify(more)).toMatchObject({ action: "pay", run: id, link: runPage(id) });
+        api.liveAnswers.delete(id);
+        api.detailAnswers.delete(id);
       }
       // The buyer's Stop and cancel read from the run read alone, with no live view and no events.
       api.runAnswers.set(id, { state: "failed", kit_state: "locked", result: null, run_cancelled: false, end: "stopped" });
@@ -1819,6 +2010,8 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect((await cli(["run", id])).out).toContain("Cancelled before it started, so there is no kit.");
     } finally {
       api.runAnswers.delete(id);
+      api.liveAnswers.delete(id);
+      api.detailAnswers.delete(id);
     }
   });
 });

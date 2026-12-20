@@ -273,18 +273,36 @@ jobs:
         run: |
           set -eu
           publish() {
-            # --provenance: a run that cannot attest where the package was built fails instead of publishing.
-            if out=$(npm publish --access public --ignore-scripts --provenance "$1" 2>&1); then echo "$out" | tail -n 3; return 0; fi
-            echo "$out" | tail -n 20
-            # A rerun finds what the first run already published: done only if npm holds these exact bytes.
-            if echo "$out" | grep -q "cannot publish over the previously published versions"; then
-              name=$(tar -xzOf "$1" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8")).name)')
-              have=$(npm view "$name@$V" dist.integrity --prefer-online)
-              want="sha512-$(openssl dgst -sha512 -binary "$1" | base64 -w0)"
-              [ "$have" = "$want" ] || { echo "::error::npm holds other bytes for $name@$V"; return 1; }
-              echo "already on npm, byte for byte: $name@$V"
-              return 0
-            fi
+            local name want code out attempt
+            # Check each result explicitly. Bash disables errexit inside a function called as a condition.
+            name=$(set -o pipefail; tar -xzOf "$1" package/package.json 2>/dev/null | node -e '
+              const p = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              if (p.version !== process.argv[1] || typeof p.name !== "string" || !/^(?:@[a-z0-9-]+\/)?[a-z0-9-]+$/.test(p.name)) process.exit(1);
+              process.stdout.write(p.name)' "$V" 2>/dev/null) || { echo "::error::cannot read npm package identity"; return 1; }
+            want=$(set -o pipefail; openssl dgst -sha512 -binary "$1" 2>/dev/null | base64 -w0 2>/dev/null) || { echo "::error::cannot hash $name@$V"; return 1; }
+            [[ "$want" =~ ^[A-Za-z0-9+/]{86}==$ ]] || { echo "::error::invalid package hash for $name@$V"; return 1; }
+            for attempt in first recheck; do
+              code=$(curl -q -s --proto '=https' --tlsv1.2 --retry 3 --max-time 30 -o "$RUNNER_TEMP/npm-version.json" -w '%{http_code}' \
+                "https://registry.npmjs.org/${name/\//%2f}/$V" 2>/dev/null) || { echo "::error::cannot read npm for $name@$V"; return 1; }
+              case "$code" in
+                200)
+                  node -e 'const m = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+                    if (m.name !== process.argv[2] || m.version !== process.argv[3] || m.dist?.integrity !== process.argv[4]) process.exit(1);' \
+                    "$RUNNER_TEMP/npm-version.json" "$name" "$V" "sha512-$want" 2>/dev/null || { echo "::error::cannot confirm identical npm bytes for $name@$V"; return 1; }
+                  echo "already on npm, byte for byte: $name@$V"
+                  return 0 ;;
+                404)
+                  [ "$attempt" = first ] || { echo "::error::npm conflict still unresolved for $name@$V"; return 1; }
+                  # Keep --provenance mandatory and never echo npm output into the release log.
+                  if out=$(npm publish --access public --ignore-scripts --provenance "$1" 2>&1); then echo "published $name@$V"; return 0; fi
+                  # An immutable-version conflict can also arrive as E403. Check the winner once, with the same registry read.
+                  case "$out" in
+                    *"cannot publish over the previously published versions"*|*EPUBLISHCONFLICT*) ;;
+                    *) echo "::error::npm publish failed for $name@$V"; return 1 ;;
+                  esac ;;
+                *) echo "::error::unexpected npm response for $name@$V"; return 1 ;;
+              esac
+            done
             return 1
           }
           names=""
@@ -359,6 +377,10 @@ jobs:
           {
             echo "rightnow $V"
             echo
+            if [ -f "release-notes/$V.md" ]; then
+              cat "release-notes/$V.md"
+              echo
+            fi
             echo "Install with the signature-checked installer:"
             echo
             echo '    curl -fsSL https://www.rightnowai.co/cli/install.sh | sh'

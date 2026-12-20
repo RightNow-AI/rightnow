@@ -37,6 +37,49 @@ function body(over: Partial<VerifyBody> = {}): VerifyBody {
 }
 
 describe("judge: the kit's verify rules, read again on the server", () => {
+  // The bodies a program leaves, and the order the two judges share.
+  const held = (under_load: "same" | "changed" | null = "same", grade: "exact" | "differs" = "exact") => ({ up: true, parity: { grade, prompts: 8, same: grade === "exact" ? 8 : 7 }, under_load });
+  /** Begun, and it did not come up. (A side never begun is null.) */
+  const down = { up: false, parity: { grade: null, prompts: null, same: null }, under_load: null };
+  const v2 = (over: Partial<VerifyBody> = {}) => {
+    const b = body({ schema: "rightnow-verify.v2", stopped: null, closeness: null, stock: held(), ours: held(), ...over });
+    return { ...b, loads: b.loads.map((l) => ({ confirmed: true, ...l })) };
+  };
+  const rows: [string, Partial<VerifyBody>, string, string][] = [
+    ["whole, as sold", {}, "verified", "verified"],
+    ["an answer changed with several at once", { ours: held("changed") }, "failed", "answers_changed"],
+    ["a check prompt changed", { ours: held("same", "differs") }, "failed", "answers_changed"],
+    ["it changed, and then the time ran out", { ours: held("changed"), stopped: "time", loads: [], engaged: null }, "failed", "answers_changed"],
+    ["out of time in the kit's side", { ours: null, engaged: null, stopped: "time", loads: [] }, "not_comparable", "check_incomplete"],
+    ["out of time in stock's side", { stock: null, ours: null, engaged: null, stopped: "time", loads: [] }, "not_comparable", "check_incomplete"],
+    ["out of time with both up", { stock: held(null), ours: held(null), stopped: "time", loads: [] }, "not_comparable", "check_incomplete"],
+    ["the kit's answer changed beside a stock side that is not whole", { stock: held(null), ours: held("changed"), stopped: "time", loads: [] }, "not_comparable", "check_incomplete"],
+    ["the cache was not confirmed", { ours: null, engaged: null, stopped: "cache", loads: [] }, "not_comparable", "check_incomplete"],
+    ["stock itself changed with several at once", { stock: held("changed"), ours: held("changed") }, "not_comparable", "stock_answers_differ"],
+    ["the engine does not start here even without the kit", { stock: down, ours: null, engaged: null, stopped: "start", loads: [] }, "not_comparable", "stock_did_not_serve"],
+    ["the kit changed an answer, and then stock did not start", { stock: down, ours: held("changed"), stopped: "start", loads: [] }, "not_comparable", "stock_did_not_serve"],
+    ["the engine with the kit went first and did not start", { stock: null, ours: down, engaged: null, stopped: "start", loads: [] }, "not_comparable", "check_incomplete"],
+    ["it did not start, beside a stock that came up and answered exactly, its waves not whole", { stock: held(null), ours: down, engaged: null, stopped: "start", loads: [] }, "failed", "kit_did_not_serve"],
+    ["a load we did not measure, not confirmed", { loads: [...v2().loads, { ...v2().loads[0]!, in_flight: 4096, confirmed: false }] }, "verified", "verified"],
+    ["the kit's side was never begun, and an engine did not start", { ours: null, engaged: null, stopped: "start", loads: [] }, "not_comparable", "check_incomplete"],
+    ["the kit's side was never begun in a check that says it ran whole", { ours: null, engaged: null, stopped: null, loads: [] }, "not_comparable", "check_incomplete"],
+    ["it did not start, beside a stock whose answers do not hold", { stock: held("same", "differs"), ours: down, engaged: null, stopped: "start", loads: [] }, "not_comparable", "stock_answers_differ"],
+    ["it starts without the kit and not with it", { ours: down, engaged: null, stopped: "start", loads: [] }, "failed", "kit_did_not_serve"],
+    ["a whole check that did not read several at once", { ours: held(null) }, "not_comparable", "check_incomplete"],
+    ["another GPU is said before why it ended", { stopped: "time", machine: null }, "not_comparable", "other_gpu"],
+    ["another engine build is said before why it ended", { stopped: "time", engine: { name: "vllm", version: "0.12.0" } }, "not_comparable", "other_engine"],
+  ];
+  for (const [name, over, verdict, reason] of rows) test(`v2, ${name}: ${reason}`, () => expect(judge(D, v2(over))).toMatchObject({ verdict, reason }));
+  test("v2, a load the program did not confirm on both sides: not_confirmed, before any speed is asked", () => {
+    const b = v2();
+    b.loads[1] = { ...b.loads[1]!, confirmed: false, gain: 0.5 };
+    expect(judge(D, b)).toMatchObject({ verdict: "not_comparable", reason: "not_confirmed" });
+  });
+  test("v1 is judged by its numbers, as it was", () => {
+    expect(judge(D, body())).toMatchObject({ verdict: "verified" });
+    expect(judge(D, body({ ours: null }))).toMatchObject({ verdict: "failed", reason: "kit_did_not_serve" });
+  });
+
   test("two engine runs that did not start from one driver cache state are not compared", () => {
     const j = judge(D, body({ driver_cache: { state: "differs", gain_comparable: false } }));
     expect([j.verdict, j.reason]).toEqual(["not_comparable", "driver_cache_differs"]);

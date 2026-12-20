@@ -266,7 +266,8 @@ describe("a sign-in that replaces another", () => {
     expect(done.code).toBe(0);
     expect(done.doc.data).toMatchObject({ state: "signed_in", already: false });
     expect(api.revoked).toEqual([]);
-    const old = (await saved(api.url, "config-new"))!.refresh_token;
+    const prior = (await saved(api.url, "config-new"))!;
+    const old = prior.refresh_token;
 
     const fresh = await cli(api.url, "config-new", "login", "--new", "--json");
     expect(fresh.doc.data).toMatchObject({ state: "pending" });
@@ -277,7 +278,7 @@ describe("a sign-in that replaces another", () => {
     expect(renewed.out + renewed.err).not.toContain("revoke");
     const now = (await saved(api.url, "config-new"))!.refresh_token;
     expect(now).not.toBe(old);
-    expect(api.revoked).toEqual([old]);
+    expect(api.revoked).toEqual([prior.access_token, old]);
     // The replaced sign-in no longer refreshes anywhere; the new one is untouched.
     const spent = await fetch(api.url + "/token/refresh", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify({ refresh_token: old, client_id: "rightnow-cli" }) });
     expect(spent.status).toBe(400);
@@ -298,7 +299,7 @@ describe("a sign-in that replaces another", () => {
     expect(res.headers.get("location")).toBe("/done");
     const creds = await waiting;
     expect(creds.refresh_token).not.toBe(old.refresh_token);
-    expect(api.revoked.slice(revokedBefore)).toEqual([old.refresh_token]);
+    expect(api.revoked.slice(revokedBefore)).toEqual([old.access_token, old.refresh_token]);
     expect((await store.read(env))?.refresh_token).toBe(creds.refresh_token);
     // The sign-in names the page it came from (its request id's hash, on disk only), and no other page.
     expect(await store.readRedeemed(bw.link.slice(bw.link.indexOf("#") + 1), env)).toEqual(creds);
@@ -1026,6 +1027,9 @@ describe("login --workspace when another terminal saves a sign-in right after th
       // The machine is signed in to another workspace now, and the call says so.
       expect(r.code).toBe(4);
       expect(r.doc.error?.code).toBe("other_workspace");
+      expect(r.doc).not.toHaveProperty("next");
+      expect(r.doc).not.toHaveProperty("human");
+      expect(r.doc.error?.hint).toContain("Leave the current sign-in unchanged");
       // That sign-in is not this call's: it stays saved, and RightNow was never asked to end it.
       expect(await saved(proxy.url, config)).toEqual(theirs);
       expect(api.revoked).not.toContain(theirs!.refresh_token);

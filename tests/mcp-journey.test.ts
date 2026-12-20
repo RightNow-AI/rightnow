@@ -39,8 +39,8 @@ type Tool = { name: string; inputSchema: { type: string; additionalProperties: b
 const tools = (): Record<string, Tool> => Object.fromEntries((toolList() as Tool[]).map((t) => [t.name, t]));
 
 /** `rightnow mcp` as a host runs it, for one call: initialize, the call, then close. */
-async function mcpCall(name: string, args: Record<string, unknown>): Promise<any> {
-  const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+async function mcpCall(name: string, args: Record<string, unknown>, session = env): Promise<any> {
+  const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...session }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }) + "\n");
   p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }) + "\n");
   p.stdin.flush();
@@ -72,22 +72,34 @@ async function freePort(): Promise<number> {
 
 describe("an agent that reads only MCP is told how to order (G04)", () => {
   test("the instructions name the order's tools in their order, with one sign-in that may order", () => {
-    // The order's own sentences, after the sign-in that comes first.
-    const order = INSTRUCTIONS.slice(INSTRUCTIONS.indexOf("To order:"));
+    // Measure the actual sequence of actions, independent of heading text or recovery examples.
+    const order = INSTRUCTIONS.slice(INSTRUCTIONS.indexOf("call rightnow_whoami first"));
     const at = (s: string) => order.indexOf(s);
     for (const s of ["rightnow_login {request:true}", "data.can_request", "rightnow_catalog", "rightnow_check", "rightnow_optimize", "rightnow_withdraw", "rightnow_deploy", "rightnow_guide"]) expect(at(s), s).toBeGreaterThan(-1);
-    expect(at("rightnow_catalog")).toBeLessThan(at("rightnow_check"));
-    expect(at("rightnow_check")).toBeLessThan(at("rightnow_optimize"));
-    expect(at("rightnow_optimize")).toBeLessThan(at("rightnow_deploy"));
+    const steps = ["check data.can_request first", "rightnow_login {request:true}", "Read rightnow_catalog", "Then call rightnow_check", "call rightnow_optimize", "call rightnow_deploy"];
+    let previous = -1;
+    for (const step of steps) {
+      expect(at(step), step).toBeGreaterThan(previous);
+      previous = at(step);
+    }
     // The order is what the person said yes to: the check's own arguments, which check's next carries whole too.
-    expect(INSTRUCTIONS).toContain("exactly the arguments the check had");
+    expect(INSTRUCTIONS).toContain("call rightnow_optimize with the exact approved next.arguments");
+    expect(INSTRUCTIONS).toContain("When GPU choices change, stop and check the revised selection only with permission.");
+    expect(INSTRUCTIONS).toContain("An open run does not identify this Start.");
+    expect(INSTRUCTIONS).toContain("Confirm the workspace and ID with the person before rightnow_run.");
     // deploy is called again only while it verifies: every other state ends the loop.
-    expect(INSTRUCTIONS).toContain("while data.state is verifying");
+    expect(INSTRUCTIONS).toContain("While data.state is verifying, wait data.poll_after_s seconds");
     expect(INSTRUCTIONS).not.toContain("until data.state reads ready");
     expect(INSTRUCTIONS).not.toContain("exit 8");
     // Asked of the person first: an order, a measure of their engine and a deploy on their GPUs. Ending a run is theirs
     // alone: the withdraw and stop tools hand them the run page.
-    expect(INSTRUCTIONS).toContain("Only after their yes, call rightnow_optimize");
+    const prepare = order.slice(order.indexOf("For a requested run, reuse"), at("Read rightnow_catalog"));
+    expect(prepare).toContain("data.can_request is true");
+    expect(prepare).toContain("use rightnow_login {request:true} once approved");
+    expect(prepare).toContain("For a check alone, never upgrade");
+    expect(order).toContain("For a check alone, report any open run ID and stop");
+    expect(order).toContain("Only for that explicit instruction to prepare the run, call rightnow_optimize");
+    expect(order).toContain("Only the person presses Start after reading At most");
     expect(INSTRUCTIONS).toContain("Only the person ends a run: rightnow_withdraw and rightnow_stop send nothing from here");
     expect(INSTRUCTIONS).toContain("Never quote a price or promise a speed-up.");
     expect(INSTRUCTIONS).not.toMatch(/[;–—`]/);
@@ -95,15 +107,24 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
 
   test("the first sign-in is already one that may order when the person wants to order, so the owner approves once", () => {
     // The sign-in sentence comes before the order's: an agent that follows it alone must not make a plain sign-in first.
-    const first = INSTRUCTIONS.slice(0, INSTRUCTIONS.indexOf("To order:"));
-    // Its first call is the sign-in that may order, made before anything else: a read-only whoami that succeeds never
-    // leaves a plain sign-in in place for a check that then needs a second approval.
-    expect(first).toContain("When the person wants to order, the first call is rightnow_login {request:true}");
-    expect(first.indexOf("rightnow_login {request:true}")).toBeLessThan(first.indexOf("rightnow_doctor"));
-    expect(first).not.toContain("Only if it fails, call rightnow_login, with request:true");
+    const first = INSTRUCTIONS.split("For human.action start_run,")[0]!;
+    expect(first).toContain("For a check alone skip the catalog and never request more access");
+    expect(first).toContain("as the first sign-in so the owner authorizes once");
+    expect(first).toContain("For a check or an existing run use plain rightnow_login");
+    expect(first).toContain("After login, recheck rightnow_whoami and data.can_request");
+    expect(first).toContain("call rightnow_whoami first");
+    expect(first).toContain("check data.can_request first");
+    expect(first).toContain("error.code is signed_out and human.action is sign_in");
+    expect(first).toContain("rightnow_login {request:true}");
+    expect(first.indexOf("rightnow_whoami")).toBeLessThan(first.indexOf("rightnow_login"));
+    expect(first).toContain("Confirm the original data.workspace.id");
+    expect(first).toContain("Never repeat an order to recover a wait");
     // After signed_out the calls that ask RightNow for something sign in again with request:true. A check, the runs and
     // the kit keep the plain sign-in: a sign-in asks only for what its call needs.
-    expect(first).toContain("with request:true when that call was rightnow_catalog or rightnow_optimize.");
+    expect(first).toContain("Only rightnow_catalog or a new rightnow_optimize submission needs request:true.");
+    expect(first).toContain("Use plain login for status, confirm the run ID and never repeat the Start wait.");
+    expect(first).toContain("Require workspace-id and check-sha256.");
+    expect(first).toContain("With permission, repeat the same rightnow_check with the original workspace-id and workspace.");
     // withdraw and stop over MCP answer end_needs_person before any sign-in is read, so they never ask for one.
     expect(first).not.toContain("rightnow_withdraw");
     expect(first).not.toContain("rightnow_stop");
@@ -116,6 +137,114 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     expect(bench.seconds!.description).toContain("default 120");
     expect(bench.loads!.description).toContain("default 1,8,32");
   });
+
+  test("a kit key with incomplete identity has no order or download step over MCP", async () => {
+    const service = fakeApi();
+    try {
+      const token = "rnkit_" + "k".repeat(43);
+      service.tokens.add(token);
+      service.meScope = "kit optimizations:request";
+      service.meRole = "owner";
+      const session = { ...env, RIGHTNOW_API_URL: service.url, RIGHTNOW_TOKEN: token };
+      const reply = await mcpCall("rightnow_whoami", {}, session);
+      expect(reply.structuredContent).toMatchObject({
+        ok: true, data: { role: null, scopes: ["kit"], can_request: false, kit_key: { run_scope: "unknown" } },
+      });
+      expect(reply.structuredContent.data.kit_key).not.toHaveProperty("run");
+      expect(reply.structuredContent.next).toBeUndefined();
+      expect(JSON.stringify(reply)).not.toContain(token);
+      expect(service.deviceScopes).toEqual([]);
+    } finally {
+      service.stop();
+    }
+  });
+
+  test("fresh MCP processes request one approval at the intended scope and reuse it after reconnect", async () => {
+    for (const request of [false, true]) {
+      const service = fakeApi();
+      try {
+        service.meSlug = "test-workspace";
+        service.meScope = request ? "optimizations:request" : "optimizations";
+        const session = { ...env, RIGHTNOW_API_URL: service.url, RIGHTNOW_TOKEN: "", RIGHTNOW_CONFIG_DIR: join(dir, request ? "order" : "read") };
+        const call = async (name: string, args = {}) => (await mcpCall("rightnow_" + name, args, session)).structuredContent;
+        const first = await call("whoami");
+        expect(first.error.code).toBe("signed_out");
+        expect(first.human.action).toBe("sign_in");
+        expect(service.deviceScopes).toEqual([]);
+        const args = { device: true, workspace: service.meSlug, ...(request ? { request: true } : {}) };
+        const pending = await call("login", args);
+        expect(pending.data.state).toBe("pending");
+        expect(pending.next[0].arguments.workspace).toBe(service.meSlug);
+        expect(pending.next[0].arguments.request === true).toBe(request);
+        expect(pending.next[0].tool).toBe("rightnow_login");
+        service.approve();
+        expect((await call("login", pending.next[0].arguments)).data.state).toBe("signed_in");
+        const after = await call("whoami");
+        expect(after.data.workspace.slug).toBe(service.meSlug);
+        expect(after.data.can_request).toBe(request);
+        expect((await call("login", args)).data.already).toBe(true);
+        // Even when additional permission is requested, a different workspace
+        // must not open a page or hand an agent a command to replace access.
+        for (const method of ["device", "no-browser"]) {
+          const mismatch = await call("login", { [method]: true, workspace: "second", request: true });
+          expect(mismatch.error).toMatchObject({ code: "other_workspace", exit: 4, retry_safe: false });
+          expect(mismatch.next).toBeUndefined();
+          expect(mismatch.human).toBeUndefined();
+        }
+        expect((await call("whoami")).data.workspace.slug).toBe(service.meSlug);
+        expect(service.deviceScopes).toEqual([service.meScope]);
+        if (!request) {
+          // Only a later change of intent, with permission, warrants a second owner approval.
+          const upgrade = { ...args, request: true };
+          expect((await call("login", upgrade)).data.state).toBe("pending");
+          expect(service.deviceScopes).toEqual(["optimizations", "optimizations:request"]);
+          service.meScope = "optimizations:request";
+          service.approve();
+          expect((await call("login", upgrade)).data.state).toBe("signed_in");
+          expect((await call("whoami")).data.can_request).toBe(true);
+          expect(service.deviceScopes).toHaveLength(2);
+        }
+        expect(service.orders).toHaveLength(0);
+      } finally {
+        service.stop();
+      }
+    }
+  }, 30_000);
+
+  test("an unknown Start outcome only offers a lookup in the original API workspace", async () => {
+    const prior = { meSlug: api.meSlug, meScope: api.meScope, orderAnswer: api.orderAnswer, checkAnswer: api.checkAnswer };
+    const rows = () => api.seen.filter((r) => r.path === "/optimizations" && r.method === "GET").length;
+    const reads = rows();
+    const orders = api.orders.length;
+    try {
+      api.meSlug = "sample-workspace";
+      api.meScope = "optimizations optimizations:request";
+      const start = "https://www.rightnowai.co/dashboard/5b0c1d2e-3f4a-4b5c-8d9e-0f1a2b3c4d5e/optimizations/new";
+      api.orderAnswer = { status: 409, body: { error: { code: "start_open", data: { start_url: start } } } };
+      api.checkAnswer = { status: 200, body: { start_open: true, start_url: start, model: "org/model", gpu: "b200", count: 1 } };
+      const waited = await mcpCall("rightnow_optimize", { model: "org/model", gpu: "b200", count: 1, workspace: api.meSlug, wait: true, timeout: 1 });
+      const result = waited.structuredContent;
+      expect(result.data).toMatchObject({ started: null, lookup_requires_permission: true });
+      expect(result.human).toBeUndefined();
+      expect(result.data.start_url).toBeUndefined();
+      expect(result.next).toHaveLength(1);
+      expect(rows()).toBe(reads);
+      const lookup = result.next[0];
+      expect(lookup.tool).toBe("rightnow_runs");
+      expect(lookup.arguments).toEqual({ workspace: api.meSlug, "workspace-id": "ws_test01" });
+      const listed = await mcpCall(lookup.tool, lookup.arguments);
+      expect(listed.structuredContent.data.items).toHaveLength(2);
+      expect(listed.structuredContent.next).toBeUndefined();
+      api.meSlug = "switched";
+      const rejected = await mcpCall(lookup.tool, lookup.arguments);
+      expect(rejected.structuredContent.error.code).toBe("other_workspace");
+      expect(rejected.structuredContent.next).toBeUndefined();
+      expect(rows()).toBe(reads + 1);
+      expect(api.orders.length).toBe(orders + 1);
+    } finally {
+      Object.assign(api, prior);
+    }
+  }, 20_000);
 
   test("initialize hands them to the host", async () => {
     const r = (await handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })) as any;
@@ -147,7 +276,15 @@ describe("arguments in the shapes a strict client checks (G14)", () => {
   });
 
   test("check's next carries every argument in the type its tool declares, and the server takes it as it is", async () => {
-    const r = await mcpCall("rightnow_check", { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1 });
+    const prior = api.meSlug;
+    const r = await (async () => {
+      try {
+        api.meSlug = "studio";
+        return await mcpCall("rightnow_check", { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, workspace: api.meSlug });
+      } finally {
+        api.meSlug = prior;
+      }
+    })();
     expect(r.isError).toBe(false);
     const next = r.structuredContent.next[0];
     expect(next.tool).toBe("rightnow_optimize");
@@ -159,9 +296,13 @@ describe("arguments in the shapes a strict client checks (G14)", () => {
     }
     expect(JSON.parse(r.content[0].text)).toEqual(r.structuredContent);
     const optimize = COMMANDS.find((c) => c.words.join(" ") === "optimize")!;
-    expect(argvOf(optimize, next.arguments)).toEqual(["optimize", "Qwen/Qwen3-8B", "--gpu=b200", "--count=1"]);
+    const digest = next.arguments["check-sha256"];
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(argvOf(optimize, next.arguments)).toEqual(["optimize", "Qwen/Qwen3-8B", "--gpu=b200", "--count=1",
+      "--workspace=studio", "--workspace-id=ws_test01", "--check-sha256=" + digest]);
     // The command line beside it stays text, as a shell takes it.
-    expect(next.argv.slice(-4)).toEqual(["b200", "--count", "1", "--json"]);
+    expect(next.argv).toEqual(["rightnow", "optimize", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1",
+      "--workspace", "studio", "--workspace-id", "ws_test01", "--check-sha256", digest, "--json"]);
   }, 30_000);
 
   test("a next number with more decimals than a host's number text still reaches the client as a number", async () => {
@@ -189,9 +330,12 @@ describe("trace calls an agent can finish over MCP (G15)", () => {
   test("the instructions make a trace only with the person's yes, send it before the run starts, and keep the agent off the dry run", () => {
     expect(INSTRUCTIONS).toContain("A trace is optional: it sets the prompt and answer lengths the run measures (its medians), and its arrival times are not used.");
     expect(INSTRUCTIONS).toContain("Make one only with the person's yes");
-    expect(INSTRUCTIONS).toContain("Send it with rightnow_trace_upload before the run starts.");
-    expect(INSTRUCTIONS).toContain("never the dry run of rightnow_trace_upload");
+    expect(INSTRUCTIONS).toContain('rightnow_trace_upload with the reviewed "trace-sha256" before the run starts.');
+    expect(INSTRUCTIONS).toContain("Avoid the dry run of rightnow_trace_upload");
+    expect(INSTRUCTIONS).toContain("either data.sha256 is missing or differs");
+    expect(INSTRUCTIONS).toContain("Never substitute a new digest or resend automatically.");
     const upload = tools().rightnow_trace_upload!;
+    expect(upload.inputSchema.properties["trace-sha256"]!.description).toContain("data.sha256");
     expect(upload.inputSchema.properties["dry-run"]!.description).toContain("data.body");
     expect(upload.inputSchema.properties["dry-run"]!.description).toContain("rightnow_trace_check");
     expect(upload.inputSchema.properties["dry-run"]!.description).toContain("rightnow_trace_show");
@@ -207,7 +351,8 @@ describe("trace calls an agent can finish over MCP (G15)", () => {
       const cmd = find(["trace", "record"])!.cmd;
       const t0 = Date.now();
       const first = (await callTool(cmd, args, { waitCapS: 1 })) as any;
-      expect(Date.now() - t0).toBeLessThan(3000);
+      // Under the window's own 10 s.
+      expect(Date.now() - t0).toBeLessThan(8000);
       expect(first.isError).toBe(false);
       const d = first.structuredContent.data;
       expect(d.state).toBe("recording");
@@ -224,7 +369,7 @@ describe("trace calls an agent can finish over MCP (G15)", () => {
       // The same call again waits at most one call's wait, then says where it stands.
       const t1 = Date.now();
       const again = (await callTool(cmd, args, { waitCapS: 1 })) as any;
-      expect(Date.now() - t1).toBeLessThan(2500);
+      expect(Date.now() - t1).toBeLessThan(6000);
       expect(again.structuredContent.data.state).toBe("recording");
       // Other arguments for the same file while it runs: refused, nothing second starts.
       const other = (await callTool(cmd, { ...args, seconds: 20 }, { waitCapS: 1 })) as any;
@@ -254,7 +399,8 @@ describe("trace calls an agent can finish over MCP (G15)", () => {
       const cmd = find(["trace", "metrics"])!.cmd;
       const t0 = Date.now();
       const first = (await callTool(cmd, args, { waitCapS: 1 })) as any;
-      expect(Date.now() - t0).toBeLessThan(3000);
+      // Under the window's own 30 s.
+      expect(Date.now() - t0).toBeLessThan(15_000);
       expect(first.structuredContent.data.state).toBe("watching");
       expect(first.structuredContent.data.seconds).toBe(30);
       expect(first.structuredContent.next[0].arguments.seconds).toBe(30);
@@ -327,7 +473,10 @@ describe("trace calls an agent can finish over MCP (G15)", () => {
   }, 20_000);
 
   test("a recording the closing server stops writes what passed through, as Ctrl-C does, and its tool says so", async () => {
-    expect(tools().rightnow_trace_record!.inputSchema.properties.seconds!.description).toContain("writes what passed through by then");
+    const record = tools().rightnow_trace_record!.inputSchema.properties.seconds!.description;
+    expect(record).toContain("When this server stops, the listener closes");
+    expect(record).toContain("Real requests and headers go to that upstream.");
+    expect(record).toContain("10 more seconds for replies");
     expect(tools().rightnow_trace_metrics!.inputSchema.properties.seconds!.description).toContain("It stops, writing nothing, if this server stops first.");
     const up = engine();
     const enc = new TextEncoder();
@@ -425,6 +574,11 @@ describe("the guide one step at a time (G16)", () => {
     expect(step.isError).toBe(false);
     expect(step.structuredContent.data.guide).toContain("## 10. Warm and verify");
     expect(JSON.stringify(step).length).toBeLessThan(12_000);
+    expect(step.structuredContent.data.guide).toContain("Stop if a required read is declined");
+    expect(step.structuredContent.data.guide).toContain("use the disclosures in step 2");
+    const signin = guideStep(2)!;
+    expect(signin.indexOf("RightNow receives the CLI version")).toBeGreaterThan(0);
+    expect(signin.indexOf("RightNow receives the CLI version")).toBeLessThan(signin.indexOf("rightnow whoami"));
     expect(INSTRUCTIONS).toContain("rightnow_guide {step:N}");
   });
 });

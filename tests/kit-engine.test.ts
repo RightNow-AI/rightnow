@@ -1,23 +1,26 @@
+import { withBackground } from "./deploy-background.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { CliError } from "../src/core/errors.ts";
-import { emitError, errorBody, personHint, resultBody, shellQuote, type Io } from "../src/core/output.ts";
+import { emitError, errorBody, personHint, resultBody, type Io } from "../src/core/output.ts";
+import { pathWord } from "./path-word.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
-import { ENGINE_FILE, engineInstall, isEngineImage, isEngineWheels, keptEngine } from "../src/kit/engine.ts";
-import { openKit } from "../src/kit/local.ts";
+import { ANSWERED_REPOS, ENGINE_FILE, engineInstall, isEngineImage, isEngineWheels, keptEngine, signedEngine } from "../src/kit/engine.ts";
+import { openKit, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { checkKit, serverKit, verifyCommand, verifyKit } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile, type KitFixture } from "./fake-api.ts";
+import { withPlan } from "./verify-sample.ts";
 
 /**
  * Where the engine a kit was made for comes from (kit/engine.ts): two optional members in one exact shape each, read in
- * the signed list, the kit's own manifest.json and RightNow's answer beside the kit. The answer is not signed: it is read
- * only when neither signed place says anything, it may name only an image the engines' makers publish, and its lines are
+ * the outer signed list or RightNow's answer beside the kit. The unsigned answer is read
+ * only when the signed list says nothing. All images must come from an approved repository. Unsigned lines are
  * never a next step. When this machine's engine is another build, every kit step that says so gives the exact line. On the
  * right build nothing of it is printed.
  */
@@ -71,9 +74,10 @@ interface Where { signed?: Record<string, unknown>; own?: Record<string, unknown
 
 /** A kit pulled as `rightnow kit pull` pulls it, with the two members in the places `w` names. */
 async function pulled(run: string, w: Where = {}): Promise<string> {
-  const uk = ukManifest(null, { more: w.own });
+  const { uk, plan } = withPlan(ukManifest(null, { more: w.own }));
   const files: KitFile[] = [
     { path: "manifest.json", data: uk },
+    plan,
     { path: "serve.sh", data: Buffer.from("#!/bin/sh\necho serve\n"), executable: true },
     { path: "serve-stock.sh", data: Buffer.from("#!/bin/sh\necho stock\n") },
     { path: "verify/verify.py", data: Buffer.from('import shutil; shutil.copy("verify/out.json", "uk-verify-out.v1")\n') },
@@ -132,11 +136,45 @@ describe("the two members, each in one exact shape", () => {
     }
   });
 
-  test("the kit's own manifest.json takes them too: null is not said, and a malformed one is refused", async () => {
-    expect((await openKit(await pulled("run_eng002", { own: { engine_image: IMAGE, engine_wheels: null } }), keys)).engine).toEqual({ image: IMAGE, wheels: null, signed: true });
-    for (const [i, own] of [{ engine_image: "vllm:latest" }, { engine_wheels: "http://wheels.vllm.ai/" }].entries()) {
-      expect((await refused(pulled(`run_engown${i}`, { own }).then((d) => openKit(d, keys)))).code).toBe("kit_manifest_invalid");
+  test("an older inner manifest never supplies an installation source, even for a known repository", async () => {
+    for (const [i, own] of [
+      { engine_image: IMAGE, engine_wheels: WHEELS }, { engine_image: null }, { engine_image: OTHER_IMAGE },
+      { engine_image: "vllm:latest" }, { engine_wheels: "http://wheels.vllm.ai/" },
+    ].entries()) {
+      const dir = await pulled(`run_engown${i}`, { own });
+      expect((await openKit(dir, keys)).engine).toEqual({ image: null, wheels: null, signed: false });
+      const check = await checkKit(dir, { model }, { keys, machine: () => OLD, env: {}, platform: "linux" });
+      expect(check.data).not.toHaveProperty("engine_install");
+      expect(JSON.stringify(resultBody(check)) + check.text).not.toMatch(/docker pull|pip install|wheels\.vllm|vllm:latest/);
     }
+  });
+
+  test("inner values cannot suppress a checked answer or turn it into a signed next step", async () => {
+    for (const [i, own] of [
+      { engine_image: IMAGE, engine_wheels: WHEELS }, { engine_image: null, engine_wheels: null },
+      { engine_image: OTHER_IMAGE }, { engine_wheels: "invalid" },
+    ].entries()) {
+      const dir = await pulled(`run_engreply${i}`, { own, answer: { engine_image: NEWER_IMAGE } });
+      expect(JSON.parse(readFileSync(join(dir, ENGINE_FILE), "utf8"))).toEqual({ engine_image: NEWER_IMAGE });
+      expect((await openKit(dir, keys)).engine).toEqual({ image: NEWER_IMAGE, wheels: null, signed: false });
+      const check = await checkKit(dir, { model }, { keys, machine: () => OLD, env: {}, platform: "linux" });
+      expect(check.data).toMatchObject({ engine_install: [`docker pull ${NEWER_IMAGE}`], engine_install_signed: false });
+      expect(resultBody(check).next).toBeUndefined();
+    }
+  });
+
+  test("the run's reply for the same kit stays unsigned regardless of the inner file", async () => {
+    const id = "run_engsame";
+    const dir = await pulled(id, {
+      own: { engine_image: IMAGE, engine_wheels: WHEELS },
+      run: { kit_id: "kit_" + id, state: "ready", engine_image: NEWER_IMAGE },
+    });
+    expect((await openKit(dir, keys)).engine).toEqual({ image: NEWER_IMAGE, wheels: null, signed: false });
+    const other = await pulled("run_engdiff", {
+      own: { engine_image: IMAGE },
+      run: { kit_id: "kit_" + id, state: "ready", engine_image: NEWER_IMAGE },
+    });
+    expect((await openKit(other, keys)).engine).toEqual({ image: null, wheels: null, signed: false });
   });
 });
 
@@ -154,14 +192,16 @@ describe("RightNow's answer beside the kit, kept for a check with no network", (
     expect(existsSync(join(d, ENGINE_FILE))).toBe(false);
   });
 
-  test("of the two signed places the signed list's member comes first; once either says anything, the answer is not read at all", async () => {
+  test("a signed list never borrows a missing or withheld member from the inner file or the answer", async () => {
     const d = await pulled("run_eng020", { signed: { engine_image: OTHER_IMAGE }, own: { engine_image: IMAGE, engine_wheels: WHEELS }, answer: { engine_image: IMAGE, engine_wheels: `https://wheels.vllm.ai/${"b".repeat(40)}/` } });
-    expect((await openKit(d, keys)).engine).toEqual({ image: OTHER_IMAGE, wheels: WHEELS, signed: true });
-    // One signed member alone, and a manifest.json that says it knows neither: an answer adds nothing beside them.
+    expect((await openKit(d, keys)).engine).toEqual({ image: null, wheels: null, signed: true });
+    const allowed = await pulled("run_eng020a", { signed: { engine_image: NEWER_IMAGE }, own: { engine_image: IMAGE } });
+    expect((await openKit(allowed, keys)).engine).toEqual({ image: NEWER_IMAGE, wheels: null, signed: true });
+    // One outer member is authoritative for both. An answer adds nothing beside it.
     for (const [i, [w, want]] of ([
       [{ signed: { engine_wheels: WHEELS } }, { image: null, wheels: WHEELS }],
-      [{ own: { engine_image: null, engine_wheels: null } }, { image: null, wheels: null }],
-      [{ own: { engine_image: null } }, { image: null, wheels: null }],
+      [{ signed: { engine_wheels: WHEELS }, own: { engine_image: IMAGE } }, { image: null, wheels: WHEELS }],
+      [{ signed: { engine_image: NEWER_IMAGE }, own: { engine_wheels: WHEELS } }, { image: NEWER_IMAGE, wheels: null }],
     ] as [Where, { image: string | null; wheels: string | null }][]).entries()) {
       const run = `run_eng02${i + 1}`;
       const dir = await pulled(run, { ...w, answer: { engine_image: IMAGE } });
@@ -173,7 +213,7 @@ describe("RightNow's answer beside the kit, kept for a check with no network", (
     }
   });
 
-  test("an answer, or a file in a copied folder, names only an image the engines' makers publish; a signed place may name any", async () => {
+  test("a copied folder and the outer signed list give install steps only for the approved repositories", async () => {
     const digest = `@sha256:${"e".repeat(64)}`;
     const others = ["docker.io.evil.example/vllm/vllm-openai", "192.0.2.7/vllm/vllm-openai", "localhost/vllm/vllm-openai", "vllm/vllm-openai/x", "x/vllm/vllm-openai", "vllm", "ghcr.io/acme/vllm"].map((r) => r + digest);
     const copied = await pulled("run_eng025");
@@ -191,8 +231,28 @@ describe("RightNow's answer beside the kit, kept for a check with no network", (
       writeFileSync(join(copied, ENGINE_FILE), JSON.stringify({ engine_image: repo + digest }), { mode: 0o600 });
       expect((await openKit(copied, keys)).engine).toEqual({ image: repo + digest, wheels: null, signed: false });
     }
-    const signed = await checkKit(await pulled("run_eng026", { signed: { engine_image: others[0] } }), { model }, { keys, machine: () => OLD, env: {}, platform: "linux" });
-    expect(signed.data).toMatchObject({ engine_install: [`docker pull ${others[0]}`], engine_install_signed: true });
+    for (const [i, own] of [undefined, { engine_image: IMAGE }].entries()) {
+      const dir = await pulled("run_eng026" + i, { signed: { engine_image: OTHER_IMAGE }, own, answer: { engine_image: IMAGE } });
+      const opened = await openKit(dir, keys);
+      expect(opened.engine).toEqual({ image: null, wheels: null, signed: true });
+      const check = await checkKit(dir, { model }, { keys, machine: () => OLD, env: {}, platform: "linux" });
+      expect(check.data).not.toHaveProperty("engine_install");
+      expect(JSON.stringify(resultBody(check)) + check.text).not.toContain(OTHER_IMAGE);
+      expect(JSON.stringify(resultBody(check)) + check.text).not.toContain("docker pull");
+    }
+  });
+
+  test("installer suggestions keep each authorized digest intact and do not substitute another image", () => {
+    const order = { engine: "vllm", engine_version: "0.11.0" } as const;
+    for (const repo of ANSWERED_REPOS) {
+      const image = repo + "@sha256:" + "b".repeat(64);
+      expect(signedEngine({ engine_image: image })?.image).toBe(image);
+      expect(engineInstall(order, { image, wheels: null })).toEqual(["docker pull " + image]);
+    }
+    expect(signedEngine({ engine_image: OTHER_IMAGE })?.image).toBeNull();
+    expect(engineInstall(order, { image: OTHER_IMAGE, wheels: null })).toBeNull();
+    expect(engineInstall(order, { image: OTHER_IMAGE, wheels: WHEELS })).toEqual([PIP]);
+    expect(engineInstall(order, { image: IMAGE, wheels: WHEELS + "extra/" })).toEqual([PULL]);
   });
 
   test("a kit pulled before RightNow said it takes the answer on the next pull; the pull never fails for it", async () => {
@@ -286,7 +346,7 @@ describe("when the engine here is another build, each step gives the exact line"
     const lines = r.text!.split("\n").map((l) => l.trim());
     expect(lines).toContain(PULL);
     expect(lines).toContain(PIP);
-    expect(lines.at(-1)).toBe(`Next: once that engine is here, rightnow kit check ${shellQuote(d)} --model ${shellQuote((r.data as { model_folder: string }).model_folder)}`);
+    expect(lines.at(-1)).toBe(`Next: once that engine is here, rightnow kit check ${pathWord(d)} --model ${pathWord((r.data as { model_folder: string }).model_folder)}`);
     const next = resultBody(r).next as { argv: string[] }[];
     expect(next.slice(0, 2)).toEqual(STEPS);
     expect(next[2]!.argv.slice(1, 4)).toEqual(["kit", "check", d]);
@@ -307,10 +367,15 @@ describe("when the engine here is another build, each step gives the exact line"
     expect(serve.data).toMatchObject(given);
     expect(errorBody("kit serve", serve).next).toBeUndefined();
     const k = await openKit(d, keys);
-    copyFileSync(join(k.dir, "verify", "out.json"), join(ensureVerifyWork(k.manifest.kit_id), k.uk.verifyOut));
+    const work = ensureVerifyWork(k.manifest.kit_id);
+    // Keep the copy known but the model unknown. History alone would also suppress every step.
+    writeDetached(work, { pid: 2 ** 22 + 4100, start: null, started_ms: Date.now() - 60_000, limit_s: 3600, post: false, kit_dir: k.dir });
+    copyFileSync(join(k.dir, "verify", "out.json"), join(work, k.uk.verifyOut));
     const last = await verifyKit(d, { post: false, last: true }, io, deps(OLD));
     expect(last.data).toMatchObject(given);
-    expect(JSON.stringify(resultBody(last).next)).not.toMatch(/docker|pip/);
+    expect(last.text).toContain(PULL);
+    // No known model folder. Neither installation nor Send is an executable step.
+    expect(resultBody(last).next).toBeUndefined();
     const never = async (): Promise<never> => {
       throw new Error("nothing runs on another engine build");
     };
@@ -327,6 +392,10 @@ describe("when the engine here is another build, each step gives the exact line"
     const r = await checkKit(d, { model }, deps(NONE));
     expect((r.data as { engine_install?: unknown }).engine_install).toEqual([PULL]);
     expect(r.text).toContain("if none is installed here, get it with:");
+    expect(r.text).toContain("container or virtual environment");
+    const preview = await serverKit("rollback", d, { model, io }, deps(NONE));
+    expect(preview.text).toContain("The engine on this machine could not be read.");
+    expect(preview.text).not.toContain("and the engine build.");
     expect(r.next!.map((n) => n.tool)).toEqual(["rightnow_kit_verify"]);
   });
 
@@ -355,7 +424,16 @@ describe("when the engine here is another build, each step gives the exact line"
   test("kit verify: before it measures for a person, and beside its numbers", async () => {
     const d = await pulled("run_eng105", both);
     const k = await openKit(d, keys);
-    copyFileSync(join(k.dir, "verify", "out.json"), join(ensureVerifyWork(k.manifest.kit_id), k.uk.verifyOut));
+    const work = ensureVerifyWork(k.manifest.kit_id);
+    copyFileSync(join(k.dir, "verify", "out.json"), join(work, k.uk.verifyOut));
+    // An old result without a kit folder is history. It cannot recommend installing or serving.
+    const history = await verifyKit(d, { post: false, last: true }, io, deps(OLD));
+    expect(history.exit).toBe("refused");
+    expect(history.data).toMatchObject({ verification_issue: "copy_unconfirmed", verified_here: false });
+    expect(history.text).not.toMatch(/docker pull|pip install/);
+    expect(resultBody(history).next).toBeUndefined();
+
+    writeVerifyModel(work, realpathSync(model), null, Date.now() - 5000, {}, k);
     const last = await verifyKit(d, { post: false, last: true }, io, deps(OLD));
     expect((last.data as { engine_install?: unknown }).engine_install).toEqual([PULL, PIP]);
     expect(last.text).toContain(`  ${PULL}\n  ${PIP}`);
@@ -403,7 +481,7 @@ describe("when the engine here is another build, each step gives the exact line"
       verifyStart: async () => ({ command: "kit verify", data: { state: "running" }, text: "" }),
       line: async () => { throw new Error("not asked"); },
     };
-    const r = await deploy({ id: "run_eng108", dir: d, model, io }, base, LINUX);
+    const r = await deploy({ id: "run_eng108", dir: d, model, io }, withBackground(base), LINUX);
     expect(r.data).toMatchObject({ state: "verifying", engine_install: [PULL] });
     expect(r.text).toContain(`  ${PULL}\n`);
     expect(r.next!.map((n) => n.tool)).toEqual(["rightnow_deploy"]);

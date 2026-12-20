@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { agentPromptTemplate } from "../scripts/agent-prompt.ts";
 import { BUMPED, bumpTexts, compareVersions } from "../scripts/bump.ts";
 import { buildCatalog, catalogMarkdown, PYPI_FIRST_VERSION, pypiChannel } from "../scripts/catalog.ts";
+import { packageReadme } from "../scripts/package-readme.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 
@@ -77,6 +78,20 @@ describe("the committed catalog", () => {
     expect(catalog.install.uv).toBe(shown ? `uv tool install ${PYPI_PACKAGE}` : null);
     expect(catalog.install.pipx).toBe(shown ? `pipx install ${PYPI_PACKAGE}` : null);
     expect(catalogMarkdown(catalog).includes("pipx install")).toBe(shown);
+  });
+
+  it("offers the verified Python distribution as two separate, single-command alternatives", () => {
+    expect(pypiChannel("2.6.17")).toBe(false);
+    expect(pypiChannel("2.6.18")).toBe(true);
+    expect(pypiChannel("2.10.0")).toBe(true);
+    const catalog = buildCatalog();
+    expect(catalog.packages.pypi).toBe("rightnow-cli");
+    for (const text of [catalogMarkdown(catalog), packageReadme({ version: VERSION, pypi: true })]) {
+      const blocks = [...text.matchAll(/```sh\n([\s\S]*?)\n```/g)].map((m) => m[1]!);
+      expect(blocks.filter((block) => /uv tool install|pipx install/.test(block))).toEqual([
+        "uv tool install rightnow-cli", "pipx install rightnow-cli",
+      ]);
+    }
   });
 
   it("the agent prompt names exactly the genuine packages", () => {

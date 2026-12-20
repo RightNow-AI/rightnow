@@ -12,7 +12,8 @@ import type { Owner } from "../src/kit/owner.ts";
 import { archiveUrl, asideName, downloadEvents, pullKit, MANIFEST_FILE, shareLines, gpuNamed } from "../src/kit/pull.ts";
 import { parse } from "../src/core/args.ts";
 import { kitPullCommand } from "../src/remote.ts";
-import type { Io } from "../src/core/output.ts";
+import { emitError, type Io } from "../src/core/output.ts";
+import { callTool } from "../src/mcp.ts";
 import { marks } from "../src/core/style.ts";
 import { checkManifest, type Manifest } from "../src/kit/manifest.ts";
 import { reportPullRefusal, reportsSettled, sendReport } from "../src/kit/report.ts";
@@ -103,6 +104,14 @@ describe("kit pull", () => {
       expect(statSync(out("good")).mode & 0o777).toBe(0o700);
     }
     expect(readdirSync(out("good")).sort()).toEqual(["kit-kit_run_good01"]);
+    // The file's host is a store, not RightNow: the link is all it is given. No token, in any header, under any name.
+    expect(api.archiveHeaders.length).toBeGreaterThan(0);
+    expect(api.tokens.size).toBeGreaterThan(0);
+    for (const sent of api.archiveHeaders) {
+      expect(Object.keys(sent)).not.toContain("authorization");
+      expect(Object.keys(sent)).not.toContain("cookie");
+      for (const token of api.tokens) expect(JSON.stringify(sent)).not.toContain(token);
+    }
     const again = await pullKit({ session, id: "run_good01", dir: out("good"), keys });
     expect(again.already).toBe(true);
   });
@@ -131,7 +140,12 @@ describe("kit pull", () => {
     if (process.platform !== "win32") return (statSync(path).mode & 0o077) === 0;
     const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
     const me = /"(S-1-[0-9-]+)"/.exec(Bun.spawnSync([join(system, "whoami.exe"), "/user", "/fo", "csv", "/nh"]).stdout.toString())![1]!;
-    const p = Bun.spawnSync([join(system, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RN_ACL_OF).Sddl"], { env: { ...process.env, RN_ACL_OF: path } });
+    // A parent running PowerShell 7 can point Windows PowerShell 5.1 at incompatible modules.
+    // Use the matching built-in Get-Acl in this child only.
+    const ps = join(system, "WindowsPowerShell", "v1.0");
+    const p = Bun.spawnSync([join(ps, "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RN_ACL_OF).Sddl"], {
+      env: { ...process.env, PSModulePath: join(ps, "Modules"), RN_ACL_OF: path },
+    });
     const dacl = /D:[A-Z]*((?:\([^()]*\))*)/.exec(p.stdout.toString().trim());
     if (dacl === null) throw new Error(`no access list read for ${path}`);
     const sids = dacl[1]!.slice(1, -1).split(")(").map((ace) => ace.split(";")[5]);
@@ -1123,6 +1137,21 @@ describe("a refused kit is told to RightNow", () => {
     api.reportAnswers.length = 0;
   });
 
+  test("cancelling before a failure report prevents session lookup and a later send", async () => {
+    const controller = new AbortController();
+    let reads = 0;
+    const open = async () => {
+      reads++;
+      controller.abort();
+      return session;
+    };
+    for (const id of ["run_cancel_open", "run_cancel_before"]) {
+      expect(await sendReport(open, id, "kit_verify_failed", { signal: controller.signal })).toBe(false);
+      expect(reportsOf(id)).toEqual([]);
+      expect(reads).toBe(1);
+    }
+  });
+
   test("a refusal that is not about the delivered kit sends nothing", async () => {
     api.kits.set("run_rep011", "unpaid");
     const e = await pullError("run_rep011", "rep11");
@@ -1270,6 +1299,59 @@ describe("a kit in place under its own name that a pull mends (its list changed,
     expect(readFileSync(listIn(again.moved_aside!), "utf8")).toBe(before);
   });
 
+  test("a signed replacement cannot change a kit's files in place under its existing ID", async () => {
+    const id = "run_same_id";
+    const original = makeKit(id, stdFiles());
+    api.kits.set(id, original);
+    const dir = out("same-id");
+    const installed = await pullKit({ session, id, dir, keys });
+    const before = readFileSync(listIn(installed.kit_dir), "utf8");
+    const hits = api.archiveHits;
+    const reports = api.reports.length;
+    for (const variant of ["contents", "path", "mode", "added", "missing", "bytes"]) {
+      const files = stdFiles();
+      const serve = files.find(f => f.path === "serve.sh")!;
+      if (variant === "contents") serve.data = Buffer.from(serve.data.toString().replace("serve", "other"));
+      if (variant === "path") files.at(-1)!.path = "renamed.bin";
+      if (variant === "mode") serve.executable = false;
+      if (variant === "added") files.push({ path: "new.dat", data: Buffer.alloc(1) });
+      if (variant === "missing") files.pop();
+      if (variant === "bytes") files.at(-1)!.data = Buffer.alloc(9, 7);
+      // Compare the file descriptions independently of the archive digest.
+      api.kits.set(id, makeKit(id, files, { purchaseId: "pur_adjust", ...(variant !== "bytes" && { archive: original.archive }) }));
+      const e = await pullKit({ session, id, dir, keys }).then(() => null, (e: CliError) => e);
+      expect(e).toMatchObject({ code: "exists", exit: "refused" });
+      expect(e?.hint).toContain("--dir");
+      expect(e?.hint).not.toContain("--force");
+      expect(e?.next).toBeUndefined();
+      expect(api.archiveHits).toBe(hits);
+      expect(api.reports.length).toBe(reports);
+      expect(readdirSync(dir)).toEqual(["kit-" + installed.kit_id]);
+      expect(readFileSync(listIn(installed.kit_dir), "utf8")).toBe(before);
+      expect((await openKit(installed.kit_dir, keys)).manifest.kit_id).toBe(installed.kit_id);
+    }
+    const cmd = kitPullCommand({ keys, session: async () => session });
+    const tool = await callTool(cmd, { id, dir, "no-send": true });
+    expect(tool).toMatchObject({ isError: true, structuredContent: { error: {
+      code: "exists", exit: 3, retry_safe: false, hint: expect.stringContaining("--dir"),
+    } } });
+    expect(tool).not.toHaveProperty("structuredContent.next");
+    const output: string[] = [];
+    const human = { out: (s: string) => output.push(s), err: (s: string) => output.push(s), json: false };
+    const args = parse(["kit", "pull", id, "--dir", dir, "--no-send"], new Set(cmd.booleans));
+    const status = await cmd.run(args, human).then(() => 0, e => emitError(human, "kit pull", e));
+    expect(status).toBe(3);
+    expect(output.join(" ")).toContain("--dir");
+    expect(output.join(" ")).not.toContain("--force");
+    expect(api.archiveHits).toBe(hits);
+    expect(api.reports.length).toBe(reports);
+    const copy = await pullKit({ session, id, dir: out("deliberate-copy"), keys, noSend: true });
+    expect(copy.kit_dir).not.toBe(installed.kit_dir);
+    expect(copy.kit_id).toBe(installed.kit_id);
+    expect(api.archiveHits).toBe(hits + 1);
+    expect(readFileSync(listIn(installed.kit_dir), "utf8")).toBe(before);
+  });
+
   test("a folder under this kit's name that holds another run's kit, whose own list verifies, is never touched", async () => {
     api.kits.set("run_lsta01", makeKit("run_lsta01", stdFiles()));
     api.kits.set("run_lstb01", makeKit("run_lstb01", stdFiles()));
@@ -1289,7 +1371,7 @@ describe("a kit in place under its own name that a pull mends (its list changed,
     api.kits.set(id, signedNext(api.kits.get(id) as KitFixture));
     const e = await openKit(first.kit_dir, onlyNext).catch((x) => x);
     expect(e.code).toBe("kit_key_unknown");
-    expect(e.hint).toContain("Pull it again: rightnow kit pull <run id> --dir <folder> --json.");
+    expect(e.hint.split("\n")).toContain("rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json");
     const hits = api.archiveHits;
     const again = await pullKit({ session, id, dir: out("key10"), keys: onlyNext });
     expect([again.already, again.moved_aside]).toEqual([true, null]);
@@ -1332,6 +1414,18 @@ describe("names a signed list may hold: each one a pull can write back as the on
     for (const bad of [["a."], ["a./b"], ["nul"], ["AUX.py"], ["sub/com1.txt"], ["lpt9"], [".Rightnow-manifest.json"], [".RIGHTNOW-lock/x"], ["a//b.bin"], ["notes/"], ["ops", "ops/x"], ["OPS", "ops/x"], ["a/b", "a/b/c/d"]]) {
       expect([bad, check(bad)]).toEqual([bad, "kit_manifest_invalid"]);
     }
+  });
+
+  test("kit filenames keep the same device-name boundary across operating systems", () => {
+    for (const stem of ["com", "lpt"]) {
+      for (const index of [0, 1, 9]) {
+        expect(check([`${stem}${index}.bin`])).toBe("kit_manifest_invalid");
+        expect(check([`ops/${stem.toUpperCase()}${index}/file.bin`])).toBe("kit_manifest_invalid");
+      }
+      for (const suffix of ["0x", "10", "_0"]) expect(check([stem + suffix + ".bin"])).toBe("ok");
+    }
+    expect(check([".RIGHTNOW-cache/data"])).toBe("kit_manifest_invalid");
+    expect(check(["ops/.rightnow-cache/data"])).toBe("ok");
   });
 
   test("ordinary names stay: dots inside a name, a hidden file, a device name inside a longer word, and .rightnow- below the top", () => {

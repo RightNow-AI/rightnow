@@ -88,7 +88,7 @@ describe("Bun's request log never shows what rightnow sends", () => {
     runs.push(await cli(["logout", "--json"]));
     expect(runs.map((r) => r.code)).toEqual([0, 0, 0, 0]);
     expect(api.refreshes).toBe(1);
-    expect(api.revoked.length).toBe(1);
+    expect(api.revoked.map(t => t.slice(0, 3))).toEqual(["at_", "rt_"]);
     const sent = (path: string, field: string) => api.seen.filter((s) => s.path === path).map((s) => String(JSON.parse(s.body ?? "{}")[field] ?? ""));
     const secrets = [...api.tokens, ...sent("/device/token", "device_code"), ...sent("/token/refresh", "refresh_token"), ...sent("/token/revoke", "token")];
     expect(secrets.length).toBeGreaterThanOrEqual(5);

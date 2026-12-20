@@ -93,6 +93,59 @@ async function pullErr(o: PullOptions): Promise<CliError> {
   throw new Error("pulled");
 }
 
+describe("cancellation before the archive arrives", () => {
+  test("a cancelled download requests no link and creates no folder", async () => {
+    const before = api.seen.length;
+    const id = "run_dlcancel1";
+    api.kits.set(id, makeKit(id, stdFiles()));
+    const e = await pullErr({ session, id, keys, dir: out("cancel1"), signal: AbortSignal.abort() });
+    expect(e.code).toBe("kit_pull_stopped");
+    expect(api.seen.length).toBe(before);
+    expect(existsSync(out("cancel1"))).toBe(false);
+  });
+
+  test("interrupting a stalled link read closes the read before its own timeout", async () => {
+    const stop = new AbortController();
+    let calls = 0;
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch() {
+      calls++;
+      setTimeout(() => stop.abort(), 25);
+      return new Response(thenHang(Buffer.from("{")));
+    } });
+    try {
+      const start = Date.now();
+      const e = await pullErr({ session: { ...session, fixed: true, base: "http://127.0.0.1:" + server.port },
+        id: "run_dlcancel2", keys, dir: out("cancel2"), signal: stop.signal, answerMs: 5_000 });
+      expect(Date.now() - start).toBeLessThan(3_000);
+      expect(e.code).toBe("kit_pull_stopped");
+      expect(calls).toBe(1);
+      expect(existsSync(out("cancel2"))).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+  }, 10_000);
+
+  test("interrupting the archive retry delay makes no second request", async () => {
+    const id = "run_dlcancel3";
+    const stop = new AbortController();
+    const h = host(() => {
+      setTimeout(() => stop.abort(), 75);
+      return new Response("", { status: 503 });
+    });
+    try {
+      api.kits.set(id, { ...makeKit(id, stdFiles()), url: h.url });
+      const start = Date.now();
+      const e = await pullErr({ session, id, keys, dir: out("cancel3"), signal: stop.signal, backoffMs: 3_000 });
+      expect(Date.now() - start).toBeLessThan(4_000);
+      expect(e.code).toBe("kit_pull_stopped");
+      expect(h.seen.length).toBe(1);
+      expect(left("cancel3")).toEqual([]);
+    } finally {
+      h.stop();
+    }
+  }, 10_000);
+});
+
 describe("a stored archive that is not its signed size", () => {
   test("shorter: the size the host holds, said at its first answer, is a refused archive, reported, never a loop of downloads", async () => {
     const id = "run_dlshort1";

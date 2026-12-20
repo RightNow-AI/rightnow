@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { installCommand } from "../src/api/client.ts";
+import { installExample } from "../src/api/client.ts";
 import { VERSION } from "../src/core/version.ts";
 import { agentShell } from "../src/core/agent.ts";
 
@@ -11,6 +11,8 @@ import { agentShell } from "../src/core/agent.ts";
  */
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
+const { line, shell } = installExample();
+const versionText = `rightnow ${VERSION}\nFor Python, upgrade rightnow-cli with the same tool and environment.\nFor a standalone copy, run this${shell ? " in PowerShell" : ""}.\n${line}\n`;
 
 /** One CLI run with this environment, cleared of nothing (setup-env already cleared the parent's shell). */
 function run(args: string[], env: Record<string, string | undefined> = {}) {
@@ -61,7 +63,7 @@ describe("the CLI in an agent's shell", () => {
   test("the same with --human prints the text a person reads", () => {
     const r = run(["version", "--human"], { AI_AGENT: "claude-code_test_agent" });
     expect(r.code).toBe(0);
-    expect(r.out).toBe(`rightnow ${VERSION}\nTo update: ${installCommand()}\n`);
+    expect(r.out).toBe(versionText);
     expect(() => JSON.parse(r.out)).toThrow();
   });
 
@@ -75,7 +77,7 @@ describe("the CLI in an agent's shell", () => {
   test("with neither variable set, version prints the plain text: the version, then how to update rightnow itself", () => {
     const r = run(["version"]);
     expect(r.code).toBe(0);
-    expect(r.out).toBe(`rightnow ${VERSION}\nTo update: ${installCommand()}\n`);
+    expect(r.out).toBe(versionText);
     expect(() => JSON.parse(r.out)).toThrow();
   });
 });

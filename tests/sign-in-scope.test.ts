@@ -88,7 +88,9 @@ function namesRequest(doc: Doc, workspace?: string): void {
   const login = workspace ? `rightnow login --request --workspace ${workspace}` : "rightnow login --request";
   expect(doc.error?.code).toBe("signed_out");
   expect(doc.error?.hint).toContain("Run `" + login + " --json`.");
-  expect(doc.error?.hint).toContain("then run `" + login + " --json --wait 90`");
+  expect(doc.error?.hint).toContain("the latest human.wait_command unchanged");
+  expect(doc.error?.hint).toContain("next[0].arguments");
+  expect(doc.error?.hint).not.toContain("--wait");
   expect(doc.error?.hint).not.toContain("rightnow login --json");
   expect(doc.human).toMatchObject({ action: "sign_in", wait_command: `${login} --json` });
   expect(doc.next).toHaveLength(1);
@@ -159,11 +161,27 @@ describe("a command that orders, signed out", () => {
     expect(JSON.stringify(s.doc)).not.toContain("login");
   }, 60_000);
 
-  test("a --workspace that is no slug is left out of every step, since login would refuse it", async () => {
-    const r = await inTerminal(["withdraw", ID, "--workspace", "Bad Slug;x", "--human"]);
-    expect(r.code).toBe(4);
-    expect(r.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request, then have the workspace owner authorize it. ");
-    expect(r.screen).not.toContain("Bad Slug");
+  test("a malformed workspace stops withdraw and stop before sign-in or a run handoff", async () => {
+    api.seen.length = 0;
+    const workspace = "Bad Slug;x";
+    for (const command of ["withdraw", "stop"]) {
+      const args = [command, ID, "--workspace", workspace];
+      const person = await inTerminal([...args, "--human"]);
+      expect(person.code).toBe(2);
+      expect(person.screen.replace(/\s+/g, " ")).toContain("--workspace takes the workspace's slug");
+      expect(person.screen).not.toMatch(/Bad Slug|login|\[y\/N\]/);
+      const shell = await cli([...args, "--json"]);
+      const agent = await tool([command], { id: ID, workspace });
+      expect(shell.code).toBe(2);
+      expect(agent.isError).toBe(true);
+      for (const doc of [shell.doc, agent]) {
+        expect(doc.error).toMatchObject({ code: "usage", exit: 2 });
+        expect(doc.human).toBeUndefined();
+        expect(doc.next).toBeUndefined();
+        expect(JSON.stringify(doc)).not.toMatch(/Bad Slug|login/);
+      }
+    }
+    expect(api.seen).toEqual([]);
   }, 30_000);
 
   test("a person reads the same step in one line", async () => {
@@ -225,6 +243,6 @@ describe("over MCP", () => {
 });
 
 test("the commands that need a sign-in made with login --request are exactly REQUEST_COMMANDS", () => {
-  const need = COMMANDS.filter((c) => c.summary.includes("Needs a sign-in made with rightnow login --request")).map((c) => c.words.join(" "));
+  const need = COMMANDS.filter((c) => c.summary.includes("a sign-in made with rightnow login --request")).map((c) => c.words.join(" "));
   expect([...need].sort()).toEqual([...REQUEST_COMMANDS].sort());
 });

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { CliError } from "../src/core/errors.ts";
 import { errorBody, resultBody } from "../src/core/output.ts";
 import { untrustedPaths } from "../src/core/untrusted.ts";
-import { INSTRUCTIONS } from "../src/mcp.ts";
+import { callTool, INSTRUCTIONS } from "../src/mcp.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 describe("text from outside is named in untrusted, wherever a command nests it", () => {
@@ -40,6 +40,45 @@ describe("text from outside is named in untrusted, wherever a command nests it",
 
   test("closed words, numbers, empty text and null are not named", () => {
     expect(untrustedPaths({ data: { engine: { name: "vllm", version: "" }, program: { verdict: "verified", why: null }, gpu: { count: 8 }, log_tail: [] } })).toEqual([]);
+  });
+
+  test("run, runs and logs preserve their text and name the exact fields for agents", async () => {
+    const order = { gpu_vendor: "sample", gpu_name: "Sample 8", engine: "sample_engine", engine_version: "1.2" };
+    const created_utc = "2026-12-01T10:20:30.123Z";
+    const items = [{ id: "run_a", created_utc: null }, { id: "run_b", engine: "sample_engine", created_utc }];
+    const events = [{ seq: 1, gpu: null }, { seq: 2, gpu: "Sample 8", count: 2 }];
+    for (const [command, data, untrusted] of [
+      ["run", { order }, ["data.order.gpu_vendor", "data.order.gpu_name", "data.order.engine", "data.order.engine_version"]],
+      ["runs", { items }, ["data.items[1].engine", "data.items[1].created_utc"]],
+      ["logs", { events }, ["data.events[1].gpu"]],
+    ] as const) {
+      const before = JSON.stringify(data);
+      const doc = resultBody({ command, data });
+      expect(JSON.stringify(doc.data)).toBe(before);
+      expect(doc.untrusted).toEqual(untrusted);
+      const result = await callTool({
+        words: [command], params: [], readOnly: true, summary: "Read a sample.",
+        async run() { return { command, data, text: "" }; },
+      }, {}) as { structuredContent: unknown; content: { text: string }[] };
+      expect(result.structuredContent).toEqual(doc);
+      expect(JSON.parse(result.content[0]!.text)).toEqual(doc);
+    }
+  });
+
+  test("absent run, list and log text adds no markers", () => {
+    expect(resultBody({ command: "run", data: { order: { engine: null, gpu_vendor: "" } } })).not.toHaveProperty("untrusted");
+    expect(resultBody({ command: "runs", data: { items: [{}, { created_utc: null }] } })).not.toHaveProperty("untrusted");
+    expect(resultBody({ command: "logs", data: { events: [{}, { gpu: null, count: 2 }] } })).not.toHaveProperty("untrusted");
+  });
+
+  test("a full run page fits and a long log marks the whole result on overflow", () => {
+    const item = { model: "org/sample", engine: "sample", gpu_name: "Sample 8", engine_version: "1", created_utc: "2026-12-01T10:20:30.123Z" };
+    const listed = untrustedPaths({ data: { items: Array(100).fill(item) } });
+    expect(listed).toHaveLength(500);
+    expect(listed.at(-1)).toBe("data.items[99].created_utc");
+    const log = untrustedPaths({ data: { events: Array(1_000).fill({ gpu: "Sample 8" }) } });
+    expect(log).toHaveLength(512);
+    expect(log.at(-1)).toBe("data");
   });
 
   test("a log tail is named once, as the whole field", () => {
@@ -94,6 +133,7 @@ describe("rightnow runs --json names each run's model and engine as text from ou
     expect(doc.data.items[0]!.model).toStartWith("org/model");
     expect(doc.untrusted).toContain("data.items[0].model");
     expect(doc.untrusted).toContain("data.items[0].engine");
+    expect(doc.untrusted).toContain("data.items[0].created_utc");
     expect(doc.untrusted).toContain("data.items[1].model");
     expect(doc.untrusted).toContain("data.items[1].engine");
   });

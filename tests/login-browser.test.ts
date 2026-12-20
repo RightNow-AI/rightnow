@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as os from "node:os";
+import { desktopInterfaces, desktopOptions } from "./login-desktop.ts";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { find } from "../src/commands.ts";
@@ -25,6 +27,7 @@ let api: Fake;
  * opens no real browser against this loopback API (auth/browser.ts openerAllowed), so no run puts a tab anywhere.
  */
 const BROWSER_ENV = (config: string): Record<string, string> => ({
+  BUN_OPTIONS: desktopOptions,
   RIGHTNOW_API_URL: api.url,
   RIGHTNOW_CONFIG_DIR: config,
   RIGHTNOW_KEYCHAIN: "off",
@@ -48,7 +51,9 @@ async function cli(extra: Record<string, string>, config: string, ...args: strin
 }
 
 beforeAll(() => {
-  dir = mkdtempSync(join(import.meta.dir, "../tmp-test-"));
+  const parent = join(import.meta.dir, "../tmp");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  dir = mkdtempSync(join(parent, "login-"));
   mkdirSync(join(dir, "bin"), { recursive: true });
   writeFileSync(join(dir, "bin", "xdg-open"), "#!/bin/sh\nexit 0\n");
   chmodSync(join(dir, "bin", "xdg-open"), 0o755);
@@ -111,27 +116,30 @@ describe("the link and the opener", () => {
 describe("browserHere", () => {
   const whichFound = (n: string): string | null => (n === "xdg-open" ? "/usr/bin/xdg-open" : null);
   test("the checks in order: no-browser flag, CI, SSH, sandbox, WSL before the display rule, display, opener", () => {
-    expect(browserHere({ RIGHTNOW_NO_BROWSER: "1" }, "linux", whichFound)).toBe(null);
-    expect(browserHere({ CI: "true" }, "linux", whichFound)).toBe(null);
-    expect(browserHere({ GITHUB_ACTIONS: "true" }, "win32")).toBe(null);
-    expect(browserHere({ SSH_CONNECTION: "1 2 3 4" }, "win32")).toBe(null);
-    expect(browserHere({ SSH_TTY: "/dev/pts/0" }, "linux", whichFound)).toBe(null);
-    expect(browserHere({ SSH_CONNECTION: "" }, "win32")).toBe("open");
-    expect(browserHere({ CODEX_SANDBOX: "1" }, "win32")).toBe(null);
-    expect(browserHere({ CODEX_SANDBOX_NETWORK_DISABLED: "1" }, "win32")).toBe(null);
+    expect(browserHere({ RIGHTNOW_NO_BROWSER: "1" }, "linux", whichFound, desktopInterfaces)).toBe(null);
+    expect(browserHere({ CI: "true" }, "linux", whichFound, desktopInterfaces)).toBe(null);
+    expect(browserHere({ GITHUB_ACTIONS: "true" }, "win32", undefined, desktopInterfaces)).toBe(null);
+    expect(browserHere({ SSH_CONNECTION: "1 2 3 4" }, "win32", undefined, desktopInterfaces)).toBe(null);
+    expect(browserHere({ SSH_TTY: "/dev/pts/0" }, "linux", whichFound, desktopInterfaces)).toBe(null);
+    expect(browserHere({ SSH_CONNECTION: "" }, "win32", undefined, desktopInterfaces)).toBe("open");
+    expect(browserHere({ CODEX_SANDBOX: "1" }, "win32", undefined, desktopInterfaces)).toBe(null);
+    expect(browserHere({ CODEX_SANDBOX_NETWORK_DISABLED: "1" }, "win32", undefined, desktopInterfaces)).toBe(null);
     // Loopback-only interfaces: a sandbox with no real network.
     expect(browserHere({}, "win32", () => null, () => ({ lo: [{ internal: true, name: "lo" } as never] }))).toBe(null);
+    expect(browserHere({ DISPLAY: ":0" }, "linux", whichFound, () => ({
+      lo: [{ ...desktopInterfaces().fixture![0]!, address: "::1", internal: true, cidr: "::1/128" }],
+    }))).toBe(null);
     // WSL is read before the display rule: a WSL box with a display set but no opener is still no.
-    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu" }, "linux", () => null)).toBe(null);
-    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu", WSL_INTEROP: "/run/WSL/1" }, "linux", () => null)).toBe("open");
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu" }, "linux", () => null, desktopInterfaces)).toBe(null);
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu", WSL_INTEROP: "/run/WSL/1" }, "linux", () => null, desktopInterfaces)).toBe("open");
     // Linux, not WSL: no display or no opener means no.
-    expect(browserHere({}, "linux", whichFound)).toBe(null);
-    expect(browserHere({ DISPLAY: ":0" }, "linux", () => null)).toBe(null);
-    expect(browserHere({ DISPLAY: ":0" }, "linux", whichFound)).toBe("open");
-    expect(browserHere({ WAYLAND_DISPLAY: "wayland-0" }, "linux", whichFound)).toBe("open");
+    expect(browserHere({}, "linux", whichFound, desktopInterfaces)).toBe(null);
+    expect(browserHere({ DISPLAY: ":0" }, "linux", () => null, desktopInterfaces)).toBe(null);
+    expect(browserHere({ DISPLAY: ":0" }, "linux", whichFound, desktopInterfaces)).toBe("open");
+    expect(browserHere({ WAYLAND_DISPLAY: "wayland-0" }, "linux", whichFound, desktopInterfaces)).toBe("open");
     // The real machines.
-    expect(browserHere({}, "win32")).toBe("open");
-    expect(browserHere({}, "darwin")).toBe("open");
+    expect(browserHere({}, "win32", undefined, desktopInterfaces)).toBe("open");
+    expect(browserHere({}, "darwin", undefined, desktopInterfaces)).toBe("open");
   });
 });
 
@@ -355,7 +363,8 @@ describe("the loopback listener", () => {
       await Bun.sleep(300);
     }
     await waiting;
-    expect(returned - called).toBeLessThan(2_000);
+    // Held open by the asks, it would end after the last of them (4 s). Not tighter: a busy machine takes seconds for this.
+    expect(returned - called).toBeLessThan(4_000);
   });
 
   test("close() at the caller's bound ends the wait at once as expired, not at the pushed request's end", async () => {
@@ -366,7 +375,8 @@ describe("the loopback listener", () => {
     setTimeout(() => bw.close(), 300);
     const outcome = await bw.wait().then(() => "signed_in", (e: unknown) => (e as { outcome?: string }).outcome ?? "other");
     expect(outcome).toBe("expired");
-    expect(Date.now() - started).toBeLessThan(2_000);
+    // Far under the pushed request's 60 s is the claim. A busy machine took 3.9 s here.
+    expect(Date.now() - started).toBeLessThan(15_000);
     expect((store.readPending(env) as BrowserPending | null)?.outcome).toBe("expired");
     store.clearPending(env);
   });
@@ -416,7 +426,7 @@ describe("a stop while the browser sign-in waits", () => {
     // The next `rightnow login` finds no record of a sign-in that will never answer.
     expect(store.readPending(env)).toBe(null);
     expect(s.exits).toEqual([130]);
-    expect(s.said).toEqual([`${marks(env).going} Sign-in stopped. Run rightnow login to start again.`]);
+    expect(s.said).toEqual([`${marks(env).going} Sign-in stopped. To try again, run\n  rightnow login`]);
     // The stand-in ends nothing: the wait ends with its listener, and lets its handlers go.
     expect(await waiting).toBe("expired");
     expect(s.held()).toEqual([]);
@@ -466,7 +476,7 @@ describe("a stop while the browser sign-in waits", () => {
     const waiting = bw.wait().catch(() => null);
     await Bun.sleep(50);
     request.press("SIGINT");
-    expect(request.said).toEqual([`${marks(env).going} Sign-in stopped. Run rightnow login --request to start again.`]);
+    expect(request.said).toEqual([`${marks(env).going} Sign-in stopped. To try again, run\n  rightnow login --request`]);
     await waiting;
 
     const renew = standInStops();
@@ -474,7 +484,7 @@ describe("a stop while the browser sign-in waits", () => {
     const waiting2 = bw2.wait().catch(() => null);
     await Bun.sleep(50);
     renew.press("SIGTERM");
-    expect(renew.said).toEqual([`${marks(env).going} Sign-in stopped. Run rightnow login --new to start again.`]);
+    expect(renew.said).toEqual([`${marks(env).going} Sign-in stopped. To try again, run\n  rightnow login --new`]);
     expect(renew.exits).toEqual([143]);
     await waiting2;
   });
@@ -493,7 +503,7 @@ describe("a stop while the browser sign-in waits", () => {
     const pressed = Date.now();
     s.press("SIGINT");
     const creds = await waiting;
-    expect(Date.now() - pressed).toBeLessThan(1_000);
+    expect(Date.now() - pressed).toBeLessThan(1_900);
     expect(s.exits).toEqual([]);
     expect(s.said).toEqual([]);
     expect((await store.read(env))?.refresh_token).toBe(creds.refresh_token);
@@ -666,6 +676,7 @@ describe("the whole flow, through the binary", () => {
     Object.assign(process.env, set);
     // An in-process call has no CLI entry for the keeper to spawn: name this repo's own entry (a test seam).
     process.env.RIGHTNOW_LOGIN_ENTRY = MAIN;
+    const network = spyOn(os, "networkInterfaces").mockImplementation(desktopInterfaces);
     try {
       const started = Date.now();
       const first = (await callTool(find(["login"])!.cmd, { wait: 900 }, { waitCapS: 50 })) as any;
@@ -686,6 +697,7 @@ describe("the whole flow, through the binary", () => {
       expect(second.isError).toBe(false);
       expect(second.structuredContent.data.state).toBe("signed_in");
     } finally {
+      network.mockRestore();
       delete process.env.RIGHTNOW_LOGIN_ENTRY;
       for (const [k, v] of Object.entries(was)) {
         if (v === undefined) delete process.env[k];

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate } from "../scripts/agent-prompt.ts";
 import { buildCatalog } from "../scripts/catalog.ts";
 import { scanFigures } from "../scripts/words.mjs";
-import { GUIDE, START_PROMPT } from "../src/agent/text.ts";
+import { CLI_PATH, GUIDE, START_PROMPT } from "../src/agent/text.ts";
 import { COMMANDS, type Command } from "../src/commands.ts";
 import { toError } from "../src/api/client.ts";
 import { ERRORS } from "../src/core/codes.ts";
@@ -71,15 +71,20 @@ function checkLine(l: Line): string[] {
     const w = rest[i]!;
     if (!w.startsWith("--")) break; // the sentence goes on
     if (w === "--json" || w === "--human" || w === "--help") continue;
-    const p = l.cmd.params.find((q) => !q.positional && `--${q.name}` === w);
+    const at = w.indexOf("=");
+    const flag = at === -1 ? w : w.slice(0, at);
+    const p = l.cmd.params.find((q) => !q.positional && `--${q.name}` === flag);
     if (!p) {
       bad.push(`${l.text}: ${w} is not a flag of rightnow ${l.cmd.words.join(" ")}`);
       continue;
     }
-    if (p.type === "boolean") continue;
-    const v = rest[i + 1];
-    if (v === undefined || v.startsWith("--")) continue;
-    i++;
+    if (p.type === "boolean") {
+      if (at !== -1) bad.push(`${l.text}: ${flag} takes no value`);
+      continue;
+    }
+    const v = at === -1 ? rest[i + 1] : w.slice(at + 1);
+    if (v === undefined || (at === -1 && v.startsWith("--"))) continue;
+    if (at === -1) i++;
     if (p.enum && !standIn(v) && !p.enum.includes(v)) bad.push(`${l.text}: ${v} is not a value of ${w} (${p.enum.join(", ")})`);
     if (p.type === "number" && !standIn(v) && !/^[0-9]+(\.[0-9]+)?$/.test(v)) bad.push(`${l.text}: ${v} is not a number for ${w}`);
   }
@@ -127,7 +132,8 @@ describe("the MCP instructions and tool texts name tools and arguments the serve
     for (const m of INSTRUCTIONS.matchAll(/\b(rightnow_[a-z_]+) \{([^}]*)\}/g)) {
       const tool = tools[m[1]!]!;
       for (const part of m[2]!.split(",").map((s) => s.trim())) {
-        const [key, value] = part.split(":") as [string, string | undefined];
+        const [name, value] = part.split(":") as [string, string | undefined];
+        const key = name.replace(/^"([a-z][a-z0-9_-]*)"$/, "$1");
         expect(tool.inputSchema.properties[key], `${m[1]} {${key}}`).toBeDefined();
         const allowed = tool.inputSchema.properties[key]!.enum;
         const v = value?.replace(/"/g, "");
@@ -204,13 +210,21 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
       // Only a fact of the model or the GPUs ends a check, said with what to change.
       expect(text, name).toContain("If data.reach reads cannot_run, the model or the GPUs do not allow the run: tell the person why (data.why) and what to change");
       expect(text, name).toContain("data.open_order_id is set, or");
-      expect(text, name).toContain("request_open_exists, that model already has a run: follow it with");
+      expect(text, name).toContain("a submission ends with error.code request_open_exists");
+      expect(text, name).toContain("error.data.order_id from that submission. If the ID is missing, stop.");
+      expect(text, name).not.toContain("the check ends with error.code request_open_exists");
+      expect(text, name).toMatch(/Confirm (?:the exact|that) ID and (?:the )?workspace with the person before following it/);
       // A run optimize was not given: the reason is shown and the agent stops, with no page that sends the same ask elsewhere.
-      expect(text, name).toContain("If it ends with error.code not_yet, nothing was asked or charged: show the person the reason error.hint names, and stop.");
+      const uncertain = text.indexOf("If error.data.start_unconfirmed is true, stop before acting on any error code, hint or retry.");
+      expect(uncertain, name).toBeGreaterThan(-1);
+      expect(text.indexOf("For not_yet on the initial request, show the reason in error.hint and stop."), name).toBeGreaterThan(uncertain);
+      expect(text, name).not.toContain("If it ends with error.code not_yet, nothing was asked or charged");
     }
-    expect(START_PROMPT).toContain("If check names a reason a GPU type does not start, nothing was asked: show me the reason. Ask about a run only on a type that starts, and stop when none does.");
-    // In the instructions both rules come before the person's yes and the order call: each is there, then it is first.
-    const yes = INSTRUCTIONS.indexOf("Only after their yes, call rightnow_optimize");
+    expect(START_PROMPT).toContain("If check names a reason a GPU type does not start, nothing was asked: show me the reason. Only prepare a run on a type that starts, and stop when none does.");
+    expect(START_PROMPT).toContain("a submission ends with error.code request_open_exists");
+    expect(START_PROMPT).toContain("error.data.order_id from that submission. If the ID is missing, stop.");
+    // Both rules precede any request to prepare the run.
+    const yes = INSTRUCTIONS.indexOf("Only for that explicit instruction to prepare the run, call rightnow_optimize");
     for (const rule of ["(data.not_yet, or a candidate's not_yet)", "data.open_order_id is set"]) {
       expect(INSTRUCTIONS.indexOf(rule), rule).toBeGreaterThan(-1);
       expect(INSTRUCTIONS.indexOf(rule), rule).toBeLessThan(yes);
@@ -229,7 +243,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
   test("Yours today names the engine it was measured on with its own flags, and the kit's engine only when the person names it (U22)", () => {
     expect(GUIDE).toContain("--today-engine ENGINE --today-engine-version VERSION` when you measured");
     expect(GUIDE).toContain("Add `--engine ENGINE` only when the person names the engine the kit is for.");
-    expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured. Give engine only when the person names the engine the kit is for.");
+    expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured and have explicit permission to share the measurements. Give engine only when the person names the engine the kit is for.");
     for (const [name, text] of Object.entries(TEXTS)) {
       if (/yours-today/.test(text)) expect(text, name).toMatch(/today-engine/);
       expect(text, name).not.toMatch(/--yours-today[^.]*--engine ENGINE/);
@@ -248,12 +262,16 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
 });
 
 describe("every text that leads to an order starts with the sign-in that may order (S5/U8a)", () => {
-  test("its first sign-in is login --request, so the owner approves once before the first order", () => {
+  test("the agent checks the workspace before asking the owner for a new sign-in", () => {
     let ordering = 0;
     for (const [name, text] of Object.entries(TEXTS)) {
       if (!/rightnow optimize|rightnow_optimize/.test(text)) continue;
       ordering++;
       const first = text.match(/rightnow login[^\n]*|rightnow_login[^\n]*/)?.[0] ?? "";
+      const identity = text.search(/rightnow(?: |_)whoami/);
+      expect(identity, name).toBeGreaterThanOrEqual(0);
+      expect(identity, name).toBeLessThan(text.indexOf(first));
+      expect(text.slice(0, text.indexOf(first)), name).toContain("data.can_request");
       expect(first, name).toMatch(/^(rightnow login --request|rightnow_login \{request:true\})/);
     }
     // The guide, the prompt a person pastes and the MCP instructions all lead to an order.
@@ -264,8 +282,9 @@ describe("every text that leads to an order starts with the sign-in that may ord
 describe("the serve line is offered only where the CLI's own verify says it counts", () => {
   test("guide step 11 and the MCP instructions offer it only when the latest verify lists rightnow_kit_serve in next", () => {
     const step11 = GUIDE.slice(GUIDE.indexOf("## 11."), GUIDE.indexOf("## The report"));
-    expect(step11).toContain("Offer the serve line only when the latest `rightnow kit verify KIT --last --json` result, read after the send, lists rightnow_kit_serve in next.");
-    expect(step11).toContain("Otherwise show the person why it did not pass: data.priced.missing, data.verdict, data.program.verdict and data.serve_withheld.");
+    expect(step11).toContain("Offer the serve line only when the latest `rightnow kit verify KIT --model MODEL_DIR --last --json` result, read after any approved send, lists rightnow_kit_serve in next.");
+    expect(step11).toContain("Otherwise stop. Show any available data.priced.missing, data.verdict with data.reason, data.program.verdict and data.serve_withheld.");
+    expect(step11).toContain("Skip managed deploy.");
     // The program's verdict alone is never the gate: a load not measured, or RightNow's no on the numbers sent, holds it back.
     expect(step11).not.toMatch(/Only if the verify ended with ok true and data\.program\.verdict reads verified/);
     expect(INSTRUCTIONS).toContain("Offer the serve line only when the latest rightnow_kit_verify result lists rightnow_kit_serve in next. Otherwise show the person why it did not pass");
@@ -301,7 +320,10 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
   test("every 'wait again' keeps the foreground bound: the guide's step 6, the pasted prompt's exit codes and each MCP wait", () => {
     const step6 = GUIDE.slice(GUIDE.indexOf("## 6."), GUIDE.indexOf("## 7."));
     const again = [...step6.matchAll(/(?:Then run|Run) the same (?:wait|command) again([^.]*)\./g)];
-    expect(again.length).toBeGreaterThanOrEqual(4);
+    // Only a delayed or unchanged read repeats automatically. A cancelled wait stays cancelled.
+    expect(again.length).toBeGreaterThanOrEqual(2);
+    expect(step6).toContain("For kit_clearing, wait on the same run. Keep foreground waits within the 10 minutes below");
+    expect(step6).toContain("Resume the same wait only when the person wants to continue");
     for (const m of again) expect(m[0]).toContain("(in the foreground, only within the 10 minutes in all");
     // The prompt a person pastes: an exit that says to start the wait again names the same bound.
     const exits = START_PROMPT.split("\n").find((l) => l.startsWith("6. "))!;
@@ -316,12 +338,14 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
 
   test("the guide promises no line on the run page that a running run does not show", () => {
     expect(GUIDE).not.toContain("pasting the line from the run page");
-    expect(GUIDE).toContain("any new session runs the same wait line to go on");
+    expect(GUIDE).toContain("confirm the same workspace and resume the approved run read with its original arguments");
+    expect(GUIDE).toContain("Use the last delivered cursor only for logs");
   });
 
   test("while deploy verifies, every deploy loop waits data.poll_after_s between runs, the number deploy answers", () => {
     const step8 = GUIDE.slice(GUIDE.indexOf("## 8."), GUIDE.indexOf("## 9."));
     expect(step8).toContain("data.poll_after_s");
+    expect(INSTRUCTIONS).toContain("While data.state is verifying, wait data.poll_after_s seconds");
     for (const name of ["agent_prompt", "agent_continue_prompt"]) {
       const loop = TEXTS[name]!.split("\n").find((l) => l.includes("While it reads verifying"))!;
       expect(loop, name).toContain(`wait data.poll_after_s seconds between runs (sleep ${VERIFY_POLL_S})`);
@@ -344,13 +368,20 @@ describe("a deploy that did not verify is never reported as verified", () => {
       expect(text, name).not.toMatch(/tell (the person|me) data\.verdict/);
     }
     // The reasons deploy gives, each with the field that says more.
-    for (const word of ["server_differs", "data.server_verdict", "priced_load_missing", "data.missing_loads", "gpu_differs"]) expect(step8, word).toContain(word);
+    for (const word of ["server_differs", "data.server_verdict", "priced_load_missing", "data.missing_loads", "gpu_differs", "report_mismatch", "selection_changed"]) {
+      for (const [name, text] of Object.entries(loops)) expect(text, name).toContain(word);
+    }
   });
 
   test("the guide says the numbers were sent only when data.posted says so, and its report reads both", () => {
     expect(GUIDE).not.toContain("so the run page reads verified on their GPUs");
     const step8 = GUIDE.slice(GUIDE.indexOf("## 8."), GUIDE.indexOf("## 9."));
     expect(step8).toContain("data.posted");
+    expect(TEXTS.agent_continue_prompt).toContain("only if data.posted is true");
+    expect(INSTRUCTIONS).toContain("Only data.posted:true confirms receipt");
+    expect(INSTRUCTIONS).toContain("At ready, keep data.lines private.");
+    expect(INSTRUCTIONS).not.toContain("show data.lines when data.state is ready");
+    expect(INSTRUCTIONS).toContain("separate decisions to stop the kit and start stock");
     const report = GUIDE.slice(GUIDE.indexOf("## The report"));
     expect(report).toContain("data.state with data.why");
     expect(report).toContain("data.posted");
@@ -358,8 +389,31 @@ describe("a deploy that did not verify is never reported as verified", () => {
 });
 
 describe("the GPU machine signs in with what it needs, and a new sign-in code is always shown", () => {
+  test("an installed copy on a second machine must support the task before any workspace read", () => {
+    const step7 = GUIDE.slice(GUIDE.indexOf("## 7."), GUIDE.indexOf("## 8."));
+    const transfer = step7.slice(step7.indexOf("Otherwise ask the person"));
+    let previous = -1;
+    for (const part of [
+      "permission for the reads there", "even if already connected", "Reuse the installed CLI",
+      "Only if missing", "`rightnow --json`", "data.version", "required commands and options",
+      "If support is missing or unclear, stop", "Never drop a required option or upgrade on your own",
+      "`rightnow whoami --json`",
+    ]) {
+      const current = transfer.indexOf(part);
+      expect(current, part).toBeGreaterThan(previous);
+      previous = current;
+    }
+    expect(transfer).toContain("Stop on a mismatch or missing workspace details");
+    expect(transfer).toContain("verify the original data.workspace.id and data.workspace.slug");
+    expect(transfer).toContain("Only the owner authorizes it");
+    expect(START_PROMPT).toContain("Read step 7 here before changing machines.");
+    expect(START_PROMPT).toContain("On another machine, check its CLI and the original workspace before continuing.");
+  });
+
   test("guide step 7 signs the GPU machine in with plain login, never --request", () => {
     const step7 = GUIDE.slice(GUIDE.indexOf("## 7."), GUIDE.indexOf("## 8."));
+    expect(step7).toContain("stop unless error.code is signed_out and human.action is sign_in");
+    expect(step7).toContain("verify the original data.workspace.id");
     expect(step7).toContain("`rightnow login --json`");
     expect(step7).not.toMatch(/login --request|as in step 2 \(over SSH/);
   });
@@ -371,24 +425,35 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
     }
   });
 
+  test("a manual browser link is usable and the device code stays separate on every surface", () => {
+    for (const [name, text] of Object.entries(TEXTS)) {
+      expect(text, name).toContain("show human.say and human.link");
+      expect(text, name).toContain("even if no page opened");
+      expect(text, name).toContain("Never put the code in a link.");
+      expect(text, name).not.toMatch(/browser it opens|has opened RightNow's page|answers data.method device:/);
+    }
+  });
+
   test("each published prompt waits on a sign-in with the result's own wait_command, never a line it rebuilds", () => {
-    for (const name of ["agent_prompt", "agent_review_prompt", "agent_continue_prompt"]) {
+    for (const name of ["guide", "prompt", "agent_prompt", "agent_review_prompt", "agent_continue_prompt"]) {
       const text = TEXTS[name]!;
-      expect(text, name).toContain("run human.wait_command until data.state reads signed_in");
+      expect(text.match(/While data\.state is pending, run the latest human\.wait_command/g), name).toHaveLength(1);
+      expect(text, name).toContain("Stop on error or a missing wait");
+      expect(text, name).toContain("Continue only after data.state reads signed_in");
+      expect(text, name).not.toContain("until data.state reads signed_in");
       expect(text, name).not.toMatch(/login --wait/);
     }
   });
 });
 
-describe("after install, rightnow is called by the full path the installer printed", () => {
-  test("the guide, the pasted prompt, every published prompt and the skill say so for every command, found on PATH or not", () => {
+describe("the selected CLI is used after installation", () => {
+  test("the guide, prompts and a skill with a known path name the full path for every command", () => {
     const texts = {
       guide: GUIDE,
       prompt: START_PROMPT,
       agent_prompt: TEXTS.agent_prompt!,
       agent_review_prompt: TEXTS.agent_review_prompt!,
       agent_continue_prompt: TEXTS.agent_continue_prompt!,
-      skill: skillBody(),
       skill_by_path: skillBody(VERSION, "/opt/rn/bin/rightnow"),
     };
     for (const [name, text] of Object.entries(texts)) {
@@ -397,12 +462,30 @@ describe("after install, rightnow is called by the full path the installer print
     }
   });
 
+  test("installed skill distinguishes PowerShell from Bash for a Windows path", () => {
+    const bin = "C:\\Tools and apps\\O'Brien\\rightnow.exe";
+    const line = skillBody(VERSION, bin).split("\n").find(l => l.includes("by its full path"))!;
+    expect(line).toContain("`'C:/Tools and apps/O'\\''Brien/rightnow.exe'` in Bash");
+    expect(line).toContain("`& 'C:\\Tools and apps\\O''Brien\\rightnow.exe'` in PowerShell");
+    expect(skillBody(VERSION, "C:\\Tools\\rightnow.exe")).toContain("`C:/Tools/rightnow.exe`");
+  });
+
   test("the skill setup writes names the full path of the CLI that wrote it, since the agent that reads it never saw the installer", () => {
     expect(skillBody(VERSION, "/opt/rn/bin/rightnow")).toContain("Call rightnow by its full path, `/opt/rn/bin/rightnow`, for every command, even when rightnow is found on PATH: an older rightnow may come first there.");
     // A path a shell would split is quoted as the CLI's own next lines quote it.
     expect(skillBody(VERSION, "/opt/my tools/rightnow")).toContain("by its full path, `'/opt/my tools/rightnow'`, for every command");
-    // Run as the npm command (no path of its own to name), the skill keeps the installer's sentence.
-    expect(skillBody(VERSION, "rightnow")).toContain("Call rightnow by the full path its installer printed, for every command");
+  });
+
+  test("a portable skill asks which installed copy to use when the path is unknown", () => {
+    const portable = skillBody(VERSION, "rightnow");
+    expect(portable).toContain(CLI_PATH);
+    expect(portable).not.toContain("its installer printed");
+    expect(GUIDE).toContain(CLI_PATH);
+    expect(START_PROMPT).toContain(CLI_PATH);
+    expect(CLI_PATH).toContain("same Node executable and package launcher");
+    expect(CLI_PATH).toContain("Never switch copies based on PATH or a reply");
+    expect(GUIDE).toContain("Keep every argument after it unchanged.");
+    expect(GUIDE).toContain("Never evaluate a printed line as shell code.");
   });
 });
 
@@ -439,12 +522,14 @@ describe("what the wait for the end's exit code means, in every text that names 
     expect(exitOf(ERRORS.account_held.exit)).toBe(exitOf(OUTCOME_EXIT.no_gain));
     expect(exitOf(ERRORS.cli_outdated.exit)).toBe(exitOf(OUTCOME_EXIT.no_gain));
     expect(exitOf(ERRORS.internal.exit)).toBe(exitOf(OUTCOME_EXIT.failed));
-    // A sign-in that ended or a run this workspace does not have ends with an exit no outcome takes.
+    // Access errors and a missing run have their own exits, separate from outcomes.
     const outcomes = new Set(Object.values(OUTCOME_EXIT).map(exitOf));
     const auth = exitOf(ERRORS.signed_out.exit);
     const missing = exitOf(ERRORS.not_found.exit);
     for (const code of [auth, missing]) expect(outcomes.has(code)).toBe(false);
-    const named = `Exit ${auth} means this machine is not signed in, and ${missing} that the run is not in this workspace: follow the error's hint.`;
+    for (const code of ["keychain_unread", "other_workspace", "workspace_unverified", "insufficient_scope", "token_expired"] as const) {
+      expect(exitOf(ERRORS[code].exit), code).toBe(auth);
+    }
     for (const name of ["guide", "prompt"]) {
       const text = rules[name]!;
       const first = text.indexOf(ERROR_FIRST);
@@ -452,12 +537,38 @@ describe("what the wait for the end's exit code means, in every text that names 
       // The error is read before any outcome: the rule and the two named exits come before the list's first exit.
       const list = markOf(text, EXIT.ok);
       expect(list, name).not.toBeNull();
-      expect(text.slice(first, list!.index), name).toContain(named);
+      const guidance = text.slice(first, list!.index);
+      expect(guidance, name).toContain(`Exit ${auth} covers access errors.`);
+      expect(guidance, name).toContain("Only signed_out with human.action sign_in allows one login");
+      expect(guidance, name).toContain("rightnow login --workspace SLUG --json");
+      expect(guidance, name).toContain("wait for them to authorize it");
+      expect(guidance, name).toContain("rightnow whoami --json confirms the original data.workspace.id");
+      expect(guidance, name).toMatch(/keychain_unread[^.]*unlocked/);
+      expect(guidance, name).toMatch(/other_workspace or workspace_unverified[^.]*leave the sign-in alone/);
+      expect(guidance, name).toMatch(/insufficient_scope[^.]*ask before requesting more access/);
+      expect(guidance, name).toMatch(/token_expired[^.]*renew access/);
+      expect(guidance, name).toContain(`Exit ${missing} means the run was not found here.`);
+      expect(guidance, name).toContain("Never repeat an order");
+      expect(TEXTS[name], name).toContain("check error.code before any wait_command or next");
       // The release's figure scan reads no exit code here as a price or a gain.
       expect(scanFigures(text), name).toEqual([]);
     }
     // The skill's line says it in the same words once it names the rule.
     if (rules.skill!.includes("When ok is false")) expect(rules.skill).toContain(ERROR_FIRST);
+  });
+
+  test("exit 9 can be a result with no kit or an unknown ending", () => {
+    const result = waited({ state: "confirmed", kit_not_taken: true });
+    const unknown = { ...waited({}), still: true };
+    expect(outcomeOf(result)).toBe("ended");
+    expect(outcomeOf(unknown)).toBe("still");
+    expect(exitOf(OUTCOME_EXIT.ended)).toBe(exitOf(OUTCOME_EXIT.still));
+    for (const [name, text] of Object.entries(rules)) {
+      expect(text, name).toContain("kit_not_taken");
+      expect(text, name).toContain("still");
+      expect(text, name).toContain("run page");
+    }
+    expect(rules.guide).toContain("stop when data.settled is true even if data.changed is false");
   });
 
   test("exit 6 is the run's own payment or Start, or a kit payment that clears: a step is shown only with a human block", () => {
@@ -468,11 +579,13 @@ describe("what the wait for the end's exit code means, in every text that names 
     for (const name of ["guide", "prompt"]) {
       const words = said(rules[name]!, six);
       expect(words, name).toContain("human block");
-      expect(words, name).toMatch(/the payment is clearing and nothing is (?:theirs|mine) to do/);
+      expect(words, name).toContain("current human block once if present");
+      expect(words, name).toContain("For kit_clearing");
+      expect(words, name).toContain("Start");
       expect(words, name).not.toMatch(/^a step of (?:mine|the person's) waits/);
     }
     // In the pasted prompt, 6 is never only the kit's: the run's own payment or Start ends the wait with it too.
-    expect(said(rules.prompt!, six)).toMatch(/^the run waits on me or on a payment \(show me the human block's say sentence and link when there is one/);
+    expect(said(rules.prompt!, six)).toContain("Only I press Start or pay");
   });
 
   test("exit 7 waits the pause RightNow asked for, else a minute after a quick end, before the same wait again", () => {
@@ -487,18 +600,21 @@ describe("what the wait for the end's exit code means, in every text that names 
     }
   });
 
-  test("the deploy prompt shows an unopened kit's human block only when there is one, and waits with next[0], as the code says", () => {
+  test("a kit refusal cannot authorize a new purchase, a blind retry or a download", () => {
     // While a kit's payment clears, the pull's refusal has no human block: nothing is the person's to do.
     const clearing = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "clearing" } } }, "/optimizations/run_clear001/kit");
     expect([clearing.code, clearing.human]).toEqual(["payment_not_cleared", undefined]);
     expect(clearing.next?.length).toBe(1);
-    expect(ERRORS.payment_not_cleared.next).toContain("Show the person its human block when there is one");
-    expect(ERRORS.payment_not_cleared.next).toContain("run next[0] (the wait line)");
-    const line = TEXTS.agent_prompt!.split("\n").find((l) => l.includes("payment_not_cleared"))!;
-    const rule = line.slice(line.indexOf("If it ends with error.code payment_not_cleared"));
-    expect(rule).toContain("its human block when there is one");
-    expect(rule).toContain("run next[0], the wait line,");
-    expect(rule).not.toContain("its wait_command");
+    expect(ERRORS.payment_not_cleared.next).toContain("Never pay again");
+    expect(ERRORS.payment_not_cleared.next).not.toContain("run next[0]");
+    const rule = TEXTS.agent_prompt!.slice(TEXTS.agent_prompt!.indexOf("If error.data.owner_only"));
+    for (const text of [rule, GUIDE, ERRORS.kit_not_bought.next, ERRORS.payment_not_cleared.next]) {
+      expect(text).toContain("owner_only");
+      expect(text).toContain("ask whoever pays for this workspace and stop");
+    }
+    expect(rule).toContain("only the checked run page if supplied");
+    expect(rule).toContain("For payment_not_cleared, check the run again");
+    expect(rule).not.toContain("run next[0]");
   });
 });
 
@@ -552,19 +668,25 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
 
   test("the GPU machine is this one when doctor's os and gpu checks pass here, else the Linux machine with the kit's GPUs", () => {
     const step7 = GUIDE.slice(GUIDE.indexOf("## 7."), GUIDE.indexOf("## 8."));
-    expect(step7).toContain("that machine is the one: go on to step 8 there");
-    expect(step7).toContain("Else ask the person for the Linux machine with the kit's GPUs");
+    expect(step7).toContain("On the original machine, continue to step 8 only if");
+    expect(step7).toContain("reports a pass for both os and gpu in data.checks");
+    expect(step7).toContain("Otherwise ask the person for the Linux machine with the kit's GPUs");
     const last = START_PROMPT.split("\n").find((l) => l.startsWith("7. "))!;
     expect(last).toContain("this one when rightnow doctor --json passes its os and gpu checks here and its GPUs are the kit's type, else ask me for the Linux machine with the kit's GPUs");
     // The pasted prompt wins over the guide: it keeps the guide's GPU type condition too.
-    expect(step7).toContain("and its GPUs are the kit's type, that machine is the one");
+    expect(step7).toContain("and its GPUs are the kit's type.");
+    expect(step7).toContain("Confirm the GPU type before step 8.");
+    expect(step7).toContain("A warning never means the GPUs are idle.");
   });
 
   test("the run is asked only on the GPU types that start, in the pasted prompt, the guide and the MCP instructions", () => {
     const step5 = START_PROMPT.split("\n").find((l) => l.startsWith("5. "))!;
-    expect(step5).toContain("run rightnow optimize with the check's model and flags, keeping only the GPU types that start");
-    expect(GUIDE.slice(GUIDE.indexOf("## 5."), GUIDE.indexOf("## 6."))).toContain("and only GPU types that start");
-    expect(INSTRUCTIONS).toContain("call rightnow_optimize with exactly the arguments the check had, keeping only the GPU types that start");
+    for (const text of [step5, GUIDE.slice(GUIDE.indexOf("## 5."), GUIDE.indexOf("## 6."))]) {
+      expect(text).toContain("the check's exact next entry for rightnow optimize once");
+      expect(text).toContain("If the selection changes, ask before checking again");
+    }
+    expect(INSTRUCTIONS).toContain("call rightnow_optimize with the exact approved next.arguments");
+    expect(INSTRUCTIONS).toContain("When GPU choices change, stop and check the revised selection only with permission");
   });
 });
 
@@ -584,7 +706,7 @@ describe("a run's result in an agent's words: identical only on RightNow's yes, 
     expect(step6).toContain("and then add: Identical means each tested answer had the same tokens as stock and ended at the same point.");
     // One rule for a held result, in one closed member every run read hands on (data.under_review).
     expect(step6).toContain("When data.under_review is true, the result is under review: say no gain, kit or outputs of it.");
-    expect(step7).toContain("Call nothing a gain unless its state reads confirmed, and when data.under_review is true name no gain, kit or outputs: the result is under review.");
+    expect(step7).toContain("Call nothing a gain without a confirmed measurement, and when data.under_review is true name no gain, kit or outputs: the result is under review.");
     expect(review).toContain("When data.under_review is true, the result is under review: name no gain, kit or outputs of it.");
     for (const [name, text] of [["prompt", step7], ["guide", step6], ["agent_review_prompt", review]] as const) {
       expect(text, name).not.toMatch(/data\.step\.code (reads|is not) held|data\.waiting_on reads review/);

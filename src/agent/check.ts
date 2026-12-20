@@ -104,17 +104,20 @@ export async function checkGuide(env: Record<string, string | undefined> = proce
       if (cause === "reset" && (await tryAgain(attempt, null))) continue;
       throw unread(cause, Date.now() - started);
     }
-    if (res.status === 503 || res.status === 429) {
-      await res.body?.cancel().catch(() => {});
-      // The wait the site asked for, in seconds or as an HTTP date, read as every call reads it.
-      if (await tryAgain(attempt, retryAfterS(res.headers.get("Retry-After")))) continue;
-    }
     if (res.status !== 200) {
       await res.body?.cancel().catch(() => {});
+      // The retry has a 20 s budget. If it cannot fit, pass the full requested wait to the caller.
+      const busy = res.status === 503 || res.status === 429;
+      const pause = busy
+        ? retryAfterS(res.headers.get("Retry-After"), Number.MAX_SAFE_INTEGER)
+        : null;
+      if (busy && (await tryAgain(attempt, pause))) continue;
       // A proxy's or a firewall's refusal never reached the site: the step is the person's, as for any call.
       const way = refusedOnTheWay(res, null);
       if (way) throw followLocal(way);
-      throw new CliError("server", "RightNow's site did not serve the guide.", "network", FOLLOW_LOCAL, { data: { status: res.status } });
+      const hint = pause === null ? FOLLOW_LOCAL : `${FOLLOW_LOCAL} Wait ${pause} ${pause === 1 ? "second" : "seconds"} before checking the website again.`;
+      const data = pause === null ? { status: res.status } : { status: res.status, retry_after_s: pause };
+      throw new CliError("server", "RightNow's site did not serve the guide.", "network", hint, { data });
     }
     let bytes: Uint8Array | null;
     try {

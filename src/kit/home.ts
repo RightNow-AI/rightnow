@@ -1,9 +1,10 @@
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { CliError } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
 import { ID } from "./manifest.ts";
 import { MANIFEST_FILE } from "./pull.ts";
+import { homeFileUnsafe, onlyMine, SELF } from "./owner.ts";
 
 /**
  * A kit home: the folder that holds a run's kits (kit-<kit id>, as `kit pull` names them) and one small file naming the
@@ -17,11 +18,21 @@ import { MANIFEST_FILE } from "./pull.ts";
 export const HOME_FILE = "rightnow-kit.json";
 const SCHEMA = "rightnow-kit-home.v1";
 
+/** Only local digests. The file metadata can change during a restore without changing the model. */
+export interface ModelRef {
+  selection: string;
+  print: string;
+  layout: string | null;
+}
+
 export interface Home {
   schema: typeof SCHEMA;
   run_id: string;
   current: string;
   previous: string | null;
+  /** Local comparison values only. A home can be readable by others. Never store a weights path here. */
+  current_model_ref?: ModelRef;
+  previous_model_ref?: ModelRef;
   switched_utc: string;
 }
 
@@ -32,12 +43,47 @@ function badHome(why: string, path: string): CliError {
     `Give the kit folder you serve (kit-<id>) instead: rightnow update with that kit folder writes the file again. Or delete ${path}.`);
 }
 
+// Old homes and a deliberate update without verification have no reference. A malformed one
+// must not silently turn a verified selection into one of those cases.
+type HomeRead = Home & { unreadable?: ("current" | "previous")[] };
+
+function modelRefs(h: { current_model_ref?: unknown; previous_model_ref?: unknown; previous?: unknown }, lookup = false) {
+  const digest = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  const unreadable: ("current" | "previous")[] = [];
+  function parse(v: unknown, slot: "current" | "previous"): ModelRef | undefined {
+    if (v === undefined) return undefined;
+    if (v && typeof v === "object" && !Array.isArray(v) && (slot === "current" || h.previous)) {
+      const { selection, print, layout } = v as Partial<ModelRef>;
+      // Newer writers may add fields. Never copy unrecognized data into a shared file.
+      if (digest(selection) && digest(print) && (layout === null || digest(layout))) return { selection, print, layout };
+    }
+    if (!lookup) throw new CliError("kit_home_invalid", "The kit home's saved model selection is not readable.", "refused",
+      "Check and verify the exact kit folder with the model you intend to serve.", { data: { reason: "invalid_model_ref" } });
+    unreadable.push(slot);
+    return undefined;
+  }
+  const current = parse(h.current_model_ref, "current"), previous = parse(h.previous_model_ref, "previous");
+  return {
+    ...(current ? { current_model_ref: current } : {}),
+    ...(previous ? { previous_model_ref: previous } : {}),
+    ...(unreadable.length ? { unreadable } : {}),
+  };
+}
+
 /** The home file of a folder, or null when there is none. */
-export function readHome(home: string): Home | null {
+export function readHome(home: string, mode: "strict" | "lookup" = "strict"): HomeRead | null {
   const path = join(home, HOME_FILE);
-  if (!existsSync(path)) return null;
   const bad = (why: string) => badHome(why, path);
-  if (!lstatSync(path).isFile()) throw bad("it is not a plain file");
+  let info;
+  try {
+    info = lstatSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw homeFileUnsafe();
+  }
+  // An explicitly named child also consults this file. Never use or replace an unsafe sibling.
+  if (!onlyMine(info, SELF) || info.isSymbolicLink()) throw homeFileUnsafe();
+  if (!info.isFile()) throw bad("it is not a plain file");
   let h: Record<string, unknown>;
   try {
     h = JSON.parse(readFileSync(path, "utf8"));
@@ -47,14 +93,14 @@ export function readHome(home: string): Home | null {
   if (h?.schema !== SCHEMA || typeof h.run_id !== "string" || !ID.test(h.run_id)) throw bad("it is not a kit home file");
   if (!kitFolder(h.current)) throw bad("it does not name a kit folder");
   if (h.previous !== null && !kitFolder(h.previous)) throw bad("its previous kit is not a kit folder");
-  return { schema: SCHEMA, run_id: h.run_id, current: h.current, previous: (h.previous as string | null) ?? null, switched_utc: typeof h.switched_utc === "string" ? h.switched_utc : "" };
+  return { schema: SCHEMA, run_id: h.run_id, current: h.current, previous: (h.previous as string | null) ?? null, ...modelRefs(h, mode === "lookup"), switched_utc: typeof h.switched_utc === "string" ? h.switched_utc : "" };
 }
 
 function homeOf(h: Omit<Home, "schema" | "switched_utc">): Home {
   if (!kitFolder(h.current) || (h.previous !== null && !kitFolder(h.previous))) {
-    throw new CliError("kit_home_invalid", "A kit home can only name kit folders as `rightnow kit pull` names them (kit-<id>).", "refused", "Pull the kit again with `rightnow kit pull <run id> --dir <folder>`, or rename its folder back to kit-<its kit id>.");
+    throw new CliError("kit_home_invalid", "A kit home can only name kit folders as `rightnow kit pull` names them (kit-<id>).", "refused", "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send`, or rename its folder back to kit-<its kit id>.");
   }
-  return { schema: SCHEMA, ...h, switched_utc: new Date().toISOString().replace(/\.\d+Z$/, "Z") };
+  return { schema: SCHEMA, run_id: h.run_id, current: h.current, previous: h.previous, ...modelRefs(h), switched_utc: new Date().toISOString().replace(/\.\d+Z$/, "Z") };
 }
 
 /**
@@ -128,7 +174,7 @@ export function homeKit(home: string, name: string): string {
   } catch {
     ok = false;
   }
-  if (!ok) throw new CliError("kit_not_found", `${HOME_FILE} names ${name}, which is not a folder here.`, "not_found", "Pull it again with `rightnow kit pull <run id> --dir <this folder>`, or give a kit folder.");
+  if (!ok) throw new CliError("kit_not_found", `${HOME_FILE} names ${name}, which is not a folder here.`, "not_found", "Pull it again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send`, or give a kit folder.");
   return dir;
 }
 
@@ -136,7 +182,7 @@ export function homeKit(home: string, name: string): string {
 export function resolveKitDir(dir: string): string {
   const full = resolve(pathArg(dir));
   if (existsSync(join(full, MANIFEST_FILE))) return full;
-  const h = readHome(full);
+  const h = readHome(full, "lookup");
   return h ? homeKit(full, h.current) : full;
 }
 
@@ -144,21 +190,32 @@ export function resolveKitDir(dir: string): string {
  * Where an update works: the home folder, the kit in use, the home file when it names that kit, and the run the folder's
  * home file belongs to (null when there is none), so an update never writes over the home file of another run.
  */
-export function locate(dir: string): { home: string; current: string; file: Home | null; homeRun: string | null } {
-  const full = resolve(pathArg(dir));
+export function locate(dir: string): { home: string; current: string; file: Home | null; homeRun: string | null; modelRef?: ModelRef; otherHome?: Home } {
+  let full = resolve(pathArg(dir));
   if (existsSync(join(full, MANIFEST_FILE))) {
+    // An alias names the actual child. Its home and model selection live beside that child.
+    try {
+      full = realpathSync(full);
+    } catch {
+      throw new CliError("kit_not_found", "The selected kit folder is no longer available.", "not_found");
+    }
     const home = dirname(full);
     // A home file beside it that does not read is none: given the kit folder, update writes a whole one in its place.
     let file: Home | null;
     try {
       file = readHome(home);
-    } catch {
+    } catch (e) {
+      // Keep recovery of a torn home, but never drop an explicitly recorded, unreadable selection.
+      if (!(e instanceof CliError) || e.code !== "kit_home_invalid" || e.data?.reason === "invalid_model_ref") throw e;
       file = null;
     }
-    // A kit folder given by hand is the one in use, whatever an older home file of its run says.
-    return { home, current: full, file: file && file.current === basename(full) ? file : null, homeRun: file?.run_id ?? null };
+    // An explicit child selects the kit to update. Keep the active kit for rollback.
+    const name = basename(full);
+    const modelRef = file?.current === name ? file.current_model_ref : file?.previous === name ? file.previous_model_ref : undefined;
+    return { home, current: full, file: file?.current === name ? file : null, homeRun: file?.run_id ?? null,
+      ...(modelRef && { modelRef }), ...(file && file.current !== name && { otherHome: file }) };
   }
   const file = readHome(full);
   if (!file) throw new CliError("kit_not_found", "That folder holds no kit and no kit home file.", "not_found", "The first time, give the kit folder you serve (kit-<id>). After that, give the folder that holds it.");
-  return { home: full, current: homeKit(full, file.current), file, homeRun: file.run_id };
+  return { home: full, current: homeKit(full, file.current), file, homeRun: file.run_id, ...(file.current_model_ref && { modelRef: file.current_model_ref }) };
 }
