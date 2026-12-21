@@ -1,5 +1,6 @@
 import type { Command } from "./commands.ts";
 import { usage } from "./core/errors.ts";
+import { RUN_ONLY_PARAMS } from "./core/run-only.ts";
 import { COMPARISON_FLAGS } from "./remote.ts";
 import bash from "./completion/bash.txt" with { type: "text" };
 import zsh from "./completion/zsh.txt" with { type: "text" };
@@ -64,8 +65,9 @@ export function completionScript(shell: string, commands: readonly Subject[]): s
   if (!SHELLS.some((s) => s === shell)) throw usage("Choose bash, zsh, fish or powershell.");
   const tree = rows(commands);
   const comparison = COMPARISON_FLAGS.map(name => "--" + token(name)).join(" ");
+  const runOnly = RUN_ONLY_PARAMS.map(p => "--" + token(p.name)).join(" ");
   const fill = (source: string, marker: string, text: string) => source.replace(/\r\n/g, "\n").trimEnd()
-    .replace("COMPARISON_FLAGS", comparison).replace(marker, () => text);
+    .replace("COMPARISON_FLAGS", comparison).replace("RUN_ONLY_FLAGS", runOnly).replace(marker, () => text);
   if (shell === "powershell") {
     const table = tree.map(([name, items]) => "        '" + name + "' = '" + items.join(" ") + "'").join("\n");
     return fill(powershell, "# TABLE", table) + "\n";

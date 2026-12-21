@@ -125,7 +125,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
     expect(first).toContain("Never repeat an order to recover a wait");
     expect(first).toContain("Keep start-only:true when supplied.");
     expect(first).toContain("Never request more access for browser review.");
-    expect(first).toContain("Use plain login for status, confirm the run ID and never repeat the Start wait.");
+    expect(first).toContain("Use plain login for status after sign-out, then confirm the run ID. Never retry a failed or interrupted Start wait.");
     expect(first).toContain("Require workspace-id and check-sha256.");
     expect(first).toContain("With permission, repeat the same rightnow_check with the original workspace-id and workspace.");
     // withdraw and stop over MCP answer end_needs_person before any sign-in is read, so they never ask for one.

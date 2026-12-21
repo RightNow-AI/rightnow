@@ -496,6 +496,8 @@ describe("two terminals waiting on one code", () => {
       expect(proxy.seen.other).not.toBeNull();
       expect(r.code).toBe(7);
       expect(r.doc.error?.code).toBe("server");
+      expect(r.doc.error?.message).toBe("This sign-in code is no longer valid. It may have been used elsewhere.");
+      expect(r.doc.error?.hint).toContain("rightnow login");
       expect(await saved(proxy.url, "config-other-redeemed")).toEqual(proxy.seen.other);
       expect(store.readPending(envFor(proxy.url, "config-other-redeemed"))).toBeNull();
     } finally {
@@ -616,7 +618,7 @@ describe("a code the server calls redeemed: the look for another terminal's sign
       const c = stepClock();
       const began = Date.now();
       const err = await poll(proxy.url, env, { ...started, fresh: false }, 10, c.clock).then(() => null, (e: unknown) => e as { code?: string });
-      expect(err?.code).toBe("server");
+      expect(err).toMatchObject({ code: "server", message: "This sign-in code is no longer valid. It may have been used elsewhere." });
       // The short look alone, in its 100 ms steps: a terminal with no mark this one can read gets that moment to save.
       expect(c.total()).toBe(1_000);
       expect(c.slept.every((ms) => ms === 100)).toBe(true);

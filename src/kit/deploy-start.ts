@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import type { ErrorCode } from "../core/codes.ts";
@@ -69,7 +69,7 @@ export interface StartSystem {
    * A deploy record as this user wrote it: its text when it is a regular file of this user that no group or other user
    * may write, read without following a link. { foreign: true } when something else is there, null when nothing is.
    */
-  readRecord(path: string): { text: string } | { foreign: true } | null;
+  readRecord(path: string, maxBytes?: number): { text: string } | { foreign: true } | null;
   /** Make the record file with `text` (0600), only where nothing is, never through a link. false: something is there. */
   reserve(path: string, text: string): boolean;
   /** The engine's environment, exactly as kit serve gives it (stepEnv over the opened kit). */
@@ -182,7 +182,7 @@ export const REAL_SYSTEM: StartSystem = {
       return null;
     }
   },
-  readRecord: (path) => {
+  readRecord: (path, maxBytes) => {
     let fd: number;
     try {
       fd = openSync(path, constants.O_RDONLY | NO_FOLLOW | NO_WAIT);
@@ -195,7 +195,13 @@ export const REAL_SYSTEM: StartSystem = {
       const uid = typeof process.getuid === "function" ? process.getuid() : null;
       // Windows keeps no group or other write bits: a file there is read as its owner wrote it.
       const shared = process.platform !== "win32" && (st.mode & 0o022) !== 0;
-      if (!st.isFile() || (uid !== null && st.uid !== uid) || shared) return { foreign: true };
+      if (!st.isFile() || (uid !== null && st.uid !== uid) || shared ||
+          (maxBytes !== undefined && (st.nlink !== 1 || st.size > maxBytes))) return { foreign: true };
+      if (maxBytes !== undefined) {
+        const bytes = Buffer.alloc(st.size + 1);
+        if (readSync(fd, bytes, 0, bytes.length, 0) !== st.size) return { foreign: true };
+        return { text: bytes.toString("utf8", 0, st.size) };
+      }
       return { text: readFileSync(fd, "utf8") };
     } catch {
       return { foreign: true };
@@ -355,7 +361,7 @@ function refuse(code: ErrorCode, message: string, line: string | null): CliError
  * Is the process a record names the one deploy started: its pid with the same start time, on the same boot, still its
  * session's leader? A pid alone could be a new process that took the number.
  */
-function sameProcess(rec: Partial<Recorded>, sys: StartSystem): boolean {
+function sameProcess(rec: Partial<Recorded>, sys: Pick<DeployReader, "proc" | "bootId">): boolean {
   if (typeof rec.pid !== "number" || !Number.isInteger(rec.pid) || rec.pid <= 1) return false;
   const now = sys.proc(rec.pid);
   return now !== null && typeof rec.start === "string" && rec.start !== "" && now.start === rec.start
@@ -384,6 +390,60 @@ const underWay = (run: string, message: string, hint = "Nothing was started. Wai
 // A local comparison for status only. The comparison adds neither plain path to the record.
 export const selectionOf = (kitDir: string, model: string): string =>
   createHash("sha256").update(JSON.stringify([resolve(kitDir), resolve(model)])).digest("hex");
+
+/** The optional status read needs no process controls, live command line, environment or network access. */
+export interface DeployReader extends Pick<StartSystem, "platform" | "bootId" | "readRecord"> {
+  proc(pid: number): { start: string; session: number } | null;
+}
+
+function statusProcess(pid: number) {
+  if (!process.getuid || lstatSync(`/proc/${pid}`).uid !== process.getuid()) return null;
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  // After the parenthesized name, state is field 3, session 6 and start 22.
+  const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  const start = rest[19];
+  if (!start || !/^\d+$/.test(start) || !rest[0] || /^(Z|X|x)$/.test(rest[0])) return null;
+  return { start, session: Number(rest[3]) };
+}
+
+type Slot = "current" | "previous";
+export type DeployObservation = { state: "unsupported" | "not_recorded" | "unconfirmed"; folders: null }
+  | { state: "matched"; folders: Slot | null };
+
+/** Match one local deploy record to a process and, separately, its recorded
+ * folder pair. A match never identifies a listening service or the contents
+ * loaded by it. More than one record is deliberately ambiguous. */
+export function observeDeploy(run: string, dirs: string[], pairs: ReadonlyMap<string, Slot>,
+  sys: DeployReader = { platform: REAL_SYSTEM.platform, readRecord: REAL_SYSTEM.readRecord, bootId: REAL_SYSTEM.bootId, proc: statusProcess }): DeployObservation {
+  if (sys.platform !== "linux") return { state: "unsupported", folders: null };
+  const uncertain = { state: "unconfirmed", folders: null } as const;
+  const scan = () => {
+    let only: { path: string; text: string } | null = null;
+    for (const dir of dirs) for (const name of [deployRecord(run), DEPLOY_RECORD]) {
+      const path = join(dir, name);
+      const file = sys.readRecord(path, 64 * 1024);
+      if (!file) continue;
+      if (!("text" in file) || only) return false;
+      only = { path, text: file.text };
+    }
+    return only;
+  };
+  try {
+    const held = scan();
+    if (held === null) return { state: "not_recorded", folders: null };
+    if (!held) return uncertain;
+    const rec = recordOf(held.text, run);
+    // The finished writer never includes a state. A reservation or an
+    // unfamiliar record must not become a match just because it also has a pid.
+    if (!rec || "state" in rec || rec.session !== rec.pid || !Number.isSafeInteger(rec.pid) ||
+        !rec.boot_id || !sameProcess(rec, sys)) return uncertain;
+    const again = scan();
+    if (!again || again.path !== held.path || again.text !== held.text || !sameProcess(rec, sys)) return uncertain;
+    return { state: "matched", folders: typeof rec.selection === "string" ? pairs.get(rec.selection) ?? null : null };
+  } catch {
+    return uncertain;
+  }
+}
 
 // Earlier records can be incomplete. Keep the process stoppable even when its port is unknown.
 const managedPort = (value: unknown): number | null =>

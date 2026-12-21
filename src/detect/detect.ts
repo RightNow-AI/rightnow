@@ -234,7 +234,8 @@ function gpuText(g: { name: string | null; count: number | null }): string {
  * or public, and the next line leaves it as ENGINE_URL.
  */
 function detectText(d: DetectData): string {
-  const engine = `${d.engine === "unknown" ? "The engine" : d.engine}${d.engine_version === null ? "" : ` ${d.engine_version}`}`;
+  const kind = d.engine !== "unknown" ? d.engine : d.served_name === null ? "The engine" : "An unidentified engine";
+  const engine = `${kind}${d.engine_version === null ? "" : ` ${d.engine_version}`}`;
   const what = d.served_name === null ? `${engine} answers, with no model listed` : `${engine} serves ${d.served_name}`;
   return [
     `${marks().done} ${what}  (${d.endpoint}, read here, nothing sent)`,
@@ -245,6 +246,10 @@ function detectText(d: DetectData): string {
       ["kv cache", d.kv_cache_used === null ? null : `${Math.round(d.kv_cache_used * 100)}% used`],
       ["GPU", gpuText(d.gpu)],
     ]),
+    ...(d.served_name && d.hf_repo === null ? [
+      "Use the served name for bench only.",
+      "Confirm the Hugging Face ID and revision before a model check.",
+    ] : []),
     ...(d.served_name === null ? [] : [`Next: ${nextLine(nextStep(["bench"], null, {
       url: "ENGINE_URL", model: d.served_name,
     }))}`]),
@@ -298,7 +303,7 @@ export async function runDetect(p: Parsed, io: Io, doctorFn: GpuRead = readGpus)
 
 export const DETECT_COMMAND: Command = {
   words: ["detect"],
-  summary: "Read what serves the model today: the engine kind and version, the model name it serves, the Hugging Face id it was started with (data.hf_repo, when the engine reports one), its context window, the live load and this machine's GPUs. Reads only, and sends nothing to RightNow.",
+  summary: "Read the running engine and version, model, context window, live load and this machine's GPUs. Use data.served_name only for bench. For check, confirm the Hugging Face ID (data.hf_repo when reported) and revision with the person. Never infer them or an unknown engine from a served name. Reads only, and sends nothing to RightNow.",
   params: [
     { name: "url", type: "string", required: true, description: "The engine to read, e.g. http://127.0.0.1:8000 (an OpenAI-compatible engine, such as vLLM, SGLang or TGI)." },
     API_KEY_ENV_PARAM,

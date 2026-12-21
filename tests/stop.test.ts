@@ -174,10 +174,11 @@ describe("rightnow stop", () => {
     api.kitRefusals.set(none, { status: 409, code: "no_kit" });
     const pull = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["kit", "pull", none, "--dir", join(dir, "nokit")]);
     expect(pull.code).toBe(3);
-    expect(pull.err).toBe(`${marks().failed} This run has no kit: it found no gain, or it failed.\n  See why: rightnow run ${none}\n`);
-    // An agent still reads the hint as it was, with data.state to read.
+    expect(pull.err).toBe(`${marks().failed} This run has no kit to pull. Its run page says why.\n  See why: rightnow run ${none}\n`);
+    // A returned kit also gets this answer. A refusal cannot infer the run's result.
     const agent = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["kit", "pull", none, "--dir", join(dir, "nokit"), "--json"]);
-    expect(agent.doc.error?.hint).toBe(`Nothing was downloaded, and there is no kit to pull. Show the person data.state from rightnow run ${none} --json (no_gain or failed).`);
+    expect(agent.doc.error?.hint).toBe(`Nothing was downloaded. Show the person data.state from rightnow run ${none} --json.`);
+    expect(agent.out).not.toMatch(/no.gain|failed|kit_not_ready|--wait/);
   }, 30_000);
 
   test("an id that is not one is refused before anything is asked or sent", async () => {
@@ -603,6 +604,68 @@ async function endFront(how: "cut" | "empty" | "proxy503", workspaceId: string |
 }
 
 describe("a withdraw whose answer did not come back whole", () => {
+  test("a renewed sign-in cannot inherit the original workspace check or replay a withdrawal", async () => {
+    // Only this local service and a disposable config. Simulate the other terminal renewing at each read boundary.
+    const detail = "/optimizations/" + ID;
+    const action = detail + "/withdraw";
+    for (const boundary of [detail, "/optimizations", action]) {
+      const config = { RIGHTNOW_CONFIG_DIR: join(dir, "renew-" + boundary.length), RIGHTNOW_KEYCHAIN: "off" };
+      const seen: string[] = [];
+      const workspace = { id: "ws_test01", name: "Test", slug: "sample" };
+      const save = (api: string, generation: string) => store.write({
+        api, access_token: "at_" + generation.repeat(10), refresh_token: "rt_" + generation.repeat(10),
+        expires_utc: "2099-01-01T00:00:00Z", workspace,
+      }, config);
+      const local = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+        const url = new URL(request.url);
+        const path = url.pathname;
+        seen.push(path);
+        if (path === boundary && seen.filter(p => p === path).length === 1) {
+          await save(url.origin, "second");
+          return Response.json({ error: { code: "signed_out", message: "Sign in." } }, { status: 401 });
+        }
+        if (path === "/me") return Response.json({ workspace, scope: "optimizations optimizations:request" });
+        if (path === detail) return Response.json({ id: ID, state: "waiting", waiting_on: "payment" });
+        if (path === "/optimizations") return Response.json({ items: [] });
+        return Response.json({ error: { code: "not_found" } }, { status: 404 });
+      } });
+      try {
+        const base = "http://127.0.0.1:" + local.port;
+        await save(base, "first");
+        const r = await inTerminal(["withdraw", ID, "--workspace-id", workspace.id, "--workspace", workspace.slug], "y\r",
+          { ...config, RIGHTNOW_API_URL: base, RIGHTNOW_TOKEN: "" });
+        expect(r.code).toBe(4);
+        expect(r.screen).toContain("sign-in changed");
+        expect(r.screen.includes("[y/N]")).toBe(boundary === action);
+        const steps = ["/me", detail, "/optimizations", action];
+        expect(seen).toEqual(steps.slice(0, steps.indexOf(boundary) + 1));
+      } finally {
+        local.stop(true);
+      }
+    }
+  }, 60_000);
+
+  test("a terminal withdrawal checks the original API ID even for the same workspace slug", async () => {
+    for (const observed of ["ws_other", null, "invalid id", "ws_original"]) {
+      const front = await endFront("empty", observed);
+      try {
+        const r = await inTerminal(["withdraw", ID, "--workspace", "sample", "--workspace-id", "ws_original"], "y\r",
+          { RIGHTNOW_API_URL: front.url });
+        if (observed === "ws_original") {
+          expect(r.code).toBe(7);
+          expect(front.posts()).toBe(1);
+          expect(r.screen.replace(/\s+/g, " ")).toContain(`rightnow run ${ID} --workspace-id ws_original --workspace sample`);
+        } else {
+          expect(r.code).toBe(4);
+          expect(r.screen).not.toContain("[y/N]");
+          expect(front.posts()).toBe(0);
+        }
+      } finally {
+        front.stop();
+      }
+    }
+  }, 60_000);
+
   test("a stop sends nothing to lose: no POST reaches RightNow however the network answers", async () => {
     for (const how of ["cut", "empty", "proxy503"] as const) {
       const front = await endFront(how);

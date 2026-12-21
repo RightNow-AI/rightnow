@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { arch, platform } from "node:os";
-import { ERRORS, SIGN_IN_HINT, TRACE_REVIEW, type ErrorCode } from "../core/codes.ts";
+import { ERRORS, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, TRACE_REVIEW, type ErrorCode } from "../core/codes.ts";
 import { CliError, OPTIMIZATIONS_PAGE, runPage, writeLast } from "../core/errors.ts";
 import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
 import { nextLine, nextStep } from "../core/output.ts";
@@ -9,7 +9,7 @@ import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../co
 import { TARGETS } from "../core/platform-targets.ts";
 import { VERSION } from "../core/version.ts";
 import { ID } from "../kit/manifest.ts";
-import { gpuCountNotRun, NOT_YET, notYetWords, oneJobClosed, outputAdvice } from "../one-job.ts";
+import { gpuCountNotRun, NOT_YET, NOT_YET_REPOSITORY, notYetWords, oneJobClosed, outputAdvice } from "../one-job.ts";
 
 /**
  * The one host the CLI talks to (contracts/cli-api.md). HTTPS always; plain HTTP only to this machine's loopback, for
@@ -370,11 +370,11 @@ const REFUSALS = {
   trace_limit: "This workspace already holds 10 traces, the most it takes.",
   verify_invalid: "RightNow refused the verify: it does not meet the contract.",
   kit_not_ready: "The kit is not ready yet.",
-  no_kit: "This run has no kit: it found no gain, or it failed.",
+  no_kit: ERRORS.no_kit.meaning,
   kit_not_delivered: "This kit has not been delivered to your workspace yet, so it takes no verify.",
   request_open_exists: "This model already has an open run in this workspace.",
   requests_open_limit: "The workspace already holds the most open runs that are not paid.",
-  not_offered: "This account may not ask for an optimization now.",
+  not_offered: ERRORS.not_offered.meaning,
   engine_cannot_run: "No run could take this ask, so nothing was asked or charged.",
   not_yet: "RightNow did not start this run, so nothing was asked or charged.",
   preference_not_offered: "RightNow does not offer this preference now, so nothing was asked or charged.",
@@ -462,13 +462,24 @@ function modelNotRun(why: unknown): string | null {
   return null;
 }
 
+/** A refusal does not echo the request. Do not assume a preference was set or switch the model on a retry. */
+function refusalAdvice(word: string | null, agent = false): string | null {
+  if (word === "first_token") return agent
+    ? "If --preference first_token was used, ask before changing the goal to speed per user by checking without --preference."
+    : "If you used --preference first_token, check without --preference only if speed per user is your goal.";
+  if (word === "quantized" || word === "gated") {
+    return `${agent ? "Ask before checking" : "Next: check"} ${NOT_YET_REPOSITORY[word]}.`;
+  }
+  return outputAdvice(word, agent);
+}
+
 /**
  * A run RightNow did not start: the reason it named (`word`), shown to the person, and nothing to run in its place. The
  * same ask gets the same answer, so no line asks again, and no page sends the ask somewhere else.
  */
 export function notYetHint(word: string | null): string {
   const reason = word !== null ? `Show the person the reason: ${notYetWords(word)}.` : "Show the person this answer.";
-  return ["Nothing was asked or charged.", reason, outputAdvice(word, true)].filter(Boolean).join(" ");
+  return ["Nothing was asked or charged.", reason, refusalAdvice(word, true)].filter(Boolean).join(" ");
 }
 
 function unlinkedRun(code: "request_open_exists" | "insufficient_scope", id: string | null, check = false): CliError {
@@ -500,7 +511,7 @@ function refusalHint(code: Exclude<keyof typeof REFUSALS, "request_open_exists">
       // too, while the run is already done with its kit ready: the pull again, a few minutes later.
       return writeLast(`Nothing was downloaded. Wait for the run's end: ${nextLine(runUntilDone(run), true)}. Then run the same kit pull again. If the run is already done with its kit ready, run the same kit pull again in a few minutes.`, id);
     case "no_kit":
-      return `Nothing was downloaded, and there is no kit to pull. Show the person data.state from ${nextLine(nextStep(["run"], { name: "id", value: run }), true)} (no_gain or failed).`;
+      return `Nothing was downloaded. Show the person data.state from ${nextLine(nextStep(["run"], { name: "id", value: run }), true)}.`;
     case "kit_not_delivered":
       return `Check access and ask before downloading. To keep error reports local, use ${nextLine(nextStep(["kit", "pull"], { name: "id", value: run }, { dir: "KIT_HOME", "no-send": true }), true)}.`;
     case "request_not_open":
@@ -514,7 +525,8 @@ function refusalHint(code: Exclude<keyof typeof REFUSALS, "request_open_exists">
     case "requests_open_limit":
       return ERRORS.requests_open_limit.next;
     case "not_offered":
-      return `Nothing was asked. This account cannot start a run until it has what the console names first: ${OPTIMIZATIONS_PAGE}/new`;
+      // The refusal does not distinguish an account hold from account closure.
+      return ERRORS.not_offered.next;
     case "engine_cannot_run": {
       const model = modelNotRun(why);
       return model ? `Nothing was asked or charged. ${model} Tell the person.`
@@ -558,11 +570,11 @@ export function utcTime(v: unknown): string | null {
   return new Date(t).toISOString().startsWith(v.slice(0, -1)) ? v : null;
 }
 
-export type StartStop = { start_stop: "shop_full" | "shop_closed" | "payer_only"; retry_at?: string };
+export type StartStop = { start_stop: "shop_full" | "shop_closed" | "payer_only" | "payment_disputed"; retry_at?: string };
 
 /** Only a full shop can name a time for a new check. This is never a transport retry. */
 export function startStop(code: unknown, at: unknown): StartStop | undefined {
-  if (code !== "shop_full" && code !== "shop_closed" && code !== "payer_only") return;
+  if (code !== "shop_full" && code !== "shop_closed" && code !== "payer_only" && code !== "payment_disputed") return;
   const time = code === "shop_full" && typeof at === "string" && at.length === 20 ? utcTime(at) : null;
   return { start_stop: code, ...(time && { retry_at: time }) };
 }
@@ -575,7 +587,7 @@ export function startStopHint(stop: StartStop): string {
 
 export function startStopError(stop: StartStop): CliError {
   const code = stop.start_stop;
-  return Object.assign(new CliError(code, ERRORS[code].meaning, "refused", ERRORS[code].next,
+  return Object.assign(new CliError(code, ERRORS[code].meaning, ERRORS[code].exit, ERRORS[code].next,
     { retry: false, ...(stop.retry_at && { data: { retry_at: stop.retry_at } }) }), { person: startStopHint(stop) });
 }
 
@@ -597,7 +609,7 @@ export function closedData(d: unknown): Record<string, unknown> | undefined {
 
 /**
  * The hint of a kit the pull did not open (402): kit_not_bought, bought on the run's page, or payment_not_cleared, while
- * its payment clears (`clearing`, with `opensUtc` when the API said when) or shut until the owner sorts it out. `again`
+ * its payment clears (`clearing`, with `opensUtc` when the API said when) or access is locked. `again`
  * is the line that runs once it opens: the same kit pull, unless the caller names its own (deploy names the same deploy
  * line, so the person is never sent to a kit pull deploy did for them). `page` is the run's page RightNow named for it,
  * already read back through orderPage; without it, the CLI's own address for the run.
@@ -608,7 +620,7 @@ export function kitPayHint(code: "kit_not_bought" | "payment_not_cleared", id: s
   if (code === "kit_not_bought" && (!id || !suppliedOrderPage(o.page, id))) return "Nothing was downloaded. Ask the owner to check kit access in the original workspace." + (id ? ` Check run status with ${nextLine(nextStep(["run"], { name: "id", value: id }), true)}` : "");
   if (code === "kit_not_bought") return `Nothing was downloaded. Buy the kit on ${page}, then run ${o.again === undefined ? "the same kit pull again" : `the same deploy again: ${o.again}`}.`;
   if (o.clearing === undefined && !o.opensUtc) return `Nothing was downloaded. Check kit access on ${page}.`;
-  if (o.clearing === false) return `Nothing was downloaded. Waiting alone will not open it. The payment's state is on ${page}.`;
+  if (o.clearing === false) return `Nothing was downloaded. Do not pay again. Check kit access on ${page}.`;
   // The line to run again comes last, so a person copies it whole.
   return o.again === undefined
     ? `Nothing was downloaded. Run the same kit pull again ${when}. The payment's state is on ${page}.`
@@ -639,6 +651,11 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   const kept = closedData((e as { data?: unknown } | undefined)?.data);
   const withData = kept ? { data: kept } : {};
   if (status === 401) return new CliError(raw === "token_expired" ? "token_expired" : "signed_out", "You are not signed in, or the sign-in ended.", "auth", SIGN_IN_HINT, { human: signIn() });
+  // The workspace hold can outlast a card dispute. These two requests are
+  // refused before a charge. The separate 402 below concerns a kit payment.
+  if (status >= 400 && status < 500 && raw === "payment_disputed" && method === "POST" && (path === "/check" || path === "/optimizations")) {
+    return startStopError({ start_stop: "payment_disputed" });
+  }
   // Show a purchase link only when the refusal actually supplies this run's console page.
   const page = id ? suppliedOrderPage((e as { data?: { pay_url?: unknown } } | undefined)?.data?.pay_url, id) : undefined;
   // An admin or an owner with a separate payer can read a run without being able to buy its kit.
@@ -665,19 +682,26 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     // Why the kit is shut (data.kit_lock, 2.2.0): a closed word or nothing. Any other word is dropped.
     const lockRaw = (e as { data?: { kit_lock?: unknown } } | undefined)?.data?.kit_lock;
     const lock = typeof lockRaw === "string" && (KIT_LOCKS as readonly string[]).includes(lockRaw) ? (lockRaw as (typeof KIT_LOCKS)[number]) : null;
-    // A kit that is clearing opens by itself. Any other known lock: the kit is paid and shut until the payment is sorted
-    // out on the run's page, and waiting alone will not open it.
+    // The specific kit lock says nothing about other workspace payments or a remedy.
     const unknown = lock === null && opensUtc === null;
     const shut = lock !== null && lock !== "clearing";
     const clearing = unknown ? undefined : !shut;
-    const message = shut
-      ? "The kit is paid and shut until the owner sorts out its payment on the run's page."
+    const message = lock === "disputed" ? "This kit is locked because of a payment dispute."
+      : shut ? "This kit is locked."
       : opensUtc
         ? `The kit opens on ${opensUtc.slice(0, 10)} ${opensUtc.slice(11, 16)} UTC.`
         : unknown ? "Kit access could not be confirmed." : "The kit opens once its payment has fully cleared.";
     const lockData = lock === null ? {} : { kit_lock: lock };
-    // The person's block only when the step is theirs. A kit shut on a lock is paid: its block asks the owner to sort out
-    // its payment on the run's page, never to pay again. An answer that names neither a lock nor a date (an older server)
+    // A payment that paid for the kit was refunded (words, 21 Dec): the kit is closed, not paid and shut. Waiting will not
+    // open it and no press of the person's opens it from here, so there is no person's step and no wait: only the fact
+    // and where the kit's state is. "Never pay again" stays in the code's own next step (core/codes.ts).
+    if (lock === "refund_owed") {
+      const where = page ?? (id ? runPage(id) : "the run's page in the console");
+      return new CliError("payment_not_cleared", "The kit is closed: a payment that paid for it was refunded.", "payment",
+        `Nothing was downloaded. Waiting alone will not open it. The kit's state is on ${where}.`,
+        { data: { ...kept, ...lockData } });
+    }
+    // A locked kit points to its status only. An answer that names neither a lock nor a date (an older server)
     // keeps the run page and wait without inferring an unpaid kit. Confirmed clearing needs only the wait.
     const owners = id === null ? null : shut ? pay(id, page, false, "sort") : unknown ? pay(id, page, false, "check_kit") : null;
     return new CliError("payment_not_cleared", message, "payment", kitPayHint("payment_not_cleared", id, { opensUtc, clearing, ...(page ? { page } : {}) }),
@@ -765,7 +789,7 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     // A person reads the reason in the CLI's own words, when RightNow named a word the CLI knows.
     const person = code === "engine_cannot_run" && why === "engine_card"
       ? "RightNow cannot run this GPU type or engine. Check GPU types with rightnow catalog."
-      : model ?? (notYet !== null ? [`Why: ${notYetWords(notYet)}.`, outputAdvice(notYet)].filter(Boolean).join(" ") : null);
+      : model ?? (notYet !== null ? [`Why: ${notYetWords(notYet)}.`, refusalAdvice(notYet)].filter(Boolean).join(" ") : null);
     return person ? Object.assign(refused, { person }) : refused;
   }
   // A private or gated model needs the account's Hugging Face connection (both order endpoints, 422): the owner connects
@@ -802,13 +826,15 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   const ordering = (path === "/optimizations" && method === "POST") || path === "/catalog" || (path === "/check" && method === "POST");
   if (ordering && status === 400 && raw === "one_job_not_open") return oneJobClosed();
   if (ordering && status === 400) {
+    // The service did not say whether the model, hardware or another setting was refused.
     return new CliError("order_invalid", "RightNow could not accept the request. The response did not identify which setting to change.", "refused",
-      "Review the model ID, GPU type, count and runtime with the person. Ask before checking a change.");
+      path === "/catalog" ? "The catalog could not be read. Keep the original settings. Do not guess which GPU types or counts are available." : ORDER_SETTINGS_HINT);
   }
   // An explicit service refusal is distinct from a closed request. Preserve
   // the old fallback on order routes that return only a status.
   if (ordering && (status === 404 || status === 410) && raw === "not_open") {
-    return new CliError("not_open", ERRORS.not_open.meaning, "refused", ERRORS.not_open.next);
+    // A catalog read is not a Start attempt. Keep its own unavailable-action wording.
+    return new CliError("not_open", path === "/catalog" ? ERRORS.not_open.meaning : START_CLOSED, "refused", ERRORS.not_open.next);
   }
   if (ordering && status === 410) return requestClosed();
   if (method === "POST" && /^\/optimizations\/[^/]+\/withdraw$/.test(path) && status === 410) return requestClosed();

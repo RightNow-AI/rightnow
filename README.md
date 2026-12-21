@@ -78,6 +78,18 @@ For an agent host that accepts JSON, `rightnow mcp --plan-only --config --human`
 
 Neither setup command writes MCP settings.
 
+### Let an agent check one run
+
+Choose this mode when an agent only needs to report the state of a run you already started. With your permission, use the original workspace slug and API workspace ID from `rightnow whoami --json`. The workspace ID in a dashboard link can differ. Keep any revision, model, page and settings checks from the original run command. Review `rightnow mcp --run-only --help` for those options.
+
+```sh
+rightnow mcp --run-only RUN_ID --workspace SLUG --workspace-id WORKSPACE_ID --config --human
+```
+
+Replace the placeholders first. This prints the configuration without signing in or contacting RightNow. The host and local process list can see these arguments. The values of `--revision`, `--run-model-sha256` and `--run-settings` can help identify your model, even if the command omits its name. If the model must stay private from the host, keep the configuration on your own machine and check the run there. Use a trusted host and keep the complete argument list. This limits the tools in this server only. It does not limit a separate shell or another server.
+
+The server offers `rightnow_version` and `rightnow_run_status`. Both take no arguments. Each status call uses the existing sign-in to check the workspace and read the same run. A successful read returns `ok: true`, `exit: 3` and `data.review_required: true`. Report the state and any stop or cancellation. A status read cannot establish a gain or kit access. If a check fails, stop and review the original selection.
+
 **From the terminal**
 
 1. **Choose your CLI.** `rightnow --version` shows the version. With multiple installs, use the selected CLI's full path throughout.
@@ -96,11 +108,23 @@ Neither setup command writes MCP settings.
 
 4. **Submit once.** A new run needs `data.can_request` set to `true` in `whoami`. Ask the owner before using `rightnow login --request --workspace SLUG` to change access. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the cost limit. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
 
-   Use the supplied Start wait once. If the outcome is unclear, confirm the original workspace and run ID. Never resubmit.
+   Use the supplied Start wait once. If the last check was pending (exit 7, `ok: true`, `data.start_state: pending`), ask before waiting longer. Use only the returned read with the exact same arguments. For an uncertain result, confirm the original workspace and run ID. Never resubmit.
 
 5. **Follow or resume.** Recheck the workspace. Use the supplied run command unchanged. Keep `--run-page-sha256`, `--run-model-sha256`, `--revision`, `--run-settings` and `--status-only` when present. A status-only check leaves the request under review. If you have only a confirmed `RUN_ID` for a run with no outstanding review, use `rightnow run --workspace-id WORKSPACE_ID --workspace SLUG RUN_ID --watch`. Closing the watch leaves the run alone. To stop the run itself, use Stop on its dashboard page.
 
-6. **Verify a purchased kit.** Confirm the workspace, run ID and model revision. With permission on Linux, use `rightnow deploy --no-send RUN_ID` on idle GPUs. Add `--gpu KIND` for multiple GPU types. Use `--model MODEL_DIR` for a specific local model folder. This can download, warm and verify the kit. It keeps new measurements and error reports here. Keep the exact kit and model folders. Use the returned status command unchanged. A check already running keeps its original reporting choice.
+6. **Verify a purchased kit.** On the Linux machine with idle GPUs, confirm the run ID and model revision. If you follow the run with a named profile, leave it in the original terminal. Use a separate terminal without a profile for kit commands. Run `rightnow whoami --json` there. Stop unless the workspace slug and API ID match step 2 and the sign-in can download this kit.
+
+   With permission, run `rightnow deploy RUN_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID`. Add `--gpu KIND` for multiple GPU types. Use `--model MODEL_DIR` for a specific local model folder. This can download, warm and verify the kit. It keeps new measurements and error reports here. Keep the exact kit and model folders. Use the returned status command unchanged. A check already running keeps its original reporting choice.
+
+**Get a replacement without switching kits**
+
+After a separate approval, confirm the same workspace, run, GPU type and model revision. A key for a server must cover this paid kit. Use the original kit home and keep the same `--gpu KIND` if you selected one.
+
+```sh
+rightnow kit pull RUN_ID --dir KIT_HOME --workspace SLUG --workspace-id WORKSPACE_ID --no-send --json
+```
+
+This checks access with RightNow. A different kit goes beside the selected copy. If `data.home_current` names another folder, that folder is still selected. Neither folder name tells you which version is serving. Use the exact returned `data.kit_dir` for `rightnow kit check KIT_DIR --json`. With permission, verify this copy on the intended machine with the approved model folder. A check of the older copy cannot verify the replacement. A key for a server cannot use `rightnow update`.
 
 **Review and share a check**
 
@@ -124,6 +148,8 @@ For a terminal result, `--json` prints one JSON document on stdout. The MCP serv
 
 **What goes where**
 
+- A scoped `kit pull` checks the workspace and asks RightNow for the paid kit. The archive download uses a signed link without the CLI sign-in. Keep that link private. `--no-send` keeps new reports local. It still allows the download and access checks.
+- Local `kit check`, `kit status` and `kit verify` without `--post` need no RightNow sign-in. An existing background check keeps the reporting choice it started with.
 - `trace record` forwards requests to your chosen engine and sends the answers back to the client. The trace records timings, counts and fixed settings. Use `rightnow trace upload FILE --run RUN_ID --dry-run` to review the upload body locally.
 - `bench` sends synthetic requests to the engine you select. It can put load on that engine. Get permission first.
 - Error messages use the CLI's own wording.

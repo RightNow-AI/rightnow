@@ -483,9 +483,9 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
           },
         },
         spec: {
-          // An optimized pod runs the CLI and the kit's programs as a non-root user with no added rights, and needs no
-          // token of the cluster's API.
-          ...(optimized ? { automountServiceAccountToken: false, securityContext: { runAsNonRoot: true, seccompProfile: { type: "RuntimeDefault" } } } : {}),
+          // Neither serving path needs the cluster API or extra privileges.
+          automountServiceAccountToken: false,
+          securityContext: { runAsNonRoot: true, seccompProfile: { type: "RuntimeDefault" } },
           containers: [{
             name: "engine",
             image: o.image,
@@ -508,7 +508,7 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
               { name: "HF_HUB_OFFLINE", value: "1" },
             ],
             ports: [{ name: "http", containerPort: port }],
-            ...(optimized ? { securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } } } : {}),
+            securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } },
             resources: { limits: { [gpu]: order.gpu_count } },
             startupProbe: { ...startup, periodSeconds: 10, failureThreshold: Math.ceil((kit.uk.serve.ready_s + verifyS) / 10) + 1 },
             readinessProbe: { exec: { command: ["sh", "-c", probe] }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3 },
@@ -546,8 +546,9 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
     "# Mount a clean, immutable copy with the signed files, .rightnow-manifest.json and .rightnow-signature.json.",
     "# Only .rightnow-engine.json is optional. Keep links, saved reports and extra files off this volume.",
     "# Each pod checks the mounted kit against the local signed list before starting. This check excludes the model volume.",
+    "# Use an image with a numeric non-root user ID. That user needs read access to both volumes and a writable /tmp.",
     ...(optimized ? [
-      `# The image must hold the signed rightnow CLI at ${o.cli ?? POD_CLI} (installed with its signature check) and run as a non-root user: the pod sets runAsNonRoot.`,
+      `# The image must hold the signed rightnow CLI at ${o.cli ?? POD_CLI} (installed with its signature check).`,
       `# Each pod copies the checked kit into its own /tmp and runs the kit's verify on its own GPUs before it serves (at most ${Math.ceil((programLimitS(kit, "verify") ?? 0) / 60)} min).`,
       "# The server is not up until that verify passes, and a restart verifies again. The pod's log says how long the verify took.",
       "# A pod whose verify does not pass serves nothing, and its log says why. Nothing falls back to stock.",
@@ -558,7 +559,7 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
     kit.uk.optimized
       ? kit.uk.ops?.length ? "# A pod needs a healthy engine and every signed operation active."
         : "# Readiness stays off. This CLI could not read the signed operations for the optimized kit."
-      : "# A stock pod needs only a healthy engine.",
+      : "# A stock pod needs only a healthy engine for readiness.",
     "# Readiness does not confirm the measured gain or that every request used the kit.",
     "# The Service does not limit who reaches the engine. Allow only your trusted clients, with a NetworkPolicy.",
     "# Nothing was applied. A stalled rollout does not roll back automatically.",

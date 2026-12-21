@@ -3,10 +3,12 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type Bi
 import { join } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
+import { upgradeAdvice } from "../api/client.ts";
 import { clean } from "../auth/session.ts";
 import { maskSecrets, readVerifyModel, verifyOrigin, type LocalKit } from "../kit/local.ts";
+import { canonical, readContract, uniqueNames, type Metric } from "../kit/contract.ts";
 import { onlyMine, privateFolder, SELF, workUnsafe, type Entry, type Owner } from "../kit/owner.ts";
-import { PROGRAM_FILES, verifyWork, verifyWorkPrivate } from "../kit/uk.ts";
+import { isRecordKit, PROGRAM_FILES, VERIFY_OUT_V2, verifyWork, verifyWorkPrivate } from "../kit/uk.ts";
 import type { Report } from "../machine/doctor.ts";
 import { resultMatches } from "./evidence.ts";
 
@@ -31,6 +33,13 @@ export const STOPS = ["time", "cache", "start"] as const;
 export type Stopped = (typeof STOPS)[number];
 
 export interface Reading { tok_s_per_user: number | null; requests: number; errors: number }
+
+/**
+ * A reading's figure in a first version kit's result: tokens per second per user, the one member its verify program
+ * writes figures in. Every reader of such a result's figures reads them here. A second version kit's result is never read
+ * so (readOut refuses it): its figures are in its own record's metric, read by readRecordResult.
+ */
+export const readingFigure = (r: Reading | null): number | null => r?.tok_s_per_user ?? null;
 export interface Side {
   up: boolean;
   parity: { grade: Grade | null; prompts: number | null; same: number | null };
@@ -102,6 +111,13 @@ export interface VerifyBody {
   stopped?: Stopped | null;
   closeness?: null;
 }
+
+/** Said where this CLI cannot read a kit's check: a first version kit's signed check format is one it does not know. */
+export const NEW_READER = "This version of rightnow cannot read this kit's check.";
+
+/** The one refusal for a check this CLI cannot read (cli_outdated): nothing is started, read as a result or sent. */
+export const newReaderNeeded = (): CliError => new CliError("cli_outdated", NEW_READER, "refused",
+  `No check was started or sent. Any saved result is unchanged. ${upgradeAdvice()} Read an existing result with --last before measuring again.`);
 
 const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/;
 const GPU_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/;
@@ -221,6 +237,26 @@ export function readVerifySnapshot(kit: LocalKit, env: Record<string, string | u
 }
 
 function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: Owner): VerifySnapshot {
+  // A second version kit's result holds its numbers in its own record, and no verdict of it is taken here: it is never
+  // read as a first version result, whose figures are tokens per second per user. Refused before a byte of it is read.
+  if (isRecordKit(kit.uk)) throw notJudged();
+  const { v, text, bytes, unchanged } = readKept(kit, env, owner, bad);
+  const measured = measuredFrom(kit, v);
+  // This is a saved observation. Do not follow a folder from a saved file or put its identity into Measured.
+  const kept = kit.uk.private_model && process.platform === "linux" ? readVerifyModel(kit, env, owner) : null;
+  const binding = kept && kept.kit_origin === verifyOrigin(kit) ? kept.print : null;
+  const matches = resultMatches(kit, measured, v, text, binding);
+  const bindingMissing = !matches && kit.uk.private_model && measured.verdict === "verified" &&
+    (!binding || !isObj(v) || !isObj(v.weights) || v.weights.local_binding_sha256 !== binding);
+  return { measured, matches, ...(bindingMissing && { bindingMissing: true }), resultSha: createHash("sha256").update(bytes).digest("hex"), unchanged };
+}
+
+/**
+ * The kept result's bytes, read once from one open file this user's own run wrote, in a folder only this user can change,
+ * and parsed: the same checks for every result a kit names. `bad` says a fault in the reader's own words.
+ */
+function readKept(kit: LocalKit, env: Record<string, string | undefined>, owner: Owner, bad: (field: string) => CliError):
+  { v: unknown; text: string; bytes: Buffer; unchanged: () => boolean } {
   const work = verifyWork(kit, env);
   let path = "";
   let folder = "";
@@ -293,14 +329,87 @@ function readOut(kit: LocalKit, env: Record<string, string | undefined>, owner: 
       return false;
     }
   };
-  const measured = measuredFrom(kit, v);
-  // This is a saved observation. Do not follow a folder from a saved file or put its identity into Measured.
-  const kept = kit.uk.private_model && process.platform === "linux" ? readVerifyModel(kit, env, owner) : null;
-  const binding = kept && kept.kit_origin === verifyOrigin(kit) ? kept.print : null;
-  const matches = resultMatches(kit, measured, v, text, binding);
-  const bindingMissing = !matches && kit.uk.private_model && measured.verdict === "verified" &&
-    (!binding || !isObj(v) || !isObj(v.weights) || v.weights.local_binding_sha256 !== binding);
-  return { measured, matches, ...(bindingMissing && { bindingMissing: true }), resultSha: createHash("sha256").update(bytes).digest("hex"), unchanged };
+  return { v, text, bytes, unchanged };
+}
+
+/** Why a second version kit's verify result gives no verdict here. Closed words, shown and kept in data.not_judged. */
+export const NOT_JUDGED = ["numbers_only", "direction_unsaid"] as const;
+export type NotJudged = (typeof NOT_JUDGED)[number];
+
+/** One load's figures in a second version kit's result: the load, its metric's id, stock's figure and the kit's, as written. */
+export interface RecordReading {
+  load: number;
+  metric_id: string;
+  stock: number;
+  ours: number;
+}
+
+/** A second version kit's kept verify result: its record's metric, its readings in load order, and why no verdict is given. */
+export interface RecordSnapshot {
+  metric: Metric;
+  readings: RecordReading[];
+  not_judged: NotJudged;
+  resultSha: string;
+  unchanged: () => boolean;
+}
+
+/**
+ * Said where a second version kit's verify result would have to be judged: by serve, by a switch to it, by a report. Its
+ * result is read in its own record (readRecordResult) and shows its numbers, and this CLI takes no verdict from it, so it
+ * counts for nothing that needs one. Not an update: no version of this CLI judges it yet.
+ */
+export const notJudged = (): CliError => new CliError("start_refused",
+  "This kit's verify result is read in its own measure record and is not judged here, so it does not count as verified.", "refused",
+  "Nothing was started, switched or sent. Read its numbers with rightnow kit verify KIT_DIR --model MODEL_DIR --last. Stock keeps serving.",
+  { data: { state: "withheld", ran: false, reason: "not_judged" } });
+
+/** A second version kit's result that does not read, or does not hold to the kit: named by the member, never by a value. */
+function badRecord(field: string): CliError {
+  return new CliError("verify_not_run", `The kit's verify result does not hold to the kit's own measure record (${field}), so it does not count.`, "not_found",
+    "Nothing was sent. The result is kept on this machine, at or below rightnow/verify/KIT_ID in your cache folder. Run the verify again on a GPU that is not serving, only with the person's permission. Stock keeps serving.");
+}
+
+const RECORD_READING = ["load", "metric_id", "stock", "ours"];
+
+/**
+ * Read a second version kit's kept verify result (uk-verify-out.v2), from the same place and with the same checks as any
+ * result (readKept). Its measure is the kit's signed record, the whole of it in any member order; its readings are a list
+ * in rising order of load, each a load the kit measured, once, its metric's id that record's, and stock's figure and the
+ * kit's as finite numbers, as written. What else the result holds is not read: no verdict is taken from it, so none is
+ * given (not_judged). It decides nothing by any id, unit or load kind the record names.
+ */
+export function readRecordResult(kit: LocalKit, env: Record<string, string | undefined> = process.env, owner: Owner = SELF): RecordSnapshot {
+  try {
+    if (!isRecordKit(kit.uk)) throw badRecord("schema");
+    const { v, text, bytes, unchanged } = readKept(kit, env, owner, badRecord);
+    return { ...recordFrom(kit.uk, v, text), resultSha: createHash("sha256").update(bytes).digest("hex"), unchanged };
+  } catch (e) {
+    throw forRun(e, kit.manifest.run_id);
+  }
+}
+
+/** A second version result's members, read against the kit (readRecordResult). Exported for the tests of its rules. */
+export function recordFrom(uk: LocalKit["uk"], v: unknown, text: string): Pick<RecordSnapshot, "metric" | "readings" | "not_judged"> {
+  if (!isRecordKit(uk)) throw badRecord("schema");
+  // JSON.parse keeps only the last of a member written twice, so the text itself must name each once.
+  if (!uniqueNames(text)) throw badRecord("names");
+  if (!isObj(v) || (v.schema !== undefined && v.schema !== VERIFY_OUT_V2)) throw badRecord("schema");
+  const read = readContract(v.measure);
+  if (!read.ok || canonical(v.measure) !== uk.measure.signed) throw badRecord("measure");
+  const metric = read.contract.metric;
+  if (!Array.isArray(v.readings) || v.readings.length < 1 || v.readings.length > 64) throw badRecord("readings");
+  const loads = new Set(uk.loads.map((l) => l.n));
+  let last = -Infinity;
+  const readings = v.readings.map((r: unknown, i: number): RecordReading => {
+    const f = `readings[${i}]`;
+    if (!isObj(r) || Object.keys(r).some((k) => !RECORD_READING.includes(k))) throw badRecord(f);
+    if (typeof r.load !== "number" || !loads.has(r.load) || r.load <= last) throw badRecord(`${f}.load`);
+    last = r.load;
+    if (r.metric_id !== metric.id) throw badRecord(`${f}.metric_id`);
+    for (const side of ["stock", "ours"] as const) if (typeof r[side] !== "number" || !Number.isFinite(r[side])) throw badRecord(`${f}.${side}`);
+    return { load: r.load, metric_id: metric.id, stock: r.stock as number, ours: r.ours as number };
+  });
+  return { metric, readings, not_judged: metric.better === null ? "direction_unsaid" : "numbers_only" };
 }
 
 function measuredFrom(kit: LocalKit, v: unknown): Measured {

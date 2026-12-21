@@ -2198,7 +2198,7 @@ describe("doctor's words say what the kit needs, and no more", () => {
   test("each check reads pass, warn or fail: fail stops a kit, warn is worth a look", async () => {
     const grade = (c: Partial<Parameters<typeof gradeOf>[0]>, gpusRead = true, busy = 0) => gradeOf({ id: "x", state: "true", value: null, why: "", ...c }, gpusRead, busy);
     expect(grade({ id: "os", state: "false" })).toBe("fail");
-    expect(grade({ id: "disk", state: "false" })).toBe("fail");
+    expect(grade({ id: "disk", state: "false" })).toBe("warn");
     expect(grade({ id: "gpu", state: "false" })).toBe("fail");
     expect(grade({ id: "engine", state: "unknown" })).toBe("warn");
     expect(grade({ id: "disk", state: "unknown" })).toBe("warn");

@@ -4,11 +4,13 @@ import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
+import { canonical, readContract, uniqueNames, type Contract, type Metric } from "./contract.ts";
 import type { KitFile, Manifest } from "./manifest.ts";
 import { foldersAboveSafe, privateFolder, SELF, workUnsafe, type Owner } from "./owner.ts";
 
 /**
- * The kit's own description of itself: `manifest.json`, rightnow-kit.v1 (uk-kit-manifest.v1 in a kit made before 2.0.0).
+ * The kit's own description of itself: `manifest.json`, rightnow-kit.v1 (uk-kit-manifest.v1 in a kit made before 2.0.0),
+ * or uk-kit-manifest.v2, which carries the kit's own record of what its numbers measure (KIT_SCHEMA_V2).
  * It is one of the signed files, so it is read only after the folder checked. The CLI reads the few members below to know
  * the kit's programs and what it was measured at. Its ops' names are read only to know their lines in the engine's log
  * (kit/on.ts): never shown, and nothing of the file is sent.
@@ -25,9 +27,20 @@ export const UK_MANIFEST = "manifest.json";
  * packer writes the new ones only after 2.0.0 is the oldest release RightNow answers, so no kit names an id its CLI cannot read.
  */
 export const KIT_SCHEMAS = ["rightnow-kit.v1", "uk-kit-manifest.v1"] as const;
+/**
+ * The kit's own manifest.json in its second version (agreed with the engine, 2026-12-20): the members of the first, and
+ * figures.measure, the kit's own signed record of what its numbers measure (kit/contract.ts). Only this version carries
+ * that record, and it always does. A kit of the first version reads exactly as before, and one that carries the record is
+ * not of the first version, so it is refused.
+ */
+export const KIT_SCHEMA_V2 = "uk-kit-manifest.v2";
 /** The verify program's result: the file it writes, named as its schema. The manifest says which one (verify.writes). */
 export const VERIFY_OUTS = ["rightnow-verify-out.v1", "uk-verify-out.v1"] as const;
-export type VerifyOutName = (typeof VERIFY_OUTS)[number];
+/** The result a second version kit's verify writes, and the only one it may name: its numbers in the kit's own record. */
+export const VERIFY_OUT_V2 = "uk-verify-out.v2";
+/** Every result a verify program may leave: each is cleared before a verify runs, and after one that did not finish. */
+export const RESULT_NAMES = [...VERIFY_OUTS, VERIFY_OUT_V2] as const;
+export type VerifyOutName = (typeof RESULT_NAMES)[number];
 
 type Env = Record<string, string | undefined>;
 
@@ -168,6 +181,28 @@ export interface KitOp {
   names: string[];
 }
 
+/** The one unit a kit of today's format names, by its id: tokens per second per user. */
+export type TodaysMetric = "tok_s_per_user";
+
+/**
+ * A second version kit's own record (figures.measure), as signed: the record as kit/contract.ts readContract reads it, and
+ * the whole of it in one spelling (canonical), so a verify result's copy of it is held equal to all of it, label too.
+ */
+export interface KitMeasure {
+  contract: Contract;
+  signed: string;
+}
+
+/** A kit of the second version: its numbers are in its own record's metric, whatever that is (UkKit.measure). */
+export type RecordKit = UkKit & { metric: Metric; measure: KitMeasure };
+
+/**
+ * Whether the kit is of the second version, read by its own record and by nothing it names: no id, unit, runtime or card
+ * decides it. Such a kit's verify, warm and serve read its result in that record (verify/report.ts readRecordResult), and
+ * never as tokens per second per user.
+ */
+export const isRecordKit = (u: UkKit): u is RecordKit => u.measure !== undefined;
+
 export interface UkKit {
   optimized: boolean;
   /**
@@ -175,8 +210,14 @@ export interface UkKit {
    * commit) or null. Read so `kit check` can name it and find its local snapshot; nothing of it is sent.
    */
   model: { repo: string; revision: string | null } | null;
-  /** What the loads' numbers measure. The CLI reads one unit: tokens per second per user. null when the kit does not say. */
-  metric: "tok_s_per_user" | null;
+  /**
+   * What the loads' numbers measure. A kit of today's format names its unit by an id, and the one it can name is tokens
+   * per second per user; null when it does not say. A second version kit names its metric in its own record, whatever it
+   * is: this is that record's metric, as written (isRecordKit). kit/contract.ts kitMetric gives the words of either.
+   */
+  metric: TodaysMetric | Metric | null;
+  /** A second version kit's own record, as signed (KitMeasure). Absent on every kit of the first version. */
+  measure?: KitMeasure;
   /** The GPU type (sm_NN) and the engine build the kit was made on: shown, and the verify program judges by them. */
   /** gpu_memory_gb: the measured GPU's memory, when the kit names it (fit.gpu_memory_gb); null when it does not. */
   fit: { gpu: string; engine: string; gpu_memory_gb: number | null };
@@ -189,11 +230,13 @@ export interface UkKit {
   verifyOut: VerifyOutName;
   /** The parity grade the kit was sold at. */
   grade: "exact" | "envelope";
-  /** A signed check format this CLI cannot interpret. No details leave the kit. */
+  /** A signed check format this CLI cannot interpret. No details leave the kit. Never on a second version kit. */
   needsNewReader?: true;
   /**
-   * The loads the kit was measured at, each with its measured tokens per second per user. `in_flight` (requests at
-   * once) is verify's name for the load; `n` is the same number, kept for the 0.1 releases.
+   * The loads the kit was measured at, each with its figures in the kit's metric (stock's, the kit's) and the gain the kit
+   * wrote. `in_flight` (requests at once) is verify's name for the load; `n` is the same number, kept for the 0.1
+   * releases. On a second version kit each load is a value of its record's load kind (metric.load.kind), whatever that
+   * is, and its figures are as written, a negative one too; a figure the kit does not give is null.
    */
   loads: { n: number; in_flight: number; stock: number | null; ours: number | null; gain: number | null }[];
   /**
@@ -270,7 +313,7 @@ function privateOf(model: unknown, run: unknown, runId: string, byPath: Readonly
  * before metric_id). A phrase in figures.metric says nothing the CLI reads. Both stay optional: a kit that names no
  * unit reads as null. A unit other than tokens per second per user is refused.
  */
-function metricOf(figures: Record<string, unknown>): UkKit["metric"] {
+function metricOf(figures: Record<string, unknown>): TodaysMetric | null {
   const id = figures.metric_id;
   if (id !== undefined && id !== null) {
     if (id !== "tok_s_per_user") throw bad("figures.metric_id");
@@ -282,6 +325,37 @@ function metricOf(figures: Record<string, unknown>): UkKit["metric"] {
   if (m === "tok_s_per_user") return "tok_s_per_user";
   if (/^[a-z][a-z0-9_]{0,63}$/.test(m)) throw bad("figures.metric");
   return null;
+}
+
+/** What readUk is given of the signed list. kit_id and order are read only for a second version kit's record (measureOf). */
+type SignedFor = Pick<Manifest, "run_id" | "files"> & { kit_id?: string; order?: Pick<Manifest["order"], "gpu_vendor"> & Partial<Pick<Manifest["order"], "gpu_count">> };
+
+/**
+ * figures.measure of a second version kit, its own record of what its numbers measure (kit/contract.ts readContract): read
+ * whole, or the kit is refused, naming the member and never a value. Its metric is the kit's, whatever it is: no id, unit,
+ * runtime or card in it is looked up, only held equal to what the kit signs elsewhere. Its scope names this run, this kit
+ * and the order's count of devices, and the target the kit's fit names; its runtime's version is the build the fit names
+ * (fit.engine spells a version and no name, so the runtime's name has nothing in the fit to be held to). A figures.metric_id
+ * beside it names that same metric. The text it stands in must name each member once, since JSON.parse keeps only the last
+ * of two. Without the signed list's kit id and order the record cannot be held to them, so it is refused.
+ */
+function measureOf(figures: Record<string, unknown>, text: string, signed: SignedFor, fit: { gpu: string; engine: string }): KitMeasure {
+  const read = readContract(figures.measure);
+  if (!read.ok || !uniqueNames(text)) throw bad("figures.measure");
+  const { scope, runtime, metric } = read.contract;
+  if (scope.run !== signed.run_id || signed.kit_id === undefined || scope.build !== signed.kit_id) throw bad("figures.measure");
+  if (signed.order?.gpu_count === undefined || scope.hardware.count !== signed.order.gpu_count) throw bad("figures.measure");
+  if (scope.hardware.target !== fit.gpu || runtime.version !== fit.engine) throw bad("figures.measure");
+  const named = figures.metric_id;
+  if (named !== undefined && named !== null && named !== metric.id) throw bad("figures.metric_id");
+  return { contract: read.contract, signed: canonical(figures.measure) };
+}
+
+/** A second version kit's figure: absent or null where the kit gives none, else a finite number as written, a negative one too. */
+function asWritten(v: unknown): number | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "number" || !Number.isFinite(v)) throw bad("figures.loads");
+  return v;
 }
 
 /**
@@ -313,8 +387,11 @@ function opsOf(v: unknown): KitOp[] | null {
   return out;
 }
 
-/** Read the kit's manifest.json; `files` is the signed list, already checked against the folder. */
-export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "files"> & { order?: Pick<Manifest["order"], "gpu_vendor"> }): UkKit {
+/**
+ * Read the kit's manifest.json; `files` is the signed list, already checked against the folder. A second version kit's
+ * record is held to the list's kit id and order too: both callers pass the whole signed list.
+ */
+export function readUkKit(dir: string, manifest: SignedFor): UkKit {
   try {
     return readUk(dir, manifest);
   } catch (e) {
@@ -323,17 +400,20 @@ export function readUkKit(dir: string, manifest: Pick<Manifest, "run_id" | "file
   }
 }
 
-function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files"> & { order?: Pick<Manifest["order"], "gpu_vendor"> }): UkKit {
+function readUk(dir: string, manifest: SignedFor): UkKit {
   const byPath = new Map<string, KitFile>(manifest.files.map((f) => [f.path, f]));
   const own = byPath.get(UK_MANIFEST);
   if (!own) throw bad("the kit has no manifest.json");
-  let m: unknown;
+  let m: unknown, text: string;
   try {
-    m = JSON.parse(readFileSync(join(dir, UK_MANIFEST), "utf8"));
+    text = readFileSync(join(dir, UK_MANIFEST), "utf8");
+    m = JSON.parse(text);
   } catch {
     throw bad("not JSON");
   }
-  if (!isObj(m) || !(KIT_SCHEMAS as readonly unknown[]).includes(m.schema)) throw bad("schema");
+  if (!isObj(m) || !([...KIT_SCHEMAS, KIT_SCHEMA_V2] as readonly unknown[]).includes(m.schema)) throw bad("schema");
+  // The version decides which members are read, and nothing the kit names does: a first version kit reads as before.
+  const second = m.schema === KIT_SCHEMA_V2;
   if (m.run !== null && m.run !== undefined && m.run !== manifest.run_id) throw bad("run");
   if (typeof m.optimized !== "boolean") throw bad("optimized");
   const fit = m.fit;
@@ -357,21 +437,32 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files"> & { or
   if (typeof serve.ready_s !== "number" || !Number.isFinite(serve.ready_s) || serve.ready_s < 1 || serve.ready_s > 86_400) throw bad("serve.ready_s");
   const health = typeof serve.health === "string" && /^\/[A-Za-z0-9_.\/-]{0,63}$/.test(serve.health) ? serve.health : null;
   const v = m.verify;
-  const verifyOut = isObj(v) ? VERIFY_OUTS.find((name) => name === v.contract) : undefined;
+  // A second version kit's verify writes its numbers in the kit's own record (VERIFY_OUT_V2), and names no other result.
+  const verifyOut = !isObj(v) ? undefined : second ? (v.contract === VERIFY_OUT_V2 ? VERIFY_OUT_V2 : undefined) : VERIFY_OUTS.find((name) => name === v.contract);
   if (!isObj(v) || verifyOut === undefined || v.runner !== PROGRAM_FILES.verify || v.writes !== verifyOut) throw bad("verify");
   const figures = m.figures;
   if (!isObj(figures) || (figures.grade !== "exact" && figures.grade !== "envelope") || !isObj(figures.loads)) throw bad("figures");
-  // The loads' numbers are read as tokens per second per user (verify reads the same unit): a kit that measured
-  // something else is not one this CLI can show or verify. figures.metric_id names the unit, and
+  // A second version kit names its metric in its own record (figures.measure), always, and its loads' numbers are read in
+  // it. A first version kit carries no record: one that does is not of that version. Its numbers are read as tokens per
+  // second per user (verify reads the same unit), and one that names another unit is refused, as before.
+  // figures.metric_id names the unit, and
   // figures.metric is then a phrase for people, never read. A kit made before metric_id names the unit in figures.metric.
-  const unit = metricOf(figures);
+  if (second ? figures.measure === undefined || figures.measure === null : Object.hasOwn(figures, "measure")) throw bad("figures.measure");
+  const measure = second ? measureOf(figures, text, manifest, { gpu: fit.gpu, engine: fit.engine }) : undefined;
+  const unit = measure?.contract.metric ?? metricOf(figures);
   const loads: UkKit["loads"] = [];
   for (const [k, row] of Object.entries(figures.loads)) {
     if (!/^[0-9]{1,4}$/.test(k) || !isObj(row)) throw bad("figures.loads");
-    loads.push({ n: Number(k), in_flight: Number(k), stock: num(row.stock), ours: num(row.ours), gain: num(row.gain) });
+    const n = Number(k);
+    // A second version kit's load is one value, written one way: 8, never 08, so its record names exactly one key.
+    if (second && String(n) !== k) throw bad("figures.loads");
+    loads.push(second ? { n, in_flight: n, stock: asWritten(row.stock), ours: asWritten(row.ours), gain: asWritten(row.gain) }
+      : { n, in_flight: n, stock: num(row.stock), ours: num(row.ours), gain: num(row.gain) });
   }
   if (loads.length > 64) throw bad("figures.loads");
   loads.sort((a, b) => a.n - b.n);
+  // The record names the one load its figure was taken at: it is one the kit measured, or the record speaks of another.
+  if (measure && !loads.some((l) => l.n === measure.contract.metric.load.value)) throw bad("figures.measure");
   const priced = pricedOf(figures.priced_loads);
   const warm = m.warm !== null && m.warm !== undefined;
   for (const path of [PROGRAM_FILES.serve, PROGRAM_FILES.rollback, PROGRAM_FILES.verify, ...(warm ? [PROGRAM_FILES.warm] : [])]) {
@@ -394,8 +485,11 @@ function readUk(dir: string, manifest: Pick<Manifest, "run_id" | "files"> & { or
     optimized: m.optimized, model: priv ? null : modelOf(fit.model), metric: unit,
     fit: { gpu: fit.gpu, engine: fit.engine, gpu_memory_gb: typeof memory === "number" ? memory : null },
     ops: opsOf(m.ops), serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade,
-    ...(Object.hasOwn(figures, "closeness") ? { needsNewReader: true as const } : {}),
+    // A first version kit's closeness is a check format this CLI cannot read. A second version kit's check is read in its
+    // own record (verify/report.ts readRecordResult), whatever it measures, so this CLI never calls itself too old for one.
+    ...(!second && Object.hasOwn(figures, "closeness") ? { needsNewReader: true as const } : {}),
     loads, priced, verifyOut, sha256: own.sha256,
     ...(priv ? { private_model: priv } : {}),
+    ...(measure ? { measure } : {}),
   };
 }

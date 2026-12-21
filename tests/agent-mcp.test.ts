@@ -467,6 +467,35 @@ describe("check --gpu here reads only the GPUs", () => {
 });
 
 describe("results and errors carry what --json carries (item 21)", () => {
+  test("a disputed kit preserves only the scoped run read and never proposes a second purchase", async () => {
+    const id = "run_locked2";
+    const page = "https://www.rightnowai.co/dashboard/sample/optimizations/" + id + "?tab=kit#run-kit";
+    const s = mcpServer({ RIGHTNOW_TOKEN: TOKEN });
+    const dest = join(dir, "locked");
+    try {
+      api.kitRefusals.set(id, { status: 402, code: "payment_not_cleared", data: { kit_lock: "disputed", pay_url: page } });
+      s.send(call(1, "rightnow_kit_pull", { id, dir: dest }));
+      const result = (await s.reply(1, 15_000))?.msg.result;
+      expect(result.isError).toBe(true);
+      const body = result.structuredContent;
+      expect(body.error).toMatchObject({ code: "payment_not_cleared", exit: 6, retry_safe: false,
+        data: { kit_lock: "disputed" }, message: "This kit is locked because of a payment dispute." });
+      expect(body.human).toMatchObject({ run: id, link: page });
+      expect(body.human.say).toContain("Do not pay again.");
+      expect(body.next.map((n: any) => [n.tool, n.arguments.id])).toEqual([["rightnow_run", id]]);
+      expect(JSON.parse(result.content[0].text)).toEqual(body);
+      const json = await cli({ RIGHTNOW_TOKEN: TOKEN }, "kit", "pull", id, "--dir", dest, "--json");
+      expect(JSON.parse(json.out)).toEqual(body);
+      const terminal = await cli({ RIGHTNOW_TOKEN: TOKEN }, "kit", "pull", id, "--dir", dest);
+      expect(terminal.err).toContain(body.error.message);
+      expect(terminal.err).toContain(page);
+      expect([JSON.stringify(body), terminal.err].join("\n")).not.toMatch(/sort out|sorts out|paid and shut|buy the kit|payments are on hold|bank|rightnow_deploy/i);
+    } finally {
+      api.kitRefusals.delete(id);
+      await s.close();
+    }
+  }, 30_000);
+
   test("a kit refusal points a non-paying owner to the payer without a purchase or retry", async () => {
     const s = mcpServer({ RIGHTNOW_TOKEN: TOKEN });
     try {
@@ -652,7 +681,9 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
       expect(t.description).toContain("Runs nothing here.");
       expect(t.description).not.toContain("Ctrl-C");
       expect(t.description).not.toContain("Words after --");
-      expect(t.outputSchema).toBeUndefined();
+      expect(t.outputSchema.required).toEqual(["schema", "ok", "command", "exit"]);
+      expect(t.outputSchema.properties.schema.const).toBe("rightnow-cli-result.v1");
+      expect(t.inputSchema.properties.run).toBeUndefined();
     }
     expect(tools().rightnow_kit_verify.annotations.destructiveHint).toBe(true);
     // Over MCP verify starts in the background and is read with last:true.
@@ -726,7 +757,8 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     expect(t.rightnow_logs.inputSchema.properties.tail.description).toContain("first read defaults to 100");
     expect(t.rightnow_logs.inputSchema.properties.tail.description).toContain("data.left_out");
     expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("data.next unchanged");
-    expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("Without tail, read up to 1000 events in order");
+    expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("Without tail or limit, read up to 1000 events in order");
+    expect(t.rightnow_logs.inputSchema.properties.limit.description).toContain("data.more");
   });
 
   test("warm, verify and update take allow_unread_gpus, a boolean that becomes --allow-unread-gpus", () => {
@@ -758,7 +790,8 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
   test("kit pull needs dir over MCP, and says what the folder becomes", async () => {
     const t = tools().rightnow_kit_pull;
     expect(t.inputSchema.required).toContain("dir");
-    expect(t.inputSchema.properties.dir.description).toContain("absolute");
+    expect(t.inputSchema.properties.dir.description).toMatch(/absolute kit home/i);
+    expect(t.inputSchema.properties.dir.description).toContain("data.kit_dir");
     const r = (await handle(call(1, "rightnow_kit_pull", { id: "run_x00000" }) as any)) as any;
     expect(r.result.isError).toBe(true);
     expect(r.result.structuredContent.error.code).toBe("usage");
@@ -862,7 +895,7 @@ describe("help an agent can read (item 37)", () => {
     expect(doc.command).toBe("help");
     expect(doc.data.commands.length).toBe(COMMANDS.length);
     const verify = doc.data.commands.find((c: any) => c.words.join(" ") === "kit verify");
-    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "no-send", "detach", "allow-unread-gpus"]);
+    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "allow-unread-gpus"]);
     expect(verify.example).toContain("rightnow kit verify");
   });
 

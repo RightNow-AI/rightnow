@@ -131,8 +131,15 @@ const SYSTEM32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
 /** The DACL part of a path's security descriptor, as Windows itself writes it (SDDL). */
 function daclOf(path: string): string {
   const host = join(SYSTEM32, "WindowsPowerShell", "v1.0");
-  const p = childProcess.spawnSync(join(host, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RN_ACL_PATH).Sddl"], { encoding: "utf8", env: { ...process.env, PSModulePath: join(host, "Modules"), RN_ACL_PATH: path }, windowsHide: true });
-  return (/D:.*$/.exec(p.stdout.trim()) ?? [""])[0];
+  // An inherited PSMODULEPATH can win over PSModulePath in a Windows child.
+  const p = childProcess.spawnSync(join(host, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:RN_ACL_PATH).Sddl"], {
+    encoding: "utf8", windowsHide: true,
+    env: { SystemRoot: process.env.SystemRoot ?? "C:\\Windows", PSModulePath: join(host, "Modules"), RN_ACL_PATH: path },
+  });
+  expect(p.status).toBe(0);
+  const dacl = /D:.*$/.exec(p.stdout.trim());
+  if (!dacl) throw new Error("Windows returned no access list for the test path.");
+  return dacl[0];
 }
 
 /** Windows PowerShell's answer to Get-Acl's Sddl, for a folder this owner owns. */

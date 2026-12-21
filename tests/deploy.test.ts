@@ -78,6 +78,49 @@ function kitHome(name: string, run = RUN): string {
 }
 
 describe("rightnow deploy", () => {
+  test("background warm-up is opt-in, matches CLI and MCP, and cannot start or change an existing check", async () => {
+    const cmd = find(["deploy"])!.cmd;
+    const args = argvOf(cmd, { id: RUN, "background-warm": true, "no-send": true });
+    const parsed = parse(args.slice(1), new Set(cmd.booleans));
+    expect(parsed.flags.get("background-warm")).toBe(true);
+    expect(parsed.flags.get("no-send")).toBe(true);
+    for (const other of [{ start: true, yes: true }, { stop: true }, { resumeKit: "c".repeat(64) }]) {
+      const s = steps({ verify: "none" });
+      const refused = await deploy({ id: RUN, io, backgroundWarm: true, ...other }, s.steps).catch((e: CliError) => e);
+      expect(refused).toMatchObject({ code: "usage" });
+      expect(s.calls).toEqual([]);
+    }
+    const missing = steps({ check: async () => ok({ run_id: RUN, warm: true, fits: { gpu: "true" }, runs_here: true }) });
+    const ask = await deploy({ id: RUN, io, dir: kitFolder("warm-prompt"), noSend: true, backgroundWarm: true }, missing.steps);
+    expect(ask.data).toMatchObject({ state: "needs_model" });
+    expect(ask.text).toContain("--background-warm");
+    expect(ask.text).toContain("--no-send");
+    expect(missing.calls).toEqual([]);
+  });
+
+  test("a private kit or a kit with no warm step only starts the usual verification", async () => {
+    for (const privateKit of [true, false]) {
+      const dir = kitFolder("warm-order-" + privateKit);
+      let launches = 0;
+      const s = steps({
+        verify: "none",
+        check: async () => ok({ run_id: RUN, kit_dir: dir, kit_id: "kit_test01", model_folder: root, warm: privateKit,
+          ...(privateKit && { private_model: { alias: "private" } }), fits: { gpu: "true" }, runs_here: true }),
+        verifyStart: async (_dir, _model, _io, _allow, post, warm) => {
+          launches++;
+          expect(post).toBe(false);
+          expect(warm).toBeUndefined();
+          return ok({ state: "running" });
+        },
+      });
+      const started = await deploy({ id: RUN, dir, model: root, io, noSend: true, backgroundWarm: true }, s.steps);
+      expect(launches).toBe(1);
+      expect(s.calls).toEqual(["verifyLast"]);
+      expect(started.next![0]!.arguments["background-warm"]).toBeUndefined();
+      expect(started.next![0]!.arguments["no-send"]).toBe(true);
+    }
+  });
+
   test("--on rightnow is coming soon: exit class usage, the line that deploys on this machine, and no step runs", async () => {
     const s = steps();
     const e = await deploy({ id: RUN, dir: kitFolder("a"), on: "rightnow", io }, s.steps).catch((x) => x);
@@ -481,10 +524,11 @@ describe("rightnow deploy", () => {
       expect(read.join("\n").replace(/\s+/g, " ")).toContain("Ask whoever pays for this workspace to check kit access.");
       expect(read.join("\n")).not.toMatch(/Your step|Buy the kit|Check the payment|https?:/);
     }
-    // A kit shut until the owner sorts out its payment: waiting alone will not open it, and the hint says only that.
+    // A dispute keeps the original status check and never suggests a new deploy.
     const shut = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "disputed" } } }, `/optimizations/${RUN}/kit`);
     const e = (await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw shut; } }).steps).catch((x) => x)) as CliError;
     expect(e.hint).toBe(shut.hint);
+    expect(e.message).toBe("This kit is locked because of a payment dispute.");
     expect(e.data).toEqual({ kit_lock: "disputed" });
     expect(e.next).toEqual([wait]);
     expect(errorBody("deploy", e)).toEqual(errorBody("deploy", shut));

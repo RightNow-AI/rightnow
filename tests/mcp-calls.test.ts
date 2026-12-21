@@ -315,6 +315,17 @@ test("a slow sign-in renewal saves the new pair but cannot retry Start after the
   }
 }, 20_000);
 
+// A cancelled call still saves its renewal. Wait for that write before
+// picking the pair to expire for the next call, including on a slow runner.
+async function savedRenewal(saved: { RIGHTNOW_CONFIG_DIR: string; RIGHTNOW_KEYCHAIN: string }, previous: string) {
+  for (let i = 0; i < 200; i++) {
+    const current = await store.read(saved);
+    if (current && current.refresh_token !== previous) return current;
+    await Bun.sleep(100);
+  }
+  throw new Error("The cancelled call's pair was never saved");
+}
+
 describe("a call the client cancelled never reaches RightNow (item 3)", () => {
   test("an order and a trace cancelled while the sign-in refreshes send nothing, a retry meanwhile is told the call is stopping, and the sign-in stays", async () => {
     // A sign-in from the stand-in's own device flow, its access token already at its end, so the call refreshes first. Before
@@ -342,16 +353,6 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       api.orders.length = 0;
       api.refreshDelayMs = 2500;
 
-      // A cancelled call still keeps the pair its refresh brought. Only once that is saved may the next step end the pair
-      // again: a save that comes after it would leave a fresh one, and the next call would have nothing to refresh.
-      const kept = async (was: string) => {
-        for (let i = 0; i < 200; i++) {
-          if ((await store.read(saved))!.refresh_token !== was) return;
-          await Bun.sleep(100);
-        }
-        throw new Error("The cancelled call's pair was never saved");
-      };
-
       // The order: cancelled once its refresh is under way, before the order could go.
       await ending();
       const first = (await store.read(saved))!.refresh_token;
@@ -363,7 +364,7 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       s.send(call(11, "rightnow_optimize", order));
       const again = await s.reply(11, 5000);
       expect(again?.msg.result.structuredContent.error).toMatchObject({ code: "call_running", message: "The same call was cancelled, and it is still stopping here.", retry_safe: false, data: { start_unconfirmed: true } });
-      await kept(first);
+      await savedRenewal(saved, first);
       // Time for an order that should not go.
       await Bun.sleep(1500);
       expect(api.orders).toEqual([]);
@@ -376,7 +377,7 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       s.send(call(20, "rightnow_trace_upload", { file: trace, run: "run_wait01" }));
       expect(await until(() => (api.refreshes > before ? true : undefined), 10_000)).toBe(true);
       s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 20 } });
-      await kept(second);
+      await savedRenewal(saved, second);
       await Bun.sleep(1500);
       expect(api.traces.has("run_wait01")).toBe(false);
       expect(s.seen.some((x) => x.msg.id === 20)).toBe(false);
@@ -411,7 +412,8 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
     try {
       s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
       expect(await s.reply(1, 15_000)).toBeTruthy();
-      api.refreshDelayMs = 3000;
+      // The first save can take longer than the former 4.5 s sleep on CI.
+      api.refreshDelayMs = 5200;
 
       // The trace upload: its first send is refused, then the call is cancelled while the pair is renewed.
       await endedEarly();
@@ -420,21 +422,24 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       s.send(call(20, "rightnow_trace_upload", { file: trace, run: "run_late01" }));
       expect(await until(() => (api.refreshes > before ? true : undefined), 10_000)).toBe(true);
       s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 20 } });
-      await Bun.sleep(4500);
+      const renewed = await savedRenewal(saved, pair.refresh_token);
+      await Bun.sleep(1500);
       expect(tracePuts("run_late01") - sent).toBe(1);
       expect(api.traces.has("run_late01")).toBe(false);
       expect(s.seen.some((x) => x.msg.id === 20)).toBe(false);
 
       // A two-GPU comparison: the workspace read succeeds, then the submission hears token_expired.
+      api.refreshDelayMs = 3000;
       api.orders.length = 0;
       const was = api.refreshes;
       const start = api.seen.length;
-      const restore = expireOnOrder((await store.read(saved))!.access_token);
+      const restore = expireOnOrder(renewed.access_token);
       try {
         s.send(call(30, "rightnow_optimize", { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1", ...selectors }));
         expect(await until(() => (api.refreshes > was ? true : undefined), 10_000)).toBe(true);
         s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 30 } });
-        await Bun.sleep(4500);
+        await savedRenewal(saved, renewed.refresh_token);
+        await Bun.sleep(1500);
         const sent = api.seen.slice(start).filter(r => r.path === "/me" || r.path === "/optimizations");
         expect(sent.map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
         expect(api.orders).toEqual([]);
@@ -827,7 +832,16 @@ describe("arguments speak in the tool's own words (item 67)", () => {
     expect(toolWords("kit verify --last --post", find(["deploy"])!.cmd)).toBe("rightnow_kit_verify {last:true, post:true}");
     expect(by.rightnow_optimize!.workspace!.description).toContain("is refused (other_workspace), and nothing is sent.");
     expect(by.rightnow_optimize!.gpu!.description).toContain("as rightnow_catalog names it");
-    expect(by.rightnow_kit_check!.dir!.description).toBe("The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).");
+    for (const step of ["check", "manifest", "warm", "verify", "serve", "rollback"]) {
+      const params = by[`rightnow_kit_${step}`]!;
+      expect(params.dir!.description).toContain("data.kit_dir from rightnow_kit_pull");
+      expect(params.dir!.description).toContain("current selection");
+      if (step === "verify") expect(params.dir!.description).toContain("data.new_kit.dir");
+      if (step === "manifest" || step === "check") continue;
+      expect(params.model!.description).toContain("RIGHTNOW_MODEL_DIR, then MODEL");
+      expect(params.model!.description).toContain("Never sent");
+    }
+    expect(by.rightnow_kit_check!.model!.description).toContain("Hugging Face cache");
     // The shell keeps its own words.
     const shell = find(["update"])!.cmd.params.find((p) => p.name === "no-verify")!.description;
     expect(shell).toMatch(/gpu_unread,? unless (?:you use )?--allow-unread-gpus\./);

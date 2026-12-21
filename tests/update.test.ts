@@ -170,6 +170,28 @@ describe("the run's newest kit, as the server lists it", () => {
 });
 
 describe("rightnow update", () => {
+  test("a kit check covers only its run and a restart uses the selection already made", () => {
+    const home = "/kits/example";
+    const current = { kit_id: "kit_current", dir: home + "/kit-current" };
+    const old = { kit_id: "kit_old", dir: home + "/kit-old" };
+    const status = { state: "up_to_date" as const, run_id: "example_run", current, home, previous: null,
+      newest: null, verify: null, serve: ["rightnow", "kit", "serve", home, "--model", "/models/selected"] };
+    for (const folder of [home, current.dir]) {
+      const text = updateText({ ...status, serve: ["rightnow", "kit", "serve", folder, "--model", "/models/selected"] }, true);
+      expect(text).toContain("newest kit of run example_run");
+      expect(text).toContain("For a kit you own from another run, pull and verify it separately.");
+      expect(text).toContain("No new verification ran.");
+      expect(text).toContain("This check does not inspect running services.");
+      expect(text).toContain("kit serve " + folder + " --model /models/selected");
+      expect(text).not.toMatch(/later updates|only a restart|follow updates/);
+    }
+    const back = updateText({ ...status, state: "switched_back", previous: old }, false);
+    expect(back).toContain("A service that names a kit folder stays on that kit.");
+    expect(back).toContain("To use the selected kit, restart with the kit home");
+    expect(back).toContain("--back --expect-previous kit_old");
+    expect(back).not.toMatch(/later updates|only a restart|follow updates/);
+  });
+
   for (const point of ["check", "pull", "program", "warm", "selection", "committed", "back", "back_done", "mismatch", "wrong_id", "lost"]) {
     test("terminal update interruption at " + point, async () => {
       const run = "run_upd_int_" + point;
@@ -1870,7 +1892,7 @@ describe("rightnow update", () => {
     expect(same).toMatchObject({ state: "up_to_date", runs_here: false, serve: [] });
     expect(same.serve_env).toBeUndefined();
     expect(updateNext(same)).toEqual([]);
-    expect(updateText(same, true)).toBe(`Kit ${same.current.kit_id} is the newest kit of run run_upd17. Nothing to do.\n  ${UPDATE_ON_LINUX}`);
+    expect(updateText(same, true)).toBe(`Kit ${same.current.kit_id} is the newest kit of run run_upd17. For a kit you own from another run, pull and verify it separately.\n  ${UPDATE_ON_LINUX}`);
     // A newer kit that is ready: the same, with no update line this machine cannot run.
     offer("run_upd17", "b");
     const newer = await updateKit(s.kit, opts({ check: true }), io, deps(MAC));
@@ -1915,6 +1937,194 @@ describe("rightnow update", () => {
 describe("background kit updates in a shell and over MCP", () => {
   // The MCP server sets waitCapS: one tool call cannot wait for a verify that can take hours.
   const mcp: Io = { ...io, waitCapS: 50 };
+
+  test("a reviewed background warm-up stays with one update, model and reporting choice", async () => {
+    const id = "run_background_warm";
+    const s = await served(id);
+    await updateKit(s.kit, opts(), io, deps());
+    const before = readHome(s.home);
+    offer(id, "b", { warm: true });
+    const child = join(root, id + ".ts"), release = child + ".done";
+    writeFileSync(child, `import { existsSync } from "node:fs";
+      if (!process.env.RIGHTNOW_DEPLOY_WARM?.startsWith("update.") || process.argv.includes("--post")) process.exit(2);
+      console.log(JSON.stringify({ event: "started", step: "warm" }));
+      for (let i = 0; i < 600 && !existsSync(${JSON.stringify(release)}); i++) await Bun.sleep(50);
+      console.log(JSON.stringify({ ok: false, error: { code: "kit_step_failed" } }));`);
+    const d = { ...deps(), platform: "linux", self: [process.execPath, "--no-env-file", child] };
+    const cmd = updateCommand(d);
+    const query = { dir: s.home, model, check: true, "no-send": true };
+    const ask = { ...query, "background-warm": true };
+    const call = async (args: Record<string, unknown>) => (await callTool(cmd, args) as unknown as {
+      structuredContent: { ok: boolean; data?: { take?: Next; finish?: Next; retry_check?: Next; prior_check?: { state: string } };
+        next?: Next[]; error?: { code: string; retry_safe: boolean } };
+    }).structuredContent;
+    const approved = (await call(ask)).data?.take;
+    expect(approved?.arguments).toMatchObject({ model, dir: s.kit, "background-warm": true, detach: true, "no-send": true });
+    const regular = (await call(query)).data!.take!;
+    expect(regular.arguments["background-warm"]).toBeUndefined();
+    expect(approved!.arguments["from-selection"]).not.toBe(regular.arguments["from-selection"]);
+    const human = await cmd.run(parse(argvOf(cmd, ask), new Set(cmd.booleans)), { ...io, json: false });
+    expect(human.text).toContain("--background-warm");
+    expect(human.text).toContain("background");
+    const n = api.seen.length;
+    for (const changed of [
+      { ...regular.arguments, "background-warm": true }, { ...approved!.arguments, "background-warm": false },
+      { ...approved!.arguments, detach: false }, { ...approved!.arguments, "no-send": false },
+      { ...approved!.arguments, post: true }, { ...ask, back: true }, { ...ask, "no-verify": true },
+    ]) expect((await call(changed)).ok).toBeFalse();
+    expect(api.seen.slice(n).some(x => x.path.endsWith("/kit"))).toBeFalse();
+    const folder = join(s.home, "kit-" + id + "_b");
+    const another = join(root, "another folder");
+    mkdirSync(another);
+    let worker: Detached | null = null;
+    try {
+      const started = await call(approved!.arguments);
+      expect(started).toMatchObject({ ok: true, data: { state: "verifying", serve: [] }, next: [progress(folder)] });
+      const kit = await openKit(folder, keys);
+      worker = readDetached(kit);
+      expect(worker).toMatchObject({ by: "update", kit_dir: folder, post: false, limit_s: 10800 });
+      expect(worker?.warm_ref).toMatch(/^update\./);
+      for (let i = 0; i < 100 && local.detachedPhase(kit) !== "warming"; i++) await Bun.sleep(25);
+      const progressRead = await verifyKit(folder, { model, last: true, post: false }, io, d);
+      expect(progressRead.data).toMatchObject({ phase: "warming", state: "running", post: false });
+      expect((await call(ask)).next).toEqual([progress(folder)]);
+      expect((await call(approved!.arguments)).ok).toBeFalse();
+      expect(started.data!.finish!.arguments["background-warm"]).toBeUndefined();
+      expect((await call(started.data!.finish!.arguments)).ok).toBeFalse();
+      expect(readDetached(kit)).toEqual(worker);
+      await expect(verifyKit(folder, { model: another, last: true, post: false }, io, d)).rejects.toMatchObject({ code: "kit_busy" });
+      expect(readHome(s.home)).toEqual(before);
+    } finally {
+      writeFileSync(release, "");
+      for (let i = 0; i < 200 && worker && detachedAlive(worker); i++) await Bun.sleep(25);
+    }
+    expect(detachedAlive(worker!)).toBeFalse();
+    const failed = await call(ask);
+    expect(failed.data?.prior_check).toMatchObject({ state: "failed", code: "kit_step_failed", phase: "warming" });
+    expect(failed.next).toEqual([progress(folder)]);
+    expect(failed.data?.retry_check?.arguments).toMatchObject({ "background-warm": true, "retry-check": true, "no-send": true });
+    expect((await call(query)).data?.retry_check).toBeUndefined();
+    const failure = await cmd.run(parse(argvOf(cmd, ask), new Set(cmd.booleans)), { ...io, json: false });
+    expect(failure.text).toContain("Warm-up failed");
+    expect(failure.text).toContain("Verification did not start");
+    expect(failure.text).not.toContain("verification program failed");
+    const stopped = await call({ dir: s.home, model, "no-send": true });
+    expect(stopped.error?.code).toBe("kit_step_failed");
+    expect(stopped.next?.[0]?.arguments).toEqual({ ...ask, dir: s.kit });
+    expect((await call(stopped.next![0]!.arguments)).data?.retry_check).toEqual(failed.data?.retry_check);
+    const guarded = failed.data!.retry_check!.arguments;
+    const kit = await openKit(folder, keys);
+    const home = join(s.home, HOME_FILE), original = readFileSync(home);
+    const hits = api.archiveHits, posts = api.reports.length;
+    for (const edit of [{ model: another }, { "background-warm": false }, { post: true }, { "no-send": false }]) {
+      expect((await call({ ...guarded, ...edit })).ok).toBeFalse();
+    }
+    try {
+      writeFileSync(home, JSON.stringify({ ...before, switched_utc: "2022-01-01T01:01:01Z" }));
+      expect((await call(guarded)).ok).toBeFalse();
+      expect((await call(ask)).data?.retry_check).toBeUndefined();
+    } finally {
+      writeFileSync(home, original);
+    }
+    expect(readDetached(kit)).toEqual(worker);
+    // The second worker is interrupted during warm-up, before a final event.
+    writeFileSync(child, 'console.log(JSON.stringify({event:"started",step:"warm"}));');
+    const retried = await call(guarded);
+    const second = readDetached(kit)!;
+    for (let i = 0; i < 200 && detachedAlive(second); i++) await Bun.sleep(25);
+    expect(retried).toMatchObject({ ok: true, data: { state: "verifying", serve: [] }, next: [progress(folder)] });
+    expect(second).not.toEqual(worker);
+    expect(second).toMatchObject({ warm_ref: worker!.warm_ref, post: false });
+    expect(detachedAlive(second)).toBeFalse();
+    expect((await call(guarded)).ok).toBeFalse();
+    expect((await call(retried.data!.finish!.arguments)).ok).toBeFalse();
+    const interrupted = await call(ask);
+    expect(interrupted.data?.prior_check).toMatchObject({ state: "interrupted", phase: "warming", code: "kit_step_stopped" });
+    expect(interrupted.data?.retry_check?.arguments["from-offer"]).not.toBe(guarded["from-offer"]);
+    expect(interrupted.data?.retry_check?.arguments["no-send"]).toBeTrue();
+    const previous = ensureVerifyWork(kit);
+    // A leftover report timestamp alone must not make this worker look successful.
+    copyFileSync(join(kit.dir, "verify", "out.json"), join(previous, kit.uk.verifyOut));
+    await expect(verifyKit(folder, { model, last: true, post: false }, io, d)).rejects.toMatchObject({
+      code: "kit_step_stopped", data: { phase: "warming" }, retry: false,
+    });
+    expect(readDetached(kit)).toEqual(second);
+    expect(api.archiveHits).toBe(hits);
+    expect(api.reports.length).toBe(posts);
+    expect(api.verifies.has(id)).toBeFalse();
+    expect(readHome(s.home)).toEqual(before);
+  });
+
+  for (const change of ["unchanged", "selection", "folder"]) test.skipIf(!linux)(
+    "a public update runs the real warm and verify worker before a separate finish, " + change, async () => {
+      const id = "run_update_bg_" + change, folder = join(root, id + " model");
+      mkdirSync(folder);
+      writeFileSync(join(folder, "config.json"), "{}");
+      const s = await served(id);
+      await updateKit(s.kit, opts(), io, deps());
+      const home = readHome(s.home)!;
+      offer(id, "b", { warm: true });
+      const programs = files("verified", true);
+      programs.find(f => f.path === "nvcache-warm.py")!.data = Buffer.from(`import os, time
+from pathlib import Path
+folder = Path(os.environ["MODEL"])
+(folder / "warming").touch(exist_ok=False)
+deadline = time.monotonic() + 20
+while not (folder / "continue").exists():
+    if time.monotonic() > deadline: raise TimeoutError()
+    time.sleep(.02)`);
+      programs.find(f => f.path === "verify/verify.py")!.data = Buffer.from(`import os, shutil
+from pathlib import Path
+folder = Path(os.environ["MODEL"])
+assert (folder / "warming").exists() and (folder / "continue").exists()
+(folder / "measured").touch(exist_ok=False)
+shutil.copy("verify/out.json", "uk-verify-out.v1")`);
+      api.kits.set(id, makeKit(id, programs, { kitId: id + "_b" }));
+      const d = { ...deps(), env: { ...deps().env, VERIFY_CHILD_KEYS: JSON.stringify(keys) },
+        self: [process.execPath, "--no-env-file", join(import.meta.dir, "verify-child.ts")] };
+      const cmd = updateCommand(d);
+      const check = { dir: s.home, model: folder, check: true, "no-send": true, "background-warm": true };
+      const call = async (args: Record<string, unknown>) => (await callTool(cmd, args) as unknown as {
+        structuredContent: { ok: boolean; data?: { take?: Next; finish?: Next; prior_check?: { state: string } }; next?: Next[] };
+      }).structuredContent;
+      const take = (await call(check)).data!.take!;
+      const candidate = join(s.home, "kit-" + id + "_b");
+      const started = await call(take.arguments);
+      const worker = readDetached(id + "_b")!;
+      try {
+        expect(started.next).toEqual([progress(candidate, folder)]);
+        for (let i = 0; i < 400 && !existsSync(join(folder, "warming")); i++) await Bun.sleep(25);
+        expect(existsSync(join(folder, "warming"))).toBeTrue();
+        expect(existsSync(join(folder, "measured"))).toBeFalse();
+        expect(readHome(s.home)).toEqual(home);
+        const poll = await verifyKit(candidate, { model: folder, last: true, post: false }, io, d);
+        expect(poll.data).toMatchObject({ state: "running", phase: "warming", post: false });
+        expect((await call(take.arguments)).ok).toBeFalse();
+        expect(readDetached(id + "_b")).toEqual(worker);
+        if (change === "selection") writeFileSync(join(s.home, HOME_FILE),
+          JSON.stringify({ ...home, switched_utc: "2022-01-01T01:01:01Z" }));
+        if (change === "folder") writeFileSync(join(folder, "config.json"), '{"changed":true}');
+      } finally {
+        writeFileSync(join(folder, "continue"), "");
+        for (let i = 0; i < 600 && worker && detachedAlive(worker); i++) await Bun.sleep(25);
+      }
+      expect(detachedAlive(worker)).toBeFalse();
+      expect(readHome(s.home)?.current).toBe(home.current);
+      expect(existsSync(join(folder, "measured"))).toBe(change === "unchanged");
+      const finish = started.data!.finish!.arguments;
+      if (change === "unchanged") {
+        const result = await verifyKit(candidate, { model: folder, last: true, post: false }, io, d);
+        expect(result.data).toMatchObject({ posted: false, program: { verdict: "verified" } });
+        expect(readHome(s.home)).toEqual(home);
+        expect(await call(finish)).toMatchObject({ ok: true, data: { state: "switched", current: { dir: candidate } } });
+        expect(readHome(s.home)?.previous).toBe(home.current);
+      } else {
+        expect(local.detachedEnd(id + "_b")).toMatchObject({ ok: false, code: "kit_home_invalid" });
+        expect((await call(finish)).ok).toBeFalse();
+        expect(readHome(s.home)?.current).toBe(home.current);
+      }
+      expect(api.verifies.has(id)).toBeFalse();
+    }, 40_000);
 
   test("checking an earlier update during launch never offers an old result or a second worker", async () => {
     const id = "run_repeat_launch";
@@ -2502,11 +2712,19 @@ describe("background kit updates in a shell and over MCP", () => {
     await stood();
 
     // Called again while one runs: still verifying, and no other verify starts.
-    const running = { pid: process.pid, start: processStart(process.pid), started_ms: Date.now() - 254_000, limit_s: 600, post: true, kit_dir: kitB, by: "update" as const };
+    const running = { pid: process.pid, start: processStart(process.pid), started_ms: Date.now() - 254_600, limit_s: 600, post: true, kit_dir: kitB, by: "update" as const };
     writeDetached(work, running);
+    // The read can cross a second boundary. Check the nearest second within
+    // the actual read window, then require the terminal to show that number.
+    const elapsed = () => Math.round((Date.now() - running.started_ms) / 1000);
+    const before = elapsed();
     const still = await updateKit(s.home, opts({ verify: true }), mcp, d);
-    expect(still).toMatchObject({ state: "verifying", new_kit: { kit_id: "run_upd21_b" }, phase: "checking", seconds: 254, limit_s: 600 });
-    expect(updateText(still, true)).toContain(`rightnow kit verify ${pathWord(kitB)} --model ${pathWord(model)} --last (it has run 254 s of at most 600 s)`);
+    const after = elapsed();
+    expect(still).toMatchObject({ state: "verifying", new_kit: { kit_id: "run_upd21_b" }, phase: "checking", limit_s: 600 });
+    expect(Number.isInteger(still.seconds)).toBe(true);
+    expect(still.seconds).toBeGreaterThanOrEqual(before);
+    expect(still.seconds).toBeLessThanOrEqual(after);
+    expect(updateText(still, true)).toContain(`rightnow kit verify ${pathWord(kitB)} --model ${pathWord(model)} --last (it has run ${still.seconds} s of at most 600 s)`);
     // A later --no-send leaves the existing worker's choice intact. Reading status
     // takes no further action and never proves the report was received.
     const cmd = updateCommand(d);
@@ -2656,11 +2874,12 @@ describe("background kit updates in a shell and over MCP", () => {
     expect(api.verifies.has(run)).toBe(false);
   });
 
-  test("a verified home keeps its model on a later restart, an empty cache and a switch back", async () => {
-    const run = "run_upd_restart";
+  // Use a different real home and verification cache per scenario. A failed
+  // recovery must not leave the next test with a partially changed selection.
+  async function restartHome(run: string) {
     const s = await served(run);
     await updateKit(s.kit, opts(), io, deps());
-    const a = join(root, "managed a"), b = join(root, "managed b");
+    const a = join(root, run + " managed a"), b = join(root, run + " managed b");
     for (const path of [a, b]) {
       mkdirSync(path);
       writeFileSync(join(path, "config.json"), '{"value":1}');
@@ -2689,6 +2908,11 @@ describe("background kit updates in a shell and over MCP", () => {
     expect((await line(a)).data).toMatchObject({ ran: false, env: { MODEL: a } });
     const second = await take("b", b);
     const mismatch = { code: "verify_not_run", data: { reason: "other_model" } };
+    return { s, a, b, d, line, text, take, second, mismatch };
+  }
+
+  test("a verified home keeps its model on a later restart and an empty cache", async () => {
+    const { s, a, b, d, line, text, second, mismatch } = await restartHome("run_upd_restart");
     // A moved model with the same layout is uncertain. A restart does not switch the selection.
     const originalHome = text();
     expect((await line(a)).data).toMatchObject({ ran: false, model_status: "unconfirmed" });
@@ -2729,6 +2953,12 @@ describe("background kit updates in a shell and over MCP", () => {
     } finally {
       Object.assign(process.env, before);
     }
+  });
+
+  test("a verified home needs the original folder and a passing check to switch back", async () => {
+    const { s, a, b, d, line, text, take, second, mismatch } = await restartHome("run_upd_recheck");
+    writeFileSync(join(a, "config.json"), '{"value":3}');
+    writeVerifyModel(second.work, a);
     const third = await take("c", a);
     await expect(serverKit("serve", second.dir, { model: a, io }, d)).rejects.toMatchObject(mismatch);
     expect((await serverKit("serve", second.dir, { model: b, io }, d)).data).toMatchObject({ ran: false, kit_dir: second.dir });
@@ -2775,6 +3005,17 @@ describe("background kit updates in a shell and over MCP", () => {
     expect(readHome(s.home)?.previous_model_ref).toEqual(JSON.parse(stable).current_model_ref);
     expect((await updateKit(s.home, opts({ back: true, model: b, noSend: true }), io, d)).current.dir).toBe(second.dir);
     expect((await line(b)).data).toMatchObject({ ran: false, kit_dir: second.dir, env: { MODEL: b } });
+  });
+
+  test("a verified home preserves both selections when an interrupted child is replayed", async () => {
+    const run = "run_upd_replay";
+    const { s, a, b, d, line, text, take, second, mismatch } = await restartHome(run);
+    writeFileSync(join(a, "config.json"), '{"value":3}');
+    const third = await take("c", a);
+    await passed(second.dir, b);
+    expect((await updateKit(s.home, opts({ back: true, model: b }), io, d)).current.dir).toBe(second.dir);
+    const stable = text();
+    const pending = join(third.work, VERIFY_ATTEMPT);
     // A saved command still names the interrupted child. A newer kit must preserve the active slot.
     writeFileSync(pending, "pending");
     const newest = await take("e", a, third.dir);
@@ -2861,6 +3102,13 @@ describe("background kit updates in a shell and over MCP", () => {
     writeFileSync(join(b, "config.json"), '{"value":2}');
     await expect(line(b)).rejects.toMatchObject(mismatch);
     expect((await line(b, "rollback")).data).toMatchObject({ ran: false, kit_dir: second.dir });
+  });
+
+  test("a verified home with incomplete model references never switches to an unchecked folder", async () => {
+    const run = "run_upd_history";
+    const { s, a, b, d, line, text, second, mismatch } = await restartHome(run);
+    writeFileSync(join(a, "config.json"), '{"value":3}');
+    writeFileSync(join(b, "config.json"), '{"value":2}');
     // A newer kit is switched to only on its own verify on the folder: none yet, so nothing switches.
     offer(run, "d");
     await expect(updateKit(s.home, opts({ model: a }), io, d)).rejects.toMatchObject({ code: "start_refused", data: { reason: "not_verified" } });

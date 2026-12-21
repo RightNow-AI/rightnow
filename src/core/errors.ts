@@ -61,6 +61,13 @@ export class CliError extends Error {
   }
 }
 
+/** Retrying unchanged cannot resolve a connection that needs the operator's attention.
+ * Keep an explicit stop even if the general error code normally permits a retry. */
+export function blocksRetry(e: CliError): boolean {
+  const cause = e.data?.cause;
+  return e.retry === false || (e.exit === "network" && (cause === "proxy" || cause === "tls" || cause === "redirect"));
+}
+
 export function isWorkspaceMismatch(error: unknown): error is CliError & { code: "workspace_unverified" | "other_workspace" } {
   return error instanceof CliError && (error.code === "other_workspace" || error.code === "workspace_unverified");
 }

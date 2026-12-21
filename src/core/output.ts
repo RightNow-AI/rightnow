@@ -1,6 +1,6 @@
 import { agentShell, servesKits } from "./agent.ts";
 import { ERRORS, retrySafe } from "./codes.ts";
-import { CliError, EXIT, type ExitName } from "./errors.ts";
+import { blocksRetry, CliError, EXIT, type ExitName } from "./errors.ts";
 import { writeProgress } from "./stderr.ts";
 import { colourOn, marks, paintHelp, paintLines, rows } from "./style.ts";
 import { untrustedPaths } from "./untrusted.ts";
@@ -13,6 +13,21 @@ import { checkedRunModelHash, checkedRunPageHash, checkedWorkspaceId, humanReadL
  * and under --json zero or more JSON lines {event, ...} (event() below).
  */
 export const RESULT_SCHEMA = "rightnow-cli-result.v1";
+
+/** Fields present on every tool and terminal result, including refusals.
+ * Keep discovery small. The catalog describes the individual data and error variants. */
+export function resultHeaderSchema() {
+  return {
+    type: "object",
+    required: ["schema", "ok", "command", "exit"],
+    properties: {
+      schema: { const: RESULT_SCHEMA },
+      ok: { type: "boolean" },
+      command: { type: "string" },
+      exit: { type: "integer" },
+    },
+  };
+}
 
 /** One step an agent can take next: the exact command line, and the same step as the MCP tool call (null when the step has no tool form, as a --watch does not: watch is not an MCP flag). */
 export interface Next {
@@ -42,11 +57,8 @@ export interface Human {
   wait_command: string;
 }
 
-/**
- * How the sentence of a pay block for a paid kit that is shut opens (core/human.ts lockSay). A person reads such a block
- * as the payment to sort out, never as a payment to make.
- */
-export const LOCK_SAY_HEAD = "The kit is paid and shut";
+/** A lock keeps the existing pay block shape but never asks for a payment. */
+export const LOCK_SAY_HEAD = "This kit is locked.";
 export const CHECK_KIT_HEAD = "Check kit access on the run page";
 export const KIT_SAY_HEAD = "Pay for the kit on its run page";
 export const START_SAY_HEAD = "Press Start on the run's page";
@@ -95,7 +107,7 @@ export function humanLines(h: Human, person = false, next?: readonly Next[], nar
   // No code yet: the error's own hint already says to run the sign-in, which prints the code and the page to approve
   // it on. Under --json the block stays, for the agent to show the person.
   if (h.action === "sign_in" && !h.code) return [];
-  const step = h.action === "pay" && h.say.startsWith(LOCK_SAY_HEAD) ? "sort out the kit's payment on the run's page. The kit is already paid for."
+  const step = h.action === "pay" && h.say.startsWith(LOCK_SAY_HEAD) ? "check kit access on the run page. Do not pay again."
     : h.action === "pay" && h.say.startsWith(CHECK_KIT_HEAD) ? "check kit access on the run page."
     : h.action === "pay" && h.say.startsWith(START_SAY_HEAD) ? "press Start on the run page. Your credit covers this run."
     : h.action === "pay" && h.say.startsWith(KIT_SAY_HEAD) ? "buy the kit on the run's page."
@@ -119,7 +131,7 @@ export function humanLines(h: Human, person = false, next?: readonly Next[], nar
     if (follow?.tool === "rightnow_whoami") return [`  Then run: ${nextLine(follow, true)}`, ...lines];
     if (follow?.tool === "rightnow_optimize" && follow.arguments.wait === true) {
       return [`${marks().wait} Review At most and the terms.`, "  Start once. Skip if pressed.",
-        ...lines.slice(1), "  Then confirm the run ID.", "  Status only. Run once.", "Next: " + humanWaitLine(h.wait_command, io)];
+        ...lines.slice(1), "  Then confirm the run ID.", "  Run once to check status.", "  Only a pending check can offer another read.", "Next: " + humanWaitLine(h.wait_command, io)];
     }
   }
   return h.action === "start_run" && !run ? lines : [...lines, `  Then run: ${run}`];
@@ -188,6 +200,8 @@ export interface Io {
    * Anything that changes the machine beyond a kit step (deploy --start) needs "shell". Unset reads as not a shell.
    */
   entry?: "shell" | "mcp";
+  /** Only set by the MCP session that owns an approved standalone warm-up. */
+  sessionWarm?: true;
   /** Whether stdout and stderr are terminals (set by src/main.ts): colour is drawn only on one (core/style.ts). */
   tty?: { out: boolean; err: boolean; outColumns?: number; errColumns?: number };
   /**
@@ -251,12 +265,6 @@ export function resultBody(r: Result): Record<string, unknown> {
     ...(untrusted.length ? { untrusted } : {}), ...(r.human ? { human: r.human } : {}), ...nextMember(r.next) };
 }
 
-/**
- * A network stop whose step is the person's: a proxy or a firewall refused it, or this machine could not check the
- * certificate. The same command again meets the same wall, so it is never retry safe, whatever its code says.
- */
-const personsWall = (e: CliError): boolean => e.exit === "network" && (e.data?.cause === "proxy" || e.data?.cause === "tls");
-
 /** A failure as one JSON document: what --json prints, and what an MCP tool call returns. */
 export function errorBody(command: string, e: CliError, options?: { retry?: false }): Record<string, unknown> {
   // After a confirmed submission only the scoped run read can be repeated.
@@ -267,8 +275,8 @@ export function errorBody(command: string, e: CliError, options?: { retry?: fals
     e.next?.some(n => n.tool === "rightnow_kit_verify" && n.arguments.last === true);
   // Reopening a file can send a different trace. Repeating login after an
   // error can start a new page or code. Only a pending sign-in offers a wait.
-  const safe = command !== "trace upload" && command !== "login" && options?.retry !== false && e.retry !== false &&
-    retrySafe(e.code) && !recorded && !personsWall(e) && !uncertain && !report;
+  const safe = command !== "trace upload" && command !== "login" && options?.retry !== false && !blocksRetry(e) &&
+    retrySafe(e.code) && !recorded && !uncertain && !report;
   const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: safe, ...(e.data ? { data: e.data } : {}) };
   const untrusted = untrustedPaths({ error: { data: e.data } });
   return { ok: false, command, schema: RESULT_SCHEMA, exit: error.exit, error,
@@ -524,6 +532,7 @@ function personWords(e: CliError, command: string | undefined, limit: number): s
   }
   let agentOnly = false;
   const text = e.hint.split("\n").map(line => {
+    if (line === CLAUDE_PLAN_PREVIEW) return show(line);
     const parts = hintParts(line);
     // Dropping --json from serve or rollback could start the engine when pasted.
     const preview = parts.some((part, i) => i % 2 === 0 && KIT_PREVIEW.test(part));
@@ -538,7 +547,7 @@ function personWords(e: CliError, command: string | undefined, limit: number): s
   }).join("\n");
   const plain = text
     .replace(/^Nothing (?:changed|was sent)\. Show the person the (?:order|run)'s state: (rightnow run \S+)\.$/, "See where it stands: $1")
-    .replace(/^Nothing was downloaded, and there is no kit to pull\. Show the person data\.state from (rightnow run \S+) \(no_gain or failed\)\.$/, "See why: $1")
+    .replace(/^Nothing was downloaded\. Show the person data\.state from (rightnow run \S+)\.$/, "See why: $1")
     .replace(/^Run rightnow runs for your runs\.$/, "Find it with: rightnow runs")
     .replace(/^Check the run id: rightnow runs lists yours\.$/, "Find your runs with: rightnow runs");
   if (plain === "Find it with: rightnow runs" || plain === "Find your runs with: rightnow runs") {
@@ -566,7 +575,8 @@ export function emitError(io: Io, command: string, e: CliError): number {
     if (end) {
       const action = command === "stop" ? "To end it now, press Stop run." : "To prevent it from starting, press Withdraw.";
       const instruction = action.length > width ? action.replace(", ", ",\n") : action;
-      const notice = fitHint(`Confirm workspace and run ID.\n${instruction} This cannot be undone.`, width);
+      const charge = command === "stop" ? " Review any charge before deciding." : "";
+      const notice = fitHint(`Confirm workspace and run ID.${charge}\n${instruction} This cannot be undone.`, width);
       // Keep each copyable value intact, on its own line when the label would crowd it.
       const row = (label: string, value: string) => `  ${label}${label.length + 1 + value.length <= width ? " " : "\n"}${value}`;
       const lines = [`${marks().wait} ${notice.replaceAll("\n", "\n  ")}`, row("Open:", end.link), row("Then run:", humanWaitLine(end.wait_command, io))];
@@ -579,6 +589,7 @@ export function emitError(io: Io, command: string, e: CliError): number {
     }
     io.err(personHint(e, command, width).split("\n").map((l) => width < HINT_WIDTH && l.length > width ? l : `  ${l}`).join("\n"));
     const person = e.human ? humanLines(e.human, io.tty?.out === true, e.next, undefined, io) : [];
+    if (command === "stop" && e.human?.action === "end_run") person.unshift("  Confirm workspace and run ID. Review any charge before deciding.");
     if (person.length) io.err(paintLines(person.join("\n"), colourOn(io.tty?.err === true)));
   }
   return EXIT[e.exit];
@@ -705,7 +716,7 @@ export function selfArgv(platform: string = process.platform): string[] {
  * run in place of ours (and npm's shim then finds node the same way): NoDefaultCurrentDirectoryInExePath turns that off.
  */
 export type McpEntry = { mcpServers: { rightnow: { command: string; args: string[]; env?: Record<string, string> } } };
-export type McpMode = "full" | "version-only" | "plan-only";
+export type McpMode = "full" | "version-only" | "plan-only" | "run-only";
 export function mcpEntry(execPath: string = process.execPath, platform: string = process.platform, mode: McpMode = "full"): McpEntry {
   const bin = selfBin(execPath);
   const args = mode === "full" ? ["mcp"] : ["mcp", "--" + mode];
@@ -752,6 +763,9 @@ export function nextLine(n: Next, keepJson = false, shell: LineShell = lineShell
   if (humanReadLine(n)) argv.push("--human");
   return commandLine(argv, shell);
 }
+
+/** The same restricted command appears in setup help and the correction for a misplaced flag. */
+export const CLAUDE_PLAN_PREVIEW = "rightnow mcp --config --plan-only --human";
 
 /** Only static help examples with plain, unquoted words. Keep local paths out of redirected help.
  * Preserve explicit JSON lookups. Never change the output mode of a suggested service or account action. */

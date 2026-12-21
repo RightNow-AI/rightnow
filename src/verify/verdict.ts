@@ -44,11 +44,11 @@ export interface Judged {
 
 export const WORDS: Record<string, string> = {
   verified: "Verified on your GPUs: the answers are as sold, and every load reached at least half of the measured gain in a short check.",
-  below_speed: "Below what we measured on the same GPU and engine build. We will reproduce it and fix it.",
-  answers_changed: "With the kit the answers were not at the grade it was sold at. We will reproduce it and fix it.",
-  requests_failed: "Some requests failed with the kit, and none failed without it at the same load. We will reproduce it and fix it.",
-  ops_unused: "The engine with the kit did not use the kit's ops. We will reproduce it and fix it.",
-  kit_did_not_serve: "The engine with the kit did not serve on your GPUs. We will reproduce it and fix it.",
+  below_speed: "Below what we measured on the same GPU and engine build. Keep stock serving. The run page shows the next step.",
+  answers_changed: "With the kit the answers were not at the grade it was sold at. Keep stock serving. The run page shows the next step.",
+  requests_failed: "Some requests failed with the kit, and none failed without it at the same load. Keep stock serving. The run page shows the next step.",
+  ops_unused: "The engine with the kit did not use the kit's ops. Keep stock serving. The run page shows the next step.",
+  kit_did_not_serve: "The engine with the kit did not serve on your GPUs. Keep stock serving. The run page shows the next step.",
   stock_kit: "Verified: the engine answers as measured, and this kit holds no optimized op.",
   other_kit: "Measured with another kit than the one delivered, so this is shown as reported.",
   kit_files_changed: "The kit's files on your machine differ from what was shipped, so this is shown as reported. Pull the kit again.",
@@ -75,7 +75,7 @@ export const PRIVATE_WORDS: Readonly<Partial<Record<Reason, string>>> = Object.f
  */
 const SAID: Readonly<Partial<Record<string, string>>> = Object.freeze({
   answers_changed: "With the kit the answers were not as close to the stock engine's as this kit promises.",
-  requests_failed: "Some requests failed with the kit, and none failed without it at the same load. We will reproduce it and fix it.",
+  requests_failed: "Some requests failed with the kit, and none failed without it at the same load.",
   ops_unused: "The engine did not run the kit's kernels.",
   kit_did_not_serve: "The engine with the kit did not serve on this machine.",
   stock_kit: "This kit holds no new kernel: the engine answers as measured.",

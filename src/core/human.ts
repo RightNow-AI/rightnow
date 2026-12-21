@@ -63,23 +63,22 @@ export function barePage(link: string, code: string): boolean {
  * The owner authorizes this terminal's code on the page the server named: then the same login call finishes it. The
  * page is checked here once more (auth/login.ts checked it on the way in), so no path hands an agent a page off the site.
  */
+const OWNER_STEP = "Only the workspace owner can authorize this terminal. For kit downloads only, the owner can set RIGHTNOW_TOKEN on the server from its secret store. A server key cannot check a model or start a run.";
+
 /** The sentence a person reads for a terminal's code. */
-export const approveSay = (link: string, code: string): string => `Open ${link}, enter the code ${code} and press Authorize. Only the workspace owner can authorize this terminal. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit.`;
+export const approveSay = (link: string, code: string): string => `Open ${link}, enter the code ${code} and press Authorize. ${OWNER_STEP}`;
 
 /** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in next. */
 export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.";
 
 /** The sentence a person reads when a RightNow page opened in this machine's own browser. */
-export const BROWSER_SAY = "A RightNow page opened in your browser on this computer. Press Authorize there to sign in this terminal. If no page opened, open the link on this computer. Only the workspace owner can authorize it. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit.";
+export const BROWSER_SAY = "A RightNow page opened in your browser on this computer. Press Authorize there to sign in this terminal. If no page opened, open the link on this computer. " + OWNER_STEP;
 
 /** The sentence a person reads for a kit to pay. */
 export const paySay = (link: string): string => `${KIT_SAY_HEAD}, ${link}. Once the kit is ready, confirm where to download it with your agent.`;
 
-/**
- * The sentence a person reads for a paid kit that is shut (a lock other than clearing: a dispute, a refund still owed, a
- * payment that does not clear): it is paid, so no payment is asked again, and its payment is sorted out on its run page.
- */
-export const lockSay = (link: string): string => `${LOCK_SAY_HEAD} until its payment is sorted out on its run page, ${link}. Once the kit is ready, confirm where to download it with your agent.`;
+/** A status check only. The lock does not establish how or when access can change. */
+export const lockSay = (link: string): string => `${LOCK_SAY_HEAD} Do not pay again. Check access on the run page, ${link}.`;
 
 /** The sentence a person reads for a run that waits on its payment: the run starts after they pay. */
 export const orderPaySay = (link: string): string => `Pay for the run on its page, ${link}. The run starts after you pay, and your agent follows it from there.`;
@@ -91,9 +90,10 @@ export const startSay = (link: string): string => `${START_SAY_HEAD}, ${link}. Y
  * An unregistered Start needs the original workspace and ID confirmed by the person who pressed it.
  */
 export const startPageSay = (link: string, registered = false, revision?: string): string =>
-  `If you already pressed Start, skip this page. Otherwise open ${link}, ` +
-  (revision ? `select the exact commit ${revision}, stop if it differs or is missing, then ` : "") +
-  "review the settings, At most and the terms, and press Start once. " +
+  "Review the settings, At most and the terms before starting. If you already pressed Start, skip this page. " +
+  `Otherwise open ${link}` +
+  (revision ? ` and select the exact commit ${revision}. Stop if it differs or is missing. ` : ". ") +
+  "If everything matches, press Start once. " +
   (registered ? "Keep this link private. If no run ID comes back, confirm the workspace and run ID with your agent." :
     "Confirm the workspace and run ID with your agent.");
 
@@ -316,14 +316,14 @@ export function approveInBrowser(link: string, api: string, wait: Next): Human {
     throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", writeLast(OFF_SITE_STEP));
   }
   const say = wait.arguments["no-browser"] === true
-    ? "Open the link on this computer and press Authorize to sign in this terminal. Only the workspace owner can authorize it. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit."
+    ? "Open the link on this computer and press Authorize to sign in this terminal. " + OWNER_STEP
     : BROWSER_SAY;
   return { action: "approve_terminal", link, say, wait_command: nextLine(wait, true) };
 }
 
 /**
  * The owner's press a pay block asks for: a payment, Start (the account's credit pays the run whole), funds added first,
- * or the payment of a paid kit that is shut sorted out (a lock: never a payment asked again).
+ * or a kit access check. A lock never asks for another payment.
  */
 export type OwnerPress = "pay" | "start" | "funds" | "sort" | "check_kit";
 

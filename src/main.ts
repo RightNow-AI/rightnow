@@ -3,7 +3,7 @@ import { upgradeAdvice } from "./api/client.ts";
 import { refreshesSettled } from "./auth/session.ts";
 import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
-import { applyProfile } from "./profiles/profiles.ts";
+import { applyProfile, personalTerminal } from "./profiles/profiles.ts";
 import { checkResumeTerminal } from "./profiles/run-resume.ts";
 import { runWithProfile } from "./profiles/invoke.ts";
 import { asked, beforeEnd, bool, flagShown, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed } from "./core/args.ts";
@@ -13,6 +13,7 @@ import { emit, emitError, event, helpExample, humanWaitLine, mcpEntry, nextLine,
 import { marks } from "./core/style.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
 import { ID } from "./kit/manifest.ts";
+import { readRunOnly, runOnlyEntry, RUN_ONLY_PARAMS, type RunOnly } from "./core/run-only.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
 import { stoppedBeforeStart } from "./start-return.ts";
@@ -62,6 +63,10 @@ const localHelp = (name: string) => "Try: " + localExample("rightnow " + name + 
 function planningHelp(name: string, head: readonly string[], error: CliError): CliError {
   if (error.code !== "usage") return error;
   const has = (flag: string) => head.some(a => a === flag || a.startsWith(flag + "="));
+  if (name === "mcp" && (has("--run-only") ||
+      (!has("--plan-only") && !has("--version-only") && RUN_ONLY_PARAMS.some(p => has("--" + p.name))))) {
+    return usage("Keep one run ID, its original workspace and checks. Use --run-only without another mode.", "Try: rightnow mcp --run-only --help");
+  }
   if (name === "mcp" && has("--version-only") && has("--plan-only")) {
     return usage(error.message, "Use only one restriction. Choose --version-only for a connection test or --plan-only for a local preview.");
   }
@@ -162,7 +167,7 @@ function nothingAfterEnd(name: string, hint?: string): CliError {
 const OWN_FLAGS = ["json", "human", "help", "version"] as const;
 
 /** Every flag that takes no value in some command, including the stdio server. */
-const MCP_FLAGS = MCP_HELP.params.map(p => p.name);
+const MCP_FLAGS = MCP_HELP.params.filter(p => p.type === "boolean").map(p => p.name);
 const ANY_BOOLEAN: ReadonlySet<string> = new Set([...OWN_FLAGS, ...MCP_FLAGS, ...COMMANDS.flatMap((c) => c.booleans ?? [])]);
 
 /**
@@ -262,19 +267,21 @@ function stopTraceRead(io: Io, command: string): number {
  * (or waiting), never the run, and the command prints how to come back, under --json as its one document. A run is
  * stopped on its run page (`rightnow stop` prints it), never by a Ctrl-C. A second press ends the CLI at
  * once. Both exit 130, never 0, so `rightnow run RUN --watch && rightnow kit pull RUN` does not pull. Only these get a
- * handler along with bench, trace import, trace metrics, update and kit verify. Update and verify must finish child
+ * handler along with delayed kit status, bench, trace import, trace metrics, update and kit verify. Update and verify must finish child
  * cleanup or record an already launched worker before exiting, even after a second press.
  * Other kit steps and trace record keep their own
  * (they pass the stop to the engine's process group, or hold it until a file is written). null for any other command.
  */
 export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<string, unknown>, sig: Interrupts = PROCESS_INTERRUPTS) {
   const order = words.length === 1 && words[0] === "optimize";
-  const follows = words.length === 1 && ((words[0] === "run" && (flags.has("watch") || flags.has("wait"))) || (words[0] === "logs" && flags.has("follow")));
+  const follows = words.length === 1 && ((words[0] === "run" && (flags.has("watch") || flags.has("wait"))) ||
+    (words[0] === "logs" && (flags.has("follow") || flags.has("poll-after"))));
+  const kitStatusWait = words.length === 2 && words[0] === "kit" && words[1] === "status" && flags.has("poll-after");
   const bench = words.length === 1 && words[0] === "bench";
   const kitOperation = (words.length === 1 && words[0] === "update") ||
     (words.length === 2 && words[0] === "kit" && words[1] === "verify" && process.env[DETACHED_ENV] !== "1");
   const traceRead = words[0] === "trace" && (words[1] === "metrics" || words[1] === "import");
-  if (!order && !follows && !bench && !traceRead && !kitOperation) return null;
+  if (!order && !follows && !kitStatusWait && !bench && !traceRead && !kitOperation) return null;
   const stop = new AbortController();
   io.signal = stop.signal;
   if (order) io.order = flags.get("start-only") === true ? "registering" : flags.has("start-sha256") ? "checking" : "preparing";
@@ -322,6 +329,10 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
  */
 export function stoppedHere(command: string, e: unknown, order?: Io["order"], io?: Pick<Io, "entry" | "json">): Result {
   const m = marks();
+  if (command === "kit status") {
+    return { command, exit: "stopped", data: { stopped: true },
+      text: `${m.going} Only the status read stopped. No verification or service was stopped.` };
+  }
   if (command === "optimize") {
     if (order === "registering") return stoppedBeforeStart();
     if (typeof order === "object") {
@@ -352,6 +363,7 @@ export function mcpTerminalLines(isTTY: boolean, mode: McpMode = "full"): string
   return [
     mode === "version-only" ? "Only rightnow_version is available. Keep --version-only."
       : mode === "plan-only" ? "Local plan only. Keep --plan-only. No settings are sent to RightNow."
+      : mode === "run-only" ? "One run only. The agent can read its status using the existing sign-in."
       : "Waiting for a coding agent on stdin and stdout.",
     "Ctrl-C stops it.",
     "To print the entry, add --config to the command you just ran.",
@@ -430,17 +442,19 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     // mcp reads its flags as every command does: --config=true prints the entry, and a typo, a stray word or words after
     // -- start no server.
     let mode: McpMode = "full";
+    let selection: RunOnly | undefined;
     try {
       const p = parse(argv, new Set(["json", "human", "help", ...MCP_FLAGS]));
       bool(p, "json");
       bool(p, "human");
       p.flags.delete("json");
       p.flags.delete("human");
-      only(p, MCP_FLAGS);
+      if (p.flags.has("run-only")) mode = "run-only";
+      only(p, mode === "run-only" ? MCP_HELP.params.map(f => f.name) : MCP_FLAGS);
       for (const name of ["version-only", "plan-only"] as const) {
         if (!p.flags.has(name)) continue;
         if (!bool(p, name)) throw usage(`Use --${name} without a value to keep this restriction.`);
-        if (mode !== "full") throw usage("Choose either --plan-only or --version-only.");
+        if (mode !== "full") throw usage("Choose only one MCP restriction.");
         mode = name;
       }
       if (p.rest.length) throw nothingAfterEnd("rightnow mcp", "Run `rightnow mcp --help` for what it takes.");
@@ -452,19 +466,21 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       }
       const config = bool(p, "config");
       if (bool(p, "help")) return emit(io, mcpHelp(mode));
+      if (mode === "run-only") selection = readRunOnly(p);
       // The entry an agent's host takes, with this binary's own path: printed, never written into a host's settings.
       if (config) {
-        const entry = mcpEntry(process.execPath, process.platform, mode);
+        const entry = selection ? runOnlyEntry(selection) : mcpEntry(process.execPath, process.platform, mode);
         return emit(io, { command: "mcp", data: entry, text: JSON.stringify(entry) });
       }
     } catch (e) {
       return emitError(io, "mcp", e instanceof CliError ? planningHelp("mcp", head, e) : describeUnexpected(e));
     }
-    const { serve, toolName, planView } = await import("./mcp.ts");
+    const { serve, toolName, planView, runStatusView } = await import("./mcp.ts");
     for (const line of mcpTerminalLines(process.stdin.isTTY === true, mode)) process.stderr.write(`${line}\n`);
     switch (mode) {
       case "version-only": return serve(undefined, undefined, COMMANDS.filter(c => toolName(c) === "rightnow_version"));
       case "plan-only": return serve(undefined, undefined, planView());
+      case "run-only": return serve(undefined, undefined, runStatusView(selection!));
       case "full": return serve();
     }
   }
@@ -492,6 +508,13 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     return emitError(io, group.length ? first : "help", notACommand(words, asked(head, "help") || head.includes("-h"), head));
   }
   const name = found.cmd.words.join(" ");
+  if (name === "run" && head.some(w => w === "--agent-config" || w.startsWith("--agent-config=")) &&
+      !asked(head, "help") && !head.includes("-h") && !personalTerminal(io, process.env)) {
+    const message = "Print a saved run entry only in your own interactive terminal.";
+    if (io.json) return emitError(io, name, usage(message));
+    io.err(message);
+    return EXIT.usage;
+  }
   let stop: ReturnType<typeof ctrlC> = null;
   let parsed: Parsed | undefined;
   try {

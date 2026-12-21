@@ -84,7 +84,15 @@ _rightnow_scan() {
         if [[ $active == *' --open '* ]]; then seen="$seen--json "; fi
         if [[ $mode == --json ]]; then seen="$seen--open "; fi
     elif [[ $node == mcp ]]; then
-        if [[ $seen == *' --plan-only '* || $seen == *' --version-only '* ]]; then seen="$seen--plan-only --version-only "; fi
+        if [[ $seen == *' --run-only '* && $seen != *' --plan-only '* && $seen != *' --version-only '* ]]; then
+            seen="$seen--plan-only --version-only "
+        else
+            if [[ $seen == *' --plan-only '* || $seen == *' --version-only '* ]]; then seen="$seen--plan-only --version-only --run-only "; fi
+            for name in RUN_ONLY_FLAGS; do
+                if [[ $seen == *" $name "* ]]; then seen="$seen--plan-only --version-only "; fi
+                seen="$seen$name "
+            done
+        fi
     elif [[ $node == guide ]]; then
         if [[ $active == *' --plan '* || $active == *' --check '* ]]; then seen="$seen--plan --check --step --part "; fi
         if [[ $seen == *' --step '* || $seen == *' --part '* ]]; then seen="$seen--plan --check "; fi

@@ -390,7 +390,8 @@ export const usd = (cents: number): string => `$${(cents / 100).toLocaleString("
  * data.not_yet and an order's 422 not_yet (error.data.not_yet). RightNow's own list (its reach rules), in its order.
  */
 export const NOT_YET = ["over_size", "gpus_unproven", "multi_gpu", "compare", "not_text", "speech", "architecture", "quantized", "remote_code", "pickle_weights", "gated",
-  "internal", "unreadable", "trillion", "listing_unread", "size_unknown", "high_load", "first_token", "outputs_not_offered", "extras_not_offered", "listing_extras", "quote_unavailable", "weights_gguf_only", "weights_pickle_only"] as const;
+  "internal", "unreadable", "trillion", "listing_unread", "size_unknown", "high_load", "first_token", "outputs_not_offered", "extras_not_offered", "listing_extras", "quote_unavailable", "weights_gguf_only", "weights_pickle_only",
+  "second_model", "config_path"] as const;
 
 /**
  * A not_yet reason as a person reads it: the reason alone, said as what stops this run, with no promise of when that
@@ -399,7 +400,7 @@ export const NOT_YET = ["over_size", "gpus_unproven", "multi_gpu", "compare", "n
  * over_size: RightNow names it for weights that do not fit these GPUs, and also for a size above its limit or above its
  * price line on weights that fit, so its words are true of every cause: too large for this run on these GPUs, never "the
  * weights do not fit". They say that fact once RightNow names over_size for the weights alone.
- * unreadable: the Hub did not answer for this name. listing_unread: the Hub's file list did not read whole. size_unknown:
+ * unreadable: the Hub did not answer for this name. listing_unread: the Hub's file list could not be verified. size_unknown:
  * the Hub states no parameter count. listing_extras: the run's download refuses some files of the model's repository.
  */
 const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
@@ -407,9 +408,10 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   gpus_unproven: "this run does not take this GPU type",
   multi_gpu: "this run does not split the model across these GPUs",
   compare: "this run does not compare GPU types",
-  not_text: "this run needs a text model",
-  speech: "this run needs a text model, not a speech model",
-  architecture: "this run does not take this model's architecture",
+  // One fact true of every cause RightNow names not_text or speech for (words, 21 Dec), with no kind named.
+  not_text: "its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time",
+  speech: "its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time",
+  architecture: "this run could not use this model's configuration",
   quantized: "this run does not take this weight format",
   // Either category can describe more than one failure in the model files.
   remote_code: "this run cannot use the model files",
@@ -418,7 +420,7 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   internal: "model not found or private. Check the model ID and revision",
   unreadable: "the model did not read on Hugging Face",
   trillion: "the model is in the trillion range",
-  listing_unread: "the Hub's file list did not read whole",
+  listing_unread: "the Hub's file list could not be read or did not match",
   size_unknown: "the Hub states no parameter count",
   high_load: "too many requests in flight for the requested outputs",
   first_token: "this run does not take a first-token goal",
@@ -429,12 +431,29 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   // The engine's two model-door reasons: the fact here, the step on the Next line (NOT_YET_REPOSITORY).
   weights_gguf_only: "the repository's weights are GGUF files",
   weights_pickle_only: "the repository's weights are .bin or .pt files",
+  // Two facts of the model's own configs (words, 21 Dec): the step is the Next line's (NOT_YET_REPOSITORY).
+  second_model: "a config of this model names another model or folder, which a run never loads",
+  config_path: "a config of this model names a place outside its repository",
 };
 
-/** The repository to name instead, for a reason about the repository's weight files: the console's step, said once. */
+/** A replacement repository for a model, file or access refusal. No choice carries into the next check automatically. */
 export const NOT_YET_REPOSITORY: Readonly<Record<string, string>> = {
+  quantized: "the repository with the model's original unquantized weights",
+  gated: "a model that is not gated",
   weights_gguf_only: "the repository with the model's original .safetensors weights",
   weights_pickle_only: "the repository with the model's .safetensors weights",
+  second_model: "a model whose files are all in one repository",
+  config_path: "another revision or model",
+  // An export may lack the original root config. A known kind can share this refusal with an unread one.
+  not_text: "the repository with the model's original files, or another model",
+  speech: "the repository with the model's original files, or another model",
+  // The shared file words keep their own vague fact (several causes), so the step names no file kind either.
+  remote_code: "another revision or model",
+  pickle_weights: "another revision or model",
+  listing_extras: "another revision or model",
+  architecture: "another revision or model",
+  unreadable: "another revision or model, or this one again later",
+  listing_unread: "the model's files on Hugging Face, then this model again",
 };
 
 /**
@@ -643,7 +662,10 @@ function costRows(c: RunCost | null): [string, string | null][] {
 }
 
 /** The run's one-job part as a person reads it: rows, then the fit table, one GPU type a line. */
-export function runOneJobLines(j: RunOneJob, canPull = false, measured?: { at_load: number; gain_pct: number | null }): { rows: [string, string | null][]; table: { head: string[]; rows: (string | number | null)[][] } | null } {
+export function runOneJobLines(j: RunOneJob, canPull = false, measured?: { at_load: number; gain_pct: number | null }, finished = false): {
+  rows: [string, string | null][];
+  table: { head: string[]; rows: (string | number | null)[][]; note?: string } | null;
+} {
   // A listing can predate the comparison. Never borrow the requested load
   // or attribute a run-level measurement to multiple GPU choices.
   const gain = (pct: number | null) => pct === null ? ""
@@ -652,17 +674,23 @@ export function runOneJobLines(j: RunOneJob, canPull = false, measured?: { at_lo
   const rowsOut: [string, string | null][] = [
     ["target", j.target ? targetWords(j.target) : null],
     ["best fit", j.best_fit ? `${j.best_fit.gpu_count}x ${gpuName(j.best_fit.gpu_kind)}${j.best_fit.reason === "lowest_cost_meeting_target" ? " (the lowest cost that meets the target)" : j.best_fit.reason === "best_measured_no_target" ? " (the best measured)" : ""}` : null],
-    ["ends by", j.ends_by ? utcWords(j.ends_by) : null],
+    [finished ? "deadline" : "ends by", j.ends_by ? utcWords(j.ends_by) : null],
     ...costRows(j.cost),
     ...j.kits.map((k): [string, string | null] => [`kit ${gpuName(k.gpu_kind)}`, k.state === "not_offered"
       ? `not offered${k.not_offered_why && k.not_offered_why !== "unknown" ? `, ${NOT_OFFERED_WORDS[k.not_offered_why]}` : ""}`
       : `${canPull && k.state === "locked" ? "ready to pull" : k.state.replace(/_/g, " ")}${gain(k.gain_pct)}`]),
   ];
-  const table = j.fit_table.length
-    ? {
-        head: ["GPU", "stock ms a token", "ours", "verdict", "GPUs needed", "$ an hour"],
-        rows: j.fit_table.map((r) => [`${r.gpu_count ?? "?"}x ${gpuName(r.gpu_kind)}`, r.stock_ms, r.ours_ms, VERDICT_WORDS[r.verdict], r.gpus_needed, r.cents_per_hour === null ? null : `${(r.cents_per_hour / 100).toFixed(2)}${r.source === "their" ? " (yours)" : ""}`]),
-      }
-    : null;
-  return { rows: rowsOut, table };
+  if (!j.fit_table.length) return { rows: rowsOut, table: null };
+  // An unavailable rate is one fact for the whole table. A supplied zero is still a rate.
+  const rates = j.fit_table.map(r => r.source === "their" && r.cents_per_hour !== null
+    ? `${(r.cents_per_hour / 100).toFixed(2)} (yours)` : null);
+  const showRates = rates.some(rate => rate !== null);
+  const head = ["GPU", "stock ms a token", "ours", "verdict", "GPUs needed"];
+  if (showRates) head.push("$ an hour");
+  const rows = j.fit_table.map((r, i) => {
+    const cells = [`${r.gpu_count ?? "?"}x ${gpuName(r.gpu_kind)}`, r.stock_ms, r.ours_ms, VERDICT_WORDS[r.verdict], r.gpus_needed];
+    if (showRates) cells.push(rates[i] ?? null);
+    return cells;
+  });
+  return { rows: rowsOut, table: { head, rows, ...(!showRates && { note: "Your hourly GPU cost is unavailable." }) } };
 }

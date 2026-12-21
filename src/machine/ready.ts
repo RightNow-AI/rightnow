@@ -1,5 +1,7 @@
-import { statfsSync } from "node:fs";
+import { statfsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
+import { usage } from "../core/errors.ts";
 import { fmt } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
@@ -16,7 +18,6 @@ import { DISK_GUIDE, DISK_RULE_GB, type Check, type Report } from "./doctor.ts";
 type Env = Record<string, string | undefined>;
 
 export { DISK_RULE_GB };
-export const DISK_RULE = `This check covers the home disk and the Hugging Face cache. ${DISK_GUIDE}`;
 
 export const VERDICTS = ["ready", "fix_first"] as const;
 export type ReadyVerdict = (typeof VERDICTS)[number];
@@ -44,7 +45,9 @@ export interface ReadyFor {
     incomplete: boolean;
     gb: number;
   };
-  disk: { rule_gb: number; cache_free_gb: number | null; home_free_gb: number | null; ok: boolean | null };
+  /** ok refers to the rough guide. No kit bytes are known until the actual pull. */
+  disk: { rule_gb: number; cache_free_gb: number | null; home_free_gb: number | null; ok: boolean | null;
+    kit_free_gb?: number | null; kit_free_bytes?: number | null };
   gpus: { name: string | null; count: number; free: number | null };
   engine: { name: string; version: string } | null;
 }
@@ -54,11 +57,27 @@ export interface ReadyDeps {
   /** Tests only: the free space of a folder's disk. */
   statfs?: StatFs;
   home?: string;
+  kitDir?: string;
+}
+
+/** Only inspect a folder the person named. Do not walk its contents or return its name. */
+export function kitDestination(path: string): string {
+  const absolute = process.platform === "win32" ? /^[A-Za-z]:[\\/]/.test(path) : isAbsolute(path);
+  if (absolute && !/^[\\/]{2}/.test(path) && !/[\x00-\x1f\x7f]/.test(path)) {
+    try {
+      if (statSync(path).isDirectory()) return path;
+    } catch { /* Do not include the local path in errors. */ }
+  }
+  throw usage("--kit-dir needs the absolute path of an existing local folder.");
 }
 
 const gb = (bytes: number | null) => (bytes === null ? null : Math.round((bytes / 1024 ** 3) * 10) / 10);
-// Never round a disk just below the guide up to a pass. Weight sizes use normal rounding.
-const freeGb = (bytes: number | null) => bytes === null ? null : Math.floor(bytes / 1024 ** 3 * 10) / 10;
+// Keep zero for a full disk, even below display precision. Never round up to the guide.
+function freeGb(bytes: number | null): number | null {
+  if (bytes === null) return null;
+  const value = bytes / 1024 ** 3;
+  return value < 0.1 ? value : Math.floor(value * 10) / 10;
+}
 
 function sayFor(fix: Fix, id: string): string {
   switch (fix) {
@@ -75,7 +94,7 @@ function sayFor(fix: Fix, id: string): string {
     case "no_engine":
       return "No vllm or sglang runs from PATH here. Install the engine and version the run's order names.";
     case "disk_low":
-      return DISK_RULE;
+      return "A checked disk reports no free space. Check the drives for your kit and model.";
     case "no_free_gpu":
       return "Every GPU here is in use. Free the GPUs a kit step needs, then run this again.";
   }
@@ -87,10 +106,12 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   const statfs = d.statfs ?? ((p: string) => statfsSync(p));
   const w = hfLocal(id, env);
   const cacheFolder = hfRoots(env).find((x) => x.from === w.from)?.path ?? hfRoots(env)[0]!.path;
-  const cacheFree = freeGb(freeBytes(cacheFolder, statfs));
-  const homeFree = freeGb(freeBytes(d.home ?? homedir(), statfs));
-  const low = [cacheFree, homeFree].some(x => x !== null && x < DISK_RULE_GB);
-  const diskOk = low ? false : cacheFree === null || homeFree === null ? null : true;
+  const cache = freeBytes(cacheFolder, statfs);
+  const home = freeBytes(d.home ?? homedir(), statfs);
+  const kit = d.kitDir === undefined ? undefined : freeBytes(d.kitDir, statfs, true);
+  const disks = kit === undefined ? [cache, home] : [cache, home, kit];
+  const low = disks.some(bytes => bytes !== null && bytes < DISK_RULE_GB * 1024 ** 3);
+  const diskOk = low ? false : disks.includes(null) ? null : true;
   const fixes: Fix[] = [];
   if (r.os !== "linux") fixes.push("not_linux");
   if (!r.gpu) fixes.push("no_gpu");
@@ -98,7 +119,8 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   else if (!w.config || w.safetensors === 0 || w.missing_shards > 0 || w.dangling > 0 || w.incomplete) fixes.push("weights_incomplete");
   if (r.os === "linux" && !r.checks.some(c => c.id === "python3" && c.state === "true")) fixes.push("no_python");
   if (!r.engine) fixes.push("no_engine");
-  if (diskOk === false) fixes.push("disk_low");
+  // A guide cannot establish an archive's size. Pull checks the remaining download and unpack bytes.
+  if (disks.includes(0)) fixes.push("disk_low");
   if (r.gpu && Array.isArray(r.free_gpus) && r.free_gpus.length === 0) fixes.push("no_free_gpu");
   const fix = fixes[0] ?? null;
   return {
@@ -107,7 +129,8 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
     fix_first: fix,
     say: fix ? sayFor(fix, id) : null,
     weights: { found: w.found, cache: w.from, revision: w.revision, config: w.config, safetensors: w.safetensors, missing_shards: w.missing_shards, dangling: w.dangling, incomplete: w.incomplete, gb: gb(w.bytes) ?? 0 },
-    disk: { rule_gb: DISK_RULE_GB, cache_free_gb: cacheFree, home_free_gb: homeFree, ok: diskOk },
+    disk: { rule_gb: DISK_RULE_GB, cache_free_gb: freeGb(cache), home_free_gb: freeGb(home), ok: diskOk,
+      ...(kit !== undefined && { kit_free_gb: freeGb(kit), kit_free_bytes: kit }) },
     gpus: { name: r.gpu?.name ?? null, count: r.gpu?.count ?? 0, free: Array.isArray(r.free_gpus) ? r.free_gpus.length : null },
     engine: r.engine ? { name: r.engine.name, version: r.engine.version } : null,
   };
@@ -121,6 +144,7 @@ const counted = (n: number, word: string): string => `${fmt(n)} ${word}${n === 1
  * (49.6 GB reads "49.6", never "50"): one decimal under 100 GB, whole and grouped above ("2,861").
  */
 const gbText = (v: number): string => {
+  if (v > 0 && v < 0.1) return "under 0.1";
   if (v >= 100) return fmt(Math.floor(v));
   const tenths = Math.floor(v * 10 + 1e-9) / 10;
   return Number.isInteger(tenths) ? fmt(tenths) : tenths.toFixed(1);
@@ -145,7 +169,7 @@ function fixWords(fix: Fix, id: string): { why: string; next: string } {
     case "no_engine":
       return { why: "no vllm or sglang runs from PATH", next: "install the engine and version the run's order names" };
     case "disk_low":
-      return { why: `less than ${DISK_RULE_GB} GB free`, next: "check free space on the drives for your kit and model" };
+      return { why: "a checked disk reports no free space", next: "check free space on the drives for your kit and model" };
     case "no_free_gpu":
       return { why: "every GPU here is in use", next: "free the GPUs a kit step needs, then run this again" };
   }
@@ -172,15 +196,19 @@ export function readyText(f: ReadyFor): string {
       : cache !== null && home !== null && gbText(cache) === gbText(home)
         ? `${gbText(cache)} GB free for the cache and the home folder (${DISK_RULE_GB} GB guide)`
         : `cache ${cache === null ? "not read" : `${gbText(cache)} GB free`}, home folder ${home === null ? "not read" : `${gbText(home)} GB free`} (${DISK_RULE_GB} GB guide)`;
+  const kit = f.disk.kit_free_gb;
+  const kitSpace = kit == null ? "not read" : `${gbText(kit)} GB free`;
   const fix = f.fix_first === null ? null : fixWords(f.fix_first, f.model);
   return [
     fix === null ? `${m.done} Ready for ${f.model}` : `${m.wait} Not ready for ${f.model}: ${fix.why}.`,
     ...rows([
       ["weights", weights],
       ["disk", disk],
+      ...(kit === undefined ? [] : [["kit disk", kitSpace] as [string, string]]),
       ["GPUs", f.gpus.name ? `${f.gpus.count}x ${f.gpus.name}${f.gpus.free === null ? "" : `, ${f.gpus.free} free`}` : "none read"],
       ["engine", f.engine ? `${f.engine.name} ${f.engine.version}` : "none found"],
     ]),
+    ...(f.disk.ok === true && kit === undefined ? [] : ["Kit space is unconfirmed. Pull checks space for download and unpacking."]),
     ...(fix === null ? [] : [`Next: ${fix.next}`]),
   ].join("\n");
 }
@@ -247,7 +275,10 @@ function checkValue(c: Check, r: Report, room: number): string {
     return count.length + r.gpu.name.length <= room ? `${count}${r.gpu.name}` : `${count}${r.gpu.name.slice(0, Math.max(1, room - count.length - 3))}...`;
   }
   // A rounded 50 alone cannot distinguish 49.6 from 50.
-  if (c.id === "disk" && typeof c.value === "number") return c.state === "false" && c.value >= DISK_RULE_GB ? `under ${DISK_RULE_GB} GB free` : `${fmt(c.value)} GB free`;
+  if (c.id === "disk" && typeof c.value === "number") {
+    if (c.value === 0) return "under 1 GB free";
+    return c.state === "false" && c.value >= DISK_RULE_GB ? `under ${DISK_RULE_GB} GB free` : `${fmt(c.value)} GB free`;
+  }
   if (c.id === "systemd") return c.state === "true" ? "running" : "-";
   if (c.id === "os" && typeof c.value === "string") return OS_NAMES.get(c.value) ?? c.value;
   return c.value === null ? "-" : String(c.value);
@@ -282,5 +313,10 @@ export function doctorText(r: Report): string {
   });
   const count = (g: Check["result"]) => r.checks.filter((c) => c.result === g).length;
   const guide = r.checks.some(c => c.id === "disk") ? [DISK_GUIDE] : [];
-  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...guide, `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
+  const endpoint = r.checks.some(c => (c.id === "engine" || c.id === "gpu") && c.state !== "true") ? [
+    "These kit checks do not block a benchmark on a running endpoint.",
+    "With permission, inspect it with rightnow detect --url URL.",
+  ] : [];
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...guide, ...endpoint,
+    `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

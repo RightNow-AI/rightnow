@@ -5,7 +5,7 @@ import { parse } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
 import { emitError, type AgentEvent, type Io } from "../src/core/output.ts";
 import { liveLine, motionOn, type LiveTerminal } from "../src/core/live.ts";
-import { readRun, stageList, tick, waitForRun, watchRun, WATCH_RUN_MS, type RunFeed, type WaitClock } from "../src/remote.ts";
+import { readRun, stageList, tick, waitForRun, watchRun, withDetail, WATCH_RUN_MS, type RunFeed, type WaitClock } from "../src/remote.ts";
 import { colourOn, marks } from "../src/core/style.ts";
 import { readEvent, RECONNECT_GIVE_UP_MS } from "../src/logs/logs.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -200,7 +200,8 @@ describe("rightnow run RUN --watch", () => {
         const { summary: offer, detail } = measuredOffer(kit);
         api.runAnswers.set(id, { ...payRun(id), order: offer.order });
         api.detailAnswers.set(id, detail.one_job);
-        api.liveAnswers.set(id, { ...detail.live, kit: available ? "for_sale" : "ready" });
+        api.liveAnswers.set(id, { ...detail.live, kit: available ? "for_sale" : "ready",
+          money: { at_most_cents: 9000, held_cents: 9000, charged_cents: 7000, returned_cents: 2000, return_reason: "unused" } });
         try {
           const first = await readRun(session, id);
           const clock = testClock(sleeps => {
@@ -215,10 +216,23 @@ describe("rightnow run RUN --watch", () => {
           if (json) {
             expect(io.events.filter(e => e.event === "run_waits_on_person").map(e => e.link)).toEqual(links);
             expect(io.lines).toEqual([]);
+            expect(io.outs).toEqual([]);
+            expect(JSON.stringify(io.events)).not.toMatch(/faster than stock|charged_cents|gain_pct/);
           } else {
             const prompts = io.lines.filter(s => s.includes("Your step:"));
             expect(prompts.map(s => s.slice(s.indexOf("https:")))).toEqual(links);
             expect(prompts.some(s => s.includes("buy the kit"))).toBe(available);
+            const text = io.lines.join("\n");
+            if (available) {
+              const beforeBuy = text.slice(0, text.indexOf("buy the kit"));
+              expect(beforeBuy).toContain("confirmed, kit offered");
+              expect(beforeBuy).toMatch(/stock +3\.29 ms a token at 4 requests in flight/);
+              expect(beforeBuy).toMatch(/yours +3\.00 ms a token at 4 requests in flight, 9\.50% faster than stock/);
+              expect(beforeBuy).toMatch(/outputs +identical outputs on the tested requests, 4 requests in flight/);
+              expect(beforeBuy).toMatch(/charged +\$70\.00/);
+              expect(beforeBuy).toMatch(/returned +\$20\.00 \(unused\)/);
+              expect(text.match(/9\.50% faster than stock/g)).toHaveLength(1);
+            } else expect(text).not.toMatch(/faster than stock|identical outputs|charged +\$/);
           }
         } finally {
           api.runAnswers.delete(id);
@@ -227,6 +241,50 @@ describe("rightnow run RUN --watch", () => {
         }
       });
     }
+  }
+
+  for (const output of ["pipe", "redirected", "order amounts", "updated amounts"]) {
+    test("reattaching to an offer shows the result before Buy and follows through delivery, " + output, async () => {
+      const id = "run_offer002", session = sessionFor(api.url);
+      const { summary, detail } = measuredOffer(payRun(id).pay_url + "?tab=kit#run-kit");
+      const redirected = output === "redirected";
+      const changed = output === "updated amounts";
+      const cost = changed || output === "order amounts" ? { held_cents: 500, charged_cents: 500, returned_cents: 0 } : undefined;
+      const job = { ...detail.one_job, cost };
+      const io = ioFor(false, { out: false, err: redirected });
+      const stop = new AbortController();
+      try {
+        api.runAnswers.set(id, summary);
+        api.liveAnswers.set(id, detail.live);
+        api.detailAnswers.set(id, job);
+        const first = await withDetail(session, await readRun(session, id));
+        const clock = testClock(sleeps => {
+          if (sleeps.length >= 8) stop.abort();
+          if (sleeps.length !== 2) return;
+          api.runAnswers.set(id, { ...summary, ...pullKit(id), waiting_on: "none" });
+          api.liveAnswers.set(id, { ...detail.live, kit: "ready" });
+          api.detailAnswers.set(id, { ...job, cost: changed ? { held_cents: 500, charged_cents: 475, returned_cents: 25 } : cost,
+            kits: [{ ...detail.one_job.kits[0], kit_id: "kit_" + id, state: "ready" }] });
+        });
+        const r = await watchRun({ session, id, first, io: { ...io, signal: stop.signal }, clock, env: {}, platform: "linux" });
+        const report = (redirected ? io.lines : io.outs).join("\n");
+        expect(report).toMatch(/9\.50% faster than stock[\s\S]*Your step: buy the kit[\s\S]*kit ready/);
+        if (cost) {
+          expect(report).toMatch(/charged +\$5\.00[\s\S]*returned +\$0\.00[\s\S]*Your step: buy the kit/);
+          expect(r.text).not.toMatch(/charged +\$5\.00|returned +\$0\.00/);
+          if (changed) expect(r.text).toMatch(/charged +\$4\.75[\s\S]*returned +\$0\.25/);
+        } else expect(report).not.toMatch(/charged|returned|\$/);
+        if (!redirected) for (const line of report.split("\n")) expect(line).toMatch(/^\d\d:\d\d:\d\d UTC  /);
+        expect(r.exit).toBe("ok");
+        expect(r.text).toContain("Next: rightnow kit pull");
+        expect(r.text!.includes("9.50% faster than stock")).toBe(redirected || changed);
+        expect(r.data).toMatchObject({ outcome: "kit_ready", result: { best: { gain_pct: 9.5 } } });
+      } finally {
+        api.runAnswers.delete(id);
+        api.liveAnswers.delete(id);
+        api.detailAnswers.delete(id);
+      }
+    });
   }
 
   test("no gain ends with exit refused (3), a failed run with exit failed (1), as --wait --until done ends", async () => {
@@ -505,6 +563,36 @@ describe("a watch that loses RightNow (G20)", () => {
 });
 
 describe("the run's stages in a watch", () => {
+  test("a long gap names the last status until a fresh stage arrives, even with successful repeat reads", async () => {
+    const id = "run_quiet001";
+    const t = liveTerm(60);
+    const io = ioFor();
+    const event = ev("preparing", "fetching_weights", "started", 0);
+    const update = ev("measuring_stock", "stock_measured", "started", 61);
+    const events = (rows: typeof event[]) => api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: rows });
+    events([event]);
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked" });
+    const session = sessionFor(api.url);
+    const frames = new Map<number, string>();
+    const clock = testClock(sleeps => {
+      const at = sleeps.reduce((total, delay) => total + delay, 0);
+      for (const tick of t.ticks) tick();
+      frames.set(at, t.writes.at(-1) ?? "");
+      if (at >= 70_000) events([event, update]);
+      if (at >= 90_000) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+    });
+    const r = await watchRun({ session, id, first: await readRun(session, id), io, clock,
+      env: { NO_COLOR: "1" }, platform: "linux", term: t.term, ticker: t.ticker });
+    expect(r.exit).toBe("ok");
+    expect(frames.get(50_000)).toContain("Preparing");
+    expect(frames.get(60_000)).toContain("No change for 1 min");
+    expect(frames.get(60_000)).toContain("Preparing");
+    expect(frames.get(80_000)).toContain("Measuring stock");
+    expect(frames.get(80_000)).not.toContain("No change");
+    expect(io.lines.join("\n")).not.toContain("No change");
+    expect(io.outs).toEqual([]);
+  });
+
   // queued (one host event with the GPUs), preparing (2 min), measuring stock, then kernel work under way. An off-list
   // stage and an off-list step come in too: neither is ever printed.
   const early = [

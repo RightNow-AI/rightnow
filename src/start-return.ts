@@ -80,12 +80,18 @@ export function registeredStart({ status, body }: Answer<unknown>, ref: string, 
     body.ref === ref && currentExpiry(body.expires_utc, now);
 }
 
+// A repeat check can describe the original review. It cannot reconstruct its
+// private reference or issue a replacement wait. Keep only the two known fields.
+export function pendingStart(body: unknown, now = Date.now()) {
+  if (!fields(body, ["state", "expires_utc"]) || body.state !== "pending" ||
+      typeof body.expires_utc !== "string" || !currentExpiry(body.expires_utc, now)) return null;
+  return { state: "pending" as const, expires_utc: body.expires_utc };
+}
+
 export type StartRead = { state: "started"; id: string } | { state: "pending" | "ended" | "unknown" };
 export function readRegisteredStart({ status, body }: Answer<unknown>, now = Date.now()): StartRead {
   if (status === 200) {
-    if (fields(body, ["state", "expires_utc"]) && body.state === "pending" && currentExpiry(body.expires_utc, now)) {
-      return { state: "pending" };
-    }
+    if (pendingStart(body, now)) return { state: "pending" };
     if (fields(body, ["state", "order_id"]) && body.state === "started" &&
         typeof body.order_id === "string" && ORDER_ID.test(body.order_id)) return { state: "started", id: body.order_id };
     if (fields(body, ["state"]) && body.state === "ended") return { state: "ended" };

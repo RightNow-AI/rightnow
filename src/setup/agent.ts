@@ -7,7 +7,7 @@ import { agentHost, agentShell } from "../core/agent.ts";
 import { CliError, describeUnexpected, EXIT, isWorkspaceMismatch, usage } from "../core/errors.ts";
 import { homeFolder, pathArg } from "../core/files.ts";
 import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
-import { commandLine, humanLines, humanWaitLine, lineShell, mcpEntry, nextLine, nextStep, personHint, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
+import { CLAUDE_PLAN_PREVIEW, commandLine, humanLines, humanWaitLine, lineShell, mcpEntry, nextLine, nextStep, personHint, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
 import { colourOn, marks, paintLines, rows, type Marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { ACCESS_RECOVERY, CHECK_ACCESS, CHECK_CONSENT, CLI_PATH, KIT_CONSENT, LOCAL_GUIDE, MEASURE_CONSENT, NEVER, READ_CONSENT, READ_SCOPE, RUN_CONSENT, RUN_STATUS, SERVICE_CONSENT, START_REVIEW, START_STEPS } from "../agent/text.ts";
@@ -43,7 +43,6 @@ import type { Command } from "../commands.ts";
 export const TARGETS = ["claude"] as const;
 const SETUP_TARGETS = [...TARGETS, "codex"] as const;
 export const SETUP_TARGET_HINT = "Correct only the value of --target. Stop if your agent is not listed.";
-export const CLAUDE_PLAN_PREVIEW = "rightnow mcp --config --plan-only --human";
 export const CLAUDE_PLAN_HINT = "Preview Claude Code planning settings locally. No sign-in or settings change. Keep the CLI path private.\n" + CLAUDE_PLAN_PREVIEW;
 export type Target = (typeof TARGETS)[number];
 

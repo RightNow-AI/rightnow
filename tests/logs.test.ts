@@ -812,6 +812,58 @@ test("a person reads the run as its page shows it first, from one read of its de
   }
 });
 
+test("follow labels its opening snapshot once, even without a timestamp, and keeps later events in order", async () => {
+  for (const updated_at of ["2026-12-06T09:00:00Z", null]) {
+    const live = { schema: "optimization-run-live.v1", id: RUN, phase: "running", stage: "queued", now: "waiting_for_gpu", updated_at };
+    const api = eventsApi({
+      "": page([ev(1, { stage: "measuring_stock", status: "started" })], { more_expected: true }),
+      c1: page([ev(2, { stage: "kernel_work", status: "started" })], { next: "c2" }),
+    }, { id: RUN, live }, { id: RUN, state: "measuring", kit_state: "locked", result: null });
+    try {
+      const person = testIo();
+      const opts = { session: sessionFor(api.url), id: RUN, follow: true, tail: null, after: null };
+      await followLogs({ ...opts, io: person.io, clock: testClock() });
+      expect(api.details()).toBe(1);
+      expect(api.queries).toHaveLength(2);
+      const text = person.outs.join("\n");
+      expect(text).toMatch(/^  snapshot +Getting a GPU ready$/m);
+      expect(text).not.toMatch(/^  now +/m);
+      expect(text.includes("as of")).toBe(updated_at !== null);
+      expect(text).toMatch(/snapshot[\s\S]*Measuring stock[\s\S]*Optimizing/);
+      const json = testIo({ json: true });
+      const result = await followLogs({ ...opts, io: json.io, clock: testClock() });
+      expect(api.details()).toBe(1);
+      expect(json.outs).toEqual([]);
+      expect((result.data as { next: string }).next).toBe("c2");
+      expect(json.events.filter(e => e.event === "run_log").map(e => e.stage)).toEqual(["measuring_stock", "kernel_work"]);
+    } finally {
+      api.stop();
+    }
+  }
+});
+
+test("a stopped log retains kept and dropped tries without a percentage or a kit offer", async () => {
+  const live = { schema: "optimization-run-live.v1", id: RUN, phase: "ended", result: "stopped",
+    best: { stock_ms_per_token: 12.5, best_ms_per_token: 10, gain_pct: 25, at_load: 8, confirmed: true, outputs: "identical" },
+    tries: [{ n: 1, kept: false, why: "not_faster" }, { n: 2, kept: true, gain_pct: 6.85 }] };
+  const api = eventsApi({ "": page([ev(1)], { order_state: "run_failed" }) },
+    { id: RUN, live }, { id: RUN, state: "failed", end: "stopped", kit_state: "locked" });
+  try {
+    for (const follow of [false, true]) {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, io: person.io, follow, tail: null, after: null, clock: testClock() });
+      const text = person.outs.join("\n");
+      expect(text).toContain("This run was stopped.");
+      expect(text).toMatch(/try 1 +not faster/);
+      expect(text).toMatch(/try 2 +kept, not confirmed/);
+      expect(text).not.toMatch(/%|identical|kit pull|snapshot/);
+      expect(text).toContain(LOG_HEAD);
+    }
+  } finally {
+    api.stop();
+  }
+});
+
 test("a log keeps the event stream but cannot revive a disputed measurement", async () => {
   const best = { stock_ms_per_token: 3.29, best_ms_per_token: 3, gain_pct: 9.5, at_load: 4, outputs: "identical", confirmed: true };
   const live = { schema: "optimization-run-live.v1", id: RUN, phase: "ended", result: "gain_confirmed", best,

@@ -22,7 +22,7 @@ export const LIVE_RESULTS = ["gain_confirmed", "no_gain", "ended_ours", "stopped
 /** Why a try was dropped, as a buyer reads it. Any other reason is no reason: the try reads dropped. */
 export const LIVE_TRY_WHY = ["not_faster", "answers_changed"] as const;
 export const LIVE_RETURN_REASONS = ["our_fault", "engine_refused", "unused", "nothing_tested"] as const;
-export const LIVE_KIT = ["for_sale", "clearing", "ready", "not_for_sale"] as const;
+export const LIVE_KIT = ["for_sale", "clearing", "ready", "locked", "not_for_sale"] as const;
 /** Why a run with no gain shows stock alone: our side cut the work short, or nothing was tested. null: tested, none kept. */
 export const LIVE_NO_GAIN_WHY = ["kernel_work_cut", "nothing_judged", "answers_changed", "identity_unprovable"] as const;
 const OUTPUTS = ["identical", "near_identical"] as const;
@@ -183,10 +183,11 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
     updated_at: timeOf(o.updated_at),
     target,
     target_verdict: queued || stopped || stockOnly || !best || (!target && verdict !== "unknown") ? null : verdict,
-    tries: !best || stockOnly ? tries.map(t => ({ ...t, gain_pct: null })) : tries,
+    tries: !best || stopped || stockOnly ? tries.map(t => ({ ...t, gain_pct: null })) : tries,
     best: best === null ? null : stockOnly
       ? { ...best, best_ms_per_token: null, gain_pct: null, confirmed: false, outputs: null }
-      : stopped || (o.started_again === true && phase === "running")
+      : stopped ? { ...best, gain_pct: null, confirmed: false, outputs: null }
+      : o.started_again === true && phase === "running"
         ? { ...best, confirmed: false, outputs: null } : best,
     money: readMoney(o.money),
     stop: { can: stop?.can === true, requested_at: timeOf(stop?.requested_at) },
@@ -200,13 +201,15 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
 // ---- the lines: the console's run page in a terminal.
 
 /** What the run does now, as the run page says it. A word with no phrase here reads as its stage's phrase. */
-const NOW_WORDS: Readonly<Partial<Record<LiveNow, string>>> = {
+const NOW_WORDS: Readonly<Record<LiveNow, string>> = {
   waiting_for_gpu: "Waiting for a GPU",
   starting: "Starting",
   fetching_model: "Fetching the model",
   preparing: "Preparing",
   measuring_stock: "Measuring stock",
   profiling: "Profiling",
+  writing_kernel: "Preparing an optimization",
+  compiling: "Compiling the optimization",
   measuring_try: "Measuring a try",
   checking_answers: "Checking the answers",
   repeating_result: "Repeating the result",
@@ -231,10 +234,11 @@ export function stagePhrase(stage: string): string | null {
   return Object.hasOwn(STAGE_WORDS, stage) ? STAGE_WORDS[stage as LiveStage] : null;
 }
 
-/** How the run ended, in one or two words. */
+/** The short result shown beside the run details. */
 const RESULT_HEAD: Readonly<Record<LiveResult, string>> = {
   gain_confirmed: "Gain confirmed",
-  no_gain: "No gain found",
+  // This also covers a run where no optimization was tested.
+  no_gain: "No gain confirmed",
   ended_ours: "Ended",
   stopped: "Stopped",
   cancelled: "Cancelled",
@@ -290,6 +294,8 @@ export function noGainWords(why: string | null): string {
 export function liveNow(live: RunLive): string | null {
   if (live.phase === "ended") return null;
   if (live.stop.requested_at !== null) return "Stopping";
+  // Setup can still be underway once the run has left the queue.
+  if (live.phase === "running" && (live.now === "waiting_for_gpu" || (live.now === null && live.stage === "queued"))) return "Getting a GPU ready";
   const now = live.now !== null ? NOW_WORDS[live.now] : undefined;
   return now ?? (live.stage !== null ? STAGE_WORDS[live.stage] : live.phase === "waiting" ? STAGE_WORDS.queued : "Running");
 }
@@ -319,6 +325,7 @@ const diffWords = (ms: number): string => String(Math.round(ms * 100) / 100);
 function tryWord(t: RunLiveTry, live: RunLive, review: boolean): string {
   // A result under review says no gain: a kept try reads kept, with no figure.
   if (t.kept && review) return "kept";
+  if (t.kept && live.result === "stopped") return "kept, not confirmed";
   if (t.kept && live.result === "no_gain") return live.no_gain_why === "answers_changed" || live.no_gain_why === "identity_unprovable" ? "not kept" : "not confirmed";
   if (t.kept) return t.gain_pct !== null ? `kept, ${gainWords(t.gain_pct)}` : "kept";
   return t.why === "not_faster" ? "not faster" : t.why === "answers_changed" ? "answers changed" : "dropped";
@@ -383,6 +390,8 @@ export function bestRows(b: LiveBest | null, rated: boolean, ended: boolean): [s
 
 /** What the run read adds to its live view's lines. */
 export interface LiveSay {
+  /** A followed log reads this view once, then streams only the events. */
+  snapshot?: boolean;
   /** The matching order explicitly says it is settling, even when financial details are hidden. */
   settling?: boolean;
   /** Two views disagree on this order's amounts. Neither can establish a return. */
@@ -415,13 +424,13 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   // also omit money altogether. Neither establishes a pending charge.
   const pending = ended && live.result === null && m !== null && !settled;
   const settling = pending || (said.settling === true && m === null);
-  // Show a stopped attempt's own time by itself when no percentage was supplied.
+  // Only the stopped attempt's own provisional time survives, never a percentage.
   const time = live.result === "stopped" && !rated && live.best?.best_ms_per_token != null && live.best.gain_pct === null
     ? msWords(live.best.best_ms_per_token) + " ms a token " + atLoad(live.best.at_load) + ", not confirmed" : null;
   const pairs: [string, string | null][] = [
     said.review ? ["result", null] : ungraded ? ["result", "This run finished. The result is unconfirmed here."]
       : ended ? ["result", live.result !== null ? RESULT_HEAD[live.result]
-      : settling ? "Settling" : "Not reported"] : ["now", liveNow(live)],
+      : settling ? "Settling" : "Not reported"] : [said.snapshot ? "snapshot" : "now", liveNow(live)],
     // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
     // does not read it again) never passes for what the run does later.
     ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],

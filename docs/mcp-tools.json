@@ -1,5 +1,5 @@
 {
-  "version": "2.6.21",
+  "version": "2.6.22",
   "tools": [
     {
       "name": "rightnow_version",
@@ -9,6 +9,29 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -20,7 +43,7 @@
     {
       "name": "rightnow_doctor",
       "title": "rightnow doctor",
-      "description": "Read this machine: GPU, driver, which GPUs are in use (free_gpus), engine, systemd, disk, user. On Linux, check that python3 runs for kit warm and verify. Sends nothing. Each check in data.checks reads pass, warn or fail in result: fail stops a kit on this machine, warn is worth a look. Two more checks come only when they have something to say: agent_skill, the RightNow skill in Claude Code's folder (a warning if the CLI version or generated instructions differ), and bun_env, the variables Bun reads before the CLI starts (named, never their value). With a model ID in the for argument, it also says whether this machine is ready for that model: data.for.verdict is ready or fix_first, and data.for.fix_first names the one thing to fix first. The no_python result means Python 3 could not be confirmed.",
+      "description": "Ask first. Read local GPUs and use, driver, engine, systemd, disk, user and Linux Python 3. Sends nothing. Read data.checks (pass, warn, fail), data.free_gpus, agent_skill and bun_env (names only). With for, check data.for.verdict and data.for.fix_first. no_python means Python 3 was not confirmed. Disk space is a guide.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -28,6 +51,38 @@
           "for": {
             "type": "string",
             "description": "A Hugging Face model ID (org/name). Checks config.json and safetensors files in the local cache, space on the cache and home disks, GPU availability and the engine. Looks in HF_HUB_CACHE, HF_HOME/hub, XDG_CACHE_HOME/huggingface/hub and ~/.cache/huggingface/hub. 50 GB is a rough guide. Check free space on the drives for your kit and model. Nothing goes over the network."
+          },
+          "kit-dir": {
+            "type": "string",
+            "description": "With for, read free space on the kit drive. Ask first. Use an existing absolute local folder."
+          }
+        },
+        "dependentRequired": {
+          "kit-dir": [
+            "for"
+          ]
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
           }
         }
       },
@@ -41,38 +96,50 @@
     {
       "name": "rightnow_bench",
       "title": "rightnow bench",
-      "description": "Measure the serving speed your engine delivers as it runs now, shown as Yours today: several loads of concurrent requests, numbers only, no text kept. It loads your engine, so ask the person first. Never called stock and never used for a price.",
+      "description": "Ask first. Measure speed by sending synthetic requests to the running engine. Keep numbers only. Never use Yours today as stock or for pricing.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
           "url": {
             "type": "string",
-            "description": "The engine to measure, e.g. http://127.0.0.1:8000 (an OpenAI-compatible completions engine, such as vLLM, SGLang or TGI).",
+            "description": "OpenAI-compatible completions base URL.",
             "minLength": 1
           },
           "model": {
             "type": "string",
-            "description": "The name the engine serves the model under (sent in the request only).",
+            "description": "Served name sent only to that engine.",
             "minLength": 1
           },
           "loads": {
             "type": "string",
-            "description": "Comma list of concurrencies to measure, 1 to 512 each, at most 6 (default 1,8,32)."
+            "description": "Concurrent requests per load, 1 to 512. Up to 6 comma-separated loads (default 1,8,32)."
           },
           "input-tokens": {
             "type": "integer",
-            "description": "Words of synthetic input per request, 16 to 32768 (default 512).",
+            "description": "Synthetic words per request.",
             "minimum": 16,
             "maximum": 32768,
             "default": 512
           },
+          "input_tokens": {
+            "type": "integer",
+            "description": "Use this or input-tokens.",
+            "minimum": 16,
+            "maximum": 32768
+          },
           "output-tokens": {
             "type": "integer",
-            "description": "Requested output tokens per reply, 8 to 8192 (default 256). A fixed length is unconfirmed when data.exact_length is false.",
+            "description": "Tokens per reply. Fixed length is unconfirmed if data.exact_length is false.",
             "minimum": 8,
             "maximum": 8192,
             "default": 256
+          },
+          "output_tokens": {
+            "type": "integer",
+            "description": "Use this or output-tokens.",
+            "minimum": 8,
+            "maximum": 8192
           },
           "requests": {
             "type": "integer",
@@ -82,7 +149,7 @@
           },
           "seconds": {
             "type": "integer",
-            "description": "Start requests for 10 to 3600 seconds per load (default 120). Requests in progress can finish later.",
+            "description": "Start requests for this long per load (default 120). Active requests can finish later.",
             "minimum": 10,
             "maximum": 3600,
             "default": 120
@@ -99,7 +166,46 @@
         "required": [
           "url",
           "model"
-        ]
+        ],
+        "dependentSchemas": {
+          "input_tokens": {
+            "not": {
+              "required": [
+                "input-tokens"
+              ]
+            }
+          },
+          "output_tokens": {
+            "not": {
+              "required": [
+                "output-tokens"
+              ]
+            }
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": false,
@@ -111,7 +217,7 @@
     {
       "name": "rightnow_detect",
       "title": "rightnow detect",
-      "description": "Read what serves the model today: the engine kind and version, the model name it serves, the Hugging Face id it was started with (data.hf_repo, when the engine reports one), its context window, the live load and this machine's GPUs. Reads only, and sends nothing to RightNow.",
+      "description": "Read the running engine and version, model, context window, live load and this machine's GPUs. Use data.served_name only for bench. For check, confirm the Hugging Face ID (data.hf_repo when reported) and revision with the person. Never infer them or an unknown engine from a served name. Reads only, and sends nothing to RightNow.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -125,6 +231,29 @@
         "required": [
           "url"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -165,6 +294,29 @@
           "part": [
             "step"
           ]
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
         }
       },
       "annotations": {
@@ -228,6 +380,29 @@
           "out"
         ]
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -250,7 +425,7 @@
           },
           "seconds": {
             "type": "number",
-            "description": "How long to watch, 30 to 86400 (default 600). If the window and pending replies may fill a 50 s call, the window continues in this server. The call returns at once with data.state watching, data.ends_utc and data.out. Call it again with the same arguments while data.state is watching: each call waits at most 50 s. A custom address is omitted from replies. Keep the original arguments for each status check, even without next. Then it returns the trace (data.file), as the shell does. It stops, writing nothing, if this server stops first.",
+            "description": "How long to watch, 30 to 86400 (default 600). Long windows continue here. While data.state is watching (data.ends_utc, data.out), repeat the original arguments even without next. Replies omit custom addresses. Each call waits up to 50 s. Read data.file on completion. It stops, writing nothing, if this server stops first.",
             "minimum": 30,
             "maximum": 86400,
             "default": 600
@@ -269,6 +444,29 @@
           "url",
           "out"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": false,
@@ -296,7 +494,7 @@
           },
           "seconds": {
             "type": "number",
-            "description": "Accept requests for 10 to 86400 seconds (default 3600). Allow up to 10 more seconds for replies. If the window and pending replies may fill a 50 s call, the window continues in this server. The call returns at once with data.state recording, data.ends_utc and data.out. Call it again with the same arguments while data.state is recording: each call waits at most 50 s. A custom address is omitted from replies. Keep the original arguments for each status check, even without next. Then it returns the trace (data.file), as the shell does. Ask before recording. Name the upstream, listener, duration and output file. Real requests and headers go to that upstream. Only the person redirects their client. When this server stops, the listener closes as with Ctrl-C. Pending replies can finish before the file is written. No usable counts means no file.",
+            "description": "Accept requests for 10 to 86400 seconds (default 3600). Allow up to 10 more seconds for replies. Long windows continue here. While data.state is recording (data.ends_utc, data.out), repeat the original arguments even without next. Replies omit custom addresses. Each call waits up to 50 s. Read data.file on completion. Ask before recording. Name the upstream, listener, duration and output file. Real requests and headers go to that upstream. Only the person redirects their client. When this server stops, the listener closes as with Ctrl-C. Pending replies can finish before the file is written. No usable counts means no file.",
             "minimum": 10,
             "maximum": 86400,
             "default": 3600
@@ -315,6 +513,29 @@
           "upstream",
           "out"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": false,
@@ -340,6 +561,29 @@
         "required": [
           "file"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -372,6 +616,29 @@
         "required": [
           "file"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -420,6 +687,29 @@
           }
         }
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -436,6 +726,29 @@
         "additionalProperties": false,
         "properties": {}
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -451,6 +764,29 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -474,22 +810,22 @@
           },
           "revision": {
             "type": "string",
-            "description": "Only if explicitly chosen, the full Hugging Face commit (40 lowercase hexadecimal characters). Keep it on the same request. A requested revision does not confirm a run's commit."
+            "description": "Only if chosen. Keep the full 40 lowercase hex commit. Check the actual run separately."
           },
           "gpu": {
             "type": "string",
-            "description": "The GPU type the kit is for, as rightnow_catalog names it (b200), or here: this machine's GPU type and count, as rightnow_doctor reads them. Up to four candidates, comma separated (b200,h200, or b200:1,h200:2 with each count): RightNow answers each with its fit, and proposes the best fit.",
+            "description": "Give each type as rightnow_catalog names it. Use 1 to 4 distinct types, comma separated. Give count once or use kind:N for each. Only with permission, here reads local GPUs outside previews and reviewed calls.",
             "minLength": 1
           },
           "count": {
             "type": "integer",
-            "description": "How many GPUs of that type. Needed unless each gpu entry carries its own count.",
+            "description": "Required for bare types. Omit for kind:N. Optional for here.",
             "minimum": 1,
             "maximum": 64
           },
           "target-ms": {
             "type": "number",
-            "description": "The target, with at-load: the ms a token a user should see (0.1 to 1000). An input and a stop rule, never a promise.",
+            "description": "With at-load, ms per output token after the first. A stop rule, never a promise.",
             "minimum": 0.1,
             "maximum": 1000
           },
@@ -501,27 +837,27 @@
           },
           "yours-today": {
             "type": "string",
-            "description": "The file rightnow_bench wrote with out, sent as Yours today: the person's own numbers, measured with their yes. Never called stock and never used for a price."
+            "description": "Approved rightnow_bench file sent as Yours today. Never stock or a basis for a price."
           },
           "today-gpu": {
             "type": "string",
-            "description": "With yours-today: the GPUs it was measured on, as kind:count (default: the first gpu)."
+            "description": "GPUs for yours-today, kind:count. Defaults to the first gpu."
           },
           "today-engine": {
             "type": "string",
-            "description": "With yours-today: the engine it was measured on, as rightnow_detect reads it (data.engine). It goes with Yours today alone, never into the kit's engine."
+            "description": "For yours-today only. Use rightnow_detect data.engine, never the kit choice."
           },
           "today-engine-version": {
             "type": "string",
-            "description": "With yours-today: that engine's version, as rightnow_detect reads it (data.engine_version)."
+            "description": "For yours-today, use rightnow_detect data.engine_version."
           },
           "preference": {
             "type": "string",
-            "description": "What to make faster first (default speed_per_user): one of the preferences rightnow_catalog lists. RightNow refuses one it does not offer, and nothing is asked."
+            "description": "Use a rightnow_catalog preference. Default speed_per_user. Unknown choices stop."
           },
           "engine": {
             "type": "string",
-            "description": "The serving engine the kit is for, only if the person names one (vllm). Without it RightNow picks."
+            "description": "Only if named by the person. Otherwise RightNow picks."
           },
           "engine-version": {
             "type": "string",
@@ -529,7 +865,7 @@
           },
           "workspace": {
             "type": "string",
-            "description": "The workspace this must run in, by its slug (rightnow_whoami shows it, data.workspace.slug). A sign-in in any other workspace is refused (other_workspace), and nothing is sent."
+            "description": "Use rightnow_whoami data.workspace.slug. A different workspace is refused (other_workspace), and nothing is sent."
           },
           "workspace-id": {
             "type": "string",
@@ -537,7 +873,7 @@
           },
           "check-sha256": {
             "type": "string",
-            "description": "Keep the checked request digest. Stop if the settings or comparison changed. This grants no permission."
+            "description": "Keep this command's digest. The Start wait has its own. Stop if settings change. Grants no permission."
           },
           "start-sha256": {
             "type": "string",
@@ -608,6 +944,59 @@
           "timeout": [
             "wait"
           ]
+        },
+        "if": {
+          "required": [
+            "count"
+          ]
+        },
+        "then": {
+          "properties": {
+            "gpu": {
+              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*){0,3}$"
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "gpu": {
+              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*){0,3}$|^here$"
+            }
+          }
+        },
+        "dependentSchemas": {
+          "check-sha256": {
+            "properties": {
+              "gpu": {
+                "not": {
+                  "const": "here"
+                }
+              }
+            }
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
         }
       },
       "annotations": {
@@ -626,6 +1015,29 @@
         "additionalProperties": false,
         "properties": {}
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -636,7 +1048,7 @@
     {
       "name": "rightnow_check",
       "title": "rightnow check",
-      "description": "Set dry-run to true for a local preview. Otherwise send the model ID and settings to RightNow to check fit on each GPU type. Shows At most (the most the run can cost) and any reason a run cannot start. Creates no order. Sending requires an ordinary sign-in. A key for a server cannot check a model.",
+      "description": "Set dry-run to true for a local preview. Otherwise send the model ID and settings to RightNow to check fit on each GPU type. Shows At most, the estimated run limit, and any reason a run cannot start. Creates no order. Sending requires an ordinary sign-in. A key for a server cannot check a model.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -648,22 +1060,22 @@
           },
           "revision": {
             "type": "string",
-            "description": "Only if explicitly chosen, the full Hugging Face commit (40 lowercase hexadecimal characters). Keep it on the same request. A requested revision does not confirm a run's commit."
+            "description": "Only if chosen. Keep the full 40 lowercase hex commit. Check the actual run separately."
           },
           "gpu": {
             "type": "string",
-            "description": "The GPU type the kit is for, as rightnow_catalog names it (b200), or here: this machine's GPU type and count, as rightnow_doctor reads them. Up to four candidates, comma separated (b200,h200, or b200:1,h200:2 with each count): RightNow answers each with its fit, and proposes the best fit.",
+            "description": "Give each type as rightnow_catalog names it. Use 1 to 4 distinct types, comma separated. Give count once or use kind:N for each. Only with permission, here reads local GPUs outside previews and reviewed calls.",
             "minLength": 1
           },
           "count": {
             "type": "integer",
-            "description": "How many GPUs of that type. Needed unless each gpu entry carries its own count.",
+            "description": "Required for bare types. Omit for kind:N. Optional for here.",
             "minimum": 1,
             "maximum": 64
           },
           "target-ms": {
             "type": "number",
-            "description": "The target, with at-load: the ms a token a user should see (0.1 to 1000). An input and a stop rule, never a promise.",
+            "description": "With at-load, ms per output token after the first. A stop rule, never a promise.",
             "minimum": 0.1,
             "maximum": 1000
           },
@@ -675,27 +1087,27 @@
           },
           "yours-today": {
             "type": "string",
-            "description": "The file rightnow_bench wrote with out, sent as Yours today: the person's own numbers, measured with their yes. Never called stock and never used for a price."
+            "description": "Approved rightnow_bench file sent as Yours today. Never stock or a basis for a price."
           },
           "today-gpu": {
             "type": "string",
-            "description": "With yours-today: the GPUs it was measured on, as kind:count (default: the first gpu)."
+            "description": "GPUs for yours-today, kind:count. Defaults to the first gpu."
           },
           "today-engine": {
             "type": "string",
-            "description": "With yours-today: the engine it was measured on, as rightnow_detect reads it (data.engine). It goes with Yours today alone, never into the kit's engine."
+            "description": "For yours-today only. Use rightnow_detect data.engine, never the kit choice."
           },
           "today-engine-version": {
             "type": "string",
-            "description": "With yours-today: that engine's version, as rightnow_detect reads it (data.engine_version)."
+            "description": "For yours-today, use rightnow_detect data.engine_version."
           },
           "preference": {
             "type": "string",
-            "description": "What to make faster first (default speed_per_user): one of the preferences rightnow_catalog lists. RightNow refuses one it does not offer, and nothing is asked."
+            "description": "Use a rightnow_catalog preference. Default speed_per_user. Unknown choices stop."
           },
           "engine": {
             "type": "string",
-            "description": "The serving engine the kit is for, only if the person names one (vllm). Without it RightNow picks."
+            "description": "Only if named by the person. Otherwise RightNow picks."
           },
           "engine-version": {
             "type": "string",
@@ -703,7 +1115,7 @@
           },
           "workspace": {
             "type": "string",
-            "description": "The workspace this must run in, by its slug (rightnow_whoami shows it, data.workspace.slug). A sign-in in any other workspace is refused (other_workspace), and nothing is sent."
+            "description": "Use rightnow_whoami data.workspace.slug. A different workspace is refused (other_workspace), and nothing is sent."
           },
           "workspace-id": {
             "type": "string",
@@ -711,7 +1123,8 @@
           },
           "dry-run": {
             "type": "boolean",
-            "description": "Set true to preview the proposed check in data.body locally. No file, GPU, sign-in or service is read. Use an explicit GPU type and count without yours-today. This does not check the workspace, fit or cost. Ask before sharing."
+            "description": "Set true to preview the proposed check in data.body locally. No file, GPU, sign-in or service is read. Use an explicit GPU type and count without yours-today. This does not check the workspace, fit or cost. Ask before sharing.",
+            "const": true
           }
         },
         "required": [
@@ -742,6 +1155,59 @@
             "yours-today",
             "today-engine"
           ]
+        },
+        "if": {
+          "required": [
+            "count"
+          ]
+        },
+        "then": {
+          "properties": {
+            "gpu": {
+              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*){0,3}$"
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "gpu": {
+              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*){0,3}$|^here$"
+            }
+          }
+        },
+        "dependentSchemas": {
+          "dry-run": {
+            "properties": {
+              "gpu": {
+                "not": {
+                  "pattern": "(?:^|,)\\s*[hH][eE][rR][eE]\\s*(?:[,:]|$)"
+                }
+              }
+            }
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
         }
       },
       "annotations": {
@@ -767,11 +1233,38 @@
           "workspace": {
             "type": "string",
             "description": "Keep this slug for the status check. The link does not check the workspace."
+          },
+          "workspace-id": {
+            "type": "string",
+            "description": "Keep data.workspace.id from rightnow_whoami for the status check only. The link does not check the workspace."
           }
         },
         "required": [
           "id"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -796,11 +1289,38 @@
           "workspace": {
             "type": "string",
             "description": "Keep this slug for the status check. The link does not check the workspace."
+          },
+          "workspace-id": {
+            "type": "string",
+            "description": "Keep the original API workspace ID from rightnow_whoami for the status check only. The link does not check the workspace."
           }
         },
         "required": [
           "id"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -854,6 +1374,29 @@
           }
         }
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -864,7 +1407,7 @@
     {
       "name": "rightnow_run",
       "title": "rightnow run",
-      "description": "One run: its GPUs, its state, its measured headline, its kit and its page. With wait, it waits until the run moves, then returns data.changed. With wait and until done, it waits until the run is done, and data.outcome says how it ended. A ready kit's next is its kit pull on a Linux machine with a GPU, and rightnow_deploy for the Linux machine with the GPUs anywhere else.",
+      "description": "Read one run's GPUs, state, measurements, kit and page. See data.changed with wait or data.outcome with until done. For a ready kit, use next for rightnow_kit_pull or rightnow_deploy on Linux GPUs. If using a local profile, keep it here and use a separate session without a profile for the kit. Ask before rightnow_whoami there. Stop unless the original workspace slug and API ID match.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -935,6 +1478,29 @@
           ]
         }
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -987,6 +1553,29 @@
           ]
         }
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -1009,7 +1598,7 @@
           },
           "dir": {
             "type": "string",
-            "description": "The folder on the GPU machine to put the kit in (absolute, ~ is expanded). The kit goes inside it as kit-<kit id>, and rightnow_update puts later kits of the run beside it.",
+            "description": "Absolute kit home on the GPU machine. Expands ~. Keep data.kit_dir for this exact copy. Later kits go beside it.",
             "minLength": 1
           },
           "gpu": {
@@ -1018,7 +1607,7 @@
           },
           "refresh": {
             "type": "boolean",
-            "description": "Ask RightNow for the current kit even with a checked local copy. Workspace checks, named profiles and keys for servers always ask."
+            "description": "Ask RightNow for the current kit even with a checked local copy. Workspace checks and keys for servers always ask. Kit downloads cannot use a local profile."
           },
           "no-send": {
             "type": "boolean",
@@ -1034,7 +1623,7 @@
           },
           "shared": {
             "type": "boolean",
-            "description": "Let other users of this machine read the kit, for an engine that runs as another user. Without it the kit is this user's alone: folders 0700 and files 0600, and on Windows folders only this user can open. Ask the person first."
+            "description": "Ask first. Allow other users on this machine to read the kit. Otherwise only the current user can read it."
           }
         },
         "required": [
@@ -1050,6 +1639,29 @@
           ]
         }
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -1060,7 +1672,7 @@
     {
       "name": "rightnow_logs",
       "title": "rightnow logs",
-      "description": "Read the run's log events with their steps. Use rightnow_run for the run page and status.",
+      "description": "Read log events with their steps. Filter locally after tail or limit. Keep filters across reads. The cursor covers all events. data.filtered_failures counts hidden failures in this window. For status and page use rightnow_run.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1078,9 +1690,15 @@
             "type": "string",
             "description": "Check the original API workspace ID before reading the run. Use data.workspace.id from rightnow_whoami, never the ID in the browser link."
           },
+          "poll-after": {
+            "type": "number",
+            "description": "If the host cannot wait, use the previous data.poll_after_s from 1 to 30 seconds for one delayed read. Keep the original workspace-id, run, cursor and filters. For longer pauses wait outside the call or stop. Never shorten a pause or wait twice.",
+            "minimum": 1,
+            "maximum": 30
+          },
           "stage": {
             "type": "string",
-            "description": "Filter locally after tail, keeping failures, skips, events with a code and unknown stages or statuses. Keep the same stage on each read. The cursor covers every event. In this window, data.stage_filter names the stage and data.filtered_out counts hidden events.",
+            "description": "Keep this stage, failures, skips, coded events and unknown stages or statuses. See data.stage_filter and the hidden count in data.filtered_out.",
             "enum": [
               "queued",
               "preparing",
@@ -1092,17 +1710,25 @@
               "done"
             ]
           },
+          "source": {
+            "type": "string",
+            "description": "box for the run, host for setup and delivery. Keeps unknown sources. Can hide failures from the other source.",
+            "enum": [
+              "box",
+              "host"
+            ]
+          },
           "since": {
             "type": "string",
-            "description": "Keep events at or after a UTC time like 2026-01-01T12:00:00Z. Filters locally after tail. Up to three fractional digits. data.missing_time counts excluded events without a valid time."
+            "description": "Inclusive UTC time, e.g. 2026-01-01T12:00:00Z, up to 3 fractional digits. data.missing_time counts exclusions for invalid or absent times."
           },
           "until": {
             "type": "string",
-            "description": "Keep events before a UTC time like 2026-01-01T13:00:00Z. Filters locally after tail without ending a follow. Up to three fractional digits. data.missing_time counts excluded events without a valid time."
+            "description": "Keep events before a UTC time like 2026-01-01T13:00:00Z. Filters locally after tail or limit. A time filter never ends a follow. Up to three fractional digits. data.missing_time counts excluded events without a valid time."
           },
           "search": {
             "type": "string",
-            "description": "Search event words locally after tail, ignoring case. Use up to 64 ASCII letters, digits, spaces or underscores. Matches stage, step, status, source, code, class or action. Can hide failures. The search text stays out of responses. To continue, keep the same arguments and set after to data.next after waiting data.poll_after_s seconds."
+            "description": "Match stage, step, status, source, code, class or action ignoring case. Up to 64 ASCII letters, digits, spaces or underscores. Can hide failures. Search text stays out of replies."
           },
           "tail": {
             "type": "integer",
@@ -1110,14 +1736,48 @@
             "minimum": 1,
             "maximum": 1000
           },
+          "limit": {
+            "type": "integer",
+            "description": "Read one page before filters, oldest first in the latest attempt. Omit tail. Even if no matches, use data.next when data.more is true.",
+            "minimum": 1,
+            "maximum": 200
+          },
           "after": {
             "type": "string",
-            "description": "Pass data.next unchanged after waiting data.poll_after_s seconds. Without tail, read up to 1000 events in order. Repeat while data.poll_after_s is a number."
+            "description": "Pass data.next unchanged. Wait data.poll_after_s seconds or use poll-after once. Without tail or limit, read up to 1000 events in order. Stop on null."
           }
         },
         "required": [
           "id"
-        ]
+        ],
+        "dependentRequired": {
+          "poll-after": [
+            "workspace-id"
+          ]
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -1129,24 +1789,108 @@
     {
       "name": "rightnow_kit_status",
       "title": "rightnow kit status",
-      "description": "Read the selected and previous kits in a local kit home. Ask before reading the home and its recorded model metadata. A null saved_check means no report was found. An unknown verdict means the check could not be confirmed. A verified verdict describes a saved check only. No service or hardware probe, sign-in, download or switch.",
+      "description": "Ask before reading local kits and model metadata. saved_check is historical. No service or GPU probe, download or switch.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit home that holds the signed kit folders.",
+            "description": "Kit home. For progress or warm-id keep the exact data.kit_dir.",
             "minLength": 1
+          },
+          "progress": {
+            "type": "boolean",
+            "description": "Ask separately. Linux verifier process only. Confirms no result, sharing or retry."
           },
           "history": {
             "type": "boolean",
-            "description": "With permission, list other signed copies of this run by creation time. Check history.partial for skipped folders or scan limits. Other copies have no confirmed selection history."
+            "description": "Ask first. Signed copies by creation time. Check history.partial. Selection can be unknown."
+          },
+          "process": {
+            "type": "boolean",
+            "description": "Ask separately. Linux deploy records and process identity only. No traffic or file confirmation."
+          },
+          "poll-after": {
+            "type": "number",
+            "description": "Seconds before reading process or progress. Omit history.",
+            "minimum": 1,
+            "maximum": 30
+          },
+          "warm-id": {
+            "type": "string",
+            "description": "Same connection and dir only. Warm-up status from data.poll.",
+            "minLength": 1
+          }
+        },
+        "if": {
+          "required": [
+            "progress"
+          ],
+          "properties": {
+            "progress": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "history": {
+              "const": false
+            },
+            "process": {
+              "const": false
+            }
+          }
+        },
+        "else": {
+          "dependentSchemas": {
+            "poll-after": {
+              "required": [
+                "process"
+              ],
+              "properties": {
+                "process": {
+                  "const": true
+                },
+                "history": {
+                  "const": false
+                }
+              }
+            }
           }
         },
         "required": [
           "dir"
-        ]
+        ],
+        "dependentSchemas": {
+          "warm-id": {
+            "maxProperties": 2
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -1165,7 +1909,7 @@
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).",
+            "description": "Keep data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
             "minLength": 1
           },
           "model": {
@@ -1177,6 +1921,29 @@
           "dir"
         ]
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -1187,19 +1954,19 @@
     {
       "name": "rightnow_kit_manifest",
       "title": "rightnow kit manifest",
-      "description": "Print a Kubernetes Deployment and Service for a pulled kit. An optimized kit's pod copies the checked kit into its own /tmp and runs the kit's own verify on its GPUs before it serves; it serves only on a pass, and a restart verifies again. Its image must hold the signed rightnow CLI (cli) and run as a non-root user. Specify the engine image by digest. Nothing is applied. Each pod needs python3 to check the mounted kit against the signed file list before serving. Readiness checks engine health. A stalled rollout does not roll back automatically. To restore a retained Deployment revision, keep its kit and model volumes unchanged. This workflow has not been tested on a GPU.",
+      "description": "Print a Kubernetes Deployment and Service. Applies nothing. Use an engine image by digest with a numeric non-root user and python3 to check the signed files. Optimized pods need the signed CLI, copy the checked kit into /tmp and verify on their GPUs before serving on every restart. Readiness checks engine health. No automatic rollback on a stall. Keep kit and model volumes unchanged to restore a retained revision. Untested on GPUs.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).",
+            "description": "Keep data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
             "minLength": 1
           },
           "image": {
             "type": "string",
-            "description": "The kit's engine image as your cluster pulls it, by digest. Use registry/repo@sha256:DIGEST with 64 lowercase hexadecimal digits. Mirror it into your own registry first for a cluster with no internet.",
+            "description": "Use registry/repo@sha256:DIGEST with 64 lowercase hex digits. Mirror first for an offline cluster.",
             "minLength": 1
           },
           "name": {
@@ -1219,7 +1986,7 @@
           },
           "kit-claim": {
             "type": "string",
-            "description": "The read-only PersistentVolumeClaim for a clean, immutable copy of the pulled kit (default rightnow-kit). Include its hidden manifest and signature. Keep reports, links and extra files off this volume."
+            "description": "Read-only, immutable PersistentVolumeClaim (default rightnow-kit). Include the hidden manifest and signature. No reports, links or extra files."
           },
           "model-claim": {
             "type": "string",
@@ -1227,13 +1994,36 @@
           },
           "cli": {
             "type": "string",
-            "description": "An optimized kit's pod: the absolute path of the signed rightnow CLI inside the image (default /usr/local/bin/rightnow). The pod runs it to verify the kit, then to serve it."
+            "description": "Absolute signed CLI path in the optimized image for verification and serving. Default /usr/local/bin/rightnow."
           }
         },
         "required": [
           "dir",
           "image"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -1252,21 +2042,56 @@
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).",
+            "description": "Keep data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
             "minLength": 1
           },
           "model": {
             "type": "string",
-            "description": "The folder with the model's weights (else RIGHTNOW_MODEL_DIR, then MODEL). Read on this machine only, never sent."
+            "description": "Local weights folder. Defaults to RIGHTNOW_MODEL_DIR, then MODEL. Never sent."
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Start even when this machine's GPU use could not be read (nvidia-smi, amd-smi or rocm-smi gave nothing, or a GPU that CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES names matched none read here), so it cannot be told whether an engine serves on them. Without it that is refused (gpu_unread). Pass it only when no engine serves on these GPUs."
+            "description": "Only after gpu_unread. Ask if these GPUs are idle with no engine or server running. Only a clear yes permits true. If unsure, stop."
+          },
+          "session-warm": {
+            "type": "boolean",
+            "description": "Ask first. Exact dir and model. Warm once. Follow data.poll. Disconnect stops it.",
+            "const": true
           }
         },
         "required": [
           "dir"
-        ]
+        ],
+        "dependentSchemas": {
+          "session-warm": {
+            "required": [
+              "model"
+            ]
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": false,
@@ -1285,17 +2110,40 @@
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).",
+            "description": "Keep data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
             "minLength": 1
           },
           "model": {
             "type": "string",
-            "description": "The folder with the model's weights (else RIGHTNOW_MODEL_DIR, then MODEL). Read on this machine only, never sent."
+            "description": "Local weights folder. Defaults to RIGHTNOW_MODEL_DIR, then MODEL. Never sent."
           }
         },
         "required": [
           "dir"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -1314,12 +2162,12 @@
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).",
+            "description": "Keep data.kit_dir from rightnow_kit_pull. A kit home follows the current selection. For an update, use data.new_kit.dir from rightnow_update.",
             "minLength": 1
           },
           "model": {
             "type": "string",
-            "description": "The folder with the model's weights (else RIGHTNOW_MODEL_DIR, then MODEL). Read on this machine only, never sent."
+            "description": "Local weights folder. Defaults to RIGHTNOW_MODEL_DIR, then MODEL. Never sent."
           },
           "post": {
             "type": "boolean",
@@ -1337,6 +2185,14 @@
             "type": "boolean",
             "description": "For one separately approved retry only. Requires last, post, model and report-sha256. Never use it on a first send or to read status."
           },
+          "workspace": {
+            "type": "string",
+            "description": "For a separately approved saved report only. Keep the original workspace slug and workspace-id together. Both must match before sharing."
+          },
+          "workspace-id": {
+            "type": "string",
+            "description": "With workspace, check the original API workspace ID from whoami before sending the reviewed report. The browser ID can differ. Omit both for local reads."
+          },
           "no-send": {
             "type": "boolean",
             "description": "Send nothing: the numbers are measured and kept on this machine only. Refused with post true, report-sha256 and retry-report true. The pod a kit manifest prints runs its verify this way."
@@ -1347,7 +2203,7 @@
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Start even when this machine's GPU use could not be read (nvidia-smi, amd-smi or rocm-smi gave nothing, or a GPU that CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES names matched none read here), so it cannot be told whether an engine serves on them. Without it that is refused (gpu_unread). Pass it only when no engine serves on these GPUs."
+            "description": "Only after gpu_unread. Ask if these GPUs are idle with no engine or server running. Only a clear yes permits true. If unsure, stop."
           }
         },
         "required": [
@@ -1358,7 +2214,44 @@
             "last",
             "post",
             "model"
+          ],
+          "workspace": [
+            "workspace-id",
+            "last",
+            "post",
+            "model",
+            "report-sha256"
+          ],
+          "workspace-id": [
+            "workspace",
+            "last",
+            "post",
+            "model",
+            "report-sha256"
           ]
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
         }
       },
       "annotations": {
@@ -1378,17 +2271,40 @@
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit folder rightnow_kit_pull printed (kit-<id>), or the kit home that holds it (the kit in use, as rightnow_update keeps it).",
+            "description": "Keep data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
             "minLength": 1
           },
           "model": {
             "type": "string",
-            "description": "The folder with the model's weights (else RIGHTNOW_MODEL_DIR, then MODEL). Read on this machine only, never sent."
+            "description": "Local weights folder. Defaults to RIGHTNOW_MODEL_DIR, then MODEL. Never sent."
           }
         },
         "required": [
           "dir"
         ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -1422,6 +2338,10 @@
             "type": "string",
             "description": "Read only the original verification. Copy the returned reference and both absolute folders unchanged."
           },
+          "background-warm": {
+            "type": "boolean",
+            "description": "Ask first. Let a public kit warm up and verify in one background process, even after disconnect. Use only on the initial check."
+          },
           "gpu": {
             "type": "string",
             "description": "The GPU type whose kit to deploy, one kit per GPU type (default: the run's best fit)."
@@ -1447,7 +2367,7 @@
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Start even when this machine's GPU use could not be read (nvidia-smi, amd-smi or rocm-smi gave nothing, or a GPU that CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES names matched none read here), so it cannot be told whether an engine serves on them. Without it that is refused (gpu_unread). Pass it only when no engine serves on these GPUs."
+            "description": "Only after gpu_unread. Ask if these GPUs are idle with no engine or server running. Only a clear yes permits true. If unsure, stop."
           }
         },
         "required": [
@@ -1466,6 +2386,29 @@
           ]
         }
       },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
+        }
+      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -1476,51 +2419,51 @@
     {
       "name": "rightnow_update",
       "title": "rightnow update",
-      "description": "Take the newest kit of the run you serve: download it beside the kit in use, check it, warm it, verify it on this machine, then switch the local selection. Check first with check:true. A check starts no verification and never changes the selected kit. Show both kit IDs. Use data.take.arguments unchanged only after approval to download and verify. If data.prior_check exists, read the original check using next. Only with new approval for a failed or interrupted check, use data.retry_check.arguments unchanged. Otherwise stop. Verify on idle GPUs. Never treat no-verify as a pass. A refused download can send an error code. Set no-send to true to keep it here and repeat that argument on retries. The first call runs the new kit's warm step, when it has one, inside the call (a private kit's runs only after its verify passed, in the call that switches). While verifying, read status with rightnow_kit_verify {dir:data.new_kit.dir, model, last:true} on the approved model folder. While running, post_unrecorded means the reporting choice is unknown. Otherwise data.post records the choice. Only after the check passes and the person approves the switch, use the original data.finish.arguments unchanged.",
+      "description": "Use check:true. Show both kit IDs. Use no-send:true on every attempt unless sharing is separately approved. Even failures can send an error code. For data.prior_check, follow next to read the original check. Only after failure or interruption and fresh GPU approval, use data.retry_check.arguments unchanged. Otherwise stop. For a new download beside the current kit, use data.take.arguments unchanged only with download and GPU approval. Verify on idle GPUs. Never count no-verify as a pass. Warm-up runs inside the call unless approved with background-warm:true. Private kits warm only after passing. While verifying, poll rightnow_kit_verify {dir:data.new_kit.dir, model, last:true} with the approved model folder. data.post records the reporting choice unless post_unrecorded means it is unknown. Only after a pass and explicit switch approval, use the original data.finish.arguments unchanged.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "The kit folder you serve (kit-<id>), or the folder that holds it (its kit home).",
+            "description": "Current kit folder (kit-<id>) or its home. Use the exact folder for a change.",
             "minLength": 1
           },
           "model": {
             "type": "string",
-            "description": "The folder with the model's weights (else RIGHTNOW_MODEL_DIR, then MODEL), for the new kit's warm and verify. Read on this machine only, never sent."
+            "description": "Local weights folder. Defaults to RIGHTNOW_MODEL_DIR, then MODEL. Never sent."
           },
           "check": {
             "type": "boolean",
-            "description": "Look for a newer kit without downloading or changing anything. For an older kit folder, data.current is the kit inspected and data.home_selection holds the selected pair. When data.update_blocked is present, do not update. Check the selected kit if prompted. On Linux, check local hardware before suggesting Serve. On other systems data.serve is empty and data.runs_here is false."
+            "description": "Look for updates without download, verification or changes. Compare data.current with data.home_selection.current if present. Stop on data.update_blocked. Check the selected kit if prompted. Check hardware before Serve on Linux. Elsewhere data.runs_here is false and data.serve is empty."
           },
           "back": {
             "type": "boolean",
-            "description": "Restore the previous selection locally. Use expect-previous with the exact current kit folder to avoid repeating a swap. Use model with that kit's verified model folder. This does not change a running process or its port. If the GPU cannot be identified, an optimized kit requires the exact previously checked selection. Check the GPU before serving. A private kit is restored only when its own verify passed on that model folder."
+            "description": "Restore the previous local selection with expect-previous and its verified model. Running services and ports stay unchanged. Check the GPU before Serve. With an unknown GPU, restore only the exact checked optimized selection. Private kits require their own pass on that folder."
           },
           "expect-previous": {
             "type": "string",
-            "description": "With back true, restore only this previous kit ID. Give the exact current kit folder as dir. If either selection changed, nothing is switched."
+            "description": "With back:true, give the previous ID and exact current dir. Neither selection may change."
           },
           "expect-kit": {
             "type": "string",
-            "description": "Take only this kit ID from the exact current kit folder. After check true, show the person the offer. Use data.take unchanged only with approval. Never repeat an update to check progress."
+            "description": "Approved new kit ID from check:true. Keep the exact current dir. Never repeat to poll."
           },
           "from-selection": {
             "type": "string",
-            "description": "Local reference from data.take. Keep it with expect-kit and the original folders and choices. A changed selection needs a fresh check."
+            "description": "Keep this data.take reference, expect-kit, folders and choices. Recheck after a selection change."
           },
           "from-offer": {
             "type": "string",
-            "description": "Keep this local reference with from-selection. It checks the listed offer and any signed kit already in the folder. New files are checked before use."
+            "description": "Pair with from-selection to check the offer and any installed kit. New files are checked before use."
           },
           "retry-check": {
             "type": "boolean",
-            "description": "After a failed or interrupted update, review the original result. Only with fresh approval for GPU use, run data.retry_check unchanged. It starts a new local check of the same installed kit. It never sends a report or switches kits."
+            "description": "Fresh local check of the same installed kit. Review the failed or interrupted result first. No report or switch."
           },
           "finish-update": {
             "type": "string",
-            "description": "After verification passes and you approve the switch, use data.finish unchanged. It checks access and selects only the original kit and model. It cannot start another check or send a report. For progress use rightnow_kit_verify {last:true}."
+            "description": "Recheck access and select only the reviewed kit and model. No new verification or report."
           },
           "no-verify": {
             "type": "boolean",
@@ -1528,7 +2471,7 @@
           },
           "no-send": {
             "type": "boolean",
-            "description": "Keep error reports and verification numbers here. The requested check or download still runs. Use it without post true. An earlier verification can still finish sending."
+            "description": "Keep numbers and errors local. Omit post. Checks and downloads still run. Prior sends can finish."
           },
           "post": {
             "type": "boolean",
@@ -1536,15 +2479,19 @@
           },
           "detach": {
             "type": "boolean",
-            "description": "Linux only. Warm the new kit if it has a warm step, then start its verify in the background and answer data.state verifying. A private kit warms only after that verify passed, before the switch. To read progress and the reporting choice, use rightnow_kit_verify {last:true} on the new folder. Continuing the update can switch kits. Over MCP the verify always starts this way."
+            "description": "Linux verification always runs in the background over MCP. Read progress on the new folder. Continuing the update can switch kits."
+          },
+          "background-warm": {
+            "type": "boolean",
+            "description": "With check:true, review a public kit warm-up that can continue with verification after disconnect. Private kits warm only after a pass, before switching."
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Start even when this machine's GPU use could not be read (nvidia-smi, amd-smi or rocm-smi gave nothing, or a GPU that CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES names matched none read here), so it cannot be told whether an engine serves on them. Without it that is refused (gpu_unread). Pass it only when no engine serves on these GPUs."
+            "description": "Only after gpu_unread. Ask if these GPUs are idle with no engine or server running. Only a clear yes permits true. If unsure, stop."
           },
           "shared": {
             "type": "boolean",
-            "description": "Let other users of this machine read the kit, for an engine that runs as another user. Without it the kit is this user's alone: folders 0700 and files 0600, and on Windows folders only this user can open. Ask the person first."
+            "description": "Ask first. Allow other users on this machine to read the kit. Otherwise only the current user can read it."
           }
         },
         "required": [
@@ -1569,6 +2516,29 @@
           "finish-update": [
             "model"
           ]
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "ok",
+          "command",
+          "exit"
+        ],
+        "properties": {
+          "schema": {
+            "const": "rightnow-cli-result.v1"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "command": {
+            "type": "string"
+          },
+          "exit": {
+            "type": "integer"
+          }
         }
       },
       "annotations": {
