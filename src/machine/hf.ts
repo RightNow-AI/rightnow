@@ -181,9 +181,11 @@ export function hfLocal(id: string, env: Env): HfLocal {
 /** Bytes free on the disk that holds `path` (or its nearest folder that exists), for this user; null when not read. */
 export type StatFs = (path: string) => { bavail: number | bigint; bsize: number | bigint };
 
-export function freeBytes(path: string, statfs: StatFs): number | null {
+export function freeBytes(path: string, statfs: StatFs, exact = false): number | null {
   let p = resolve(path);
-  for (let i = 0; i < 64 && !existsSync(p); i++) {
+  // A named kit destination is an existing directory. A missing mount must
+  // never fall back to the parent drive's free space.
+  for (let i = 0; !exact && i < 64 && !existsSync(p); i++) {
     const up = resolve(p, "..");
     if (up === p) break;
     p = up;
@@ -191,7 +193,7 @@ export function freeBytes(path: string, statfs: StatFs): number | null {
   try {
     const s = statfs(p);
     const free = Number(s.bavail) * Number(s.bsize);
-    return Number.isFinite(free) ? free : null;
+    return Number(s.bsize) > 0 && Number.isSafeInteger(free) && free >= 0 ? free : null;
   } catch {
     return null;
   }

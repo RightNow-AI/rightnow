@@ -1,17 +1,19 @@
 import { withBackground } from "./deploy-background.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { current } from "../src/auth/session.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import type { Result } from "../src/core/output.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM } from "../src/kit/deploy-start.ts";
+import { readHome } from "../src/kit/home.ts";
 import { maskSecrets, openKit, requireLinux } from "../src/kit/local.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { verifyCommand } from "../src/kit/run.ts";
-import { kitPullCommand, pullCommand } from "../src/remote.ts";
+import { callTool } from "../src/mcp.ts";
+import { kitPullCommand, pullCommand, type PulledHere } from "../src/remote.ts";
 import { makeKit, stdFiles, testKeys } from "./fake-api.ts";
 
 /**
@@ -23,6 +25,7 @@ const MAIN = join(import.meta.dir, "../src/main.ts");
 const KEY = `rnkit_${"k".repeat(43)}`;
 const RUN = "6f1c2b9a-8e4d-4f30-82ab-45cd6f1c2b9a";
 const kit = makeKit(RUN, stdFiles(RUN));
+let offered = kit;
 let archiveGets = 0;
 let dir = "";
 let server: ReturnType<typeof Bun.serve>;
@@ -36,13 +39,13 @@ beforeAll(() => {
     port: 0, hostname: "127.0.0.1",
     fetch(req) {
       const path = new URL(req.url).pathname;
-      if (path === "/archive") { archiveGets++; return new Response(kit.archive); }
+      if (path === "/archive") { archiveGets++; return new Response(offered.archive); }
       reached.push(`${req.method} ${path}`);
       if (req.headers.get("authorization") !== `Bearer ${KEY}`) return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
       if (refuse) return Response.json({ error: { code: refuse.code, data: refuse.data } }, { status: refuse.status, headers: refuse.after ? { "Retry-After": String(refuse.after) } : {} });
       if (path === "/me") return Response.json(me);
       if (path === `/optimizations/${RUN}/kit`) {
-        return Response.json({ manifest: kit.manifest, signature: kit.signature, key_id: kit.key_id, url: `http://127.0.0.1:${server.port}/archive`, expires_utc: new Date(Date.now() + 600_000).toISOString() });
+        return Response.json({ manifest: offered.manifest, signature: offered.signature, key_id: offered.key_id, url: `http://127.0.0.1:${server.port}/archive`, expires_utc: new Date(Date.now() + 600_000).toISOString() });
       }
       return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
     },
@@ -369,6 +372,57 @@ describe("kit-key pull and deploy", () => {
       }
     } finally {
       me = previous;
+    }
+  });
+
+  test("a server can pull a replacement without switching the original selection or reading the run", async () => {
+    const cmd = kitPullCommand({ keys: testKeys.keys, session: () => current(env()) });
+    const home = join(dir, "replacement");
+    const scope = { workspace: "sample", "workspace-id": "ws_sample", "no-send": true };
+    const args = { id: RUN, dir: home, gpu, ...scope };
+    const terminal = () => cmd.run(parse(["kit", "pull", RUN, "--dir", home, "--gpu", gpu, "--workspace",
+      scope.workspace, "--workspace-id", scope["workspace-id"], "--no-send"], new Set(cmd.booleans)), { ...io, json: false });
+    const prior = me;
+    try {
+      me = { workspace: { id: "ws_sample", slug: "sample" }, scope: "kit", kit_key: { run: RUN } };
+      reached.length = archiveGets = 0;
+      const first = (await terminal()).data as PulledHere;
+      const selection = readHome(home);
+      expect(selection?.current).toBe(basename(first.kit_dir));
+      const copies = stdFiles(RUN);
+      copies.push({ path: "revision.txt", data: Buffer.from("second") });
+      offered = makeKit(RUN, copies, { kitId: "replacement2", signed: { created_utc: "2026-12-04T22:00:00Z" } });
+      const reply = await callTool(cmd, args);
+      const repeated = await terminal();
+      const second = repeated.data as PulledHere;
+      expect(second.kit_dir).not.toBe(first.kit_dir);
+      expect(second).toMatchObject({ already: true, kit_id: "replacement2", home_current: basename(first.kit_dir) });
+      expect(reply).toMatchObject({ isError: false, structuredContent: {
+        data: { kit_id: "replacement2", already: false, run_id: RUN, kit_dir: second.kit_dir,
+          home: first.home, home_current: basename(first.kit_dir) },
+        next: [{ tool: "rightnow_kit_check", arguments: { dir: second.kit_dir } }],
+      } });
+      expect(repeated.text).toContain(second.kit_dir);
+      expect(repeated.text).toContain("still selects " + basename(first.kit_dir));
+      expect(repeated.text).toContain("Verify this copy separately");
+      expect(repeated.text).not.toMatch(/rightnow update|--post|rightnow login/);
+      expect(readHome(home)).toEqual(selection);
+      expect((await openKit(first.kit_dir, testKeys.keys)).manifest.kit_id).toBe(first.kit_id);
+      expect((await openKit(second.kit_dir, testKeys.keys)).manifest.kit_id).toBe(second.kit_id);
+      expect(archiveGets).toBe(2);
+      const paths = ["GET /me", "GET /optimizations/" + RUN + "/kit"];
+      expect(reached).toEqual([...paths, ...paths, ...paths]);
+      // The saved copies never replace a fresh workspace check.
+      me = { workspace: { id: "ws_other", slug: "sample" }, scope: "kit", kit_key: { run: RUN } };
+      reached.length = 0;
+      const changed = await callTool(cmd, args);
+      expect(changed).toMatchObject({ isError: true, structuredContent: { error: { code: "other_workspace" } } });
+      expect(reached).toEqual(["GET /me"]);
+      expect(archiveGets).toBe(2);
+      expect(readHome(home)).toEqual(selection);
+    } finally {
+      me = prior;
+      offered = kit;
     }
   });
 

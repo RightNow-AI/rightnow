@@ -153,20 +153,31 @@ describe("runLiveLines", () => {
 
   test("each now word reads as the run page says it, and a word with no phrase reads as its stage's", () => {
     const said: Record<string, string> = {
-      waiting_for_gpu: "Waiting for a GPU", starting: "Starting", fetching_model: "Fetching the model", preparing: "Preparing", measuring_stock: "Measuring stock",
+      waiting_for_gpu: "Getting a GPU ready", starting: "Starting", fetching_model: "Fetching the model", preparing: "Preparing", measuring_stock: "Measuring stock",
       profiling: "Profiling", measuring_try: "Measuring a try", checking_answers: "Checking the answers", repeating_result: "Repeating the result",
-      packing_result: "Writing up the result", writing_kernel: "Optimizing", compiling: "Optimizing",
+      packing_result: "Writing up the result", writing_kernel: "Preparing an optimization", compiling: "Compiling the optimization",
     };
     for (const now of LIVE_NOW) {
       expect(liveNow(live({ now })), now).toBe(said[now]!);
       expect(runLiveLines(live({ now }))[0], now).toBe(`  now            ${said[now]}`);
     }
     // No word of its own: the stage's phrase.
-    for (const [stage, phrase] of [["queued", "Waiting for a GPU"], ["measuring_stock", "Measuring stock"], ["serving_setup", "Optimizing"], ["confirming", "Repeating the result"], ["packaging", "Finishing"]] as const) {
+    for (const [stage, phrase] of [["queued", "Getting a GPU ready"], ["measuring_stock", "Measuring stock"], ["serving_setup", "Optimizing"], ["confirming", "Repeating the result"], ["packaging", "Finishing"]] as const) {
       expect(liveNow(live({ now: null, stage })), stage).toBe(phrase);
     }
     expect(liveNow(live({ stop: { can: false, requested_at: "2026-12-15T12:40:00Z" } }))).toBe("Stopping");
     expect(liveNow(live({ phase: "ended", result: "gain_confirmed" }))).toBeNull();
+  });
+
+  test("the queue, a running setup, a specific activity and a stop stay distinct", () => {
+    for (const now of ["waiting_for_gpu", null]) {
+      const queued = { now, stage: "queued" };
+      expect(liveNow(live({ ...queued, phase: "waiting" }))).toBe("Waiting for a GPU");
+      expect(liveNow(live({ ...queued, phase: "running" }))).toBe("Getting a GPU ready");
+      expect(liveNow(live({ ...queued, stop: { requested_at: "2026-12-15T12:40:00Z" } }))).toBe("Stopping");
+    }
+    expect(liveNow(live({ stage: "queued", now: "starting" }))).toBe("Starting");
+    expect(liveNow(live({ stage: "kernel_work", now: null }))).toBe("Optimizing");
   });
 
   test("the target reads met, or how far the best is from it, or missed", () => {
@@ -260,7 +271,7 @@ describe("runLiveLines", () => {
     const ended = { phase: "ended", stage: "done", now: null, ends_by: null, result: "no_gain", money: SETTLED, best: { stock_ms_per_token: 12.5, best_ms_per_token: null, gain_pct: null, at_load: 8, outputs: null, confirmed: false } };
     for (const [why, sentence, word] of [[null, "The reason was not reported.", "not confirmed"], ["kernel_work_cut", "Our side cut this run short.", "not confirmed"], ["nothing_judged", "No optimization was tested in this run.", "not confirmed"], ["answers_changed", "The optimized version did not keep its outputs identical to stock.", "not kept"], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.", "not kept"]] as const) {
       const lines = flat(runLiveLines(live({ ...ended, no_gain_why: why })));
-      expect(lines[0], String(why)).toBe("result | No gain found");
+      expect(lines[0], String(why)).toBe("result | No gain confirmed");
       expect(lines, String(why)).toContain(sentence);
       expect(lines, String(why)).toContain("3 tries, 0 kept");
       expect(lines, String(why)).toContain(`try 1 | ${word}`);
@@ -273,7 +284,10 @@ describe("runLiveLines", () => {
     expect(end("cancelled")).toContain("Cancelled before it started.");
     expect(end("stopped")).toContain("This run was stopped.");
     expect(end("could_not_run")).toContain("We could not run this model.");
-    expect(end("stopped")).toContain("yours so far | 20.00% faster than stock at 8 requests in flight, not confirmed");
+    expect(end("stopped")).toContain("yours so far | 10.00 ms a token at 8 requests in flight, not confirmed");
+    expect(end("stopped")).toContain("try 1 | kept, not confirmed");
+    expect(end("stopped")).toContain("try 2 | not faster");
+    expect(end("stopped").join("\n")).not.toContain("%");
     expect(liveEnd(live({ phase: "ended", result: "cancelled" }))).toBe("cancelled");
     expect(liveEnd(live({ phase: "ended", result: "stopped" }))).toBe("stopped");
     expect(liveEnd(live({ phase: "ended", result: "no_gain" }))).toBeNull();
@@ -372,7 +386,11 @@ describe("runLiveLines", () => {
       for (const result of [null, "gain_confirmed", "no_gain", "ended_ours", "stopped", "cancelled", "could_not_run"]) {
         const text = runLiveLines(live({ now, result, phase: result === null ? "running" : "ended" })).join("\n");
         expect(text).not.toMatch(/[a-z]+_[a-z]+/);
-        expect(text).not.toMatch(/kernel|compil/i);
+        // Only the dashboard's complete activity phrase is public. Keep the
+        // guard on every other word, including raw step names and ended runs.
+        const rest = now === "compiling" && result === null
+          ? text.replace(/^  now +Compiling the optimization$/m, "") : text;
+        expect(rest).not.toMatch(/kernel|compil/i);
       }
     }
   });

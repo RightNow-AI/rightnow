@@ -463,7 +463,7 @@ describe("rightnow optimize", () => {
     expect(text.out.includes("(not on this computer)")).toBe(process.platform === "darwin" || process.platform === "win32");
     expect(text.out.match(/\$[0-9,.]+/g)).toEqual(["$11.00"]);
     expect(text.out).toContain(`  ${ESTIMATE_TEXT}`);
-    expect(ESTIMATE_TEXT).toBe("An estimate. The run's page shows the figure the owner pays.");
+    expect(ESTIMATE_TEXT).toContain("owner reviews the final amount before Start");
     // No budget row, and no word of a day.
     expect(text.out).not.toMatch(/budget|minutes|today/);
     // A model no run can take: no quote, no next step, the why as one of its closed words.
@@ -526,15 +526,17 @@ describe("rightnow optimize", () => {
     }
     // A reason RightNow names is its answer: said once on a line of its own, with nothing asked, and no order follows it,
     // for the agent or the person. A reason about the GPUs names the check with another type, one about the size the check
-    // with a smaller model; any other reason names no step at all: the same ask would get the same answer.
+    // with a smaller model, one about the model or its files the check with another model or revision (true of every
+    // cause the word stands for); a reason no other ask changes (internal, trillion, quote_unavailable) names none.
     const steps: [string, string | null][] = [
       ["gpus_unproven", "Next: check another GPU type rightnow catalog lists: rightnow check org/model --gpu KIND --count N --workspace studio --workspace-id ws_test01"],
       ["over_size", "Next: check a smaller size of the model: rightnow check ORG/NAME --gpu KIND --count N --workspace studio --workspace-id ws_test01"],
-      ["architecture", null],
-      ["gated", null],
+      ["architecture", "Next: check another revision or model: rightnow check ORG/NAME --gpu KIND --count N --workspace studio --workspace-id ws_test01"],
+      ["gated", "Next: check a model that is not gated: rightnow check ORG/NAME --gpu KIND --count N --workspace studio --workspace-id ws_test01"],
+      ["quantized", "Next: check the repository with the model's original unquantized weights: rightnow check ORG/NAME --gpu KIND --count N --workspace studio --workspace-id ws_test01"],
       ["internal", null],
       ["trillion", null],
-      ["listing_extras", null],
+      ["listing_extras", "Next: check another revision or model: rightnow check ORG/NAME --gpu KIND --count N --workspace studio --workspace-id ws_test01"],
       ["quote_unavailable", null],
     ];
     for (const [word, line] of steps) {
@@ -1101,7 +1103,7 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
       expect(text.out).not.toContain("IGNORE");
       // The three reasons the Hub can give, and the outputs and extras not offered: the JSON keeps the word, a person
       // reads its cause.
-      for (const [word, said] of [["unreadable", "the model did not read on Hugging Face"], ["listing_unread", "the Hub's file list did not read whole"], ["size_unknown", "the Hub states no parameter count"],
+      for (const [word, said] of [["unreadable", "the model did not read on Hugging Face"], ["listing_unread", "the Hub's file list could not be read or did not match"], ["size_unknown", "the Hub states no parameter count"],
         ["outputs_not_offered", "this run does not offer those outputs for this model"], ["extras_not_offered", "this run does not offer those extras for this model"]] as const) {
         api.checkAnswer = { status: 200, body: { reach: "quote_at_once", step: "pay_run", candidates: [{ gpu_kind: "b200", gpu_count: 1, level: "not_yet", not_yet: word, fit: { verdict: "unknown", why: "size_unknown" } }],
           quote_v2: { schema: "optimization-quote.v2", unpriced: "price_rows_unpublished", lines: null } } };
@@ -1230,13 +1232,18 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
       expect(r.code).toBe(3);
       expect(r.doc.error?.code).toBe("order_invalid");
       expect(r.doc.error?.message).toBe("RightNow could not accept the request. The response did not identify which setting to change.");
-      expect(r.doc.error?.hint).toBe("Review the model ID, GPU types, counts and runtime with the person. Keep the same target. Ask before checking a change.");
+      expect(r.doc.error?.hint).toContain("spelling and capitalization");
+      expect(r.doc.error?.hint).toContain("org/name");
+      expect(r.doc.error?.hint).toContain("Keep the same target");
+      expect(r.doc.error?.hint).toContain("Never submit automatically");
+      expect(r.doc.error?.retry_safe).toBe(false);
       expect(r.doc.error?.hint).not.toContain("no target");
       // The same body gets the same answer: no next.
       expect(r.doc.next).toBeUndefined();
       api.checkAnswer = { status: 400, body: { error: { code: "invalid_request", message: "x" } } };
       const checkedInvalid = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["check", "org/model-7B", "--gpu", "b200,h200", "--count", "1", "--target-ms", "12", "--at-load", "8", "--json"]);
       expect(checkedInvalid.doc.error?.code).toBe("order_invalid");
+      expect(checkedInvalid.doc.error?.hint).toBe(r.doc.error?.hint);
       expect(checkedInvalid.doc.error?.hint).toContain("Keep the same target");
       expect(checkedInvalid.doc.error?.hint).not.toMatch(/run it again|retry/i);
       expect(checkedInvalid.doc.next).toBeUndefined();
@@ -1357,7 +1364,11 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
     expect(notYetWords("over_size")).toBe("the model is too large for this run on these GPUs");
     expect(notYetWords("over_size")).not.toMatch(/fit/);
     expect(notYetWords("gpus_unproven")).toBe("this run does not take this GPU type");
-    for (const word of ["not_text", "speech"]) expect(notYetWords(word), word).toMatch(/^this run needs a text model/);
+    // No kind is named: the fact is the repository's config, true of every cause RightNow names not_text or speech for.
+    for (const word of ["not_text", "speech"]) {
+      expect(notYetWords(word), word).toBe("its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time");
+      expect(notYetWords(word), word).not.toMatch(/text model|speech model/);
+    }
     expect(notYetWords("listing_extras")).toBe("this run cannot use some files the model ships");
     // A word this CLI does not list reads as itself, with spaces.
     expect(notYetWords("a_new_reason")).toBe("a new reason");
@@ -1524,11 +1535,13 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
       const bigText = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["check", "org/model-7B", "--gpu", "b200", "--count", "2"]);
       expect(bigText.out.trimEnd().split("\n").at(-1)).toBe("Next: check a smaller size of the model: rightnow check ORG/NAME --gpu KIND --count N --workspace studio --workspace-id ws_test01");
       expect(bigText.out).not.toContain("rightnow optimize");
-      // A reason about the model itself (its architecture): the reason, and no step at all.
+      // Several configuration problems share this code. A different revision could resolve one.
       api.checkAnswer = { status: 200, body: { model: "org/model-7B", reach: "not_yet", not_yet: "architecture", step: { code: "cannot_run" }, best_level: "not_yet" } };
       const arch = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["check", "org/model-7B", "--gpu", "b200", "--count", "2"]);
-      expect(arch.out.trimEnd().split("\n").at(-1)).toBe("RightNow does not start this run: this run does not take this model's architecture. Nothing was asked.");
-      expect(arch.out).not.toMatch(/^Next:/m);
+      const archLines = arch.out.trimEnd().split("\n");
+      expect(archLines.at(-2)).toBe("RightNow does not start this run: this run could not use this model's configuration. Nothing was asked.");
+      expect(archLines.at(-1)).toBe("Next: check another revision or model: rightnow check ORG/NAME --gpu KIND --count N --workspace studio --workspace-id ws_test01");
+      expect(arch.out.match(/^Next:/gm)?.length).toBe(1);
       // A reason the GPU count decides, on one GPU type: the person reads the same check at another count and no order,
       // so the agent is handed no order of that same count either.
       for (const why of ["weights_do_not_fit", "gpus_do_not_split", "gpu_count_off_road"]) {
@@ -1701,7 +1714,8 @@ describe("the Start page while RightNow's Start is open (2.6.17)", () => {
       const t = await order(ask);
       expect(t.out + t.err).toContain("Start once. Skip if pressed.");
       expect(t.out + t.err).toContain(link);
-      expect(t.out + t.err).toContain("Status only. Run once.");
+      expect(t.out + t.err).toContain("Run once to check status.");
+      expect(t.out + t.err).toContain("Only a pending check can offer another read.");
       expect(t.out.trimEnd().split("\n").at(-1)).toBe("Next: " + next.argv.slice(0, -1).join(" "));
       expect(t.out + t.err).not.toContain("Then run: rightnow optimize");
     } finally {

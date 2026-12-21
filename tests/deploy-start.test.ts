@@ -8,7 +8,7 @@ import { CliError } from "../src/core/errors.ts";
 import { RESULT_SCHEMA, emit, emitError, errorBody, type Io, type Result } from "../src/core/output.ts";
 import { pathWord } from "./path-word.ts";
 import { DEPLOY_COMMAND, deploy, type DeploySteps } from "../src/kit/deploy.ts";
-import { containerFacts, DEPLOY_RECORD, deployRecord, openServeLog, REAL_SYSTEM, selectionOf, SERVE_LOG, type StartSystem } from "../src/kit/deploy-start.ts";
+import { containerFacts, DEPLOY_RECORD, deployRecord, observeDeploy, openServeLog, REAL_SYSTEM, selectionOf, SERVE_LOG, type StartSystem } from "../src/kit/deploy-start.ts";
 import { writeHome } from "../src/kit/home.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { toolList } from "../src/mcp.ts";
@@ -310,6 +310,29 @@ describe("deploy --start --yes", () => {
     expect(r.next).toBeUndefined();
     const stopped = await deploy({ id: RUN, dir: home, io: shell, stop: true }, st, s.sys);
     expect((stopped.data as { state: string }).state).toBe("stopped");
+    expect(s.calls.stopped).toEqual([4242]);
+  });
+
+  test("a saved selection can move while the same deployed process remains, and disappears only on Stop", async () => {
+    const { home, kit: k } = kitHome("moved-selection");
+    const s = system();
+    const st = steps();
+    const started = await deploy({ id: RUN, dir: home, io: shell, start: true, yes: true }, st, s.sys);
+    expect(started.data).toMatchObject({ state: "started" });
+    const key = selectionOf(k, "/models/m");
+    const pairs = new Map<string, "current" | "previous">([[key, "current"]]);
+    const inspect = () => observeDeploy(RUN, [home, k], pairs, s.sys);
+    expect(inspect()).toEqual({ state: "matched", folders: "current" });
+    pairs.set(key, "previous");
+    expect(inspect()).toEqual({ state: "matched", folders: "previous" });
+    pairs.clear();
+    expect(inspect()).toEqual({ state: "matched", folders: null });
+    expect(s.calls.spawn).toHaveLength(1);
+    expect(s.calls.stopped).toEqual([]);
+    expect(s.calls.removed).toEqual([]);
+    const stopped = await deploy({ id: RUN, dir: home, io: shell, stop: true }, st, s.sys);
+    expect(stopped.data).toMatchObject({ state: "stopped" });
+    expect(inspect()).toEqual({ state: "not_recorded", folders: null });
     expect(s.calls.stopped).toEqual([4242]);
   });
 

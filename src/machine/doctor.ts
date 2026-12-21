@@ -26,14 +26,14 @@ export interface Check {
 }
 
 /**
- * A check's grade. A false state fails, except systemd (serve never needs it) and the checks on rightnow itself
- * (cli-checks.ts), which warn: neither stops a kit. An unknown state warns, and so do a reachable GPU whose use was not
+ * A check's grade. A false state fails, except systemd (serve never needs it), the home disk guide and the checks
+ * on rightnow itself. An unknown state warns, and so do a reachable GPU whose use was not
  * read or that is in use (warm and verify need a GPU that is not), and running as root.
  */
 export function gradeOf(c: Omit<Check, "result">, gpusRead: boolean, busy: number): Grade {
   if (c.id === "systemd") return "pass";
   if (c.state === "unknown") return "warn";
-  if (c.state === "false") return CLI_CHECK_IDS.has(c.id) ? "warn" : "fail";
+  if (c.state === "false") return c.id === "disk" || CLI_CHECK_IDS.has(c.id) ? "warn" : "fail";
   if (c.id === "gpu" && (!gpusRead || busy > 0)) return "warn";
   if (c.id === "user" && c.value === "root") return "warn";
   return "pass";
@@ -457,14 +457,14 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
   checks.push({ id: "os", state: linux ? "true" : "false", value: platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
   const busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
   const use = !gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use.";
-  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read. Check nvidia-smi, amd-smi or rocm-smi." }
+  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read. Check nvidia-smi, amd-smi or rocm-smi. This kit check does not block a benchmark on a running endpoint." }
     : gpu.mixed ? { id: "gpu", state: "true", value: `${gpu.count} GPUs`, why: `GPU types or memory differ. Check the GPUs selected for the kit.${use}` }
     : { id: "gpu", state: "true", value: `${gpu.count} x ${gpu.name}`, why: `${gpu.memory_gb ? `${gpu.memory_gb} GB each` : "Memory unread"}, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}` });
   const engine = found?.engine ?? null;
   checks.push(
     found
       ? { id: "engine", state: "true", value: `${found.engine.name} ${found.engine.version}`, why: found.from === "command" ? `Read from \`${found.engine.name} --version\` on PATH, the command a kit's serve.sh runs.` : "Read from the python3 on PATH. Its own command is not on PATH." }
-      : { id: "engine", state: "unknown", value: null, why: "Neither vllm nor sglang runs from PATH or imports with the python3 on PATH. A kit names the engine it needs." },
+      : { id: "engine", state: "unknown", value: null, why: "Neither vllm nor sglang runs from PATH or imports with the python3 on PATH. A kit names the engine it needs. With permission, use detect to inspect a running endpoint." },
   );
   if (python) checks.push(pythonCheck(python));
   const sdv = /systemd\s+([0-9]+)/.exec(sd.out)?.[1];

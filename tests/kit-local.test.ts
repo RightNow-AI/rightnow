@@ -22,7 +22,7 @@ import { ensureVerifyWork, verifyWork, verifyWorkPrivate, type KitOp } from "../
 import { modelListPaths } from "../src/kit/weights.ts";
 /** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
 const VERIFY_OUT = "uk-verify-out.v1";
-import { checkKit, countsVerified, fits, lineHome, modelMatches, serverKit, stepCommand, verifiedModelRef, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
+import { checkKit, countsVerified, deployWarmRef, fits, lineHome, modelMatches, serverKit, stepCommand, verifiedModelRef, verifyCommand, verifyKit, verifyText, warmKit, type Verified } from "../src/kit/run.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { buildVerify, readVerifyOut } from "../src/verify/report.ts";
 import { spawnSync } from "node:child_process";
@@ -79,17 +79,18 @@ afterAll(() => {
 const sh = (body: string) => Buffer.from(`#!/bin/sh\n${body}\n`);
 const py = (body: string) => Buffer.from(`${body}\n`);
 
-interface Programs { serve?: string; rollback?: string; verify?: string; uk?: Buffer; plan?: KitFile; drop?: string; executable?: boolean; out?: (sha: string) => unknown }
+interface Programs { warm?: string; serve?: string; rollback?: string; verify?: string; uk?: Buffer; plan?: KitFile; drop?: string; executable?: boolean; out?: (sha: string) => unknown }
 
 /** A pulled kit folder, as `kit pull` leaves it, signed with the test key. */
 function kitDir(name: string, s: Programs = {}): string {
   const dir = join(root, name, "kit-kit_" + name);
-  const { uk, plan } = s.plan && s.uk ? { uk: s.uk, plan: s.plan } : withPlan(s.uk ?? ukManifest(name));
+  const { uk, plan } = s.plan && s.uk ? { uk: s.uk, plan: s.plan } : withPlan(s.uk ?? ukManifest(name, s.warm === undefined ? {} : { warm: true }));
   const files: KitFile[] = [
     { path: "manifest.json", data: uk },
     plan,
     { path: "serve.sh", data: sh(s.serve ?? "echo serving"), executable: s.executable },
     { path: "serve-stock.sh", data: sh(s.rollback ?? "echo stock") },
+    ...(s.warm === undefined ? [] : [{ path: "nvcache-warm.py", data: py(s.warm) }]),
     { path: "verify/verify.py", data: py(s.verify ?? 'import shutil; shutil.copy("verify/out.json", "uk-verify-out.v1")') },
     { path: "verify/out.json", data: Buffer.from(JSON.stringify(s.out ? s.out(sha(uk)) : measured(sha(uk)))) },
     { path: "ops/op_0001.cubin", data: Buffer.alloc(50_000, 3) },
@@ -1101,6 +1102,71 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
   });
 });
 
+test("background warm-up binds an approved public copy and model without selecting a replacement", async () => {
+  const id = "run_warmref";
+  const dir = kitDir(id, { warm: "print('ready')" });
+  const kit = await openKit(dir, keys);
+  const folder = join(root, "warm-model");
+  mkdirSync(folder);
+  const ref = deployWarmRef(kit, folder, false);
+  expect(ref).toMatch(/^copy\.[0-9a-f]{64}$/);
+  expect(() => deployWarmRef(kit, folder, true)).toThrow();
+  expect(() => deployWarmRef({ ...kit, uk: { ...kit.uk, warm: false } }, folder, false)).toThrow();
+  expect(deployWarmRef({ ...kit, dir: join(root, "another-copy") }, folder, false)).not.toBe(ref);
+  expect(deployWarmRef({ ...kit, manifest_sha256: "1".repeat(64) }, folder, false)).not.toBe(ref);
+  expect(deployWarmRef(kit, model, false)).not.toBe(ref);
+  writeFileSync(join(folder, "config.json"), "{}");
+  expect(deployWarmRef(kit, folder, false)).not.toBe(ref);
+  writeHome(dirname(dir), { run_id: id, current: basename(dir), previous: null });
+  expect(deployWarmRef(kit, folder, true)).toMatch(/^home\.[0-9a-f]{64}$/);
+  const exact = deployWarmRef(kit, folder, false);
+  writeHome(dirname(dir), { run_id: id, current: "kit-kit_other001", previous: basename(dir) });
+  expect(() => deployWarmRef(kit, folder, true)).toThrow();
+  expect(deployWarmRef(kit, folder, false)).toBe(exact);
+});
+
+test("deploy gives one approved worker the checked copy and returns a bounded read-only poll", async () => {
+  const id = "run_preplocal";
+  const dir = kitDir(id, { warm: "print('ready')" });
+  const kit = await openKit(dir, keys);
+  const folder = realpathSync(model);
+  const ref = deployWarmRef(kit, folder, false);
+  const deps = { keys, machine: () => B200, platform: "linux", env: {} };
+  const input = { id, dir, model: folder, io: { ...io, entry: "mcp" as const, waitCapS: 1 }, noSend: true };
+  const sys = { ...REAL_SYSTEM, platform: "linux", gpuPresent: () => true, isRoot: () => false };
+  const unexpected = async (): Promise<never> => { throw Error("Unexpected deployment action"); };
+  let launched = 0;
+  const steps = withBackground({
+    open: path => openKit(path, keys), check: (path, model) => checkKit(path, { model, tell: true }, deps),
+    pull: unexpected, warm: unexpected, line: unexpected,
+    verifyLast: async () => {
+      if (!launched) throw new CliError("verify_not_run", "No saved check.", "not_found");
+      return { command: "kit verify", data: { state: "running", phase: "warming", seconds: 48, limit_s: 10800, post: false } };
+    },
+    verifyStart: async (path, model, _io, _allow, post, warm) => {
+      launched++;
+      expect([path, model, post, warm]).toEqual([kit.dir, folder, false, ref]);
+      return { command: "kit verify", data: { state: "running", limit_s: 10800 } };
+    },
+  });
+  const first = await deploy({ ...input, backgroundWarm: true }, steps, sys);
+  expect(first.data).toMatchObject({ state: "verifying", verification_started_now: true, limit_s: 10800, post: false });
+  expect(first.text).not.toContain("Warmed");
+  const next = first.next![0]!;
+  expect(next.arguments).toMatchObject({ "no-send": true, dir: kit.dir, model: folder });
+  expect(next.arguments["background-warm"]).toBeUndefined();
+  const poll = await deploy({ ...input, resumeKit: String(next.arguments["resume-kit"]) }, steps, sys);
+  expect(poll.data).toMatchObject({ phase: "warming", verification_started_now: false, post: false });
+  expect(poll.next).toEqual(first.next);
+  expect(launched).toBe(1);
+  // An inherited value without the original process cannot cause a program to run.
+  const refused = await verifyKit(dir, { model: folder, last: false, post: false }, io, {
+    ...deps, env: { RIGHTNOW_VERIFY_DETACHED: "1", RIGHTNOW_DEPLOY_WARM: ref },
+  }).catch((e: CliError) => e);
+  expect(refused).toMatchObject({ code: "kit_home_invalid" });
+  expect(existsSync(join(dir, ".rightnow-warm.log"))).toBe(false);
+});
+
 describe.skipIf(!linux)("a verify started in the background (kit verify --detach)", () => {
   const child = (keysFor: Record<string, string>) => ({ keys, machine: () => B200, env: { VERIFY_CHILD_KEYS: JSON.stringify(keysFor) }, self: ["bun", join(import.meta.dir, "verify-child.ts")] });
   const ended = async (kitId: string) => {
@@ -1182,6 +1248,94 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`;
     const record = readDetached(id);
     expect(record && detachedAlive(record)).toBe(false);
   }
+
+  test("background warm-up survives disconnect, accepts only the same poll and measures once", async () => {
+    const id = "run_bgprep01";
+    const folder = join(root, "bg-model");
+    mkdirSync(folder);
+    // Sign tiny programs that synchronize through a test folder outside the kit.
+    const dir = kitDir(id, { warm: `import os, time
+from pathlib import Path
+where = Path(os.environ["MODEL"])
+(where / "warming").touch(exist_ok=False)
+end = time.monotonic() + 30
+while not (where / "allow").exists():
+    if time.monotonic() > end: raise TimeoutError()
+    time.sleep(.02)`,
+      verify: `import os, shutil
+from pathlib import Path
+where = Path(os.environ["MODEL"])
+assert (where / "allow").exists()
+(where / "measured").touch(exist_ok=False)
+shutil.copy("verify/out.json", "uk-verify-out.v1")` });
+    const kit = await openKit(dir, keys);
+    const deps = child(keys);
+    const unexpected = async (): Promise<never> => { throw Error("No second action is allowed"); };
+    const steps: DeploySteps = {
+      open: path => openKit(path, keys),
+      check: (path, model) => checkKit(path, { model, tell: true }, deps),
+      pull: unexpected, warm: unexpected, line: unexpected,
+      verifyLast: (path, model, output, resumeKit) => verifyKit(path, { model, post: false, last: true, resumeKit }, output, deps),
+      verifyStart: (path, model, output, allowUnread, post = true, warmRef) =>
+        verifyKit(path, { model, post, last: false, detach: true, allowUnread, warmRef }, output, deps),
+    };
+    const system = { ...REAL_SYSTEM, platform: "linux" as const, gpuPresent: () => true, isRoot: () => false };
+    const input = { id, dir, model: folder, noSend: true, io: { ...io, entry: "mcp" as const, waitCapS: 1 } };
+    const kid = kit.manifest.kit_id;
+    const launched = await deploy({ ...input, backgroundWarm: true }, steps, system);
+    try {
+      expect(launched.data).toMatchObject({ state: "verifying", verification_started_now: true, post: false, limit_s: 10800 });
+      const args = launched.next![0]!.arguments;
+      expect(args).toMatchObject({ dir, model: folder, "no-send": true });
+      expect(args["background-warm"]).toBeUndefined();
+      const resumeKit = String(args["resume-kit"]);
+      for (let n = 0; n < 300 && !existsSync(join(folder, "warming")) && !detachedEnd(kid); n++) await Bun.sleep(20);
+      expect(existsSync(join(folder, "warming"))).toBe(true);
+      const worker = readDetached(kit)!;
+      expect(worker.warm_ref).toMatch(/^copy\./);
+      expect(detachedPhase(kit)).toBe("warming");
+      if (!leader(worker.pid, process.pid, worker.start) || !await hupHandled(worker.pid)) throw Error("Expected the original worker");
+      process.kill(-worker.pid, "SIGHUP");
+      const poll = await deploy({ ...input, resumeKit, io }, steps, system);
+      expect(poll.data).toMatchObject({ state: "verifying", phase: "warming", verification_started_now: false, post: false, limit_s: 10800 });
+      expect(poll.next![0]!.arguments).toEqual(args);
+      expect(await deploy({ ...input, resumeKit, model }, steps, system).catch((e: CliError) => e)).toMatchObject({ code: "verify_not_run" });
+      expect((await verifyKit(dir, { model, post: false, last: true }, io, deps).catch((e: CliError) => e))).toMatchObject({ code: "kit_busy" });
+      expect((await verifyKit(dir, { model: folder, post: false, last: false, detach: true }, io, deps).catch((e: CliError) => e))).toMatchObject({ code: "kit_busy" });
+      expect(existsSync(join(folder, "measured"))).toBe(false);
+    } finally {
+      writeFileSync(join(folder, "allow"), "");
+      await gone(kid);
+    }
+    expect(detachedEnd(kid)).toMatchObject({ ok: true, posted: false });
+    expect(existsSync(join(folder, "measured"))).toBe(true);
+    const kept = await verifyKit(dir, { model: folder, last: true, post: false }, io, deps);
+    expect(kept.data).toMatchObject({ posted: false, program: { verdict: "verified" } });
+  }, 40_000);
+
+  test("background warm-up stops on program failure or changed weights before verification", async () => {
+    for (const change of [false, true]) {
+      const name = change ? "run_bgprep02" : "run_bgprep03";
+      const folder = join(root, name + "-model");
+      mkdirSync(folder);
+      const dir = kitDir(name, {
+        warm: change ? 'import os, pathlib; pathlib.Path(os.environ["MODEL"], "config.json").write_text("{}")' : 'raise SystemExit(4)',
+        verify: 'raise AssertionError("must not run")',
+      });
+      const kit = await openKit(dir, keys);
+      const warmRef = deployWarmRef(kit, folder, false);
+      const deps = child(keys);
+      await verifyKit(dir, { model: folder, last: false, post: false, detach: true, warmRef }, io, deps);
+      await gone(kit.manifest.kit_id);
+      const code = change ? "kit_home_invalid" : "kit_step_failed";
+      expect(detachedEnd(kit)).toMatchObject({ ok: false, code });
+      expect(existsSync(join(dir, ".rightnow-verify.log"))).toBe(false);
+      expect(readVerifyModel(kit)).toBeNull();
+      const last = await verifyKit(dir, { model: folder, last: true, post: false }, io, deps).catch((e: CliError) => e);
+      expect(last).toMatchObject({ code });
+      if (!change) expect(last).toMatchObject({ data: { phase: "warming" } });
+    }
+  }, 30_000);
 
   test("it returns at once, runs in a session of its own that a hangup does not stop, and --last reads it running, then its result", async () => {
     const d = kitDir("run_det001", { verify: heldProgram });
@@ -1673,17 +1827,17 @@ describe("a check says what its program knew, and never that an engine did not s
   });
 
   const time = "Not judged: the check ran out of time before it had measured both. This says nothing against the kit. Run it again with nothing else on this GPU.";
-  const differently = "Yes. The answers changed with the kit during the load check. We will reproduce it and fix it.";
+  const differently = "Yes. The answers changed with the kit during the load check.";
   const rows: [string, Record<string, unknown>, string][] = [
     ["out of time in the kit's side", { ...gone, stopped: "time" }, time],
     ["out of time in stock's side", { ...gone, stopped: "time", stock: null }, time],
     ["out of time with both up", { verdict: "not_comparable", stopped: "time", loads: [], ours: { ...base.ours, under_load: null } }, time],
     ["an answer changed, and then the time ran out", { verdict: "failed", stopped: "time", loads: [], ours: { ...base.ours, under_load: "changed" } }, differently],
     ["an answer changed with several at once", { verdict: "failed", ours: { ...base.ours, under_load: "changed" } }, differently],
-    ["a check prompt changed", { verdict: "failed", engaged: null, ours: { ...base.ours, parity: { grade: "differs", prompts: 8, same: 7 }, under_load: "same" } }, "Yes: with the kit the engine answered differently (sold exact), 7 of 8 check prompts the same. We will reproduce it and fix it."],
+    ["a check prompt changed", { verdict: "failed", engaged: null, ours: { ...base.ours, parity: { grade: "differs", prompts: 8, same: 7 }, under_load: "same" } }, "Yes: with the kit the engine answered differently (sold exact), 7 of 8 check prompts the same."],
     ["stock changed with several at once", { verdict: "not_comparable", stock: { ...base.stock, under_load: "changed" } }, "Not comparable. Stock gave different answers during the load check."],
     ["the cache was not confirmed", { ...gone, stopped: "cache" }, "Not judged: the check could not confirm how the engine used its cache, so it stopped. This says nothing against the kit. Run it again."],
-    ["it starts without the kit and not with it", { ...gone, verdict: "failed", stopped: "start", ours: down }, "The engine with the kit did not start here. We will reproduce it and fix it. Keep stock serving until then."],
+    ["it starts without the kit and not with it", { ...gone, verdict: "failed", stopped: "start", ours: down }, "The engine with the kit did not start here."],
     ["the engine does not start even without the kit", { ...gone, stopped: "start", stock: down }, "Not judged: the engine did not start here even without the kit. Get it serving without the kit first, then verify."],
     ["the engine with the kit went first and did not start", { ...gone, stopped: "start", stock: null, ours: down }, "Not judged: the check stopped before it had tried the engine without the kit. Run it again."],
     ["the kit's side was never begun", { ...gone, stopped: "start" }, "Not judged: the check stopped before it had tried the engine with the kit. Run it again."],

@@ -23,7 +23,7 @@ import { LOG_MAX, type KitWatch } from "./on.ts";
 import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, passingRefusal, sha256File, SIGNATURE_FILE } from "./pull.ts";
 import { verifyCrashed } from "./report.ts";
-import { ensureServeCache, ensureVerifyWork, PROGRAM_FILES, readUkKit, serveCache, UK_MANIFEST, VERIFY_OUTS, verifyRoot, verifyWork, verifyWorkPrivate, type ServeCache, type UkKit, type VerifyRef } from "./uk.ts";
+import { ensureServeCache, ensureVerifyWork, PROGRAM_FILES, readUkKit, RESULT_NAMES, serveCache, UK_MANIFEST, verifyRoot, verifyWork, verifyWorkPrivate, type ServeCache, type UkKit, type VerifyRef } from "./uk.ts";
 import { modelListPaths, privateFolderPrint } from "./weights.ts";
 
 /**
@@ -141,8 +141,9 @@ const KEY_STEP = [
 
 function checkedProgram(list: SignedList): UkKit {
   const uk = readUkKit(list.root, list.manifest);
-  // A missing rule cannot turn a planned comparison into an older one.
-  if (uk.optimized && uk.grade === "envelope" && !uk.needsNewReader &&
+  // A missing rule cannot turn a planned comparison into an older one. A second version kit's check is read in its own
+  // record and judged by nothing here (verify/report.ts readRecordResult), so no plan of a first version kit applies to it.
+  if (uk.measure === undefined && uk.optimized && uk.grade === "envelope" && !uk.needsNewReader &&
       !legacyPlan({ dir: list.root, manifest: list.manifest })) uk.needsNewReader = true;
   return uk;
 }
@@ -439,6 +440,8 @@ export interface Detached {
   /** Distinguish an old or incomplete record from an explicit local choice. */
   post_unrecorded?: true;
   kit_dir: string | null;
+  /** An explicitly requested public-kit warm-up before a deploy or update verification. */
+  warm_ref?: string;
   /**
    * "update": rightnow update started it over MCP (kit/update.ts), which takes only the result of a verify it started
    * itself, and reads how it ended once. Absent for any other start.
@@ -499,6 +502,7 @@ function workerRecord(ref: VerifyRef, name: string, env: Env, owner: Owner): Det
     post: r.post === true,
     ...(typeof r.post !== "boolean" || r.post_unrecorded === true ? { post_unrecorded: true as const } : {}),
     kit_dir: typeof r.kit_dir === "string" && r.kit_dir.length < 4096 ? r.kit_dir : null,
+    ...(typeof r.warm_ref === "string" && /^(home|copy|update)\.[a-f0-9]{64}$/.test(r.warm_ref) ? { warm_ref: r.warm_ref } : {}),
     ...(r.by === "update" ? { by: "update" as const } : r.consumed_by === "update" ? { consumed_by: "update" as const } : {}),
   };
 }
@@ -560,7 +564,7 @@ export function selectedWorker(kit: LocalKit): Detached | null {
   // The shared record is a GPU guard. It can contradict the recorded launch,
   // but it can never establish a reporting choice or authorize an update.
   if (live && r && (live.post !== r.post || live.post_unrecorded !== r.post_unrecorded ||
-      live.by !== r.by || live.consumed_by !== r.consumed_by)) {
+      live.by !== r.by || live.consumed_by !== r.consumed_by || live.warm_ref !== r.warm_ref)) {
     throw new CliError("kit_busy", "The records for the running verification disagree.", "refused",
       "The reporting choice is unknown. Wait for the check to finish, then review the original kit and model folders.");
   }
@@ -720,7 +724,7 @@ export function measurementWork(kit: LocalKit): string {
   const worker = readDetached(id);
   // The parent's new output stream can appear before it publishes the PID. It
   // is not an earlier result. Parent and child must select the same workspace.
-  const oldResult = verifyModelPresent(id) || VERIFY_OUTS.some(name => workMarker(id, name, process.env));
+  const oldResult = verifyModelPresent(id) || RESULT_NAMES.some(name => workMarker(id, name, process.env));
   const other = (worker && worker.kit_dir !== kit.dir) ||
     (saved?.kit_origin !== undefined ? saved.kit_origin !== verifyOrigin(kit) : oldResult);
   return other ? ensureVerifyWork(kit, process.env, SELF, true) : root;
@@ -1195,7 +1199,7 @@ export function finishVerifyDispatch(kit: LocalKit, sent: VerifyDispatch, verdic
 }
 
 /** The closed words of where a detached verify is, from the CLI's own facts only (never the program's log). */
-export const DETACH_PHASES = ["checking", "measuring", "finishing"] as const;
+export const DETACH_PHASES = ["checking", "warming", "measuring", "finishing"] as const;
 export type DetachPhase = (typeof DETACH_PHASES)[number];
 
 /**
@@ -1204,9 +1208,16 @@ export type DetachPhase = (typeof DETACH_PHASES)[number];
  * ended: the CLI reads its result, and posts it with --post).
  */
 export function detachedPhase(kit: LocalKit, env: Env = process.env): DetachPhase {
-  const started = detachedLines(kit, env).some((l) => (l as { event?: unknown; step?: unknown })?.event === "started" && (l as { step?: unknown }).step === "verify");
-  if (!started) return "checking";
-  return verifyRunning(kit, env) ? "measuring" : "finishing";
+  let warming = false;
+  for (const line of detachedLines(kit, env)) {
+    const e = line as { event?: unknown; step?: unknown } | null;
+    if (e?.event === "started" && e.step === "verify") return verifyRunning(kit, env) ? "measuring" : "finishing";
+    if (e?.step === "warm") {
+      if (e.event === "started") warming = true;
+      if (e.event === "finished") warming = false;
+    }
+  }
+  return warming ? "warming" : "checking";
 }
 
 // The same closed set applies to direct exits and saved local output. Never
@@ -2192,7 +2203,7 @@ export interface StepOptions {
   on?: Partial<VerifiedOn>;
   /** Recheck outstanding sends under the measurement lock, before replacing the saved result. */
   beforeMeasure?: () => void;
-  /** Private warm and serve only. Confirm the selected files after taking the program lock. */
+  /** Confirm the selected files after taking the warm or serve lock. */
   beforeUse?: () => void;
   /** Private foreground serve only. Start monitoring once this child has spawned. */
   watchPrivate?: (beforeReady: () => boolean) => KitWatch;
@@ -2230,10 +2241,10 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     // Leave the earlier result and log intact when cancellation wins that race.
     if (o.io.signal?.aborted) throw new CliError("call_cancelled", "The request was cancelled before the program started.", "stopped",
       "Check the original kit and model folders before continuing.");
-    if (kit.uk.private_model && (name === "warm" || name === "serve")) {
-      if (!o.beforeUse) throw new CliError("start_refused", "The private model folder could not be confirmed.", "refused",
+    if (name === "warm" || name === "serve") {
+      if (kit.uk.private_model && !o.beforeUse) throw new CliError("start_refused", "The private model folder could not be confirmed.", "refused",
         "Nothing was started. Verify this kit on the selected model folder before starting it.");
-      o.beforeUse();
+      o.beforeUse?.();
     }
     const work = root === null ? null : measurementWork(kit);
     const log = join(kit.dir, `.rightnow-${name}.log`);
@@ -2247,7 +2258,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
         throw new CliError("verify_not_run", "The selected model folder could not be checked in full.", "not_found",
           "Nothing was started. Check that the folder is readable and unchanged, then verify again on idle GPUs.");
       }
-      for (const dir of [work, kit.dir]) for (const name of VERIFY_OUTS) rmSync(join(dir, name), { force: true });
+      for (const dir of [work, kit.dir]) for (const name of RESULT_NAMES) rmSync(join(dir, name), { force: true });
       rmSync(join(work, VERIFY_POSTED), { force: true });
       rmSync(join(work, VERIFY_DISPATCH), { force: true });
       // An earlier detached verify that ended is not this run.
@@ -2404,7 +2415,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
         // A verify that did not finish cleanly counts for nothing, also when its program wrote a result before it ended:
         // the result goes, so neither --last nor deploy reads it. One that did leaves no mark of an unfinished run.
         if (finishedClean) rmSync(join(work, VERIFY_ATTEMPT), { force: true });
-        else for (const dir of [work, kit.dir]) for (const out of VERIFY_OUTS) rmSync(join(dir, out), { force: true });
+        else for (const dir of [work, kit.dir]) for (const out of RESULT_NAMES) rmSync(join(dir, out), { force: true });
       }
       if (loadRefused) return fail(new CliError("start_refused", "The model folder could not be confirmed while this kit was loading.", "refused",
         "This start was stopped. Keep the selected files unchanged and verify the kit again on idle GPUs before serving.",

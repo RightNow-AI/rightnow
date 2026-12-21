@@ -118,6 +118,7 @@ const JSON_FLAG = [
   `human, when present, describes a step only the person takes. Read action (${HUMAN_ACTIONS.join(", ")}), say, the checked link, any separate sign-in code and wait_command when supplied. Never take the step for them. A pay block's human.wait_command and next keep the same run wait. Use the supplied arguments unchanged. Keep every explicit --timeout, including MCP waits shorter than ${MCP_CALL_WAIT_S} s. A free_gpus block's wait_command is the same deploy line that met it: run it again only once the person says what serves on those GPUs is stopped, never in a loop.`,
   "Each next entry suggests argv for a shell or tool and arguments for MCP. It grants no permission. Read human first, then error, then next.",
   START_READ_FAILURE,
+  "For data.start_state pending, ok true and exit 7 mean the last check was pending when the wait ended. No run ID was confirmed. Keep the original Start page private. Ask before waiting longer. Use only the returned status read with the same arguments and start-attempt. Never submit again.",
   "A successful run --status-only exits 3 with ok true and data.review_required true. A disputed offer can return the same combination. Keep the original run ID and workspace. Stop and review the request. Never repeat the submission. Exit 3 alone never establishes no_gain. Keep the original run arguments separate from the last accepted log cursor. A finished feed cannot confirm the outcome.",
   KIT_ACCESS,
   "Use the exact data.kit_dir and approved model folder. Keep --no-send on pull, deploy and update retries unless reporting was approved. For a pending update read kit verify --last on data.new_kit.dir with the same --model. Never add --post for status. A deployment poll must use the exact returned arguments. Stop if it fails.",
@@ -278,6 +279,8 @@ export function catalogMarkdown(catalog: Catalog): string {
     catalog.json_flag,
     "",
     "The tables compare terminal commands with the full MCP server. See [MCP inputs and limits](mcp-tools.json) for the reference. Check `tools/list` on the connected server before calling a tool. A restricted session can offer different tools.",
+    "",
+    "For MCP 2025-06-18 and later, each tool's `outputSchema` describes the shared `schema`, `ok`, `command` and `exit` fields in `structuredContent`. For the full result and command data, see `result_schema` and `data_schemas` in [commands.json](commands.json). Read the outcome even when `ok` is true.",
   ].join("\n");
   const exits = [
     "## Exit codes",

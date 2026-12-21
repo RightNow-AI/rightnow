@@ -654,7 +654,7 @@ describe("rightnow run --wait on a person's terminal", () => {
   test("each step a person takes reads in its own words, within 80 columns, and an unspecified kit step gives no payment instruction", async () => {
     const cases: [string, Record<string, unknown>, string][] = [
       ["run_tty0010", { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage("run_tty0010"), step: { code: "start_run", who: "owner", until_utc: null } }, "press Start on the run's page; your credit pays it"],
-      ["run_tty0011", { state: "confirmed", kit_state: "locked", step: { code: "kit_locked", who: "owner", until_utc: null } }, "the kit is paid and shut: sort out its payment on the run's page"],
+      ["run_tty0011", { state: "confirmed", kit_state: "locked", step: { code: "kit_locked", who: "owner", until_utc: null } }, "this kit is locked. Check access on the run page"],
       ["run_tty0012", fakeMeasuredOffer(api, "run_tty0012", runPage("run_tty0012")), "buy the kit on the run's page"],
       ["run_tty0013", { state: "confirmed", kit_state: "locked" }, ""],
     ];
@@ -1365,6 +1365,26 @@ describe("the one job on the run detail and the kit per GPU type", () => {
     ends_by: "2026-12-06T10:00:00.000Z",
     kits: [{ gpu_kind: "b200", kit_id: "3f1c2a8e-0b1d-4c5e-9f2a-7d6e5c4b3a21", state: "ready", band: null }, { gpu_kind: "h200", kit_id: null, state: "locked", band: null }],
   };
+
+  test("an unavailable hourly GPU cost stays visible once below the results, and null in JSON", async () => {
+    const id = "run_empty_cost";
+    api.runAnswers.set(id, { state: "confirmed", kit_state: "locked" });
+    const fit_table = ONE_JOB.fit_table.map(row => ({ ...row, cents_per_hour: 987600, cents_per_hour_source: "default" }));
+    api.detailAnswers.set(id, { ...ONE_JOB, fit_table });
+    try {
+      const text = (await cli(["run", id])).out;
+      expect(text).toContain("stock ms a token");
+      expect(text).not.toContain("$ an hour");
+      expect(text.match(/Your hourly GPU cost is unavailable\./g)).toHaveLength(1);
+      expect(text.indexOf("Your hourly GPU cost")).toBeGreaterThan(text.indexOf("GPUs needed"));
+      const json = await cli(["run", id, "--json"]);
+      expect(json.doc.data.one_job.fit_table.map((r: { cents_per_hour: unknown }) => r.cents_per_hour)).toEqual([null, null]);
+      expect(text).not.toContain("9876.00");
+    } finally {
+      api.runAnswers.delete(id);
+      api.detailAnswers.delete(id);
+    }
+  });
 
   test("an unreadable order pair cannot promote its alternative or the kit beside it", async () => {
     const id = "run_no_pair";

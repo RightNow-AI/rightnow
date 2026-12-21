@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { uniqueNames } from "../kit/contract.ts";
 import type { LocalKit } from "../kit/local.ts";
 import { onlyMine, privateFolder, SELF } from "../kit/owner.ts";
 import { UK_MANIFEST } from "../kit/uk.ts";
@@ -11,30 +12,6 @@ const object = (v: unknown): v is Record<string, unknown> => v !== null && typeo
 const positive = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 const ordered = (v: unknown, loads: number[]) =>
   Array.isArray(v) && v.length === loads.length && v.every((n, i) => n === loads[i]);
-
-/** JSON.parse keeps only the last value for a repeated key. Check the original, already parsed
- * text too. Ignore braces in strings and compare the decoded names, including escaped ones. */
-function uniqueNames(text: string): boolean {
-  const objects: Set<string>[] = [];
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "{") {
-      if (objects.length >= 128) return false;
-      objects.push(new Set());
-    } else if (text[i] === "}") objects.pop();
-    else if (text[i] === '"') {
-      const begin = i;
-      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
-      let next = i + 1;
-      while (next < text.length && " \t\r\n".includes(text[next]!)) next++;
-      if (text[next] !== ":") continue;
-      const key = JSON.parse(text.slice(begin, i + 1));
-      const seen = objects.at(-1);
-      if (!seen || seen.has(key)) return false;
-      seen.add(key);
-    }
-  }
-  return true;
-}
 
 type Source = Pick<LocalKit, "dir" | "manifest">;
 

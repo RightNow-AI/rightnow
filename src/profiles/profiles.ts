@@ -12,7 +12,12 @@ const PROFILE_NAME: Param = {
   name: "name", type: "string", positional: true, required: true,
   description: "Local name. Start with a lowercase letter. Use at most 32 lowercase letters, digits, underscores or dashes.",
 };
-const ENV_HELP = "Set RIGHTNOW_PROFILE in the same shell for every step. RIGHTNOW_TOKEN takes precedence over the profile's sign-in.";
+const KIT_TERMINAL = "Kit commands need a separate terminal without a profile.";
+const ENV_HELP = "Keep RIGHTNOW_PROFILE in the same shell for model checks and runs. " + KIT_TERMINAL + " RIGHTNOW_TOKEN takes precedence over the profile's sign-in.";
+const DOWNLOAD_HELP = "Nothing was sent or changed. Keep this profile here.\n" +
+  "Use a separate terminal on the kit machine with no profile selected.\n" +
+  "Check the original workspace slug and API ID with\nrightnow whoami --json\n" +
+  "Stop if either differs. Keep the same run ID and --no-send.";
 const MANAGE = { shellOnly: true, sendsOut: false } as const;
 const SCOPE = { name: "workspace", type: "string", required: true, description: "The slug from data.workspace.slug in rightnow whoami --json." } as const;
 const ID = { name: "workspace-id", type: "string", required: true, description: "The API ID from data.workspace.id in rightnow whoami --json. The browser ID can differ." } as const;
@@ -38,20 +43,23 @@ function listEntry(p: Profile, env: Env): string {
     (p.name === env.RIGHTNOW_PROFILE ? "  [selected]" : "") + "\n  " + p.workspace + "  " + p.workspace_id;
 }
 
-function selectionNotice(env: Env): string {
-  if (env.RIGHTNOW_TOKEN) return "RIGHTNOW_TOKEN is set and takes precedence over the saved sign-in.";
-  return env.RIGHTNOW_PROFILE ? "Keep RIGHTNOW_PROFILE set in this shell for follow-up steps."
-    : "Set RIGHTNOW_PROFILE in this shell to use the same profile for every step.";
+function selectionNotice(env: Env, selected: boolean, view: "single" | "list"): string {
+  const token = env.RIGHTNOW_TOKEN ? "RIGHTNOW_TOKEN is set and takes precedence over the saved sign-in.\n" : "";
+  const action = selected ? "Keep RIGHTNOW_PROFILE set"
+    : view === "single" ? "This profile is not selected. To use it, set RIGHTNOW_PROFILE to its name"
+    : (env.RIGHTNOW_PROFILE ? "RIGHTNOW_PROFILE does not match a saved profile.\n" : "") + "Set RIGHTNOW_PROFILE to a saved name";
+  return token + action + " in this shell for model checks and runs.\n" + KIT_TERMINAL;
 }
 
 function single(p: Profile, io: Io, save: boolean, env: Env): Result {
   // Only an explicit list can display aliases or environment labels.
   const description = personalTerminal(io, env) ? "Workspace  " + p.workspace + "\nAPI workspace ID  " + p.workspace_id : LOCAL_LIST;
+  const selected = p.name === env.RIGHTNOW_PROFILE;
   return {
     command: save ? "profile save" : "profile show",
-    data: { verified: false, selected: p.name === env.RIGHTNOW_PROFILE,
+    data: { verified: false, selected,
       token_override: !!env.RIGHTNOW_TOKEN, ...(save ? { saved: true } : {}) },
-    text: [save ? "Saved a local profile." : "Local profile", description, "Workspace access has not been checked.", selectionNotice(env)].join("\n"),
+    text: [save ? "Saved a local profile." : "Local profile", description, "Workspace access has not been checked.", selectionNotice(env, selected, "single")].join("\n"),
   };
 }
 
@@ -84,7 +92,7 @@ export const profileCommands = (env: Env): Command[] => [
       const selected = profiles.some(p => p.name === env.RIGHTNOW_PROFILE);
       const lines = count === 0 ? ["No local profiles. See rightnow profile save --help."] :
         personalTerminal(io, env) ? profiles.map(p => listEntry(p, env)) : [count + (count === 1 ? " local profile." : " local profiles."), LOCAL_LIST];
-      return { command: "profile list", data: { count, selected, token_override: !!env.RIGHTNOW_TOKEN }, text: [...lines, selectionNotice(env)].join("\n") };
+      return { command: "profile list", data: { count, selected, token_override: !!env.RIGHTNOW_TOKEN }, text: [...lines, selectionNotice(env, selected, "list")].join("\n") };
     },
   },
   {
@@ -109,7 +117,7 @@ export function withProfileOption(cmd: Command): Command {
   if (!SUPPORTED.has(key)) return cmd;
   const help = key === "whoami" || key === "logout"
     ? "Use this local profile. Its name must match RIGHTNOW_PROFILE if set."
-    : "Match the name set in RIGHTNOW_PROFILE. Keep it set for follow-up steps.";
+    : "Match the name set in RIGHTNOW_PROFILE. Keep it set for model checks and runs.";
   return { ...cmd, params: [...cmd.params, { name: "profile", type: "string", mcp: false, description: help }] };
 }
 
@@ -128,7 +136,11 @@ export function applyProfile(p: Parsed, cmd: Command, env: Env = process.env): P
   }
   if (!SUPPORTED.has(key)) {
     if (explicit === undefined && (cmd.words[0] === "profile" || LOCAL.has(key))) return;
-    throw usage("This command cannot use a local profile.", "Keep the original selection. Nothing was sent or changed.");
+    const download = key === "kit pull" || (key === "deploy" && !["stop", "stop-instance", "resume-kit", "start", "yes"].some(k => p.flags.has(k)));
+    const message = "This command cannot use a local profile.";
+    // The text version must keep --json. Plain whoami omits the API workspace ID.
+    if (download) throw Object.assign(usage(message, DOWNLOAD_HELP), { person: DOWNLOAD_HELP });
+    throw usage(message, "Keep the original selection. Nothing was sent or changed.");
   }
   if (chosen && explicit !== undefined && explicit !== chosen) {
     throw usage("--profile does not match RIGHTNOW_PROFILE.", "Check the selected profile. Nothing was sent or changed.");

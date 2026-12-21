@@ -10,7 +10,7 @@ import { CliError, runPage, usage } from "../core/errors.ts";
 import { pathArg, positional } from "../core/files.ts";
 import { commandLine, nextLine, nextStep, selfBin, shellQuote, type Io, type Next } from "../core/output.ts";
 import type { Report } from "../machine/doctor.ts";
-import { ownVerify, unverifiedSwitch } from "./run.ts";
+import { ownVerify, unverifiedSwitch, updateWarmRef } from "./run.ts";
 import { orderEnd } from "../run-live.ts";
 import { readVerifySnapshot } from "../verify/report.ts";
 import { installSteps } from "./engine.ts";
@@ -98,14 +98,14 @@ export interface Updated extends Partial<ModelNotice> {
   /** A reviewed download on this machine. Always a separate decision from a read. */
   take?: Next;
   /** A previous update already started a check. Only its local read belongs in next. */
-  prior_check?: { kit_id: string; dir: string; state: PriorState; code?: PriorCode; signal?: NodeJS.Signals };
+  prior_check?: { kit_id: string; dir: string } & PriorCheck;
   /** A separate, explicit choice to measure the same installed kit again. */
   retry_check?: Next;
   /** Explicit decision after a successful check. Never a progress action. */
   finish?: Next;
   /**
    * verifying only: where the new kit's verify is, as kit verify --last reads it. phase is checking (before its program
-   * starts), measuring or finishing (its result is read). seconds is how long it has run, and limit_s its time limit
+   * starts), warming, measuring or finishing (its result is read). seconds is how long it has run, and limit_s its time limit
    * (null when the kit names none). All three are left out when that verify's record does not read.
    */
   phase?: DetachPhase;
@@ -179,6 +179,8 @@ export interface UpdateOptions {
   allowUnread?: boolean;
   /** The new kit's verify starts in the background in a shell too, as over MCP (--detach). */
   detach?: boolean;
+  /** Include a public kit's warm step in the reviewed local background verification. */
+  backgroundWarm?: boolean;
   /** Other users of this machine may read the new kit (--shared, kit/pull.ts PullOptions). */
   shared?: boolean;
 }
@@ -206,7 +208,7 @@ function homeFor(loc: { home: string; homeRun: string | null }, run: string): vo
 
 const sameUpdate = (now: Detached | null, r: Detached) => now?.by === "update" && now.pid === r.pid &&
   now.start === r.start && now.started_ms === r.started_ms && now.kit_dir === r.kit_dir &&
-  now.post === r.post && now.post_unrecorded === r.post_unrecorded;
+  now.post === r.post && now.post_unrecorded === r.post_unrecorded && now.warm_ref === r.warm_ref;
 
 function offerChanged(check: Next): CliError {
   return new CliError("kit_not_newest", "This update no longer matches the reviewed kits or settings.", "network",
@@ -217,14 +219,14 @@ function offerChanged(check: Next): CliError {
 // A human can request just an ID. A generated command also remembers which
 // local selection and model were reviewed, including an absent first home.
 function selectionReference(loc: ReturnType<typeof locate>, cur: LocalKit, candidate: string, model: string,
-  session: Session, detach: boolean, offer: string): string | undefined {
+  session: Session, detach: boolean, offer: string, backgroundWarm?: boolean): string | undefined {
   const workspace = session.creds.workspace.id;
   if (!workspace || loc.otherHome || basename(cur.dir) !== "kit-" + cur.manifest.kit_id) return;
   const print = kitPrint(cur, model);
   if (!print) return;
   return createHash("sha256").update(JSON.stringify([
     "selection.v2", session.base, workspace, cur.manifest.run_id, cur.dir, cur.manifest_sha256,
-    loc.file, candidate, model, print, detach, offer,
+    loc.file, candidate, model, print, detach, offer, ...(backgroundWarm ? ["background-warm"] : []),
   ])).digest("hex");
 }
 
@@ -238,22 +240,38 @@ function offerReference(kit: NewestKit, installed?: string, retry?: string): str
 
 type PriorState = "starting" | "running" | "ended" | "failed" | "interrupted" | "unconfirmed";
 type PriorCode = "kit_step_failed" | "kit_step_timeout" | "kit_step_stopped" | "call_cancelled";
+type PriorCheck = { state: PriorState; phase?: "warming"; code?: PriorCode; signal?: NodeJS.Signals };
 
 // An interrupted check, a saved failure and a successful worker all leave a
 // record. Only the first two can offer a new measurement. Never consume the
 // old result, infer a pass, or replace an unresolved report while inspecting.
-function earlierCheck(kit: LocalKit, folder: string): { state: PriorState; code?: PriorCode; signal?: NodeJS.Signals; retry?: string } {
+function earlierCheck(kit: LocalKit, folder: string, backgroundWarm?: boolean): PriorCheck & { retry?: string } {
   const r = selectedWorker(kit);
   const unknown = { state: "unconfirmed" } as const;
   if (r && r.kit_dir !== kit.dir) return unknown;
-  if ((r && detachedAlive(r)) || verifyRunning(kit)) return { state: "running" };
+  if ((r && detachedAlive(r)) || verifyRunning(kit)) {
+    return r?.warm_ref && detachedPhase(kit) === "warming" ? { state: "running", phase: "warming" } : { state: "running" };
+  }
   if (r?.by !== "update") return unknown;
+  if (!Number.isSafeInteger(r.started_ms) || r.started_ms <= 0 || (process.platform === "linux" && !r.start)) return unknown;
+  const end = detachedEnd(kit);
+  // The worker records the model for measurement only after warming. A warm
+  // failure must never borrow the previous measurement or its reporting choice.
+  if (r.warm_ref?.startsWith("update.") && detachedPhase(kit) === "warming") {
+    if (r.post || r.post_unrecorded || end?.posted || end?.delivery_unknown || readVerifyDispatch(kit) || readVerifyReply(kit) ||
+        end?.ok || !sameUpdate(readDetached(kit), r) || verifyRunning(kit)) return unknown;
+    const code = end?.code ?? "kit_step_stopped";
+    if (code !== "kit_step_failed" && code !== "kit_step_stopped" && code !== "kit_step_timeout" && code !== "call_cancelled") return unknown;
+    const prior: PriorCheck = { state: code === "kit_step_failed" ? "failed" : "interrupted", phase: "warming", code,
+      ...(end?.signal && { signal: end.signal }) };
+    if (!backgroundWarm || kit.uk.private_model || !kit.uk.warm || updateWarmRef(kit, folder) !== r.warm_ref) return prior;
+    const retry = createHash("sha256").update(JSON.stringify(["warm.v1", verifyWork(kit), r, code, end?.signal])).digest("hex");
+    return { ...prior, retry };
+  }
   const kept = readVerifyModel(kit);
-  if (!Number.isSafeInteger(r.started_ms) || r.started_ms <= 0 || (process.platform === "linux" && !r.start) ||
-      !kept || kept.started_ms < r.started_ms ||
+  if (!kept || kept.started_ms < r.started_ms ||
       kept.kit_origin !== verifyOrigin(kit) || kept.folder !== folder || !kept.print ||
       kitPrint(kit, folder) !== kept.print) return unknown;
-  const end = detachedEnd(kit);
   if (r.post || r.post_unrecorded || end?.posted || end?.delivery_unknown || readVerifyDispatch(kit) || readVerifyReply(kit)) {
     return { state: "ended" };
   }
@@ -318,7 +336,7 @@ function finishReference(dir: string, loc: ReturnType<typeof locate>, cur: Local
     "update.v1", session.base, workspace, cur.manifest.run_id, dir, cur.dir, cur.manifest_sha256,
     loc.home, loc.file ?? loc.otherHome ?? null, candidate.manifest.kit_id, candidate.dir, candidate.manifest_sha256,
     model, print, o.noSend === true, o.detach === true, verifyWork(candidate),
-    worker.pid, worker.start, worker.started_ms, worker.post, worker.by,
+    worker.pid, worker.start, worker.started_ms, worker.post, worker.by, ...(worker.warm_ref ? [worker.warm_ref] : []),
   ])).digest("hex");
   return candidate.manifest.kit_id + "." + digest;
 }
@@ -375,7 +393,8 @@ function keepDelivery(selection: SelectionCheck, run: string, v: Verified) {
  * or one run another way), so the call warms the kit and starts one. Keep an unresolved upload marked until
  * the home switches or an explicit new foreground check replaces it. Repeated polls cannot repeat the send.
  */
-async function readVerify(kit: LocalKit, o: UpdateOptions, io: Io, d: KitDeps, again: (post: boolean) => Next, inUse: string, sameHome: () => boolean, selection: SelectionCheck): Promise<"running" | { v: Verified; record: Detached; postFailed: boolean; unconfirmed?: Unconfirmed; model: string } | null> {
+async function readVerify(kit: LocalKit, o: UpdateOptions, io: Io, d: KitDeps, again: (post: boolean) => Next, selected: ReturnType<typeof ref>, sameHome: () => boolean, selection: SelectionCheck): Promise<"running" | { v: Verified; record: Detached; postFailed: boolean; unconfirmed?: Unconfirmed; model: string } | null> {
+  const inUse = selected.kit_id;
   const id = kit.manifest.kit_id;
   const r = selectedWorker(kit);
   checkUpdateActive(io);
@@ -390,6 +409,17 @@ async function readVerify(kit: LocalKit, o: UpdateOptions, io: Io, d: KitDeps, a
   }
   if (r?.by !== "update") return null;
   const end = detachedEnd(kit);
+  if (r.warm_ref && detachedPhase(kit) === "warming") {
+    const folder = o.model && folderOf(o.model, d.env ?? process.env, kit);
+    const review = folder && sameHome() && earlierCheck(kit, folder, true).retry
+      ? nextStep(["update"], { name: "dir", value: selected.dir },
+        { check: true, model: folder, "background-warm": true, "no-send": true }) : undefined;
+    const code = end?.code === "kit_step_failed" || end?.code === "kit_step_timeout" ? end.code : "kit_step_stopped";
+    throw new CliError(code, "Warm-up ended before verification. Nothing was switched.", ERRORS[code].exit,
+      `Review the warm-up log at ${join(kit.dir, ".rightnow-warm.log")}\n` +
+        (review ? "Review a new attempt before approving it\n  " + nextLine(review) : "Confirm the original kit and model folders before retrying."),
+      { data: { phase: "warming" }, ...(review && { next: [review] }), retry: false });
+  }
   const kept = verifyOutTime(kit);
   const current = kept !== null && r.started_ms > 0 && kept >= r.started_ms && !failedProgram(end) && !verifyUnfinished(kit);
   // No end and no completed local result is an interrupted measurement. A lost
@@ -471,6 +501,9 @@ function runUpdate(dir: string, o: UpdateOptions, io: Io, d: KitDeps) {
   const selection: SelectionCheck = {};
   return kitOpensOnce(async () => {
     if (o.noSend && o.post) throw usage("--no-send and --post do not go together.");
+    if (o.backgroundWarm && (o.back || !o.verify || o.finishUpdate || (!o.check && (!o.fromSelection || !o.detach)))) {
+      throw usage("Use --background-warm with update --check, then review the proposed local update before starting it.");
+    }
     if (o.retryCheck && (!o.fromSelection || !o.fromOffer || !o.detach)) {
       throw usage("Use the exact retry from --check after reviewing the previous verification.");
     }
@@ -506,8 +539,8 @@ function runUpdate(dir: string, o: UpdateOptions, io: Io, d: KitDeps) {
     return { data, reportChoice, environmentNotice, selected: home?.current.slice(4), prior: home?.previous?.slice(4) };
   }).catch((e: unknown) => {
     if (!(e instanceof CliError)) throw e;
-    // Only a foreground step supplies its log here. Even with --detach the
-    // warm step runs here. Keep an earlier worker's failure or an uncertain send.
+    // Only a foreground step supplies its log here. Keep an earlier worker's
+    // failure or an uncertain send.
     const stoppedHere = e.code === "kit_step_stopped" && typeof e.data?.log === "string";
     if (io.entry === "shell" && io.signal?.aborted && !e.data?.post_unconfirmed &&
         (e.code === "call_cancelled" || e.code === "kit_pull_stopped" || stoppedHere)) {
@@ -745,6 +778,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   // verify may have been started with --post and can finish independently.
   const again = (post: boolean) => nextStep(["update"], { name: "dir", value: resolve(pathArg(dir)) }, {
     model, "expect-kit": o.expectKit, "from-selection": o.fromSelection, "from-offer": o.fromOffer,
+    "background-warm": o.backgroundWarm || undefined,
     "retry-check": o.retryCheck || undefined,
     "no-verify": o.verify ? undefined : true, post: post && !o.noSend ? true : undefined,
     detach: o.detach || undefined, shared: o.shared || undefined, "no-send": o.noSend || undefined,
@@ -765,6 +799,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   // Never offer a changed operation on recovery. An explicit --back model refers to the previous kit.
   const check = nextStep(["update"], { name: "dir", value: resolve(pathArg(dir)) }, {
     check: true, model: o.model && !o.back ? model : undefined, "no-send": o.noSend || undefined,
+    "background-warm": o.backgroundWarm || undefined,
   });
   // An explicitly named, already downloaded kit may itself be the reviewed
   // target. An older child cannot stand in for the source of a new download.
@@ -848,7 +883,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     if (!sameHome()) throw offerChanged(check);
     if (o.fromSelection && o.fromOffer) {
       const folder = folderOf(o.model, env, cur);
-      if (folder !== o.model || selectionReference(loc, cur, o.expectKit, folder, session, !!o.detach, o.fromOffer) !== o.fromSelection) {
+      if (folder !== o.model || selectionReference(loc, cur, o.expectKit, folder, session, !!o.detach, o.fromOffer, o.backgroundWarm) !== o.fromSelection) {
         throw offerChanged(check);
       }
     }
@@ -881,7 +916,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     priorCheck(installed.dir, worker);
     if (verifyRunning(installed) || (worker && detachedAlive(worker))) throw offerChanged(check);
   }
-  const approval = retrying ? earlierCheck(retrying, o.model!).retry : undefined;
+  const approval = retrying ? earlierCheck(retrying, o.model!, o.backgroundWarm).retry : undefined;
   if (retrying && (!approval || verifyClaimed(retrying.manifest.kit_id))) throw offerChanged(check);
   const requireSameAttempt = (kit: LocalKit, folder: string) => {
     confirmOffer();
@@ -890,7 +925,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
       return;
     }
     if (kit.dir !== retrying.dir || kit.manifest_sha256 !== retrying.manifest_sha256 ||
-        folder !== o.model || earlierCheck(kit, folder).retry !== approval) throw offerChanged(check);
+        folder !== o.model || earlierCheck(kit, folder, o.backgroundWarm).retry !== approval) throw offerChanged(check);
   };
   // Check the original machine, home and worker before asking for a run or
   // another download link. Losing a worker is never permission to start one.
@@ -1121,20 +1156,22 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
           const candidate = await openKit(existing.dir, keys);
           if (candidate.manifest_sha256 !== existing.manifest_sha256 || candidate.dir !== existing.dir) throw offerChanged(check);
           const prior: ReturnType<typeof earlierCheck> = verifyClaimed(newest.kit_id)
-            ? { state: "starting" } : earlierCheck(candidate, folder);
+            ? { state: "starting" } : earlierCheck(candidate, folder, o.backgroundWarm);
           view.ready_to_take = false;
-          view.prior_check = { ...ref(candidate), state: prior.state, ...(prior.code && { code: prior.code }), ...(prior.signal && { signal: prior.signal }) };
+          view.prior_check = { ...ref(candidate), state: prior.state, ...(prior.phase && { phase: prior.phase }),
+            ...(prior.code && { code: prior.code }), ...(prior.signal && { signal: prior.signal }) };
           retry = prior.retry;
         }
         requireOriginalHome();
         if ((view.prior_check && !retry) || verifyClaimed(newest.kit_id)) return view;
-        const detach = !!retry || io.json || io.waitCapS !== undefined || !!o.detach;
+        const detach = !!retry || io.json || io.waitCapS !== undefined || !!o.detach || !!o.backgroundWarm;
         const offer = offerReference(newest, existing?.manifest_sha256, retry);
-        const selection = selectionReference(loc, cur, newest.kit_id, folder, session, detach, offer);
+        const selection = selectionReference(loc, cur, newest.kit_id, folder, session, detach, offer, o.backgroundWarm);
         if (selection && JSON.stringify(readHome(root)) === JSON.stringify(loc.file)) {
           const approved = nextStep(["update"], { name: "dir", value: cur.dir }, {
             model: folder, "expect-kit": newest.kit_id, "from-selection": selection, "from-offer": offer,
             "retry-check": retry ? true : undefined, detach: detach || undefined, "no-send": true,
+            "background-warm": o.backgroundWarm || undefined,
           });
           if (retry) view.retry_check = approved;
           else view.take = approved;
@@ -1259,7 +1296,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   let record: Detached | undefined;
   if (background && !o.fromSelection) {
     if (finishing && (next.dir !== finishing.kit.dir || !finishing.active())) throw changedUpdate(finishing.status);
-    const read = await readVerify(next, o, io, d, again, inUse.kit_id, finishing?.active ?? sameHome, selection);
+    const read = await readVerify(next, o, io, d, again, inUse, finishing?.active ?? sameHome, selection);
     if (finishing && (!read || read === "running" || !sameUpdate(read.record, finishing.worker))) throw changedUpdate(finishing.status);
     if (read === "running") return verifying();
     if (read) ({ v, postFailed, unconfirmed, model, record } = read);
@@ -1275,7 +1312,8 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   // original update finished its warm step before starting this worker; a private kit's warm comes after its verify, so
   // a retry still owes it.
   const verifyFirst = !!next.uk.private_model && o.verify;
-  let warm: NonNullable<Updated["warm"]> = next.uk.warm && (!retrying || verifyFirst) ? "warmed" : "no_warm_step";
+  let warm: NonNullable<Updated["warm"]> = next.uk.warm && (!retrying || verifyFirst || o.backgroundWarm) ? "warmed" : "no_warm_step";
+  let warmRef: string | undefined;
   if (v === null) {
     if (finishing) throw changedUpdate(finishing.status);
     requireOriginalHome();
@@ -1296,7 +1334,9 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
       if (o.verify) requireModelFiles(next, model);
       // A private kit's folder its selection cannot match: never warmed or verified (the warm starts the engine on it).
       requirePrivateFolder(next, model);
-      if (warm === "warmed" && !verifyFirst) {
+      if (warm === "warmed" && !verifyFirst && o.backgroundWarm) {
+        warmRef = updateWarmRef(next, model);
+      } else if (warm === "warmed" && !verifyFirst) {
         // Under --no-verify the warm starts a private kit's engine only on files the new kit's own verify that passed
         // bound, every one of them as it was then. A verify of the kit in use never stands in for it.
         const folder = model;
@@ -1309,7 +1349,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     if (background) {
       requireOriginalHome();
       confirmOffer();
-      const started = await verifyKit(next.dir, { model, post: o.post, last: false, detach: true, allowUnread: o.allowUnread, by: "update",
+      const started = await verifyKit(next.dir, { model, post: o.post, last: false, detach: true, allowUnread: o.allowUnread, by: "update", warmRef,
         beforeLaunch: o.fromSelection ? requireSameAttempt : undefined }, io, d);
       return verifying(started.data);
     }
@@ -1519,9 +1559,11 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
     ...(u.verify?.post_unconfirmed ? ["  " + unconfirmedReport(readRun(u.run_id), u.verify.retry_after_s)] : []),
     ...(u.verify?.post_failed ? [noSend ? "  An earlier attempt to send the numbers failed. This update did not retry it." : "  " + failedSend(lastVerifyNext(u.current.dir, serveModel(u), u.verify.sha256))] : []),
   ];
-  const restart = "A service that names a kit folder stays on that kit. To follow updates, restart with the kit home";
+  const restart = "A service that names a kit folder stays on that kit. To use the selected kit, restart with the kit home";
+  const currentRun = `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}.`;
+  const otherRun = "For a kit you own from another run, pull and verify it separately.";
   // --check off Linux: what it found, then where the update runs. No serve line or update line this machine cannot run.
-  if (u.runs_here === false && u.state === "up_to_date") return `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}. Nothing to do.\n  ${where}`;
+  if (u.runs_here === false && u.state === "up_to_date") return `${currentRun} ${otherRun}\n  ${where}`;
   if (u.runs_here === false && u.state === "available") {
     return `Run ${u.run_id} lists a ${u.ready_to_take ? "ready" : "different"} kit: ${u.newest!.kit_id} (${REASON_WORDS[u.newest!.reason]}${gainWords(u.newest!.gain)}).${u.ready_to_take ? "" : ` Access is unconfirmed. Check the original run at ${u.run_page ?? runPage(u.run_id)}`}\n  ${where}`;
   }
@@ -1539,9 +1581,9 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
           const preview = commandLine([selfBin(), "--json", ...u.serve.slice(1)]);
           return `Checked kit ${u.current.kit_id} is the newest. Nothing was switched.\n  Preview this kit without starting it\n  ${preview}\n  To switch the kit home, run ${change}`;
         }
-        return `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}. No new verification ran. This check does not inspect running services.\n  Serve it with:\n  ${serve}\n  Run \`${change}\` once without --check to set up its kit home, so later updates need only a restart.`;
+        return `${currentRun} No new verification ran. This check does not inspect running services.\n  ${otherRun}\n  Serve it with:\n  ${serve}\n  Run \`${change}\` once without --check to set up its kit home.`;
       }
-      return `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}. No new verification ran. This check does not inspect running services.\n  Serve it from its home, so later updates need only a restart:\n  ${serve}`;
+      return `${currentRun} No new verification ran. This check does not inspect running services.\n  ${otherRun}\n  Serve the selected kit from its home\n  ${serve}`;
     case "available": {
       const listed = `Run ${u.run_id} lists a ${u.ready_to_take ? "ready" : "different"} kit: ${u.newest!.kit_id} (${REASON_WORDS[u.newest!.reason]}${gainWords(u.newest!.gain)}).`;
       if (u.prior_check) {
@@ -1557,16 +1599,27 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
             : "The previous verification did not pass.",
           unconfirmed: "The previous verification could not be confirmed. Check the original kit and model folders.",
         };
+        if (u.prior_check.phase === "warming") {
+          state.running = "Warm-up is running. Verification has not started.";
+          state.failed = (u.prior_check.signal ? `Warm-up ended on signal ${u.prior_check.signal}.` : "Warm-up failed.") +
+            " Verification did not start. Check the warm-up log before retrying.";
+          state.interrupted = (u.prior_check.code === "kit_step_timeout" ? "Warm-up reached its time limit." : "Warm-up stopped.") +
+            " Verification did not start.";
+        }
         return [listed, state[u.prior_check.state],
           ...(read ? [u.prior_check.state === "starting" ? "  Check the update again" :
             "  Read that check without sending a report or switching kits", "  " + nextLine(read)] : []),
-          ...(u.retry_check ? ["  After review and approval, start a new local verification on idle GPUs", "  " + nextLine(u.retry_check)] : []),
+          ...(u.retry_check ? [u.retry_check.arguments["background-warm"]
+            ? "  After approval, verify on idle GPUs in the background. A public kit can warm up first."
+            : "  After review and approval, start a new local verification on idle GPUs", "  " + nextLine(u.retry_check)] : []),
         ].join("\n");
       }
       if (!u.ready_to_take) return listed + ` Access is unconfirmed. Check the original run at ${u.run_page ?? runPage(u.run_id)}`;
       if (u.take) return listed +
         "\n  Review the kit ID and listing. The CLI checks the signed files here before switching." +
-        "\n  After approval, download and verify it on an idle GPU" +
+        (u.take.arguments["background-warm"]
+          ? "\n  After approval, download it and verify in the background on idle GPUs. A public kit can warm up first"
+          : "\n  After approval, download and verify it on an idle GPU") +
         (u.take.arguments.detach ? ". Review the result before switching." : " and switch only if it passes.") +
         "\n  " + nextLine(u.take);
       const [read] = updateNext(u, { detach, json: false, noSend });
@@ -1584,7 +1637,9 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
         "Confirm the original kit and model folders before reading progress. Do not repeat the update to check status.",
       ].join("\n");
       return [
-        refreshing
+        u.phase === "warming"
+          ? `Warming kit ${u.new_kit.kit_id} in the background before verification. The selected kit has not changed.`
+          : refreshing
           ? `The home still selects kit ${u.current.kit_id}. Verification is running. This check did not inspect running services.`
           : `The new kit ${u.new_kit.kit_id} of run ${u.run_id} is being verified on this machine, in the background. Nothing was switched: kit ${u.current.kit_id} stays in use.`,
         `  ${reportingChoice(u.reportChoice)}${noSend ? " --no-send cannot change that choice." : ""}`,
@@ -1635,14 +1690,15 @@ export function updateCommand(d: KitDeps = {}): Command {
       { name: "no-send", type: "boolean", description: "Keep error reports and verification numbers here. The requested check or download still runs. Use it without --post. An earlier verification can still finish sending." },
       { name: "post", type: "boolean", description: "Send the new kit's verify numbers (rightnow-verify.v1) to the run." },
       { name: "detach", type: "boolean", description: "Linux only. Warm the new kit if it has a warm step, then start its verify in the background and answer data.state verifying. A private kit warms only after that verify passed, before the switch. To read progress and the reporting choice, use kit verify --last on the new folder. Continuing the update can switch kits. Over MCP the verify always starts this way." },
+      { name: "background-warm", type: "boolean", description: "With --check, prepare a local update that can warm a public kit and verify it in the background after disconnect. Review the returned command before using it. A private kit still warms only after verification, before switching." },
       ALLOW_UNREAD_PARAM,
       SHARED_PARAM,
     ],
-    booleans: ["check", "back", "no-verify", "no-send", "post", "detach", "retry-check", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name],
+    booleans: ["check", "back", "no-verify", "no-send", "post", "detach", "background-warm", "retry-check", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name],
     readOnly: false,
     changesMachine: true,
     async run(p, io) {
-      only(p, ["model", "check", "back", "expect-previous", "expect-kit", "from-selection", "from-offer", "finish-update", "retry-check", "no-verify", "no-send", "post", "detach", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name]);
+      only(p, ["model", "check", "back", "expect-previous", "expect-kit", "from-selection", "from-offer", "finish-update", "retry-check", "no-verify", "no-send", "post", "detach", "background-warm", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name]);
       // Someone looking to update the CLI itself also needs to know how that differs from a kit update.
       if (p.words[1] === undefined) {
         if (str(p, "expect-previous") !== undefined || bool(p, "back")) {
@@ -1654,7 +1710,7 @@ export function updateCommand(d: KitDeps = {}): Command {
       const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"),
         expectPrevious: str(p, "expect-previous"), expectKit: str(p, "expect-kit"), fromSelection: str(p, "from-selection"), fromOffer: str(p, "from-offer"),
         finishUpdate: str(p, "finish-update"), retryCheck: bool(p, "retry-check"), verify: !bool(p, "no-verify"), post: bool(p, "post"), noSend: bool(p, "no-send"),
-        allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), detach: bool(p, "detach"), shared: bool(p, SHARED_PARAM.name) };
+        allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), detach: bool(p, "detach"), backgroundWarm: bool(p, "background-warm"), shared: bool(p, SHARED_PARAM.name) };
       if (o.check && o.back) throw usage("--check and --back do not go together.");
       if (o.post && !o.verify) throw usage("--post sends the verify's numbers, so it needs the verify (drop --no-verify).");
       if (o.detach && !o.verify) throw usage("--detach runs the new kit's verify in the background, so it needs the verify (drop --no-verify).");

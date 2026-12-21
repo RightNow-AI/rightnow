@@ -150,7 +150,10 @@ describe("sign-in an agent can finish", () => {
     expect(first.doc.next?.[0]?.argv.join(" ")).toBe(human.wait_command);
     expect(human.link).not.toContain("code=");
     expect(human.code).toBe("BCDF-GHJK");
-    expect(human.say).toBe(`Open ${human.link}, enter the code BCDF-GHJK and press Authorize. Only the workspace owner can authorize this terminal. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit.`);
+    expect(human.say).toStartWith(`Open ${human.link}, enter the code BCDF-GHJK and press Authorize. Only the workspace owner can authorize this terminal.`);
+    expect(human.say).toContain("For kit downloads only");
+    expect(human.say).toContain("RIGHTNOW_TOKEN");
+    expect(human.say).toContain("cannot check a model or start a run");
     expect(first.out).not.toContain("the workspace owner, on this computer");
     expect(first.out).not.toContain("confirm it's you first");
   });

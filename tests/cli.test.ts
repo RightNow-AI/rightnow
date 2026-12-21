@@ -135,7 +135,7 @@ describe("the command line", () => {
       "  NO_COLOR=1                No colour.",
       "  RIGHTNOW_NO_BROWSER=1     Use a device code for sign-in.",
       "  RIGHTNOW_CONFIG_DIR=PATH  The sign-in's folder (full path), one per workspace.",
-      "  RIGHTNOW_PROFILE=NAME     Keep this local profile for follow-up commands.",
+      "  RIGHTNOW_PROFILE=NAME     Keep this local profile for model checks and runs.",
       "  RIGHTNOW_TOKEN            Overrides the saved sign-in. Keep it private.",
       "  RIGHTNOW_KEYCHAIN=off     Store the sign-in in a private file.",
       "  HTTPS_PROXY               Use your network's HTTPS proxy.",
@@ -269,7 +269,8 @@ describe("the command line", () => {
       "  To resume, use the same run ID, workspace slug and workspace ID.",
       "",
       "Options:",
-      "  --watch                    Follow the run until it ends.",
+      "  --watch                    Follow the run and its kit.",
+      "                             See the result before deciding whether to buy.",
       "                             Use separately from --wait, --until and --timeout.",
       "                             Ctrl-C stops local updates.",
       "  --wait                     Wait until the run moves, then print it.",
@@ -292,6 +293,9 @@ describe("the command line", () => {
       "                             Use your own terminal without --wait or --watch.",
       "  --resume NAME              Read the saved run once from the same profile.",
       "                             Use this instead of a run ID in your own terminal.",
+      "  --agent-config             With --resume, print one MCP entry for status.",
+      "                             Keep it private. It includes the run ID, workspace",
+      "                             ID, slug and checks. No settings are written.",
       "  --revision COMMIT          Check the original model commit on this run.",
       "                             Use all 40 lowercase hexadecimal characters.",
       "                             Keep this option when resuming.",
@@ -350,6 +354,10 @@ describe("the command line", () => {
       const lines = commandHelp(c, 80).split("\n");
       const name = c.words.join(" ");
       expect(lines[0]!.startsWith(`Usage: rightnow ${name} [OPTIONS]`), name).toBe(true);
+      if (name === "stop" || name === "withdraw") {
+        expect(lines.filter(l => l.trim() === "rightnow whoami --json"), name).toHaveLength(1);
+        expect(lines.some(l => l.trim() === "Match the ID under workspace from"), name).toBe(true);
+      }
       // The last two rows, aligned with the command's own options.
       const json = lines.find((l) => l.startsWith("  --json "))!;
       expect(lines, name).toContain("  -h, --help".padEnd(json.indexOf("One")) + "Show this message and exit.");
@@ -361,7 +369,7 @@ describe("the command line", () => {
         } else expect(l.length, `${name}: ${l}`).toBeLessThanOrEqual(80);
         expect(l, name).not.toMatch(/[;–—`]|\bdata\.|\bhuman\.|\bthe person\b/u);
         if (l.trim() === "rightnow whoami --json") {
-          expect(["check", "optimize", "run", "runs", "logs", "trace upload", "kit pull", "deploy", "profile save"]).toContain(name);
+          expect(["check", "optimize", "run", "runs", "logs", "stop", "withdraw", "trace upload", "kit pull", "deploy", "profile save"]).toContain(name);
           expect(lines.some((row) => row.trimStart().startsWith("--workspace-id ID ")), name).toBe(true);
         } else if (name === "withdraw" && l.includes("--json") && l !== json) {
           expect(l).toContain("Agents, pipes and --json only return the run page.");
@@ -392,6 +400,16 @@ describe("the command line", () => {
     }
   });
 
+  test("a captured saved-run handoff discloses no entry or local name", () => {
+    const args = ["run", "--resume", "sample-quiet", "--agent-config"];
+    const human = run(...args, "--human");
+    expect(human.out).toBe("");
+    expect(human.err.trim().split("\n")).toEqual(["Print a saved run entry only in your own interactive terminal."]);
+    const agent = run(...args, "--json");
+    expect(JSON.parse(agent.out)).toMatchObject({ ok: false, exit: 2, error: { code: "usage" } });
+    expect(agent.out + agent.err + human.err).not.toMatch(/sample-quiet|mcpServers|--run-only/);
+  });
+
   test("a mistake's second line moves the person on, and --json keeps the agent's hint", () => {
     const typo = run("logn", "--human");
     expect(typo.code).toBe(2);
@@ -409,7 +427,7 @@ describe("the command line", () => {
     expect(run("help", "help", "--human").out).toBe(run("--help").out);
     const flag = run("version", "--short", "--human");
     expect(flag.err).toContain("\n  This command takes no flags.\n  Try: rightnow version --help\n");
-    expect(run("doctor", "--gpu", "b200", "--human").err).toContain("\n  Flags: --for\n  Try: rightnow doctor --help\n");
+    expect(run("doctor", "--gpu", "b200", "--human").err).toContain("\n  Flags: --for, --kit-dir\n  Try: rightnow doctor --help\n");
     // The agent's hints are the same as before, word for word, with the command meant named first when there is one.
     expect(JSON.parse(run("logn", "--json").out).error.hint).toBe("Did you mean `rightnow login`? Run `rightnow --help` for the list.");
     expect(JSON.parse(run("version", "--short", "--json").out).error.hint).toBe("This command takes no flags but --json.");
@@ -475,20 +493,23 @@ describe("the command line", () => {
       "  rightnow setup agent --target codex",
       "",
       "Options:",
-      "  --config        Print the MCP entry for an agent's host, then exit. Starts no",
-      "                  server. It names this binary by its full path, or from npm the",
-      "                  rightnow command (on Windows through cmd). Use --human to put",
-      "                  mcpServers at the top level. With --json or automatic JSON",
-      "                  output in an agent shell, read data.mcpServers. Codex",
-      "                  config.toml needs TOML. Do not paste this JSON there.",
-      "  --version-only  Offer only rightnow_version. Use it to check the connection",
-      "                  without signing in.",
-      "  --plan-only     Offer only rightnow_version and rightnow_check_preview.",
-      "                  Preview locally. No sign-in, file or GPU lookup. In Codex,",
-      "                  keep --plan-only in args and list only these two tools in",
-      "                  enabled_tools.",
-      "  --json          One JSON document on stdout, for agents.",
-      "  -h, --help      Show this message and exit.",
+      "  --config           Print the MCP entry for an agent's host, then exit. Starts",
+      "                     no server. It names this binary by its full path, or from",
+      "                     npm the rightnow command (on Windows through cmd). Use",
+      "                     --human to put mcpServers at the top level. With --json or",
+      "                     automatic JSON output in an agent shell, read",
+      "                     data.mcpServers. Codex config.toml needs TOML. Do not paste",
+      "                     this JSON there.",
+      "  --version-only     Offer only rightnow_version. Use it to check the connection",
+      "                     without signing in.",
+      "  --plan-only        Offer only rightnow_version and rightnow_check_preview.",
+      "                     Preview locally. No sign-in, file or GPU lookup. In Codex,",
+      "                     keep --plan-only in args and list only these two tools in",
+      "                     enabled_tools.",
+      "  --run-only RUN_ID  Read one run with your sign-in. For the required workspace",
+      "                     and optional checks, use --run-only --help.",
+      "  --json             One JSON document on stdout, for agents.",
+      "  -h, --help         Show this message and exit.",
       "",
       "Example:",
       "  rightnow mcp --config --human",
@@ -507,6 +528,9 @@ describe("the command line", () => {
           { name: "config", description: "Print the MCP entry for an agent's host, then exit. Starts no server. It names this binary by its full path, or from npm the rightnow command (on Windows through cmd). Use --human to put mcpServers at the top level. With --json or automatic JSON output in an agent shell, read data.mcpServers. Codex config.toml needs TOML. Do not paste this JSON there." },
           { name: "version-only", description: "Offer only rightnow_version. Use it to check the connection without signing in." },
           { name: "plan-only", description: "Offer only rightnow_version and rightnow_check_preview. Preview locally. No sign-in, file or GPU lookup. In Codex, keep --plan-only in args and list only these two tools in enabled_tools." },
+          { name: "run-only", description: expect.stringContaining("rightnow_run_status") },
+          ...["workspace", "workspace-id", "revision", "run-model-sha256", "run-page-sha256", "run-settings"].map(name =>
+            ({ name, description: expect.stringContaining("--run-only") })),
         ],
       },
     });

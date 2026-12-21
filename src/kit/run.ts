@@ -1,6 +1,7 @@
 import { current, kitKeyOnly, kitKeySet, type Env, type Session } from "../auth/session.ts";
 import { actionAdvice, answeredNo, upgradeAdvice, proxyStep } from "../api/client.ts";
-import { CliError, usage } from "../core/errors.ts";
+import { CliError, isWorkspaceMismatch, usage } from "../core/errors.ts";
+import { expectedWorkspace, pinOf } from "../core/read-workspace.ts";
 import { ERRORS, isErrorCode } from "../core/codes.ts";
 import type { Command, Param } from "../commands.ts";
 import { bool, num, only, req, str, type Parsed } from "../core/args.ts";
@@ -14,10 +15,10 @@ import { event, fmt, nextLine, nextStep, selfArgv, selfBin, shellQuote, table, t
 import { doctor, type Report } from "../machine/doctor.ts";
 import { colourOn, marks, paintLines, rows as styleRows } from "../core/style.ts";
 import { lostWithKit, REASON_WORD, reasonLine, WORDS } from "../verify/verdict.ts";
-import { bodySha, buildVerify, readVerifySnapshot, VERDICTS, type LoadRow, type Side, type Verdict, type VerifyBody } from "../verify/report.ts";
+import { bodySha, buildVerify, NEW_READER, newReaderNeeded, notJudged, readingFigure, readRecordResult, readVerifySnapshot, VERDICTS, type LoadRow, type NotJudged, type RecordSnapshot, type Side, type Verdict, type VerifyBody } from "../verify/report.ts";
 import { engineInstall, installSteps, type EngineLines } from "./engine.ts";
 import { readBom, type KitBom } from "./bom.ts";
-import { canRepeatReport, deliverReport, detachedPostUnknown, lostDelivery, outstandingWait, readRun, reportUnavailable, uncertainPost, unconfirmedReport } from "./verification-post.ts";
+import { canRepeatReport, deliverReport, detachedPostUnknown, lostDelivery, outstandingWait, readRun, reportUnavailable, uncertainPost, unconfirmedReport, type ReportWorkspace } from "./verification-post.ts";
 import { KIT_KEYS } from "./keys.ts";
 import { MANIFEST_FILE, sha256File } from "./pull.ts";
 import { basename, dirname, join, resolve } from "node:path";
@@ -93,7 +94,8 @@ import type { Manifest } from "./manifest.ts";
 import { answers, healthUrl, kitOnText, servePort, readLog, STAYS_OFF, watchKit, type KitOn, type OffWhy } from "./on.ts";
 import { sendReport, verifyCrashed } from "./report.ts";
 import { selectionOf, startedHere, stopLine, type StartSystem } from "./deploy-start.ts";
-import { ensureVerifyWork, shownSelection, verifyWork, type UkKit } from "./uk.ts";
+import { ensureVerifyWork, isRecordKit, shownSelection, verifyWork, type RecordKit, type UkKit } from "./uk.ts";
+import { metricWords, withKit, type Metric } from "./contract.ts";
 import { downloadLine, MODEL_LIST, modelFilesMissing, modelFilesShort, modelListPaths, privateFolderProblem, requireModelFiles, requirePrivateFolder, selectionAt, selectionDiffers, selectionWords, shortWords, signedModelFiles, type ModelFiles, type SelectionProblem } from "./weights.ts";
 
 /**
@@ -343,7 +345,7 @@ function privateExtra(extra: readonly string[] | undefined): void {
     "Nothing was started. Its engine listens on 127.0.0.1 on this machine only. Give no words after the double dash, or exactly --port and a port from 1 to 65535.");
 }
 
-async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "verify">, o: StepOptions, d: KitDeps): Promise<StepOut> {
+async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "verify">, o: StepOptions, d: KitDeps, beforeWarm?: () => void): Promise<StepOut> {
   const env = d.env ?? process.env;
   if ((name === "serve" || name === "rollback") && kit.uk.private_model) privateExtra(o.extra);
   const { folder: model, from: model_from } = resolveModel(o.model, env, kit.uk.model, !!kit.uk.private_model);
@@ -351,7 +353,7 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
   const machine = kitDevices(await kitMachine(kit, d), env, serveNeed);
   let modelNotice: ModelNotice | undefined;
   let environmentNotice: string | undefined;
-  let beforeUse: (() => void) | undefined;
+  let beforeUse = name === "warm" ? beforeWarm : undefined;
   // What follows the double dash reaches the engine: for an optimized kit's own program, only where it listens.
   if (name === "serve" && kit.uk.optimized) listenOnly(kit, model, o.extra);
   // A public optimized kit serves only after its own verify passed on this model folder, the folder unchanged since
@@ -468,7 +470,10 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
   // A private kit's warm starts its engine on the folder: only after its own verify that passed bound the folder, as it is
   // now. Its order is verify, then warm, then serve. A public kit warms before its verify, as before.
   if (name === "warm" && kit.uk.private_model) {
-    beforeUse = () => requirePrivateBinding(kit, model, undefined, { warm: true });
+    beforeUse = () => {
+      beforeWarm?.();
+      requirePrivateBinding(kit, model, undefined, { warm: true });
+    };
     beforeUse();
   }
   // warm starts an engine beside whatever runs: never on a GPU in use. serve and rollback are the engine itself.
@@ -528,7 +533,8 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
     return watch;
   } : undefined;
   try {
-    const run = await runStep(kit, step, { io: o.io, lostLog: () => watch?.lostLog(), model, extra: o.extra, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, beforeUse, watchPrivate });
+    const run = await runStep(kit, step, { io: o.io, lostLog: () => watch?.lostLog(), model, extra: o.extra, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, beforeUse, watchPrivate,
+      ...(beforeWarm && !o.io.sessionWarm && { hangup: "ignore" as const }) });
     // The stock program was written for the kit's engine build: a newer one can refuse one of its flags. Then stock did
     // not start either, and that is the build's doing, never the kit's: the same way back. Only an end within the kit's own
     // ready time reads so: a stock server that served for a week and then exited gets the plain exit line. It runs as
@@ -545,9 +551,9 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
 
 const VERDICT_WORDS: Record<Verdict, string> = {
   verified: WORDS.verified!,
-  below_our_measure: `${WORDS.below_speed!} Keep stock serving until then.`,
+  below_our_measure: WORDS.below_speed!,
   not_comparable: "Shown on the run's page as reported by you: the verdict holds only on the GPU type, engine build and model files the kit was made for.",
-  failed: "Recorded. We reproduce a failure that is the kit's on the same GPU. The run page shows what comes next. Keep stock serving until then.",
+  failed: "Recorded. Keep stock serving. The run page shows the next step.",
 };
 
 export const RECEIPT_LOST = "RightNow received the report. The verdict could not be saved in its usual place. Check the original run. Do not send this report again.";
@@ -603,7 +609,7 @@ export function pricedMissing(priced: readonly number[] | null, loads: readonly 
   if (!priced) return [];
   return priced.filter((n) => {
     const l = loads.find((x) => x.in_flight === n);
-    return unconfirmed.includes(n) || !l || l.gain === null || l.stock?.tok_s_per_user == null || l.ours?.tok_s_per_user == null;
+    return unconfirmed.includes(n) || !l || l.gain === null || readingFigure(l.stock) === null || readingFigure(l.ours) === null;
   });
 }
 
@@ -701,6 +707,8 @@ function checkVerificationActive(signal?: AbortSignal): void {
 }
 
 interface VerifyOptions {
+  /** Check the original local deployment after warm-up and under the measurement lock. */
+  afterWarm?: () => void;
   /** Only a separately requested foreground local check may replace an unresolved send. */
   preserveReport?: boolean;
   /** A saved read by Update can only use its original background verification. */
@@ -715,9 +723,14 @@ interface VerifyOptions {
   allowUnread?: boolean;
   reportSha256?: string;
   retryReport?: boolean;
+  reportWorkspace?: ReportWorkspace;
 }
 
 function checkReportChoice(o: VerifyOptions): void {
+  if (o.reportWorkspace && (!o.last || !o.post || !o.model?.trim() || !o.reportSha256)) {
+    throw usage("Workspace checks apply to a reviewed report only. Use --last, --post, --model and --report-sha256 together.",
+      "To read the saved result locally, use --last with the original folders and omit both workspace options.");
+  }
   if (o.retryReport && (!o.last || !o.post || !o.model?.trim() || !o.reportSha256)) {
     throw usage("--retry-report needs --last, --post, --model and --report-sha256.",
       "Review the saved check first. Only approve a retry when post_recovery is review_required.");
@@ -730,13 +743,10 @@ function checkReportChoice(o: VerifyOptions): void {
 }
 
 // Recognize the signed format before starting a check, even if there is no saved result.
-// The files stay available for inspection, a manual rollback or a newer reader.
-const NEW_READER = "This version of rightnow cannot read this kit's check.";
+// The files stay available for inspection, a manual rollback or a newer reader. Only a first version kit's check format
+// can be one this CLI does not know: a second version kit's check is read in its own record (readRecordResult).
 export function requireVerifyReader(kit: Pick<LocalKit, "uk">): void {
-  if (kit.uk.needsNewReader) {
-    throw new CliError("cli_outdated", NEW_READER, "refused",
-      `No check was started or sent. Any saved result is unchanged. ${upgradeAdvice()} Read an existing result with --last before measuring again.`);
-  }
+  if (kit.uk.needsNewReader) throw newReaderNeeded();
 }
 
 /** A conflicting history is never a request for deploy to start another measurement. */
@@ -787,9 +797,15 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
   const reviewed = o.reportSha256;
   const kit = opened ?? (await openKit(dir, d.keys ?? KIT_KEYS));
   requireVerifyReader(kit);
+  // This is the road to a verdict, a report and a switch: a second version kit's result gives none of them (kit verify
+  // reads its numbers by recordVerify). Refused before anything runs.
+  if (isRecordKit(kit.uk)) throw notJudged();
   if (!o.last) requireLinux(kit.manifest.run_id, d.platform);
   const delegated = o.preserveReport || (d.env ?? process.env)[DETACHED_ENV] === "1";
-  const beforeMeasure = !o.last && (o.post || delegated) ? () => checkNewVerification(kit) : undefined;
+  const beforeMeasure = !o.last && (o.post || delegated || o.afterWarm) ? () => {
+    checkNewVerification(kit);
+    o.afterWarm?.();
+  } : undefined;
   beforeMeasure?.();
   const machine = kitDevices(await kitMachine(kit, d), d.env ?? process.env);
   checkVerificationActive(io.signal);
@@ -847,7 +863,8 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
       // A verify started in the background without --post crashed: --last --post tells RightNow now. One started with
       // --post told it itself, when it crashed.
       const worker = readDetached(kit);
-      const crashed = worker?.kit_dir === kit.dir && !worker.post && detachedEnd(kit)?.crashed === true;
+      const crashed = worker?.kit_dir === kit.dir && !worker.post && detachedEnd(kit)?.crashed === true &&
+        (!worker.warm_ref || detachedPhase(kit) !== "warming");
       // Approval of a saved report never authorizes a later crash notification.
       if (reviewed === undefined && crashed && o.post) {
         postMaySend(true, machine, d.env ?? process.env);
@@ -962,7 +979,7 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
     return result(false, null);
   }
   if (previous === "blocked") {
-    if (o.post) throw lostDelivery(kit.manifest.run_id);
+    if (o.post) throw lostDelivery(kit.manifest.run_id, undefined, undefined, o.reportWorkspace);
     return { ...result(false, null), ...uncertainPost(undefined) };
   }
   // A saved receipt says what happened then. It cannot establish which copy ran,
@@ -1000,7 +1017,7 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
     if (!o.post || !shareable) return { ...result(false, null), ...uncertainPost(delay),
       ...(recoverable && { post_recovery: "review_required" as const }) };
     if (!recoverable || reviewed === undefined || !o.retryReport) {
-      throw lostDelivery(kit.manifest.run_id, delay);
+      throw lostDelivery(kit.manifest.run_id, delay, undefined, o.reportWorkspace);
     }
   } else if (o.retryReport) {
     // A previously copied recovery command is never permission for a first send.
@@ -1045,8 +1062,8 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
       if (!(e instanceof CliError)) throw e;
       if (e.code === "call_cancelled" || e.code === "verify_not_run") throw e;
       if (e.code === "kit_busy") throw reportBusy(e.message, show, !!previous);
-      if (e.data?.post_unconfirmed || e.code === "local_write" || e.code === "other_workspace") throw e;
-      if (previous) throw lostDelivery(kit.manifest.run_id, outstandingWait(previous));
+      if (e.data?.post_unconfirmed || e.code === "local_write" || isWorkspaceMismatch(e)) throw e;
+      if (previous) throw lostDelivery(kit.manifest.run_id, outstandingWait(previous), undefined, o.reportWorkspace);
       // A denied upload must not offer the same write again. Keep the local review
       // in the hint only. A separate read can propose sharing again.
       if (e.code === "owner_only" || e.code === "kit_key_only" || e.data?.owner_only === true) {
@@ -1079,7 +1096,7 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
     // new review, never a network failure or permission to send other numbers.
     const beforeSend = () => {
       if (io.signal?.aborted && previous) {
-        const read = readRun(kit.manifest.run_id);
+        const read = readRun(kit.manifest.run_id, o.reportWorkspace);
         const wait = outstandingWait(previous);
         throw new CliError("call_cancelled", "Stopped the retry. This command could not confirm the earlier report.", "stopped",
           unconfirmedReport(read, wait), { data: uncertainPost(wait), next: [read], retry: false });
@@ -1102,7 +1119,7 @@ export async function verifyCommand(dir: string, o: VerifyOptions, io: Io, d: Ki
       // Recheck after a session refresh. After dispatch keep the actual answer
       // even when the caller has stopped waiting.
       const { reply, dispatched } = await deliverReport({ kit, session, result: resultSha, body, previous, beforeSend, current: unchanged,
-        timeoutMs: d.postMs ?? VERIFY_POST_MS }).catch(sendError);
+        expected: o.reportWorkspace, timeoutMs: d.postMs ?? VERIFY_POST_MS }).catch(sendError);
       const word = reply?.verdict;
       const why = reply?.reason;
       const sent = result(true, known(word), typeof why === "string" && REASON_WORD.test(why) ? why : null);
@@ -1285,12 +1302,23 @@ export function otherHomeModel(kit: LocalKit, folder: string): CliError {
  * binds: a verify of another kit, the kit in use before a switch too, never does, and neither does a home's saved
  * selection alone. Read on this machine only, never sent.
  */
-export type OwnVerify = "bound" | "not_verified" | "folder_unbound" | "other_folder" | "folder_changed" | "verify_unfinished" | "verify_failed" | "folder_unnamed";
+export type OwnVerify = "bound" | "not_verified" | "folder_unbound" | "other_folder" | "folder_changed" | "verify_unfinished" | "verify_failed" | "folder_unnamed" | "not_judged";
 export type Unverified = Exclude<OwnVerify, "bound">;
 
 export function ownVerify(kit: LocalKit, folder: string | null): OwnVerify {
   const worker = readDetached(kit);
   const running = () => verifyRunning(kit) || verifyUnfinished(kit) || (!!worker && detachedAlive(worker));
+  // A second version kit's kept result is read in its own record, and gives its numbers and no verdict: never bound.
+  if (isRecordKit(kit.uk)) {
+    if (running()) return "verify_unfinished";
+    if (!hasVerifyOut(kit)) return "not_verified";
+    try {
+      readRecordResult(kit);
+    } catch {
+      return "verify_failed";
+    }
+    return "not_judged";
+  }
   const kept = readVerifyModel(kit);
   if (!kept) return running() ? "verify_unfinished" : verifyModelPresent(kit) || hasVerifyOut(kit) ? "folder_unbound" : "not_verified";
   if (copyOfCheck(kit, kept) !== "same") return "folder_unbound";
@@ -1318,7 +1346,11 @@ const UNVERIFIED_WORDS: Record<Unverified, string> = {
   verify_unfinished: "The kit's newest verify is still running or did not finish.",
   verify_failed: "The kit's newest verify did not pass on this machine.",
   folder_unnamed: "No model folder was named, and the kit in use has no verify that says which folder it serves.",
+  not_judged: "The kit's verify result is read in its own measure record, and this CLI gives no verdict on it.",
 };
+
+/** For not_judged no verify helps: the next is stock, and the words say why. */
+const NOT_JUDGED_STEP = "This CLI reads this kit's verify result as numbers and gives no verdict on it, so another verify would not change this.";
 
 /**
  * Where an optimized kit's engine listens is the one choice after the double dash: --host and --port, as --host H or
@@ -1345,9 +1377,10 @@ export function unverifiedStart(kit: LocalKit, folder: string, why: Unverified, 
   const stock = serverLine("rollback", kit.dir, folder, extra);
   // A process manager that runs as another user, or with another cache folder, reads none of a person's verify.
   const elsewhere = why === "not_verified" ? " A verify is kept in the cache folder of the user who ran it. Start the kit as that user, with the same XDG_CACHE_HOME, or verify it as this one." : "";
+  const step = why === "not_judged" ? NOT_JUDGED_STEP : `Verify it on an idle GPU with ${nextLine(verify)}, then start it again.`;
   return new CliError("start_refused", `${UNVERIFIED_WORDS[why]} The kit was not started.`, "refused",
-    `Nothing was started. An optimized kit serves only after its own verify passed on this model folder.${elsewhere} Verify it on an idle GPU with ${nextLine(verify)}, then start it again.\nTo run stock instead, stop the existing server before reusing its port.\n  ${stock}`,
-    { next: [verify], data: { state: "withheld", ran: false, reason: why, stock_line: stock, ...modelAdvice(kit, folder, "unconfirmed") } });
+    `Nothing was started. An optimized kit serves only after its own verify passed on this model folder.${elsewhere} ${step}\nTo run stock instead, stop the existing server before reusing its port.\n  ${stock}`,
+    { ...(why === "not_judged" ? {} : { next: [verify] }), data: { state: "withheld", ran: false, reason: why, stock_line: stock, ...modelAdvice(kit, folder, "unconfirmed") } });
 }
 
 /**
@@ -1358,16 +1391,17 @@ export function unverifiedSwitch(kit: LocalKit, folder: string | null, why: Unve
   const verify = verifyNext(kit.dir, folder);
   const which = back ? "the kit before" : "the new kit";
   const then = back ? "go back again" : "run the update again";
-  const step = why === "folder_unnamed"
+  const step = why === "not_judged" ? NOT_JUDGED_STEP : why === "folder_unnamed"
     ? `Name the folder this kit home serves with --model and ${then}. If ${which} has no verify on that folder, verify it there first on an idle GPU with ${nextLine(verify)}`
     : `Verify ${which} on an idle GPU with ${nextLine(verify)}, then ${then}.`;
   return new CliError("start_refused", `${UNVERIFIED_WORDS[why]} Nothing was switched.`, "refused",
     `Nothing was switched. Running servers were left alone. A kit is switched to only after its own verify passed on this model folder. ${step}`,
-    { next: [verify], data: { state: "withheld", ran: false, reason: why, ...modelAdvice(kit, folder, "unconfirmed") } });
+    { ...(why === "not_judged" ? {} : { next: [verify] }), data: { state: "withheld", ran: false, reason: why, ...modelAdvice(kit, folder, "unconfirmed") } });
 }
 
 /** What a serve preview says when a start would be refused (ownVerify): nothing ran, why, and the verify first. */
 function unverifiedPreview(why: Unverified, verifyLine: string, line: string): string {
+  if (why === "not_judged") return ["Nothing ran. This is a preview.", UNVERIFIED_WORDS[why], "This kit serves only after its own verify passed on this model folder.", NOT_JUDGED_STEP].join("\n");
   return [
     "Nothing ran. This is a preview.",
     UNVERIFIED_WORDS[why],
@@ -1647,11 +1681,11 @@ function changedLine(b: VerifyBody): string | null {
   const p = b.ours?.parity;
   if (!p || p.grade === null || !(p.grade === "differs" || (b.sold_grade === "exact" && p.grade !== "exact"))) return null;
   const counted = p.prompts !== null && p.same !== null ? `, ${p.same} of ${p.prompts} check prompts the same` : "";
-  return `Yes: with the kit the engine answered ${GRADE_WORDS[p.grade]}${b.sold_grade ? ` (sold ${b.sold_grade})` : ""}${counted}. We will reproduce it and fix it.`;
+  return `Yes: with the kit the engine answered ${GRADE_WORDS[p.grade]}${b.sold_grade ? ` (sold ${b.sold_grade})` : ""}${counted}.`;
 }
 
 const NO_FIT = "Not judged: the kit says this machine is not the one it was made for, so its kernels never ran. rightnow kit check names the GPU and the engine it reads here.";
-const INCOMPLETE_USE = "The engine did not run all of the kit's kernels here, so its answers say nothing about the ones it skipped. We will reproduce it and fix it. Keep stock serving until then.";
+const INCOMPLETE_USE = "The engine did not run all of the kit's kernels here, so its answers say nothing about the ones it skipped.";
 const allCalled = (e: VerifyBody["engaged"]) => e?.state === "on" && e.ops > 0 && e.ops_called === e.ops;
 
 /**
@@ -1664,11 +1698,11 @@ function knownLine(b: VerifyBody, optimized: boolean): string | null {
   if (s?.up && s.parity.grade === "exact") {
     if (s.under_load === "changed") return "Not comparable. Stock gave different answers during the load check.";
     if (b.engaged && b.engaged.state !== "on" && !b.engaged.fit_holds) return NO_FIT;
-    const changed = changedLine(b) ?? (s.under_load === "same" && b.ours?.under_load === "changed" ? "Yes. The answers changed with the kit during the load check. We will reproduce it and fix it." : null);
+    const changed = changedLine(b) ?? (s.under_load === "same" && b.ours?.under_load === "changed" ? "Yes. The answers changed with the kit during the load check." : null);
     if (changed !== null) return changed;
     if (b.ours?.up && b.loads.some((l) => l.measured.gain !== null && lostWithKit(l))) {
       // Beside a verdict of failed: never "not judged".
-      return `${b.ours.under_load === null ? "The answers were not compared under load: some" : "Some"} requests failed with the kit, and none failed without it at the same load. We will reproduce it and fix it.`;
+      return `${b.ours.under_load === null ? "The answers were not compared under load: some" : "Some"} requests failed with the kit, and none failed without it at the same load.`;
     }
   } else if (s?.up && s.parity.grade !== null) return null;
   if (b.stopped === "time") return "Not judged: the check ran out of time before it had measured both. This says nothing against the kit. Run it again with nothing else on this GPU.";
@@ -1677,7 +1711,7 @@ function knownLine(b: VerifyBody, optimized: boolean): string | null {
   if (!s.up) return "Not judged: the engine did not start here even without the kit. Get it serving without the kit first, then verify.";
   // A stock kit holds nothing of ours, so there is no second engine to ask about.
   if (!optimized) return s.parity.grade === null ? "Not judged: the check stopped before it had measured the engine. Run it again." : null;
-  if (s.parity.grade !== null && b.ours?.up === false) return "The engine with the kit did not start here. We will reproduce it and fix it. Keep stock serving until then.";
+  if (s.parity.grade !== null && b.ours?.up === false) return "The engine with the kit did not start here.";
   if (b.stopped === "start" && b.ours || s.parity.grade === null || (b.ours?.up && b.ours.parity.grade === null)) return "Not judged: the check stopped before it had measured both. This says nothing against the kit. Run it again.";
   if (!b.ours) return "Not judged: the check stopped before it had tried the engine with the kit. Run it again.";
   // A check that ran whole and whose engine left kernels of the kit unused: the same answers say nothing of them.
@@ -1725,7 +1759,8 @@ function pct(gain: number | null): string | null {
 }
 
 function sideTok(r: LoadRow["stock"]): string | null {
-  return r?.tok_s_per_user == null ? null : fmt(r.tok_s_per_user);
+  const figure = readingFigure(r);
+  return figure === null ? null : fmt(figure);
 }
 
 /** A verify that did not measure a load the kit was priced on, as a person reads it. */
@@ -1809,6 +1844,7 @@ export function verifyText(v: Verified & EngineGuidance & FolderGuidance & { gpu
     ].join("\n");
   }
   const optimized = v.optimized === true;
+  const parity = parityLine(b, optimized);
   const rows = b.loads.map((l) => optimized
     ? [String(l.in_flight), sideTok(l.stock), sideTok(l.ours), l.confirmed === false ? "not confirmed" : pct(l.gain), pct(l.measured.gain)]
     : [String(l.in_flight), sideTok(l.stock), l.measured.stock == null ? null : fmt(l.measured.stock)]);
@@ -1818,7 +1854,7 @@ export function verifyText(v: Verified & EngineGuidance & FolderGuidance & { gpu
       "RightNow received the original report. Do not send it again.",
       "The measurements and verdict below apply only to that original report.", "",
     ] : []),
-    `Do our kernels change the answers on your GPUs? ${parityLine(b, optimized)}`,
+    `Do our kernels change the answers on your GPUs? ${parity}`,
     ...(v.ran === null ? ["Saved result. This call took no new measurements."] : []),
     `The kit's kernels in use: ${opsWords(b.engaged, optimized)}.`,
   ];
@@ -1848,6 +1884,9 @@ export function verifyText(v: Verified & EngineGuidance & FolderGuidance & { gpu
   lines.push(`The kit's verify says: ${v.program.verdict.replace(/_/g, " ")}.${v.program.why ? ` Its note, quoted as it wrote it: "${v.program.why}"` : ""}`);
   if (v.priced && v.priced.missing.length > 0) lines.push(pricedLine(v.priced.missing, !!v.priced.unconfirmed?.length));
   const post = next.find((n) => n.arguments.post === true);
+  const keepStock = v.program.verdict === "failed" || v.program.verdict === "below_our_measure";
+  const stockInVerdict = v.posted && (v.verdict === "failed" || v.verdict === "below_our_measure");
+  if (keepStock && !stockInVerdict && !parity.endsWith("Keep stock serving.")) lines.push("Keep stock serving.");
   if (v.post_unconfirmed) lines.push(unconfirmedReport(next.find((n) => n.tool === "rightnow_run"), v.retry_after_s, false, v.post_recovery === "review_required"));
   else if (!v.posted && (v.gpuRead === false || !b.machine)) lines.push("The GPU could not be read. Nothing was sent. Run rightnow doctor on the machine with the GPUs.");
   else if (!v.posted && !canShareMeasurement(v.optimized, v.program.verdict, v.fits)) lines.push(engineCheck
@@ -1855,8 +1894,9 @@ export function verifyText(v: Verified & EngineGuidance & FolderGuidance & { gpu
   else if (!v.posted && v.kitKey) lines.push("Nothing was sent. A key for a server cannot send verification results.");
   else if (!v.posted && post && typeof post.arguments.model === "string") {
     const review = lastVerifyNext(v.kit_dir, post.arguments.model);
-    lines.push("This call sent nothing. Review the saved report without sending it.",
-      "  " + nextLine(review, true), "Only if you choose to send this report, run", "  " + nextLine(post));
+    lines.push("This call sent nothing. Review the saved report without sending it.", "  " + nextLine(review, true));
+    if (keepStock) lines.push("The run page shows the next step after you send the report.");
+    lines.push("Only if you choose to send this report, run", "  " + nextLine(post));
   } else if (!v.posted) lines.push(serve?.withheld === "folder_unknown" ? "Nothing was sent. Confirm the model folder before sharing a result."
     : "Nothing was sent. Confirm the model folder and review the saved result with --last --model MODEL_DIR --json before sharing it.");
   else {
@@ -2112,6 +2152,44 @@ function verifyNeeds(kit: LocalKit, m: Report): string {
   return `needs ${need} free GPU${need === 1 ? "" : "s"}${free}${limit === null ? "" : `, up to ${minutes(limit)}`}`;
 }
 
+const WITH_KIT = { better: "better with the kit", worse: "worse with the kit", same: "the same" } as const;
+
+/** A load of a second version kit, in its record's own words: its load kind, then the value (batch_items 64). */
+const recordLoad = (metric: Pick<Metric, "load">, value: number): string => `${metric.load.kind} ${value}`;
+
+/**
+ * One load's figures of a second version kit, as written (never rounded): stock's, then the kit's, judged only where the
+ * record says which way is better, then the gain the kit wrote, as it wrote it.
+ */
+function recordFigures(metric: Metric, load: number, stock: number | null, ours: number | null, optimized: boolean, gain: number | null = null): string {
+  const judged = optimized ? withKit(metric, stock, ours) : null;
+  return [
+    `${recordLoad(metric, load)}: stock ${stock ?? "not given"}`,
+    ...(optimized ? [`with the kit ${ours ?? "not given"}${judged === null ? "" : ` (${WITH_KIT[judged]})`}`] : []),
+    ...(gain === null ? [] : [`gain ${gain} as the kit wrote it`]),
+  ].join(", ");
+}
+
+/** A second version kit's metric as rows: its unit and which way is better, then the statistic and the load it was taken at. */
+function metricRows(metric: Metric): Row[] {
+  const taken = `${metric.statistic === null ? "" : `${metric.statistic}, `}${recordLoad(metric, metric.load.value)}`;
+  return [["measures", metricWords(metric)], ["", `taken as ${taken}`]];
+}
+
+/**
+ * A second version kit, as kit check's rows: its record's metric, then each load's figures as the kit wrote them. None
+ * for a first version kit: its rows stay as they were, and its figures are the verify's to show.
+ */
+function measureRows(u: UkKit): Row[] {
+  if (!isRecordKit(u)) return [];
+  const figures = u.loads.map((l) => recordFigures(u.metric, l.n, l.stock, l.ours, u.optimized, l.gain));
+  return [...metricRows(u.metric), ...figures.map((f, i): Row => [i === 0 ? "kit figures" : "", f])];
+}
+
+/** A kit's loads as kit check's row: a first version kit's in requests in flight, a second version kit's in its record's load kind. */
+const kitLoads = (u: UkKit): string | null => !isRecordKit(u) ? loadList(u.loads.map(l => l.in_flight))
+  : u.loads.length ? `${u.metric.load.kind} ${loadWords(u.loads.map(l => l.n))}` : null;
+
 /** This machine beside what the kit was made for, as kit check's rows. */
 function machineRows(k: LocalKit, f: Fits, m: Report): Row[] {
   if (m.os !== "linux") return [["this machine", "cannot run: a kit runs only on Linux with the GPUs"]];
@@ -2139,8 +2217,14 @@ const ONE_BUILD = (o: { engine: string; engine_version: string }): string =>
 
 /** The serve row's words in kit check and kit warm: a kit is served only once its verify says verified. */
 const SERVE_AFTER = "only after the verify says verified";
+/** The same row for a second version kit: its verify result gives no verdict here (readRecordResult), so it is never served from it. */
+const NOT_SERVED = "not from this CLI, which gives no verdict on this kit's verify result";
+const serveAfter = (u: UkKit): string => isRecordKit(u) ? NOT_SERVED : SERVE_AFTER;
 
-/** `kit check` as a person reads it: the head, the kit's rows, then the next line (null off Linux). It names no figure of the kit (data.loads). */
+/**
+ * `kit check` as a person reads it: the head, the kit's rows, then the next line (null off Linux). It names no figure of a
+ * first version kit (data.loads); a second version kit has its figures in its rows (measureRows).
+ */
 function checkLines(kit: LocalKit, bom: KitBom, f: Fits, m: Report, model: Row[], source: Row | null, next: Next | null, install: readonly string[] | undefined): string {
   const u = kit.uk;
   const o = kit.manifest.order;
@@ -2148,7 +2232,8 @@ function checkLines(kit: LocalKit, bom: KitBom, f: Fits, m: Report, model: Row[]
   const wrongBuild = m.os === "linux" && f.engine === "false" && f.gpu !== "false" && !uncertainGpu(f, m);
   const pairs: Row[] = [
     ["kit", u.optimized ? `optimized, sold at the ${u.grade} grade` : null],
-    ["kit loads", loadList(u.loads.map(l => l.in_flight))],
+    ["kit loads", kitLoads(u)],
+    ...measureRows(u),
     ["bill of materials", bom.state === "listed" ? `listed and signed (${bom.files} files)` : bom.state === "unreadable" ? "could not be read, tell RightNow" : null],
     ["made for", `${o.gpu_count}x ${o.gpu_name} (${u.fit.gpu}), ${o.engine} ${o.engine_version}`],
     ["engine build", `only ${o.engine} ${o.engine_version}: on any other build, stock serves`],
@@ -2161,7 +2246,7 @@ function checkLines(kit: LocalKit, bom: KitBom, f: Fits, m: Report, model: Row[]
     ["warm", u.warm ? (wrongBuild ? "requires the matching engine" : u.private_model ? "after its verify, once, before traffic" : "once, before traffic") : null],
     ["verify", verifyNeeds(kit, m)],
     // Nothing in code stops serving a kit that was not verified, so the person reads it here, wherever a step runs next.
-    ["serve", next ? (wrongBuild ? "requires the matching engine and a verified kit" : SERVE_AFTER) : null],
+    ["serve", next ? (wrongBuild && !isRecordKit(u) ? "requires the matching engine and a verified kit" : serveAfter(u)) : null],
   ];
   // Another engine build: its line comes first (the rows above hold it), then this check again where that engine runs.
   // Another GPU: no step of the kit runs here, so the check is for the machine with the kit's GPU.
@@ -2172,7 +2257,8 @@ function checkLines(kit: LocalKit, bom: KitBom, f: Fits, m: Report, model: Row[]
   return [
     `${marks().done} Kit ${kit.manifest.kit_id} checked: ${fmt(kit.files)} files, all as signed`,
     ...(u.optimized ? [] : ["  It is a stock kit (no gain was measured, so nothing of ours is in it)."]),
-    "  The verify step checks the weights and measures speed on your GPUs.",
+    // A second version kit's verify measures its record's metric, which need not be a speed.
+    `  The verify step checks the weights and measures ${isRecordKit(u) ? "the kit in its own record's metric" : "speed"} on your GPUs.`,
     ...styleRows(pairs),
     `Next: ${nextText}`,
   ].join("\n");
@@ -2261,8 +2347,12 @@ export async function checkKit(dir: string, o: { model?: string; tell?: boolean 
       model_env: modelEnv,
       model_matches: matches,
       warm: u.warm,
-      metric: u.metric,
-      loads: u.loads,
+      // A first version kit's unit by its id (tok_s_per_user) or null. A second version kit's metric is its record's,
+      // under measure, and metric is null, so a reader that tests metric for today's id never reads it as that. Its loads
+      // are values of that record's load kind, so they are named load, never in_flight.
+      metric: isRecordKit(u) ? null : u.metric,
+      ...(isRecordKit(u) ? { measure: u.metric } : {}),
+      loads: isRecordKit(u) ? u.loads.map(({ n, stock, ours, gain }) => ({ load: n, stock, ours, gain })) : u.loads,
       // The loads the kit was priced on (its figures.priced_loads), each of which a verify must measure; null: none named.
       priced_loads: u.priced,
       // What a verify takes here at most, and where its program writes as it runs.
@@ -2295,6 +2385,9 @@ export async function warmKit(dir: string, o: { model?: string; io: Io; allowUnr
   const kit = await openKit(dir, d.keys ?? KIT_KEYS);
   requireVerifyReader(kit);
   requireLinux(kit.manifest.run_id, d.platform);
+  const env = d.env ?? process.env;
+  const exact = () => modelFolder(o.model, env, kit.uk.model, !!kit.uk.private_model);
+  if (o.io.sessionWarm && (kit.dir !== dir || !o.model || exact() !== o.model)) throw changedWarm();
   const base = { kit_dir: kit.dir, run_id: kit.manifest.run_id };
   if (!kit.uk.warm) {
     const folder = knownModel(o.model, d.env ?? process.env, kit.uk.model)?.folder;
@@ -2303,17 +2396,32 @@ export async function warmKit(dir: string, o: { model?: string; io: Io; allowUnr
     return {
       command: "kit warm",
       data: { ...base, warmed: false, reason: "no_warm_step", step: null },
-      text: ["This kit has no warm step, so nothing ran.", ...styleRows([["serve", SERVE_AFTER]]), `Next: ${nextLine(next[0]!)}`].join("\n"),
+      text: ["This kit has no warm step, so nothing ran.", ...styleRows([["serve", serveAfter(kit.uk)]]), `Next: ${nextLine(next[0]!)}`].join("\n"),
       next,
     };
   }
-  const r = await stepOn(kit, dir, "warm", { model: o.model, io: o.io, allowUnread: o.allowUnread }, d);
+  // A separate status call must describe only the explicitly selected pair.
+  // Keep the existing private-kit check under the warm lock as well.
+  let confirm: (() => void) | undefined;
+  if (o.io.sessionWarm) {
+    const print = kitPrint(kit, o.model!);
+    confirm = () => {
+      if (!print || exact() !== o.model || kitPrint(kit, o.model) !== print) throw changedWarm();
+    };
+    confirm();
+  }
+  const r = await stepOn(kit, dir, "warm", { model: o.model, io: o.io, allowUnread: o.allowUnread }, d, confirm);
+  if (confirm) {
+    const current = await openKit(dir, d.keys ?? KIT_KEYS);
+    if (verifyOrigin(current) !== verifyOrigin(kit) || r.model !== o.model) throw changedWarm();
+    confirm();
+  }
   // A private kit warms only after its own verify passed on the folder (stepOn), so what comes next is its serve.
   const next = [kit.uk.private_model ? serveNext(kit.dir, r.model) : verifyNext(kit.dir, r.model)];
   return {
     command: "kit warm",
     data: { ...base, warmed: true, reason: null, step: r.run },
-    text: [`${marks().done} Warmed in ${r.run!.seconds} s.`, ...styleRows([["serve", SERVE_AFTER]]), `Next: ${nextLine(next[0]!)}`].join("\n"),
+    text: [`${marks().done} Warmed in ${r.run!.seconds} s.`, ...styleRows([["serve", serveAfter(kit.uk)]]), `Next: ${nextLine(next[0]!)}`].join("\n"),
     next,
   };
 }
@@ -2321,6 +2429,7 @@ export async function warmKit(dir: string, o: { model?: string; io: Io; allowUnr
 /** The words of where a detached verify is, as a person reads them. */
 const PHASE_WORDS: Record<DetachPhase, string> = {
   checking: "checking the kit folder and the machine",
+  warming: "warming the kit before measurement",
   measuring: "measuring",
   finishing: "reading its result",
 };
@@ -2340,12 +2449,21 @@ function detachedEnded(kit: LocalKit, localOnly = false): BackgroundReport | "un
   if (!r || detachedAlive(r)) return null;
   const end = detachedEnd(kit);
   const kept = verifyOutTime(kit);
-  const wroteIt = kept !== null && r.started_ms > 0 && kept >= r.started_ms && !failedProgram(end) && !verifyUnfinished(kit);
+  const warming = !!r.warm_ref && detachedPhase(kit) === "warming";
+  const wroteIt = !warming && kept !== null && r.started_ms > 0 && kept >= r.started_ms && !failedProgram(end) && !verifyUnfinished(kit);
   if (!wroteIt && end && detachedPostUnknown(end, r.post)) {
     throw reportUnavailable(kit.manifest.run_id, end.retry_after_s, localOnly);
   }
+  if (warming) {
+    if (end?.code === "kit_home_invalid") throw changedWarm();
+    const code = end && !end.ok && end.code && isErrorCode(end.code) ? end.code : "kit_step_stopped";
+    throw new CliError(code, "Warm-up ended before verification could start.", ERRORS[code].exit,
+      `Review the warm-up log on this machine: ${join(kit.dir, ".rightnow-warm.log")}`,
+      { data: { phase: "warming", ...(end?.signal && { signal: end.signal }) }, retry: false });
+  }
   if (end && !end.ok && !wroteIt && end.code && isErrorCode(end.code)) {
     const e = ERRORS[end.code];
+    if (r.warm_ref && end.code === "kit_home_invalid") throw changedWarm();
     // Its own read of the GPUs failed after this one's answered: the way on is the same start with the flag.
     const anyway = end.code === "gpu_unread" ? " If no engine serves on these GPUs, start the verify again with --allow-unread-gpus." : "";
     const reason = end.signal ? `The background verification program ended on signal ${end.signal}.` : `The verify that ran in the background ended: ${e.meaning}`;
@@ -2381,11 +2499,45 @@ function runningResult(kit: LocalKit, work: string, r: Detached, model: string |
     command: "kit verify",
     data: { kit_dir: kit.dir, run_id: kit.manifest.run_id, state: "running", phase, ...(seconds !== undefined && { seconds }),
       limit_s: r.limit_s, pid: r.pid, post: choice === true, ...(choice === undefined && { post_unrecorded: true }),
-      log: join(kit.dir, ".rightnow-verify.log"), out: join(work, DETACH_OUT) },
+      log: join(kit.dir, phase === "warming" ? ".rightnow-warm.log" : ".rightnow-verify.log"), out: join(work, DETACH_OUT) },
     text: `The verify runs in the background: ${elapsed}${PHASE_WORDS[phase]}. This is not a failure: it ends by itself. Read it again with: ${nextLine(next[0]!)}\n  ${reportingChoice(choice)}`,
     next,
   };
 }
+
+// Only an explicitly requested public-kit warm-up uses this child option.
+// The value is local. It cannot select a folder, enable reporting or permit a private warm-up.
+const WARM_ENV = "RIGHTNOW_DEPLOY_WARM";
+const changedWarm = () => new CliError("kit_home_invalid", "The kit or model selected for warm-up could not be confirmed.", "refused",
+  "Check the original kit and model folders. Do not repeat deploy to check progress.", { retry: false });
+
+export function deployWarmRef(kit: LocalKit, model: string, throughHome: boolean): string {
+  if (!kit.uk.warm || kit.uk.private_model) throw changedWarm();
+  const home = readHome(dirname(kit.dir), "lookup");
+  const name = basename(kit.dir);
+  if (throughHome && (home?.run_id !== kit.manifest.run_id || home.current !== name)) throw changedWarm();
+  const slot = home?.run_id !== kit.manifest.run_id ? null : home.current === name ? "current" : home.previous === name ? "previous" : null;
+  if (slot && home?.unreadable?.includes(slot)) throw changedWarm();
+  const selected = slot === "current" ? home?.current_model_ref : slot === "previous" ? home?.previous_model_ref : null;
+  const print = kitPrint(kit, model);
+  if (!print || (selected && homeModelStatus(kit, model, selected) === "different")) throw changedWarm();
+  // An explicitly named copy can move from current to previous. A home must still select that copy.
+  return (throughHome ? "home." : "copy.") + createHash("sha256").update(JSON.stringify([
+    verifyOrigin(kit), model, print, selected?.selection, selected?.print,
+  ])).digest("hex");
+}
+
+/** A reviewed update warms a candidate beside the selected kit. Recheck both
+ * the exact copy and the original selection before and after the warm step. */
+export function updateWarmRef(kit: LocalKit, model: string): string {
+  const copy = deployWarmRef(kit, model, false);
+  const home = readHome(dirname(kit.dir));
+  if (home && home.run_id !== kit.manifest.run_id) throw changedWarm();
+  return "update." + createHash("sha256").update(JSON.stringify([copy, home])).digest("hex");
+}
+
+const matchingWarm = (kit: LocalKit, model: string, ref: string, by?: "update") =>
+  (by === "update" ? updateWarmRef(kit, model) : deployWarmRef(kit, model, ref.startsWith("home."))) === ref;
 
 /**
  * `kit verify --detach`: the same verify, run by this CLI again as its own process in its own session (a hangup does not
@@ -2396,6 +2548,7 @@ function runningResult(kit: LocalKit, work: string, r: Detached, model: string |
 async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal?: AbortSignal): Promise<Result> {
   const kit = await openKit(dir, d.keys ?? KIT_KEYS);
   requireVerifyReader(kit);
+  if (isRecordKit(kit.uk)) throw RECORD_FOREGROUND();
   requireLinux(kit.manifest.run_id, d.platform ?? process.platform, "A verify starts in the background only on Linux, on the machine with the GPUs.");
   const env = d.env ?? process.env;
   const machine = kitDevices(await kitMachine(kit, d), env);
@@ -2421,6 +2574,8 @@ async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal
     // A second terminal can finish another attempt during a slow device read.
     // Recheck the reviewed update under the launch claim, before replacing it.
     o.beforeLaunch?.(kit, model);
+    if (o.warmRef !== undefined && (kit.dir !== dir || model !== o.model || (o.by === "update" && o.post) ||
+        !matchingWarm(kit, model, o.warmRef, o.by))) throw changedWarm();
     checkNewVerification(kit);
     for (const lock of [join(kit.dir, LOCK), join(root, LOCK)]) {
       let text: string;
@@ -2456,7 +2611,11 @@ async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal
         if (prev) rmSync(join(work, DETACH_RECORD));
         let child: ReturnType<typeof spawn> | undefined;
         try {
-          const proc = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: ["ignore", fd, fd], env: { ...process.env, ...(d.env ?? {}), [DETACHED_ENV]: "1" } });
+          // Never inherit an earlier worker's warm-up request.
+          const childEnv: Env = { ...process.env, ...(d.env ?? {}), [DETACHED_ENV]: "1" };
+          if (o.warmRef) childEnv[WARM_ENV] = o.warmRef;
+          else delete childEnv[WARM_ENV];
+          const proc = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: ["ignore", fd, fd], env: childEnv });
           child = proc;
           launched = (proc.pid ?? 0) > 0;
           await new Promise<void>((ok, fail) => {
@@ -2486,10 +2645,12 @@ async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal
           }
         }
       }
-      const limit_s = programLimitS(kit, "verify");
+      const verifyLimit = programLimitS(kit, "verify");
+      const limit_s = verifyLimit === null ? null : verifyLimit + (o.warmRef ? programLimitS(kit, "warm") ?? 0 : 0);
       try {
         renameSync(staged, out);
-        recordLaunch(root, work, { pid, start: processStart(pid), started_ms, limit_s, post: o.post, kit_dir: kit.dir, ...(o.by ? { by: o.by } : {}) });
+        recordLaunch(root, work, { pid, start: processStart(pid), started_ms, limit_s, post: o.post, kit_dir: kit.dir,
+          ...(o.warmRef && { warm_ref: o.warmRef }), ...(o.by ? { by: o.by } : {}) });
       } catch {
         // A missing log or PID record after launch is not proof that nothing ran.
         throw uncertain();
@@ -2507,8 +2668,97 @@ async function detachVerify(dir: string, o: KitVerifyOptions, d: KitDeps, signal
   });
 }
 
+/** A second version kit's verify is not started in the background: its own road (recordVerify) runs in the foreground only. */
+const RECORD_FOREGROUND = () => usage("This kit's verify runs only in the foreground, so nothing was started.",
+  "Its result is read in its own measure record and shown on this machine, never sent. Run rightnow kit verify KIT_DIR --model MODEL_DIR without --detach, in a terminal on the Linux machine with the GPUs, on GPUs that are not serving.");
+
+/** Words for why a second version kit's verify result gives no verdict (NOT_JUDGED). */
+const NOT_JUDGED_WORDS: Record<NotJudged, string> = {
+  numbers_only: "the result holds numbers only, and no check of the outputs is read from it",
+  direction_unsaid: "the kit's record does not say which way is better",
+};
+
+/**
+ * `kit verify` of a second version kit: the kit's verify program on this machine, or its kept result with --last, read in
+ * the kit's own record (readRecordResult). It shows each reading in the record's unit, judged per load only where the
+ * record says which way is better, and gives no verdict: so it never counts as verified (exit 3), serves nothing and
+ * sends nothing. The same checks as any verify come before the program runs.
+ */
+async function recordVerify(kit: LocalKit & { uk: RecordKit }, o: KitVerifyOptions, io: Io, d: KitDeps): Promise<Result & EngineGuidance> {
+  if (o.post || o.reportSha256 !== undefined || o.retryReport) {
+    throw usage("This kit's verify result is never sent, so --post was refused and nothing ran.",
+      "Its result is read in its own measure record and shown on this machine only. Run the same verify without --post.");
+  }
+  checkVerificationActive(io.signal);
+  const env = d.env ?? process.env;
+  let ran: StepRun | null = null;
+  let model: string | null = null;
+  let install: EngineLines | null = null;
+  if (!o.last) {
+    requireLinux(kit.manifest.run_id, d.platform);
+    const machine = kitDevices(await kitMachine(kit, d), env);
+    checkVerificationActive(io.signal);
+    const fit = fits(kit.manifest.order, machine, kit.uk.fit.gpu, kit.uk.fit.gpu_memory_gb);
+    // On another GPU nothing is measured, whatever the model's folder: the numbers could never count here.
+    requireKitGpu(kit, fit, machine);
+    model = modelFolder(o.model, env, kit.uk.model, !!kit.uk.private_model);
+    requireRevision(kit, model);
+    requireModelFiles(kit, model, misfit(kit, fit, machine));
+    requirePrivateFolder(kit, model);
+    install = fit.engine === "false" ? engineLines(kit, fit, machine) : null;
+    // verify runs the engine twice on this machine's GPUs: never on one in use.
+    gpuGuard(machine, kit.manifest.order.gpu_count, env, nextStep(["kit", "verify"], atDir(kit.dir), { model }), o.allowUnread);
+    if (!io.json) for (const line of engineText(kit.manifest.order, fit.engine, install?.engine_install)) io.err(line);
+    try {
+      ran = await runStep(kit, "verify", { io, model, env: d.env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, on: onOf(machine) });
+    } catch (e) {
+      // Only this foreground measurement maps a terminal stop to exit 130. Nothing is reported for it.
+      if (io.entry === "shell" && io.signal?.aborted && e instanceof CliError && e.code === "kit_step_stopped") {
+        throw new CliError("call_cancelled", "Stopped verification before it finished.", "stopped",
+          "Nothing was sent. The partial result was discarded. Verify again only with permission on idle GPUs.", { retry: false });
+      }
+      throw e;
+    }
+  } else {
+    checkLaunch(kit, o.model, env);
+    if (verifyRunning(kit) || liveDetached(kit.manifest.kit_id)) {
+      throw new CliError("kit_busy", "A verify of this kit is still running, so its result is not written yet.", "refused", `Read it again with --last when it ends. Its log: ${join(kit.dir, ".rightnow-verify.log")}`);
+    }
+    if (!hasVerifyOut(kit)) throw noneKept(kit, o.model, env);
+    if (verifyUnfinished(kit)) {
+      const next = [verifyNext(kit.dir, retryModel(kit, o.model, env))];
+      throw new CliError("verify_not_run", "The last verify of this kit did not finish, so no result of it counts.", "not_found", `Nothing was sent. Run ${nextLine(next[0]!)} again, on a GPU that is not serving.`, { next, data: { reason: "unfinished" } });
+    }
+  }
+  // Read where its verify wrote it: this process's own cache folder, as every verify's work folder (runStep).
+  const r: RecordSnapshot = readRecordResult(kit);
+  const { metric } = r;
+  const readings = r.readings.map((x) => ({ ...x, with_kit: kit.uk.optimized ? withKit(metric, x.stock, x.ours) : null }));
+  const folder = model ?? readVerifyModel(kit)?.folder ?? null;
+  const rows: Row[] = [
+    ...metricRows(metric),
+    ...r.readings.map((x, i): Row => [i === 0 ? "readings" : "", recordFigures(metric, x.load, x.stock, x.ours, kit.uk.optimized)]),
+    ["verdict", `not judged: ${NOT_JUDGED_WORDS[r.not_judged]}`],
+    ["sent", "nothing: this result stays on this machine"],
+    ["serve", NOT_SERVED],
+  ];
+  return {
+    command: "kit verify",
+    data: {
+      kit_dir: kit.dir, run_id: kit.manifest.run_id, ran, verification_source: ran === null ? "saved" : "fresh", model_folder: folder,
+      // No verdict is taken from this result: verdict stays null, and not_judged says why in a closed word.
+      verdict: null, not_judged: r.not_judged, verified_here: false, posted: false,
+      measure: metric, readings, ...install,
+    },
+    text: [`Kit ${kit.manifest.kit_id}: its verify result was read, and it is not judged here.`, ...styleRows(rows)].join("\n"),
+    // The numbers were read, so ok stays true; it does not count as verified, so `kit verify && kit serve` serves nothing.
+    exit: "refused" as const,
+  };
+}
+
 type KitVerifyOptions = VerifyOptions & {
   detach?: boolean;
+  warmRef?: string;
   by?: "update";
   beforeLaunch?: (kit: LocalKit, model: string) => void;
 };
@@ -2533,7 +2783,7 @@ async function verifyKitOnce(dir: string, o: KitVerifyOptions, io: Io, d: KitDep
   // Over MCP a verify starts in the background: one tool call cannot wait for hours. The CLI it starts never detaches again.
   const env = d.env ?? process.env;
   const detach = env[DETACHED_ENV] !== "1" && !o.last && (o.detach === true || io.waitCapS !== undefined);
-  if (o.beforeLaunch && !detach) {
+  if ((o.beforeLaunch || o.warmRef !== undefined) && !detach) {
     throw new CliError("kit_busy", "A reviewed background check cannot start inside another verifier.", "refused",
       "Nothing was switched. Check the original kit and model folders in a new terminal.", { retry: false });
   }
@@ -2548,7 +2798,36 @@ async function verifyKitOnce(dir: string, o: KitVerifyOptions, io: Io, d: KitDep
     if (peeked) requireVerifyReader(peeked);
     if (peeked && readDetached(peeked) === null && !liveDetached(peeked.manifest.kit_id) && !verifyRunning(peeked) && !hasVerifyOut(peeked)) throw noneKept(peeked, o.model, env);
   }
-  const opened = await openKit(dir, d.keys ?? KIT_KEYS);
+  let opened = await openKit(dir, d.keys ?? KIT_KEYS);
+  // A second version kit's verify reads its numbers in its own record and gives no verdict: a road of its own.
+  if (isRecordKit(opened.uk)) return recordVerify(opened as LocalKit & { uk: RecordKit }, o, io, d);
+  const warm = env[DETACHED_ENV] === "1" ? env[WARM_ENV] : undefined;
+  if (!o.last && warm !== undefined) {
+    if (io.entry === "mcp" || !o.model || dir !== opened.dir) throw changedWarm();
+    const model = o.model;
+    // The launcher publishes the PID after spawn. An environment value alone
+    // must never turn a normal verify into a warm-up.
+    for (let n = 0; n < 100 && verifyClaimed(opened.manifest.kit_id); n++) await Bun.sleep(25);
+    const confirm = () => {
+      const worker = selectedWorker(opened);
+      if (!worker || worker.pid !== process.pid || worker.start === null || worker.start !== processStart(process.pid) ||
+          worker.warm_ref !== warm || worker.kit_dir !== opened.dir || worker.post_unrecorded || worker.post !== o.post ||
+          (worker.by === "update" && worker.post) || worker.consumed_by) throw changedWarm();
+      if (!matchingWarm(opened, model, warm, worker.by)) throw changedWarm();
+      checkVerificationActive(io.signal);
+    };
+    confirm();
+    checkNewVerification(opened);
+    requireVerifyReader(opened);
+    requireLinux(opened.manifest.run_id, d.platform);
+    await stepOn(opened, dir, "warm", { model, io, allowUnread: o.allowUnread }, d, confirm);
+    event(io, { event: "finished", step: "warm" });
+    // Reopen signed files after the program ends. The normal verification path
+    // rechecks the machine and runs this comparison inside its own lock too.
+    opened = await openKit(dir, d.keys ?? KIT_KEYS);
+    confirm();
+    o.afterWarm = confirm;
+  }
   if (o.resumeKit !== undefined && (opened.manifest.kit_id !== o.resumeKit || opened.dir !== dir)) {
     throw new CliError("verify_not_run", "The checked kit changed during this poll.", "not_found");
   }
@@ -2568,6 +2847,10 @@ async function verifyKitOnce(dir: string, o: KitVerifyOptions, io: Io, d: KitDep
       }
       const kept = readVerifyModel(opened);
       const model = o.model === undefined ? undefined : modelFolder(o.model, env, opened.uk.model, !!opened.uk.private_model);
+      if (r.warm_ref && model && !matchingWarm(opened, model, r.warm_ref, r.by)) {
+        throw new CliError("kit_busy", "This process does not confirm the selected model folder.", "refused",
+          "Check the original kit and model folders. Do not start another verification.");
+      }
       // The previous record can survive until the child begins its measurement.
       const current = kept && r.started_ms > 0 && kept.started_ms >= r.started_ms;
       if (current && kept.kit_origin !== undefined && kept.kit_origin !== verifyOrigin(opened)) {
@@ -2598,7 +2881,7 @@ async function verifyKitOnce(dir: string, o: KitVerifyOptions, io: Io, d: KitDep
   const said = opened.uk.private_model ? { program: { ...v.program, why: null } } : {};
   if (v.verification_issue === "copy_unconfirmed") {
     const next = v.post_unconfirmed
-      ? kitKeySet(env) ? [] : [readRun(v.run_id)]
+      ? kitKeySet(env) ? [] : [readRun(v.run_id, o.reportWorkspace)]
       : [verifyNext(opened.dir, o.model ? modelFolder(o.model, env, opened.uk.model, !!opened.uk.private_model) : null)];
     const data = { ...v, ...said, verified_here: false, verified_folder: null, serve_withheld: null };
     return { command: "kit verify", data, next, text: verifyText(v, next), exit: "refused" };
@@ -2608,7 +2891,7 @@ async function verifyKitOnce(dir: string, o: KitVerifyOptions, io: Io, d: KitDep
   const kitKey = kitKeySet(env);
   // The send names the folder these numbers measured: this verify's, else the one the kept result names (VERIFY_MODEL).
   if (v.post_unconfirmed) {
-    if (!kitKey) next.push(readRun(v.run_id));
+    if (!kitKey) next.push(readRun(v.run_id, o.reportWorkspace));
   } else if (!kitKey && !v.verification_issue && !v.posted && shareable) {
     const send = lastVerifyNext(v.kit_dir, v.model_folder ?? readVerifyModel(opened)?.folder, v.sha256);
     // A saved result with no known model cannot offer Send. Repeating the same read would never resolve it.
@@ -2664,7 +2947,7 @@ export const KIT_COMMANDS: Command[] = [
   },
   {
     words: ["kit", "manifest"],
-    summary: "Print a Kubernetes Deployment and Service for a pulled kit. An optimized kit's pod copies the checked kit into its own /tmp and runs the kit's own verify on its GPUs before it serves; it serves only on a pass, and a restart verifies again. Its image must hold the signed rightnow CLI (--cli) and run as a non-root user. Specify the engine image by digest. Nothing is applied. Each pod needs python3 to check the mounted kit against the signed file list before serving. Readiness checks engine health. A stalled rollout does not roll back automatically. To restore a retained Deployment revision, keep its kit and model volumes unchanged. This workflow has not been tested on a GPU.",
+    summary: "Print a Kubernetes Deployment and Service for a pulled kit. Both stock and optimized pods require a non-root user with a numeric ID in the image. An optimized pod copies the checked kit into its own /tmp and runs the kit's own verify on its GPUs before serving. It serves only on a pass and verifies again on restart. Its image must hold the signed rightnow CLI (--cli). Specify the engine image by digest. Nothing is applied. Each pod needs python3 to check the mounted kit against the signed file list before serving. Readiness checks engine health. A stalled rollout does not roll back automatically. To restore a retained Deployment revision, keep its kit and model volumes unchanged. This workflow has not been tested on a GPU.",
     params: [
       DIR_PARAM,
       { name: "image", type: "string", required: true, description: "The kit's engine image as your cluster pulls it, by digest. Use registry/repo@sha256:DIGEST with 64 lowercase hexadecimal digits. Mirror it into your own registry first for a cluster with no internet." },
@@ -2710,6 +2993,8 @@ export const KIT_COMMANDS: Command[] = [
       { name: "last", type: "boolean", description: "Read the running check or the last result on this machine without measuring again. Include model to check the saved result against that folder. While data.state is running, data.post_unrecorded true means the reporting choice is unknown. Otherwise data.post records that choice. Reading status cannot change it or confirm delivery. Check data.phase, data.limit_s and, when available, data.seconds." },
       { name: "report-sha256", type: "string", description: "With --last --post, send only the report you reviewed. Use data.sha256 from --last --json. A changed report needs a new review. After a lost reply, only post_recovery set to review_required permits one separately approved retry with the same kit, model, original key and identical bytes." },
       { name: "retry-report", type: "boolean", description: "Retry one unconfirmed delivery after a new approval. Requires post_recovery set to review_required and the original --last --post, --model and --report-sha256. Never use for a first send." },
+      { name: "workspace", type: "string", description: "For a separately approved saved report only. Keep the original workspace slug and workspace-id together. Both must match before sharing." },
+      { name: "workspace-id", type: "string", description: "With workspace, check the original API workspace ID from whoami before sending the reviewed report. The browser ID can differ. Omit both for local reads." },
       { name: "no-send", type: "boolean", description: "Send nothing: the numbers are measured and kept on this machine only. Refused with --post, --report-sha256 and --retry-report. The pod a kit manifest prints runs its verify this way." },
       { name: "detach", type: "boolean", description: "Linux only. Start the verify in the background in its own session and return at once: a closed terminal or SSH session does not stop it. Its output goes to the kit's work folder. Read it with --last. Over MCP a verify always starts this way." },
       ALLOW_UNREAD_PARAM,
@@ -2718,12 +3003,15 @@ export const KIT_COMMANDS: Command[] = [
     readOnly: false,
     changesMachine: true,
     async run(p, io) {
-      only(p, ["model", "post", "last", "report-sha256", "retry-report", "detach", "no-send", ALLOW_UNREAD_PARAM.name]);
+      only(p, ["model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "detach", "no-send", ALLOW_UNREAD_PARAM.name]);
       if (bool(p, "no-send") && (bool(p, "post") || str(p, "report-sha256") !== undefined || bool(p, "retry-report"))) {
         throw usage("--no-send sends nothing, so it cannot be used with --post, --report-sha256 or --retry-report.");
       }
+      const slug = pinOf(p), id = expectedWorkspace(p);
+      if ((slug === null) !== (id === undefined)) throw usage("Keep --workspace and --workspace-id together for a saved report.");
       return verifyKit(positional(p, 2, "kit folder"), {
         model: str(p, "model"), post: bool(p, "post"), last: bool(p, "last"),
+        reportWorkspace: id && slug ? { id, slug } : undefined,
         reportSha256: str(p, "report-sha256"), retryReport: bool(p, "retry-report"),
         detach: bool(p, "detach"), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name),
       }, io);

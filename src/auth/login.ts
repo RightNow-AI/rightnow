@@ -423,7 +423,10 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
     }
     if (word === "access_denied") throw endedSignIn("access_denied", "The sign-in was turned down in the browser.", retry);
     if (word === "expired_token") throw endedSignIn("code_expired", "The sign-in code expired before it was authorized.", retry);
-    throw new CliError("server", "The server refused the sign-in.", "network", SIGN_IN_AGAIN);
+    const message = word === "invalid_grant"
+      ? "This sign-in code is no longer valid. It may have been used elsewhere."
+      : "The server refused the sign-in.";
+    throw new CliError("server", message, "network", SIGN_IN_AGAIN);
   };
   for (;;) {
     if (signal?.aborted) return { state: "pending", pending: { ...pending, interval } };

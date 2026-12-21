@@ -5,6 +5,7 @@ import { ERRORS } from "../src/core/codes.ts";
 import { commandLine, resultBody } from "../src/core/output.ts";
 import { DETECT_COMMAND, runDetect, type DetectData } from "../src/detect/detect.ts";
 import { callTool, toolList } from "../src/mcp.ts";
+import { dataSchemas } from "../scripts/result-schema.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
 import type { Report } from "../src/machine/doctor.ts";
@@ -52,6 +53,8 @@ const emptyReport = (): Report => ({
   engine: null,
   checks: [],
 });
+
+const localDetect: typeof DETECT_COMMAND = { ...DETECT_COMMAND, run: (p, io) => runDetect(p, io, emptyReport) };
 
 /** A fake engine. `routes` answers by path, with a status and a body. Every request's path and bearer are kept. */
 function fakeEngine(routes: Record<string, { status?: number; body?: string }>) {
@@ -118,6 +121,8 @@ describe("rightnow detect", () => {
         "  running    4 requests",
         "  kv cache   42% used",
         "  GPU        1x NVIDIA B200",
+        "Use the served name for bench only.",
+        "Confirm the Hugging Face ID and revision before a model check.",
         "Next: rightnow bench --url ENGINE_URL --model org/one",
       ]);
       expect(r.errLines).toEqual([`${marks().going} Reading the engine`]);
@@ -466,6 +471,29 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
     expect(JSON.stringify(other.d)).not.toContain("IGNORE");
   });
 
+  test("local aliases identify the bench target only, in the terminal and over MCP", async () => {
+    expect(dataSchemas.detect!.properties.served_name).toMatchObject({ type: ["string", "null"] });
+    expect(dataSchemas.detect!.properties.hf_repo).toMatchObject({ type: ["string", "null"] });
+    for (const label of ["local:small", "org/alias"]) {
+      const f = fakeEngine({ "/v1/models": models({ id: label, object: "model", owned_by: "library" }) });
+      try {
+        const url = `http://127.0.0.1:${f.serve.port}`;
+        const r = await runDetectCmd(["detect", "--url", url], emptyReport);
+        expect(r.data).toMatchObject({ engine: "unknown", engine_version: null, served_name: label, hf_repo: null });
+        expect(r.text).toContain("unidentified engine");
+        expect(r.text).toContain("Confirm the Hugging Face ID and revision");
+        expect(r.text).toContain("rightnow bench --url ENGINE_URL --model");
+        expect(r.text).not.toContain(url);
+        const fromTool = await callTool(localDetect, { url });
+        expect(fromTool).toHaveProperty("structuredContent", resultBody({ command: "detect", data: r.data }));
+        const pages = ["/v1/models", "/version", "/metrics", "/model_info", "/get_model_info"];
+        expect(f.seen.map(s => s.path).sort()).toEqual([...pages, ...pages].sort());
+      } finally {
+        f.stop();
+      }
+    }
+  });
+
   test("TGI serves under its model id alone, so its card's id is the id", async () => {
     const r = await read({ "/v1/models": models({ id: "Qwen/Qwen3-8B", object: "model" }), "/metrics": { body: 'tgi_request_count{method="POST"} 3\n' } });
     expect(r.d.engine).toBe("tgi");
@@ -494,6 +522,8 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
     // It reads from the engine's address, so its words say what it never sends, and to whom: RightNow.
     const said = (tools.find((t) => t.name === "rightnow_detect") as unknown as { description: string }).description;
     expect(said).toContain("Reads only, and sends nothing to RightNow.");
+    expect(said).toContain("data.served_name");
+    expect(said).toContain("revision");
     expect(said).not.toMatch(/sends nothing\./);
     // The terminal keeps the flag.
     expect(DETECT_COMMAND.params.map((p) => p.name)).toContain("api-key-env");
@@ -504,7 +534,7 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
     process.env.RIGHTNOW_TOKEN = "rn_FAKE_probe_value_not_a_real_token";
     const f = fakeEngine({ "/v1/models": { body: JSON.stringify({ data: [{ id: "org/one" }] }) }, "/metrics": { body: VLLM_METRICS } });
     try {
-      const r = (await callTool(DETECT_COMMAND, { url: `http://127.0.0.1:${f.serve.port}`, "api-key-env": "RIGHTNOW_TOKEN" })) as { isError: boolean; structuredContent: { error: { code: string } } };
+      const r = (await callTool(localDetect, { url: `http://127.0.0.1:${f.serve.port}`, "api-key-env": "RIGHTNOW_TOKEN" })) as { isError: boolean; structuredContent: { error: { code: string } } };
       expect(r.isError).toBe(true);
       expect(r.structuredContent.error.code).toBe("usage");
       expect(f.seen).toEqual([]);
@@ -519,7 +549,7 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
   test("over MCP, a detect that reads nothing names the key's flag as a shell line, never as a tool argument", async () => {
     const f = fakeEngine({});
     try {
-      const r = (await callTool(DETECT_COMMAND, { url: `http://127.0.0.1:${f.serve.port}` })) as { isError: boolean; structuredContent: { error: { code: string; hint: string } } };
+      const r = (await callTool(localDetect, { url: `http://127.0.0.1:${f.serve.port}` })) as { isError: boolean; structuredContent: { error: { code: string; hint: string } } };
       expect(r.isError).toBe(true);
       expect(r.structuredContent.error.code).toBe("detect_failed");
       expect(r.structuredContent.error.hint).toContain("in a shell");

@@ -17,12 +17,14 @@ import { foldersAboveSafe, onlyMine, pullFolderUnsafe, SELF, type Owner } from "
 import { reportPullRefusal } from "./report.ts";
 import { diskError, unpack, writeAll, type Unpacked } from "./tar.ts";
 import { readUkKit } from "./uk.ts";
+import { checkWindowsPullLocation, prepareWindowsPullFolder } from "./windows-folder.ts";
 
 /**
  * `rightnow kit pull`: fetch a paid kit's signed list, check the signature against a pinned key BEFORE anything is
  * downloaded, download the archive (resuming a broken download with Range), check its sha256, unpack it safely into a
  * fresh folder, then move the folder into place in one rename. The archive host gets no token: its URL is signed, and
- * the CLI takes it only from RightNow's kit storage (ARCHIVE_HOSTS) over HTTPS, so no answer can send a download elsewhere.
+ * the CLI checks the HTTPS host against ARCHIVE_HOSTS. This checks the host, not a specific storage bucket.
+ * The signed list and the archive digest identify the expected contents.
  */
 
 export const MANIFEST_FILE = ".rightnow-manifest.json";
@@ -1004,15 +1006,16 @@ const KIT_ANSWER_MAX = kitAnswerMax(MANIFEST_MAX);
 const notFolder = () => usage("--dir names a file, not a folder.", "Give --dir the path of a folder, or of a new folder to make. No part of it may be a file.");
 
 function preparePullFolder(dir: string, shared: boolean | undefined, owner: Owner): void {
-  let made: string | undefined;
   try {
-    made = mkdirSync(dir, { recursive: true, mode: kitModes(shared).folder });
+    // Recheck after any wait for the signed list, before writing into a newly synced folder.
+    if (process.platform === "win32") checkWindowsPullLocation(dir);
+    if (process.platform === "win32" && !shared) prepareWindowsPullFolder(dir, ownFolder);
+    else mkdirSync(dir, { recursive: true, mode: kitModes(shared).folder });
   } catch (e) {
     const code = (e as { code?: string }).code;
     if (code === "EEXIST" || code === "ENOTDIR") throw notFolder();
     throw e;
   }
-  if (made !== undefined && !shared) ownFolder(made);
   if (!foldersAboveSafe(realpathSync(dir), owner)) throw pullFolderUnsafe();
 }
 
@@ -1065,6 +1068,7 @@ export async function reuseOrPull(
 async function pullChecked(o: PullOptions): Promise<Pulled> {
   const answerMs = o.answerMs ?? 30_000;
   if (o.signal?.aborted) throw pullStopped();
+  if (process.platform === "win32" && !o.existingOnly) checkWindowsPullLocation(resolve(pathArg(o.dir)));
   const path = `/optimizations/${o.id}/kit`;
   const r = await authed<Partial<KitAnswer>>(o.session, {
     method: "GET", path, signal: o.signal, timeoutMs: answerMs,

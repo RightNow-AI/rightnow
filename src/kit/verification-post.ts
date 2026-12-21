@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { mayHaveReached, repeatKey } from "../api/client.ts";
 import { authed, type Session } from "../auth/session.ts";
 import { isErrorCode } from "../core/codes.ts";
-import { CliError } from "../core/errors.ts";
+import { CliError, isWorkspaceMismatch } from "../core/errors.ts";
 import { nextLine, nextStep, type Next } from "../core/output.ts";
-import { checkedWorkspaceId } from "../core/read-workspace.ts";
+import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
 import type { VerifyBody } from "../verify/report.ts";
 import { ownsVerifyDispatch, readVerifyDispatch, saveVerifyDispatch, verifyMeasurement, verifyOrigin, type detachedEnd, type LocalKit, type PreviousDispatch, type VerifyDispatch } from "./local.ts";
 
@@ -24,7 +24,10 @@ export function uncertainPost(delay: unknown) {
   return { post_unconfirmed: true as const, ...(wait && { retry_after_s: delay }) };
 }
 
-export const readRun = (id: string) => nextStep(["run"], { name: "id", value: id });
+export type ReportWorkspace = { id: string; slug: string };
+
+export const readRun = (id: string, expected?: ReportWorkspace) => nextStep(["run"], { name: "id", value: id },
+  expected && { workspace: expected.slug, "workspace-id": expected.id });
 
 export function outstandingWait(previous: PreviousDispatch): number | undefined {
   if (!previous || previous === "blocked") return;
@@ -33,8 +36,8 @@ export function outstandingWait(previous: PreviousDispatch): number | undefined 
 }
 
 /** A run read is safe. It does not establish whether this particular report arrived. */
-export function lostDelivery(id: string, delay?: number, error?: CliError): CliError {
-  const read = readRun(id);
+export function lostDelivery(id: string, delay?: number, error?: CliError, expected?: ReportWorkspace): CliError {
+  const read = readRun(id, expected);
   const status = uncertainPost(delay);
   const wait = status.retry_after_s ? "Wait " + status.retry_after_s + " s. " : "";
   return new CliError("answer_lost", "RightNow may have received the verification report.", "network",
@@ -54,23 +57,43 @@ export function canRepeatReport(previous: PreviousDispatch, body: VerifyBody): p
 type Delivery = {
   kit: LocalKit; session: Session; result: string; body: VerifyBody; previous: PreviousDispatch;
   beforeSend: () => void; current: () => boolean; timeoutMs: number;
+  expected?: ReportWorkspace;
 };
 
 /** Run only inside withVerifySend. The service deduplicates within one workspace
  * and order. A new workspace, API destination or body is never a retry. */
 export async function deliverReport(d: Delivery) {
-  const { kit, session, result, body, previous, beforeSend, current } = d;
+  const { kit, session, result, body, previous, beforeSend, current, expected } = d;
   const id = kit.manifest.run_id;
   const path = `/optimizations/${id}/verify`;
-  const lost = () => lostDelivery(id, outstandingWait(previous));
+  const lost = () => lostDelivery(id, outstandingWait(previous), undefined, expected);
   if (previous && !canRepeatReport(previous, body)) throw lost();
   const entered = readVerifyDispatch(kit, result);
-  if (JSON.stringify(previous) !== JSON.stringify(entered)) throw lostDelivery(id, outstandingWait(entered));
+  if (JSON.stringify(previous) !== JSON.stringify(entered)) throw lostDelivery(id, outstandingWait(entered), undefined, expected);
   let workspace = checkedWorkspaceId(session.creds.workspace.id);
-  if (!workspace && session.fixed) {
-    // An environment sign-in carries no workspace in its local session.
-    const me = await authed<{ workspace?: { id?: unknown } }>(session, { method: "GET", path: "/me", retry: false, timeoutMs: d.timeoutMs }, beforeSend);
+  let identity: Session["creds"] | undefined;
+  const workspaceError = (reason: "missing" | "different" | "renewed") => new CliError(
+    reason === "different" ? "other_workspace" : "workspace_unverified",
+    reason === "different" ? "The report workspace does not match."
+      : reason === "renewed" ? "Your sign-in changed. Check the workspace again before sharing the report."
+      : "The report workspace could not be confirmed.", "auth",
+    "Check the original workspace ID and slug with rightnow whoami --json. Review the saved report again before sharing it.",
+    { retry: false, ...(previous && { data: uncertainPost(outstandingWait(previous)) }) });
+  if (expected || (!workspace && session.fixed)) {
+    // Use the identity that actually made this read. A saved login may refresh
+    // before /me, or change again while the reply is in flight.
+    const me = await authed<{ workspace?: { id?: unknown; slug?: unknown } }>(session, {
+      method: "GET", path: "/me", retry: false, timeoutMs: d.timeoutMs,
+      beforeSend: () => { identity = session.creds; },
+    }, beforeSend);
     workspace = checkedWorkspaceId(me.body?.workspace?.id);
+    if (expected) {
+      const slug = me.body?.workspace?.slug;
+      if (!workspace || typeof slug !== "string" || !SLUG.test(slug)) throw workspaceError("missing");
+      if (workspace !== expected.id || slug !== expected.slug ||
+          (!session.fixed && session.creds.workspace.id !== workspace)) throw workspaceError("different");
+      if (identity !== session.creds) throw workspaceError("renewed");
+    }
   }
   if (!workspace) throw new CliError("other_workspace", "The workspace for this report could not be confirmed.", "auth",
     "Nothing was sent. Check the original workspace and run before continuing.");
@@ -89,6 +112,10 @@ export async function deliverReport(d: Delivery) {
   // Publish only in the transport's last synchronous hook. A refused selection
   // must neither create an outstanding send nor consume an approved retry.
   const recordSend = () => {
+    if (expected && identity !== session.creds) {
+      if (!session.fixed && session.creds.workspace.id !== workspace) throw workspaceError("different");
+      throw workspaceError("renewed");
+    }
     if (!session.fixed && session.creds.workspace.id !== workspace) throw mismatch();
     if (!recorded) {
       try {
@@ -126,12 +153,12 @@ export async function deliverReport(d: Delivery) {
       } catch { /* The pre-dispatch record remains. Never infer acceptance. */ }
     }
     if (conflict) {
-      const read = readRun(id);
+      const read = readRun(id, expected);
       throw new CliError(e.code, e.message, e.exit, "Do not submit this report again. Check the original workspace and run with " + nextLine(read, true),
         { next: [read], data: uncertainPost(undefined) });
     }
-    if (unknown || (previous && e instanceof CliError && !["verify_not_run", "call_cancelled", "other_workspace", "local_write"].includes(e.code))) {
-      throw lostDelivery(id, delay, e instanceof CliError ? e : undefined);
+    if (unknown || (previous && e instanceof CliError && !isWorkspaceMismatch(e) && !["verify_not_run", "call_cancelled", "local_write"].includes(e.code))) {
+      throw lostDelivery(id, delay, e instanceof CliError ? e : undefined, expected);
     }
     // A refreshed sign-in can enter the guard again after a refused POST.
     // The first request did leave this machine, even if the next one did not.

@@ -2,8 +2,10 @@ name: registries
 run-name: registries ${{ inputs.version }}
 
 # Publishes one signed release of the rightnow CLI to npm (@rightnowai/cli, its seven platform packages, and rightnow-cli,
-# the name the install lines print, last) and PyPI
-# (rightnow-cli), then makes its GitHub Release. It is started once per release, right after the release's commit
+# the name the install lines print) and PyPI. npm is STAGED here: a staged version is served only after a maintainer
+# approves it with 2FA, which the release line (scripts/release.ts in the private repository) does only for tarballs it
+# rebuilt itself byte for byte; npm-live waits for that, then PyPI, the published smoke and the GitHub Release follow
+# (PyPI's project is rightnow-cli too). It is started once per release, right after the release's commit
 # lands on main, with that commit's sha. npm and PyPI accept uploads from this file only, in the `release` environment,
 # on main, through trusted publishing: there is no token anywhere. Every package is built from the signed files on
 # releases.rightnowai.co, installed and run on every system before anything is published, and checked again by the job
@@ -23,9 +25,9 @@ on:
         type: string
         required: true
       pypi:
-        description: "Publish to PyPI too (off unless chosen: its first upload's attestation is read before PyPI is on by default)"
+        description: "Publish to PyPI too (on by default: PyPI follows npm's approval)"
         type: boolean
-        default: false
+        default: true
 
 concurrency:
   group: registries
@@ -180,8 +182,8 @@ jobs:
 
   pypi:
     name: Publish to PyPI
-    needs: [pack, smoke-packed]
-    if: github.repository == 'RightNow-AI/rightnow' && needs.pack.outputs.pypi == 'true'
+    needs: [pack, smoke-packed, npm-live]
+    if: ${{ !cancelled() && github.repository == 'RightNow-AI/rightnow' && needs['npm-live'].result == 'success' && needs.pack.outputs.pypi == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:
@@ -231,15 +233,15 @@ jobs:
           attestations: true
           skip-existing: true
 
-  npm:
-    name: Publish to npm
-    needs: [pack, smoke-packed, pypi]
-    if: ${{ !cancelled() && github.repository == 'RightNow-AI/rightnow' && needs.pack.result == 'success' && needs['smoke-packed'].result == 'success' && (needs.pypi.result == 'success' || (needs.pypi.result == 'skipped' && needs.pack.outputs.pypi != 'true')) }}
+  npm-stage:
+    name: Stage on npm (live only on a maintainer's approval)
+    needs: [pack, smoke-packed]
+    if: github.repository == 'RightNow-AI/rightnow'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment:
       name: release
-      url: https://www.npmjs.com/package/@rightnowai/cli/v/${{ inputs.version }}
+      url: https://www.npmjs.com/package/rightnow-cli
     permissions:
       contents: read
       id-token: write
@@ -266,7 +268,7 @@ jobs:
           python3 -I -B scripts/verify-packages.py check --dist dist --version "$V" --digest "$DIGEST" \
             --sums "$RUNNER_TEMP/signed/SHA256SUMS" --sig "$RUNNER_TEMP/signed/SHA256SUMS.sig" \
             --installer scripts/install.sh --launcher scripts/npm/launcher.cjs
-      - name: The platform packages, then the command once npm serves all of them, then rightnow-cli once npm serves the command
+      - name: Every package staged, byte for byte the checked packs; none goes live here
         env:
           NPM_CONFIG_UPDATE_NOTIFIER: "false"
           NPM_CONFIG_FUND: "false"
@@ -293,12 +295,17 @@ jobs:
                   return 0 ;;
                 404)
                   [ "$attempt" = first ] || { echo "::error::npm conflict still unresolved for $name@$V"; return 1; }
-                  # Keep --provenance mandatory and never echo npm output into the release log.
-                  if out=$(npm publish --access public --ignore-scripts --provenance "$1" 2>&1); then echo "published $name@$V"; return 0; fi
-                  # An immutable-version conflict can also arrive as E403. Check the winner once, with the same registry read.
+                  # Staged, never published: npm serves it only after a maintainer approves it with 2FA, and the release
+                  # line approves only tarballs it rebuilt itself byte for byte. Keep --provenance mandatory and never echo
+                  # npm output into the release log.
+                  if out=$(npm stage publish --access public --ignore-scripts --provenance "$1" 2>&1); then echo "staged $name@$V"; return 0; fi
                   case "$out" in
+                    # A version already staged holds its number: the release line reads its bytes before any approval and
+                    # rejects a stage that is not ours.
+                    *E409*|*"already staged"*) echo "::warning::$name@$V is already staged: the release line checks its bytes before any approval"; return 0 ;;
+                    # An immutable-version conflict can also arrive as E403. Check the winner once, with the same registry read.
                     *"cannot publish over the previously published versions"*|*EPUBLISHCONFLICT*) ;;
-                    *) echo "::error::npm publish failed for $name@$V"; return 1 ;;
+                    *) echo "::error::npm stage publish failed for $name@$V"; return 1 ;;
                   esac ;;
                 *) echo "::error::unexpected npm response for $name@$V"; return 1 ;;
               esac
@@ -313,29 +320,46 @@ jobs:
             names="$names $p"
           done
           [ "$(echo $names | wc -w)" = 7 ] || { echo "::error::expected 7 platform packages, found:$names"; exit 1; }
-          end=$(($(date +%s) + 300))
-          for p in $names; do
-            until [ "$(npm view "@rightnowai/cli-$p@$V" version --prefer-online 2>/dev/null)" = "$V" ]; do
-              [ "$(date +%s)" -lt "$end" ] || { echo "::error::npm does not serve @rightnowai/cli-$p@$V after 5 minutes"; exit 1; }
-              sleep 10
-            done
-            echo "npm serves @rightnowai/cli-$p@$V"
-          done
+          # The command and rightnow-cli are staged too: a staged version is never served, so neither names a version npm
+          # does not serve. The release line approves the platform packages first, then the command, then rightnow-cli.
           publish "dist/npm/rightnowai-cli-$V.tgz"
-          # rightnow-cli depends on @rightnowai/cli at exactly $V: it goes up only once npm serves that version, so it never
-          # names one npm does not have. Same trusted publisher, same --provenance, same byte-for-byte rerun check.
-          end=$(($(date +%s) + 300))
-          until [ "$(npm view "@rightnowai/cli@$V" version --prefer-online 2>/dev/null)" = "$V" ]; do
-            [ "$(date +%s)" -lt "$end" ] || { echo "::error::npm does not serve @rightnowai/cli@$V after 5 minutes"; exit 1; }
-            sleep 10
-          done
-          echo "npm serves @rightnowai/cli@$V"
           publish "dist/npm/rightnow-cli-$V.tgz"
+
+  npm-live:
+    name: npm serves every package, byte for byte (waits for the approval)
+    needs: [pack, npm-stage]
+    if: github.repository == 'RightNow-AI/rightnow'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: packages
+          path: dist
+      - name: Wait until npm serves every staged package with our bytes (the release line approves; this job reads)
+        run: |
+          set -eu
+          end=$(( $(date +%s) + 340 * 60 ))
+          while :; do
+            left=0
+            for f in dist/npm/*-"$V".tgz; do
+              n=$(tar -xzOf "$f" package/package.json | node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).name)')
+              want="sha512-$(openssl dgst -sha512 -binary "$f" | base64 -w0)"
+              got=$(curl -fsS --proto '=https' --tlsv1.2 --max-time 30 "https://registry.npmjs.org/${n/\//%2f}/$V" 2>/dev/null \
+                    | node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).dist.integrity)}catch{}' || true)
+              if [ -z "$got" ]; then left=$((left+1)); elif [ "$got" != "$want" ]; then echo "::error::npm serves other bytes for $n@$V"; exit 1; fi
+            done
+            [ "$left" -eq 0 ] && { echo "npm serves every package at $V, byte for byte"; exit 0; }
+            [ "$(date +%s)" -lt "$end" ] || { echo "::error::$left package(s) not live: approve with the release line, which re-runs this job"; exit 1; }
+            sleep 60
+          done
 
   smoke-published:
     name: Smoke what was published
-    needs: [npm, pypi]
-    if: ${{ !cancelled() && github.repository == 'RightNow-AI/rightnow' && needs.npm.result == 'success' }}
+    needs: [npm-live, pypi]
+    if: ${{ !cancelled() && github.repository == 'RightNow-AI/rightnow' && needs['npm-live'].result == 'success' && (needs.pypi.result == 'success' || needs.pypi.result == 'skipped') }}
     uses: ./.github/workflows/smoke-release.yml
     with:
       version: ${{ inputs.version }}

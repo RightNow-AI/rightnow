@@ -5,7 +5,7 @@ import type { Command } from "../commands.ts";
 import { agentShell } from "./agent.ts";
 import { bool, str, type Parsed } from "./args.ts";
 import { retrySafe } from "./codes.ts";
-import { CliError, isRunMismatch, isWorkspaceMismatch, usage } from "./errors.ts";
+import { blocksRetry, CliError, isRunMismatch, isWorkspaceMismatch, usage } from "./errors.ts";
 import { checkedRunSettings } from "./run-settings.ts";
 import type { Next } from "./output.ts";
 
@@ -135,6 +135,26 @@ export function checkRunPage(run: string, actual?: string): void {
   }
 }
 
+/** This refusal precedes validation. Show only fixed placeholders, never supplied values. */
+function scopedPullHint(p: Parsed, tool: boolean): string {
+  const keep = "Keep the original run ID, workspace checks and other options. Review any report separately before sharing it.";
+  if (tool) return 'Set "no-send": true in rightnow_kit_pull. ' + keep;
+  // Don't reconstruct permission choices or mask this error with a second flag error.
+  const refresh = p.flags.get("refresh");
+  if (p.flags.has("shared") || (typeof refresh === "string" && !["true", "false", "1", "0"].includes(refresh))) {
+    return "Use --no-send once on the original kit pull. " + keep;
+  }
+  const line = ["rightnow kit pull --no-send"];
+  if (p.flags.has("workspace")) line.push("--workspace SLUG");
+  if (p.flags.has("workspace-id")) line.push("--workspace-id WORKSPACE_ID");
+  if (p.flags.has("dir")) line.push("--dir KIT_HOME");
+  if (p.flags.has("gpu")) line.push("--gpu GPU_KIND");
+  if (bool(p, "refresh")) line.push("--refresh");
+  line.push("RUN_ID --json");
+  const api = p.flags.has("workspace-id") ? " Use the original API workspace ID for WORKSPACE_ID." : "";
+  return keep + "\nReplace the placeholders with your original values." + api + "\n" + line.join(" ");
+}
+
 /** A deploy can call kit pull in process. Keep the outer check in that case.
  * A local verification poll never needs a session. A detached report has its own sign-in. */
 export function downloadCommand(action: Command["run"], idAt: 1 | 2): Command["run"] {
@@ -147,7 +167,8 @@ export function downloadCommand(action: Command["run"], idAt: 1 | 2): Command["r
     }
     if (!bool(p, "no-send")) {
       throw usage("Workspace checks for a download require --no-send.",
-        "Keep the original workspace and add --no-send. Review any report separately before sharing it.");
+        p.words[0] === "kit" && p.words[1] === "pull" ? scopedPullHint(p, io.entry === "mcp") :
+          "Keep the original workspace and add --no-send. Review any report separately before sharing it.");
     }
     return scoped(p, io);
   };
@@ -200,8 +221,7 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
         if (first && e instanceof CliError && e.code === "not_found") {
           throw new CliError(e.code, e.message, e.exit, "Check the original workspace and run ID.", { data: e.data });
         }
-        if (first && e instanceof CliError && !e.next?.length && e.exit === "network" && retrySafe(e.code) &&
-            e.data?.cause !== "proxy" && e.data?.cause !== "tls") {
+        if (first && e instanceof CliError && !e.next?.length && e.exit === "network" && retrySafe(e.code) && !blocksRetry(e)) {
           const seconds = e.data?.retry_after_s;
           const advice = typeof seconds === "number" && (e.code === "rate_limited" || e.code === "server")
             ? [`Nothing was done. Wait ${seconds} s, then run the same command again.`]

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { toError } from "../src/api/client.ts";
 import { find, type Command } from "../src/commands.ts";
 import { CliError, forRun, writeLast } from "../src/core/errors.ts";
-import { approveSay, approveTerminal, DEVICE_PAGE, lockSay, orderPaySay, pay, paySay, SIGN_IN_SAY, signIn, SITE_ORIGIN } from "../src/core/human.ts";
+import { approveInBrowser, approveSay, approveTerminal, DEVICE_PAGE, lockSay, orderPaySay, pay, paySay, SIGN_IN_SAY, signIn, SITE_ORIGIN } from "../src/core/human.ts";
 import { scanText } from "../scripts/words.mjs";
 import { approveLines, emit, emitError, HUMAN_ACTIONS, humanLines, nextStep, resultBody, type Human, type Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
@@ -179,7 +179,24 @@ describe("the human block's shape", () => {
 
   test("each block carries one sentence for the person, word for word, and a pay block names its run", () => {
     expect(SIGN_IN_SAY).toBe("This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.");
-    expect(approveSay("https://www.rightnowai.co/cli/device", "BCDF-GHJK")).toBe("Open https://www.rightnowai.co/cli/device, enter the code BCDF-GHJK and press Authorize. Only the workspace owner can authorize this terminal. Not an owner? Ask one for a key for a server, and set it as RIGHTNOW_TOKEN from your secret store on the machine that installs the kit.");
+    const device = approveSay(DEVICE_PAGE, "BCDF-GHJK");
+    expect(device).toStartWith("Open https://www.rightnowai.co/cli/device, enter the code BCDF-GHJK and press Authorize.");
+    for (const request of [false, true]) {
+      const wait = nextStep(["login"], null, { request: request || undefined });
+      const pending = { api: SITE_ORIGIN, verification_uri: DEVICE_PAGE, user_code: "BCDF-GHJK" };
+      const browser = (manual: boolean) => approveInBrowser(DEVICE_PAGE, SITE_ORIGIN,
+        nextStep(["login"], null, { request: request || undefined, "no-browser": manual || undefined })).say;
+      for (const text of [approveTerminal(pending, wait).say, approveTerminal(pending, wait, "rightnow login").say,
+        browser(false), browser(true)]) {
+        expect(text).toContain("Only the workspace owner can authorize this terminal.");
+        expect(text).toContain("For kit downloads only");
+        expect(text).toContain("RIGHTNOW_TOKEN");
+        expect(text).toContain("secret store");
+        expect(text).toContain("cannot check a model or start a run");
+        expect(text).not.toMatch(/ask .* for a key|send .*code|their own terminal|paste .*key/i);
+        expect(scanText(text)).toEqual([]);
+      }
+    }
     // The person's word is the page's own button: Authorize, never Allow or Approve.
     for (const said of [SIGN_IN_SAY, approveSay(DEVICE_PAGE, "BCDF-GHJK")]) expect(said).not.toMatch(/\b(?:allow|approve)/i);
     expect(pay("run_x12345")).toMatchObject({ run: "run_x12345", say: "Pay for the kit on its run page, https://www.rightnowai.co/dashboard/optimizations/run_x12345. Once the kit is ready, confirm where to download it with your agent." });
@@ -536,7 +553,7 @@ describe("sign-in through the binary", () => {
     api.detailAnswers.delete(id);
   }, 30_000);
 
-  test("a paid but locked kit asks the owner to sort out payment while an explicit offer still asks to buy", async () => {
+  test("a locked kit asks for an access check while an explicit offer still asks to buy", async () => {
     const id = "run_unpaid8";
     const link = `https://www.rightnowai.co/dashboard/optimizations/${id}`;
     api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", step: { code: "kit_locked", who: "owner", until_utc: null } });
@@ -559,8 +576,8 @@ describe("sign-in through the binary", () => {
     expect(waited.doc.next).toEqual([{ argv: [...head, "--timeout", "1", ...tail], tool: "rightnow_run", arguments: { ...wait.arguments, timeout: 1 } }]);
     const text = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id]);
     expect(text.out).toContain(`${marks().wait} confirmed  1x B200, vllm 0.11.0\n`);
-    expect(text.out).toContain("The kit is already paid for.");
-    expect(text.out).toContain(`${marks().wait} Your step: sort out the kit's payment on the run's page. The kit is already paid for.\n`);
+    expect(text.out).not.toMatch(/already paid|dispute|bank|sort out/i);
+    expect(text.out).toContain(`${marks().wait} Your step: check kit access on the run page. Do not pay again.\n`);
     expect(text.out).not.toContain("waiting for payment");
     expect(text.out).toContain(`  Open: ${block.link}`);
     // Paid, still measuring, or ready: no step for the person.
@@ -574,11 +591,10 @@ describe("sign-in through the binary", () => {
     const settling = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
     expect(settling.doc.human).toBeUndefined();
     expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id])).out).not.toContain("waiting for payment");
-    // A person reads the step's own words, not only "pay": Start is paid by the credit, and a kit is bought. A paid kit
-    // that is shut is never a payment to make: its step is the payment to sort out, in the block and in its words.
+    // The shared pay block must distinguish Start, access and a purchase.
     const words: Record<string, [string, string]> = {
       start_run: ["Your credit covers this run.", "Your step: press Start on the run page."],
-      kit_locked: ["sort out the kit's payment on the run's page", "Your step: sort out the kit's payment on the run's page."],
+      kit_locked: ["Do not pay again.", "Your step: check kit access on the run page."],
       buy_kit: ["buy the kit on the run's page", "Your step: buy the kit on the run's page."],
     };
     for (const [code, [said, step]] of Object.entries(words)) {

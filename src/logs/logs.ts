@@ -1,6 +1,6 @@
 import { bool, KIT_RUN_SELECTION_HINT, num, only, requireRunSelection, RUN_SELECTION_HINT, str, type Parsed } from "../core/args.ts";
 import { positional } from "../core/files.ts";
-import { CliError, isRunMismatch, usage } from "../core/errors.ts";
+import { blocksRetry, CliError, isRunMismatch, usage } from "../core/errors.ts";
 import { LogSignOut } from "../core/human.ts";
 import { readCommand, readPosition, readWorkspaceId, rememberPosition, rememberRead, scopedRead, READ_WORKSPACE_PARAMS } from "../core/read-workspace.ts";
 import { event, fitHint, nextLine, nextStep, personHint, terminalWidth, type Io, type Next, type Result } from "../core/output.ts";
@@ -21,7 +21,7 @@ import type { Command } from "../commands.ts";
  * progress events, JSON or MCP see it. The rest of its event still counts toward the page and its cursor.
  */
 
-/** One event's members, all closed words and numbers. `source` "box" is the person's machine, any other the engine. */
+/** One event's members. The run reports "box" and the system managing it reports "host". */
 export interface RunEvent {
   source: string;
   seq: number | null;
@@ -78,9 +78,13 @@ const FOLLOW_MAX_MS = 60_000;
  */
 const AGENT_PACE_MIN_S = 1;
 const AGENT_PACE_MAX_S = 300;
+// Leave time in an ordinary MCP call for the workspace check and the events themselves.
+const LOCAL_PAUSE_MAX_S = 30;
 
 /** The most events --tail shows, and the most a follow's final document keeps: the last ones read. */
 const TAIL_MAX = 1_000;
+/** One events request can return at most this many rows. */
+export const PAGE_MAX = 200;
 
 /**
  * A follow that lost RightNow tries again after 1 s, then 2, 4 and so on up to a minute between tries, on top of the
@@ -130,10 +134,17 @@ function gpuOf(v: unknown): string | null {
   return clean !== "" && clean.length <= 64 ? clean : null;
 }
 
+/** The host can report how an attempt ended without reporting a code. Only
+ * its closed words are useful in that case. An event never settles a run. */
+function hostFact(value: unknown, a: string, b: string): string | null {
+  return value == null ? null : value === a || value === b ? value : "unknown";
+}
+
 /** One event read member by member, so a hostile value can only spoil its own member, never the line or the page. */
 export function readEvent(e: unknown): RunEvent {
   const o = (e ?? {}) as Record<string, unknown>;
   const tagged = o.code !== undefined && o.code !== null;
+  const hostEnd = o.source === "host" && o.step === "host_ended";
   return {
     source: wordOf(o.source),
     seq: numOf(o.seq),
@@ -149,8 +160,8 @@ export function readEvent(e: unknown): RunEvent {
     gpu: gpuOf(o.gpu),
     count: numOf(o.count),
     code: tagged ? wordOf(o.code) : null,
-    class: tagged ? wordOf(o.class) : null,
-    action: tagged ? wordOf(o.action) : null,
+    class: tagged ? wordOf(o.class) : hostEnd ? hostFact(o.class, "machine", "operator") : null,
+    action: tagged ? wordOf(o.action) : hostEnd ? hostFact(o.action, "machine_fault", "buyer_stopped") : null,
     kit_sha256: typeof o.kit_sha256 === "string" && HEX64.test(o.kit_sha256) ? o.kit_sha256 : null,
     kit_bytes: numOf(o.kit_bytes),
   };
@@ -208,7 +219,7 @@ function append<T>(list: T[], items: readonly T[], cap: number | null): void {
 function eventsQuery(after: string | null, room: number): string {
   const q = new URLSearchParams();
   if (after !== null) q.set("after", after);
-  q.set("limit", String(Math.min(200, room)));
+  q.set("limit", String(Math.min(PAGE_MAX, room)));
   return q.toString();
 }
 
@@ -292,6 +303,8 @@ export const stepSay = (step: string, plain: (s: string) => string = asWords): s
 /** The run's stages, in the order a run goes through them: the server's own closed words, one list with the live view's. */
 export const RUN_STAGES = LIVE_STAGES;
 type LogStage = typeof RUN_STAGES[number];
+export const LOG_SOURCES = ["box", "host"] as const;
+const knownSource = (s: string) => LOG_SOURCES.some(source => source === s);
 
 function requestedStage(p: Parsed): LogStage | undefined {
   const value = str(p, "stage");
@@ -316,6 +329,8 @@ function timeLimit(value: string | undefined, flag: "since" | "until"): number |
  * Match only the checked log words and their displayed equivalents, never GPU names,
  * free text, kit identifiers or arbitrary members from the response. */
 function requestedFilter(p: Parsed) {
+  const source = str(p, "source");
+  if (source !== undefined && !knownSource(source)) throw usage("--source must be " + LOG_SOURCES.join(" or ") + ".");
   const since = str(p, "since"), until = str(p, "until"), search = str(p, "search");
   const start = timeLimit(since, "since"), end = timeLimit(until, "until");
   if (start !== undefined && end !== undefined && start >= end) throw usage("--since must be earlier than --until.");
@@ -326,6 +341,8 @@ function requestedFilter(p: Parsed) {
   const match = (s: string | null) => s !== null && asWords(s).toLowerCase().includes(needle);
   const timed = start !== undefined || end !== undefined;
   const matches = (e: RunEvent) => {
+    // A new or missing source cannot safely be assigned to either group.
+    if (source !== undefined && source !== e.source && knownSource(e.source)) return false;
     if (timed) {
       if (e.at_utc === null) return false;
       const ms = Date.parse(e.at_utc);
@@ -334,7 +351,7 @@ function requestedFilter(p: Parsed) {
     return !needle || match(e.stage) || match(stagePhrase(e.stage)) || match(e.step) || match(stepSay(e.step)) ||
       match(e.status) || match(e.source) || match(e.code) || match(e.class) || match(e.action);
   };
-  return { since, until, timed, searching: search !== undefined, matches };
+  return { source, since, until, timed, searching: search !== undefined, matches };
 }
 
 type LogFilter = ReturnType<typeof requestedFilter>;
@@ -400,6 +417,14 @@ function gpuText(e: RunEvent): string | null {
   return e.gpu !== null && e.count !== null ? `${e.count}x ${e.gpu.replace(/^NVIDIA /, "")}` : null;
 }
 
+/** Name a cause only when the event's own fields agree. */
+function hostReason(e: RunEvent): string | null {
+  if (e.source !== "host" || e.step !== "host_ended") return null;
+  if (e.status === "failed" && e.class === "machine" && e.action === "machine_fault") return "machine fault";
+  if (e.status === "stopped" && e.class === "operator" && e.action === "buyer_stopped") return "buyer stopped";
+  return null;
+}
+
 /**
  * The human line for one event: its UTC time, then the stage's phrase (queued reads "Waiting for a GPU", kernel work
  * "Optimizing") and the status as words in columns, then the eta and a host event's GPUs. The event's step is never on
@@ -407,7 +432,7 @@ function gpuText(e: RunEvent): string | null {
  * day is said on its own line before it (dayLine, followLogs says it).
  */
 export function eventLine(e: RunEvent): string {
-  const rest = [etaText(e.eta_s), gpuText(e)].filter((x): x is string => x !== null).join(", ");
+  const rest = [etaText(e.eta_s), gpuText(e), hostReason(e)].filter((x): x is string => x !== null).join(", ");
   return `${clockTime(e.at_utc)}  ${phraseOf(e.stage).padEnd(PHRASE_W)}  ${asWords(e.status).padEnd(STATUS_W)}  ${rest}`.trimEnd();
 }
 
@@ -416,19 +441,13 @@ export function dayLine(at_utc: string): string {
   return at_utc.slice(5, 10);
 }
 
-/** The HTTP client hands these failures back for a person to resolve. */
-function needsAttention(e: CliError): boolean {
-  const cause = e.data?.cause;
-  return e.retry === false || cause === "proxy" || cause === "tls" || cause === "redirect";
-}
-
 /**
  * A failure a follow waits out: RightNow not reached, RightNow busy, answering 5xx or 408 or an answer that is not
  * JSON, or RightNow asking this machine to wait. Never a sign-in, a run that is not there, a refusal, any other 4xx, a
  * proxy's or a firewall's refusal or an outdated CLI: those end the follow at once (resumable below says with which step).
  */
 export function passing(e: unknown): boolean {
-  if (!(e instanceof CliError) || e.exit !== "network" || needsAttention(e)) return false;
+  if (!(e instanceof CliError) || e.exit !== "network" || blocksRetry(e)) return false;
   return ((e.code === "network" || e.code === "server") && !unreadable4xx(e)) || e.code === "rate_limited";
 }
 
@@ -444,34 +463,39 @@ const FOLLOW_PARAM = {
     `Keep reading while the run may still post: new events appear as they are posted. Stops with Ctrl-C (the run goes on). ${OVER_MCP}`,
 };
 
-export function logsStep(id: string, follow: boolean, tail?: number | null, after?: string | null, stage?: LogStage, filter?: LogFilter): Next {
+export function logsStep(id: string, follow: boolean, tail?: number | null, after?: string | null, stage?: LogStage, filter?: LogFilter,
+  page: { limit?: number; pause?: number } = {}): Next {
   const step = nextStep(["logs"], { name: "id", value: id }, {
-    follow: follow || undefined, tail: tail ?? undefined, after: after ?? undefined, stage,
-    since: filter?.since, until: filter?.until,
+    follow: follow || undefined, tail: tail ?? undefined, limit: page.limit, after: after ?? undefined, stage,
+    source: filter?.source, since: filter?.since, until: filter?.until, "poll-after": page.pause,
   });
   if (follow) step.tool = null;
   return step;
 }
 
-/** One reader for terminal logs and MCP. Filters apply locally to the selected tail. */
+/** One reader for terminal logs and MCP. Filters apply locally to the selected window. */
 export const LOGS_COMMAND: Command = {
   words: ["logs"],
-  summary: "What a run is doing. A person first reads it as its run page shows it (what it does now, each try kept or dropped, the best beside stock, the money), then its log, one line an event with its stage, status and how long is left. --json and MCP return the log's events alone, each with its step. Reads only.",
+  summary: "What a run is doing. A person first reads it as its run page shows it (what it does now, each try kept or dropped, the best beside stock, the money), then its log, one line an event with its stage, status and how long is left. --json and MCP return the log's events alone, each with its step. With filters, data.filtered_failures counts hidden failed events in this window. Check the run for its outcome. Reads only.",
   params: [
     { name: "id", type: "string", positional: true, required: true, description: "The run id (rightnow runs --json, data.items[].id)." },
     ...READ_WORKSPACE_PARAMS,
     FOLLOW_PARAM,
-    { name: "stage", type: "string", enum: RUN_STAGES, description: "Filter locally after --tail, keeping failures, skips, events with a code and unknown stages or statuses. Keep the same stage on each read. The cursor covers every event. In this window, data.stage_filter names the stage and data.filtered_out counts hidden events." },
-    { name: "since", type: "string", description: "Keep events at or after a UTC time like 2026-01-01T12:00:00Z. Filters locally after --tail. Up to three fractional digits. data.missing_time counts excluded events without a valid time." },
-    { name: "until", type: "string", description: "Keep events before a UTC time like 2026-01-01T13:00:00Z. Filters locally after --tail without ending a follow. Up to three fractional digits. data.missing_time counts excluded events without a valid time." },
-    { name: "search", type: "string", description: "Search event words locally after --tail, ignoring case. Use up to 64 ASCII letters, digits, spaces or underscores. Matches stage, step, status, source, code, class or action. Can hide failures. The search text stays out of responses. To continue, keep the same arguments and set after to data.next after waiting data.poll_after_s seconds." },
+    { name: "poll-after", type: "number", numeric: { minimum: AGENT_PACE_MIN_S, maximum: LOCAL_PAUSE_MAX_S },
+      description: "Wait locally for 1 to 30 seconds before one read. Use the previous data.poll_after_s once and keep the original --workspace-id, cursor and filters. For longer pauses wait outside the CLI. Do not combine with --follow." },
+    { name: "stage", type: "string", enum: RUN_STAGES, description: "Filter locally after --tail or --limit, keeping failures, skips, events with a code and unknown stages or statuses. Keep the same stage on each read. The cursor covers every event. In this window, data.stage_filter names the stage and data.filtered_out counts hidden events." },
+    { name: "source", type: "string", enum: LOG_SOURCES, description: "Choose box for the run itself or host for setup and delivery. Filters locally after --tail or --limit. Keeps unknown sources. Can hide failures from the other source. The cursor covers every event. Keep the same source on each read." },
+    { name: "since", type: "string", description: "Keep events at or after a UTC time like 2026-01-01T12:00:00Z. Filters locally after --tail or --limit. Up to three fractional digits. data.missing_time counts excluded events without a valid time." },
+    { name: "until", type: "string", description: "Keep events before a UTC time like 2026-01-01T13:00:00Z. Filters locally after --tail or --limit. A time filter never ends a follow. Up to three fractional digits. data.missing_time counts excluded events without a valid time." },
+    { name: "search", type: "string", description: "Search event words locally after --tail or --limit, ignoring case. Use up to 64 ASCII letters, digits, spaces or underscores. Matches stage, step, status, source, code, class or action. Can hide failures. The search text stays out of responses. To continue, keep the same arguments and set after to data.next after waiting data.poll_after_s seconds." },
     { name: "tail", type: "number", numeric: { integer: true, minimum: 1, maximum: TAIL_MAX }, description: "Show the last N events, 1 to 1000. The initial view defaults to 100. A follow reads all new events. In JSON, data.left_out counts earlier events omitted from the first read." },
-    { name: "after", type: "string", description: "Start after a cursor an earlier call gave back (data.next), data.poll_after_s seconds after that call. The cursor is opaque. Without --tail, a single read returns up to 1000 consecutive events. Use data.next to continue." },
+    { name: "limit", type: "number", numeric: { integer: true, minimum: 1, maximum: PAGE_MAX }, description: "Read one page of up to N events (1 to 200) before filters, from the start of the latest attempt or after the cursor. Use without --tail or --follow. When data.more is true, keep the limit and use data.next after waiting data.poll_after_s seconds." },
+    { name: "after", type: "string", description: "Start after a cursor an earlier call gave back (data.next), data.poll_after_s seconds after that call. The cursor is opaque. Without --tail or --limit, a single read returns up to 1000 consecutive events. Use data.next to continue." },
   ],
   booleans: ["follow"],
   readOnly: true,
   run: readCommand(async (p: Parsed, io: Io): Promise<Result> => {
-    only(p, ["follow", "tail", "after", "stage", "since", "until", "search", "workspace", "workspace-id"]);
+    only(p, ["follow", "tail", "limit", "after", "poll-after", "stage", "source", "since", "until", "search", "workspace", "workspace-id"]);
     const id = positional(p, 1, "run id");
     const hint = kitKeySet(process.env) ? KIT_RUN_SELECTION_HINT : undefined;
     requireRunSelection(id, hint);
@@ -486,14 +510,52 @@ export const LOGS_COMMAND: Command = {
     }
     rememberPosition(after ?? null);
     const follow = bool(p, "follow");
-    if (!filter.searching) rememberRead(() => logsStep(id, follow, tail, after, stage, filter), nextLine);
+    const limit = num(p, "limit", 1, PAGE_MAX);
+    if (limit !== undefined) {
+      if (!Number.isInteger(limit)) throw usage("--limit takes a whole number from 1 to 200.");
+      if (tail !== undefined || follow) throw usage("Use --limit without --tail or --follow.", "Read one page with --limit, then continue with --after.");
+    }
+    const pause = num(p, "poll-after", AGENT_PACE_MIN_S, LOCAL_PAUSE_MAX_S);
+    if (pause !== undefined) {
+      if (follow) throw usage("Use --poll-after for one read or --follow for continuous updates.");
+      if (!p.flags.has("workspace-id")) throw usage("--poll-after needs the original --workspace-id.");
+      if (io.waitCapS !== undefined && pause + 1 > io.waitCapS) {
+        throw usage("The pause leaves too little time for this read.", "Wait the full interval outside this call. Keep the original workspace, run and cursor.");
+      }
+    }
+    const remember = (delay?: number) => {
+      if (!filter.searching) rememberRead(() => logsStep(id, follow, tail, after, stage, filter, { limit, pause: delay }), nextLine);
+    };
+    remember(pause);
+    const now = monoOf(realClock);
+    const endBy = io.waitCapS === undefined ? undefined : now() + io.waitCapS * 1000;
     try {
+      // Delay before sign-in so the workspace is checked at read time. No timer or search term survives this call.
+      if (pause !== undefined) {
+        const due = now() + pause * 1000;
+        if (!io.json && io.tty?.err) io.err(`Reading in ${pause} s. Ctrl-C cancels this read.`);
+        for (let left = due - now(); left > 0 && !io.signal?.aborted; left = due - now()) {
+          await realClock.sleep(Math.ceil(left), io.signal);
+        }
+        io.signal?.throwIfAborted();
+        // A retry after the pause has already waited. A later page sets its own pace.
+        remember();
+        if (endBy !== undefined && now() >= endBy) {
+          throw new CliError("network", "The pause used the remaining time. No request was sent.", "network", "Resume the same log read.");
+        }
+      }
       const session = await current();
-      return await followLogs({ session, id, io, follow, tail: tail ?? null, after: after ?? null, stage, filter });
+      return await followLogs({ session, id, io, follow, tail: tail ?? null, limit, after: after ?? null, stage, filter, endBy });
     } catch (e) {
       // The shared early-retry handler needs a replayable command. For a search,
       // keep the position instead, with no unfiltered call or saved search text.
-      if (!filter.searching || isRunMismatch(e)) throw e;
+      if (!filter.searching) {
+        if (e instanceof CliError && e.exit === "network" && blocksRetry(e) && !io.signal?.aborted) {
+          throw stoppedRead(e, id, readPosition() ?? null, false);
+        }
+        throw e;
+      }
+      if (isRunMismatch(e)) throw e;
       const next = readPosition() ?? null;
       if (io.signal?.aborted) return { command: "logs", exit: "stopped", text: "Stopped reading. No stop request was sent.\n" + repeatSearch(next, io),
         data: { run: id, stopped: true, following: false, search_applied: true, next } };
@@ -503,15 +565,18 @@ export const LOGS_COMMAND: Command = {
   }),
 };
 
+function stoppedRead(e: CliError, id: string, cursor: string | null, searching: boolean): CliError {
+  const data = { ...e.data, run: id, next: cursor, ...(searching && { search_applied: true }) };
+  return Object.assign(new CliError(e.code, e.message, e.exit, e.hint, { data, human: e.human, retry: false }),
+    { person: personHint(e, "logs") });
+}
+
 function searchError(e: CliError, id: string, cursor: string | null): CliError {
+  if (blocksRetry(e)) return stoppedRead(e, id, cursor, true);
   const seconds = e.data?.retry_after_s;
   const wait = typeof seconds === "number" && (e.code === "rate_limited" || e.code === "server")
     ? `Wait ${seconds} s before retrying.` : undefined;
   const data = { ...e.data, run: id, next: cursor, search_applied: true };
-  if (needsAttention(e)) {
-    return Object.assign(new CliError(e.code, e.message, e.exit, e.hint, { data, human: e.human, retry: false }),
-      { person: personHint(e, "logs") });
-  }
   const hint = [wait ?? e.hint, repeatSearch(cursor)].filter(Boolean).join("\n");
   return new CliError(e.code, e.message, e.exit, hint, { data, human: e.human });
 }
@@ -528,20 +593,22 @@ export async function followLogs(o: {
   io: Io;
   follow: boolean;
   tail: number | null;
+  limit?: number;
   after: string | null;
   stage?: LogStage;
   filter?: LogFilter;
   clock?: WaitClock;
+  endBy?: number;
 }): Promise<Result> {
   const { io, id, session, stage, filter } = o;
-  const searching = filter?.searching, filtered = filter?.timed || searching;
+  const searching = filter?.searching, filtered = filter?.source !== undefined || filter?.timed || searching;
   // Keep raw pages and tail positions intact. Time and search are strict.
   // Inside that selection, stage hides only routine progress in a known stage.
   const visible = (e: RunEvent) => (!filter || filter.matches(e)) && (!stage || e.stage === stage || e.code !== null ||
     (e.status !== "started" && e.status !== "done") || stagePhrase(e.stage) === null);
   const clock = o.clock ?? realClock;
   const catchUp = !o.follow && o.after !== null && o.tail === null;
-  const tail = o.tail ?? (o.follow || catchUp ? null : 100);
+  const tail = o.tail ?? (o.follow || catchUp || o.limit !== undefined ? null : 100);
   let leftOut = 0;
   // Over MCP, --follow is refused before anything is read: a tool call that never returns would hang the agent.
   if (o.follow && io.waitCapS !== undefined) {
@@ -590,7 +657,7 @@ export async function followLogs(o: {
   const keep = tail ?? TAIL_MAX;
   // Over MCP one call ends by io.waitCapS: a read of pages that never end hands back the cursor it reached by then.
   const mono = monoOf(clock);
-  const endBy = io.waitCapS === undefined ? null : mono() + io.waitCapS * 1000;
+  const endBy = o.endBy ?? (io.waitCapS === undefined ? null : mono() + io.waitCapS * 1000);
 
   // One round: pages of 200 until `more` is false, keeping only the last tail events. Events are never shown twice:
   // each round starts at the cursor the last one ended on. A nonempty live page must advance.
@@ -612,23 +679,25 @@ export async function followLogs(o: {
     for (let pages = 1; ; pages++) {
       const sent = at;
       sentHere.add(sent);
-      const room = catchUp ? TAIL_MAX - count : Infinity;
+      // --limit asks the service for one page. A search never changes the query or cursor.
+      const room = o.limit ?? (catchUp ? TAIL_MAX - count : Infinity);
       reading = `/optimizations/${id}/events?${eventsQuery(at, room)}`;
       const page = await readPage(session, reading, room, signal);
       if (o.follow && signal?.aborted) throw new DOMException("Stopped following.", "AbortError");
       if (page === null) {
         // A server ignoring the smaller final limit can retry that entire page in the next call.
-        if (!last) throw new CliError("server", "The first log page exceeded 1000 events.", "network",
+        if (!last) throw new CliError("server", o.limit === undefined ? "The first log page exceeded 1000 events." : "The log page exceeded the requested limit.", "network",
           "No events were skipped. Repeat the same read later with the original cursor.", { data: { run: id, next: cursor } });
         left = true;
         break;
       }
       // A nonempty live page with no usable next cursor would be printed
       // again on every poll. Retry from the last delivered page instead.
-      const stalled = page.events.length > 0 && (page.next === null || page.next === sent)
-        && (page.more || (page.more_expected && page.poll_after_s !== null));
+      const stalled = (page.next === null || page.next === sent) &&
+        ((o.limit !== undefined && page.more) ||
+         (page.events.length > 0 && (page.more || (page.more_expected && page.poll_after_s !== null))));
       if (stalled || (page.attempt !== null && page.attempt < roundAttempt)) {
-        const resume = initial && !searching ? logsStep(id, o.follow, o.tail, cursor, stage, filter) : null;
+        const resume = initial && !searching ? logsStep(id, o.follow, o.tail, cursor, stage, filter, { limit: o.limit }) : null;
         const message = stalled ? "The log returned events without advancing its cursor." : "A log page belongs to an earlier attempt.";
         throw new CliError("server", message, "network",
           "Read the same run again from the last confirmed cursor." + (resume ? "\n" + nextLine(resume) : ""),
@@ -646,6 +715,12 @@ export async function followLogs(o: {
       // cursor, and show its events twice.
       if (page.more && page.next !== null && page.next !== sent && (sentHere.has(page.next) || streamCursors.has(page.next))) {
         throw new CliError("server", "RightNow's log pages pointed back to a page already read, so the read stopped.", "network", "Wait a minute, then run the same command again.");
+      }
+      // The limit applies to one complete page, even if the service returns fewer than requested.
+      if (o.limit !== undefined) {
+        at = ends;
+        left = page.more;
+        break;
       }
       // The cursor moves to `next` even when the page ends here, so a follow round reads on from where this one ended.
       if (!page.more || page.next === null || page.next === sent || page.events.length === 0) {
@@ -724,7 +799,7 @@ export async function followLogs(o: {
    * the log posts nothing more, or RightNow says nothing moves any more: next is then the run's result.
    */
   const pollAfterS = (): number | null => {
-    if (pagesLeft) return AGENT_PACE_MIN_S;
+    if (pagesLeft) return o.limit === undefined ? AGENT_PACE_MIN_S : Math.max(AGENT_PACE_MIN_S, pace ?? 0);
     if ((!moreExpected && !more) || pace === null) return null;
     if (pace === undefined) return FOLLOW_SLEEP_MS / 1000;
     return Math.min(AGENT_PACE_MAX_S, Math.max(AGENT_PACE_MIN_S, pace));
@@ -739,7 +814,7 @@ export async function followLogs(o: {
     const live = !detail ? null : status ? status.current(detail) : readRunLive(detail.live, id);
     if (live !== null) {
       const current = !status && live.phase === "ended" ? { ...live, money: null } : live;
-      for (const line of runLiveLines(current, { review: status?.review ?? true, settling: status?.settling === true })) out(line);
+      for (const line of runLiveLines(current, { snapshot: o.follow, review: status?.review ?? true, settling: status?.settling === true })) out(line);
       await flush();
       liveSaid = true;
     }
@@ -759,7 +834,7 @@ export async function followLogs(o: {
       headed = true;
       const day = e.at_utc === null ? null : e.at_utc.slice(0, 10);
       if (day !== null && day !== lastDay) out(dimLine(dayLine(e.at_utc!), colourOn(io.tty?.out === true)));
-      out(eventLine(e));
+      out(eventLine(e) + (filter?.source && !knownSource(e.source) ? "  (unknown source)" : ""));
       if (day !== null) lastDay = day;
     }
     // Only a follow says each event as it comes: a single read hands every event back once, in data.events.
@@ -770,8 +845,12 @@ export async function followLogs(o: {
   const counts = (line: string) => out((stage || filtered) && io.tty?.out ? fitHint(line, terminalWidth(io.tty.outColumns)) : line);
   const sayOmitted = (size: number, count: number) => counts(`${stage || filtered ? "Read" : "Showing"} the last ${size} event${size === 1 ? "" : "s"}. Omitted ${count} earlier event${count === 1 ? "" : "s"}.`);
   const sayRound = (items: readonly RunEvent[], omitted = 0, notices = restarts): void => {
-    let index = 0, hidden = 0;
-    const show = (e: RunEvent) => { if (visible(e)) say(e); else hidden++; };
+    let index = 0, hidden = 0, hiddenFailure = false;
+    const show = (e: RunEvent) => {
+      if (visible(e)) return say(e);
+      hidden++;
+      if (e.status === "failed") hiddenFailure = true;
+    };
     for (const restart of notices) {
       while (index < items.length && index + omitted < restart.at) show(items[index++]!);
       if (!io.json) out(restartLine(marks().going, restart.attempt));
@@ -783,6 +862,9 @@ export async function followLogs(o: {
     if (!io.json && hidden) {
       const label = filtered ? "Filters hid " : "--stage " + stage + " filtered out ";
       counts(label + hidden + (hidden === 1 ? " event." : " events."));
+      // A failed event can be followed by a successful retry. Only the run
+      // read can say how it ended. Keep filtered event details out of view.
+      if (hiddenFailure) counts("A hidden event is marked failed.");
       const missing = filter?.timed && items.filter(e => e.at_utc === null).length;
       if (missing) counts(missing + (missing === 1 ? " event had no valid time." : " events had no valid time."));
     }
@@ -790,10 +872,18 @@ export async function followLogs(o: {
 
   const windowEvents = () => {
     if (!stage && !filtered) return { events: shown };
-    const events = shown.filter(visible);
+    // Count each excluded event once, even if several filters rejected it.
+    // Neither a discarded page nor an earlier tail belongs to this window.
+    const events: RunEvent[] = [];
+    let failures = 0;
+    for (const item of shown) {
+      if (visible(item)) events.push(item);
+      else if (item.status === "failed") failures++;
+    }
     return {
-      events, filtered_out: shown.length - events.length,
+      events, filtered_out: shown.length - events.length, filtered_failures: failures,
       ...(stage && { stage_filter: stage }), ...(searching && { search_applied: true }),
+      ...(filter?.source && { source_filter: filter.source }),
       ...(filter?.since && { since_utc: filter.since }), ...(filter?.until && { until_utc: filter.until }),
       ...(filter?.timed && { missing_time: shown.filter(e => e.at_utc === null).length }),
     };
@@ -805,6 +895,7 @@ export async function followLogs(o: {
     restarted,
     order_state: orderState,
     more_expected: moreExpected,
+    ...(o.limit !== undefined && { limit: o.limit, more }),
     ...windowEvents(),
     left_out: leftOut,
     next,
@@ -813,7 +904,7 @@ export async function followLogs(o: {
   });
 
   // Keep an explicit tail across reads. With no --tail, a single read and a follow each keep their own default.
-  const readOn = (follow: boolean): Next => logsStep(id, follow, o.tail, next, stage, filter);
+  const readOn = (follow: boolean): Next => logsStep(id, follow && o.limit === undefined, o.tail, next, stage, filter, { limit: o.limit });
 
   let following = false;
   const stopped = (beforeFirst = false): Result => {
@@ -869,7 +960,7 @@ export async function followLogs(o: {
     // refusal names no such step, since the same read would be refused again (an outdated CLI reads on once updated).
     const resumable = (e: unknown): unknown => {
       if (!(e instanceof CliError)) return e;
-      if (isRunMismatch(e)) return e;
+      if (isRunMismatch(e) || blocksRetry(e)) return e;
       if (e.exit === "refused" && e.code !== "cli_outdated") return e;
       const resume = readOn(true);
       // A direct sign-out on this events read ends the follow. Keep its local place
@@ -952,11 +1043,15 @@ export async function followLogs(o: {
   // A run that posts nothing more, or that RightNow says nothing moves any more (no pace to read on at), points to its
   // result. One that may still post reads on from the cursor, and the step an agent gets is the --after read, which also
   // runs over MCP, where --follow does not.
-  const none = shown.length === 0 ? [o.after === null ? "No events yet." : "No new events."] : [];
-  if (pollAfterS() === null) {
+  const none = shown.length === 0 ? [o.limit !== undefined && more ? "No events on this page." : o.after === null ? "No events yet." : "No new events."] : [];
+  const pause = pollAfterS();
+  if (pause === null) {
     const result = nextStep(["run"], { name: "id", value: id });
     return { command: "logs", data: data(), text: [...none, `Next: ${nextLine(result)}`].join("\n"), next: [result] };
   }
-  if (searching) return { command: "logs", data: data(), text: [...none, repeatSearch(next, io)].join("\n") };
-  return { command: "logs", data: data(), text: [...none, `Next: ${nextLine(readOn(moreExpected && !pagesLeft))}`].join("\n"), next: [readOn(false)] };
+  const notice = o.limit === undefined ? none : [...none, more
+    ? `More events available. Wait ${pause} s before reading the next page.`
+    : `Wait ${pause} s before checking for new events.`];
+  if (searching) return { command: "logs", data: data(), text: [...notice, repeatSearch(next, io)].join("\n") };
+  return { command: "logs", data: data(), text: [...notice, `Next: ${nextLine(readOn(moreExpected && !pagesLeft))}`].join("\n"), next: [readOn(false)] };
 }

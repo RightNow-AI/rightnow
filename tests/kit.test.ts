@@ -1,15 +1,17 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { current, toCredentials, type Session } from "../src/auth/session.ts";
-import { store } from "../src/auth/store.ts";
+import { ownerOnlyFolder, ownerOnlyProfilePath, store } from "../src/auth/store.ts";
 import { createHome, locate, readHome, writeHome } from "../src/kit/home.ts";
 import { KIT_KEYS, verifyManifest } from "../src/kit/keys.ts";
 import { openKit } from "../src/kit/local.ts";
 import type { Owner } from "../src/kit/owner.ts";
 import { archiveUrl, asideName, downloadEvents, pullKit, MANIFEST_FILE, shareLines, gpuNamed } from "../src/kit/pull.ts";
+import { prepareWindowsPullFolder } from "../src/kit/windows-folder.ts";
+import * as windowsFolder from "../src/kit/windows-folder.ts";
 import { parse } from "../src/core/args.ts";
 import { kitPullCommand } from "../src/remote.ts";
 import { emitError, type Io } from "../src/core/output.ts";
@@ -210,6 +212,168 @@ describe("kit pull", () => {
     expect(privateHere(other)).toBe(false);
     expect(readdirSync(other)).toEqual([]);
   }, 60_000);
+
+  test("Windows cloud tags stop at the synced parent, without guessing from names or other reparse tags", () => {
+    const base = out("not-a-provider-name"), target = join(base, "missing", "new");
+    const cloud = Array.from({ length: 16 }, (_, i) => 0x9000001a + i * 0x1000);
+    for (const tag of [...cloud, 0x80000021, 0x80000015]) {
+      const seen: string[] = [];
+      expect(() => windowsFolder.checkWindowsPullLocation(target, path => {
+        seen.push(path);
+        return path === base ? tag : null;
+      })).toThrow("cloud sync");
+      expect(seen.at(-1)).toBe(base);
+    }
+    for (const tag of [null, 0xa0000003, 0xa000000c, 0x9001001a, 0x9000001b]) {
+      expect(() => windowsFolder.checkWindowsPullLocation(out("OneDrive"), () => tag)).not.toThrow();
+    }
+  });
+
+  test.skipIf(process.platform !== "win32")("synced destinations stop CLI and MCP before any local write or download, even with --shared", async () => {
+    const id = "run_sync01", parent = out("private-name"), dir = join(parent, "new");
+    mkdirSync(parent);
+    api.kits.set(id, makeKit(id, stdFiles()));
+    const hits = api.archiveHits, reports = api.reports.length;
+    const check = windowsFolder.checkWindowsPullLocation;
+    // Substitute the Windows tag only. The test uses a plain temporary directory.
+    const tags = spyOn(windowsFolder, "checkWindowsPullLocation").mockImplementation(path =>
+      check(path, at => at === parent ? 0x9000f01a : null));
+    try {
+      const cmd = kitPullCommand({ keys, session: async () => session });
+      for (const shared of [false, true]) {
+        const tool = await callTool(cmd, { id, dir, shared, refresh: true });
+        expect(tool).toMatchObject({ isError: true, structuredContent: { error: {
+          code: "kit_folder_synced", exit: 3, retry_safe: false, hint: expect.stringContaining("--dir ~/rightnow/RUN_ID"),
+        } } });
+        expect(tool).not.toHaveProperty("structuredContent.next");
+        expect(JSON.stringify(tool)).not.toContain("private-name");
+        for (const json of [false, true]) {
+          const lines: string[] = [];
+          const io = { out: (s: string) => lines.push(s), err: (s: string) => lines.push(s), json };
+          const args = parse(["kit", "pull", id, "--dir", dir, ...(shared ? ["--shared"] : [])], new Set(cmd.booleans));
+          const status = await cmd.run(args, io).then(() => 0, e => emitError(io, "kit pull", e));
+          expect(status).toBe(3);
+          const text = lines.join(" ");
+          expect(text).not.toContain("private-name");
+          expect(text).toContain("cloud sync");
+          expect(text).toContain("~/rightnow/RUN_ID");
+          if (json) {
+            const refusal = JSON.parse(text);
+            expect(tool).toHaveProperty("structuredContent", refusal);
+            for (const flag of ["--workspace", "--workspace-id", "--gpu", "--no-send"]) expect(refusal.error.hint).toContain(flag);
+          }
+        }
+      }
+      expect(readdirSync(parent)).toEqual([]);
+      expect(api.archiveHits).toBe(hits);
+      expect(api.reports.length).toBe(reports);
+    } finally {
+      tags.mockRestore();
+    }
+    let synced = false;
+    const changed = spyOn(windowsFolder, "checkWindowsPullLocation").mockImplementation(path =>
+      check(path, at => synced && at === dir ? 0x80000021 : null));
+    try {
+      const error = await pullKit({ id, dir, session, keys, shared: true, checkUpdate: () => { synced = true; } })
+        .then(() => null, (e: CliError) => e);
+      expect(error?.code).toBe("kit_folder_synced");
+      expect(readdirSync(parent)).toEqual([]);
+      expect(api.archiveHits).toBe(hits);
+      expect(api.reports.length).toBe(reports);
+    } finally {
+      changed.mockRestore();
+    }
+    const installed = await pullKit({ id, dir, session, keys, noSend: true });
+    expect(installed.already).toBe(false);
+    const blocked = spyOn(windowsFolder, "checkWindowsPullLocation").mockImplementation(() => { throw new Error("unexpected write check"); });
+    try {
+      const copy = await pullKit({ id, dir, session, keys, existingOnly: true });
+      expect(copy.kit_dir).toBe(installed.kit_dir);
+      expect(api.archiveHits).toBe(hits + 1);
+    } finally {
+      blocked.mockRestore();
+    }
+  });
+
+  test.skipIf(process.platform !== "win32")("a concurrent pull sees only an already-private new folder and keeps the winner", () => {
+    const parent = openFolder(out("win-race")), target = join(parent, "new");
+    const mark = join(target, "winner");
+    prepareWindowsPullFolder(target, stage => {
+      expect(dirname(stage)).toBe(parent);
+      expect(readdirSync(stage)).toEqual([]);
+      expect(existsSync(target)).toBe(false);
+      expect(ownerOnlyFolder(stage)).toBe(true);
+      // A second pull publishes the folder before the first one renames its copy.
+      prepareWindowsPullFolder(target, other => {
+        expect(other).not.toBe(stage);
+        expect(existsSync(target)).toBe(false);
+        expect(ownerOnlyFolder(other)).toBe(true);
+      });
+      expect(ownerOnlyProfilePath(target, true, true)).toBe(true);
+      writeFileSync(mark, "first");
+    });
+    expect(readFileSync(mark, "utf8")).toBe("first");
+    expect(readdirSync(parent)).toEqual(["new"]);
+  });
+
+  test.skipIf(process.platform !== "win32")("a wider folder or junction that appears during creation is refused untouched", () => {
+    const parent = openFolder(out("win-changed")), other = openFolder(out("win-other"));
+    for (const name of ["wide", "link"]) {
+      const target = join(parent, name);
+      expect(() => prepareWindowsPullFolder(target, stage => {
+        expect(ownerOnlyFolder(stage)).toBe(true);
+        if (name === "link") symlinkSync(other, target, "junction");
+        else openFolder(target);
+      })).toThrow(CliError);
+      expect(lstatSync(target).isSymbolicLink()).toBe(name === "link");
+      expect(ownerOnlyProfilePath(target, true, true)).toBe(false);
+      expect(readdirSync(target)).toEqual([]);
+    }
+    expect(readdirSync(parent).sort()).toEqual(["link", "wide"]);
+    expect(readdirSync(other)).toEqual([]);
+  });
+
+  test.skipIf(process.platform !== "win32")("failed protection cleans up only the empty folder this pull created", () => {
+    const parent = openFolder(out("win-protect")), target = join(parent, "new");
+    const stopped = new Error("stopped");
+    expect(() => prepareWindowsPullFolder(target, () => { throw stopped; })).toThrow(stopped);
+    expect(readdirSync(parent)).toEqual([]);
+    let held = "";
+    expect(() => prepareWindowsPullFolder(target, stage => {
+      held = stage;
+      writeFileSync(join(stage, "keep"), "untouched");
+    })).toThrow(CliError);
+    expect(readFileSync(join(held, "keep"), "utf8")).toBe("untouched");
+    expect(existsSync(target)).toBe(false);
+  });
+
+  test.skipIf(process.platform !== "win32")("a replaced staging folder is neither published nor removed", () => {
+    const parent = openFolder(out("win-replaced")), other = openFolder(out("win-unrelated"));
+    for (const name of ["directory", "junction"]) {
+      const target = join(parent, name);
+      let held = "";
+      expect(() => prepareWindowsPullFolder(target, stage => {
+        held = stage;
+        renameSync(stage, join(parent, name + "-original"));
+        if (name === "junction") symlinkSync(other, stage, "junction");
+        else mkdirSync(stage);
+      })).toThrow(CliError);
+      expect(existsSync(target)).toBe(false);
+      expect(lstatSync(held).isSymbolicLink()).toBe(name === "junction");
+      expect(readdirSync(held)).toEqual([]);
+    }
+    expect(readdirSync(other)).toEqual([]);
+  });
+
+  test.skipIf(process.platform !== "win32")("an existing destination junction stops a private pull before download", async () => {
+    const target = out("win-target-link"), other = openFolder(out("win-target-old"));
+    symlinkSync(other, target, "junction");
+    api.kits.set("run_link02", makeKit("run_link02", stdFiles()));
+    const hits = api.archiveHits;
+    expect(await refused("run_link02", "win-target-link")).toBe("kit_folder_unsafe");
+    expect(api.archiveHits).toBe(hits);
+    expect(readdirSync(other)).toEqual([]);
+  });
 
   test.skipIf(process.platform === "win32")("--shared on a kit already here changes nothing and gives the exact lines", async () => {
     api.kits.set("run_own006", makeKit("run_own006", stdFiles()));

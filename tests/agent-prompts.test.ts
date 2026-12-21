@@ -161,7 +161,9 @@ test("a ready deployment offers only the confirmed line after a separate decisio
 test("the guide and prompts check installed options before using them", () => {
   const built = buildCatalog();
   for (const text of [built.agent_guide, built.agent_start_prompt, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
-    expect(text).toContain("rightnow --json with no command");
+    expect(text).toContain("rightnow version --json");
+    expect(text).toContain("rightnow COMMAND --help --json");
+    expect(text).not.toContain("rightnow --json with no command");
     expect(text).toContain("data.version");
     expect(text).toContain("data.commands");
     expect(text).toContain("params");

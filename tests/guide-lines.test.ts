@@ -3,6 +3,7 @@ import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemp
 import { buildCatalog } from "../scripts/catalog.ts";
 import { scanFigures } from "../scripts/words.mjs";
 import { CLI_PATH, GUIDE, START_PROMPT } from "../src/agent/text.ts";
+import { guideRequest } from "../src/agent/mcp-guide.ts";
 import { COMMANDS, type Command } from "../src/commands.ts";
 import { toError } from "../src/api/client.ts";
 import { ERRORS } from "../src/core/codes.ts";
@@ -120,13 +121,17 @@ describe("every command line the agent texts name is one the CLI has (G40)", () 
 describe("the MCP instructions and tool texts name tools and arguments the server has (G40)", () => {
   const tools = Object.fromEntries((toolList() as { name: string; inputSchema: { properties: Record<string, { enum?: string[] }> } }[]).map((t) => [t.name, t]));
 
-  test("every rightnow_ tool they name is served, with arguments its schema takes", () => {
+  test("every named prompt resolves and each tool is served with the arguments its schema takes", () => {
     const texts = [INSTRUCTIONS, JSON.stringify(toolList())];
     for (const text of texts) {
       for (const m of text.matchAll(/\brightnow_[a-z_]+/g)) {
         const name = m[0].replace(/_+$/, "");
         if (name === "rightnow") continue;
-        expect(tools[name], name).toBeDefined();
+        if (text.slice(m.index! + m[0].length).startsWith(" prompt")) {
+          expect(guideRequest("prompts/get", { name }), name).toHaveProperty("result.messages");
+        } else {
+          expect(tools[name], name).toBeDefined();
+        }
       }
     }
     for (const m of INSTRUCTIONS.matchAll(/\b(rightnow_[a-z_]+) \{([^}]*)\}/g)) {
@@ -250,6 +255,21 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
     }
   });
 
+  test("Check keeps cents for automation and shows the owner one run estimate in dollars", () => {
+    for (const text of [GUIDE, START_PROMPT, skillBody(), INSTRUCTIONS]) {
+      expect(text).toContain("data.at_most_cents is the estimated run limit in US cents");
+      expect(text).toContain("Show At most once in USD with two decimals");
+      expect(text).toContain("Divide cents by 100");
+      expect(text).not.toContain("At most (data.at_most_cents, in cents) as check returns");
+      expect(text).toContain("If absent, say the price is unavailable");
+      expect(text).toContain("The owner reviews the final limit before Start");
+    }
+    const amount = catalog.data_schemas.check!.properties.at_most_cents as { description: string };
+    expect(amount).toMatchObject({ type: "integer", minimum: 0 });
+    expect(amount.description).toContain("US cents");
+    expect(catalog.data_schemas.check!.required ?? []).not.toContain("at_most_cents");
+  });
+
   test("no agent text holds a level, a quote step or a line of the price, and each names At most as the one figure", () => {
     for (const [name, text] of Object.entries({ ...TEXTS, skill: skillBody() })) {
       expect(text, name).not.toMatch(/\binstant\b|\bassisted\b|reads not yet|order nothing|notify me|contact us|work fee|price lines|own quote|the quote\b|\ban hour\b/i);
@@ -357,7 +377,8 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
 
   test("the guide promises no line on the run page that a running run does not show", () => {
     expect(GUIDE).not.toContain("pasting the line from the run page");
-    expect(GUIDE).toContain("confirm the same workspace and resume the approved run read with its original arguments");
+    expect(GUIDE).toContain("In a later session outside review, confirm the same workspace");
+    expect(GUIDE).toContain("Keep the original checks and stop after that read.");
     expect(GUIDE).toContain("Use the last delivered cursor only for logs");
   });
 
@@ -414,7 +435,7 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
     let previous = -1;
     for (const part of [
       "permission for the reads there", "even if already connected", "Reuse the installed CLI",
-      "Only if missing", "`rightnow --json`", "data.version", "required commands and options",
+      "Only if missing", "`rightnow version --json`", "data.version", "required commands and options",
       "If support is missing or unclear, stop", "Never drop a required option or upgrade on your own",
       "`rightnow whoami --json`",
     ]) {
@@ -719,19 +740,28 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
 });
 
 describe("a run's result in an agent's words: identical only on RightNow's yes, a pair of rates only on the gain's basis", () => {
-  test("the pasted prompt, the guide and the review say identical only when data.result.identical_on_tested is true, and never bit-identical", () => {
+  test("the starter, guide and review name the confirmed load alongside identical outputs", () => {
     const step7 = START_PROMPT.split("\n").find((l) => l.startsWith("7. "))!;
     const step6 = GUIDE.slice(GUIDE.indexOf("## 6."), GUIDE.indexOf("## 7."));
     const review = TEXTS.agent_review_prompt!;
     for (const [name, text] of [["prompt", step7], ["guide", step6], ["agent_review_prompt", review]] as const) {
-      expect(text, name).toContain("Say identical outputs on the tested requests only when data.result.identical_on_tested is true");
+      const claim = text.slice(text.indexOf("Say identical outputs on the tested requests"));
+      expect(claim, name).toStartWith("Say identical outputs on the tested requests");
+      expect(claim, name).toContain("data.result.identical_on_tested is true");
+      expect(claim, name).toContain("data.result.grade is exact");
+      expect(claim, name).toContain("data.result.best.outputs is identical");
+      expect(claim, name).toContain("Give data.result.best.at_load in the same sentence");
+      expect(claim, name).toContain("one request at a time for 1");
+      expect(claim, name).toContain("number of requests in flight");
+      expect(claim, name).toContain("If the load is missing or data.result.best.confirmed is not true, never claim identical outputs.");
       expect(text, name).toContain("data.result.best when it is there");
       expect(text, name).toMatch(/[Ww]ithout it, show no pair of rates/);
     }
     for (const [name, text] of [["prompt", step7], ["guide", step6]] as const) {
       expect(text, name).toContain("a tiny difference on the tested requests when data.result.grade is tiny");
+      expect(text, name).toContain("data.result.best.outputs is near_identical, otherwise say load unconfirmed");
     }
-    expect(step6).toContain("and then add: Identical means each tested answer had the same tokens as stock and ended at the same point.");
+    expect(step6).toContain("Identical means each tested answer had the same tokens as stock and ended at the same point.");
     // One rule for a held result, in one closed member every run read hands on (data.under_review).
     expect(step6).toContain("When data.under_review is true, the result is under review: say no gain, kit or outputs of it.");
     expect(step7).toContain("Call nothing a gain without a confirmed measurement, and when data.under_review is true name no gain, kit or outputs: the result is under review.");

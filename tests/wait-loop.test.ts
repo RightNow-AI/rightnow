@@ -255,6 +255,58 @@ describe("only a recognized owner step can prompt the person", () => {
   });
 });
 
+describe("one read with an unfamiliar state or step", () => {
+  for (const [name, answer] of [
+    ["state", { state: "future_state", step: step("start_run", "owner"), waiting_on: "payment" }],
+    ["step", { state: "waiting", step: step("future_step", "owner"), waiting_on: "payment" }],
+    ["step on a result", { state: "confirmed", step: "future_step", kit_state: "payment_pending" }],
+  ] as const) test(name + " keeps the same page and gives no new instruction to act", async () => {
+    const id = "run_future001";
+    const url = PAGE_WS + id;
+    api.runAnswers.set(id, { run_url: url, pay_url: url, ...answer });
+    const current = spyOn(auth, "current").mockResolvedValue(sessionFor(api.url));
+    try {
+      const t = await cli(["run", id, "--human"]);
+      expect(t.out).toContain("This CLI cannot read the run state or next step.");
+      expect(t.out).toContain("rightnow version --human");
+      expect(t.out.split(url)).toHaveLength(2);
+      expect(t.out).not.toMatch(/Next:|Press Start|rightnow (?:deploy|optimize)|future_state|future_step|no further changes/i);
+      expect(t.code).toBe(0);
+      const json = await cli(["run", id, "--json"]);
+      expect(json.code).toBe(0);
+      expect(json.doc.data).toMatchObject({ id, run_url: url, review_required: true });
+      expect(json.doc.data).not.toHaveProperty("outcome");
+      expect(json.doc.human).toBeUndefined();
+      expect(json.doc.next).toBeUndefined();
+      expect(json.out).not.toMatch(/future_state|future_step/);
+      const tool = await callTool(find(["run"])!.cmd, { id });
+      expect(tool).toMatchObject({ structuredContent: json.doc });
+    } finally {
+      current.mockRestore();
+      api.runAnswers.delete(id);
+    }
+  });
+
+  test("missing legacy fields, a known active step and an explicit end retain their own meaning", async () => {
+    const id = "run_legacy001";
+    try {
+      for (const body of [
+        { state: "measuring", step: null },
+        { state: "measuring", step: "measuring" },
+        { state: "failed", step: "future_step", end: "stopped" },
+        { state: "no_gain", step: "future_step" },
+      ]) {
+        api.runAnswers.set(id, body);
+        const r = await cli(["run", id, "--json"]);
+        expect(r.code).toBe(0);
+        expect(r.doc.data.state).toBe(body.state);
+        expect(r.doc.data.review_required).toBeUndefined();
+        if (body.end) expect(r.doc.data.buyer_stopped).toBe(true);
+      }
+    } finally { api.runAnswers.delete(id); }
+  });
+});
+
 describe("a run RightNow says nothing moves any more, in a state this CLI does not know", () => {
   test("its wait ends as still: exit 9, settled, and no wait named again, so it never loops every few seconds", async () => {
     const id = "run_still001";

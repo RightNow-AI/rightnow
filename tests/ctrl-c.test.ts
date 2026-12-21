@@ -296,6 +296,16 @@ describe("Ctrl-C on a follow or a wait", () => {
     // and trace record (which holds it until the trace is written) keep their own.
     expect(ctrlC({ ...io }, ["run"], new Map([["wait", true]]), interrupts().sig)).not.toBeNull();
     expect(ctrlC({ ...io }, ["logs"], new Map([["follow", true]]), interrupts().sig)).not.toBeNull();
+    expect(ctrlC({ ...io }, ["logs"], new Map([["poll-after", "3"]]), interrupts().sig)).not.toBeNull();
+    const statusInterrupt = interrupts();
+    const status = ctrlC({ ...io }, ["kit", "status"], new Map([["poll-after", "3"]]), statusInterrupt.sig)!;
+    statusInterrupt.press();
+    expect(status.stopped()).toBe(true);
+    expect(stoppedHere("kit status", null).text).toContain("Only the status read stopped.");
+    expect(status.keepDelivered).toBe(false);
+    status.off();
+    expect(statusInterrupt.presses).toEqual([]);
+    expect(ctrlC({ ...io }, ["kit", "status"], new Map(), interrupts().sig)).toBeNull();
     expect(ctrlC({ ...io }, ["optimize"], new Map([["wait", true]]), interrupts().sig)).not.toBeNull();
     const plain = interrupts();
     const submit = ctrlC({ ...io }, ["optimize"], new Map(), plain.sig)!;

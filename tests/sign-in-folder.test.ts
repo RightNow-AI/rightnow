@@ -74,8 +74,13 @@ function acls(folder: string): string {
     "Get-ChildItem -LiteralPath $p -Recurse -Force | Sort-Object FullName | ForEach-Object { $r += $_.FullName.Substring($p.Length) + ' ' + (Get-Acl -LiteralPath $_.FullName).Sddl }; " +
     "$r -join [char]10";
   const host = join(SYSTEM32, "WindowsPowerShell", "v1.0");
-  const p = childProcess.spawnSync(join(host, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", env: { ...process.env, PSModulePath: join(host, "Modules"), RN_ACLS_OF: folder }, windowsHide: true });
+  // Pass one module path, independent of the spelling used by the parent process.
+  const p = childProcess.spawnSync(join(host, "powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script], {
+    encoding: "utf8", windowsHide: true,
+    env: { SystemRoot: process.env.SystemRoot ?? "C:\\Windows", PSModulePath: join(host, "Modules"), RN_ACLS_OF: folder },
+  });
   expect(p.status).toBe(0);
+  if (!/^\. .*D:/.test(p.stdout)) throw new Error("Windows returned no access list for the test folder.");
   return p.stdout.trim();
 }
 

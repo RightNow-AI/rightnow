@@ -1,7 +1,8 @@
 import { checkedApiBase, retryAfterS, USER_AGENT } from "../api/client.ts";
 import { sleep } from "../core/clock.ts";
 import { freshen, isKitKey, type Session } from "../auth/session.ts";
-import { CliError, reportedHint } from "../core/errors.ts";
+import { ERRORS } from "../core/codes.ts";
+import { CliError, reportedHint, supportPage } from "../core/errors.ts";
 import { ID } from "./manifest.ts";
 
 /**
@@ -134,8 +135,12 @@ export async function reportPullRefusal(e: unknown, session: Session, runId: str
   // --no-send skips the whole report, including its refresh and retry. Keep the original refusal and exit.
   const reported = !noSend && await sendReport(session, runId, code, { signal });
   const message = noSend ? `${e.message} Report code ${code} stayed on this machine.` : e.message;
-  // The hint says rightnow told RightNow only when RightNow took the report: never a report that did not go.
-  return new CliError(e.code, message, e.exit, reported ? reportedHint(e.hint) : e.hint, { next: e.next, human: e.human, data: { ...e.data, reported } });
+  // An unknown signing key calls for a version check on this copy. Keep help separate from the action.
+  const update = code === "kit_key_unknown";
+  const step = update ? ERRORS.kit_key_unknown.say : e.hint;
+  const hint = reported ? reportedHint(step) : step;
+  const guidance = update ? `${hint}\nOptional help  ${supportPage(ID.test(runId) ? runId : null)}` : hint;
+  return new CliError(e.code, message, e.exit, guidance, { next: e.next, human: e.human, data: { ...e.data, reported } });
 }
 
 /**
