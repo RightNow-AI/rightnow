@@ -558,14 +558,15 @@ describe("rightnow logs", () => {
     expect(CURSOR.test("")).toBe(false);
   });
 
-  test("a page that is not an object, or an events list that is not a list, reads as an empty page", async () => {
-    const empty: EventsPage = { schema: "", id: "", order_state: "", more_expected: false, attempt: null, restarted: false, events: [], next: null, more: false };
+  test("an events list that is not a list ends the read as unreadable, never as a run with no events", async () => {
+    const empty: EventsPage = { schema: "", id: "", order_state: "unknown", more_expected: false, attempt: null, restarted: false, events: [], next: null, more: false };
     const api = eventsApi({ "": { events: "nope" } });
     try {
       const { io } = testIo();
-      const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
-      expect((r.data as { events: unknown[] }).events).toEqual([]);
-      expect(r.text).toBe(`No events yet.\nNext: rightnow run ${RUN}`);
+      const e = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() }).then(() => null, (x: unknown) => x as CliError);
+      expect(e).toMatchObject({ code: "server", exit: "network" });
+      expect(e!.hint).toContain("The run itself goes on.");
+      expect(pageFrom(null)).toMatchObject(empty);
       expect(empty.events).toEqual([]);
     } finally {
       api.stop();

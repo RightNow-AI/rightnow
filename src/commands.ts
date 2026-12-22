@@ -9,7 +9,7 @@ import { CLAUDE_PLAN_PREVIEW, event, fitHint, fmt, helpExample, table, terminalW
 import { npmChannel, pypiChannel } from "./core/packages.ts";
 import { TARGETS } from "./core/platform-targets.ts";
 import { VERSION } from "./core/version.ts";
-import { GUIDE, GUIDE_STEPS, GUIDE_TOPICS, GUIDE_URL, guideParts, guideStep, LOGIN_DETAILS, PLAN_PROMPT, START_PROMPT } from "./agent/text.ts";
+import { GUIDE, GUIDE_STEPS, GUIDE_TOPICS, GUIDE_URL, guideParts, guideStep, LOGIN_DETAILS, pathStep, PLAN_PROMPT, START_PROMPT } from "./agent/text.ts";
 import { checkGuide, GUIDE_SHA256 } from "./agent/check.ts";
 import { DISK_GUIDE, doctor } from "./machine/doctor.ts";
 import { isModelId } from "./machine/hf.ts";
@@ -243,18 +243,23 @@ export const COMMANDS: Command[] = [
   DETECT_COMMAND,
   {
     words: ["guide"],
-    summary: "Offline prompt with --plan. Read --step N. If cut off, add --part 1. Only --check reads the website.",
+    summary: "Offline prompt with --plan. Read --step N. Add --all for its whole text, --part 1 if cut off. Only --check reads the website.",
     params: [
       {
         name: "check",
         type: "boolean",
-        description: "Read the guide RightNow's site serves at guide_url and compare its sha256 with this release's guide (data.release_sha256, the hash the signed SHA256SUMS lists for agent-guide.md). Ends with error.code guide_differs when they differ. Reads one page, sends nothing about this machine.",
+        description: "Compare the guide on RightNow's site with this release's (data.release_sha256, in the signed SHA256SUMS). Ends with error.code guide_differs when they differ. Reads one page, sends nothing about this machine.",
       },
       {
         name: "step",
         type: "number",
         numeric: { integer: true, minimum: 1, maximum: GUIDE_STEPS },
-        description: `${GUIDE_TOPICS.map(([n, title]) => `${n}. ${title}`).join("\n")}\n${MODEL_CHECK_STEPS}\nRead one step, 1 to ${GUIDE_STEPS}, with the rules. The last includes the report. data.step is its number. Whole steps return data.guide and a null data.prompt. Parts return data.fragment.`,
+        description: `${GUIDE_TOPICS.map(([n, title]) => `${n}. ${title}`).join("\n")}\n${MODEL_CHECK_STEPS}\nRead one step, 1 to ${GUIDE_STEPS}: its normal path. The last includes the report. data.step is its number. Whole steps return data.guide and a null data.prompt. Parts return data.fragment.`,
+      },
+      {
+        name: "all",
+        type: "boolean",
+        description: "With --step, the whole step with the rules, for anything the short one does not name.",
       },
       {
         name: "part",
@@ -263,26 +268,38 @@ export const COMMANDS: Command[] = [
         description: "With --step, read 1 (the rules) through data.parts in order. Match data.step and data.part to each call. Stop on missing or cut-off output, a mismatch, or any change in data.parts or data.guide_sha256. Join data.fragment unchanged. Never act on a partial step.",
       },
       {
+        name: "mcp",
+        type: "boolean",
+        description: "How the MCP tools work together, whole. Use alone.",
+      },
+      {
         name: "plan",
         type: "boolean",
         description: "Return a short planning prompt in data.prompt. No project reads or service calls. Use alone. The prompt grants no permission to act.",
       },
     ],
-    booleans: ["check", "plan"],
+    booleans: ["check", "plan", "all", "mcp"],
     readOnly: true,
     async run(p, io) {
-      only(p, ["check", "step", "part", "plan"]);
+      only(p, ["check", "step", "part", "plan", "all", "mcp"]);
+      if (bool(p, "mcp")) {
+        if (["check", "step", "part", "plan", "all"].some(f => p.flags.has(f))) throw usage("Use --mcp alone.");
+        const { INSTRUCTIONS } = await import("./mcp.ts");
+        return { command: "guide", data: { scope: "mcp", guide: INSTRUCTIONS, prompt: null }, text: INSTRUCTIONS };
+      }
       if (bool(p, "plan")) {
         if (bool(p, "check") || p.flags.has("step") || p.flags.has("part")) throw usage("Use --plan without --check, --step or --part.");
         return { command: "guide", data: { scope: "local_plan", prompt: PLAN_PROMPT }, text: PLAN_PROMPT };
       }
       const step = num(p, "step", 1, GUIDE_STEPS);
+      if (bool(p, "all") && step === undefined) throw usage("Use --all with --step.");
       const split = p.flags.has("part");
       if (split && (step === undefined || bool(p, "check"))) throw usage("Use --part with --step and without --check.");
       if (step !== undefined) {
         if (!Number.isInteger(step)) throw usage(`--step takes a whole step number, 1 to ${GUIDE_STEPS}.`);
         if (bool(p, "check")) throw usage("--step and --check do not go together.");
-        const whole = guideStep(step)!;
+        // A part is always a part of the whole step.
+        const whole = split || bool(p, "all") ? guideStep(step)! : pathStep(step)!;
         if (split) {
           const pieces = guideParts(whole);
           const index = num(p, "part", 1, pieces.length)!;
@@ -294,7 +311,7 @@ export const COMMANDS: Command[] = [
           const text = [heading, notice, "guide_sha256 " + GUIDE_SHA256, "", fragment.trimEnd()].join("\n");
           return { command: "guide", data, text };
         }
-        return { command: "guide", data: { guide: whole, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256, step }, text: whole.trimEnd() };
+        return { command: "guide", data: { guide: whole, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256, step, whole: bool(p, "all") }, text: whole.trimEnd() };
       }
       if (bool(p, "check")) {
         const c = await checkGuide(process.env, io.signal);
@@ -460,7 +477,9 @@ export function find(words: readonly string[]): { cmd: Command; used: number } |
 }
 
 /** Keep both selectors before the model, even when a small screen wraps the example. */
-const CHECK_EXAMPLE = "rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N";
+const CHECK_EXAMPLE = "rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD";
+/** What a person types first. Their own terminal shows the workspace and asks. Any other shell gets the full line to run. */
+const FIRST_CHECK = "rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD";
 const LOCAL_CHECK = "rightnow check --dry-run ORG/NAME --gpu KIND --count N";
 
 /** Use single-word placeholders so copying an example never redirects shell input or output. */
@@ -574,6 +593,7 @@ export function selectedHelp(cmd: Command, head: readonly string[], parsed?: Par
     case "deploy": {
       const note = cmd.words[0] === "deploy" && deployModeHint(has);
       if (note) return original(note);
+      if (has("expect-kit")) return original("Keep --expect-kit, the original run ID, workspace checks, folders and reporting choice. Do not retry with a different kit.");
       if (has("workspace") || has("workspace-id")) {
         return original("Keep the original run ID, workspace checks, folder and --no-send. Stop if the workspace differs.");
       }
@@ -680,6 +700,14 @@ export function helpEntry(c: Command, selection?: Selection) {
   };
 }
 
+/** The same command in the list of all of them: what it does, the names it takes, an example. Its own help holds the rest. */
+export const briefEntry = (c: Command) => ({
+  words: [...c.words],
+  summary: c.summary.split(/(?<=\.) /)[0]!,
+  params: c.params.map(p => ({ name: p.name, required: p.required === true, ...(p.enum ? { enum: [...p.enum] } : {}) })),
+  example: exampleOf(c),
+});
+
 export const MCP_SUMMARY = "Serve these commands as tools to a coding agent over MCP (stdio). Full mode also offers guide steps and prompts to plan, check a run or review a saved kit result.";
 /** `rightnow mcp --config`, in help and the catalog. */
 export const MCP_CONFIG = "Print the MCP entry for an agent's host, then exit. Starts no server. It names this binary by its full path, or from npm the rightnow command (on Windows through cmd). Use --human to put mcpServers at the top level. With --json or automatic JSON output in an agent shell, read data.mcpServers. Codex config.toml needs TOML. Do not paste this JSON there.";
@@ -778,6 +806,7 @@ const WORKSPACE_FLAG = ["SLUG", "The workspace this must run in, by its slug."] 
 const WORKSPACE_ID_SOURCE = "Match the ID under workspace from\n  rightnow whoami --json";
 const READ_WORKSPACE_ID = ["ID", WORKSPACE_ID_SOURCE + "\nThe browser link can use a different ID.\nWith --workspace, both must match."] as const;
 const DOWNLOAD_FLAGS = {
+  "expect-kit": ["KIT_ID", "Keep the kit ID from the run. Stop if the signed kit differs."],
   workspace: ["SLUG", "With --no-send, check the slug before downloading."],
   "workspace-id": ["ID", "With --no-send, check the original API workspace before downloading.\n" + READ_WORKSPACE_ID[1]],
 } as const;
@@ -1106,7 +1135,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "resume-kit": ["VERIFY_REF", "Read the original verification using the returned reference and folders."],
       gpu: ["KIND", "The GPU type to deploy for (default: the run's best fit)."],
       ...DOWNLOAD_FLAGS,
-      on: ["here|rightnow", "here (default) or rightnow (RightNow GPUs, coming soon)."],
+      on: ["here|rightnow", "here (default). rightnow is refused: RightNow does not host kits."],
       start: ["", "Start the verified kit, as deploy's ready lines say."],
       yes: ["", "Goes with --start: you said yes to starting the kit."],
       port: ["PORT", "With --start: the port to start the kit on."],
@@ -1183,7 +1212,7 @@ export function groupInOrder(word: string): Command[] {
 
 /** Help as a result: the text for a person, the commands as JSON under --json. */
 export function helpResult(cmds: readonly Command[], text: string, selection?: Selection): Result {
-  return { command: "help", data: { version: VERSION, commands: cmds.map(c => helpEntry(c, selection)), ...(cmds.length === COMMANDS.length ? { mcp: { words: ["mcp"], summary: MCP_SUMMARY } } : {}) }, text };
+  return { command: "help", data: { version: VERSION, commands: cmds.length === COMMANDS.length ? [...COMMANDS, MCP_HELP as unknown as Command].map(briefEntry) : cmds.map(c => helpEntry(c, selection)), ...(cmds.length === COMMANDS.length ? { details: "rightnow COMMAND --help --json" } : {}), ...(cmds.length === COMMANDS.length ? { mcp: { words: ["mcp"], summary: MCP_SUMMARY } } : {}) }, text };
 }
 
 export function focusedHelp(cmd: Command, selection?: Selection): Result {
@@ -1294,31 +1323,31 @@ function keyRows(rows: readonly (readonly [string, string])[], columns: number, 
 export function helpText(columns = helpWidth(), terminal = process.stdout.isTTY === true): string {
   const width = Math.max(...HELP_GROUPS.flatMap((g) => g.items.map(([name]) => name.length)));
   const show = (line: string) => helpExample(line, terminal);
-  const example = show(CHECK_EXAMPLE);
+  const example = show(FIRST_CHECK);
   const previewHelp = show("rightnow check --dry-run --help");
-  const notes = columns >= "  Online:  ".length + example.length ? "           " : "  ";
+  const notes = columns >= "  Check:   ".length + example.length ? "           " : "  ";
   return [
     ...wrap("Usage: rightnow [OPTIONS] COMMAND [ARGS]...", columns),
     "",
     ...wrap("RightNow optimizes your model's kernels. Serve the kit on your own GPUs.", columns - 2).map((l) => `  ${l}`),
     ...wrap(SAME_CLI, columns - 2).map((l) => `  ${l}`),
-    ...labelled("  Guide:   ", show("rightnow guide --help"), columns),
-    ...labelled("  Plan:    ", show("rightnow guide --plan"), columns),
-    ...labelled("  Preview: ", show(LOCAL_CHECK), columns),
-    ...wrap("Keep --dry-run to preview offline. Nothing is sent. Each preview starts fresh.", columns - notes.length).map(l => notes + l),
-    ...labelled("  Account: ", show("rightnow whoami --json"), columns),
-    ...[
-      "If signed out, use rightnow login for the catalog, checks and run status.",
-      "For a direct order, ask before using rightnow login --request.",
-      "Use the workspace ID and slug from whoami for ID and SLUG.",
-    ].flatMap((line) => wrap(line, columns - notes.length).map((l) => notes + l)),
-    ...labelled("  Online:  ", example, columns),
+    ...labelled("  Sign in: ", show("rightnow login"), columns),
+    ...labelled("  Check:   ", example, columns),
     ...[
       "Sends your model ID and settings to RightNow. Creates no order.",
       'Shows "At most" and any reason the run cannot start.',
       "rightnow catalog lists each KIND and N.",
       "On the GPU machine, --gpu here reads its KIND and N.",
+      "MS is the time per output token you want. LOAD is the requests at once.",
     ].flatMap((line) => wrap(line, columns - notes.length).map((l) => notes + l)),
+    ...[
+      "Then run the line it prints. The workspace owner presses Start in the browser.",
+    ].flatMap((line) => wrap(line, columns - 2).map((l) => "  " + l)),
+    ...labelled("  Guide:   ", show("rightnow guide --help"), columns),
+    ...labelled("  Plan:    ", show("rightnow guide --plan"), columns),
+    ...labelled("  Account: ", show("rightnow whoami"), columns),
+    ...labelled("  Preview: ", show(LOCAL_CHECK), columns),
+    ...wrap("Keep --dry-run to preview offline. Nothing is sent. Each preview starts fresh.", columns - notes.length).map(l => notes + l),
     ...HELP_GROUPS.flatMap((g) => ["", `${g.title}:`, ...keyRows(g.items, columns, width, true)]),
     "",
     "Options:",
@@ -1343,6 +1372,7 @@ export function helpText(columns = helpWidth(), terminal = process.stdout.isTTY 
     // Keep these local entry points visible after a short terminal scrolls.
     ...(terminal ? [
       "", "Start here:",
+      ...labelled("  Sign in: ", show("rightnow login"), columns),
       ...labelled("  Agent:   ", show("rightnow guide"), columns),
       ...(previewHelp.length > columns && previewHelp.startsWith("rightnow check ")
         ? ["  Preview: For rightnow check,", "  add " + previewHelp.slice("rightnow check ".length)]

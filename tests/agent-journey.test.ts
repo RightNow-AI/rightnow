@@ -86,10 +86,11 @@ function deploySteps(machine: Report, calls: string[]): DeploySteps {
     throw new Error(`${name} must not run on a machine that cannot serve the kit`);
   };
   return {
-    pull: async (id, dir, io, gpu, noSend) => {
+    pull: async (id, dir, io, gpu, noSend, _existing, selected) => {
+      expect(selected).toBe("kit_" + ID);
       expect(noSend).toBe(true);
       calls.push("pull");
-      return pull.run(parse(["kit", "pull", id, "--dir", dir, ...(gpu === undefined ? [] : ["--gpu", gpu]), "--no-send"],
+      return pull.run(parse(["kit", "pull", id, "--dir", dir, "--expect-kit", selected!, ...(gpu === undefined ? [] : ["--gpu", gpu]), "--no-send"],
         new Set(["no-send"])), io);
     },
     check: async (dir, model) => {
@@ -118,7 +119,7 @@ async function runLine(argv: readonly string[], machine: Report, system: StartSy
     "kit pull": (p, io) => pull.run(p, io),
     "kit check": (p) => checkKit(positional(p, 2, "kit folder"), { model: str(p, "model") }, { keys, machine: () => machine, env: {} }),
     deploy: downloadCommand((p, io) => deploy({ id: positional(p, 1, "run id"), dir: str(p, "dir"), model: str(p, "model"), gpu: str(p, "gpu"),
-      noSend: bool(p, "no-send"), io }, deploySteps(machine, calls), system), 1),
+      expectKit: str(p, "expect-kit"), noSend: bool(p, "no-send"), io }, deploySteps(machine, calls), system), 1),
   };
   const here = local[name];
   if (!here) {
@@ -230,9 +231,9 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     const kitDir = join(home, "rightnow", ID);
     expect(ran[2]!.doc.data).toMatchObject({ kit_state: "ready", settled: true, outcome: "kit_ready" });
     // The guide's one line for steps 8 to 10, run as an agent runs it: again and again until something ends it.
-    const line = GUIDE.match(/`(rightnow deploy RUN --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json)`/)![1]!
-      .replace("RUN", ID).replace("SLUG", "studio").replace("WORKSPACE_ID", "ws_test01").split(" ");
-    const download = { id: ID, "no-send": true, workspace: "studio", "workspace-id": "ws_test01" };
+    const line = GUIDE.match(/`(rightnow deploy RUN --expect-kit KIT_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json)`/)![1]!
+      .replace("RUN", ID).replace("KIT_ID", "kit_" + ID).replace("SLUG", "studio").replace("WORKSPACE_ID", "ws_test01").split(" ");
+    const download = { id: ID, "expect-kit": "kit_" + ID, "no-send": true, workspace: "studio", "workspace-id": "ws_test01" };
     expect(ran[2]!.doc.next?.[0]?.arguments).toMatchObject(download);
     expect(ran[2]!.doc.next?.[0]?.argv.slice(-6)).toEqual(line.slice(-6));
     if (gpuHere) {
@@ -270,7 +271,7 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       expect(r.doc.error?.hint).not.toContain("--gpu");
       expect(r.doc.next).toBeUndefined();
     }
-    expect(other).toEqual([...(gpuHere ? [] : ["pull"]), "check", "check", "check"]);
+    expect(other).toEqual(["pull", "check", "pull", "check", "pull", "check"]);
     expect(api.archiveHits).toBe(gpuHere ? hits : hits + 1);
   }, 60_000);
 });

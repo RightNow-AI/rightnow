@@ -89,20 +89,20 @@ describe("the command line", () => {
       "",
       "  RightNow optimizes your model's kernels. Serve the kit on your own GPUs.",
       "  Multiple installs? Use this CLI's full path in place of rightnow.",
-      "  Guide:   rightnow guide --help",
-      "  Plan:    rightnow guide --plan",
-      "  Preview: rightnow check --dry-run ORG/NAME --gpu KIND --count N",
-      "  Keep --dry-run to preview offline. Nothing is sent. Each preview starts fresh.",
-      "  Account: rightnow whoami --json",
-      "  If signed out, use rightnow login for the catalog, checks and run status.",
-      "  For a direct order, ask before using rightnow login --request.",
-      "  Use the workspace ID and slug from whoami for ID and SLUG.",
-      "  Online:",
-      "rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N",
+      "  Sign in: rightnow login",
+      "  Check:",
+      "  rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD",
       "  Sends your model ID and settings to RightNow. Creates no order.",
       '  Shows "At most" and any reason the run cannot start.',
       "  rightnow catalog lists each KIND and N.",
       "  On the GPU machine, --gpu here reads its KIND and N.",
+      "  MS is the time per output token you want. LOAD is the requests at once.",
+      "  Then run the line it prints. The workspace owner presses Start in the browser.",
+      "  Guide:   rightnow guide --help",
+      "  Plan:    rightnow guide --plan",
+      "  Account: rightnow whoami",
+      "  Preview: rightnow check --dry-run ORG/NAME --gpu KIND --count N",
+      "  Keep --dry-run to preview offline. Nothing is sent. Each preview starts fresh.",
     ]);
     expect(r.out).not.toContain(VERSION);
     expect(r.out).not.toContain("Add --json");
@@ -165,7 +165,7 @@ describe("the command line", () => {
       for (const line of environment.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
     }
     const json = JSON.parse(run("--help", "--json").out);
-    expect(Object.keys(json.data).sort()).toEqual(["commands", "mcp", "version"]);
+    expect(Object.keys(json.data).sort()).toEqual(["commands", "details", "mcp", "version"]);
   });
 
   test("deploy help separates interactive start from a verified kit under a process manager", () => {
@@ -366,6 +366,8 @@ describe("the command line", () => {
         // Keep the full approved scope on one copyable line, even if the terminal soft-wraps it.
         if (name === "trace upload" && l === lines.at(-1)) {
           expect(l).toBe("rightnow trace upload --dry-run --run RUN_ID --workspace-id WORKSPACE_ID --workspace SLUG --trace-sha256 SHA256 trace.json");
+        } else if ((name === "check" || name === "optimize") && l === lines.at(-1)) {
+          expect(l).toBe("rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD");
         } else expect(l.length, `${name}: ${l}`).toBeLessThanOrEqual(80);
         expect(l, name).not.toMatch(/[;–—`]|\bdata\.|\bhuman\.|\bthe person\b/u);
         if (l.trim() === "rightnow whoami --json") {

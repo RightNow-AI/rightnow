@@ -8,7 +8,7 @@ import { CliError, localWriteReason, runPage, usage } from "../core/errors.ts";
 import { nextLine, nextStep, type Human, type Io, type Next, type Result } from "../core/output.ts";
 import { servesKits } from "../core/agent.ts";
 import { nowUtc } from "../trace/trace.ts";
-import { ensurePrivateCaches, gpuGuard, openKit, stepEnv } from "./local.ts";
+import { dropBytecode, ensurePrivateCaches, gpuGuard, openKit, stepEnv } from "./local.ts";
 import { readGpus } from "../machine/doctor.ts";
 import { answers, kitOnText, logEnd, readLog, type KitOn } from "./on.ts";
 import type { KitOp } from "./uk.ts";
@@ -231,8 +231,9 @@ export const REAL_SYSTEM: StartSystem = {
   serveEnv: async (kitDir, model) => {
     const kit = await openKit(kitDir);
     // A private kit's caches (stepEnv's) are made private to this user before the engine starts, as kit serve makes them.
-    ensurePrivateCaches(kit, "serve");
-    return stepEnv(process.env, kit, "serve", model);
+    const cache = ensurePrivateCaches(kit, "serve");
+    dropBytecode(kit);
+    return stepEnv(process.env, kit, "serve", model, undefined, cache);
   },
   spawnDetached: (argv, o) => {
     const fd = openServeLog(o.log);

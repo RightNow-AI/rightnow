@@ -18,6 +18,7 @@ import { HOME_FILE, homeKit, locate, readHome, writeHome, type ModelRef } from "
 import { KIT_KEYS } from "./keys.ts";
 import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openKit, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
+import { separateKitSale } from "./delivery.ts";
 import { downloadEvents, pullKit, shareLines, SHARED_PARAM } from "./pull.ts";
 import { ALLOW_UNREAD_PARAM, privateBinding, requirePrivateBinding, RECEIPT_LOST, reportingChoice, checkNewVerification, countsVerified, engineLines, environmentChange, fits, type Fits, kitMachine, lastVerifyNext, loadWords, homeModelStatus, modelAdvice, modelWarning, newerFailure, otherHomeModel, uncertainFolder, requireRevision, requireVerifyReader, restoredModelRef, verifiedModelRef, type ModelNotice, verifyCommand, verifyKit, type KitDeps, type Verified } from "./run.ts";
 import { verifyWork } from "./uk.ts";
@@ -586,7 +587,7 @@ function runUpdate(dir: string, o: UpdateOptions, io: Io, d: KitDeps) {
       // A generic repair can lack a trusted run ID. Never invent one or copy a run from a path.
       if (hint?.includes("rightnow kit pull ")) {
         hint = "Confirm the run ID and folder before downloading again. Use --refresh to get the current kit. Keep --no-send on the kit pull and on every update.";
-      } else if (hint && e.data?.kit_lock !== "sale_not_open" && ["kit_home_invalid", "kit_not_ready", "kit_not_bought", "payment_not_cleared"].includes(e.code)) {
+      } else if (hint && e.data?.kit_lock !== "sale_not_open" && ["kit_home_invalid", "kit_not_ready", "kit_not_bought"].includes(e.code)) {
         hint += " Keep --no-send on every retry.";
       }
     }
@@ -1136,7 +1137,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   const ready = !priorListed && newest.state === "ready" && newest.reason !== "first" && newest.reason !== "unknown" &&
     status.kit_state === "ready" && (status.state === "confirmed" || status.state === "verified") &&
     !end.buyer_stopped && !end.run_cancelled && !end.kit_not_taken &&
-    authorized && status.kit_not_taken !== true && status.waiting_on !== "review" &&
+    authorized && separateKitSale(status) && status.kit_not_taken !== true && status.waiting_on !== "review" &&
     status.held_at == null && !status.under_review && !status.stop_requested_at;
   if (o.fromOffer && newest.state === "ready" &&
       offerReference(newest, installed?.manifest_sha256, approval) !== o.fromOffer) throw offerChanged(check);
@@ -1208,6 +1209,11 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   if (finishing && !finishing.active()) throw changedUpdate(finishing.status);
   const pulled = await pullKit({ session, id: run, dir: root, keys, checkUpdate, noSend: o.noSend, existingOnly: !!finishing || !!installed, signal: io.signal, progress: downloadEvents(io), ...(o.shared ? { shared: true } : {}) }).catch((e: unknown) => {
     if (!(e instanceof CliError) || (e.code !== "kit_not_bought" && e.code !== "payment_not_cleared") || e.data?.owner_only) return failedRead(e);
+    if (e.code === "payment_not_cleared" && !e.data?.opens_utc && (e.data?.kit_lock || e.next?.length)) {
+      // Preserve the single status read after an elapsed opening, never a watch.
+      const read = e.next?.length ? [readRun(run)] : undefined;
+      throw new CliError(e.code, e.message, e.exit, `Nothing was switched. ${e.hint}`, { data: e.data, next: read, retry: false });
+    }
     // Access can change after the read. Never turn a refused update into a purchase.
     throw new CliError(e.code, "The listed kit is not open for download.", e.exit,
       `Nothing was switched. Check the original run with ${nextLine(readRun(run), true)}`, { data: e.data, next: [readRun(run)] });

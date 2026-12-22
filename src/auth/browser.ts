@@ -1,3 +1,4 @@
+import { loopbackUser, sameUser } from "../core/network-env.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { networkInterfaces, platform } from "node:os";
 import { spawn } from "node:child_process";
@@ -342,7 +343,7 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
       hostname: "127.0.0.1",
       port: 0,
       reusePort: false,
-      async fetch(req) {
+      async fetch(req, listener) {
         const url = new URL(req.url);
         if (req.method !== "GET" || (req.headers.get("host") ?? "") !== `127.0.0.1:${port}`) return html(PAGES.notThis, 404);
         if (url.pathname === "/ping") return new Response(n, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
@@ -358,6 +359,11 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
         if (url.pathname === "/other") return result?.kind === "outcome" && result.outcome === "other_workspace" ? last(PAGES.other) : html(PAGES.notThis, 404);
         if (url.pathname === "/replaced") return result?.kind === "replaced" ? last(PAGES.replaced) : html(PAGES.notThis, 404);
         if (url.pathname !== "/callback") return html(PAGES.notThis, 404);
+        // On a machine several people share, only this person's own browser ends this sign-in. Read on Linux alone.
+        if (process.platform === "linux") {
+          const from = listener.requestIP(req);
+          if (!sameUser(loopbackUser(from?.port ?? 0))) return html(PAGES.notThis, 404);
+        }
         const state = url.searchParams.get("state") ?? "";
         // Length first, then constant time; a mismatch is ignored and the wait goes on.
         if (state.length !== pkce.state.length || !timingSafeEqual(Buffer.from(state), Buffer.from(pkce.state))) return html(PAGES.notThis, 400);

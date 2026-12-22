@@ -3,7 +3,7 @@ import type { Session } from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
-import { emitError, type AgentEvent, type Io } from "../src/core/output.ts";
+import { BEFORE_START, emitError, fitHint, type AgentEvent, type Io } from "../src/core/output.ts";
 import { liveLine, motionOn, type LiveTerminal } from "../src/core/live.ts";
 import { readRun, stageList, tick, waitForRun, watchRun, withDetail, WATCH_RUN_MS, type RunFeed, type WaitClock } from "../src/remote.ts";
 import { colourOn, marks } from "../src/core/style.ts";
@@ -69,7 +69,7 @@ describe("rightnow run RUN --watch", () => {
     // person's mark, so it is painted as their step.
     expect(io.lines.slice(1)).toEqual([
       "● waiting, kit not ready",
-      `● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
+      fitHint(BEFORE_START, 80) + `\n● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "○ measuring, kit not ready",
       "✓ confirmed, kit ready",
     ]);
@@ -80,7 +80,7 @@ describe("rightnow run RUN --watch", () => {
     expect(io.outs).toEqual([]);
     expect(r.text).not.toContain("Done after");
     const tail = r.text!.split("\n").slice(-2);
-    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --no-send`]);
+    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --expect-kit kit_${id} --no-send`]);
     expect(r.text!.match(/View the run at/g)).toHaveLength(1);
   });
 
@@ -98,9 +98,12 @@ describe("rightnow run RUN --watch", () => {
     // Each line carries its time, in UTC and saying so: a watch kept in a log is dated.
     expect(io.outs.every((l) => /^\d\d:\d\d:\d\d UTC  /.test(l))).toBe(true);
     expect(io.outs[0]!.slice(0, 12)).toBe("00:16:40 UTC");
-    expect(io.outs.map((l) => l.slice(14))).toEqual([
+    const lines = io.outs.join("\n").split("\n");
+    expect(lines.every(l => l.startsWith("00:16:40 UTC  ") || /^\d\d:\d\d:\d\d UTC  /.test(l))).toBe(true);
+    expect(lines.map((l) => l.slice(14))).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "● waiting, kit not ready",
+      ...fitHint(BEFORE_START, 80).split("\n"),
       `● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "✓ confirmed, kit ready",
     ]);
@@ -185,7 +188,7 @@ describe("rightnow run RUN --watch", () => {
     await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
     expect(io.lines).toEqual([]);
     expect(io.outs).toEqual([]);
-    expect(io.events.filter((e) => e.event === "run_waits_on_person")).toEqual([{ event: "run_waits_on_person", action: "pay", link: `https://www.rightnowai.co/dashboard/optimizations/${id}` }]);
+    expect(io.events.filter((e) => e.event === "run_waits_on_person")).toEqual([{ event: "run_waits_on_person", action: "pay", link: `https://www.rightnowai.co/dashboard/optimizations/${id}`, before_start: BEFORE_START }]);
     expect(io.events.filter((e) => e.event === "run_move").map((e) => e.state)).toEqual(["measuring", "confirmed"]);
   });
 
@@ -215,6 +218,7 @@ describe("rightnow run RUN --watch", () => {
           const links = available ? [page, kit] : [page];
           if (json) {
             expect(io.events.filter(e => e.event === "run_waits_on_person").map(e => e.link)).toEqual(links);
+            expect(io.events.filter(e => e.event === "run_waits_on_person" && e.before_start).map(e => e.link)).toEqual([page]);
             expect(io.lines).toEqual([]);
             expect(io.outs).toEqual([]);
             expect(JSON.stringify(io.events)).not.toMatch(/faster than stock|charged_cents|gain_pct/);

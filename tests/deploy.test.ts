@@ -121,13 +121,13 @@ describe("rightnow deploy", () => {
     }
   });
 
-  test("--on rightnow is coming soon: exit class usage, the line that deploys on this machine, and no step runs", async () => {
+  test("--on rightnow is refused, since RightNow does not host kits: exit class usage, the line that deploys on this machine, and no step runs", async () => {
     const s = steps();
     const e = await deploy({ id: RUN, dir: kitFolder("a"), on: "rightnow", io }, s.steps).catch((x) => x);
     expect(e).toBeInstanceOf(CliError);
     expect((e as CliError).code).toBe("not_open_yet");
     expect((e as CliError).exit).toBe("usage");
-    expect((e as CliError).message).toBe("Deploy on RightNow GPUs is coming soon.");
+    expect((e as CliError).message).toBe("RightNow does not host kits. A kit runs on your own GPUs.");
     expect((e as CliError).hint).toBe(`rightnow deploy ${RUN} deploys on this machine.`);
     expect(s.calls).toEqual([]);
   });
@@ -402,10 +402,14 @@ describe("rightnow deploy", () => {
     expect(textLines(r)).toEqual([
       `${m.done} Checked   all as signed`,
       `${m.failed} Verify did not pass on this machine: below our measure. Nothing was started.`,
-      "  Your server   keeps running as it is",
-      "  Roll back     rightnow kit rollback /k --model /models/m --run",
+      "  Your server        keeps running as it is",
+      expect.stringMatching(/^  Read its numbers   rightnow kit verify .+ --model \/models\/m --last$/),
+      "  A new check        needs your yes and idle GPUs. Deploy alone reads this one again",
     ]);
-    expect(r.next).toBeUndefined();
+    // The one step offered reads the saved report. It measures nothing and starts nothing.
+    expect(r.next).toHaveLength(1);
+    expect(r.next![0]!.arguments).toMatchObject({ model: "/models/m", last: true });
+    expect(r.next![0]!.arguments).not.toHaveProperty("post");
     // A verdict was measured, so the result stays ok, and its exit (3, refused) ends a loop that runs the line again.
     expect(r.exit).toBe("refused");
     expect(emit({ out: () => {}, err: () => {}, json: true }, r)).toBe(3);
@@ -470,10 +474,11 @@ describe("rightnow deploy", () => {
     const same = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --json`;
     const wait = { argv: ["rightnow", "run", RUN, "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: RUN, wait: true, until: "done" } };
     // The last member: whether the person has a step (a pay block). A payment that is clearing has none.
+    const scoped = `https://www.rightnowai.co/dashboard/group/optimizations/${RUN}?tab=kit#run-kit`;
     const cases: [Record<string, unknown>, string, boolean][] = [
-      [{ error: { code: "payment_not_cleared", data: { opens_utc: "2026-12-08T10:00:00Z" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again then: ${same}.`, false],
-      [{ error: { code: "kit_not_bought", data: { pay_url: `https://www.rightnowai.co/dashboard/optimizations/${RUN}` } } }, `Nothing was downloaded. Buy the kit on https://www.rightnowai.co/dashboard/optimizations/${RUN}, then run the same deploy again: ${same}.`, true],
-      [{ error: { code: "payment_not_cleared", data: { kit_lock: "clearing" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again once it has cleared: ${same}.`, false],
+      [{ error: { code: "payment_not_cleared", data: { opens_utc: "2030-01-01T00:00:00Z", kit_lock: "clearing", pay_url: scoped } } }, `Nothing was downloaded. The payment's state is on ${scoped}. Run the same deploy again then: ${same}.`, false],
+      [{ error: { code: "payment_not_cleared", data: { opens_utc: new Date(Date.now() + 86_400_000).toISOString().slice(0, 19) + "Z" } } }, `Nothing was downloaded. The payment's state is on https://www.rightnowai.co/dashboard/optimizations/${RUN}. Run the same deploy again then: ${same}.`, false],
+      [{ error: { code: "kit_not_bought", data: { kit_lock: "not_bought", pay_url: `https://www.rightnowai.co/dashboard/optimizations/${RUN}` } } }, `Nothing was downloaded. Buy the kit on https://www.rightnowai.co/dashboard/optimizations/${RUN}, then run the same deploy again: ${same}.`, true],
     ];
     for (const [body, hint, pays] of cases) {
       // The pull's own refusal, as the client reads RightNow's 402 for this run's kit.
@@ -498,17 +503,18 @@ describe("rightnow deploy", () => {
       expect(err.join("\n").replace(/\s+/g, " ")).toContain(`rightnow deploy ${RUN} --dir ${pathWord(dir)}`);
     }
     for (const pay_url of [undefined, null, "https://www.rightnowai.co/dashboard/optimizations/run_wrong1"]) {
-      const refused = toError(402, { error: { code: "kit_not_bought", data: { pay_url } } }, `/optimizations/${RUN}/kit`);
+      const refused = toError(402, { error: { code: "kit_not_bought", data: { kit_lock: "not_bought", pay_url } } }, `/optimizations/${RUN}/kit`);
       const e = await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw refused; } }).steps).catch((x) => x) as CliError;
       expect(e.human).toBeUndefined();
       expect(e.hint).not.toMatch(/https?:|Buy the kit|rightnow deploy/i);
-      expect(e.next).toEqual([wait]);
+      expect(e.next?.map(n => n.arguments)).toEqual([{ id: RUN }]);
     }
-    for (const data of [{}, { kit_lock: "invalid" }]) {
+    for (const data of [{}, { kit_lock: "invalid" }, { kit_lock: "clearing" }]) {
       const refused = toError(402, { error: { code: "payment_not_cleared", data } }, `/optimizations/${RUN}/kit`);
       const e = await deploy({ id: RUN, dir, io }, steps({ pull: async () => { throw refused; } }).steps).catch((x) => x) as CliError;
-      expect(e.human?.say).toContain("Check kit access");
-      expect(e.next).toEqual([wait]);
+      expect(e.hint).toContain("Check kit access");
+      expect(e.human).toBeUndefined();
+      expect(e.next).toBeUndefined();
       expect(errorBody("deploy", e)).toEqual(errorBody("deploy", refused));
     }
     // The reader may be an admin or an owner who does not pay.
@@ -530,10 +536,9 @@ describe("rightnow deploy", () => {
     expect(e.hint).toBe(shut.hint);
     expect(e.message).toBe("This kit is locked because of a payment dispute.");
     expect(e.data).toEqual({ kit_lock: "disputed" });
-    expect(e.next).toEqual([wait]);
+    expect(e.next).toBeUndefined();
     expect(errorBody("deploy", e)).toEqual(errorBody("deploy", shut));
-    // That one is the owner's step, so its pay block stays.
-    expect(e.human).toMatchObject({ action: "pay", run: RUN });
+    expect(e.human).toBeUndefined();
   });
 
   test("kit_does_not_fit in a terminal: the message within 80 columns, deploy's own words, never update's", async () => {
@@ -630,6 +635,89 @@ describe("rightnow deploy", () => {
     const plain = steps({ verify: "running" });
     await deploy({ id: RUN, dir: home, io }, plain.steps);
     expect(plain.calls).not.toContain("pull");
+  });
+
+  test("a run handoff takes the selected kit beside an older home and keeps the checked folder", async () => {
+    const dir = kitHome("selected-home");
+    const expectKit = "kit_next01";
+    const copy = kitFolder("selected-home/kit-" + expectKit);
+    const calls: unknown[] = [];
+    const s = steps({ verify: "verified",
+      pull: async (id, home, _io, gpu, local, installed, selected) => {
+        calls.push([id, home, gpu, local, installed, selected]);
+        return ok({ run_id: id, kit_dir: copy, kit_id: expectKit, home, home_current: "kit-abcdef12" });
+      },
+      check: async (folder) => {
+        calls.push(folder);
+        return ok({ run_id: RUN, kit_dir: copy, kit_id: expectKit, model_folder: root, runs_here: true, fits: { gpu: "true", engine: "true" } });
+      },
+      verifyLast: async (folder, model) => {
+        expect([folder, model]).toEqual([copy, root]);
+        return ok({ run_id: RUN, kit_dir: copy, model_folder: root, program: { verdict: "verified" }, posted: true, verdict: "verified" });
+      },
+    });
+    const result = await deploy({ id: RUN, dir, expectKit, io, noSend: true }, s.steps);
+    expect(calls).toEqual([[RUN, dir, undefined, true, false, expectKit], copy]);
+    expect(result.data).toMatchObject({ state: "ready", kit_dir: copy });
+    const line = (result.data as { lines: { line: string }[] }).lines[0]!.line;
+    expect(line).toContain("--dir " + pathWord(copy));
+    expect(line).toContain("--expect-kit " + expectKit);
+    expect(line).toContain("--no-send");
+  });
+
+  test("a mismatched kit at pull, check or local Start stops before verification", async () => {
+    const expectKit = "kit_picked";
+    const dir = kitHome("selected-changed");
+    const exact = kitFolder("selected-changed/kit-" + expectKit);
+    for (const point of ["pull", "check", "folder", "start"] as const) {
+      const s = steps({ verify: "none",
+        pull: async () => {
+          s.calls.push("pull");
+          return ok({ run_id: RUN, kit_dir: exact, kit_id: point === "pull" ? "kit_other1" : expectKit });
+        },
+        check: async () => {
+          s.calls.push("check");
+          return ok({ run_id: RUN, kit_dir: point === "folder" ? dir : exact, kit_id: point === "folder" ? expectKit : "kit_other1",
+            model_folder: root, runs_here: true, fits: { gpu: "true" }, warm: true });
+        },
+      });
+      const start = point === "start";
+      await expect(deploy({ id: RUN, dir: start ? exact : dir, expectKit, io, noSend: true, start, yes: start }, s.steps))
+        .rejects.toMatchObject({ code: "kit_selection_changed", exit: "refused" });
+      expect(s.calls).toEqual(point === "pull" ? ["pull"] : start ? ["check"] : ["pull", "check"]);
+    }
+  });
+
+  test("the status read keeps the kit ID without re-pulling or starting a second check", async () => {
+    const dir = kitFolder("selected-poll");
+    const expectKit = "kit_test01";
+    const s = steps({ verify: "running", check: async () => ok({ run_id: RUN, kit_id: expectKit, kit_dir: dir,
+      model_folder: root, runs_here: true, fits: { gpu: "true", engine: "true" } }) });
+    const request = { id: RUN, io, dir, model: root, expectKit, noSend: true };
+    const initial = await deploy(request, s.steps);
+    const read = initial.next![0]!;
+    expect(read.arguments).toMatchObject({ id: RUN, dir, model: root, "expect-kit": expectKit, "no-send": true });
+    const resumeKit = String(read.arguments["resume-kit"]);
+    const poll = await deploy({ ...request, resumeKit }, s.steps);
+    expect(poll.next).toEqual(initial.next);
+    await expect(deploy({ ...request, resumeKit, expectKit: "kit_other1" }, s.steps))
+      .rejects.toMatchObject({ code: "kit_selection_changed" });
+    expect(s.calls).toEqual(["verifyLast", "verifyLast"]);
+  });
+
+  test("the selected kit stays in machine hints and model prompts, never on Stop", async () => {
+    const expectKit = "kit_picked";
+    const dir = kitFolder("exact-machine");
+    const o = { id: RUN, io, dir, expectKit, noSend: true };
+    const s = steps({ check: async () => ok({ run_id: RUN, kit_dir: dir, kit_id: expectKit, runs_here: true }) });
+    await expect(deploy(o, s.steps, { ...LINUX, platform: "win32" })).rejects.toMatchObject({
+      code: "kit_os", hint: expect.stringContaining("--expect-kit " + expectKit),
+    });
+    await expect(deploy({ ...o, stop: true }, s.steps)).rejects.toMatchObject({ code: "usage" });
+    await expect(deploy({ ...o, expectKit: "bad/id" }, s.steps)).rejects.toMatchObject({ code: "usage" });
+    const result = await deploy(o, s.steps);
+    expect(result.data).toMatchObject({ state: "needs_model", input: { line: expect.stringContaining("--expect-kit " + expectKit) } });
+    expect(s.calls).toEqual([]);
   });
 
   test("a download cut short leaves only its .partial file: the next deploy pulls again, so the download resumes", async () => {
@@ -759,22 +847,22 @@ describe("rightnow deploy", () => {
     expect((on as CliError).exit).toBe("usage");
   });
 
-  test("only --on rightnow says coming soon, and nothing deploy says is not open yet or today's", async () => {
+  test("deploy promises nothing for later: --on rightnow says RightNow does not host kits, never coming soon", async () => {
     const texts: string[] = [];
     for (const v of ["none", "running", "verified", "regressed"] as const) texts.push((await deploy({ id: RUN, dir: kitFolder(`h-${v}`), io }, steps({ verify: v }).steps)).text ?? "");
     // Deploying on this machine never speaks of RightNow GPUs.
     expect(texts.join("\n").toLowerCase()).not.toContain("coming soon");
-    // RightNow GPUs, everywhere deploy names them: its refusal, its code, its summary and its --on flag.
+    // --on rightnow, everywhere deploy names it: its refusal, its code, its summary and its --on flag.
     const e = await deploy({ id: RUN, dir: kitFolder("i"), on: "rightnow", io }, steps().steps).catch((x) => x) as CliError;
     const { cmd } = find(["deploy"])!;
     const on = cmd.params.find((p) => p.name === "on")!.description;
-    for (const said of [e.message, ERRORS.not_open_yet.meaning, ERRORS.not_open_yet.say, cmd.summary, on]) expect(said.toLowerCase(), said).toContain("coming soon");
+    for (const said of [e.message, ERRORS.not_open_yet.meaning, ERRORS.not_open_yet.say, cmd.summary, on]) expect(said, said).toContain("RightNow does not host kits");
     // The person's own deploy --help says the same, and its --start promises no place beside a server the kit may need.
     const help = commandHelp(cmd);
-    expect(help.replace(/\s+/g, " ")).toContain("RightNow GPUs, coming soon");
+    expect(help.replace(/\s+/g, " ")).toContain("rightnow is refused: RightNow does not host kits");
     expect(help).not.toContain("beside your running server");
     const all = [...texts, e.message, e.hint ?? "", ERRORS.not_open_yet.meaning, ERRORS.not_open_yet.next, ERRORS.not_open_yet.say, cmd.summary, on, help].join("\n");
-    expect(all).not.toMatch(/not open yet|\btoday\b/i);
+    expect(all).not.toMatch(/not open yet|\btoday\b|coming soon/i);
   });
 });
 
@@ -906,7 +994,7 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
   test("a verify that did not pass says the program's own note, quoted, under its rows", async () => {
     const r = await deploy({ id: RUN, dir: kitFolder("u10-note"), io }, kept({ program: { verdict: "failed", why: "the engine with the kit did not start" }, posted: true, verdict: "failed" }).steps);
     expect(r.data).toMatchObject({ state: "not_verified", why: "program", verdict: "failed" });
-    expect(textLines(r).at(-1)).toBe(`  Its note      "the engine with the kit did not start"`);
+    expect(textLines(r).at(-1)).toMatch(/^  Its note +"the engine with the kit did not start"$/);
   });
 
   test("a model folder of another revision than the kit pins: model_revision_differs, and nothing is verified on it", async () => {

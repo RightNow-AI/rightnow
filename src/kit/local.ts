@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { processStarted } from "../auth/winsec.ts";
 import { upgradeAdvice } from "../api/client.ts";
@@ -15,6 +16,7 @@ import { KIT_KEYS, verifyManifest } from "./keys.ts";
 import { replaceKitFile } from "./record.ts";
 import { keptEngine, kitEngine, type KitEngine } from "./engine.ts";
 import { checkManifest, ID, type Manifest } from "./manifest.ts";
+import { STEP_MARK, StepProcesses, stepMark } from "./started.ts";
 import { sleep } from "../core/clock.ts";
 import { gpuUuid, inventoryIncludes, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
@@ -46,6 +48,8 @@ export interface LocalKit {
   uk: UkKit;
   /** Where the engine build it fits comes from: what the signed list and manifest.json say, and only when neither does, what the pull kept. */
   engine: KitEngine;
+  /** Python's bytecode folders found in the kit. Nothing reads them: each start removes them first. Absent when there are none. */
+  leftovers?: string[];
 }
 
 /** The kit's four programs (kit/uk.ts). serve and rollback start an engine that runs until it is stopped. */
@@ -59,6 +63,7 @@ const MAX_MANIFEST = 64 * 1024 * 1024;
 interface Origin {
   runId: string;
   home: string;
+  kitId: string;
 }
 
 /**
@@ -68,8 +73,8 @@ interface Origin {
 function changed(what: string, at?: Origin): CliError {
   const message = `The kit folder does not match its signed list: ${what}.`;
   if (!at) return new CliError("kit_changed", message, "refused", "Nothing was run. Confirm the run and folder before another download with rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json.");
-  const next = nextStep(["kit", "pull"], { name: "id", value: at.runId }, { dir: at.home, "no-send": true });
-  return new CliError("kit_changed", message, "refused", `Nothing was run. Confirm this run and GPU before another download. The changed folder moves aside. Check the exact folder returned by ${nextLine(next, true)}`, { next: [next] });
+  const next = nextStep(["kit", "pull"], { name: "id", value: at.runId }, { dir: at.home, "expect-kit": at.kitId, "no-send": true });
+  return new CliError("kit_changed", message, "refused", `Nothing was run. Confirm this run and GPU before another download. The changed folder moves aside when the same kit is downloaded again. Check the exact folder returned by ${nextLine(next, true)}`, { next: [next] });
 }
 
 function regular(path: string, what: string, owner: Owner, at?: Origin): number {
@@ -161,10 +166,11 @@ export async function openKit(dir: string, keys: Readonly<Record<string, string>
   kits?.delete(l.root);
   const seen = new Map<string, Seen>();
   const bytes = await checkFiles(l, owner, l.manifest.files, same, seen);
+  const leftovers = nothingAdded(l, owner);
   const uk = checkedProgram(l);
   const engine = kitEngine(l.manifest, () => keptEngine(l.root, owner));
   kits?.set(l.root, { keys, owner, list: l.text, signature: l.signature, files: seen });
-  return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, uk, engine };
+  return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, uk, engine, ...(leftovers.length > 0 ? { leftovers } : {}) };
 }
 
 /**
@@ -249,7 +255,7 @@ function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Ow
   }
   const manifest = checkManifest(JSON.parse(text));
   // From here the run id is the signed list's own: a hint may name it.
-  return { root, text, signature: `${sig.key_id}\n${sig.signature}`, manifest, at: { runId: manifest.run_id, home: dirname(root) } };
+  return { root, text, signature: `${sig.key_id}\n${sig.signature}`, manifest, at: { runId: manifest.run_id, home: dirname(root), kitId: manifest.kit_id } };
 }
 
 /**
@@ -288,6 +294,99 @@ async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest[
     bytes += size;
   }
   return bytes;
+}
+
+/** The folders a kit's own scripts wrote beside its files before the CLI gave the engine a cache of its own. Each start leaves them unread but `nvcache`, the driver's, which the kit's verify reads by this name. */
+export const DRIVER_CACHE = "nvcache";
+const OLD_CACHES: ReadonlySet<string> = new Set(["cache", "cache-stock", DRIVER_CACHE]);
+/** Python's bytecode folder. Nothing in one is ever read: every start removes them first (dropBytecode) and writes none. */
+const BYTECODE = "__pycache__";
+/** Names Python or a program loader would load. The driver's cache holds none of them. */
+const LOADABLE = /\.(?:py[a-z0-9]?|pth|so(?:\.[0-9.]+)?|dylib|dll|egg|zip|whl)$/i;
+/** What a file manager, a network drive or a crash leaves in any folder. None of these names can be loaded as code. */
+const LEFT_BEHIND = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\.nfs[0-9a-f]{1,64}|core(?:\.[0-9]{1,10})?)$/;
+
+/** The folder entry as a person may read it: at most 80 plain characters, never a control or direction mark. */
+const shownEntry = (rel: string): string => (rel.length > 80 ? "..." + rel.slice(-77) : rel).replace(/[^\x20-\x7e]/g, "?");
+
+/**
+ * A file ADDED to the kit folder is a change as much as a changed one: an engine or the kit's own check imports what lies
+ * beside its programs. Every entry must be a file of the signed list or a folder on the way to one, a regular file of this
+ * CLI's own at the top (.rightnow-*), an old cache folder, or Python's bytecode, which no start reads. Names are compared
+ * exactly. The bytes of the listed files were checked before this. The driver's cache is the one folder a start still
+ * reads that no signature covers: it may hold plain files of this user and nothing a loader takes. Answers the bytecode
+ * folders found: this check changes nothing.
+ */
+function nothingAdded(l: SignedList, owner: Owner): string[] {
+  const leftovers: string[] = [];
+  const files = new Set(l.manifest.files.map((f) => f.path));
+  const folders = new Set<string>();
+  for (const path of files) for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1)) folders.add(path.slice(0, at));
+  const added = (rel: string): CliError => new CliError("kit_changed", `The kit folder holds something that is not part of the kit: ${shownEntry(rel)}`, "refused",
+    "Nothing was run. The kit's own files are unchanged. Move that entry out of the kit folder, then run the same command again.",
+    { data: { reason: "entry_added", entry: shownEntry(rel) } });
+  const visit = (prefix: string): void => {
+    for (const name of readdirSync(join(l.root, prefix))) {
+      const rel = prefix + name;
+      if (files.has(rel)) continue;
+      let st: Entry;
+      try {
+        st = owner.lstat(join(l.root, rel));
+      } catch {
+        // Gone since the folder was listed: a lock or a log of another command.
+        continue;
+      }
+      const link = st.isSymbolicLink();
+      if (!link && st.isDirectory()) {
+        if (folders.has(rel)) visit(rel + "/");
+        else if (name === BYTECODE) leftovers.push(shownEntry(rel));
+        else if (prefix === "" && name === DRIVER_CACHE) plain(rel + "/");
+        else if (!(prefix === "" && OLD_CACHES.has(name))) throw added(rel);
+        continue;
+      }
+      const ours = prefix === "" && (name.startsWith(".rightnow-") || (RESULT_NAMES as readonly string[]).includes(name));
+      if (link || !st.isFile() || !(ours || LEFT_BEHIND.test(name))) throw added(rel);
+    }
+  };
+  function plain(prefix: string): void {
+    for (const name of readdirSync(join(l.root, prefix))) {
+      const rel = prefix + name;
+      let st: Entry;
+      try {
+        st = owner.lstat(join(l.root, rel));
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !onlyMine(st, owner)) throw added(rel);
+      if (st.isDirectory()) plain(rel + "/");
+      else if (!st.isFile() || LOADABLE.test(name)) throw added(rel);
+    }
+  }
+  visit("");
+  return leftovers;
+}
+
+/**
+ * Remove every bytecode folder in the kit before a program of it starts, so no compiled file beside a checked source is
+ * loaded in its place. Called under the kit's lock. One that cannot be removed starts nothing. The programs get
+ * PYTHONDONTWRITEBYTECODE, so none comes back. (PYTHONPYCACHEPREFIX would also hide the installed engine's own bytecode
+ * and make every start compile it again.)
+ */
+export function dropBytecode(kit: Pick<LocalKit, "dir">): void {
+  const visit = (dir: string, top: boolean): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || (top && OLD_CACHES.has(entry.name))) continue;
+      const at = join(dir, entry.name);
+      if (entry.name === BYTECODE) rmSync(at, { recursive: true, force: true });
+      else visit(at, false);
+    }
+  };
+  try {
+    visit(kit.dir, true);
+  } catch {
+    throw new CliError("kit_changed", "Compiled Python files in the kit folder could not be removed.", "refused",
+      "Nothing was run. Remove the __pycache__ folders inside the kit folder, or pull the kit into a folder you can write to.");
+  }
 }
 
 export const LOCK = ".rightnow-lock";
@@ -1222,6 +1321,8 @@ export function detachedPhase(kit: LocalKit, env: Env = process.env): DetachPhas
 
 // The same closed set applies to direct exits and saved local output. Never
 // infer a signal from an exit number or a cause from a signal name.
+/** How long a check or a warm-up may take to stop its own engine after an interrupt. An engine needs a while to free the GPU. */
+const ENGINE_STOP_MS = 30_000;
 const STEP_SIGNALS = new Set<string>([
   "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV",
   "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGIO", "SIGPWR", "SIGSYS",
@@ -1724,6 +1825,11 @@ export const STEP_ENV: readonly string[] = [
   "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ROCM_PATH", "LD_LIBRARY_PATH",
   "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
 ];
+/**
+ * The key a person locked their engine with, as the engine itself reads it. serve and rollback alone get it: without it an
+ * engine that asked for a key would come up open to anyone. The kit's own checks never see it, and it is never printed.
+ */
+export const ENGINE_KEY = "VLLM_API_KEY";
 const VERIFY_KNOBS = ["VERIFY_SECONDS", "VERIFY_READY_S"] as const;
 /**
  * A private kit's steps run offline whatever this machine's environment says: the model is the person's own folder,
@@ -1734,11 +1840,12 @@ export const PRIVATE_OFFLINE = ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HU
 /**
  * The caches (kit/uk.ts SERVE_CACHES) a private kit's step names: serve and the warm step (which starts serve.sh) the
  * engine's serve cache, rollback the stock cache, and each of the three the driver's cache when the kit warms. verify
- * keeps its own work folder, and a public kit names none.
+ * keeps its own work folder. A public kit names the engine's alone: an engine loads the cache it finds as code, so one
+ * that came with a copied kit folder is never read. Its driver cache stays in the kit folder, where its own verify reads it.
  */
 function privateCaches(kit: LocalKit, name: ProgramName): ServeCache[] {
-  if (!kit.uk.private_model || name === "verify") return [];
-  return [name === "rollback" ? "rollback" : "serve", ...(kit.uk.warm ? ["nvcache" as const] : [])];
+  if (name === "verify") return [];
+  return [name === "rollback" ? "rollback" : "serve", ...(kit.uk.private_model && kit.uk.warm ? ["nvcache" as const] : [])];
 }
 
 /**
@@ -1760,12 +1867,24 @@ export function privateStepEnv(kit: LocalKit, name: ProgramName): Record<string,
   return out;
 }
 
-/** Make every cache a private kit's step names, private to this user, before its program starts (kit_work_unsafe otherwise). */
-export function ensurePrivateCaches(kit: LocalKit, name: ProgramName): void {
-  for (const c of privateCaches(kit, name)) ensureServeCache(kit.manifest.kit_id, c);
+const SPARE_CACHE = "rightnow-serve-cache-";
+
+/**
+ * Make every cache a kit's step names, private to this user, before its program starts. A private kit refuses to start
+ * without them (kit_work_unsafe). A public kit's engine then gets an empty folder of its own for this start: it compiles
+ * once more, serves the same, and never reads a cache nobody can vouch for. The folder is returned for stepEnv.
+ */
+export function ensurePrivateCaches(kit: LocalKit, name: ProgramName): string | undefined {
+  try {
+    for (const c of privateCaches(kit, name)) ensureServeCache(kit.manifest.kit_id, c);
+  } catch (e) {
+    if (kit.uk.private_model) throw e;
+    return mkdtempSync(join(tmpdir(), SPARE_CACHE));
+  }
+  return undefined;
 }
 
-export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: string, work?: string | null): Record<string, string> {
+export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: string, work?: string | null, cache?: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const k of STEP_ENV) {
     const v = env[k];
@@ -1773,6 +1892,13 @@ export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: strin
   }
   // A private kit's offline names and caches (runStep makes the caches before the start).
   Object.assign(out, privateStepEnv(kit, name));
+  if (!kit.uk.private_model) for (const c of privateCaches(kit, name)) out.KIT_CACHE = cache ?? serveCache(kit.manifest.kit_id, c);
+  // No start leaves bytecode beside a file this CLI checked (dropBytecode removed what was there).
+  out.PYTHONDONTWRITEBYTECODE = "1";
+  if (name === "serve" || name === "rollback") {
+    const key = env[ENGINE_KEY];
+    if (typeof key === "string" && key !== "") out[ENGINE_KEY] = key;
+  }
   if (name === "verify") {
     // Only the private checker consumes this request. It removes it before starting its own children.
     if (kit.uk.private_model && process.platform === "linux") out.RIGHTNOW_LOCAL_BINDING = "1";
@@ -2095,6 +2221,59 @@ const SECRET_VALUES: [RegExp, string][] = [
 /** A terminal's colour and title codes. One beside a word hides where the word starts, so masks read the line without them. */
 const CODES = /\u001b(?:\[[0-9;:?]{0,64}[ -/]{0,4}[@-~]|\][^\u0007\u001b]{0,512}(?:\u0007|\u001b\\))/gu;
 
+/** A key or a token given to the engine as a flag, in either form: the flag, and whether its value stands in the same word. */
+const KEY_FLAG = /^--api[-_]?key(=|$)/iu;
+const TOKEN_FLAG = /^--((?:(?:hf|access|auth|api)[-_])?token)(=|$)/iu;
+export const typedKey = (words: readonly string[] = []): boolean => words.some((w) => KEY_FLAG.test(w));
+
+/**
+ * Where the flag at `i` ends: past its own word, and past every value after it (an engine takes several keys after one
+ * flag). The first word after it is its value even when it starts with one dash, as a key can.
+ */
+function pastValues(words: readonly string[], i: number, inside: boolean): number {
+  let to = i + 1;
+  if (inside) return to;
+  if (to < words.length && !words[to]!.startsWith("--")) to++;
+  while (to < words.length && !words[to]!.startsWith("-")) to++;
+  return to;
+}
+
+/** The words after -- for data.argv, which nobody runs: each key and token value as ***. */
+export function maskWords(words: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < words.length;) {
+    const flag = KEY_FLAG.exec(words[i]!)?.[1] ?? TOKEN_FLAG.exec(words[i]!)?.[2];
+    if (flag === undefined) {
+      out.push(maskSecrets(words[i++]!));
+      continue;
+    }
+    const to = pastValues(words, i, flag === "=");
+    if (flag === "=") out.push(words[i]!.slice(0, words[i]!.indexOf("=") + 1) + "***");
+    else out.push(words[i]!, ...words.slice(i + 1, to).map(() => "***"));
+    i = to;
+  }
+  return out;
+}
+
+/**
+ * The words after -- for a line a person pastes into a shell. A key is left out and read from the environment in front
+ * of the line, so the shell stops when it is not set: a line that carried *** would start the engine with that as its key.
+ * A token's value is read from the environment the same way, in its place.
+ */
+export function shellWords(words: readonly string[] = []): { env: string; words: string } {
+  const out: string[] = [];
+  for (let i = 0; i < words.length;) {
+    const key = KEY_FLAG.exec(words[i]!), token = TOKEN_FLAG.exec(words[i]!);
+    if (key) i = pastValues(words, i, key[1] === "=");
+    else if (token) {
+      const name = token[1]!.toUpperCase().replace(/-/g, "_");
+      out.push(words[i]!.split("=")[0]!, `"\${${name}:?}"`);
+      i = token[2] === "=" ? i + 1 : Math.min(i + 2, words.length);
+    } else out.push(shellQuote(maskSecrets(words[i++]!)));
+  }
+  return { env: typedKey(words) ? `${ENGINE_KEY}="\${${ENGINE_KEY}:?}" ` : "", words: out.join(" ") };
+}
+
 /** `line` with every secret it shows as ***; a line that shows none comes back as it was, its colours too. */
 export function maskSecrets(line: string): string {
   const plain = line.replace(CODES, "");
@@ -2199,6 +2378,8 @@ export interface StepOptions {
   timeoutMs?: number;
   /** Tests only: stop a serve after this long, as a person's Ctrl-C would. */
   stopAfterMs?: number;
+  /** Tests only: how long a check or a warm-up gets after an interrupt (ENGINE_STOP_MS). */
+  engineStopMs?: number;
   /** verify only: what doctor read of this machine (its GPU driver, engine and GPUs), kept beside the result (VerifyModel). */
   on?: Partial<VerifiedOn>;
   /** Recheck outstanding sends under the measurement lock, before replacing the saved result. */
@@ -2227,7 +2408,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
   // verify's work folder is made here, private to this user, or the step is refused before anything runs (kit/uk.ts).
   const root = name === "verify" ? ensureVerifyWork(kit.manifest.kit_id) : null;
   // A private kit's caches (stepEnv's KIT_CACHE, KIT_NVCACHE and CUDA_CACHE_PATH), made the same way.
-  ensurePrivateCaches(kit, name);
+  const cache = ensurePrivateCaches(kit, name);
   // Work files belong to a copy. The GPU and process-group locks are still shared by ID.
   const locked = (fn: () => Promise<StepRun>) => withLock(kit, () => (root === null ? fn() : lockAt(join(root, LOCK), fn)), server ? () => servesElsewhere(kit) : undefined);
   // warm and verify hold the GPUs from here to their end: gpuGuard refuses another one in this process meanwhile.
@@ -2235,6 +2416,12 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
   if (onGpus) gpuSteps++;
   const ended = () => {
     if (onGpus) gpuSteps--;
+    // Only the empty folder this start was given in place of the user's own cache. A server in a restart loop leaves none.
+    try {
+      if (cache !== undefined) rmSync(cache, { recursive: true, force: true });
+    } catch {
+      // The engine may still write there. Its folder stays, and the run's own answer is what the person reads.
+    }
   };
   return locked(() => new Promise<StepRun>((done, fail) => {
     // Waiting for another process to release either lock can outlast the request.
@@ -2270,6 +2457,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       // This run has not finished: until it does, no result kept here counts (VERIFY_ATTEMPT).
       writeFileSync(join(work, VERIFY_ATTEMPT), String(Date.now()), { mode: 0o600 });
     });
+    dropBytecode(kit);
     const fd = openSync(log, "w", 0o600);
     const started = Date.now();
     const limitMs = o.timeoutMs ?? (limitS === null ? null : limitS * 1000);
@@ -2284,10 +2472,11 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     // and SIGTERM still stop it.
     const SIGNALS: readonly NodeJS.Signals[] = o.hangup === "ignore" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
     const pressed = () => onSignal();
+    const mark = stepMark();
     for (const s of SIGNALS) process.on(s, pressed);
     const program = () => spawn(cmd!, args, {
       cwd: kit.dir,
-      env: stepEnv(o.env ?? process.env, kit, name, o.model, work),
+      env: { ...stepEnv(o.env ?? process.env, kit, name, o.model, work, cache), [STEP_MARK]: mark },
       stdio: ["ignore", "pipe", "pipe"],
       detached: true, // its own process group, so a limit or a stop reaches everything it started
     });
@@ -2301,6 +2490,11 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       throw e;
     }
     if (child.pid) lockGroup([join(kit.dir, LOCK), ...(root === null ? [] : [join(root, LOCK)])], child.pid);
+    // What the program starts can leave its group: a check and a warm-up run their engine in a session of its own.
+    const processes = process.platform === "linux" && child.pid ? StepProcesses.of(child.pid, mark) : null;
+    const watching = processes === null ? undefined : setInterval(() => processes.look(), 2_000);
+    let ending = false;
+    let still: number[] = [];
     let finished = false;
     // Both output pipes share the same allowance. One byte beyond the reader's limit marks a cut
     // prefix even on a later read. Losing a serving log must never stop the engine or its pipes.
@@ -2365,10 +2559,19 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     let exitSignal: NodeJS.Signals | undefined;
     let failedExit: number | null | undefined;
     let hard: ReturnType<typeof setTimeout> | undefined;
+    let last: ReturnType<typeof setTimeout> | undefined;
     const stop = (graceMs: number) => {
       privateWatch?.stop();
-      group("SIGTERM");
-      hard ??= setTimeout(() => group("SIGKILL"), graceMs);
+      // The last look while the program lives: once it is gone, nothing says whose child its engine was.
+      processes?.look(true);
+      // An interrupt lets a check or a warm-up stop its own engine and clean up. A termination ends them at once, and the
+      // engine stays. Off Linux nothing else would end them, so there they are terminated as before.
+      const asked = processes !== null && !server;
+      group(asked ? "SIGINT" : "SIGTERM");
+      const gentle = o.engineStopMs ?? ENGINE_STOP_MS;
+      hard ??= setTimeout(() => group(asked ? "SIGTERM" : "SIGKILL"), asked ? gentle : graceMs);
+      // One that ignores both would hold this command and the GPU for good.
+      if (asked) last ??= setTimeout(() => group("SIGKILL"), gentle + 10_000);
     };
     const limit = limitMs === null ? undefined : setTimeout(() => {
       timedOut = true;
@@ -2381,6 +2584,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       if (stopped || timedOut || failedExit !== undefined) return;
       stopped = true;
       clearTimeout(limit);
+      if (processes !== null && !server && !o.io.json) o.io.err("Stopping. The engine that this step started has to free the GPU first. That can take a minute.");
       stop(server ? 30_000 : 10_000); // an engine may take a while to free the GPU
     };
     // A stop from outside (the MCP client cancelling the call) is passed on the same way.
@@ -2388,13 +2592,28 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     if (o.io.signal?.aborted) onSignal();
     const testStop = o.stopAfterMs === undefined ? undefined : setTimeout(onSignal, o.stopAfterMs);
     const finish = (code: number | null, error?: CliError) => {
+      if (finished || ending) return;
+      // Nothing that a stopped or failed step started may keep the GPU after this command returns.
+      if (processes !== null && (timedOut || stopped || unlogged !== null || (!server && failedExit !== undefined))) {
+        ending = true;
+        clearInterval(watching);
+        clearTimeout(hard);
+        clearTimeout(last);
+        void processes.end(2_000, 30_000).catch(() => []).then((left) => { still = left; ending = false; conclude(code, error); });
+        return;
+      }
+      conclude(code, error);
+    };
+    const conclude = (code: number | null, error?: CliError) => {
       if (finished) return;
       finished = true;
+      clearInterval(watching);
       privateWatch?.stop();
       clearTimeout(limit);
       clearTimeout(testStop);
       clearInterval(beat);
-      if (hard) clearTimeout(hard);
+      clearTimeout(hard);
+      clearTimeout(last);
       for (const s of SIGNALS) process.off(s, pressed);
       o.io.signal?.removeEventListener("abort", onSignal);
       // A last line with no newline is shown too.
@@ -2408,8 +2627,9 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
         else unlogged ??= new CliError("local_write", "This machine could not finish writing the kit log.", "machine",
           "Check the kit folder and free disk space, then run this again.", { data: { reason } });
       }
-      // A failed warm or verify can leave helpers holding devices or output pipes.
-      if (timedOut || stopped || unlogged !== null || (!server && failedExit !== undefined)) group("SIGKILL");
+      // A failed warm or verify can leave helpers holding devices or output pipes. On Linux they were ended one by one
+      // above; by now the number of the group can be another program's.
+      if (processes === null && (timedOut || stopped || unlogged !== null || (!server && failedExit !== undefined))) group("SIGKILL");
       const finishedClean = error === undefined && unlogged === null && !timedOut && !stopped && failedExit === undefined && code === 0;
       if (work !== null) {
         // A verify that did not finish cleanly counts for nothing, also when its program wrote a result before it ended:
@@ -2427,12 +2647,14 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       // the buyer's own files and folders: its output stays in the log (the path goes with it) and on the person's
       // terminal, and never in a result or an error's data.
       const shown = kit.uk.private_model ? {} : { log_tail: tail.lines() };
-      const data = { data: { log, ...shown } };
+      const data = { data: { log, ...shown, ...(still.length > 0 && { still_running: still }) } };
+      const one = still.length === 1;
+      const held = still.length === 0 ? "" : ` ${one ? "Process" : "Processes"} ${still.join(", ")}, started by this step, ${one ? "is" : "are"} still running and may hold the GPU. To end ${one ? "it" : "them"}, run: kill -9 ${still.join(" ")}`;
       if (timedOut) {
-        return fail(new CliError("kit_step_timeout", `The kit's ${name} program ran past its limit of ${Math.round((limitMs ?? 0) / 1000)} s and was stopped.`, "machine", `Its log: ${log}`, data));
+        return fail(new CliError("kit_step_timeout", `The kit's ${name} program ran past its limit of ${Math.round((limitMs ?? 0) / 1000)} s and was stopped.`, "machine", `Its log: ${log}${held}`, data));
       }
       // A stopped verify or warm never counts: its results are not read, so nothing half-measured is shown or posted.
-      if (stopped && !server) return fail(new CliError("kit_step_stopped", `The kit's ${name} program was stopped before it finished.`, "machine", `Its log: ${log}`, data));
+      if (stopped && !server) return fail(new CliError("kit_step_stopped", `The kit's ${name} program was stopped before it finished.`, "machine", `Its log: ${log}${held}`, data));
       if (stopped) return done({ step: name, exit_code: 0, seconds, log, stopped: true, ...shown });
       if (failedExit !== undefined) {
         const reason = exitSignal ? `ended on signal ${exitSignal}` : failedExit === null ? "ended without an exit code" : `stopped with code ${failedExit}`;

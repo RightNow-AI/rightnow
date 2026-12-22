@@ -149,6 +149,7 @@ function scopedPullHint(p: Parsed, tool: boolean): string {
   if (p.flags.has("workspace-id")) line.push("--workspace-id WORKSPACE_ID");
   if (p.flags.has("dir")) line.push("--dir KIT_HOME");
   if (p.flags.has("gpu")) line.push("--gpu GPU_KIND");
+  if (p.flags.has("expect-kit")) line.push("--expect-kit KIT_ID");
   if (bool(p, "refresh")) line.push("--refresh");
   line.push("RUN_ID --json");
   const api = p.flags.has("workspace-id") ? " Use the original API workspace ID for WORKSPACE_ID." : "";

@@ -77,7 +77,7 @@ describe("readRunLive", () => {
       updated_at: "2026-12-15T12:30:00.000Z",
       target: { metric: "ms_per_token", value_tenths_ms: 100, at_load: 8 },
       target_verdict: "met",
-      // A reason outside the two a buyer reads is no reason: the try reads dropped.
+      // An unfamiliar reason is omitted. The try still reads dropped.
       tries: [{ n: 1, kept: true, why: null, gain_pct: 20 }, { n: 2, kept: false, why: null, gain_pct: null }],
       best: { stock_ms_per_token: 12.5, best_ms_per_token: 10, gain_pct: 20, at_load: 8, outputs: "identical", confirmed: false },
       money: { at_most_cents: 17550, held_cents: 17550, charged_cents: null, returned_cents: null, return_reason: null },
@@ -141,6 +141,22 @@ describe("runLiveLines", () => {
       "    try 1   kept, 20.00% faster than stock",
       "    try 2   not faster",
       "    try 3   answers changed",
+    ]);
+  });
+
+  test("a refused try reads not proven without exposing unknown reasons or a dropped gain", () => {
+    const run = live({ tries: [
+      { n: 1, kept: false, why: "refused", gain_pct: 97 },
+      { n: 2, kept: false, why: "unknown_reason", gain_pct: 98 },
+      { n: 3, kept: true, why: "refused", gain_pct: 20 },
+    ] });
+    expect(run.tries).toEqual([
+      { n: 1, kept: false, why: "refused", gain_pct: null },
+      { n: 2, kept: false, why: null, gain_pct: null },
+      { n: 3, kept: true, why: null, gain_pct: 20 },
+    ]);
+    expect(flat(runLiveLines(run)).slice(-3)).toEqual([
+      "try 1 | not proven", "try 2 | dropped", "try 3 | kept, 20.00% faster than stock",
     ]);
   });
 
@@ -242,6 +258,24 @@ describe("runLiveLines", () => {
     expect(runLiveLines(live({ money: null })).join("\n")).not.toMatch(/\$|at most|charged|returned/);
   });
 
+  test("an unconfirmed result has a neutral explanation and only a matching full return has its label", () => {
+    const end = { phase: "ended", stage: "done", now: null, result: "no_gain", no_gain_why: "kernel_work_cut" };
+    const money = { ...SETTLED, charged_cents: 0, returned_cents: SETTLED.held_cents, return_reason: "not_confirmed" } satisfies RunLive["money"];
+    const view = live({ ...end, money });
+    expect(view.money).toEqual(money);
+    const text = flat(runLiveLines(view));
+    expect(text).toContain("This run ended without a confirmed gain.");
+    expect(text).toContain("returned | $175.50 (gain not confirmed)");
+    for (const more of [{ no_gain_why: "answers_changed" }, { result: "stopped" }, { phase: "running" },
+      { money: { ...money, charged_cents: 10, returned_cents: money.returned_cents - 10 } },
+      { money: { ...money, return_reason: "our_fault" } }]) {
+      const read = live({ ...end, money, ...more });
+      expect(read.money?.return_reason).toBeNull();
+      expect(read.money?.held_cents).toBe(SETTLED.held_cents);
+      expect(flat(runLiveLines(read)).join(" ")).not.toMatch(/our fault|our side cut|\((?:gain )?not confirmed\)/i);
+    }
+  });
+
   test("the owner sees the stated return reason independently of why stock could not be compared", () => {
     const end = { phase: "ended", stage: "done", now: null, result: "no_gain", no_gain_why: "identity_unprovable", best: null, tries: [] };
     const money = { ...SETTLED, charged_cents: 0, returned_cents: SETTLED.held_cents, return_reason: "nothing_tested" } satisfies RunLive["money"];
@@ -264,18 +298,31 @@ describe("runLiveLines", () => {
 
   test("a no-gain result reports only the known cause and makes no unsupported claim about repeated tries", () => {
     expect(noGainWords(null)).toBe("The reason was not reported.");
-    expect(noGainWords("kernel_work_cut")).toBe("Our side cut this run short.");
-    expect(noGainWords("nothing_judged")).toBe("No optimization was tested in this run.");
+    expect(noGainWords("kernel_work_cut")).toBe("This run ended without a confirmed gain.");
+    // Only RightNow's own record of a fault of ours says it, and only for this ending.
+    expect(noGainWords("kernel_work_cut", false, true)).toBe("This run stopped on our side before it could confirm a gain.");
+    expect(noGainWords("budget_reached", false, true)).toBe("This run reached your At most before it could confirm a gain.");
+    expect(noGainWords("nothing_judged")).toBe("Our engine could not test any change to your model in this run.");
     expect(noGainWords("answers_changed")).toBe("The optimized version did not keep its outputs identical to stock.");
     expect(noGainWords("identity_unprovable")).toBe("Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.");
     const ended = { phase: "ended", stage: "done", now: null, ends_by: null, result: "no_gain", money: SETTLED, best: { stock_ms_per_token: 12.5, best_ms_per_token: null, gain_pct: null, at_load: 8, outputs: null, confirmed: false } };
-    for (const [why, sentence, word] of [[null, "The reason was not reported.", "not confirmed"], ["kernel_work_cut", "Our side cut this run short.", "not confirmed"], ["nothing_judged", "No optimization was tested in this run.", "not confirmed"], ["answers_changed", "The optimized version did not keep its outputs identical to stock.", "not kept"], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.", "not kept"]] as const) {
+    for (const [why, sentence, word] of [[null, "The reason was not reported.", "not confirmed"], ["a_new_word", "The reason was not reported.", "not confirmed"], [undefined, "The reason was not reported.", "not confirmed"], ["kernel_work_cut", "This run ended without a confirmed gain.", "not confirmed"], ["nothing_judged", "Our engine could not test any change to your model in this run.", "not confirmed"], ["answers_changed", "The optimized version did not keep its outputs identical to stock.", "not kept"], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.", "not kept"]] as const) {
       const lines = flat(runLiveLines(live({ ...ended, no_gain_why: why })));
       expect(lines[0], String(why)).toBe("result | No gain confirmed");
       expect(lines, String(why)).toContain(sentence);
       expect(lines, String(why)).toContain("3 tries, 0 kept");
       expect(lines, String(why)).toContain(`try 1 | ${word}`);
-      expect(lines.join("\n"), String(why)).not.toContain("yours");
+      expect(lines.join("\n"), String(why)).not.toMatch(/yours so far|ms a token.*yours/);
+      // The words of three endings are ruled: what was charged, what is kept, what to do next.
+      expect(lines.includes("The stock measurement is yours to keep."), String(why)).toBe(["nothing_judged", "kernel_work_cut", "budget_reached"].includes(String(why)));
+    }
+    // Every try judged and none kept: RightNow's own null then means tested and not faster. Nothing else may say it.
+    const none = [{ n: 1, kept: false, why: "not_faster", gain_pct: null }, { n: 2, kept: false, why: "answers_changed", gain_pct: null }];
+    for (const [why, tries, tested] of [[null, none, true], [undefined, none, false], ["a_new_word", none, false], ["nothing_judged", none, false],
+      [null, [], false], [null, [{ ...none[0]!, kept: true, why: null }, none[1]!], false]] as const) {
+      const read = live({ ...ended, no_gain_why: why, tries });
+      expect(read.no_faster_version, String(why)).toBe(tested ? true : undefined);
+      expect(flat(runLiveLines(read)).includes("No faster version passed the checks."), String(why)).toBe(tested);
     }
   });
 
@@ -394,4 +441,12 @@ describe("runLiveLines", () => {
       }
     }
   });
+});
+
+test("what a stop would keep is said while a stop is possible, and only when RightNow says it", () => {
+  const sentence = "If you stop after its GPU work starts, most of the amount is charged.";
+  const text = (stop: object, more: object = {}) => runLiveLines(readRunLive({ schema: "optimization-run-live.v1", phase: "running", stage: "kernel_work", started_at: "2026-12-21T10:00:00Z", stop, ...more })!).join("\n");
+  expect(text({ can: true, requested_at: null, keeps_most: true })).toContain(sentence);
+  for (const stop of [{ can: true, requested_at: null }, { can: true, keeps_most: "yes" }, { can: false, keeps_most: true }]) expect(text(stop)).not.toContain(sentence);
+  expect(text({ can: true, keeps_most: true }, { phase: "ended", result: "stopped" })).not.toContain(sentence);
 });

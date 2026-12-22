@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { pathArg, positional } from "../core/files.ts";
 import { requestLoad } from "../core/load.ts";
-import { event, fmt, nextLine, nextStep, selfArgv, selfBin, shellQuote, table, type Io, type Next, type Result } from "../core/output.ts";
+import { event, fmt, nextLine, nextStep, runnable, selfArgv, selfBin, shellQuote, table, type Io, type Next, type Result } from "../core/output.ts";
 import { doctor, type Report } from "../machine/doctor.ts";
 import { colourOn, marks, paintLines, rows as styleRows } from "../core/style.ts";
 import { lostWithKit, REASON_WORD, reasonLine, WORDS } from "../verify/verdict.ts";
@@ -89,6 +89,11 @@ import {
   type ModelFrom,
   type ProgramName,
   type StepRun,
+  ENGINE_KEY,
+  DRIVER_CACHE,
+  maskWords,
+  shellWords,
+  typedKey,
 } from "./local.ts";
 import type { Manifest } from "./manifest.ts";
 import { answers, healthUrl, kitOnText, servePort, readLog, STAYS_OFF, watchKit, type KitOn, type OffWhy } from "./on.ts";
@@ -510,6 +515,8 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
   const told = (line: string) => {
     if (!o.io.json) o.io.err(paintLines(line, colourOn(o.io.tty?.err === true)));
   };
+  const open = server ? openToOthers(o.extra, d.env ?? process.env) : null;
+  if (open) told(`${marks().going} ${open}`);
   if (upgraded) {
     const made = order;
     const here = machine.engine ? `${machine.engine.name} ${machine.engine.version}` : "another build";
@@ -532,6 +539,19 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
     watch = monitor(check);
     return watch;
   } : undefined;
+  // A rollback says when stock answers, as a serve says when the kit is on. An address that answered before is another server's.
+  const stockUrl = name === "rollback" ? healthUrl(kit.uk.serve, o.extra) : null;
+  const stockWatch = new AbortController();
+  if (stockUrl !== null && !(await answers(stockUrl))) void (async () => {
+    const until = performance.now() + kit.uk.serve.ready_s * 1000;
+    while (!stockWatch.signal.aborted && performance.now() < until) {
+      if (await answers(stockUrl, { signal: stockWatch.signal })) {
+        if (!stockWatch.signal.aborted) told(`${marks().done} Stock is on, without the kit.`);
+        return;
+      }
+      await Bun.sleep(d.healthMs ?? 3_000);
+    }
+  })();
   try {
     const run = await runStep(kit, step, { io: o.io, lostLog: () => watch?.lostLog(), model, extra: o.extra, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, beforeUse, watchPrivate,
       ...(beforeWarm && !o.io.sessionWarm && { hangup: "ignore" as const }) });
@@ -546,6 +566,7 @@ async function stepOn(kit: LocalKit, dir: string, name: Exclude<ProgramName, "ve
     return { ...out, kitOn: watch?.read() ?? out.kitOn, run };
   } finally {
     watch?.stop();
+    stockWatch.abort();
   }
 }
 
@@ -1367,6 +1388,8 @@ function listenOnly(kit: LocalKit, folder: string, extra: readonly string[] = []
     if (ok && flag![1] === undefined && i + 1 < extra.length && !extra[i + 1]!.startsWith("-")) i++;
   }
   if (ok) return;
+  if (typedKey(extra)) throw usage("An optimized kit reads its key from the environment, not from a flag.",
+    `Nothing was started. Set ${ENGINE_KEY} where the engine starts and leave --api-key out. The kit hands it to the engine and never prints it.`);
   throw usage("An optimized kit's engine takes only --host and --port after the double dash.",
     `Nothing was started. Its verify measured the kit as it ships, and any other word would change what serves. Give only --host and --port after the double dash. To run stock with these words instead:\n  ${serverLine("rollback", kit.dir, folder, extra)}`);
 }
@@ -1935,7 +1958,8 @@ export const ALLOW_UNREAD_PARAM = {
  */
 function engineLine(r: StepOut): string | null {
   if (r.kit.uk.optimized && r.argv[1] === programArgv(r.kit, "serve")[1]) return null;
-  return `cd ${shellQuote(r.kit.dir)} && MODEL=${shellQuote(r.model)} ${r.argv.map(shellQuote).join(" ")}`;
+  const line = shellWords(r.argv);
+  return `cd ${shellQuote(r.kit.dir)} && ${line.env}MODEL=${shellQuote(r.model)} ${line.words}`;
 }
 
 /** Follow updates only when the caller named the kit home. Keep an explicit child on the kit that was checked. */
@@ -1971,8 +1995,23 @@ function attachedHere(env: Record<string, string | undefined>): boolean {
 const onData = (k: KitOn | null) => ({ kit_on: k?.on ?? null, kit_off_why: k?.why ?? null, kit_part_off: k?.part === true });
 
 function serverLine(name: "serve" | "rollback", dir: string, model: string, extra?: readonly string[]): string {
-  const suffix = extra?.length ? ` -- ${extra.map(shellQuote).join(" ")}` : "";
-  return `${shellQuote(selfBin())} kit ${name} ${shellQuote(dir)} --model ${shellQuote(model)} --run${suffix}`;
+  const line = shellWords(extra);
+  const suffix = line.words ? ` -- ${line.words}` : "";
+  return `${line.env}${shellQuote(selfBin())} kit ${name} ${shellQuote(dir)} --model ${shellQuote(model)} --run${suffix}`;
+}
+
+const KEY_NOT_SHOWN = `The key you typed is not shown. Set ${ENGINE_KEY} where the engine starts.`;
+
+/** One sentence when the engine is about to answer other machines with no key set, and none otherwise. */
+function openToOthers(extra: readonly string[] | undefined, env: Record<string, string | undefined>): string | null {
+  const words = extra ?? [];
+  // The engine takes the last one.
+  const at = words.findLastIndex((w) => w === "--host" || w.startsWith("--host="));
+  if (at < 0) return null;
+  const host = words[at] === "--host" ? words[at + 1] ?? "" : words[at]!.slice("--host=".length);
+  if (host === "localhost" || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host)) return null;
+  const keyed = !!env[ENGINE_KEY] || typedKey(words);
+  return keyed ? null : `Anyone who can reach this machine's port can use this engine. Set ${ENGINE_KEY} where it starts to ask for a key.`;
 }
 
 /**
@@ -1986,6 +2025,7 @@ export async function serverKit(name: "serve" | "rollback", dir: string, o: { mo
   const env = d.env ?? process.env;
   const here = !o.io.json && (o.run === true || (d.attached ?? (() => attachedHere(env)))());
   const r = await stepCommand(dir, name, { model: o.model, extra: o.extra, io: o.io, run: here }, d);
+  const open = openToOthers(o.extra, env);
   if (!r.run) {
     if (o.resumeKit !== undefined && (r.kit.manifest.kit_id !== o.resumeKit || r.kit.dir !== dir || r.model !== o.model)) {
       throw new CliError("verify_not_run", "The checked kit or model changed during this poll.", "not_found");
@@ -2010,7 +2050,7 @@ export async function serverKit(name: "serve" | "rollback", dir: string, o: { mo
         line,
         ...(engine !== null ? { engine_line: engine } : {}),
         cwd: r.kit.dir,
-        argv: r.argv,
+        argv: maskWords(r.argv),
         // A private kit's names too, as its step gets them.
         env: { MODEL: r.model, ...privateStepEnv(r.kit, name) },
         model_from: r.model_from,
@@ -2036,6 +2076,8 @@ export async function serverKit(name: "serve" | "rollback", dir: string, o: { mo
         "Run this where the engine should live (a terminal, or your process manager). It checks the kit again at every start:",
         `  ${line}`,
         ...(engine !== null ? ["Engine command for reference only. It skips the kit checks. Use the RightNow command above for restarts.", `  ${engine}`] : []),
+        ...(typedKey(o.extra) ? [KEY_NOT_SHOWN] : []),
+        ...(open ? [open] : []),
         fitText(r.kit, r.fits, r.machine),
         ...(r.kitOn?.on === false ? [STAYS_OFF] : []),
         ...engineText(r.kit.manifest.order, r.fits.engine, install?.engine_install),
@@ -2321,15 +2363,22 @@ export async function checkKit(dir: string, o: { model?: string; tell?: boolean 
     : u.warm && !u.private_model ? warmNext(kit.dir, usable ?? null) : verifyNext(kit.dir, usable ?? null);
   const steps = engineFirst ? installSteps(install) : [];
   const next = step === null || (engineFirst && steps.length === 0) ? [] : [...steps, step];
+  const unsigned = existsSync(join(kit.dir, DRIVER_CACHE));
+  // A step with a blank to fill in never reaches an agent, so the answer says what is missing.
+  const needsModel = step !== null && !runnable(step) && f.engine !== "false";
   return {
     command: "kit check",
     data: {
+      ...(m.os !== "linux" || f.gpu === "false" ? { next_step: `This machine cannot run the kit. On the Linux machine with the kit's GPUs, install the CLI and run: ${nextLine(nextStep(["deploy"], { name: "id", value: kit.manifest.run_id }, { "expect-kit": kit.manifest.kit_id, "no-send": true }))}` } : {}),
+      ...(needsModel ? { needs: "model", next_step: "Ask the person for the local folder with this model's weights. Then run kit check again with model set to it. Never download weights." } : {}),
       kit_dir: kit.dir,
       bom,
       run_id: kit.manifest.run_id,
       kit_id: kit.manifest.kit_id,
       files: kit.files,
       bytes: kit.bytes,
+      ...(kit.leftovers ? { leftovers: kit.leftovers } : {}),
+      ...(unsigned ? { driver_cache: "not_signed" } : {}),
       order: kit.manifest.order,
       optimized: u.optimized,
       grade: u.grade,
@@ -2375,7 +2424,10 @@ export async function checkKit(dir: string, o: { model?: string; tell?: boolean 
       ...(selection ? { model_selection: selection.reason, model_selection_at: selectionAt(selection) } : {}),
       ...(downloadLine(u.model) !== null && (found === null || matches === "false") ? { download_line: downloadLine(u.model) } : {}),
     },
-    text: checkLines(kit, bom, f, m, u.private_model ? privateModelText(u.private_model, found, selection) : modelText(u.model, found, matches, short), source, step, install?.engine_install),
+    text: [checkLines(kit, bom, f, m, u.private_model ? privateModelText(u.private_model, found, selection) : modelText(u.model, found, matches, short), source, step, install?.engine_install),
+      ...(kit.leftovers ? ["Compiled Python files were left in the kit folder. Nothing reads them. The next start removes them."] : []),
+      ...(unsigned ? [`The GPU driver's cache in ${DRIVER_CACHE}/ was made on a machine, so our signature does not cover it.`] : []),
+    ].join("\n"),
     ...(next.length ? { next } : {}),
   };
 }

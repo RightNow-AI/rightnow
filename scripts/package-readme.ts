@@ -31,8 +31,8 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
   const lines = [
     "# rightnow",
     "",
-    "The RightNow CLI. Optimization as a service for any Hugging Face model, with kernels custom-tuned for your GPUs.",
-    "Every speed-up is measured beside the stock engine. You buy the kit after the result, and it runs on your own GPUs.",
+    "The RightNow CLI. Optimization as a service for any AI model on any chip, with kernels optimized for your hardware.",
+    "Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs. The check says the most a run can cost and how its kit is paid for.",
     "",
     "From a terminal or a coding agent: check a model, ask for the run, follow it, then pull, verify and serve the kit",
     "on your own GPUs. The command is `rightnow`.",

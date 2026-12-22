@@ -138,7 +138,7 @@ describe("rightnow bench", () => {
     expect(text[12]).toContain("first text received");
     expect(text).toContain("Use the Hugging Face ID for ORG/NAME. The served name can be an alias.");
     expect(text.at(-1)).not.toContain("served/model");
-    expect(text.at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N");
+    expect(text.at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD");
     for (const l of text) expect(l.length).toBeLessThanOrEqual(80);
   }, 40000);
 
@@ -154,7 +154,7 @@ describe("rightnow bench", () => {
       // Up one line and clear it, then the done line, green.
       expect(r.errLines[2]!.startsWith(`\u001b[1A\u001b[2K\u001b[32m${marks().done} load 1  1 request, 0 errors, `)).toBe(true);
       expect(r.errLines).toHaveLength(3);
-      expect(r.text.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N");
+      expect(r.text.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD");
     } finally {
       for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k];
       else process.env[k] = v;
@@ -227,7 +227,7 @@ describe("rightnow bench", () => {
     expect((r.data as { loads: unknown[] }).loads.length).toBe(1);
     // The measured engine and GPUs belong to Yours today, independently of the kit and target GPUs.
     expect(r.text.split("\n").at(-2)).toContain("shares your measurements, GPU and engine details with RightNow");
-    const check = commandLine(["rightnow", "check", "ORG/NAME", "--gpu", "KIND", "--count", "N", "--yours-today", out,
+    const check = commandLine(["rightnow", "check", "ORG/NAME", "--gpu", "KIND", "--count", "N", "--target-ms", "MS", "--at-load", "LOAD", "--yours-today", out,
       "--today-gpu", "MEASURED_KIND:MEASURED_COUNT", "--today-engine", "ENGINE", "--today-engine-version", "VERSION"]);
     expect(r.text.split("\n").at(-1)).toBe("Next: " + check);
     writeFileSync(out, "old");

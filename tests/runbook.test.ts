@@ -104,8 +104,10 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(ck.doc.ok).toBe(true);
       expect(ck.doc.command).toBe("check");
       expect(ck.doc.data).toEqual({ model: "Qwen/Qwen3-4B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null,
+        before_start: expect.stringMatching(/after Start.*hold.*balance.*card/i),
+        about_run: ["A kit from this run works only on B200.", expect.stringMatching(/one request at a time/), expect.stringMatching(/nothing more to try.*At most/)],
         unconfirmed_fits: [{ gpu_kind: "b200", gpu_count: 1 }],
-        unquoted: null, gain_state: "measured", step: { code: "pay_run", who: "owner", until_utc: null }, at_most_cents: 100000 });
+        unquoted: null, gain_state: "measured", step: { code: "pay_run", who: "owner", until_utc: null }, at_most_cents: 100000, kit_payment: "second_payment" });
       expect(api.checks.at(-1)).toEqual(offline.doc.data?.body);
       expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", ...check.slice(1), "--workspace", workspace.slug,
         "--workspace-id", workspace.id, "--check-sha256", expect.stringMatching(/^[a-f0-9]{64}$/), "--json"]);
@@ -177,7 +179,7 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(rdy.code).toBe(0);
       expect(rdy.doc.ok).toBe(true);
       expect(rdy.doc.human).toBeUndefined();
-      const download = ["--no-send", "--workspace", workspace.slug, "--workspace-id", workspace.id, "--json"];
+      const download = ["--expect-kit", ready.kit.kit_id, "--no-send", "--workspace", workspace.slug, "--workspace-id", workspace.id, "--json"];
       expect(rdy.doc.next?.[0]?.argv).toEqual(servesKits()
         ? ["rightnow", "kit", "pull", RUN_ID, "--dir", "~/rightnow/" + RUN_ID, ...download]
         : ["rightnow", "deploy", RUN_ID, ...download]);

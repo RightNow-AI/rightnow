@@ -32,9 +32,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.22 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.25 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.22" or "v2.6.22".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.25" or "v2.6.25".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -64,12 +64,17 @@
 #   rightnow-linux-arm64         rightnow-windows-x64.exe
 #   rightnow-linux-arm64-musl    SHA256SUMS
 #                                SHA256SUMS.sig
+#                                SHA256SUMS.sshsig
 #                                THIRD-PARTY-NOTICES.txt
 #
 # SHA256SUMS is coreutils format: one "<64 lowercase hex>  <artifact>" line per
 # artifact. If a build is missing from a release, the machine that needs it
 # gets a refusal naming the exact file, which is the correct outcome. Installing
 # a glibc build on a musl host would produce a loader error nobody can read.
+#
+# SHA256SUMS.sshsig is the same key's signature over the same file in ssh's own
+# form. It is read only where no openssl can do the check, by the ssh-keygen a
+# stock Mac has. A release without either check that works here is not installed.
 #
 # WHAT THE SIGNATURE PROVES, stated plainly, because a security claim that
 # oversells itself is worse than none at all.
@@ -100,7 +105,7 @@ if (set -o pipefail 2>/dev/null); then set -o pipefail; fi
 DOWNLOAD_BASE_DEFAULT="https://releases.rightnowai.co/rightnow-cli"
 # What a person behind a company proxy can do about a download that did not arrive.
 BLOCKED_HINT="Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com."
-OTHER_WAY_HINT="Where npm works, this installs the same signed program: npm i -g rightnow-cli"
+OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/optimizations/cli"
 
 # The minimum version for official releases and mirrors. The `latest` file is not
 # signed, and every older release still verifies, so without this floor
@@ -108,7 +113,7 @@ OTHER_WAY_HINT="Where npm works, this installs the same signed program: npm i -g
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.22"
+MIN_RELEASE="2.6.25"
 BINARY_NAME="rightnow"
 NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 
@@ -117,6 +122,8 @@ NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 SUPPORTED_TARGETS="linux-x64 linux-x64-musl linux-arm64 linux-arm64-musl darwin-x64 darwin-arm64 windows-x64"
 
 tmp_dir=""
+# Empty until the signature check was readied (prepare_signature_check).
+signature_checker=""
 download_headers=""
 staged_path=""
 staged_notices_path=""
@@ -208,7 +215,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.22" or "v2.6.22". Default: newest.
+  --version VALUE       Release to install, "2.6.25" or "v2.6.25". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, such as linux-x64. Default: detected.
@@ -258,7 +265,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.22."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.25."
 		version_req="$2"
 		shift
 		;;
@@ -707,6 +714,11 @@ require_mirror_floor() {
 # --base-url mirror.
 RELEASE_KEY_FINGERPRINT="234718cf3920ba73985a1f747e8929f08e88a95aa0af581843d3ef93009eb41f"
 
+# The same key in ssh's form, for ssh-keygen. The tests, the signing step and the
+# upload each hold it to the key below.
+RELEASE_KEY_SSH="AAAAC3NzaC1lZDI1NTE5AAAAIKHqC8wvH7P22+RI183nuw4HP5wvmIMXNJ52qbHMIH8o"
+SSH_NAMESPACE="rightnow-release"
+
 write_release_key() {
 	cat >"$1" <<'RIGHTNOW_RELEASE_KEY'
 -----BEGIN PUBLIC KEY-----
@@ -789,6 +801,36 @@ resolve_openssl_for_ed25519() {
 	return 1
 }
 
+# $1 the file, $2 its ssh signature, $3 the file that names the one trusted key.
+ssh_signature_holds() {
+	ssh-keygen -Y verify -f "$3" -I release -n "$SSH_NAMESPACE" -s "$2" <"$1" >/dev/null 2>&1
+}
+
+# $1 where to write it, $2 the key's base64. One key, for this one use.
+write_ssh_signers() {
+	printf 'release namespaces="%s" ssh-ed25519 %s\n' "$SSH_NAMESPACE" "$2" >"$1"
+}
+
+# Can the ssh-keygen here check an Ed25519 signature? Every macOS the CLI runs on
+# has one that can (OpenSSH 8.2 or newer). Judged like openssl above: a throwaway
+# key signs a few bytes, the check must hold for them and must fail for others.
+ssh_keygen_can_verify() {
+	have ssh-keygen || return 1
+	probe_dir="${tmp_dir}/sshprobe"
+	rm -rf "$probe_dir" >/dev/null 2>&1 || true
+	mkdir -p "$probe_dir" || return 1
+	printf 'rightnow' >"${probe_dir}/msg" || return 1
+	printf 'changed' >"${probe_dir}/other" || return 1
+	ssh-keygen -q -t ed25519 -N '' -C probe -f "${probe_dir}/key" </dev/null >/dev/null 2>&1 || return 1
+	ssh-keygen -q -Y sign -f "${probe_dir}/key" -n "$SSH_NAMESPACE" "${probe_dir}/msg" </dev/null >/dev/null 2>&1 || return 1
+	probe_key="$(awk '{print $2; exit}' "${probe_dir}/key.pub" 2>/dev/null)" || return 1
+	[ -n "$probe_key" ] || return 1
+	write_ssh_signers "${probe_dir}/signers" "$probe_key" || return 1
+	ssh_signature_holds "${probe_dir}/msg" "${probe_dir}/msg.sig" "${probe_dir}/signers" || return 1
+	if ssh_signature_holds "${probe_dir}/other" "${probe_dir}/msg.sig" "${probe_dir}/signers"; then return 1; fi
+	return 0
+}
+
 # $1 the signature as downloaded, $2 where to leave exactly 64 raw bytes.
 #
 # An Ed25519 signature is 64 bytes. Releases publish it either as those raw
@@ -847,12 +889,42 @@ say_signature_skipped() {
 	say "Note: $1 and RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked. The sha256 checksum still runs."
 }
 
+# The one line that installs OpenSSL here, from the package manager this machine
+# has. Nothing when none of them is known, and then the message lists them all.
+openssl_install_line() {
+	as_root="sudo "
+	if [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then as_root=""; fi
+	if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+		printf 'brew install openssl@3'
+	elif have dnf; then
+		printf '%sdnf install openssl' "$as_root"
+	elif have microdnf; then
+		printf '%smicrodnf install openssl' "$as_root"
+	elif have yum; then
+		printf '%syum install openssl' "$as_root"
+	elif have apt-get; then
+		printf '%sapt-get install openssl' "$as_root"
+	elif have apk; then
+		printf '%sapk add openssl' "$as_root"
+	elif have zypper; then
+		printf '%szypper install openssl' "$as_root"
+	elif have pacman; then
+		printf '%spacman -S openssl' "$as_root"
+	fi
+}
+
 # Readies the signature check BEFORE anything is downloaded: the pinned key in a
 # temporary file and an openssl that can verify Ed25519 with it. Where that is
 # not possible the install stops here, so a stock Mac does not pull a hundred
 # megabytes to be refused afterwards. Sets signature_checker to yes, or to no
-# with signature_skip_note, only where signature_skip_allowed says so.
+# with signature_skip_note, only where signature_skip_allowed says so. ssh means
+# that no openssl here can do it and ssh-keygen can.
 prepare_signature_check() {
+	if [ -n "$signature_checker" ]; then return 0; fi
+	if [ -z "$tmp_dir" ]; then
+		tmp_dir="$(mktemp -d 2>/dev/null || mktemp -d -t rightnow)" ||
+			die "could not create a temporary directory."
+	fi
 	signature_checker=no
 	signature_skip_note=""
 	# No pinned key, no install: not skippable by RIGHTNOW_ALLOW_UNSIGNED and not
@@ -876,6 +948,11 @@ prepare_signature_check() {
 	fi
 
 	if ! resolve_openssl_for_ed25519; then
+		release_signers_path="${tmp_dir}/rightnow-release-signers"
+		if ssh_keygen_can_verify && write_ssh_signers "$release_signers_path" "$RELEASE_KEY_SSH"; then
+			signature_checker=ssh
+			return 0
+		fi
 		refuse_unverified_download
 		if [ -z "$openssl_seen" ]; then
 			openssl_state="openssl is not installed"
@@ -886,6 +963,16 @@ prepare_signature_check() {
 		# slim images with no openssl. Going on would leave only a checksum
 		# from the same host as the binary.
 		if ! signature_skip_allowed; then
+			openssl_line="$(openssl_install_line)"
+			if [ -n "$openssl_line" ]; then
+				die "The release signature cannot be checked here: ${openssl_state}. Nothing has been installed." \
+					"Install OpenSSL 1.1.1 or newer, then run this again:" \
+					"" \
+					"  ${openssl_line}" \
+					"" \
+					"Every download is checked against the RightNow release key first." \
+					"$OTHER_WAY_HINT"
+			fi
 			die "The release signature cannot be checked here: ${openssl_state}. Nothing has been installed." \
 				"Every download is checked against the RightNow release key before anything" \
 				"is installed, and that check needs OpenSSL 1.1.1 or newer. Install it, then" \
@@ -902,11 +989,27 @@ prepare_signature_check() {
 	signature_checker=yes
 }
 
+die_bad_signature() {
+	refuse_unverified_download
+	die "SIGNATURE VERIFICATION FAILED on SHA256SUMS. Nothing has been installed." \
+		"SHA256SUMS was not signed by the RightNow release key" \
+		"${RELEASE_KEY_FINGERPRINT}" \
+		"which is pinned inside this installer." \
+		"" \
+		"This is not a damaged download. A damaged file fails the checksum," \
+		"it does not carry a signature that verifies against the wrong key." \
+		"Someone has changed what ${source_label} is serving, or something" \
+		"between you and it is rewriting the response." \
+		"Do not run these bytes. Report it to security@rightnowai.co."
+}
+
 verify_release_signature() {
 	sums_file="$1"
-	sig_file="${tmp_dir}/SHA256SUMS.sig"
+	signature_name=SHA256SUMS.sig
+	if [ "$signature_checker" = ssh ]; then signature_name=SHA256SUMS.sshsig; fi
+	sig_file="${tmp_dir}/${signature_name}"
 
-	if download "${source_base}/SHA256SUMS.sig" "$sig_file" quiet; then
+	if download "${source_base}/${signature_name}" "$sig_file" quiet; then
 		:
 	else
 		signature_download_status=$?
@@ -924,7 +1027,7 @@ verify_release_signature() {
 		#
 		# A mirror must supply the signature even when it is a local folder.
 		if ! signature_skip_allowed; then
-			die "SHA256SUMS.sig could not be downloaded from ${source_label}. Nothing has been installed." \
+			die "${signature_name} could not be downloaded from ${source_label}. Nothing has been installed." \
 				"Every RightNow release publishes an Ed25519 signature over SHA256SUMS," \
 				"so a release without one is a refusal here, not a note." \
 				"" \
@@ -936,18 +1039,25 @@ verify_release_signature() {
 				"" \
 				"Do not run these bytes. Report it to security@rightnowai.co."
 		fi
-		say_signature_skipped "SHA256SUMS.sig could not be downloaded"
+		say_signature_skipped "${signature_name} could not be downloaded"
 		return 0
 	fi
 
 	# prepare_signature_check ran before the download and either readied the
-	# key and an openssl, or found that this source may go unchecked.
-	if [ "$signature_checker" != yes ]; then
+	# key and an openssl or ssh-keygen, or found that this source may go unchecked.
+	if [ "$signature_checker" = no ]; then
 		say_signature_skipped "$signature_skip_note"
 		return 0
 	fi
 
 	say "Verifying signature"
+
+	# ssh-keygen fails here only after its own round trip held, like openssl below.
+	if [ "$signature_checker" = ssh ]; then
+		ssh_signature_holds "$sums_file" "$sig_file" "$release_signers_path" || die_bad_signature
+		say "Signature verified. SHA256SUMS was signed by release key ${RELEASE_KEY_FINGERPRINT}"
+		return 0
+	fi
 
 	sig_raw="${tmp_dir}/SHA256SUMS.sig.raw"
 	if ! normalize_signature "$sig_file" "$sig_raw"; then
@@ -963,17 +1073,7 @@ verify_release_signature() {
 	# left: these bytes were not signed by the pinned key.
 	if ! "$openssl_bin" pkeyutl -verify -pubin -inkey "$release_key_path" \
 		-rawin -in "$sums_file" -sigfile "$sig_raw" >/dev/null 2>&1; then
-		refuse_unverified_download
-		die "SIGNATURE VERIFICATION FAILED on SHA256SUMS. Nothing has been installed." \
-			"SHA256SUMS was not signed by the RightNow release key" \
-			"${RELEASE_KEY_FINGERPRINT}" \
-			"which is pinned inside this installer." \
-			"" \
-			"This is not a damaged download. A damaged file fails the checksum," \
-			"it does not carry a signature that verifies against the wrong key." \
-			"Someone has changed what ${source_label} is serving, or something" \
-			"between you and it is rewriting the response." \
-			"Do not run these bytes. Report it to security@rightnowai.co."
+		die_bad_signature
 	fi
 
 	say "Signature verified. SHA256SUMS was signed by release key ${RELEASE_KEY_FINGERPRINT}"
@@ -984,7 +1084,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.22"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.25"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1008,7 +1108,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.22" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.25" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -1018,6 +1118,10 @@ else
 		fi
 		release_tag="$release_version"
 	else
+		# A missing package is said first: before a lookup, a plan or a folder.
+		source_base="$DOWNLOAD_BASE_DEFAULT"
+		source_is_release=yes
+		prepare_signature_check
 		say "Looking up the newest release."
 		release_tag="$(resolve_latest_tag || true)"
 		if [ -z "$release_tag" ]; then
@@ -1087,10 +1191,8 @@ if [ -d "$destination" ]; then
 		"Nothing has been installed. Move it aside or pick another --install-dir."
 fi
 
-tmp_dir="$(mktemp -d 2>/dev/null || mktemp -d -t rightnow)" ||
-	die "could not create a temporary directory."
-
-# Can this host check the release signature? Answered before any download.
+# Can this host check the release signature? Answered before any download, and
+# before the lookup where the newest release was asked for. Makes tmp_dir.
 prepare_signature_check
 
 # The binary is staged inside the install directory, not in the temp

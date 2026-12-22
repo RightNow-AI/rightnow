@@ -14,10 +14,11 @@ import { pathWord } from "./path-word.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { HOME_FILE, writeHome } from "../src/kit/home.ts";
-import { DETACH_CLAIM, DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, detachedPhase, kitHashing, kitOpensOnce, LOCK, lockHeld, logTail, maskSecrets, modelPrint, openKit, processStart, programLimitS, readDetached, readVerifyModel, readVerifyPosted, resolveModel, runStep, servesElsewhere, shownOutput, snapshotRevision, stepEnv, VERIFY_ATTEMPT, VERIFY_MODEL, VERIFY_POSTED, verifyOutSha, withLock, withPullLock, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
+import { DETACH_CLAIM, DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, detachedPhase, dropBytecode, kitHashing, kitOpensOnce, LOCK, lockHeld, logTail, maskSecrets, maskWords, modelPrint, openKit, processStart, programLimitS, readDetached, readVerifyModel, readVerifyPosted, resolveModel, runStep, servesElsewhere, shellWords, shownOutput, snapshotRevision, stepEnv, VERIFY_ATTEMPT, VERIFY_MODEL, VERIFY_POSTED, verifyOutSha, withLock, withPullLock, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
 import type { Entry, Owner } from "../src/kit/owner.ts";
 import { LOG_MAX, readLog } from "../src/kit/on.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "../src/kit/pull.ts";
+import { STEP_MARK, StepProcesses, stepMark } from "../src/kit/started.ts";
 import { ensureVerifyWork, verifyWork, verifyWorkPrivate, type KitOp } from "../src/kit/uk.ts";
 import { modelListPaths } from "../src/kit/weights.ts";
 /** The test kits name the ids a kit made before 2.0.0 names (tests/fake-api.ts ukManifest). */
@@ -535,6 +536,80 @@ describe("the verify body: checked numbers only", () => {
   });
 });
 
+describe("a file added to a kit folder", () => {
+  const refused = async (dir: string): Promise<CliError | null> => openKit(dir, keys).then(() => null, (e: unknown) => e as CliError);
+
+  test("anything beside the signed files is named and refused, wherever it lies and whatever it is", async () => {
+    const dir = kitDir("run_added01");
+    expect(await refused(dir)).toBeNull();
+    const cases: [string, "file" | "folder" | "link"][] = [["verify/contextvars.py", "file"], ["sitecustomize.py", "file"], ["loader.so", "file"],
+      ["notes.txt", "file"], ["plugins", "folder"], ["verify/extra", "folder"], [".rightnow-hooks", "folder"], ["shortcut", "link"]];
+    for (const [rel, kind] of cases) {
+      const at = join(dir, rel);
+      mkdirSync(dirname(at), { recursive: true });
+      if (kind === "file") writeFileSync(at, "x");
+      else if (kind === "folder") mkdirSync(at);
+      else symlinkSync(root, at, process.platform === "win32" ? "junction" : "dir");
+      const e = await refused(dir);
+      expect(e, rel).toMatchObject({ code: "kit_changed", data: { reason: "entry_added", entry: rel } });
+      expect(e!.message, rel).toContain(rel);
+      expect(e!.hint, rel).toContain("Move that entry out of the kit folder");
+      rmSync(at, { recursive: true, force: true });
+      expect(await refused(dir), rel).toBeNull();
+    }
+    // A name is shown in plain characters only.
+    writeFileSync(join(dir, "a\u202eb.txt"), "x");
+    expect((await refused(dir))!.message).toEndWith("a?b.txt");
+  });
+
+  test("what the CLI, an older start, a file manager or a crash leaves never stops a kit", async () => {
+    const dir = kitDir("run_added02");
+    for (const name of [".rightnow-serve.log", ".rightnow-deploy-run_x.json", ".rightnow-lock", "uk-verify-out.v1", ".DS_Store", "Thumbs.db", "core", "core.4211", ".nfs0000000a"]) writeFileSync(join(dir, name), "x");
+    for (const name of ["cache", "cache-stock"]) {
+      mkdirSync(join(dir, name));
+      writeFileSync(join(dir, name, "compiled.py"), "x");
+    }
+    mkdirSync(join(dir, "nvcache", "ab"), { recursive: true });
+    writeFileSync(join(dir, "nvcache", "ab", "index"), "x");
+    expect(await refused(dir)).toBeNull();
+    // The driver's cache is still read by a start: it may hold nothing a loader takes.
+    writeFileSync(join(dir, "nvcache", "ab", "torch.so.2"), "x");
+    expect(await refused(dir)).toMatchObject({ code: "kit_changed", data: { entry: "nvcache/ab/torch.so.2" } });
+  });
+
+  test("bytecode is named by the check, removed before a start, and never through a link", async () => {
+    const dir = kitDir("run_added03");
+    const outside = mkdtempSync(join(root, "outside-"));
+    mkdirSync(join(outside, "__pycache__"));
+    writeFileSync(join(outside, "__pycache__", "kept.pyc"), "x");
+    mkdirSync(join(dir, "verify", "__pycache__"), { recursive: true });
+    writeFileSync(join(dir, "verify", "__pycache__", "verify.cpython-312.pyc"), "planted");
+    const kit = await openKit(dir, keys);
+    expect(kit.leftovers).toEqual(["verify/__pycache__"]);
+    expect(existsSync(join(dir, "verify", "__pycache__"))).toBe(true);
+    symlinkSync(outside, join(dir, "linked"), process.platform === "win32" ? "junction" : "dir");
+    dropBytecode(kit);
+    expect(existsSync(join(dir, "verify", "__pycache__"))).toBe(false);
+    expect(existsSync(join(outside, "__pycache__", "kept.pyc"))).toBe(true);
+    rmSync(join(dir, "linked"), { recursive: true, force: true });
+    expect((await openKit(dir, keys)).leftovers).toBeUndefined();
+  });
+
+  test("a key typed as a flag is never printed, in either form", () => {
+    const typed = ["sh", "serve-stock.sh", "--api-key", "k 1", "k3", "--port", "8001", "--api-key=k2", "--hf-token", "hf_abc", "--host", "0.0.0.0"];
+    expect(maskWords(typed)).toEqual(["sh", "serve-stock.sh", "--api-key", "***", "***", "--port", "8001", "--api-key=***", "--hf-token", "***", "--host", "0.0.0.0"]);
+    // A line to paste never carries stars: the engine would take them as its key. The shell stops when the key is not set.
+    expect(shellWords(typed)).toEqual({ env: 'VLLM_API_KEY="${VLLM_API_KEY:?}" ', words: 'sh serve-stock.sh --port 8001 --hf-token "${HF_TOKEN:?}" --host 0.0.0.0' });
+    expect(shellWords(["--port", "8001"])).toEqual({ env: "", words: "--port 8001" });
+    // A key can start with a dash. Two dashes are the next flag.
+    expect(maskWords(["--api-key", "-Zk9", "k4", "--port", "1"])).toEqual(["--api-key", "***", "***", "--port", "1"]);
+    expect(shellWords(["--api-key", "-Zk9", "--port", "1"]).words).toBe("--port 1");
+    expect(shellWords(["--api-key", "--port", "1"]).words).toBe("--port 1");
+    expect(shellWords(["--api-key"])).toEqual({ env: 'VLLM_API_KEY="${VLLM_API_KEY:?}" ', words: "" });
+    for (const value of ["k 1", "k3", "k2", "hf_abc", "***"]) expect(JSON.stringify(shellWords(typed))).not.toContain(value);
+  });
+});
+
 describe("the programs' environment", () => {
   test("model directory precedence is explicit, namespaced, then legacy, with no fallback for invalid input", () => {
     const preferred = join(root, "preferred"), legacy = join(root, "legacy");
@@ -563,7 +638,16 @@ describe("the programs' environment", () => {
     const env = { PATH: "/bin", OPENAI_API_KEY: "x", HF_TOKEN: "hf_x", VERIFY_SECONDS: "10", VERIFY_READY_S: "60; rm -rf /" };
     const shell = { ...env, RIGHTNOW_MODEL_DIR: "ignored", MODEL: "also ignored" };
     expect(stepEnv(shell, k, "serve", "/m")).toEqual(stepEnv(env, k, "serve", "/m"));
-    expect(Object.keys(stepEnv(env, k, "serve", "/m")).sort()).toEqual(["MODEL", "PATH", "RIGHTNOW_KIT_DIR", "RIGHTNOW_KIT_ID", "RIGHTNOW_RUN_ID", "RIGHTNOW_STEP"]);
+    const own = ["MODEL", "PATH", "PYTHONDONTWRITEBYTECODE", "RIGHTNOW_KIT_DIR", "RIGHTNOW_KIT_ID", "RIGHTNOW_RUN_ID", "RIGHTNOW_STEP"];
+    expect(Object.keys(stepEnv(env, k, "serve", "/m")).sort()).toEqual(["KIT_CACHE", ...own]);
+    // The engine's cache is this user's own, never one that came with a kit folder. The two engines never share it.
+    expect(stepEnv({ ...env, KIT_CACHE: "/tmp/theirs" }, k, "serve", "/m").KIT_CACHE).toBe(join(root, "cache", "rightnow", "serve", "kit_run_env01", "serve-cache"));
+    expect(stepEnv(env, k, "rollback", "/m").KIT_CACHE).toBe(join(root, "cache", "rightnow", "serve", "kit_run_env01", "stock-cache"));
+    // A key the person locked their engine with reaches the engine, and nothing else of the kit.
+    const locked = { ...env, VLLM_API_KEY: "their-own-key" };
+    for (const name of ["serve", "rollback"] as const) expect(stepEnv(locked, k, name, "/m").VLLM_API_KEY).toBe("their-own-key");
+    for (const name of ["verify", "warm"] as const) expect(JSON.stringify(stepEnv(locked, k, name, "/m"))).not.toContain("their-own-key");
+    expect("VLLM_API_KEY" in stepEnv({ ...env, VLLM_API_KEY: "" }, k, "serve", "/m")).toBe(false);
     expect(stepEnv(env, k, "verify", "/m")).toMatchObject({ MODEL: "/m", VERIFY_SECONDS: "10" });
     expect(stepEnv(env, k, "verify", "/m").VERIFY_READY_S).toBeUndefined();
     // The verify program works in the CLI's own folder for this kit in this user's cache folder, never in or beside the kit.
@@ -3049,6 +3133,82 @@ describe.skipIf(!linux)("a verify that wrote a passing result and then did not f
         await Bun.sleep(200);
         expect(alive(Number(readFileSync(join(d, "../signal-child.pid"), "utf8")))).toBe(false);
       }
+    }
+  }, 30_000);
+
+  // As a real kit does it: the engine runs in a session of its own, with a worker in a third one, and a helper whose
+  // parent is gone. The person's own server is the same program, started by somebody else.
+  const engine = `import os, signal, subprocess, sys, time
+worker = "import time; time.sleep(600)"
+main = "import subprocess, sys, time; w = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True); open('../worker.pid', 'w').write(str(w.pid)); time.sleep(600)"
+p = subprocess.Popen(["sh", "-c", 'exec "$0" -c "$1"', sys.executable, main], start_new_session=True)
+subprocess.run(["sh", "-c", 'setsid "$0" -c "$1" & echo $! > ../orphan.pid', sys.executable, worker])
+while not (os.path.exists("../worker.pid") and open("../worker.pid").read()): time.sleep(0.05)
+open("../engine.pid", "w").write(str(p.pid))
+`;
+  const own = engine + `try:
+    time.sleep(600)
+finally:
+    os.killpg(p.pid, signal.SIGTERM); p.wait(); open("../stopped-by-itself", "w").write("yes")
+`;
+  const pids = (d: string) => ["engine", "worker", "orphan"].map((n) => Number(readFileSync(join(d, `../${n}.pid`), "utf8")));
+  const theirs = () => Bun.spawn(["python3", "-c", "import time; time.sleep(600)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+
+  test("a stopped, timed-out or crashed step leaves nothing it started, in no session, and touches nobody else's", async () => {
+    const server = theirs();
+    try {
+      const cases: [string, "verify" | "warm", string, { timeoutMs?: number; stopAfterMs?: number }, string, boolean][] = [
+        // The check stops its own engine when it is asked by an interrupt.
+        ["run_eng001", "verify", own, { stopAfterMs: 2500 }, "kit_step_stopped", true],
+        ["run_eng002", "warm", own, { stopAfterMs: 2500 }, "kit_step_stopped", true],
+        ["run_eng003", "verify", own, { timeoutMs: 2500 }, "kit_step_timeout", true],
+        // One that cannot, and one that dies by itself, leave it to us.
+        ["run_eng004", "verify", engine + "time.sleep(600)", { stopAfterMs: 2500 }, "kit_step_stopped", false],
+        ["run_eng005", "verify", engine + "time.sleep(2.5); os.kill(os.getpid(), signal.SIGKILL)", {}, "kit_step_failed", false],
+      ];
+      for (const [run, step, program, over, failed, itself] of cases) {
+        const d = kitDir(run, { [step]: program });
+        const d2 = { ...deps, ...over };
+        const at = performance.now();
+        expect(await code(step === "verify" ? verifyCommand(d, { model, post: false, last: false }, io, d2) : stepCommand(d, "warm", { io, model }, d2)), run).toBe(failed);
+        expect(pids(d).map(alive), `${run} engine, worker, orphan`).toEqual([false, false, false]);
+        expect(existsSync(join(d, "../stopped-by-itself")), run).toBe(itself);
+        expect(performance.now() - at, run).toBeLessThan(20_000);
+        expect([server.exitCode, alive(server.pid)], run).toEqual([null, true]);
+      }
+    } finally {
+      server.kill("SIGKILL");
+    }
+  }, 120_000);
+
+  test("a step that ignores an interrupt and a termination is killed, and this command returns", async () => {
+    const deaf = engine + "signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN)\nwhile True: time.sleep(1)\n";
+    const d = kitDir("run_eng006", { verify: deaf }), kit = await openKit(d, keys), at = performance.now();
+    expect(await code(runStep(kit, "verify", { io, model: realpathSync(model), stopAfterMs: 2000, engineStopMs: 1000 }))).toBe("kit_step_stopped");
+    expect(pids(d).map(alive)).toEqual([false, false, false]);
+    expect(performance.now() - at).toBeLessThan(40_000);
+  }, 90_000);
+
+  test("one that ignores a termination is killed, and a number that is another program's by now is left alone", async () => {
+    const server = theirs(), mark = stepMark();
+    const stubborn = Bun.spawn(["python3", "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('on', flush=True); time.sleep(600)"],
+      { stdin: "ignore", stdout: "pipe", stderr: "ignore", env: { ...process.env, [STEP_MARK]: mark } });
+    try {
+      await stubborn.stdout.getReader().read();
+      const of = StepProcesses.of(stubborn.pid, mark)!;
+      expect(of.look()).toEqual([stubborn.pid]);
+      expect(await of.end(100, 500)).toEqual([]);
+      await stubborn.exited;
+      expect(stubborn.signalCode).toBe("SIGKILL");
+      // The same number with another start is not the program that was noted.
+      const changed = StepProcesses.of(server.pid, mark)!;
+      (changed as unknown as { ours: Map<number, string> }).ours.set(server.pid, "1");
+      expect(changed.look(true)).toEqual([]);
+      expect(await changed.end(0, 100)).toEqual([]);
+      expect(alive(server.pid)).toBe(true);
+    } finally {
+      server.kill("SIGKILL");
+      stubborn.kill("SIGKILL");
     }
   }, 30_000);
 

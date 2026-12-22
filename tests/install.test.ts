@@ -1,11 +1,12 @@
 // Offline installer tests. Only a temporary copy is pinned to the fixture's
 // disposable test key. Test downloads return local data or fail immediately.
 import { spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
+import { sshPublicKey, sshSign } from "../scripts/ssh-signature.ts";
 
 const shell = process.platform === "win32" ? "C:/Program Files/Git/bin/sh.exe" : "sh";
 
@@ -44,6 +45,18 @@ const shellPath = (value: string): string =>
 	value.replaceAll("\\", "/").replace(/^([A-Za-z]):/u, (_, drive: string) => `/${drive.toLowerCase()}`);
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
+// The shell prints the paths it gets from its working directory and PATH.
+// Git Bash can mount the Windows temporary directory as /tmp. Compare the
+// exact path that shell uses, including mounts, instead of guessing /c/...
+const printedPath = (value: string): string => {
+	if (process.platform !== "win32") return value;
+	const p = spawnSync(shell, ["-c", 'cygpath -au "$RN_TEST_PATH"'], {
+		env: { ...process.env, RN_TEST_PATH: value }, encoding: "utf8", windowsHide: true, timeout: 10_000,
+	});
+	expect(p.status, p.stderr).toBe(0);
+	return p.stdout.trimEnd();
+};
+
 interface Fixture {
 	root: string;
 	mirror: string;
@@ -77,6 +90,7 @@ const pinnedScript = (dir: string, pem: string, fingerprint: string): string => 
 	const source = readFileSync(shippedScript, "utf8").replaceAll("\r\n", "\n");
 	const pinned = source
 		.replace(/^RELEASE_KEY_FINGERPRINT="[0-9a-f]*"$/mu, `RELEASE_KEY_FINGERPRINT="${fingerprint}"`)
+		.replace(/^RELEASE_KEY_SSH="[^"]*"$/mu, `RELEASE_KEY_SSH="${sshPublicKey(createPublicKey(pem))}"`)
 		.replace(/write_release_key\(\) \{\n[\s\S]*?\n\}/u, `write_release_key() {\n\tcat >"$1" <<'RIGHTNOW_RELEASE_KEY'\n${pem.trimEnd()}\nRIGHTNOW_RELEASE_KEY\n}`);
 	if (!pinned.includes(fingerprint) || !pinned.includes("BEGIN PUBLIC KEY")) {
 		throw new Error("pinnedScript could not rewrite the release key state");
@@ -99,6 +113,7 @@ const fingerprint = createHash("sha256").update(der.subarray(-32)).digest("hex")
 const signSums = (f: Fixture): string => {
 	const sums = readFileSync(path.join(f.mirror, "SHA256SUMS"));
 	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), cryptoSign(null, sums, testKey.privateKey));
+	writeFileSync(path.join(f.mirror, "SHA256SUMS.sshsig"), sshSign(sums, testKey.privateKey));
 	return pinnedScript(f.root, pem, fingerprint);
 };
 
@@ -193,14 +208,20 @@ const homebrewOpenssl = ["/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/
 const itNoVerifier = it.skipIf(homebrewOpenssl);
 
 const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, options: {
-	official?: boolean; libressl?: boolean; script?: string; args?: string[];
+	official?: boolean; libressl?: boolean; script?: string; args?: string[]; before?: string[]; ssh?: "real" | "agrees";
 } = {}): ReturnType<typeof spawnSync> => {
 	const wrapper = path.join(f.root, "run.sh");
+	// A stand-in program, not a shell function: dash takes no hyphen in a function's name.
+	mkdirSync(path.join(f.root, "stub"), { recursive: true });
+	writeFileSync(path.join(f.root, "stub/ssh-keygen"), options.ssh === "agrees"
+		? '#!/bin/sh\ncase " $* " in *" -Y verify "*) cat >/dev/null; exit 0 ;; esac\nexec "$REAL_SSH_KEYGEN" "$@"\n' : "#!/bin/sh\nexit 1\n", { mode: 0o755 });
 	const source = options.official ? "" : "--base-url https://mirror.example.test/rightnow-cli";
 	// Define the downloader in the shell itself, so no platform's PATH
 	// handling can cause a test to fetch from a real release host.
 	writeFileSync(wrapper, [
 		'curl() { for a; do url="$a"; done; printf "%s\\n" "$url" >>fetched; f="mirror/${url##*/}"; [ -f "$f" ] || return 22; cat "$f"; }',
+		...(options.before ?? []),
+		options.libressl && options.ssh !== "real" ? 'REAL_SSH_KEYGEN="$(command -v ssh-keygen || true)"; export REAL_SSH_KEYGEN; PATH="$PWD/stub:$PATH"' : "",
 		options.libressl ? 'openssl() { case "$1" in version) echo "LibreSSL 3.3.6" ;; *) return 1 ;; esac; }' : "",
 		`set -- --target linux-x64 ${source} --install-dir installed ${(options.args ?? []).map(quote).join(" ")}`,
 		`. ${quote(shellPath(options.script ?? shippedScript))}`,
@@ -213,14 +234,30 @@ itNoVerifier("over HTTPS, an openssl that cannot verify Ed25519 stops the instal
 	const f = fixture();
 	writeMirror(f, "rightnow-linux-x64", f.bytes);
 	writeFileSync(path.join(f.mirror, "SHA256SUMS.sig"), Buffer.alloc(64, 1));
-	const result = runHttpsInstall(f, {}, { libressl: true });
+	const result = runHttpsInstall(f, {}, { libressl: true, before: ["uname() { echo Darwin; }"] });
 	expect(result.status, output(result)).toBe(1);
 	expect(output(result)).toContain("The release signature cannot be checked here: no openssl here can verify Ed25519");
 	expect(output(result)).toContain("LibreSSL 3.3.6");
-	expect(output(result)).toContain("brew install openssl@3");
+	expect(output(result)).toMatch(/^ {4}brew install openssl@3$/mu);
+	expect(output(result)).not.toContain("apt-get");
 	expect(readdirSync(f.install)).toEqual([]);
 	// Refused before any download: a stock Mac does not pull the binary first.
 	expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+});
+
+// 2026-12-22: on a bare Fedora image the installer looked the release up, printed its plan and made ~/.local/bin, and
+// only then named four package managers. The missing package comes first now, with this machine's own line.
+itNoVerifier("a machine that cannot check the signature hears its one line before a lookup, a plan or a folder", () => {
+	const f = fixture();
+	rmSync(f.install, { recursive: true });
+	const result = runHttpsInstall(f, {}, { official: true, libressl: true, before: ["uname() { echo Linux; }", "dnf() { return 1; }"] });
+	expect(result.status, output(result)).toBe(1);
+	expect(output(result)).toMatch(/^ {4}(?:sudo )?dnf install openssl$/mu);
+	for (const other of ["brew install", "apt-get", "apk add", "Looking up", "install to"]) expect(output(result)).not.toContain(other);
+	expect(output(result)).toContain("https://www.rightnowai.co/docs/optimizations/cli");
+	expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+	expect(existsSync(f.install)).toBe(false);
+	expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
 });
 
 itNoVerifier("only the default release source can use the deliberate exception on a machine without a verifier", () => {
@@ -232,6 +269,67 @@ itNoVerifier("only the default release source can use the deliberate exception o
 	expect(result.status, output(result)).toBe(0);
 	expect(output(result)).toContain("RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked");
 	expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+});
+
+// A new Mac: its openssl is LibreSSL and its ssh-keygen can check the same key's signature in ssh's form.
+describe("a machine whose ssh-keygen checks the release", () => {
+	const hasSsh = spawnSync(shell, ["-c", "command -v ssh-keygen"], { encoding: "utf8", windowsHide: true }).status === 0;
+	const itSsh = it.skipIf(homebrewOpenssl || !hasSsh);
+	const signed = (): { f: Fixture; script: string } => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		return { f, script: signSums(f) };
+	};
+	const onMac = (f: Fixture, script: string, extra = {}) => runHttpsInstall(f, {}, { libressl: true, ssh: "real" as const, script, ...extra });
+	const fetched = (f: Fixture): string[] => readFileSync(path.join(f.root, "fetched"), "utf8").trim().split("\n").map((u) => u.split("/").pop()!);
+
+	itSsh("installs, with the signature checked and nothing asked of the person", () => {
+		const { f, script } = signed();
+		const result = onMac(f, script);
+		expect(result.status, output(result)).toBe(0);
+		expect(output(result)).toContain(`Signature verified. SHA256SUMS was signed by release key ${fingerprint}`);
+		expect(output(result)).not.toContain("openssl");
+		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+		expect(fetched(f)).toContain("SHA256SUMS.sshsig");
+		expect(fetched(f)).not.toContain("SHA256SUMS.sig");
+	});
+
+	itSsh("refuses another key, another list, another use of the key and a file that is no signature", () => {
+		const other = generateKeyPairSync("ed25519").privateKey;
+		const cases: ((sums: Buffer, good: string) => string)[] = [
+			(sums) => sshSign(sums, other),
+			(sums) => sshSign(Buffer.concat([sums, Buffer.from("x")]), testKey.privateKey),
+			(_sums, good) => good.replace("AAAA", "AAAB"),
+			() => "not a signature\n",
+			() => "",
+		];
+		for (const make of cases) {
+			const { f, script } = signed();
+			const file = path.join(f.mirror, "SHA256SUMS.sshsig");
+			writeFileSync(file, make(readFileSync(path.join(f.mirror, "SHA256SUMS")), readFileSync(file, "utf8")));
+			const result = onMac(f, script);
+			expect(result.status, output(result)).toBe(1);
+			expect(output(result)).toContain("SIGNATURE VERIFICATION FAILED");
+			expect(readdirSync(f.install)).toEqual([]);
+		}
+	}, 60_000);
+
+	itSsh("a release without that signature is refused, never let through", () => {
+		const { f, script } = signed();
+		rmSync(path.join(f.mirror, "SHA256SUMS.sshsig"));
+		const result = onMac(f, script);
+		expect(result.status, output(result)).toBe(1);
+		expect(output(result)).toContain("SHA256SUMS.sshsig could not be downloaded");
+		expect(readdirSync(f.install)).toEqual([]);
+	});
+
+	itSsh("an ssh-keygen that says yes to everything is not trusted", () => {
+		const { f, script } = signed();
+		const result = onMac(f, script, { ssh: "agrees" as const });
+		expect(result.status, output(result)).toBe(1);
+		expect(output(result)).toContain("The release signature cannot be checked here");
+		expect(existsSync(path.join(f.root, "fetched"))).toBe(false);
+	});
 });
 
 // With an openssl that can verify, an HTTPS mirror is held to the release rule.
@@ -488,7 +586,7 @@ itSigns("the last lines are full-path commands with doctor before login, and onl
 	expect(text).not.toMatch(/' (?:doctor|login) --json$/mu);
 	expect(text.indexOf('{"mcpServers"')).toBeGreaterThan(login.index);
 	const installed = path.join(f.install, "rightnow");
-	expect(doctor.file).toBe(shellPath(installed));
+	expect(doctor.file).toBe(printedPath(installed));
 	expect(readFileSync(installed, "utf8")).toBe(f.bytes);
 	expect(text).not.toContain("cannot run kit steps");
 	expect(text.slice(text.indexOf("Installed "))).not.toMatch(/[;–—]/u);
@@ -613,8 +711,8 @@ describe("another program named rightnow", () => {
 		expect(output(result)).toContain("It is an older, unrelated program (the Python package rightnow-cli 1.x).");
 		expect(output(result)).not.toContain("pip uninstall");
 		expect(output(result)).toContain("Use the full path below to run the new copy.");
-		expect(output(result)).toContain(`Put ${shellPath(f.install)} before ${shellPath(earlier)} on your PATH`);
-		expect(output(result)).toContain(`'${shellPath(path.join(f.install, "rightnow"))}' doctor`);
+		expect(output(result)).toContain(`Put ${printedPath(f.install)} before ${printedPath(earlier)} on your PATH`);
+		expect(output(result)).toContain(`'${printedPath(path.join(f.install, "rightnow"))}' doctor`);
 		expect(readFileSync(path.join(earlier, "rightnow"), "utf8")).toBe(OLDER_PIP);
 	});
 
@@ -742,7 +840,7 @@ describe("the line for Claude Code", () => {
 if (!existsSync(shippedScript)) throw new Error("run bun test from the repository root");
 
 describe("a company network in the way", () => {
-	it("separates installer and kit hosts, names the alternative, and installs nothing", () => {
+	it("separates installer and kit hosts, links current instructions, and installs nothing", () => {
 		const f = fixture();
 		// A missing fake file simulates a blocked download without network access.
 		for (const args of [[], ["--version", "999.0.0"]]) {
@@ -751,7 +849,8 @@ describe("a company network in the way", () => {
 			expect(r.stderr).toContain("Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443.");
 			expect(r.stderr).toContain("Kit downloads use storage.googleapis.com.");
 			expect(r.stderr).not.toMatch(/\*\.|[?&]X-Goog-/i);
-			expect(r.stderr).toContain("npm i -g rightnow-cli");
+			expect(r.stderr).toContain("https://www.rightnowai.co/docs/optimizations/cli");
+			expect(r.stderr).not.toMatch(/\b(?:npm|npx)\b|same signed program/i);
 			expect(readdirSync(f.install)).toEqual([]);
 		}
 	}, 90_000);

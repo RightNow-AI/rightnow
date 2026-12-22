@@ -81,13 +81,14 @@ describe("kit check reads the signed bill of materials", () => {
     expect(r.data).toHaveProperty("bom", { state: "listed", path: join(dir, filename), files: 4, engine_image: image, model });
   });
 
-  test("a kit without a listed bill has no row or data.bom, even with a loose file", async () => {
+  test("a kit without a listed bill has no row or data.bom, and one added by hand is refused", async () => {
     const dir = await pulled(undefined);
     const r = await checkKit(dir, {}, deps);
     expect(r.text).not.toContain("bill of materials");
     expect(r.data).toHaveProperty("bom", { state: "none" });
+    // Nobody signed this one, so it is not part of the kit.
     writeFileSync(join(dir, filename), "ignored");
-    expect(await checkKit(dir, {}, deps)).toEqual(r);
+    await expect(checkKit(dir, {}, deps)).rejects.toMatchObject({ code: "kit_changed", exit: "refused" });
   });
 
   test("reports just the payload count and the signed pins, in any order and with optional licenses", async () => {

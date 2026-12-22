@@ -25,6 +25,10 @@ const LABEL = /^[a-z][a-z0-9_-]{0,31}$/;
 const directoryName = (name: string) => createHash("sha256").update(SCHEMA + "\0" + name).digest("hex");
 const unavailable = () => new CliError("profile_unavailable", "The local profile could not be read safely.", "machine",
   "Check the profile folder and its permissions. Keep the original profile selected.");
+/** Another account or group can write to the folder above, so it could put its own profiles in place of these. No path is printed. */
+const parentShared = () => new CliError("profile_unavailable", "Another account or group on this computer can write to the folder that holds RightNow's settings.", "machine",
+  (process.platform === "win32" ? "That folder is your AppData\\Local. " : "") +
+  "Make a new folder that only you can write to. Set RIGHTNOW_CONFIG_DIR to a folder inside it, then save the profile again. That folder keeps its own sign-in.");
 const missing = () => new CliError("profile_not_found", "No local profile has that name.", "not_found",
   "Check the spelling with rightnow profile list in your terminal.");
 const exists = () => new CliError("profile_exists", "That profile already exists.", "refused",
@@ -58,10 +62,10 @@ function local<T>(work: () => T): T {
 function folder(path: string, kind: "parent" | "root" | "child" = "root"): boolean {
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (!st) return false;
-  if (!st.isDirectory() || st.isSymbolicLink() ||
-    (process.platform === "win32" ? (kind === "parent" ? !safeProfileParent(path) : !ownerOnlyProfilePath(path, true, kind === "root"))
-      : st.uid !== process.getuid!() || (st.mode & (kind === "parent" ? 0o022 : 0o077)) !== 0)) {
-    throw unavailable();
+  if (!st.isDirectory() || st.isSymbolicLink()) throw unavailable();
+  if (process.platform === "win32" ? (kind === "parent" ? !safeProfileParent(path) : !ownerOnlyProfilePath(path, true, kind === "root"))
+    : st.uid !== process.getuid!() || (st.mode & (kind === "parent" ? 0o022 : 0o077)) !== 0) {
+    throw kind === "parent" ? parentShared() : unavailable();
   }
   return true;
 }
@@ -83,7 +87,7 @@ export function privateCollection(env: Env, create: boolean, kind: "profiles" | 
   if (!create && !lstatSync(parent, { throwIfNoEntry: false })) return undefined;
   if (create && !folder(parent, "parent")) {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
-    if (!folder(parent, "parent")) throw unavailable();
+    if (!folder(parent, "parent")) throw parentShared();
   }
   // Expand Windows short names before choosing the collection. Its sign-in
   // folder may not exist yet. Never follow a link at that final component.

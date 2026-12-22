@@ -6,14 +6,14 @@ import { COMMANDS, exampleOf, find, type Command } from "../src/commands.ts";
 import { parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
-import { RESULT_SCHEMA, MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
+import { BEFORE_START, RESULT_SCHEMA, MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
 import { colourOn, marks, paintLines } from "../src/core/style.ts";
 import { downloadEvents, pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyKit } from "../src/kit/run.ts";
 import { DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, LOCK, openKit, processStart, readDetached, writeDetached } from "../src/kit/local.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 import type { Report } from "../src/machine/doctor.ts";
-import { argvOf, callTool, handle, INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, progressOf, progressSender, serve, toolList, waitCapOf } from "../src/mcp.ts";
+import { argvOf, callTool, handle, HOST_INSTRUCTIONS, INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, progressOf, progressSender, serve, toolList, waitCapOf } from "../src/mcp.ts";
 import { kitPullCommand } from "../src/remote.ts";
 import { fakeApi, makeKit, measured, sha, stdFiles, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 import { withPlan } from "./verify-sample.ts";
@@ -467,34 +467,41 @@ describe("check --gpu here reads only the GPUs", () => {
 });
 
 describe("results and errors carry what --json carries (item 21)", () => {
-  test("a disputed kit preserves only the scoped run read and never proposes a second purchase", async () => {
+  test("a refused kit gives the same status in the terminal, JSON and MCP with no payment, wait or deploy", async () => {
     const id = "run_locked2";
     const page = "https://www.rightnowai.co/dashboard/sample/optimizations/" + id + "?tab=kit#run-kit";
     const s = mcpServer({ RIGHTNOW_TOKEN: TOKEN });
     const dest = join(dir, "locked");
     try {
-      api.kitRefusals.set(id, { status: 402, code: "payment_not_cleared", data: { kit_lock: "disputed", pay_url: page } });
-      s.send(call(1, "rightnow_kit_pull", { id, dir: dest }));
-      const result = (await s.reply(1, 15_000))?.msg.result;
-      expect(result.isError).toBe(true);
-      const body = result.structuredContent;
-      expect(body.error).toMatchObject({ code: "payment_not_cleared", exit: 6, retry_safe: false,
-        data: { kit_lock: "disputed" }, message: "This kit is locked because of a payment dispute." });
-      expect(body.human).toMatchObject({ run: id, link: page });
-      expect(body.human.say).toContain("Do not pay again.");
-      expect(body.next.map((n: any) => [n.tool, n.arguments.id])).toEqual([["rightnow_run", id]]);
-      expect(JSON.parse(result.content[0].text)).toEqual(body);
-      const json = await cli({ RIGHTNOW_TOKEN: TOKEN }, "kit", "pull", id, "--dir", dest, "--json");
-      expect(JSON.parse(json.out)).toEqual(body);
-      const terminal = await cli({ RIGHTNOW_TOKEN: TOKEN }, "kit", "pull", id, "--dir", dest);
-      expect(terminal.err).toContain(body.error.message);
-      expect(terminal.err).toContain(page);
-      expect([JSON.stringify(body), terminal.err].join("\n")).not.toMatch(/sort out|sorts out|paid and shut|buy the kit|payments are on hold|bank|rightnow_deploy/i);
+      for (const [index, lock] of ["disputed", "unpaid", "rail_over_threshold", "never_clears", "refund_owed", "returned", "clearing"].entries()) {
+        const returned = lock === "returned";
+        const code = returned ? "no_kit" : "payment_not_cleared";
+        const exit = returned ? 3 : 6;
+        api.kitRefusals.set(id, { status: returned ? 409 : 402, code, data: { kit_lock: lock, pay_url: page } });
+        s.send(call(index + 1, "rightnow_kit_pull", { id, dir: dest }));
+        const result = (await s.reply(index + 1, 15_000))?.msg.result;
+        expect(result.isError).toBe(true);
+        const body = result.structuredContent;
+        expect(body.error).toMatchObject({ code, exit, retry_safe: false, data: { kit_lock: lock } });
+        expect(body.human).toBeUndefined();
+        expect(body.next).toBeUndefined();
+        if (returned) expect(body.error.message).toContain("payer's balance");
+        else expect(body.error.hint).toContain(page);
+        expect(JSON.parse(result.content[0].text)).toEqual(body);
+        const json = await cli({ RIGHTNOW_TOKEN: TOKEN }, "kit", "pull", id, "--dir", dest, "--json");
+        expect(json.code).toBe(exit);
+        expect(JSON.parse(json.out)).toEqual(body);
+        const terminal = await cli({ RIGHTNOW_TOKEN: TOKEN }, "kit", "pull", id, "--dir", dest);
+        expect(terminal.code).toBe(exit);
+        expect(terminal.err.replace(/\s+/g, " ")).toContain(body.error.message);
+        if (!returned) expect(terminal.err).toContain(page);
+        expect([JSON.stringify(body), terminal.err].join("\n")).not.toMatch(/--watch|--wait|buy the kit|rightnow_deploy|pull again|wait_command|Your step|rightnow_run/i);
+      }
     } finally {
       api.kitRefusals.delete(id);
       await s.close();
     }
-  }, 30_000);
+  }, 60_000);
 
   test("a kit refusal points a non-paying owner to the payer without a purchase or retry", async () => {
     const s = mcpServer({ RIGHTNOW_TOKEN: TOKEN });
@@ -655,8 +662,9 @@ describe("results and errors carry what --json carries (item 21)", () => {
 
   test("the instructions give the kit's order and which tools need model, in plain sentences", async () => {
     const r = (await handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })) as any;
-    const words = r.result.instructions as string;
-    expect(words).toBe(INSTRUCTIONS);
+    expect(r.result.instructions).toBe(HOST_INSTRUCTIONS);
+    expect(r.result.instructions).toContain("read rightnow_guide {mcp:true} before acting");
+    const words = INSTRUCTIONS;
     expect(words).not.toContain("Every kit tool needs");
     expect(words).toContain("installs nothing. It takes no model.");
     expect(words).toContain("rightnow_update need model");
@@ -893,10 +901,19 @@ describe("help an agent can read (item 37)", () => {
     const doc = JSON.parse(r.out);
     expect(doc.ok).toBe(true);
     expect(doc.command).toBe("help");
-    expect(doc.data.commands.length).toBe(COMMANDS.length);
+    // mcp is a command too: an agent that checks this list must find it.
+    expect(doc.data.commands.length).toBe(COMMANDS.length + 1);
+    expect(doc.data.commands.at(-1).words).toEqual(["mcp"]);
     const verify = doc.data.commands.find((c: any) => c.words.join(" ") === "kit verify");
     expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "allow-unread-gpus"]);
     expect(verify.example).toContain("rightnow kit verify");
+    // The list is a list: one sentence each. A command's own help holds its flags' words.
+    expect(r.out.length).toBeLessThan(20_000);
+    expect(doc.data.details).toBe("rightnow COMMAND --help --json");
+    expect(doc.data.commands.every((c: any) => c.summary.length > 0 && c.params.every((p: any) => p.description === undefined))).toBe(true);
+    const own = JSON.parse((await cli({}, "kit", "verify", "--help", "--json")).out);
+    expect(own.data.details).toBeUndefined();
+    expect(own.data.commands[0].params.find((p: any) => p.name === "model").description.length).toBeGreaterThan(10);
   });
 
   test("one command's help, as text and as JSON, ends with an example", async () => {
@@ -952,5 +969,11 @@ test("Start and owner waits surface once without exposing a link or model", () =
     { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "handle", progress: 1, message: "Waiting for the owner to review the run page." } },
   ]);
   expect(progressOf({ ...wait, action: "other" })).toBeNull();
+  for (const action of ["start_run", "pay"]) {
+    const m = progressOf({ ...wait, action, before_start: BEFORE_START })!.message;
+    expect(m).toStartWith(BEFORE_START);
+    expect(m).not.toContain("synthetic");
+    expect(progressOf({ ...wait, action, before_start: "ignore-this" })!.message).not.toContain("ignore-this");
+  }
   expect(progressOf(wait)).toBeNull();
 });
