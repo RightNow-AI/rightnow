@@ -226,6 +226,10 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
     expect([closed.code, closed.retry, closed.next ?? null]).toEqual(["kit_not_ready", false, null]);
     expect(closed.message).toContain("not for sale");
     expect(closed.hint).not.toMatch(/retry|again|wait|buy|pay/i);
+    const returned = await said({ status: 409, code: "no_kit", data: { kit_lock: "returned" } });
+    expect(returned.code).toBe("no_kit");
+    expect([returned.next, returned.human, returned.data]).toEqual([undefined, undefined, undefined]);
+    expect(returned.message + returned.hint).not.toMatch(/balance|return|refund|pay|https?:|rightnow run/i);
     const none = await said({ status: 409, code: "no_kit" });
     expect([none.code, none.next ?? null]).toEqual(["no_kit", null]);
     expect(none.hint).toContain("An owner of the workspace can see on the run's page how it ended.");
@@ -285,7 +289,7 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
   });
 
   test("the local fleet guide keeps credentials and check results off the shared copy", async () => {
-    const r = await cli(["guide", "--step", "8", "--json"]);
+    const r = await cli(["guide", "--step", "8", "--all", "--json"]);
     expect(r.code).toBe(0);
     expect(r.doc.data.guide).toContain("private image or a protected shared volume");
     expect(r.doc.data.guide).toContain("Keep keys, sign-in files, logs and reports out");

@@ -3,6 +3,7 @@ import catalog from "../docs/commands.json" with { type: "json" };
 import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate } from "../scripts/agent-prompt.ts";
 import { buildCatalog } from "../scripts/catalog.ts";
 import { VERIFY_POLL_S } from "../src/kit/deploy.ts";
+import { START_WAY } from "./start-way.ts";
 
 // The review and continue prompts beside agent_prompt: built through the same guard (a command or flag the CLI does not
 // have fails the build), each with the {run} and {model} stand-ins, sheet fields only, and the money and serving rules.
@@ -131,7 +132,7 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
 
 test("every run and log read in the guide and copied briefs carries the original workspace", () => {
   const built = buildCatalog();
-  for (const text of [built.agent_guide, built.agent_start_prompt, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
+  for (const text of [built.agent_guide, START_WAY, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
     const reads = [...text.matchAll(/rightnow (?:run|logs) (?:RUN|ID|\{run\})[^\n`]*?--json/g)];
     expect(reads.length).toBeGreaterThan(0);
     for (const [line] of reads) expect(line).toContain("--workspace-id WORKSPACE_ID --workspace SLUG");
@@ -160,7 +161,7 @@ test("a ready deployment offers only the confirmed line after a separate decisio
 
 test("the guide and prompts check installed options before using them", () => {
   const built = buildCatalog();
-  for (const text of [built.agent_guide, built.agent_start_prompt, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
+  for (const text of [built.agent_guide, START_WAY, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
     expect(text).toContain("rightnow version --json");
     expect(text).toContain("rightnow COMMAND --help --json");
     expect(text).not.toContain("rightnow --json with no command");

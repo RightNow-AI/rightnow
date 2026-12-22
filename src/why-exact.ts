@@ -1,0 +1,43 @@
+/**
+ * The exact reason a run cannot start (RightNow's closed `why_exact`), each with one fact and one step: the same words as
+ * the dashboard and the mails (kernel-words.v2, why_exact_1222). The JSON keeps the word. Where it is missing or not known
+ * here, the older word's sentence stands, and nothing is guessed.
+ */
+const WORDS = {
+  gpu_kind_not_offered: { fact: "This run needs another GPU type.", step: "Choose another GPU type." },
+  gpu_count_not_offered: { fact: "This run needs another number of GPUs.", step: "Choose another count." },
+  heads_do_not_split: { fact: "This model does not split across this many GPUs.", step: "Choose another count." },
+  weights_do_not_fit: { fact: "This model's weights do not fit on these GPUs.", step: "Choose more GPU memory or a smaller model." },
+  size_over_limit: { fact: "This model is too large for this setup.", step: "Try a smaller model." },
+  gated_model: { fact: "This model is gated.", step: "Choose an open one." },
+  private_or_missing: { fact: "This model may be missing or restricted.", step: "Check its name and revision." },
+  no_root_config: { fact: "This repository has no config.json file at its top level.", step: "Choose the repository with the model's original files." },
+  kind_not_run: { fact: "A run needs a model that generates its output one token at a time.", step: "Choose another model." },
+  custom_code: { fact: "This model needs its own Python code, and a run loads no code from a repository.", step: "Choose another model." },
+  second_model: { fact: "The configuration refers to another model or folder.", step: "Choose a revision with all the model files in one repository." },
+  config_path: { fact: "The configuration points outside the model repository.", step: "Choose a revision that uses only files in this repository." },
+  listing_paths: { fact: "The file paths did not pass the check.", step: "Choose another revision or model." },
+  weights_pickle_only: { fact: "This model's weights are .bin or .pt files, and a run loads only .safetensors.", step: "Name the repository with the model's .safetensors weights." },
+  weights_gguf_only: { fact: "This model's weights are GGUF files, and a run loads only .safetensors.", step: "Name the repository with the model's original .safetensors weights." },
+  weights_format: { fact: "A run needs .safetensors weights, and we found none here.", step: "Choose a revision or model that has them." },
+  listing_unread: { fact: "We could not verify the file list.", step: "Try again, or check the model and revision on Hugging Face." },
+  configs_not_read_now: { fact: "We could not read this model's config files just now.", step: "Try again." },
+  config_not_parsed: { fact: "A run needs config files that it can read whole.", step: "Choose another revision or model." },
+  quantized: { fact: "A run needs unquantized weights.", step: "Choose a model that has them." },
+  size_unknown: { fact: "We could not read the model size.", step: "Check the files on Hugging Face." },
+  listing_extras: { fact: "This repository includes files the run does not load.", step: "Choose another revision or model." },
+  runs_paused: { fact: "We paused new runs on our side.", step: "Nothing was charged. Try again later." },
+  dated_template: { fact: "This model writes today's date into every prompt, and a run needs prompts that stay the same from day to day.", step: "Choose another model." },
+  no_chat_template: { fact: "Today a run needs a chat template, and we found none here.", step: "Choose a model that has one. Instruct versions usually do." },
+} as const;
+
+export type WhyExact = keyof typeof WORDS;
+export const WHY_EXACT = Object.keys(WORDS) as WhyExact[];
+export const whyExact = (v: unknown): WhyExact | null => (typeof v === "string" && Object.hasOwn(WORDS, v) ? (v as WhyExact) : null);
+export const exactFact = (w: WhyExact): string => WORDS[w].fact;
+export const exactStep = (w: WhyExact): string => WORDS[w].step;
+/** The fact inside another sentence: its own words, with no full stop. */
+export const exactClause = (w: WhyExact): string => {
+  const f = WORDS[w].fact.slice(0, -1);
+  return f[0]!.toLowerCase() + f.slice(1);
+};

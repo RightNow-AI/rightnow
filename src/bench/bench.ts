@@ -371,7 +371,8 @@ function mostCommon(errors: Record<string, number>): string | null {
 }
 
 function parseLoads(v: string): number[] {
-  const parts = v.split(",");
+  // PowerShell hands an unquoted comma list to an npm launcher as one word with spaces.
+  const parts = v.trim().split(/\s*,\s*|\s+/);
   if (parts.length > 6) throw usage("--loads takes at most 6 concurrencies.");
   const out: number[] = [];
   for (const part of parts) {
@@ -531,7 +532,7 @@ export const BENCH_COMMAND: Command = {
     // A served name can look like a repository ID without identifying the model.
     // This is a template for a person, never an instruction for a tool to run.
     const check = nextStep(["check"], { name: "model", value: "ORG/NAME" }, {
-      gpu: "KIND", count: "N", ...(share ? {
+      gpu: "KIND", count: "N", "target-ms": "MS", "at-load": "LOAD", ...(share ? {
         "yours-today": out, "today-gpu": "MEASURED_KIND:MEASURED_COUNT",
         "today-engine": "ENGINE", "today-engine-version": "VERSION",
       } : {}),
@@ -546,7 +547,10 @@ export const BENCH_COMMAND: Command = {
         "Per-user rates need separate text deliveries and a usable token count for every completed reply.",
         "Total throughput uses all reported completion tokens, including any hidden work.",
       ] : []),
+      // An engine on this machine can be a developer's own GPU, which no run takes yet. The docs say it in these words.
+      ...(data.endpoint === "loopback" ? ["This check is for data center GPUs.", "Optimization for personal computers is in development."] : []),
       "Use the Hugging Face ID for ORG/NAME. The served name can be an alias.",
+      "MS is the ms a token you want. LOAD is the requests at once to reach it at.",
       ...(out === undefined ? [] : [share
         ? "This check shares your measurements, GPU and engine details with RightNow."
         : "Saved locally. The next check skips this file because a load was incomplete."]),

@@ -1,5 +1,5 @@
 {
-  "version": "2.6.22",
+  "version": "2.6.25",
   "tools": [
     {
       "name": "rightnow_version",
@@ -272,18 +272,26 @@
         "properties": {
           "check": {
             "type": "boolean",
-            "description": "Read the guide RightNow's site serves at guide_url and compare its sha256 with this release's guide (data.release_sha256, the hash the signed SHA256SUMS lists for agent-guide.md). Ends with error.code guide_differs when they differ. Reads one page, sends nothing about this machine."
+            "description": "Compare the guide on RightNow's site with this release's (data.release_sha256, in the signed SHA256SUMS). Ends with error.code guide_differs when they differ. Reads one page, sends nothing about this machine."
           },
           "step": {
             "type": "integer",
-            "description": "1. Install the CLI\n2. Sign in\n3. Find what serves today\n4. Measure yours today, after one yes\n5. Ask for the run\n6. Wait for the end\n7. On the GPU machine\n8. Pull and check the kit\n9. Find the weights\n10. Warm and verify\n11. The serve line\nModel check in steps 2 and 4. Measuring is optional and needs separate permission.\nRead one step, 1 to 11, with the rules. The last includes the report. data.step is its number. Whole steps return data.guide and a null data.prompt. Parts return data.fragment.",
+            "description": "1. Install the CLI\n2. Sign in\n3. Find what serves today\n4. Measure yours today, after one yes\n5. Ask for the run\n6. Wait for the end\n7. On the GPU machine\n8. Pull and check the kit\n9. Find the weights\n10. Warm and verify\n11. The serve line\nModel check in steps 2 and 4. Measuring is optional and needs separate permission.\nRead one step, 1 to 11: its normal path. The last includes the report. data.step is its number. Whole steps return data.guide and a null data.prompt. Parts return data.fragment.",
             "minimum": 1,
             "maximum": 11
+          },
+          "all": {
+            "type": "boolean",
+            "description": "With step, the whole step with the rules, for anything the short one does not name."
           },
           "part": {
             "type": "integer",
             "description": "With step, read 1 (the rules) through data.parts in order. Match data.step and data.part to each call. Stop on missing or cut-off output, a mismatch, or any change in data.parts or data.guide_sha256. Join data.fragment unchanged. Never act on a partial step.",
             "minimum": 1
+          },
+          "mcp": {
+            "type": "boolean",
+            "description": "How the MCP tools work together, whole. Use alone."
           },
           "plan": {
             "type": "boolean",
@@ -825,7 +833,7 @@
           },
           "target-ms": {
             "type": "number",
-            "description": "With at-load, ms per output token after the first. A stop rule, never a promise.",
+            "description": "With at-load, ms per output token after the first. Optional: leave both out if the person has no figure. A stop rule, never a promise.",
             "minimum": 0.1,
             "maximum": 1000
           },
@@ -893,7 +901,7 @@
           },
           "timeout": {
             "type": "number",
-            "description": "With wait, allow at most 50 s. A shorter timeout limits the wait. Never submit again to recover a run. Ask before listing runs in the same workspace.",
+            "description": "With wait, allow at most 50 s. Leave timeout out of a generated Start wait: with it, that wait returns no further wait and you need the run ID from the person. Never submit again to recover a run. Ask before listing runs in the same workspace.",
             "minimum": 1,
             "maximum": 3600
           }
@@ -1075,7 +1083,7 @@
           },
           "target-ms": {
             "type": "number",
-            "description": "With at-load, ms per output token after the first. A stop rule, never a promise.",
+            "description": "With at-load, ms per output token after the first. Optional: leave both out if the person has no figure. A stop rule, never a promise.",
             "minimum": 0.1,
             "maximum": 1000
           },
@@ -1604,6 +1612,10 @@
           "gpu": {
             "type": "string",
             "description": "The GPU type whose kit to pull, one kit per GPU type (default: the run's best fit)."
+          },
+          "expect-kit": {
+            "type": "string",
+            "description": "Use only the kit ID selected on the run. If it changed, stop and review the same run again."
           },
           "refresh": {
             "type": "boolean",
@@ -2333,6 +2345,10 @@
           "model": {
             "type": "string",
             "description": "The model's local folder (default: the one kit check finds). The CLI never downloads weights."
+          },
+          "expect-kit": {
+            "type": "string",
+            "description": "Use only the kit ID selected on the run. If it changed, stop and review the same run again."
           },
           "resume-kit": {
             "type": "string",

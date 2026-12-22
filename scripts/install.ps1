@@ -32,10 +32,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.22'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.22
+#   $env:RIGHTNOW_VERSION = '2.6.25'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.25
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.22" or "v2.6.22".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.25" or "v2.6.25".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -137,7 +137,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$DOWNLOAD_BASE_DEFAULT = 'https://releases.rightnowai.co/rightnow-cli'
 	# What a person behind a company proxy can do about a download that did not arrive.
 	$BLOCKED_HINT = 'Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com.'
-	$OTHER_WAY_HINT = 'Where npm works, this installs the same signed program: npm i -g rightnow-cli'
+	$OTHER_WAY_HINT = 'For other install options, see https://www.rightnowai.co/docs/optimizations/cli'
 	$ARTIFACT = 'rightnow-windows-x64.exe'
 	$BINARY = 'rightnow.exe'
 	$NOTICES = 'THIRD-PARTY-NOTICES.txt'
@@ -150,7 +150,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.22'
+	$MIN_RELEASE = '2.6.25'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -631,12 +631,12 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.22'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.25'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.22.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.25.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {

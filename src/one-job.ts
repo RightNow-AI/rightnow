@@ -45,7 +45,10 @@ const COUNT_DIGITS = /^[0-9]{1,9}$/;
  * one way: --count, or kind:N, never both, so no count typed is ever dropped.
  */
 export function candidatesOf(gpuArg: string, count: number | undefined): Candidate[] {
-  const parts = gpuArg.split(",").map((x) => x.trim().toLowerCase());
+  // PowerShell hands an unquoted comma list to an npm launcher as one word with spaces. Only pairs with their own
+  // counts are read back: a name with a space in it is a device name, never two GPU types.
+  const spaced = gpuArg.trim().split(/\s+/);
+  const parts = (spaced.length > 1 && spaced.every((x) => /^[^\s,:]+:[0-9]+$/.test(x)) ? spaced : gpuArg.split(",")).map((x) => x.trim().toLowerCase());
   if (parts.includes("")) throw usage("Empty GPU choice.", "Fill in the missing GPU type or remove the extra comma.");
   if (parts.length > MAX_REQUEST_CHOICES) throw usage(`--gpu takes one to ${MAX_REQUEST_CHOICES} GPU types, comma separated, such as b200,h200.`);
   if (count !== undefined && parts.some((x) => x.includes(":"))) {
@@ -56,7 +59,8 @@ export function candidatesOf(gpuArg: string, count: number | undefined): Candida
     const fields = part.split(":");
     if (fields.length > 2) throw usage("--gpu takes each GPU type as kind or kind:N, such as b200 or b200:2.");
     const [kind, c] = fields;
-    if (!kind || !GPU_KIND.test(kind)) throw usage("--gpu takes GPU types as RightNow names them, such as b200, or b200:2 with its count.");
+    if (!kind || !GPU_KIND.test(kind)) throw usage("--gpu takes GPU types as RightNow names them, such as b200, or b200:2 with its count.",
+      "Use a short name without spaces. With a sign-in, rightnow catalog lists each one. In PowerShell, quote a comma list.");
     const n = c === undefined ? count : COUNT_DIGITS.test(c) ? Number(c) : undefined;
     if (c === undefined && count === undefined) throw usage("Each GPU type needs a count: --count N, or kind:N in --gpu.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
     if (n === undefined || !Number.isInteger(n) || n < 1 || n > MAX_GPUS) {
@@ -368,16 +372,17 @@ export function kitFitWords(cands: readonly KitFitCandidate[] | null, platform: 
 }
 
 /**
- * At most as rows: the figure, and that the kit is a second payment, with where it runs (kitFitWords). No line of what
+ * At most as rows: the figure, and how the kit is paid for, with where it runs (kitFitWords). The answer says whether this
+ * run's price includes its kit (compiled_kit_included). Without that word the kit is a second payment. No line of what
  * the figure is made of. With no figure, why none is set, but for a run held back or not taken (engine_cannot_run), whose
  * own reason is said already.
  */
 export function atMostRows(quote: Quote | null, runCents: number | null = null, cands: readonly KitFitCandidate[] | null = null,
-  platform: string = process.platform): [string, string][] {
+  platform: string = process.platform, kitIncluded = false): [string, string][] {
   const most = atMostCents(quote, runCents);
   if (most === null) return quote?.unpriced && quote.unpriced !== "engine_cannot_run" ? [["at most", `not set (${quote.unpriced.replace(/_/g, " ")})`]] : [];
   return [["at most", `${usd(most)}${quote !== null && quote.hold_cents !== null ? " (what the run does not use returns to your balance)" : ""}`],
-    ["kit", `a second payment, after the result; ${kitFitWords(cands, platform)}`]];
+    ["kit", `${kitIncluded ? "included in this run's price if the run produces one" : "a second payment, after the result"}; ${kitFitWords(cands, platform)}`]];
 }
 
 /** A GPU type as a person reads it: its kind in capitals (b200 is B200). The JSON keeps RightNow's own kind. */
@@ -391,7 +396,8 @@ export const usd = (cents: number): string => `$${(cents / 100).toLocaleString("
  */
 export const NOT_YET = ["over_size", "gpus_unproven", "multi_gpu", "compare", "not_text", "speech", "architecture", "quantized", "remote_code", "pickle_weights", "gated",
   "internal", "unreadable", "trillion", "listing_unread", "size_unknown", "high_load", "first_token", "outputs_not_offered", "extras_not_offered", "listing_extras", "quote_unavailable", "weights_gguf_only", "weights_pickle_only",
-  "second_model", "config_path"] as const;
+  "second_model", "config_path", "gpu_count_off_road", "listing_paths", "weights_format",
+  "count_not_offered", "runs_paused", "dated_template"] as const;
 
 /**
  * A not_yet reason as a person reads it: the reason alone, said as what stops this run, with no promise of when that
@@ -405,17 +411,17 @@ export const NOT_YET = ["over_size", "gpus_unproven", "multi_gpu", "compare", "n
  */
 const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   over_size: "the model is too large for this run on these GPUs",
-  gpus_unproven: "this run does not take this GPU type",
+  gpus_unproven: "this run needs another GPU type",
   multi_gpu: "this run does not split the model across these GPUs",
   compare: "this run does not compare GPU types",
   // One fact true of every cause RightNow names not_text or speech for (words, 21 Dec), with no kind named.
   not_text: "its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time",
   speech: "its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time",
   architecture: "this run could not use this model's configuration",
-  quantized: "this run does not take this weight format",
+  quantized: "a run needs unquantized weights",
   // Either category can describe more than one failure in the model files.
-  remote_code: "this run cannot use the model files",
-  pickle_weights: "this run cannot use the model files",
+  remote_code: "these model files did not pass the check",
+  pickle_weights: "these model files did not pass the check",
   gated: "the model is gated on Hugging Face",
   internal: "model not found or private. Check the model ID and revision",
   unreadable: "the model did not read on Hugging Face",
@@ -423,10 +429,10 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   listing_unread: "the Hub's file list could not be read or did not match",
   size_unknown: "the Hub states no parameter count",
   high_load: "too many requests in flight for the requested outputs",
-  first_token: "this run does not take a first-token goal",
+  first_token: "this run measures time per token",
   outputs_not_offered: "this run does not offer those outputs for this model",
   extras_not_offered: "this run does not offer those extras for this model",
-  listing_extras: "this run cannot use some files the model ships",
+  listing_extras: "this repository includes files the run does not load",
   quote_unavailable: "its price could not be set",
   // The engine's two model-door reasons: the fact here, the step on the Next line (NOT_YET_REPOSITORY).
   weights_gguf_only: "the repository's weights are GGUF files",
@@ -434,6 +440,13 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   // Two facts of the model's own configs (words, 21 Dec): the step is the Next line's (NOT_YET_REPOSITORY).
   second_model: "a config of this model names another model or folder, which a run never loads",
   config_path: "a config of this model names a place outside its repository",
+  // Three causes that had a wider word before: each says its own.
+  gpu_count_off_road: "this run needs another number of GPUs",
+  count_not_offered: "this run needs another number of GPUs",
+  runs_paused: "new runs are paused on our side",
+  dated_template: "this model writes today's date into every prompt, and a run needs prompts that stay the same from day to day",
+  listing_paths: "the file paths did not pass the check",
+  weights_format: "a run needs .safetensors weights, and we found none here",
 };
 
 /** A replacement repository for a model, file or access refusal. No choice carries into the next check automatically. */
@@ -444,6 +457,10 @@ export const NOT_YET_REPOSITORY: Readonly<Record<string, string>> = {
   weights_pickle_only: "the repository with the model's .safetensors weights",
   second_model: "a model whose files are all in one repository",
   config_path: "another revision or model",
+  dated_template: "another model",
+  listing_paths: "another revision or model",
+  weights_format: "the repository with the model's .safetensors weights",
+  size_unknown: "a revision or repository of the model that states its size, or another model",
   // An export may lack the original root config. A known kind can share this refusal with an unread one.
   not_text: "the repository with the model's original files, or another model",
   speech: "the repository with the model's original files, or another model",
@@ -467,10 +484,12 @@ export function outputAdvice(word: string | null, agent = false): string | null 
     : "Your settings are unchanged. Run rightnow catalog to see the available output options and load limits.";
 }
 
-const NOT_YET_GPU: readonly string[] = ["gpus_unproven", "multi_gpu", "compare"];
+const NOT_YET_GPU: readonly string[] = ["gpus_unproven", "compare"];
+/** The number of GPUs is what does not work, never their type. */
+const NOT_YET_COUNT: readonly string[] = ["multi_gpu", "gpu_count_off_road", "count_not_offered"];
 const NOT_YET_SIZE: readonly string[] = ["over_size"];
-export function notYetNext(word: string): "gpu" | "size" | "repository" | "page" {
-  return NOT_YET_GPU.includes(word) ? "gpu" : NOT_YET_SIZE.includes(word) ? "size"
+export function notYetNext(word: string): "gpu" | "count" | "size" | "repository" | "page" {
+  return NOT_YET_GPU.includes(word) ? "gpu" : NOT_YET_COUNT.includes(word) ? "count" : NOT_YET_SIZE.includes(word) ? "size"
     : Object.hasOwn(NOT_YET_REPOSITORY, word) ? "repository" : "page";
 }
 
@@ -484,10 +503,10 @@ export function notYetWords(word: string): string {
  * named for it, then the one figure. No level, and no line of what the figure is made of.
  */
 export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null, runCents: number | null = null,
-  requestedCount = cands?.length): [string, string][] {
+  requestedCount = cands?.length, kitIncluded = false, exact: string | null = null): [string, string][] {
   const rows: [string, string][] = [];
   for (const c of cands ?? []) {
-    const why = c.level === "not_yet" && c.not_yet ? notYetWords(c.not_yet) : null;
+    const why = c.level === "not_yet" && c.not_yet ? exact ?? notYetWords(c.not_yet) : null;
     // A fit that did not read beside a reason says nothing the reason does not.
     const said = why === null ? FIT_WORDS[c.fit.verdict] : c.fit.verdict === "unknown" ? why : `${FIT_WORDS[c.fit.verdict]} (${why})`;
     rows.push([`${c.gpu_count ?? "?"}x ${gpuName(c.gpu_kind)}`, said]);
@@ -496,7 +515,7 @@ export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null,
   // A type that cannot fit is never the type to name in the kit instructions.
   const possible = cands?.filter(c => c.level !== "not_yet" && !c.not_yet && c.fit.verdict !== "does_not_fit");
   const confirmed = cands?.length === requestedCount && possible?.every(c => c.fit.verdict !== "unknown");
-  rows.push(...atMostRows(quote, runCents, confirmed ? possible : null));
+  rows.push(...atMostRows(quote, runCents, confirmed ? possible : null, process.platform, kitIncluded));
   if (quote?.ends_by) rows.push(["ends by", utcWords(quote.ends_by)]);
   return rows;
 }

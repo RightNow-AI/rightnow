@@ -20,11 +20,12 @@ export const LIVE_NOW = ["waiting_for_gpu", "starting", "fetching_model", "prepa
   "measuring_try", "checking_answers", "repeating_result", "packing_result"] as const;
 export const LIVE_RESULTS = ["gain_confirmed", "no_gain", "ended_ours", "stopped", "cancelled", "could_not_run"] as const;
 /** Why a try was dropped, as a buyer reads it. Any other reason is no reason: the try reads dropped. */
-export const LIVE_TRY_WHY = ["not_faster", "answers_changed"] as const;
-export const LIVE_RETURN_REASONS = ["our_fault", "engine_refused", "unused", "nothing_tested"] as const;
+export const LIVE_TRY_WHY = ["not_faster", "answers_changed", "refused"] as const;
+export const LIVE_RETURN_REASONS = ["our_fault", "engine_refused", "unused", "nothing_tested", "not_confirmed"] as const;
 export const LIVE_KIT = ["for_sale", "clearing", "ready", "locked", "not_for_sale"] as const;
-/** Why a run with no gain shows stock alone: our side cut the work short, or nothing was tested. null: tested, none kept. */
-export const LIVE_NO_GAIN_WHY = ["kernel_work_cut", "nothing_judged", "answers_changed", "identity_unprovable"] as const;
+/** Only the order or its own live view can explain a no-gain end. */
+export const LIVE_NO_GAIN_WHY = ["kernel_work_cut", "nothing_judged", "answers_changed", "identity_unprovable", "budget_reached"] as const;
+export const FAILED_END_REASONS = ["gpu_unavailable", "hf_access_lost"] as const;
 const OUTPUTS = ["identical", "near_identical"] as const;
 const TARGET_VERDICTS = ["met", "missed", "unknown"] as const;
 
@@ -81,10 +82,15 @@ export interface RunLive {
     returned_cents: number | null;
     return_reason: (typeof LIVE_RETURN_REASONS)[number] | null;
   } | null;
-  stop: { can: boolean; requested_at: string | null };
+  /** keeps_most: a stop now would keep most of the amount. RightNow says it to the payer alone. */
+  stop: { can: boolean; requested_at: string | null; keeps_most?: true };
   /** How the run ended, once its money is final. */
   result: LiveResult | null;
   no_gain_why: (typeof LIVE_NO_GAIN_WHY)[number] | null;
+  /** Our own side ended it, and that is on record. Absent wherever nobody knows. */
+  end_why?: "our_fault";
+  /** RightNow named no special cause, and the tries say it: each was judged and none was kept. */
+  no_faster_version?: true;
   kit: (typeof LIVE_KIT)[number] | null;
   /** Reserved for the run's second button: read when RightNow sends it, and nothing is printed for it. */
   add_budget?: { can: boolean };
@@ -161,6 +167,13 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
   const stop = obj(o.stop);
   const budget = obj(o.add_budget);
   const result = phase === "ended" ? oneOf(o.result, LIVE_RESULTS) : null;
+  const noGain = result === "no_gain" ? oneOf(o.no_gain_why, LIVE_NO_GAIN_WHY) : null;
+  const money = readMoney(o.money);
+  // A return label cannot establish the result or the amount. Keep the
+  // supplied totals even when their explanation disagrees with the run.
+  if (money?.return_reason === "not_confirmed" && (noGain !== "kernel_work_cut" ||
+      money.held_cents === 0 || money.charged_cents !== 0 || money.returned_cents !== money.held_cents)) money.return_reason = null;
+  if (money?.return_reason === "our_fault" && noGain === "kernel_work_cut") money.return_reason = null;
   const queued = phase === "waiting" && o.started_again === true;
   const stopped = result === "stopped";
   const target = readTarget(o.target);
@@ -189,10 +202,13 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
       : stopped ? { ...best, gain_pct: null, confirmed: false, outputs: null }
       : o.started_again === true && phase === "running"
         ? { ...best, confirmed: false, outputs: null } : best,
-    money: readMoney(o.money),
-    stop: { can: stop?.can === true, requested_at: timeOf(stop?.requested_at) },
+    money,
+    stop: { can: stop?.can === true, requested_at: timeOf(stop?.requested_at), ...(stop?.can === true && stop.keeps_most === true ? { keeps_most: true as const } : {}) },
     result,
-    no_gain_why: oneOf(o.no_gain_why, LIVE_NO_GAIN_WHY),
+    no_gain_why: noGain,
+    ...(noGain === "kernel_work_cut" && o.end_why === "our_fault" ? { end_why: "our_fault" as const } : {}),
+    // Only RightNow's own null says it, never an absent field or a word this CLI does not know.
+    ...(result === "no_gain" && o.no_gain_why === null && tries.length > 0 && tries.every(t => !t.kept) ? { no_faster_version: true as const } : {}),
     kit: oneOf(o.kit, LIVE_KIT),
     ...(budget !== null && typeof budget.can === "boolean" ? { add_budget: { can: budget.can } } : {}),
   };
@@ -257,6 +273,7 @@ const RETURN_WORDS: Readonly<Record<(typeof LIVE_RETURN_REASONS)[number], string
   our_fault: "our fault",
   engine_refused: "we could not run it",
   unused: "unused",
+  not_confirmed: "gain not confirmed",
   nothing_tested: "no optimization was tested",
 };
 /** The outputs row of a run's result once RightNow says its tested outputs were identical (result.identical_on_tested). */
@@ -282,11 +299,14 @@ export function withIdenticalMeans(lines: readonly string[], rated: LiveBest | n
 }
 
 /** No gain alone establishes neither what was tested nor why the run ended. */
-export function noGainWords(why: string | null): string {
-  if (why === "kernel_work_cut") return "Our side cut this run short.";
+export function noGainWords(why: string | null, tested = false, ours = false): string {
+  if (why === "kernel_work_cut" && ours) return "This run stopped on our side before it could confirm a gain.";
+  if (why === "budget_reached") return "This run reached your At most before it could confirm a gain.";
+  if (why === "kernel_work_cut") return "This run ended without a confirmed gain.";
   if (why === "answers_changed") return "The optimized version did not keep its outputs identical to stock.";
   if (why === "identity_unprovable") return "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.";
-  if (why === "nothing_judged") return "No optimization was tested in this run.";
+  if (why === "nothing_judged") return "Our engine could not test any change to your model in this run.";
+  if (why === null && tested) return "No faster version passed the checks.";
   return "The reason was not reported.";
 }
 
@@ -328,6 +348,7 @@ function tryWord(t: RunLiveTry, live: RunLive, review: boolean): string {
   if (t.kept && live.result === "stopped") return "kept, not confirmed";
   if (t.kept && live.result === "no_gain") return live.no_gain_why === "answers_changed" || live.no_gain_why === "identity_unprovable" ? "not kept" : "not confirmed";
   if (t.kept) return t.gain_pct !== null ? `kept, ${gainWords(t.gain_pct)}` : "kept";
+  if (t.why === "refused") return "not proven";
   return t.why === "not_faster" ? "not faster" : t.why === "answers_changed" ? "answers changed" : "dropped";
 }
 
@@ -390,12 +411,16 @@ export function bestRows(b: LiveBest | null, rated: boolean, ended: boolean): [s
 
 /** What the run read adds to its live view's lines. */
 export interface LiveSay {
+  /** An agreed order failure has a more precise explanation than this feed. */
+  specificFailure?: boolean;
   /** A followed log reads this view once, then streams only the events. */
   snapshot?: boolean;
   /** The matching order explicitly says it is settling, even when financial details are hidden. */
   settling?: boolean;
   /** Two views disagree on this order's amounts. Neither can establish a return. */
   costConflict?: boolean;
+  /** An agreeing order view already has the Held line. */
+  heldOnOrder?: boolean;
   /** The run read's result.best: its two rates on the gain's own basis, the one source of a pair of rates. */
   best?: LiveBest | null;
   /** The outputs row, as the run read's result says it (remote.ts outputsWords): this view's own outputs word is never said. */
@@ -420,6 +445,9 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   const review = said.review === true || ungraded;
   const m = live.money;
   const settled = m !== null && m.charged_cents !== null && m.returned_cents !== null;
+  const fullReturn = !said.costConflict && ended && settled && m.held_cents > 0 &&
+    m.charged_cents === 0 && m.returned_cents === m.held_cents;
+  const refused = !review && fullReturn && live.result === "could_not_run" && m.return_reason === "engine_refused";
   // A hold can hide the result after settlement. A restricted view can
   // also omit money altogether. Neither establishes a pending charge.
   const pending = ended && live.result === null && m !== null && !settled;
@@ -440,17 +468,29 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ["outputs", review ? null : said.outputs ?? null],
     ["target", targetRow(live, rated, review)],
     ["at most", m !== null && !settled ? usd(m.at_most_cents) : null],
-    ["live held", said.costConflict && m ? usd(m.held_cents) : null],
+    [said.costConflict ? "live held" : "held", m && (said.costConflict ||
+      (ended && settled && !said.heldOnOrder && live.result !== null && live.result !== "gain_confirmed")) ? usd(m.held_cents) : null],
     [said.costConflict ? "live charged" : "charged", settled ? usd(m.charged_cents!) : null],
     [said.costConflict ? "live returned" : "returned", settled ? `${usd(m.returned_cents!)}${m.return_reason !== null ? ` (${RETURN_WORDS[m.return_reason]})` : ""}` : null],
   ];
+  // The words of three endings are ruled for the page, the mail and the CLI alike (kernel-words.v2, result.end).
+  const untested = !review && ended && live.result === "no_gain" && live.no_gain_why === "nothing_judged";
+  const cut = !review && ended && live.result === "no_gain" && live.no_gain_why === "kernel_work_cut";
+  const spent = !review && ended && live.result === "no_gain" && live.no_gain_why === "budget_reached";
   const say: string[] = [
     ...(!ended && live.started_again ? [live.phase === "waiting" || live.started_at === null
       ? "The last attempt stopped on our side. The lost time is not charged."
       : "Started again on our side. The lost time is not charged."] : []),
+    ...(!ended && live.stop.can && live.stop.keeps_most ? ["If you stop after its GPU work starts, most of the amount is charged."] : []),
     ...(pending ? ["The run has ended. The final amounts are still pending."] : []),
-    ...(review ? [] : live.result === "no_gain" ? [noGainWords(live.no_gain_why)] : live.result !== null && live.result !== "gain_confirmed" ? [RESULT_SAY[live.result]] : []),
-    ...(!said.costConflict && ended && settled && m.held_cents > 0 && m.returned_cents === m.held_cents ? ["The whole amount is back on your balance."] : []),
+    ...(said.specificFailure ? [] : refused ? ["Our engine could not run this model, so nothing was charged. Everything you paid for this run is back on your balance."]
+      : review ? [] : live.result === "no_gain" ? [noGainWords(live.no_gain_why, live.no_faster_version, live.end_why === "our_fault")] : live.result !== null && live.result !== "gain_confirmed" ? [RESULT_SAY[live.result]] : []),
+    ...(fullReturn && (!refused || said.specificFailure) ? [untested || cut ? "Nothing was charged. Everything you paid for this run is back on your balance." : "The whole amount is back on your balance."] : []),
+    ...(spent && settled && !said.costConflict && m.charged_cents! > 0
+      ? [m.returned_cents! > 0 ? "It was charged for the work done, and the unused amount went back to your balance." : "It was charged for the work done."] : []),
+    // Said only beside a stock figure the read holds: a run can end before stock was measured.
+    ...((untested || cut || spent) && (rated ?? live.best)?.stock_ms_per_token ? ["The stock measurement is yours to keep."] : []),
+    ...(untested ? ["To go further, start a run with another model or other GPUs."] : cut ? ["You can start the same run again."] : []),
   ];
   const shown = live.tries.slice(-TRIES_SHOWN);
   const earlier = live.tries.length - shown.length;

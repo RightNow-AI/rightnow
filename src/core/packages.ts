@@ -59,7 +59,7 @@ export const SOURCE_URL = "https://github.com/RightNow-AI/rightnow";
  * price, gain, model or card name.
  */
 export const DESCRIPTION =
-  "The rightnow command: optimization as a service for any Hugging Face model, with kernels custom-tuned for your GPUs. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs.";
+  "The rightnow command: optimization as a service for any AI model on any chip, with kernels optimized for your hardware. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs.";
 
 /** The listings' keywords, the same on npm and PyPI: plain words of what the CLI is for, never a model or a card. */
 export const KEYWORDS = ["rightnow", "optimization", "model-optimization", "hugging-face", "gpu", "gpu-kernels", "llm", "cli", "mcp", "coding-agent"] as const;

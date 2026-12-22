@@ -9,6 +9,8 @@ import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../co
 import { TARGETS } from "../core/platform-targets.ts";
 import { VERSION } from "../core/version.ts";
 import { ID } from "../kit/manifest.ts";
+import { separateKitSale } from "../kit/delivery.ts";
+import { exactFact, exactStep, whyExact } from "../why-exact.ts";
 import { gpuCountNotRun, NOT_YET, NOT_YET_REPOSITORY, notYetWords, oneJobClosed, outputAdvice } from "../one-job.ts";
 
 /**
@@ -373,7 +375,7 @@ const REFUSALS = {
   no_kit: ERRORS.no_kit.meaning,
   kit_not_delivered: "This kit has not been delivered to your workspace yet, so it takes no verify.",
   request_open_exists: "This model already has an open run in this workspace.",
-  requests_open_limit: "The workspace already holds the most open runs that are not paid.",
+  requests_open_limit: "This workspace has as many open runs as it can hold.",
   not_offered: ERRORS.not_offered.meaning,
   engine_cannot_run: "No run could take this ask, so nothing was asked or charged.",
   not_yet: "RightNow did not start this run, so nothing was asked or charged.",
@@ -381,7 +383,7 @@ const REFUSALS = {
   request_not_open: "This run is past its payment, or it already ended, so it can no longer be withdrawn.",
   idempotency_key_reused: "This Idempotency-Key was already used for a different run.",
   run_not_running: "This run is not running, so there is nothing to stop.",
-  run_already_stopped: "A stop was already asked for this run.",
+  run_already_stopped: "This run is already stopping.",
   run_not_stoppable: "This run cannot be stopped from here. Stop it on the run's page.",
 } as const satisfies Partial<Record<ErrorCode, string>>;
 
@@ -391,6 +393,14 @@ const REFUSALS = {
  * other word is dropped. A kit nobody bought is no lock: its own code (kit_not_bought) asks for the purchase.
  */
 export const KIT_LOCKS = ["clearing", "disputed", "unpaid", "rail_over_threshold", "never_clears", "refund_owed"] as const;
+
+const KIT_LOCK_MESSAGES = {
+  disputed: "This kit is locked because of a payment dispute.",
+  unpaid: "The payment does not cover this kit.",
+  rail_over_threshold: "This payment method cannot open this kit at its price.",
+  never_clears: "The funds used for this kit cannot clear for a download.",
+  refund_owed: "The kit is closed: a payment that paid for it was refunded.",
+} as const satisfies Record<Exclude<(typeof KIT_LOCKS)[number], "clearing">, string>;
 
 /**
  * An account on hold (403 account_held): RightNow answers it from every bearer check, GET /me included, so no sign-in
@@ -457,7 +467,7 @@ function modelNotRun(why: unknown): string | null {
     return "The cause was not confirmed. Review the original settings before checking a change.";
   }
   // No "yet": whether such models open is not decided, so no word hints at a date or a plan.
-  if (why === "gated_model") return "The model is gated on Hugging Face, so no run can take it. Check a public model with rightnow check.";
+  if (why === "gated_model") return "A run needs a public model, and this one is gated on Hugging Face. Check a public model with rightnow check.";
   if (why === "private_model") return "Model not found or private. Check the model ID and revision.";
   return null;
 }
@@ -477,7 +487,9 @@ function refusalAdvice(word: string | null, agent = false): string | null {
  * A run RightNow did not start: the reason it named (`word`), shown to the person, and nothing to run in its place. The
  * same ask gets the same answer, so no line asks again, and no page sends the ask somewhere else.
  */
-export function notYetHint(word: string | null): string {
+export function notYetHint(word: string | null, given?: unknown): string {
+  const exact = whyExact(given);
+  if (exact) return `Nothing was asked or charged. Show the person this: ${exactFact(exact)} ${exactStep(exact)}`;
   const reason = word !== null ? `Show the person the reason: ${notYetWords(word)}.` : "Show the person this answer.";
   return ["Nothing was asked or charged.", reason, refusalAdvice(word, true)].filter(Boolean).join(" ");
 }
@@ -570,24 +582,36 @@ export function utcTime(v: unknown): string | null {
   return new Date(t).toISOString().startsWith(v.slice(0, -1)) ? v : null;
 }
 
-export type StartStop = { start_stop: "shop_full" | "shop_closed" | "payer_only" | "payment_disputed"; retry_at?: string };
+export const START_STOPS = ["shop_full", "shop_closed", "payer_only", "payment_disputed", "setup_stopped", "model_stopped", "faults_today"] as const;
+export type StartStop = { start_stop: (typeof START_STOPS)[number]; retry_at?: string };
 
-/** Only a full shop can name a time for a new check. This is never a transport retry. */
+/** A capacity limit or service pause may name a time for a new check. Never a transport retry. */
 export function startStop(code: unknown, at: unknown): StartStop | undefined {
-  if (code !== "shop_full" && code !== "shop_closed" && code !== "payer_only" && code !== "payment_disputed") return;
-  const time = code === "shop_full" && typeof at === "string" && at.length === 20 ? utcTime(at) : null;
-  return { start_stop: code, ...(time && { retry_at: time }) };
+  const reason = START_STOPS.find(value => value === code);
+  if (!reason) return;
+  const timed = reason === "shop_full" || reason === "setup_stopped" || reason === "model_stopped" || reason === "faults_today";
+  const time = timed && typeof at === "string" && at.length === 20 ? utcTime(at) : null;
+  return { start_stop: reason, ...(time && { retry_at: time }) };
 }
 
 export function startStopHint(stop: StartStop): string {
   const t = stop.retry_at;
-  return t ? `Check again no earlier than ${t.slice(0, 10)} ${t.slice(11, 19)} UTC. Do not submit again.`
-    : ERRORS[stop.start_stop].say;
+  if (!t) return ERRORS[stop.start_stop].say;
+  const when = `${t.slice(0, 10)} ${t.slice(11, 19)} UTC`;
+  if (stop.start_stop === "setup_stopped") return `They can start again from ${when}, or choose other GPUs.`;
+  if (stop.start_stop === "model_stopped") return `It can start again from ${when}.`;
+  if (stop.start_stop === "faults_today") return `You can start again from ${when}.`;
+  return `Check again no earlier than ${when}. Do not submit again.`;
 }
+
+/** Why no run starts now. The daily limit names its cause only beside the time it ends: without one, it is another limit. */
+export const startStopMeaning = (stop: StartStop): string => stop.start_stop === "faults_today" && stop.retry_at
+  ? "You have reached today's limit for new runs, because several runs gave their whole payment back. Nothing was charged for this attempt."
+  : ERRORS[stop.start_stop].meaning;
 
 export function startStopError(stop: StartStop): CliError {
   const code = stop.start_stop;
-  return Object.assign(new CliError(code, ERRORS[code].meaning, ERRORS[code].exit, ERRORS[code].next,
+  return Object.assign(new CliError(code, startStopMeaning(stop), ERRORS[code].exit, ERRORS[code].next,
     { retry: false, ...(stop.retry_at && { data: { retry_at: stop.retry_at } }) }), { person: startStopHint(stop) });
 }
 
@@ -614,17 +638,15 @@ export function closedData(d: unknown): Record<string, unknown> | undefined {
  * line, so the person is never sent to a kit pull deploy did for them). `page` is the run's page RightNow named for it,
  * already read back through orderPage; without it, the CLI's own address for the run.
  */
-export function kitPayHint(code: "kit_not_bought" | "payment_not_cleared", id: string | null, o: { opensUtc?: string | null; clearing?: boolean; again?: string; page?: string } = {}): string {
+export function kitPayHint(code: "kit_not_bought" | "payment_not_cleared", id: string | null, o: { opensUtc?: string | null; again?: string; page?: string } = {}): string {
   const page = o.page ?? (id ? runPage(id) : "the run's page in the console");
-  const when = o.opensUtc ? "then" : "once it has cleared";
   if (code === "kit_not_bought" && (!id || !suppliedOrderPage(o.page, id))) return "Nothing was downloaded. Ask the owner to check kit access in the original workspace." + (id ? ` Check run status with ${nextLine(nextStep(["run"], { name: "id", value: id }), true)}` : "");
   if (code === "kit_not_bought") return `Nothing was downloaded. Buy the kit on ${page}, then run ${o.again === undefined ? "the same kit pull again" : `the same deploy again: ${o.again}`}.`;
-  if (o.clearing === undefined && !o.opensUtc) return `Nothing was downloaded. Check kit access on ${page}.`;
-  if (o.clearing === false) return `Nothing was downloaded. Do not pay again. Check kit access on ${page}.`;
+  if (!o.opensUtc) return `Nothing was downloaded. Check kit access on ${page}.`;
   // The line to run again comes last, so a person copies it whole.
   return o.again === undefined
-    ? `Nothing was downloaded. Run the same kit pull again ${when}. The payment's state is on ${page}.`
-    : `Nothing was downloaded. The payment's state is on ${page}. Run the same deploy again ${when}: ${o.again}.`;
+    ? `Nothing was downloaded. Run the same kit pull again then. The payment's state is on ${page}.`
+    : `Nothing was downloaded. The payment's state is on ${page}. Run the same deploy again then: ${o.again}.`;
 }
 
 // An older server denying this read never justifies asking for permission to order.
@@ -656,56 +678,75 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   if (status >= 400 && status < 500 && raw === "payment_disputed" && method === "POST" && (path === "/check" || path === "/optimizations")) {
     return startStopError({ start_stop: "payment_disputed" });
   }
-  // Show a purchase link only when the refusal actually supplies this run's console page.
-  const page = id ? suppliedOrderPage((e as { data?: { pay_url?: unknown } } | undefined)?.data?.pay_url, id) : undefined;
+  // A kit inside the run's price has no price of its own to give back. Read before the next check, which takes an
+  // included kit beside a refusal for a contradiction. Only this exact answer says it, and it holds no other member.
+  const given = (e as { data?: Record<string, unknown> } | undefined)?.data;
+  if (status === 409 && raw === "no_kit" && method === "GET" && id && KIT_LINK.test(path) &&
+      given?.kit_lock === "returned" && given.compiled_kit_included === true && Object.keys(given).length === 2) {
+    return new CliError("no_kit", "The per-GPU part of the run's price went back to the balance that paid. This kit may no longer be used.", "refused",
+      "There is no kit to download. Do not pay again.", { data: { kit_lock: "returned", compiled_kit_included: true }, retry: false });
+  }
+  // A refusal is not an offer. An old payment link beside an included
+  // delivery cannot create a second charge or a command to retry it.
+  if (method === "GET" && id && KIT_LINK.test(path) && (status === 402 || status === 409) &&
+      (raw === "kit_included" || !separateKitSale((e as { data?: unknown })?.data) || !separateKitSale(body))) {
+    const hint = "Nothing was downloaded. Check kit access on the original run.";
+    return Object.assign(new CliError("kit_not_ready", "Kit status is unavailable.", "refused", hint,
+      { retry: false }), { person: hint });
+  }
+  const detail = (e as { data?: { kit_lock?: unknown; opens_utc?: unknown; pay_url?: unknown; owner_only?: unknown } } | undefined)?.data;
+  const kitRead = method === "GET" && !!id && KIT_LINK.test(path);
+  const page = id && kitRead ? suppliedOrderPage(detail?.pay_url, id) : undefined;
   // An admin or an owner with a separate payer can read a run without being able to buy its kit.
-  const ownersOnly = (e as { data?: { owner_only?: unknown } } | undefined)?.data?.owner_only;
-  if (status === 402 && (ownersOnly === true || ownersOnly === "true")) {
+  // A malformed restriction cannot authorize showing the payment link either.
+  const ownersOnly = detail?.owner_only;
+  if (status === 402 && ownersOnly !== undefined && ownersOnly !== false && ownersOnly !== "false") {
     const code = raw === "kit_not_bought" ? raw : "payment_not_cleared";
     const person = "Ask whoever pays for this workspace to check kit access.";
     return Object.assign(new CliError(code, "The kit is not open yet.", "payment",
       "Nothing was downloaded. " + person, { data: { owner_only: true } }), { person });
   }
-  // A run paid with its own hold (2.6.2): its kit is bought on the run's page, a second payment, before the pull opens.
+  // A refused download is never a reason to buy again. A separate purchase
+  // requires agreement on the reason, the lock, and this run's payment page.
   if (status === 402 && raw === "kit_not_bought") {
-    if (!id || !page) {
+    if (!id || !page || detail?.kit_lock !== "not_bought" || detail.opens_utc !== undefined) {
       return new CliError("kit_not_bought", "The kit is not open yet.", "payment",
         kitPayHint("kit_not_bought", id),
-        id ? { next: [runUntilDone(id)] } : {});
+        { retry: false, ...(id && kitRead && { next: [nextStep(["run"], { name: "id", value: id })] }) });
     }
     return new CliError("kit_not_bought", "The kit is not bought yet. It is bought on the run's page.", "payment", kitPayHint("kit_not_bought", id, { page }),
       { human: pay(id, page), next: [runUntilDone(id)] });
   }
   if (status === 402) {
-    // When the kit opens, if the API says it: a UTC time in one fixed form, never a sentence (anything else is dropped).
-    const opensUtc = utcTime((e as { data?: { opens_utc?: unknown } } | undefined)?.data?.opens_utc);
-    // Why the kit is shut (data.kit_lock, 2.2.0): a closed word or nothing. Any other word is dropped.
-    const lockRaw = (e as { data?: { kit_lock?: unknown } } | undefined)?.data?.kit_lock;
+    const lockRaw = detail?.kit_lock;
     const lock = typeof lockRaw === "string" && (KIT_LOCKS as readonly string[]).includes(lockRaw) ? (lockRaw as (typeof KIT_LOCKS)[number]) : null;
-    // The specific kit lock says nothing about other workspace payments or a remedy.
-    const unknown = lock === null && opensUtc === null;
-    const shut = lock !== null && lock !== "clearing";
-    const clearing = unknown ? undefined : !shut;
-    const message = lock === "disputed" ? "This kit is locked because of a payment dispute."
-      : shut ? "This kit is locked."
-      : opensUtc
-        ? `The kit opens on ${opensUtc.slice(0, 10)} ${opensUtc.slice(11, 16)} UTC.`
-        : unknown ? "Kit access could not be confirmed." : "The kit opens once its payment has fully cleared.";
-    const lockData = lock === null ? {} : { kit_lock: lock };
-    // A payment that paid for the kit was refunded (words, 21 Dec): the kit is closed, not paid and shut. Waiting will not
-    // open it and no press of the person's opens it from here, so there is no person's step and no wait: only the fact
-    // and where the kit's state is. "Never pay again" stays in the code's own next step (core/codes.ts).
-    if (lock === "refund_owed") {
-      const where = page ?? (id ? runPage(id) : "the run's page in the console");
-      return new CliError("payment_not_cleared", "The kit is closed: a payment that paid for it was refunded.", "payment",
-        `Nothing was downloaded. Waiting alone will not open it. The kit's state is on ${where}.`,
-        { data: { ...kept, ...lockData } });
+    // A date on an older response without a lock still applies. Never let a
+    // stray date or retry field override an explicit, even unrecognised, lock.
+    const opensUtc = kitRead && raw === "payment_not_cleared" && (lockRaw === undefined || lock === "clearing")
+      ? utcTime(detail?.opens_utc) : null;
+    // The clock alone cannot prove access. If the stated time has passed,
+    // offer one read of the same run, never a wait, payment or deployment.
+    if (id && opensUtc && Date.parse(opensUtc) <= Date.now()) {
+      const read = nextStep(["run"], { name: "id", value: id });
+      return new CliError("payment_not_cleared", "The opening time has passed. Kit access is unconfirmed.", "payment",
+        `Nothing was downloaded. Check run status with ${nextLine(read, true)}`,
+        { ...(lock && { data: { kit_lock: lock } }), next: [read], retry: false });
     }
-    // A locked kit points to its status only. An answer that names neither a lock nor a date (an older server)
-    // keeps the run page and wait without inferring an unpaid kit. Confirmed clearing needs only the wait.
-    const owners = id === null ? null : shut ? pay(id, page, false, "sort") : unknown ? pay(id, page, false, "check_kit") : null;
-    return new CliError("payment_not_cleared", message, "payment", kitPayHint("payment_not_cleared", id, { opensUtc, clearing, ...(page ? { page } : {}) }),
-      { ...(kept || opensUtc || lock ? { data: { ...kept, ...(opensUtc ? { opens_utc: opensUtc } : {}), ...lockData } } : {}), ...(id ? { ...(owners !== null ? { human: owners } : {}), next: [runUntilDone(id)] } : {}) });
+    const data = { ...(lock && { kit_lock: lock }), ...(opensUtc && { opens_utc: opensUtc }) };
+    if (lock !== null && lock !== "clearing") {
+      const where = page ?? (id ? runPage(id) : "the run's page in the console");
+      return new CliError("payment_not_cleared", KIT_LOCK_MESSAGES[lock], "payment",
+        `Nothing was downloaded. Do not pay again. Waiting alone will not open it. Check kit access on ${where}.`,
+        { data, retry: false });
+    }
+    // A pay block also starts a watch in the terminal. Without a known
+    // opening time, only the original run page can show a change of status.
+    const message = opensUtc ? `The kit opens on ${opensUtc.slice(0, 10)} ${opensUtc.slice(11, 16)} UTC.`
+      : lock === "clearing" ? "The payment is clearing. No opening time was given." : "Kit access could not be confirmed.";
+    const denied = new CliError("payment_not_cleared", message, "payment", kitPayHint("payment_not_cleared", id, { opensUtc, page }),
+      { ...(lock || opensUtc ? { data } : {}), ...(id && opensUtc ? { next: [runUntilDone(id)] } : { retry: false }) });
+    // Deploy can replace the pull hint. Retain its checked workspace page without creating a payment action.
+    return opensUtc && page ? Object.assign(denied, { kitPage: page }) : denied;
   }
   // A version RightNow no longer answers reads so on every route, the order routes and withdraw included: the fix is an
   // update, never the console.
@@ -767,14 +808,25 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     // not_yet names why in data.not_yet, one of RightNow's closed words (as a check's data.not_yet); any other is dropped.
     const notYetRaw = code === "not_yet" ? (e as { data?: { not_yet?: unknown } } | undefined)?.data?.not_yet : undefined;
     const notYet = typeof notYetRaw === "string" && (NOT_YET as readonly string[]).includes(notYetRaw) ? notYetRaw : null;
+    // The exact reason beside it (why_exact): its fact and its one step come first, in the dashboard's words.
+    const exact = code === "not_yet" ? whyExact((e as { data?: { why_exact?: unknown } } | undefined)?.data?.why_exact) : null;
     // request_open_exists carries the open order's id when the API knows it: a checked id only, else nothing.
     const orderIdRaw = code === "request_open_exists" ? (e as { data?: { order_id?: unknown } } | undefined)?.data?.order_id : undefined;
     const orderId = typeof orderIdRaw === "string" && ID.test(orderIdRaw) ? orderIdRaw : null;
     if (code === "request_open_exists") return unlinkedRun(code, orderId, path === "/check");
+    // Only this exact kit read confirms a return to the payer's balance.
+    // A bare no_kit, or a refusal on another route, says nothing about money.
+    if (status === 409 && code === "no_kit" && method === "GET" && id && KIT_LINK.test(path) &&
+        ownersOnly !== true && ownersOnly !== "true" &&
+        (e as { data?: { kit_lock?: unknown } }).data?.kit_lock === "returned") {
+      return new CliError(code, "The kit price was returned to the payer's balance.", "refused",
+        "There is no kit to download. Do not pay again.", { data: { kit_lock: "returned" }, retry: false });
+    }
     const data = typeof why === "string" && (ASK_REFUSALS as readonly string[]).includes(why)
       ? { data: { ...kept, why } }
       : notYet !== null
-        ? { data: { ...kept, not_yet: notYet } }
+        ? { data: { ...kept, not_yet: notYet, ...(exact ? { why_exact: exact } : {}) } }
+        : exact ? { data: { ...kept, why_exact: exact } }
         : withData;
     // A confirmed result whose kit is not for sale cannot be unlocked by waiting or paying.
     if (status === 409 && code === "kit_not_ready" && method === "GET" && id && KIT_LINK.test(path) &&
@@ -784,11 +836,12 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     }
     // A kit not ready yet: the wait for the run's end comes next, then the same pull (its hint), never instant reads.
     const wait = code === "kit_not_ready" && id ? { next: [runUntilDone(id)] } : {};
-    const refused = new CliError(code, REFUSALS[code], "refused", refusalHint(code, id, code === "not_yet" ? notYet ?? undefined : why), { ...data, ...wait });
+    const refused = new CliError(code, REFUSALS[code], "refused", exact ? notYetHint(notYet, exact) : refusalHint(code, id, code === "not_yet" ? notYet ?? undefined : why), { ...data, ...wait });
     const model = code === "engine_cannot_run" ? modelNotRun(why) : null;
     // A person reads the reason in the CLI's own words, when RightNow named a word the CLI knows.
     const person = code === "engine_cannot_run" && why === "engine_card"
-      ? "RightNow cannot run this GPU type or engine. Check GPU types with rightnow catalog."
+      ? "This run needs another GPU type or engine. Choose another GPU type. rightnow catalog lists them."
+      : exact ? `${exactFact(exact)} ${exactStep(exact)}`
       : model ?? (notYet !== null ? [`Why: ${notYetWords(notYet)}.`, refusalAdvice(notYet)].filter(Boolean).join(" ") : null);
     return person ? Object.assign(refused, { person }) : refused;
   }
@@ -978,8 +1031,14 @@ export function unreachable(cause?: NetCause, waitedMs = 30_000): CliError {
       );
     case "redirect":
       return new CliError("network", "The network sent the request somewhere else, such as a proxy's sign-in page.", "network", "Sign in to this network's proxy, or use another network, then run the command again.", data);
-    default:
-      return new CliError("network", "Could not reach RightNow.", "network", "Check this machine can open https://www.rightnowai.co, then run the command again.", data);
+    default: {
+      // A browser can use the system's proxy while this CLI reads the environment alone. The value is never printed: it can hold a password.
+      const proxied = !!(process.env.HTTPS_PROXY || process.env.https_proxy);
+      const step = proxied ? "HTTPS_PROXY is set. Check that its address (http://host:port) is right and that the proxy is running."
+        : "Check this machine can open https://www.rightnowai.co. If this network needs a proxy, set HTTPS_PROXY: the CLI does not read the browser's settings.";
+      return Object.assign(new CliError("network", "Could not reach RightNow.", "network",
+        `Stop and tell the person: ${step} Never set it yourself. Then run the command again.`, data), { person: `${step} Then run the command again.` });
+    }
   }
 }
 

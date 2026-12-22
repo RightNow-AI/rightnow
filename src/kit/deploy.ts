@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { bool, KIT_RUN_SELECTION_HINT, num, only, requireRunSelection, str, type Parsed } from "../core/args.ts";
 import { kitPayHint } from "../api/client.ts";
 import { kitKeySet } from "../auth/session.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { runUntilDone } from "../core/human.ts";
+import { runUntilDone, suppliedOrderPage } from "../core/human.ts";
 import { downloadCommand, DOWNLOAD_WORKSPACE_PARAMS } from "../core/read-workspace.ts";
 import { homeFolder, pathArg, positional } from "../core/files.ts";
 import { commandLine, nextLine, nextStep, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
@@ -16,7 +16,7 @@ import { installSteps, type EngineLines } from "./engine.ts";
 import { homeKit, readHome, resolveKitDir } from "./home.ts";
 import { checkedWorker, kitOpensOnce, onLinuxHint, openKit, readDetached, requireLinux, unreadHint } from "./local.ts";
 import { ID } from "./manifest.ts";
-import { gpuNamed, MANIFEST_FILE } from "./pull.ts";
+import { checkExpectedKit, EXPECT_KIT_PARAM, gpuNamed, kitSelectionChanged, MANIFEST_FILE } from "./pull.ts";
 import { ALLOW_UNREAD_PARAM, OtherKitHistory, RECEIPT_LOST, checkKit, countsVerified, deployWarmRef, engineText, homeModelStatus, lastVerifyNext, loadWords, serverKit, verifyKit, warmKit, type NotVerifiedWhy } from "./run.ts";
 import { readRun, uncertainPost, unconfirmedReport } from "./verification-post.ts";
 import { modelFilesMissing, SELECTION_REASONS, selectionDiffers, UNREAD_WHYS, type ModelFiles, type SelectionProblem } from "./weights.ts";
@@ -44,7 +44,7 @@ export interface DeploySteps {
   open?(dir: string): ReturnType<typeof openKit>;
   /** Reopen the background worker record for each status comparison. */
   detached?(kitId: string): ReturnType<typeof readDetached>;
-  pull(id: string, dir: string, io: Io, gpu?: string, noSend?: boolean, existingOnly?: boolean): Promise<Result>;
+  pull(id: string, dir: string, io: Io, gpu?: string, noSend?: boolean, existingOnly?: boolean, expectKit?: string): Promise<Result>;
   check(dir: string, model: string | undefined): Promise<Result>;
   warm(dir: string, model: string, io: Io, allowUnread?: boolean): Promise<Result>;
   verifyLast(dir: string, model: string, io: Io, resumeKit?: string): ReturnType<typeof verifyKit>;
@@ -53,11 +53,12 @@ export interface DeploySteps {
   line(name: "serve" | "rollback", dir: string, model: string, io: Io, resumeKit?: string): Promise<Result>;
 }
 
-async function pullWithCommand(id: string, dir: string, io: Io, gpu?: string, noSend = false, existingOnly = false): Promise<Result> {
+async function pullWithCommand(id: string, dir: string, io: Io, gpu?: string, noSend = false, existingOnly = false, expectKit?: string): Promise<Result> {
   const { find } = await import("../commands.ts");
   const { parse } = await import("../core/args.ts");
   // A deployment must confirm the server's selection even with a local copy.
-  const args = ["kit", "pull", id, "--dir", dir, "--refresh", ...(gpu !== undefined ? ["--gpu", gpu] : []), ...(noSend ? ["--no-send"] : [])];
+  const args = ["kit", "pull", id, "--dir", dir, "--refresh", ...(gpu !== undefined ? ["--gpu", gpu] : []),
+    ...(expectKit !== undefined ? ["--expect-kit", expectKit] : []), ...(noSend ? ["--no-send"] : [])];
   const command = existingOnly ? (await import("../remote.ts")).kitPullCommand({ existingOnly: true }) : find(["kit", "pull"])!.cmd;
   return command.run(parse(args, new Set(command.booleans)), io);
 }
@@ -96,12 +97,15 @@ function heldSelection(checked: Record<string, unknown>): SelectionProblem | nul
 }
 
 /** The line that picks the deploy up again, with the flags this call was given. */
-const again = (id: string, dir: string | undefined, model: string | undefined, gpu: string | undefined, noSend = false, backgroundWarm = false): Next =>
-  nextStep(["deploy"], { name: "id", value: id }, { ...(dir ? { dir } : {}), ...(model ? { model } : {}), ...(gpu ? { gpu } : {}), ...(noSend ? { "no-send": true } : {}), ...(backgroundWarm ? { "background-warm": true } : {}) });
+const again = (id: string, dir: string | undefined, model: string | undefined, gpu: string | undefined, noSend = false, backgroundWarm = false, expectKit?: string): Next =>
+  nextStep(["deploy"], { name: "id", value: id }, {
+    dir: dir || undefined, model: model || undefined, gpu: gpu || undefined, "expect-kit": expectKit,
+    "no-send": noSend || undefined, "background-warm": backgroundWarm || undefined,
+  });
 
 // A command copied to the GPU machine uses its launcher and folders. Keep the original download checks.
-function onGpuMachine(id: string, gpu: string | undefined, noSend: boolean): string {
-  const step = again(id, undefined, undefined, gpu, noSend);
+function onGpuMachine(id: string, gpu: string | undefined, noSend: boolean, expectKit?: string): string {
+  const step = again(id, undefined, undefined, gpu, noSend, false, expectKit);
   return commandLine(["rightnow", ...step.argv.slice(1)], "posix");
 }
 
@@ -133,8 +137,9 @@ function doesNotFit(checked: Record<string, unknown>, fit: Record<string, unknow
   const selection = o.again.arguments.gpu;
   const selected = typeof selection === "string" && typeof order.gpu_name === "string" && gpuNamed(order.gpu_name, selection)
     ? selection : undefined;
+  const selectedKit = o.again.arguments["expect-kit"];
   const hint = fit.gpu === "false"
-    ? `Nothing was started. This machine's GPU is not the one the kit was made for, so running it again here changes nothing. Run ${onGpuMachine(o.id, selected, o.again.arguments["no-send"] === true)} on a Linux machine with ${gpu ?? `the GPU it was made for (${which})`}.`
+    ? `Nothing was started. This machine's GPU is not the one the kit was made for, so running it again here changes nothing. Run ${onGpuMachine(o.id, selected, o.again.arguments["no-send"] === true, typeof selectedKit === "string" ? selectedKit : undefined)} on a Linux machine with ${gpu ?? `the GPU it was made for (${which})`}.`
     : `Nothing was started. This machine's engine is not the one the kit was made for. ${get}`;
   return new CliError("kit_does_not_fit", message, "machine", hint, {
     data: { state: "does_not_fit", ...data, fits: fit, made_for: checked.made_for ?? null, ...lines },
@@ -162,11 +167,11 @@ function payAgain(e: unknown, id: string, same: Next): unknown {
   if (e.code === "kit_not_bought" && !e.human) return e;
   const opensUtc = typeof e.data?.opens_utc === "string" ? e.data.opens_utc : null;
   const lock = typeof e.data?.kit_lock === "string" ? e.data.kit_lock : undefined;
-  const clearing = lock === undefined ? opensUtc !== null : lock === "clearing";
+  const clearing = opensUtc !== null && (lock === undefined || lock === "clearing");
   if (e.code === "payment_not_cleared" && !clearing) return e;
-  // The pull's own block carries the run's validated page (its workspace's), so the hint names the same page.
-  const page = typeof e.human?.link === "string" ? e.human.link : undefined;
-  const hint = kitPayHint(e.code, id, { opensUtc, clearing, again: nextLine(same, true), page });
+  // A clearing payment has no human block. Keep the page of the original workspace.
+  const page = suppliedOrderPage(e.human?.link ?? ("kitPage" in e ? e.kitPage : undefined), id);
+  const hint = kitPayHint(e.code, id, { opensUtc, again: nextLine(same, true), page });
   return new CliError(e.code, e.message, e.exit, hint, { data: e.data, human: e.human, next: [runUntilDone(id), same] });
 }
 
@@ -330,8 +335,16 @@ export function deploy(...args: Parameters<typeof deployOnce>): Promise<Result> 
   });
 }
 
-async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: string; model?: string; resumeKit?: string; on?: string; gpu?: string; io: Io; start?: boolean; yes?: boolean; stop?: boolean; stopInstance?: string; port?: number; allowUnread?: boolean; noSend?: boolean },
+// Pull may return a path through a parent link. Check resolves it to the installed folder.
+function sameCheckedFolder(requested: string, checked: string): boolean {
+  if (requested === checked) return true;
+  try { return realpathSync(requested) === checked; } catch { return false; }
+}
+
+async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: boolean; dir?: string; model?: string; resumeKit?: string; on?: string; gpu?: string; io: Io; start?: boolean; yes?: boolean; stop?: boolean; stopInstance?: string; port?: number; allowUnread?: boolean; noSend?: boolean },
   steps: DeploySteps = REAL, system: StartSystem = REAL_SYSTEM): Promise<Result> {
+  checkExpectedKit(o.expectKit);
+  if (o.expectKit !== undefined && o.stop) throw usage("--stop uses the original launch record. Keep the Stop command unchanged.");
   if (o.on !== undefined && !(ON_WORDS as readonly string[]).includes(o.on)) throw usage("--on takes here or rightnow.");
   // A key can download but cannot post. Choose the existing local-only path before any
   // warm, and keep --no-send on retries even if another shell later runs the printed line.
@@ -346,12 +359,12 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
     throw usage("--resume-kit needs the verification reference from the previous command and the exact absolute --dir and --model folders. It only reads verification status.");
   }
   const noSend = polling || key || o.noSend === true;
-  if (o.on === "rightnow") throw new CliError("not_open_yet", "Deploy on RightNow GPUs is coming soon.", "usage", `${nextLine(again(o.id, undefined, undefined, o.gpu, noSend))} deploys on this machine.`);
+  if (o.on === "rightnow") throw new CliError("not_open_yet", "RightNow does not host kits. A kit runs on your own GPUs.", "usage", `${nextLine(again(o.id, undefined, undefined, o.gpu, noSend, false, o.expectKit))} deploys on this machine.`);
   // --start and --yes are typed together, after the person said yes: neither implies the other, and nothing sets them.
   // The refusal names this call's line with both, as deploy builds its start line.
   if (o.start === true && o.yes !== true) {
     const both = nextLine(nextStep(["deploy"], { name: "id", value: o.id }, {
-      ...(o.dir ? { dir: o.dir } : {}), ...(o.model ? { model: o.model } : {}), ...(o.gpu ? { gpu: o.gpu } : {}), start: true, yes: true,
+      ...(o.dir ? { dir: o.dir } : {}), ...(o.model ? { model: o.model } : {}), ...(o.gpu ? { gpu: o.gpu } : {}), "expect-kit": o.expectKit, start: true, yes: true,
       ...(o.port !== undefined ? { port: String(o.port) } : {}), ...(noSend ? { "no-send": true } : {}),
     }));
     throw Object.assign(usage("--start needs --yes with it.", `Type both only after the person said yes to starting the kit: ${both}`), { person: `Type both once you are sure: ${both}` });
@@ -367,7 +380,7 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
   const dir = resolve(pathArg(o.dir ?? join(homeFolder(), "rightnow", o.id)));
   if (o.stop === true) return stopKit({ id: o.id, kitDir: dir, io: o.io, instance: o.stopInstance }, system);
   // The same deploy, as typed on the Linux machine with the GPUs: its own default folder, and the GPU type when given.
-  const there = () => onGpuMachine(o.id, o.gpu, noSend);
+  const there = () => onGpuMachine(o.id, o.gpu, noSend, o.expectKit);
   // Off Linux nothing is pulled: the kit can never run here, so exit 8 ends an agent's loop at once, with the way there.
   requireLinux(o.id, system.platform, LINUX_ONLY, onLinuxHint(there(), "Nothing was downloaded."));
   // Linux with no GPU driver's device file: the same dead end caught before anything is downloaded. This is where
@@ -380,7 +393,8 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
   let kitDir = dir;
   // --no-send goes with every line this deploy hands on, so a person's no to sending holds through each retry.
   // Build this after the pull. A slug-only request can learn its API workspace ID there.
-  const retry = () => again(o.id, o.dir, o.model, o.gpu, noSend, o.backgroundWarm);
+  const repeat = (folder?: string, model?: string) => again(o.id, folder, model, o.gpu, noSend, o.backgroundWarm, o.expectKit);
+  const retry = () => repeat(o.dir, o.model);
   const end = (state: DeployState, data: Record<string, unknown>, text: string, more: Partial<Result> = {}): Result => {
     // Verification can be replaced during a read or while preparing the previews.
     if (polling && attempt() !== o.resumeKit) throw replaced();
@@ -404,7 +418,9 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
   const exact = existsSync(join(dir, MANIFEST_FILE));
   if (polling && !exact) throw new CliError("kit_not_found", "The requested kit folder is missing or is a kit home.", "not_found");
   const homeId = exact ? null : homeRun(dir);
-  const throughHome = homeId === o.id && (o.gpu === undefined || o.start === true);
+  // The home's current kit can predate the offer. A selected download must
+  // ask for the signed kit again. Start only examines the installed copy.
+  const throughHome = homeId === o.id && ((o.gpu === undefined && o.expectKit === undefined) || o.start === true);
   if (exact || throughHome) {
     log.push({ step: "pull", result: "skipped" });
   } else {
@@ -418,10 +434,12 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
     }
     // An explicitly shared home already uses the signed list to identify the exact child.
     // Start may only check that installed copy, never fetch or repair a replacement.
-    if (o.start && !homeId) throw new CliError("start_refused", "The reviewed kit folder is no longer available.", "refused",
+    if (o.start && (!homeId || o.expectKit !== undefined)) throw new CliError("start_refused", "The reviewed kit folder is no longer available.", "refused",
       "Nothing was downloaded or started. Check the kit folder and review the deployment again.");
     try {
-      pulled = record((await steps.pull(o.id, dir, o.io, o.gpu, noSend || o.start === true, o.start === true)).data);
+      pulled = record((await steps.pull(o.id, dir, o.io, o.gpu, noSend || o.start === true, o.start === true, o.expectKit)).data);
+      if (o.expectKit !== undefined && (pulled.run_id !== o.id || pulled.kit_id !== o.expectKit ||
+          typeof pulled.kit_dir !== "string" || !isAbsolute(pulled.kit_dir))) throw kitSelectionChanged(o.expectKit, pulled.kit_id);
       if (o.start && (pulled.already !== true || typeof pulled.kit_dir !== "string")) {
         throw new CliError("start_refused", "The installed kit could not be confirmed.", "refused",
           "Review the exact kit folder and model before starting.");
@@ -446,6 +464,8 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
   }
   // Keep one checked kit through verify, both line previews and the final recheck.
   const checkedDir = typeof checked.kit_dir === "string" && isAbsolute(checked.kit_dir) ? checked.kit_dir : undefined;
+  if (o.expectKit !== undefined && (checked.kit_id !== o.expectKit || !checkedDir ||
+      (!throughHome && !sameCheckedFolder(kitDir, checkedDir)))) throw kitSelectionChanged(o.expectKit, checked.kit_id);
   if (o.start && pulled.kit_id !== undefined && (pulled.kit_id !== checked.kit_id || pulled.kit_dir !== checkedDir)) {
     throw new CliError("start_refused", "The installed kit changed during the check.", "refused",
       "Nothing was started. Review the exact kit folder and model.");
@@ -455,7 +475,7 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
   // A private kit names no model, only its selection (kit check's data.private_model).
   const privateKit = typeof record(checked.private_model).alias === "string";
   const model = checkedDir && checkedModel && isAbsolute(checkedModel) ? checkedModel : o.model ?? checkedModel;
-  const next = [checkedDir ? again(o.id, checkedDir, model ?? undefined, o.gpu, noSend, o.backgroundWarm) : retry()];
+  const next = [checkedDir ? repeat(checkedDir, model ?? undefined) : retry()];
   const kitId = typeof checked.kit_id === "string" && ID.test(checked.kit_id) ? checked.kit_id : undefined;
   const replaced = () => new CliError("verify_not_run", "The original verification could not be confirmed.", "not_found",
     "Check the original kit and model folders before starting another verification.");
@@ -483,7 +503,7 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
       throw replaced();
     }
     return nextStep(["deploy"], { name: "id", value: o.id }, {
-      dir: checkedDir, model: checkedModel, "resume-kit": ref, gpu: o.gpu, "no-send": true,
+      dir: checkedDir, model: checkedModel, "resume-kit": ref, gpu: o.gpu, "expect-kit": o.expectKit, "no-send": true,
     });
   };
   // A direct kit directory skips pull. Its checked order is from the verified manifest.
@@ -502,7 +522,7 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
   // --no-send rides on it too: a start refused for want of a kept verify names a verify, which must not send.
   const startDir = resolve(kitDir) !== dir ? resolve(kitDir) : o.dir !== undefined ? dir : undefined;
   const startLine = (model: string, port: number | string | undefined = o.port): string => nextLine(nextStep(["deploy"], { name: "id", value: o.id }, {
-    ...(startDir !== undefined ? { dir: startDir } : {}), model, ...(o.gpu !== undefined ? { gpu: o.gpu } : {}), start: true, yes: true,
+    ...(startDir !== undefined ? { dir: startDir } : {}), model, ...(o.gpu !== undefined ? { gpu: o.gpu } : {}), "expect-kit": o.expectKit, start: true, yes: true,
     ...(port !== undefined ? { port: String(port) } : {}), ...(noSend ? { "no-send": true } : {}),
   }));
   // In a terminal: the steps this call took, then what comes next. The next line a person reads is worked out here, for
@@ -521,7 +541,7 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
     // An agent can pass --model itself, so this is not a step only a person takes: the neutral mark, never the yellow one.
     // A person who typed --start --yes reads the same start line back, with the model's folder to fill in. No next: the
     // same line without --model would only come back here. data.input asks for the one value that is missing.
-    const ask = o.start === true ? startLine(MODEL_ASK) : nextLine(again(o.id, checkedDir ?? o.dir, MODEL_ASK, o.gpu, noSend, o.backgroundWarm));
+    const ask = o.start === true ? startLine(MODEL_ASK) : nextLine(repeat(checkedDir ?? o.dir, MODEL_ASK));
     const input = { name: "model", flag: "--model", value: "model_dir", line: ask };
     // A private kit names no model: the folder is the person's own copy of the files their order selected.
     const give = privateKit ? "Give the folder that holds exactly the files your order selected. RightNow never downloads a private model."
@@ -533,7 +553,7 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
   if (checked.model_matches === "false") {
     const pinned = typeof record(checked.model).revision === "string" ? (record(checked.model).revision as string) : null;
     throw new CliError("model_revision_differs", "That model folder holds another revision than the one the kit pins.", "usage",
-      `Nothing was started or measured. Give the folder of revision ${pinned ?? "the kit pins (kit check names it)"} with --model: ${nextLine(again(o.id, checkedDir ?? o.dir, MODEL_ASK, o.gpu, noSend, o.backgroundWarm))}`,
+      `Nothing was started or measured. Give the folder of revision ${pinned ?? "the kit pins (kit check names it)"} with --model: ${nextLine(repeat(checkedDir ?? o.dir, MODEL_ASK))}`,
       { data: { run: o.id, kit_dir: kitDir, model_dir: model, revision: pinned } });
   }
   // A private kit's folder that cannot match the files its order selected (kit check read its entries): nothing is
@@ -591,7 +611,7 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
     // of other weights, or one a CLI before 2.6.11 kept for a folder that is not the pinned snapshot) it warms nothing
     // and starts no verify. The line it names is this deploy without --start, which verifies this folder first.
     if (o.start === true) {
-      const verify = again(o.id, checkedDir ?? o.dir, model, o.gpu, noSend);
+      const verify = repeat(checkedDir ?? o.dir, model);
       throw new CliError("start_refused", "No verify of this kit is kept for this model folder, so deploy starts nothing.", "refused",
         `Nothing was started or measured. Verify the kit on this model folder first: ${nextLine(verify)}. Then start it again.`,
         { next: [verify], data: { run: o.id, kit_dir: kitDir, model_dir: model, reason: typeof e.data?.reason === "string" ? e.data.reason : null } });
@@ -695,12 +715,20 @@ async function deployOnce(o: { id: string; backgroundWarm?: boolean; dir?: strin
     const missing = kept.missing.length > 0 ? { missing_loads: kept.missing } : {};
     const reason = kept.why === "report_mismatch" && engineCheck
       ? [`${m.failed} Nothing was started.`, ...engineCheck] : [notVerifiedLine(kept)];
+    // The report on this machine says why and holds the numbers. Reading it measures nothing and starts nothing.
+    // Offered for a check that ran and gave its verdict. Every other reason is about whose report this is, and a report
+    // that may already have been sent is settled on the run first.
+    const report = kept.why === "program" && !uncertain ? nextStep(["kit", "verify"], { name: "dir", value: checkedDir ?? kitDir }, { model: modelPath ?? undefined, last: true }) : undefined;
+    const steps = [...(read ? [read] : []), ...(report ? [report] : [])];
     return end("not_verified", { model_dir: model, ...verdicts, why: kept.why, ...missing, rollback_line: stock, ...recovery },
       // The program's own note is quoted as it wrote it (masked and cleaned, kit/run.ts), never read as an instruction.
       told([...reason, ...notice, ...runningNote, ...rows([
-        ["Your server", "keeps running as it is"], ["Stop the existing process", stopIt], ["Roll back", stock],
+        // Nothing was started, so there is nothing to roll back after a failed check. data.rollback_line keeps the line.
+        ["Your server", "keeps running as it is"], ["Stop the existing process", stopIt], ["Roll back", report ? null : stock],
+        ["Read its numbers", report ? nextLine(report) : null],
+        ["A new check", report ? "needs your yes and idle GPUs. Deploy alone reads this one again" : null],
         ["Its note", kept.why === "program" && kept.note ? `"${kept.note}"` : null],
-      ])], null), { exit: "refused", ...(read ? { next: [read] } : {}) });
+      ])], null), { exit: "refused", ...(steps.length ? { next: steps } : {}) });
   }
 
   const reportDir = checkedDir ?? resolve(kitDir);
@@ -986,6 +1014,7 @@ function notVerifiedLine(k: ReturnType<typeof keptVerify>): string {
   if (k.why === "gpu_differs" && k.latest === "unknown") return `${failed} The GPU could not be read during verification. Run rightnow doctor on the machine with the GPUs. Nothing was started.`;
   if (k.why === "gpu_differs" && k.latest === "false") return `${failed} The GPU no longer matches this kit. Run rightnow kit check with this kit folder on the intended machine. Nothing was started.`;
   if (k.why === "gpu_differs") return `${failed} This machine's GPU is not read as the one the kit was made for, so its verify does not count here. Nothing was started.`;
+  if (k.program === "not_comparable") return `${failed} The check could not compare the kit with stock fairly here, so it gave no verdict. Nothing was started.`;
   return `${failed} Verify did not pass on this machine: ${k.program?.replace(/_/g, " ") ?? "no verdict"}. Nothing was started.`;
 }
 
@@ -999,15 +1028,16 @@ export function deployModeHint(has: (flag: string) => boolean): string | undefin
 
 export const DEPLOY_COMMAND: Command = {
   words: ["deploy"],
-  summary: "Take a paid kit to ready to serve on this machine, following the returned next step while verification runs: pull, check, warm, verify (in the background), then the line that starts it beside your running server, or in its place when the kit needs every GPU here (data.switch). A private kit is verified first, and its start warms it. By default, a new verification sends its measurements to your run. Use --no-send to keep measurements and error reports here. A machine that cannot serve the kit ends it with exit 8 (kit_os or kit_does_not_fit), and so do fewer free GPUs than the kit needs (needs_free_gpu: the person stops what serves on them). A verify that did not pass ends it with exit 3 (data.state not_verified). It never stops a server, and starts the kit only with --start --yes typed in your own shell. --on rightnow (deploy on RightNow GPUs) is coming soon.",
+  summary: "Take a paid kit to ready to serve on this machine, following the returned next step while verification runs: pull, check, warm, verify (in the background), then the line that starts it beside your running server, or in its place when the kit needs every GPU here (data.switch). A private kit is verified first, and its start warms it. By default, a new verification sends its measurements to your run. Use --no-send to keep measurements and error reports here. A machine that cannot serve the kit ends it with exit 8 (kit_os or kit_does_not_fit), and so do fewer free GPUs than the kit needs (needs_free_gpu: the person stops what serves on them). A verify that did not pass ends it with exit 3 (data.state not_verified). It never stops a server, and starts the kit only with --start --yes typed in your own shell. RightNow does not host kits, so --on rightnow is refused.",
   params: [
     { name: "id", type: "string", positional: true, required: true, description: "The run id." },
     { name: "dir", type: "string", description: "Where the kit lives (default ~/rightnow/RUN)." },
     { name: "model", type: "string", description: "The model's local folder (default: the one kit check finds). The CLI never downloads weights." },
+    EXPECT_KIT_PARAM,
     { name: "resume-kit", type: "string", description: "Read only the original verification. Copy the returned reference and both absolute folders unchanged." },
     { name: "background-warm", type: "boolean", description: "Ask first. Let a public kit warm up and verify in one background process, even after disconnect. Use only on the initial check." },
     { name: "gpu", type: "string", description: "The GPU type whose kit to deploy, one kit per GPU type (default: the run's best fit)." },
-    { name: "on", type: "string", enum: [...ON_WORDS], description: "here (this machine, the default) or rightnow (RightNow GPUs, coming soon)." },
+    { name: "on", type: "string", enum: [...ON_WORDS], description: "here (this machine, the default). rightnow is refused: RightNow does not host kits." },
     { name: "start", type: "boolean", mcp: false, description: "Start the verified kit on 127.0.0.1 and its own port, after the kit is checked again: beside your running server, or in its place when the kit needs every GPU here and you stopped what serves on them. Only in your own shell, only with --yes typed with it, never as root. It never stops your server." },
     { name: "yes", type: "boolean", mcp: false, description: "Goes with --start: the person said yes to starting the kit. Neither flag implies the other." },
     { name: "port", type: "number", mcp: false, description: "With --start: the port to start the kit on, 1024 to 65535 (default: the kit's own). A taken port is refused." },
@@ -1021,14 +1051,14 @@ export const DEPLOY_COMMAND: Command = {
   readOnly: false,
   changesMachine: true,
   run: downloadCommand(async (p: Parsed, io: Io): Promise<Result> => {
-    only(p, ["dir", "model", "resume-kit", "background-warm", "on", "gpu", "start", "yes", "stop", "stop-instance", "port", "no-send", "workspace", "workspace-id", ALLOW_UNREAD_PARAM.name]);
+    only(p, ["dir", "model", "expect-kit", "resume-kit", "background-warm", "on", "gpu", "start", "yes", "stop", "stop-instance", "port", "no-send", "workspace", "workspace-id", ALLOW_UNREAD_PARAM.name]);
     const id = positional(p, 1, "run id");
     const hint = kitKeySet(process.env) ? KIT_RUN_SELECTION_HINT : deployModeHint(flag => p.flags.has(flag));
     requireRunSelection(id, hint);
     if (!ID.test(id)) throw usage("That is not a run id.", hint ?? "Find it with: rightnow runs --json");
     const gpu = str(p, "gpu")?.toLowerCase();
     if (gpu !== undefined && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(gpu)) throw usage("--gpu takes a GPU type as RightNow names it, such as b200.");
-    return deploy({ id, backgroundWarm: bool(p, "background-warm"), dir: str(p, "dir"), model: str(p, "model"), resumeKit: str(p, "resume-kit"), on: str(p, "on"), ...(gpu !== undefined ? { gpu } : {}), io,
+    return deploy({ id, expectKit: str(p, "expect-kit"), backgroundWarm: bool(p, "background-warm"), dir: str(p, "dir"), model: str(p, "model"), resumeKit: str(p, "resume-kit"), on: str(p, "on"), ...(gpu !== undefined ? { gpu } : {}), io,
       start: bool(p, "start"), yes: bool(p, "yes"), stop: bool(p, "stop"), stopInstance: str(p, "stop-instance"), port: num(p, "port", 1024, 65535), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), noSend: bool(p, "no-send") });
   }, 1),
 };

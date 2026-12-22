@@ -1,14 +1,16 @@
 import { EXIT } from "../src/core/errors.ts";
+import { START_STOPS } from "../src/api/client.ts";
 import { HUMAN_ACTIONS, RESULT_SCHEMA, resultHeaderSchema } from "../src/core/output.ts";
 import { LOG_SOURCES, PAGE_MAX } from "../src/logs/logs.ts";
 import { CATALOG_OUTPUTS, OUTCOMES } from "../src/remote.ts";
+import { WHY_EXACT } from "../src/why-exact.ts";
 
 // These schemas describe results, never outbound requests. An older reader
 // can ignore an extra field. Missing, null, false and zero are distinct.
 const string = { type: "string" };
 const retryAt = {
   type: "string", format: "date-time", pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
-  description: "Only for shop_full. Earliest UTC time to check again with permission. Never repeat a submission.",
+  description: "Only for shop_full, setup_stopped, model_stopped or faults_today. Earliest UTC time to check again with permission. Never repeat a submission.",
 };
 const nullableString = { type: ["string", "null"] };
 const flag = { type: "boolean" };
@@ -72,7 +74,7 @@ export const resultSchema = {
                 description: "For gpu_count_not_run only. Ascending choices for the first GPU type. Ask the person to choose before another check." },
               start_unconfirmed: { ...flag, description: "Stop and confirm the original workspace and run ID. Never repeat the submission." },
               connect_url: { ...string, description: "When supplied for a missing connection or permission, show the owner this exact page. Never open it or repeat the submission automatically." },
-              kit_lock: { ...string, description: "On kit_not_ready, sale_not_open ends the attempt. Do not wait, pay or pull again." },
+              kit_lock: { ...string, description: "On kit_not_ready, sale_not_open ends the attempt. On no_kit, returned means the kit price went back to the paying balance. Do not wait, pay or pull again. On payment_not_cleared, only a valid opens_utc gives a time to check again." },
               model_sent: flag,
             } },
           },
@@ -98,7 +100,7 @@ const startReview = {
   ...object, required: ["different", "unconfirmed"],
   properties: {
     different: { ...strings, description: "Settings that do not match the request." },
-    unconfirmed: { ...strings, description: "Settings the page or run did not confirm." },
+    unconfirmed: { ...strings, description: "Settings the page or run did not confirm. baseline: the page leaves out the person's own measurements." },
   },
 };
 const start = {
@@ -150,7 +152,7 @@ function data(properties: Properties, ...required: string[]) {
 }
 
 export const dataSchemas: Record<string, ReturnType<typeof data>> = {
-  help: data({ version: string, commands: list }),
+  help: data({ version: string, commands: list, details: { ...string, description: "Present on the list of all commands, which holds names and one sentence each. Run this for one command's own flags." } }),
   version: data({
     version: string,
     target: { ...nullableString, description: "OS and CPU family of the command. Linux does not distinguish libc variants." },
@@ -195,13 +197,22 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
     } },
   } }, "gpus"),
   check: data({ dry_run: flag, sent: flag, workspace_checked: flag, body: object, model: nullableString, count: { type: ["integer", "null"] },
+    preference_source: { type: "string", enum: ["default", "supplied"],
+      description: "Local previews only. The CLI used its default when preference was omitted. Supplied means the argument was present, even if it matched the default." },
     at_most_cents: { ...count, description: "Estimated run limit in US cents. Show At most once in USD with two decimals. If absent, the price is unavailable. The owner reviews the final limit before Start." },
+    compiled_kit_included: { ...yes, description: "Only present when this run's price includes the compiled kit if the run produces one. Absent, the kit is a second payment after the result. Never authorizes a download." },
+    why_exact: { ...string, enum: WHY_EXACT, description: "The exact reason a run cannot start. next_step says it with its one step, in the words the dashboard uses." },
+    kit_payment: { ...string, enum: ["included", "second_payment"], description: "How a kit of this run is paid for: in the run's price, or a second payment after the result. Say it before Start." },
     reach: string, why: nullableString, step, ...start,
-    start_stop: { ...string, enum: ["shop_full", "shop_closed", "payer_only", "payment_disputed"], description: "Only when start_open is false. Keep the settings and stop." },
+    about_run: { type: "array", items: string, description: "What this run measures, how it ends and what its kit needs. Show each line before Start." },
+    before_start: { ...string, description: "Show this notice before discussing funding or Start. An estimate alone cannot confirm the engine can run the model." },
+    next_step: { ...string, description: "The one thing to do next, in words. Only present when no command in next can be run as it is." },
+    start_stop: { ...string, enum: START_STOPS, description: "Only when start_open is false. Keep the settings and stop." },
     retry_at: retryAt,
     start_needs: { type: "string", enum: ["hardware", "target"], description: "Stop and ask for one GPU type and count, or a target and simultaneous request count. Check the revised selection only with approval." },
     model_public: { ...flag, description: "Only true permits a model name in a Start link. With false, use a supplied review page exactly as given and stop." } }),
   optimize: data({ id: string, state: string, step, run_state: string, asked: flag, ...start, hf_revision: runRevision,
+    compiled_kit_included: { ...yes, description: "Only present when this run's price includes the compiled kit if the run produces one. Absent, the kit is a second payment after the result. Never authorizes a download." },
     started: { type: ["boolean", "null"], description: "Null means the outcome is unknown. Do not submit again." },
     start_state: { type: "string", enum: ["started", "ended", "pending"], description: "Pending means the last check was still waiting for Start. Only use the same returned status read with approval. Started confirms the run ID. Ended means the last Start press was declined. It says nothing about a later press. Stop without submitting again. Check review_required before continuing." },
     start_unconfirmed: flag, waited_s: number, lookup_requires_permission: flag, stopped }),
@@ -211,7 +222,10 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
     workspace }, "items", "more"),
   run: data({ id: string, state: string, step, run_url: string, hf_revision: runRevision,
     outcome: { ...string, enum: OUTCOMES, description: "For a wait until done, look up this outcome in run_wait_exits. Do not infer an outcome from the exit." },
-    changed: flag, settled: flag, kit_state: string, kit: nullableObject, result, review_required: review, stopped }),
+    changed: flag, settled: flag, kit_state: string, kit: nullableObject, result, review_required: review, stopped,
+    compiled_kit_included: { ...yes, description: "Only present for matching ready views. Never authorizes a download." },
+    kit_delivery: { type: "object", required: ["state", "reason"], additionalProperties: false,
+      properties: { state: { const: "ready" }, reason: { type: "null" } } } }),
   logs: data({ run: string, events: list, following: flag, left_out: count, stopped, search_applied: flag,
     limit: { type: "integer", minimum: 1, maximum: PAGE_MAX, description: "Requested page size before local filters. Only present with limit." },
     more: { ...flag, description: "Only with limit. More events are available in this attempt, even if no rows matched. Wait poll_after_s seconds, then pass data.next as after with the same limit and filters." },
@@ -240,6 +254,10 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
         description: "The recorded kit and model folder pair matches that selection's saved check. Null means unknown." },
     } } }),
   "kit check": data({ ...kit, kit_id: string, bytes: count, files: count,
+    leftovers: { ...strings, description: "Python bytecode folders found in the kit. Nothing reads them. The next start removes them." },
+    driver_cache: { ...string, const: "not_signed", description: "The GPU driver's cache folder is there. It was made on a machine, so the kit's signature does not cover it." },
+    needs: { ...string, const: "model", description: "Present when the next step needs the local folder with this model's weights. next_step says what to ask the person." },
+    next_step: string,
     verify_blocked: { ...string, const: "cli_outdated", description: "The files passed inspection, but this CLI cannot read the verification format. Stop and check the same folder with a compatible CLI." },
     metric: { enum: ["tok_s_per_user", null], description: "A first version kit's unit by its id, or null when it names none. Always null for a kit that carries its own measure record: read measure instead." },
     measure: { ...object, required: ["id", "unit", "better", "statistic", "event", "load"],

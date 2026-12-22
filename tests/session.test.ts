@@ -1824,7 +1824,7 @@ describe("a refresh or a device poll whose answer is lost on the way", () => {
     }
   });
 
-  test("a device poll whose answer and repeat are both lost: the next login that reads the code as used starts a new code, never a refusal", async () => {
+  test("a device poll whose answer and repeat are both lost: the same wait reads the code as used and starts a new one, never a refusal", async () => {
     Object.assign(ISSUE, { timeoutMs: 1_500, againMs: 200 });
     // Both answers to the poll that redeemed the code are lost (504), and RightNow refuses any later poll of it.
     const front = await losing("/device/token", "504", "refused", 2);
@@ -1833,23 +1833,48 @@ describe("a refresh or a device poll whose answer is lost on the way", () => {
       const started = await start(api.url, env, "testbox", Date.now());
       api.approve();
       const first = await poll(front.url, env, { ...started, fresh: false }, 5).then(() => null, (e: unknown) => e as { code?: string; spentHere?: boolean });
-      // That wait ends as its repeat did, and the code's record stays, marked as one a lost answer may have used.
-      expect(first?.code).toBe("server");
-      expect(first?.spentHere).toBeUndefined();
-      expect(front.sends).toHaveLength(2);
-      expect(store.readPending(env)).toMatchObject({ device_code: started.pending.device_code, lost: true });
-      // The next login waits on the same code, reads it as used, and starts a new one at once.
-      const again = await start(api.url, env, "testbox", Date.now());
-      expect([again.fresh, again.pending.device_code]).toEqual([false, started.pending.device_code]);
-      const err = await poll(front.url, env, again, 5).then(() => null, (e: unknown) => e as { code?: string; message?: string; spentHere?: boolean });
-      expect(err?.code).toBe("code_expired");
-      expect(err?.message).toBe("This sign-in's code was used by an answer that was lost on the way, so it cannot sign in.");
-      expect(err?.spentHere).toBe(true);
+      // The wait goes on after the repeat was lost too. Its next poll reads the code as used, by an answer that was lost.
+      expect(first).toMatchObject({ code: "code_expired", spentHere: true,
+        message: "This sign-in's code was used by an answer that was lost on the way, so it cannot sign in." });
       expect(front.sends).toHaveLength(3);
       expect(store.readPending(env)).toBeNull();
     } finally {
       Object.assign(ISSUE, timing);
       front.stop();
+    }
+  });
+
+  test("a wait for the owner rides out a fault of the site, keeps the code, and signs in once they approve", async () => {
+    Object.assign(ISSUE, { timeoutMs: 1_500, againMs: 10 });
+    let polls = 0, down = 6;
+    const site = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const u = new URL(req.url);
+      if (u.pathname === "/device/token") {
+        polls++;
+        if (down-- > 0) return new Response("<html>gateway</html>", { status: 502, headers: { "Content-Type": "text/html" } });
+        api.approve();
+      }
+      return fetch(api.url + u.pathname, { method: req.method, headers: req.headers, body: req.method === "GET" ? undefined : await req.text() });
+    } });
+    const base = `http://127.0.0.1:${site.port}`;
+    const env = { RIGHTNOW_API_URL: base, RIGHTNOW_CONFIG_DIR: join(dir, "config-blip"), RIGHTNOW_KEYCHAIN: "off" };
+    let t = 0;
+    const clock = { now: () => Date.now() + t, sleep: async (ms: number) => { t += ms; } };
+    try {
+      const started = await start(api.url, env, "testbox", Date.now());
+      const r = await poll(base, env, { ...started, fresh: false }, 90, clock);
+      expect(r.state).toBe("signed_in");
+      expect(polls).toBe(7);
+      // Nothing answered in the whole wait: that is a connection to look at, and the code stays for the next call.
+      const quiet = { ...env, RIGHTNOW_CONFIG_DIR: join(dir, "config-blip-all") };
+      const second = await start(api.url, quiet, "testbox", Date.now());
+      down = 1_000;
+      const err = await poll(base, quiet, { ...second, fresh: false }, 30, clock).then(() => null, (e: unknown) => e as { code?: string });
+      expect(err?.code).toBe("server");
+      expect(store.readPending(quiet)).toMatchObject({ device_code: second.pending.device_code });
+    } finally {
+      Object.assign(ISSUE, timing);
+      site.stop(true);
     }
   });
 });

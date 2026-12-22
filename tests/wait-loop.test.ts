@@ -7,7 +7,7 @@ import * as auth from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
-import { nextStep, type Io, type Next, type Result } from "../src/core/output.ts";
+import { BEFORE_START, nextStep, type Io, type Next, type Result } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
 import { firstRead, OUTCOME_EXIT, outcomeOf, readRun, RUN_POLL_MS, waitForRun, watchRun, type WaitClock, type Waited } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -149,7 +149,7 @@ describe("only a recognized owner step can prompt the person", () => {
     const read = await cli(["run", id, "--json"]);
     const settings = waitSettings(read.doc.next[0]);
     expect(read.doc.human).toEqual({ action: "pay", run: id, link,
-      say: `Only the workspace owner can add funds to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`,
+      say: `${BEFORE_START} Only the workspace owner can add funds to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`,
       wait_command: `rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
     expect(read.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([read.doc.human.wait_command]);
     const w = await cli(["run", id, "--wait", "--until", "done", "--timeout", "2", "--json"]);
@@ -184,6 +184,23 @@ describe("only a recognized owner step can prompt the person", () => {
     expect((await cli(["run", id, "--json"])).doc.human).toBeUndefined();
     api.runAnswers.delete(id);
   });
+
+  test("a step of the owner's that this CLI does not know ends the wait at once, and is never said as a payment", async () => {
+    const id = "run_own0006";
+    const row = (code: string, who: string, n: number) => ({ id, state: "waiting", kit_state: "locked", waiting_on: "none", step: step(code, who), trace: { accepted: true, rows: n }, run_url: PAGE_WS + id });
+    const f = front(() => null, n => Response.json(n < 2 ? row("in_review", "us", 1) : row("sign_contract", "owner", 1)));
+    try {
+      const io = ioFor();
+      const began = Date.now();
+      const r = (await runIn(f.url, [id, "--wait", "--until", "done", "--timeout", "60"], io)) as Result;
+      expect(Date.now() - began).toBeLessThan(40_000);
+      expect(r).toMatchObject({ exit: "payment", data: { id, outcome: "review", review_required: true, settled: false } });
+      expect(r.next).toBeUndefined();
+      expect(r.human).toBeUndefined();
+      expect(r.text).toContain("This run is waiting for its owner, so this command stopped. The run page shows the next step.");
+      expect(r.text + io.lines.join("\n")).not.toMatch(/Your step:|sign_contract|time limit/);
+    } finally { f.stop(); }
+  }, 60_000);
 
   test("unknown and missing steps keep the wait and watch free of payment prompts", async () => {
     const id = "run_own0005";

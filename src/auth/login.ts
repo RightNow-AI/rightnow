@@ -319,6 +319,10 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
   const dropOurs = (): Promise<unknown> => store.dropPending(ours, env).catch(() => false);
   /** The last poll's first answer was lost on the way, and its repeat read the code as used: that lost answer used it. */
   let lostAnswer = false;
+  // An answer lost in an earlier poll of this same wait: the code it may have spent is no refusal later on.
+  let lostBefore = false;
+  let reached = false;
+  let lastLost: unknown;
   /**
    * One poll of the server: this code's sign-in once it is approved, saved with the code's hash beside it (so a second
    * terminal on this code finds it), else the server's error word. It is saved only while the pending record still
@@ -352,7 +356,10 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
       }, (ms) => clock.sleep(ms), () => (lost = true)).catch(async (e: unknown) => {
         // The repeat got no answer either, so the first may have redeemed the code: the record says so, and a later
         // wait that reads the code as used starts a new code at once (spentHere), never a refusal.
-        if (lost) await store.putPending({ ...pending, interval, lost: true }, env, ours).catch(() => false);
+        if (lost) {
+          lostBefore = true;
+          await store.putPending({ ...pending, interval, lost: true }, env, ours).catch(() => false);
+        }
         throw e;
       });
       if (r.status !== 200) {
@@ -417,7 +424,7 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
     // Used by this poll's own answer, lost on the way, where RightNow could not answer the repeat with its pair, or by
     // an earlier poll here whose answer and repeat were both lost (pending.lost): no refusal either. The record is gone,
     // and the login starts a new code at once (spentHere).
-    if (word === "invalid_grant" && (lostAnswer || pending.lost === true)) {
+    if (word === "invalid_grant" && (lostAnswer || lostBefore || pending.lost === true)) {
       throw Object.assign(endedSignIn("code_expired", "This sign-in's code was used by an answer that was lost on the way, so it cannot sign in.", retry),
         { spentHere: true });
     }
@@ -436,7 +443,20 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
       if (signal?.aborted) return { state: "pending", pending: { ...pending, interval } };
     }
     wait = true;
-    const a = await ask();
+    let a: Polled | string;
+    try {
+      a = await ask();
+      reached = true;
+    } catch (e) {
+      // RightNow was not reached, or asked to wait. The code is still good and the owner can be pressing Authorize now:
+      // the wait goes on until its own time or the code's ends. A certificate no trust store knows is no blip.
+      const ms = blipMs(e, interval * 1000);
+      if (ms === null || signal?.aborted) throw e;
+      lastLost = e;
+      if (clock.now() + ms > until) break;
+      if (ms > interval * 1000) await pause(clock, ms - interval * 1000, signal);
+      continue;
+    }
     if (typeof a !== "string") return a;
     if ((a === "authorization_pending" || a === "slow_down") && clock.now() < expires - 1000) o.onPending?.();
     if (a === "authorization_pending") continue;
@@ -444,7 +464,7 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
       interval = Math.min(60, interval + 5);
       // Under the lock a sign-out takes too, and only while the record still names this code: a rewrite never brings
       // back a record a sign-out or a newer sign-in cleared, so a late approval of this code never signs in again.
-      await store.putPending({ ...pending, interval }, env, ours).catch(() => false);
+      await store.putPending({ ...pending, interval, ...(lostBefore ? { lost: true } : {}) }, env, ours).catch(() => false);
       continue;
     }
     return ended(a);
@@ -456,7 +476,18 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
     if (typeof a !== "string") return a;
     return ended(a === "authorization_pending" || a === "slow_down" ? "expired_token" : a);
   }
+  // Not one answer in the whole wait: that is a connection to look at, not a person to wait for.
+  if (!reached && lastLost !== undefined) throw lastLost;
   return { state: "pending", pending: { ...pending, interval } };
+}
+
+/** How long to pause after a poll that got no answer, or null when waiting cannot help. */
+function blipMs(e: unknown, intervalMs: number): number | null {
+  if (!(e instanceof CliError) || !["network", "server", "rate_limited"].includes(e.code)) return null;
+  const cause = e.data?.cause;
+  if (cause === "tls" || cause === "redirect" || cause === "proxy") return null;
+  const asked = e.data?.retry_after_s;
+  return Math.max(intervalMs, typeof asked === "number" ? asked * 1000 : 0);
 }
 
 /** Whether a login's error is a code a CLI here spent with an answer it never saved (poll, ended): a new code starts. */

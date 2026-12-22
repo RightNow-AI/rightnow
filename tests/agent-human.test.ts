@@ -7,7 +7,7 @@ import { find, type Command } from "../src/commands.ts";
 import { CliError, forRun, writeLast } from "../src/core/errors.ts";
 import { approveInBrowser, approveSay, approveTerminal, DEVICE_PAGE, lockSay, orderPaySay, pay, paySay, SIGN_IN_SAY, signIn, SITE_ORIGIN } from "../src/core/human.ts";
 import { scanText } from "../scripts/words.mjs";
-import { approveLines, emit, emitError, HUMAN_ACTIONS, humanLines, nextStep, resultBody, type Human, type Io } from "../src/core/output.ts";
+import { approveLines, BEFORE_START, emit, emitError, fitHint, HUMAN_ACTIONS, humanLines, nextStep, resultBody, type Human, type Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
 import { callTool } from "../src/mcp.ts";
 import { scopesOf } from "../src/remote.ts";
@@ -79,6 +79,11 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+function unpaidKit(id: string) {
+  const pay_url = `https://www.rightnowai.co/dashboard/optimizations/${id}`;
+  return toError(402, { error: { code: "kit_not_bought", data: { kit_lock: "not_bought", pay_url } } }, `/optimizations/${id}/kit`);
+}
+
 describe("a pay block as each reader reads it (G21)", () => {
   const RUN = "run_pay0005";
   const plain = (x: string) => x.replace(/\u001b\[[0-9;]*m/g, "");
@@ -99,7 +104,7 @@ describe("a pay block as each reader reads it (G21)", () => {
     emit({ out: (x) => void json.push(x), err: () => {}, json: true, tty: { out: true, err: true } }, result);
     expect(JSON.parse(json[0]!).human.wait_command).toBe(`rightnow run ${RUN} --wait --until done --json`);
     // A failure's pay block (kit pull, update) reads the same way: the person's line on their terminal, else the agent's.
-    const e = toError(402, {}, `/optimizations/${RUN}/kit`);
+    const e = unpaidKit(RUN);
     const errTty: string[] = [];
     emitError({ out: () => {}, err: (x) => void errTty.push(x), json: false, tty: { out: true, err: true } }, "kit pull", e);
     expect(plain(errTty.join("\n"))).toContain(`Then run: rightnow run ${RUN} --watch`);
@@ -121,7 +126,7 @@ describe("a pay block as each reader reads it (G21)", () => {
         const read = out ? "--watch" : "--wait --until done";
         emit(io, result);
         expect(lines.at(-1)).toEndWith(`rightnow run ${RUN} ${read} --human`);
-        emitError(io, "kit pull", toError(402, {}, `/optimizations/${RUN}/kit`));
+        emitError(io, "kit pull", unpaidKit(RUN));
         expect(lines.at(-1)).toEndWith(`rightnow run ${RUN} ${read} --human`);
         emit({ ...io, json: true }, result);
         expect(JSON.parse(lines.at(-1)!).human.wait_command).toBe(`rightnow run ${RUN} --wait --until done --json`);
@@ -189,10 +194,7 @@ describe("the human block's shape", () => {
       for (const text of [approveTerminal(pending, wait).say, approveTerminal(pending, wait, "rightnow login").say,
         browser(false), browser(true)]) {
         expect(text).toContain("Only the workspace owner can authorize this terminal.");
-        expect(text).toContain("For kit downloads only");
-        expect(text).toContain("RIGHTNOW_TOKEN");
-        expect(text).toContain("secret store");
-        expect(text).toContain("cannot check a model or start a run");
+        expect(text).not.toMatch(/RIGHTNOW_TOKEN|server key/);
         expect(text).not.toMatch(/ask .* for a key|send .*code|their own terminal|paste .*key/i);
         expect(scanText(text)).toEqual([]);
       }
@@ -208,8 +210,7 @@ describe("the human block's shape", () => {
   });
 
   test("every block the CLI builds is a closed action on RightNow's own site, with a rightnow command to wait", () => {
-    const path = "/optimizations/run_x12345/kit";
-    const built = [signIn(), pay("run_x12345"), toError(401, {}).human, toError(401, { error: { code: "token_expired" } }).human, toError(402, {}, path).human];
+    const built = [signIn(), pay("run_x12345"), toError(401, {}).human, toError(401, { error: { code: "token_expired" } }).human, unpaidKit("run_x12345").human];
     for (const h of built) {
       expect(h).toBeDefined();
       expect(HUMAN_ACTIONS).toContain(h!.action);
@@ -223,7 +224,8 @@ describe("the human block's shape", () => {
   });
 
   test("an unpaid kit names the run page and the wait, as human and as next; a refusal no person can fix carries none", () => {
-    const unpaid = toError(402, {}, "/optimizations/run_x12345/kit");
+    const unpaid = unpaidKit("run_x12345");
+    expect(toError(402, {}, "/optimizations/run_x12345/kit").human).toBeUndefined();
     expect(unpaid.human?.action).toBe("pay");
     expect(unpaid.next).toEqual([{ argv: ["rightnow", "run", "run_x12345", "--wait", "--until", "done", "--json"], tool: "rightnow_run", arguments: { id: "run_x12345", wait: true, until: "done" } }]);
     // A 402 on a route with no run id has no run page to name.
@@ -240,11 +242,10 @@ describe("the human block's shape", () => {
   });
 
   test("over MCP the block is in the tool result, as structured content and as its text", async () => {
-    const unpaid: Command = { ...find(["kit", "pull"])!.cmd, run: async () => { throw toError(402, {}, "/optimizations/run_x12345/kit"); } };
+    const unpaid: Command = { ...find(["kit", "pull"])!.cmd, run: async () => { throw unpaidKit("run_x12345"); } };
     const r = (await callTool(unpaid, { id: "run_x12345", dir: join(dir, "kits") })) as any;
     expect(r.isError).toBe(true);
-    expect(r.structuredContent.human).toEqual(pay("run_x12345", undefined, false, "check_kit"));
-    expect(r.structuredContent.human.say).not.toMatch(/Pay for the kit|Buy the kit/i);
+    expect(r.structuredContent.human).toEqual(pay("run_x12345"));
     expect(r.structuredContent.next[0].tool).toBe("rightnow_run");
     expect(JSON.parse(r.content[0].text)).toEqual(r.structuredContent);
   });
@@ -480,13 +481,14 @@ describe("sign-in through the binary", () => {
     }
   }, 60_000);
 
-  test("an unclear kit payment keeps the run page and wait without asking to pay", async () => {
+  test("an unclear kit payment keeps the run page without asking to pay or wait", async () => {
     api.kits.set("run_unpaid7", "unpaid");
     const r = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["kit", "pull", "run_unpaid7", "--dir", join(dir, "kits"), "--json"]);
     expect(r.code).toBe(6);
     expect(r.doc.error?.code).toBe("payment_not_cleared");
-    expect(r.doc.human).toEqual({ action: "pay", run: "run_unpaid7", link: "https://www.rightnowai.co/dashboard/optimizations/run_unpaid7", say: expect.stringContaining("Check kit access on the run page"), wait_command: "rightnow run run_unpaid7 --wait --until done --json" });
-    expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "run", "run_unpaid7", "--wait", "--until", "done", "--json"]);
+    expect(r.doc.human).toBeUndefined();
+    expect(r.doc.next).toBeUndefined();
+    expect(r.doc.error?.hint).toContain("https://www.rightnowai.co/dashboard/optimizations/run_unpaid7");
   });
 
   test("an order that waits on its payment hands the person the pay block; who a run waits on and since when is kept", async () => {
@@ -510,6 +512,7 @@ describe("sign-in through the binary", () => {
     const text = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id]);
     // The payment is asked once, by the Your step block: no kit row and no "waiting on" row say it again.
     expect(text.out).toBe(`View the run at ${link}\n${marks().wait} waiting  1x B200, vllm 0.11.0\n`
+      + fitHint(BEFORE_START, 80) + "\n"
       + `${marks().wait} Your step: pay on the run's page.\n  Open: ${link}\n  Then run: ${wait}\n`);
     // Paid and held on our side: no step for the person, and since when it is held.
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "start", run_minutes: 90, held_at: "2026-12-05T09:30:00Z" });
@@ -608,6 +611,8 @@ describe("sign-in through the binary", () => {
       expect(out.match(/Your step:|next step/gi), code).toHaveLength(1);
       const j = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["run", id, "--json"]);
       expect(j.doc.human, code).toMatchObject({ action: "pay", run: id, link });
+      expect(out.replace(/\s+/g, " ").includes(BEFORE_START)).toBe(code === "start_run");
+      expect(j.doc.human?.say.includes(BEFORE_START)).toBe(code === "start_run");
       if (code === "kit_locked") {
         expect(j.doc.human?.say, code).toBe(lockSay(block.link));
         expect(out, code).not.toMatch(/Pay for|pay on the run's page/);
@@ -628,7 +633,7 @@ describe("whoami's scopes", () => {
       expect(r.doc.data).toMatchObject({ scope: "optimizations optimizations:request", scopes: ["optimizations", "optimizations:request"], can_request: true });
       // A person reads whether it can order, in their own words: the scope words stay in data for an agent.
       const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   yes\nNext: rightnow runs --workspace-id ws_test01\n`);
+      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   yes\nNew run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     } finally {
       api.meScope = "optimizations";
     }
@@ -640,7 +645,7 @@ describe("whoami's scopes", () => {
     // login refuses while RIGHTNOW_TOKEN is set, so the token keeps the runs. A saved sign-in that cannot order is
     // pointed at login --request (agent-api.test.ts).
     const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no\nNext: rightnow runs --workspace-id ws_test01\n`);
+    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no\nNew run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     expect(plain.out).not.toContain("rightnow login");
   });
 

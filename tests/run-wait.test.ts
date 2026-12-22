@@ -6,7 +6,7 @@ import type { Session } from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
 import { CliError, runPage } from "../src/core/errors.ts";
 import { parse } from "../src/core/args.ts";
-import { emit, MCP_CALL_WAIT_S, type Io, type Next } from "../src/core/output.ts";
+import { BEFORE_START, emit, fitHint, MCP_CALL_WAIT_S, type Io, type Next } from "../src/core/output.ts";
 import { callTool, INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, toolList, waitCapOf } from "../src/mcp.ts";
 import { kitPullCommand, NO_GAIN_TEXT, NO_GAIN_TEXT_PAGE, noGainText, FAILED_TEXT, FAILED_TEXT_PAGE, failedText, OUTCOME_EXIT, OUTCOMES, outcomeOf, readRun, RUN_POLL_MS, WAIT_ENDED, waitForRun, type WaitClock, type Waited } from "../src/remote.ts";
 import { EXIT } from "../src/core/errors.ts";
@@ -423,18 +423,18 @@ describe("rightnow run --wait through the binary", () => {
     const t = await cli(["run", "run_cli0005", "--wait", "--until", "done", "--timeout", "1"]);
     expect(t.code).toBe(6);
     expect(t.err).toBe("");
-    expect(t.out).toMatch(new RegExp(`^${esc(marks().wait)} Stopped waiting after \\d+ s: the next step is yours\\.\\n${esc(marks().wait)} Your step: pay on the run's page\\.$`, "m"));
+    expect(t.out).toMatch(new RegExp(`^${esc(marks().wait)} Stopped waiting after \\d+ s: the next step is yours\\.\\n${esc(fitHint(BEFORE_START, 80))}\\n${esc(marks().wait)} Your step: pay on the run's page\\.$`, "m"));
     const j = await cli(["run", "run_cli0005", "--wait", "--until", "done", "--timeout", "1", "--json"]);
     const hash = createHash("sha256").update(runPage("run_cli0005")).digest("hex");
     const settings = waitSettings(j.doc.next.at(-1));
     expect(j.doc.human).toEqual({ action: "pay", run: "run_cli0005", link: "https://www.rightnowai.co/dashboard/optimizations/run_cli0005",
-      say: "Pay for the run on its page, https://www.rightnowai.co/dashboard/optimizations/run_cli0005. The run starts after you pay, and your agent follows it from there.",
+      say: BEFORE_START + " Pay for the run on its page, https://www.rightnowai.co/dashboard/optimizations/run_cli0005. The run starts after you pay, and your agent follows it from there.",
       wait_command: `rightnow run run_cli0005 --wait --until done --timeout 1 --run-page-sha256 ${hash} --run-settings ${settings} --json` });
     // human.wait_command and next name the same wait: one line, never three.
     expect(j.doc.next.at(-1).argv.join(" ")).toBe(j.doc.human.wait_command);
     expect(j.doc.data.outcome).toBe("payment");
     // The step the run already waits on is said once, at the wait's start, as one event line: never again while it waits.
-    expect(j.err.trim().split("\n").map((l: string) => JSON.parse(l))).toEqual([{ event: "run_waits_on_person", action: "pay", link: "https://www.rightnowai.co/dashboard/optimizations/run_cli0005" }]);
+    expect(j.err.trim().split("\n").map((l: string) => JSON.parse(l))).toEqual([{ event: "run_waits_on_person", action: "pay", link: "https://www.rightnowai.co/dashboard/optimizations/run_cli0005", before_start: BEFORE_START }]);
     api.runAnswers.delete("run_cli0005");
   });
 
@@ -524,18 +524,19 @@ describe("a ready kit's next, by the machine that reads it", () => {
   test("a machine that cannot serve a kit names deploy, a step for the Linux machine with the GPUs, never a pull into itself", async () => {
     const id = "run_where001";
     api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", step: "pull_kit", kit: { kit_id: "kit_current", state: "ready" } });
-    const deployNext = { argv: ["rightnow", "deploy", id, "--no-send", "--json"], tool: "rightnow_deploy", arguments: { id, "no-send": true } };
+    const deployNext = { argv: ["rightnow", "deploy", id, "--expect-kit", "kit_current", "--no-send", "--json"], tool: "rightnow_deploy",
+      arguments: { id, "expect-kit": "kit_current", "no-send": true } };
     // A run read, and a wait for the end that finds the kit ready.
     for (const args of [["run", id], ["run", id, "--wait", "--until", "done"]]) {
       const laptop = await readHere(args, false);
       expect(laptop.r.next, args.join(" ")).toEqual([deployNext]);
-      expect(laptop.out).toContain(`Run this on the Linux machine with the GPUs: rightnow deploy ${id} --no-send`);
+      expect(laptop.out).toContain(`Run this on the Linux machine with the GPUs: rightnow deploy ${id} --expect-kit kit_current --no-send`);
       expect(laptop.out).not.toContain("kit pull");
       // On a Linux machine with a GPU nothing changes: the pull into ~/rightnow/RUN is the Next line.
       const gpu = await readHere(args, true);
       expect(gpu.r.next?.[0]?.tool).toBe("rightnow_kit_pull");
       expect(gpu.r.next?.[0]?.arguments).toMatchObject({ id, refresh: true, "no-send": true });
-      expect(gpu.out).toContain(`Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --no-send`);
+      expect(gpu.out).toContain(`Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --expect-kit kit_current --no-send`);
       expect(gpu.out).not.toContain("Linux machine with the GPUs");
     }
     // An Io no entry point set (a test's) reads as a machine that serves kits.
@@ -597,7 +598,7 @@ describe("rightnow run --wait on a person's terminal", () => {
     const t = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "1"], { out: true, err: true });
     expect(t.code).toBe(6);
     expect(t.err).toBe([page(id), `${marks().going} Waiting until it is done (at most 1 s). Ctrl-C stops waiting, not the run.`,
-      `${marks().wait} waiting, kit not ready`, `${marks().wait} Your step: the owner pays on the run's page`].join("\n"));
+      `${marks().wait} waiting, kit not ready`, fitHint(BEFORE_START, 80), `${marks().wait} Your step: the owner pays on the run's page`].join("\n"));
     // The person's step is painted as theirs (yellow), never folded into the state line.
     expect(t.rawErr).toContain(`\u001b[33m${marks().wait} Your step: the owner pays on the run's page\u001b[0m`);
     // The same terminal already shows the run page: stdout does not say it twice. The wait says it ended on their step.
@@ -714,8 +715,8 @@ describe("waiting until a run is done (--until done)", () => {
     expect(outcomeOf(w({ state: "confirmed", kit_state: "payment_pending" }, false))).toBe("payment");
     expect(outcomeOf(w({ state: "measuring" }, false))).toBe("timeout");
     // still: RightNow says nothing moves on the run any more, in a state this CLI cannot read (wait-loop.test.ts).
-    expect([...OUTCOMES]).toEqual(["kit_ready", "verified", "no_gain", "failed", "ended", "payment", "timeout", "still", "stopped"]);
-    expect(Object.fromEntries(OUTCOMES.map((o) => [o, EXIT[OUTCOME_EXIT[o]]]))).toEqual({ kit_ready: 0, verified: 0, no_gain: 3, failed: 1, ended: 9, payment: 6, timeout: 7, still: 9, stopped: 130 });
+    expect([...OUTCOMES]).toEqual(["kit_ready", "verified", "no_gain", "failed", "ended", "payment", "timeout", "still", "stopped", "review"]);
+    expect(Object.fromEntries(OUTCOMES.map((o) => [o, EXIT[OUTCOME_EXIT[o]]]))).toEqual({ kit_ready: 0, verified: 0, no_gain: 3, failed: 1, ended: 9, payment: 6, timeout: 7, still: 9, stopped: 130, review: 6 });
   });
 
   test("through the binary the exit code follows the outcome, ok stays true, and the text says the outcome", async () => {
@@ -1686,16 +1687,16 @@ describe("the run as its page shows it (the detail's live view)", () => {
     const id = "run_live003";
     api.runAnswers.set(id, { state: "no_gain", kit_state: "none", terms_version: "2026-12-05.5" });
     try {
-      for (const [why, said] of [["nothing_judged", "No optimization was tested in this run."], ["kernel_work_cut", "Our side cut this run short."], ["answers_changed", "The optimized version did not keep its outputs identical to stock."], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified."], [null, "The reason was not reported."]] as const) {
+      for (const [why, said] of [["nothing_judged", "Our engine could not test any change to your model in this run."], ["kernel_work_cut", "This run ended without a confirmed gain."], ["answers_changed", "The optimized version did not keep its outputs identical to stock."], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified."], [null, "The reason was not reported."]] as const) {
         api.liveAnswers.set(id, liveOf({ phase: "ended", result: "no_gain", no_gain_why: why }));
         const t = await cli(["run", id]);
         expect(t.code, String(why)).toBe(0);
         expect(t.out.split(said).length - 1, String(why)).toBe(1);
-        expect(t.out, String(why)).toContain("No gain confirmed, so there is no kit. Your payment stays as credit.");
+        expect(t.out, String(why)).toContain(why === "kernel_work_cut" ? "There is no kit. Your payment stays as credit." : "No gain confirmed, so there is no kit. Your payment stays as credit.");
         expect(t.out, String(why)).not.toContain("stock was fastest");
       }
-      expect(noGainText({ terms_version: "2026-12-05.5", live: { no_gain_why: "kernel_work_cut" } as never })).toBe("No gain confirmed. Our side cut this run short. There is no kit. Your payment stays as credit.");
-      expect(noGainText({ terms_version: null, live: { no_gain_why: "nothing_judged" } as never })).toBe("No gain confirmed. No optimization was tested in this run. There is no kit. The run page says what happens to your payment.");
+      expect(noGainText({ terms_version: "2026-12-05.5", live: { no_gain_why: "kernel_work_cut" } as never })).toBe("This run ended without a confirmed gain. There is no kit. Your payment stays as credit.");
+      expect(noGainText({ terms_version: null, live: { no_gain_why: "nothing_judged" } as never })).toBe("No gain confirmed. Our engine could not test any change to your model in this run. There is no kit. The run page says what happens to your payment.");
     } finally {
       api.runAnswers.delete(id);
       api.liveAnswers.delete(id);
@@ -1728,7 +1729,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect(r.doc.data).toMatchObject({ outcome: "kit_ready", state: "confirmed", step: { code: "check_below" } });
       const t = await cli(["run", id]);
       expect(t.out).not.toContain("verified");
-      expect(t.out).toContain("read the last verify's numbers and tell the person");
+      expect(t.out.replace(/\s+/g, " ")).toContain("your last check did not confirm our result. Read its numbers on the run page");
       // The newest verify passed: verified, as RightNow says it.
       api.runAnswers.set(id, { state: "verified", kit_state: "ready", step: { code: "done", who: "nobody", until_utc: null } });
       const ok = await cli(["run", id, "--wait", "--until", "done", "--json"]);
@@ -1945,6 +1946,15 @@ describe("the run as its page shows it (the detail's live view)", () => {
       api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "start", step: { code: "held", who: "us", until_utc: null }, held_at: "2026-12-15T10:00:00Z", result: null });
       const queued = await cli(["run", id]);
       expect(queued.out).toContain("paused on our side");
+      // The hold's time is when RightNow ends the run. Without its own word for that, no time reads as a restart.
+      for (const [ending, said] of [[undefined, false], [true, true]] as const) {
+        api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "start", held_at: "2026-12-15T10:00:00Z", result: null,
+          step: { code: "held", who: "us", until_utc: "2026-12-15T10:10:00Z", ...(ending && { ending }) } });
+        const held = await cli(["run", id]);
+        expect(held.out).not.toContain("until 2026-12-15 10:10");
+        expect(held.out.replace(/\s+/g, " ").includes("RightNow ends this run and returns its payment by 2026-12-15 10:10 UTC")).toBe(said);
+        expect((await cli(["run", id, "--json"])).doc.data.step.ending).toBe(ending);
+      }
       expect(queued.out).toMatch(/^ {2}paused since +2026-12-15 10:00 UTC$/m);
       expect(queued.out).not.toContain("under review");
       expect((await cli(["run", id, "--json"])).doc.data.under_review).toBe(false);

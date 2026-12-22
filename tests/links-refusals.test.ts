@@ -414,14 +414,15 @@ describe("a run of another workspace than the person's default (workspace B)", (
       expect(text.err + text.out).not.toContain(runPage(RUN_B));
       // A page of another run, another host, or a look-alike is never taken.
       for (const bad of [`https://www.rightnowai.co/dashboard/ws_b/optimizations/run_other01`, "https://evil.example/pay", `https://www.rightnowai.co.evil.example/dashboard/optimizations/${RUN_B}`, `http://www.rightnowai.co/dashboard/optimizations/${RUN_B}`]) {
-        const refused = toError(402, { error: { code: "kit_not_bought", data: { pay_url: bad } } }, `/optimizations/${RUN_B}/kit`);
+        const refused = toError(402, { error: { code: "kit_not_bought", data: { kit_lock: "not_bought", pay_url: bad } } }, `/optimizations/${RUN_B}/kit`);
         expect(refused.human, bad).toBeUndefined();
         expect(refused.hint).not.toMatch(/https?:|Buy the kit/i);
         expect(refused.next?.map(n => n.tool)).toEqual(["rightnow_run"]);
       }
       // payment_not_cleared for a kit nobody bought names the same page.
       const unbought = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "not_bought", pay_url: PAGE_B } } }, `/optimizations/${RUN_B}/kit`);
-      expect(unbought.human?.link).toBe(PAGE_B);
+      expect(unbought.human).toBeUndefined();
+      expect(unbought.next).toBeUndefined();
       expect(unbought.hint).toContain(PAGE_B);
     } finally {
       api.kitRefusals.delete(RUN_B);

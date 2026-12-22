@@ -1030,6 +1030,10 @@ export async function authed<T>(s: Session, c: Omit<Call, "token">, go?: () => v
     }
     // The end of a run with no kit is read on its page: the run read itself is closed to a key.
     if (key && e.code === "no_kit") {
+      if (e.data?.kit_lock === "returned") {
+        throw new CliError(e.code, "This run has no kit to pull.", e.exit,
+          "Nothing was downloaded. An owner of the workspace can check kit access.", { retry: false });
+      }
       throw new CliError(e.code, e.message, e.exit, "Nothing was downloaded, and there is no kit to pull. An owner of the workspace can see on the run's page how it ended.", e.data ? { data: e.data } : {});
     }
     // The display name belongs in marked data. The same fixed message goes to JSON and MCP.

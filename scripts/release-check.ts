@@ -10,6 +10,7 @@ import { createHash, createPublicKey, verify, type KeyObject } from "node:crypto
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
+import { sshPublicKey } from "./ssh-signature.ts";
 import { binaryName, BOM_FILE, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
 
 /** Signing and publishing check the same pins. Rotate this list and src/kit/keys.ts together. */
@@ -53,6 +54,9 @@ export function pinnedKey(installerText: string): { key: KeyObject; fingerprint:
   const key = createPublicKey(pem);
   const der = key.export({ type: "spki", format: "der" });
   if (sha(der.subarray(der.length - 32)) !== fingerprint) throw new Error("the key in install.sh does not match its fingerprint");
+  // From 2.6.23 install.sh also pins the key in ssh's form; an older copy (the website's, a past release's) does not.
+  const ssh = /^RELEASE_KEY_SSH="([^"]*)"$/m.exec(installerText)?.[1];
+  if (ssh !== undefined && ssh !== sshPublicKey(key)) throw new Error("the ssh form of the key in install.sh is another key");
   return { key, fingerprint };
 }
 

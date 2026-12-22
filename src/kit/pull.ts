@@ -182,7 +182,30 @@ export interface Pulled {
   order: Manifest["order"];
 }
 
+/** A handoff selects one signed kit for this run. Never send the selection to the server. */
+export const EXPECT_KIT_PARAM = {
+  name: "expect-kit", type: "string", description: "Use only the kit ID selected on the run. If it changed, stop and review the same run again.",
+} as const;
+
+export function checkExpectedKit(id: string | undefined): void {
+  if (id !== undefined && (typeof id !== "string" || id === "KIT_ID" || !ID.test(id))) {
+    throw usage("--expect-kit needs the exact kit ID returned by the run.");
+  }
+}
+
+/** `found` is the kit ID read in the kit's place, and where: what the run offers (its signed list) or what the folder holds. */
+export const kitSelectionChanged = (expected?: string, found?: unknown, where: "run" | "folder" = "folder") => {
+  const known = expected !== undefined && typeof found === "string" && ID.test(found) && found !== expected;
+  return new CliError("kit_selection_changed",
+    known ? (where === "run" ? `This run now offers ${found}, not ${expected}.` : `The kit in this folder is ${found}, not ${expected}.`)
+      : "The selected kit could not be confirmed.", "refused",
+    known ? `Nothing was started. The same command cannot work again. Review ${found} on the run page. Only with the person's yes, use its ID with --expect-kit.`
+      : "Nothing was started. Check the same run in the original workspace and review its kit ID before continuing. Keep --expect-kit.",
+    known ? { data: { expected_kit: expected, found_kit: found, found_in: where } } : {});
+};
+
 export interface PullOptions {
+  expectKit?: string;
   /** Update checks the signed identity and time before any archive request or folder change. */
   checkUpdate?: (kit: Readonly<Pick<Manifest, "run_id" | "kit_id" | "created_utc">>, manifestSha256: string) => void;
   /** A hand-typed Start in a shared home may read the signed identity, never download, repair or report. */
@@ -253,7 +276,7 @@ export interface KitModes {
 export const SHARED_PARAM = {
   name: "shared",
   type: "boolean" as const,
-  description: "Let other users of this machine read the kit, for an engine that runs as another user. Without it the kit is this user's alone: folders 0700 and files 0600, and on Windows folders only this user can open. Ask the person first.",
+  description: "Let other users of this machine read the kit files, such as a container that mounts them. kit verify and kit serve still run only as the account that owns the kit, so for a service account pull as that account. Without it the kit is this user's alone: folders 0700 and files 0600, and on Windows folders only this user can open. Ask the person first.",
 };
 
 /**
@@ -982,6 +1005,7 @@ function anotherKit(final: string, m: Manifest, keys: Readonly<Record<string, st
  * was, as one closed code (kit/report.ts), unless --no-send keeps that code local. data.reported says if it was taken.
  */
 export async function pullKit(o: PullOptions): Promise<Pulled> {
+  checkExpectedKit(o.expectKit);
   if (!ID.test(o.id)) throw new CliError("usage", "That is not a run id.", "usage");
   try {
     return await pullChecked(o);
@@ -1014,6 +1038,7 @@ function preparePullFolder(dir: string, shared: boolean | undefined, owner: Owne
   } catch (e) {
     const code = (e as { code?: string }).code;
     if (code === "EEXIST" || code === "ENOTDIR") throw notFolder();
+    if (code === "ENOENT") throw usage("--dir is on a drive or folder that is not there.", "Nothing was downloaded. Connect it, or choose another folder with --dir.");
     throw e;
   }
   if (!foldersAboveSafe(realpathSync(dir), owner)) throw pullFolderUnsafe();
@@ -1107,6 +1132,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
     throw forRun(e, o.id);
   }
   if (m.run_id !== o.id) throw new CliError("kit_manifest_invalid", "The signed kit belongs to another run.", "refused", writeLast("Nothing was downloaded. Pull the kit again later.", o.id));
+  if (o.expectKit !== undefined && m.kit_id !== o.expectKit) throw kitSelectionChanged(o.expectKit, m.kit_id, "run");
   o.checkUpdate?.(m, createHash("sha256").update(a.manifest, "utf8").digest("hex"));
   if (o.signal?.aborted) throw pullStopped();
   // A kit for another GPU type than --gpu asked for is never installed in its place: checked on the signed list, before

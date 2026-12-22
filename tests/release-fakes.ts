@@ -5,6 +5,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RELEASE_KIT_KEYS } from "../scripts/release-check.ts";
 import { binaryName, TARGETS } from "../scripts/targets.ts";
+import { SSH_SIG_FILE, sshSign } from "../scripts/ssh-signature.ts";
 
 /** An ELF64 file with one PT_INTERP and, when `needs` is not empty, a version-needs section on libc.so.6. */
 export function fakeElf(machine: number, interp: string, needs: string[]): Buffer {
@@ -115,5 +116,6 @@ export function fakeRelease(dir: string, version: string, extra: Readonly<Record
   const sums = Buffer.from(lines.join("\n") + "\n");
   writeFileSync(join(dir, "SHA256SUMS"), sums);
   writeFileSync(join(dir, "SHA256SUMS.sig"), sign(null, sums, key.privateKey));
+  writeFileSync(join(dir, SSH_SIG_FILE), sshSign(sums, key.privateKey));
   return { installer };
 }

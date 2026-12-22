@@ -61,8 +61,11 @@ export interface Human {
 export const LOCK_SAY_HEAD = "This kit is locked.";
 export const CHECK_KIT_HEAD = "Check kit access on the run page";
 export const KIT_SAY_HEAD = "Pay for the kit on its run page";
-export const START_SAY_HEAD = "Press Start on the run's page";
-export const FUNDS_SAY_HEAD = "Only the workspace owner can add funds";
+/** Check can estimate a run without confirming that the engine can run the model. */
+export const BEFORE_START = "Some checks happen after Start. If RightNow cannot run this model, the full hold goes back to your balance, not your card. A run that finds no gain has no kit, and it can still be charged.";
+export const DASHBOARD_FUNDS = "If the dashboard asks for funds, check the amount there. Adding funds does not start a run.";
+export const START_SAY_HEAD = BEFORE_START + " Press Start on the run's page";
+export const FUNDS_SAY_HEAD = BEFORE_START + " Only the workspace owner can add funds";
 
 const HUMAN_WORDS: Record<HumanAction, string> = {
   approve_terminal: "Authorize this terminal",
@@ -89,6 +92,13 @@ export function humanLoginLine(step: Next): string {
  * their screen. In a pipe, under --json and over MCP the block keeps the agent's wait_command.
  */
 export function humanLines(h: Human, person = false, next?: readonly Next[], narrow?: { width: number; page?: string; singleRun?: boolean }, io?: Io): string[] {
+  const lines = actionLines(h, person, next, narrow, io);
+  if (h.action !== "start_run" && !(h.action === "pay" && h.say.startsWith(BEFORE_START))) return lines;
+  const width = narrow?.width ?? terminalWidth(io?.tty?.out ? io.tty.outColumns : undefined);
+  return [fitHint(BEFORE_START, width), ...(h.action === "start_run" ? [fitHint(DASHBOARD_FUNDS, width)] : []), ...lines];
+}
+
+function actionLines(h: Human, person: boolean, next?: readonly Next[], narrow?: { width: number; page?: string; singleRun?: boolean }, io?: Io): string[] {
   // A terminal's sign-in: its own block (approveLines), then the command that waits for it.
   if (h.action === "approve_terminal") return [...approveLines(h.link, h.code), `Then run: ${humanWaitLine(h.wait_command, io)}`];
   // The person's own line follows the run on their screen (--watch, not an MCP flag, so the step has no tool form).
@@ -130,8 +140,8 @@ export function humanLines(h: Human, person = false, next?: readonly Next[], nar
     // An identity check must come before the browser action. Its plain output omits the API ID.
     if (follow?.tool === "rightnow_whoami") return [`  Then run: ${nextLine(follow, true)}`, ...lines];
     if (follow?.tool === "rightnow_optimize" && follow.arguments.wait === true) {
-      return [`${marks().wait} Review At most and the terms.`, "  Start once. Skip if pressed.",
-        ...lines.slice(1), "  Then confirm the run ID.", "  Run once to check status.", "  Only a pending check can offer another read.", "Next: " + humanWaitLine(h.wait_command, io)];
+      return [`${marks().wait} Review At most and the terms on this page.`, "  Press Start once. Skip if pressed.",
+        ...lines.slice(1), "  Then run this to follow it.", "  It places no order.", "Next: " + humanWaitLine(h.wait_command, io)];
     }
   }
   return h.action === "start_run" && !run ? lines : [...lines, `  Then run: ${run}`];

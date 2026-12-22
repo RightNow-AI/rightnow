@@ -116,11 +116,11 @@ describe("the shapes every command shares", () => {
       expect(entry.say, code).toBeTruthy();
       expect(entry.say, code).not.toMatch(/[;\u2013\u2014]/);
       expect(entry.say, code).not.toMatch(/--json|\bdata\.|\bhuman\.|\bthe person\b/);
-      // Coming soon is said of one thing only, where it will live: Deploy on RightNow GPUs (not_open_yet, below).
-      if (code !== "not_open_yet") expect(entry.say, code).not.toMatch(/coming soon/i);
+      // Nothing is promised for later: RightNow does not host kits (not_open_yet, below).
+      expect(entry.say, code).not.toMatch(/coming soon/i);
       expect(entry.say.endsWith("."), code).toBe(true);
     }
-    expect(ERRORS.not_open_yet.say).toBe("Deploy on RightNow GPUs is coming soon. Deploy on this machine instead.");
+    expect(ERRORS.not_open_yet.say).toBe("RightNow does not host kits. Deploy on this machine instead.");
     // A hint that names data.* or the person gives way to the code's sentence in a terminal. --json keeps the hint.
     const agent = new CliError("kit_not_ready", "The kit is not ready yet.", "refused", "Wait on the run: `rightnow run run_x --wait --json`, then read data.kit_state.");
     expect(personHint(agent)).toBe(ERRORS.kit_not_ready.say);

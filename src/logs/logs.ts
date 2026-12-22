@@ -276,6 +276,9 @@ async function readPage(session: Session, path: string, room: number, signal?: A
     method: "GET", path,
     ...(signal ? { signal } : {}),
   });
+  // A page without its events is not an empty one. Said at once: a changed shape would never recover.
+  if (r.body !== null && !Array.isArray(r.body?.events)) throw new CliError("server", "RightNow's events could not be read by this CLI.", "network",
+    "The run itself goes on. Read its state with rightnow run and the same run ID. If this happens again, update rightnow.");
   // There is no cursor inside a page. Never accept its cursor if any of its events would be lost.
   if (Array.isArray(r.body?.events) && r.body.events.length > room) return null;
   return pageFrom(r.body ?? {});

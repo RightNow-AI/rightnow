@@ -151,9 +151,8 @@ describe("sign-in an agent can finish", () => {
     expect(human.link).not.toContain("code=");
     expect(human.code).toBe("BCDF-GHJK");
     expect(human.say).toStartWith(`Open ${human.link}, enter the code BCDF-GHJK and press Authorize. Only the workspace owner can authorize this terminal.`);
-    expect(human.say).toContain("For kit downloads only");
-    expect(human.say).toContain("RIGHTNOW_TOKEN");
-    expect(human.say).toContain("cannot check a model or start a run");
+    // Nothing about servers and keys here: it means nothing to a person who signs in for the first time.
+    expect(human.say).not.toMatch(/RIGHTNOW_TOKEN|server key/);
     expect(first.out).not.toContain("the workspace owner, on this computer");
     expect(first.out).not.toContain("confirm it's you first");
   });
@@ -223,11 +222,11 @@ describe("sign-in an agent can finish", () => {
     }
     // The stand-in's token answer names the workspace with a control code, which the CLI never prints as it is.
     expect(done.out.split("\n")[0]).toStartWith(`${marks().done} Signed in to Test `);
-    expect(done.out.split("\n").slice(1)).toEqual(["  Claude Code   rightnow setup agent", "Next: rightnow runs --workspace-id ws_test01", ""]);
+    expect(done.out.split("\n").slice(1)).toEqual(["  Claude Code   rightnow setup agent", "New run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01", "Next: rightnow runs --workspace-id ws_test01", ""]);
     mkdirSync(skill, { recursive: true });
     writeFileSync(join(skill, "SKILL.md"), skillBody("2.4.0"));
     const older = await cli(cfg, ["login"]);
-    expect(older.out).toBe(`${marks().done} Already signed in to Test Workspace\n  new sign-in   rightnow login --new\n  Claude Code   its skill is from 2.4.0: rightnow setup agent\nNext: rightnow runs --workspace-id ws_test01\n`);
+    expect(older.out).toBe(`${marks().done} Already signed in to Test Workspace\n  new sign-in   rightnow login --new\n  Claude Code   its skill is from 2.4.0: rightnow setup agent\nNew run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     writeFileSync(join(skill, "SKILL.md"), skillBody());
     const current = await cli(cfg, ["login"]);
     expect(current.out).not.toContain("Claude Code");
@@ -537,49 +536,57 @@ describe("runs and kits", () => {
     }
   });
 
+  // These two reads are independent of the device sign-in exercised above.
+  const pullAsReader = async (...args: string[]) => {
+    const reader = await fixtureSignIn();
+    return cli({ RIGHTNOW_TOKEN: reader.access_token }, ["kit", "pull", ...args]);
+  };
+
   test("kit pull distinguishes a confirmed opening time, a clearing payment and unknown access", async () => {
-    api.kitRefusals.set("run_opens1", { status: 402, code: "payment_not_cleared", data: { opens_utc: "2026-12-07T09:00:00Z" } });
+    const opens_utc = new Date(Date.now() + 86_400_000).toISOString().slice(0, 19) + "Z";
+    api.kitRefusals.set("run_opens1", { status: 402, code: "payment_not_cleared", data: { opens_utc } });
     api.kitRefusals.set("run_opens2", { status: 402, code: "payment_not_cleared" });
     api.kitRefusals.set("run_opens3", { status: 402, code: "payment_not_cleared", data: { opens_utc: "2026-02-30T09:00:00Z" } });
     api.kitRefusals.set("run_opens4", { status: 402, code: "payment_not_cleared", data: { kit_lock: "clearing" } });
-    const dated = await run("kit", "pull", "run_opens1", "--dir", join(dir, "opens1"));
+    const dated = await pullAsReader("run_opens1", "--dir", join(dir, "opens1"));
     expect(dated.code).toBe(6);
-    expect(dated.err).toContain(`${marks().failed} The kit opens on 2026-12-07 09:00 UTC.`);
+    expect(dated.err).toContain(`${marks().failed} The kit opens on ${opens_utc.slice(0, 16).replace("T", " ")} UTC.`);
     expect(dated.err).not.toContain("--json");
     for (const id of ["run_opens2", "run_opens3"]) {
-      const r = await run("kit", "pull", id, "--dir", join(dir, id));
+      const r = await pullAsReader(id, "--dir", join(dir, id));
       expect(r.code, id).toBe(6);
       expect(r.err, id).toContain(`${marks().failed} Kit access could not be confirmed.`);
       expect(r.err, id).not.toMatch(/[0-9]{4}-[0-9]{2}|UTC|once .*cleared|buy the kit|pull again/i);
-      const { doc } = await run("kit", "pull", id, "--dir", join(dir, id), "--json");
+      const { doc } = await pullAsReader(id, "--dir", join(dir, id), "--json");
       expect(doc.error).toMatchObject({ code: "payment_not_cleared", exit: 6, message: "Kit access could not be confirmed." });
-      expect(doc.human?.say).toStartWith("Check kit access");
-      expect(doc.next?.map(n => [n.tool, n.arguments.id])).toEqual([["rightnow_run", id]]);
+      expect(doc.human).toBeUndefined();
+      expect(doc.next).toBeUndefined();
+      expect(doc.error?.hint).toContain("Check kit access");
     }
-    const clearing = await run("kit", "pull", "run_opens4", "--dir", join(dir, "opens4"));
+    const clearing = await pullAsReader("run_opens4", "--dir", join(dir, "opens4"));
     expect(clearing.code).toBe(6);
-    expect(clearing.err).toContain(`${marks().failed} The kit opens once its payment has fully cleared.`);
-    const doc = (await run("kit", "pull", "run_opens1", "--dir", join(dir, "opens1"), "--json")).doc;
+    expect(clearing.err).toContain(`${marks().failed} The payment is clearing. No opening time was given.`);
+    const doc = (await pullAsReader("run_opens1", "--dir", join(dir, "opens1"), "--json")).doc;
     expect(doc.error?.code).toBe("payment_not_cleared");
-    expect(doc.error?.data).toEqual({ opens_utc: "2026-12-07T09:00:00Z" });
+    expect(doc.error?.data).toEqual({ opens_utc });
   });
 
   test("a kit refusal with an invalid payment link keeps only the same run read", async () => {
     api.kitRefusals.set("run_buykit1", { status: 402, code: "kit_not_bought", data: { kit_lock: "not_bought", pay_url: "https://evil.example/pay" } });
-    const r = await run("kit", "pull", "run_buykit1", "--dir", join(dir, "buykit1"));
+    const r = await pullAsReader("run_buykit1", "--dir", join(dir, "buykit1"));
     expect(r.code).toBe(6);
     expect(r.err).toContain(`${marks().failed} The kit is not open yet.`);
     expect(r.err).toContain("rightnow run run_buykit1");
     expect(r.err).not.toMatch(/https?:|Buy the kit|Pay for the kit/);
     expect(r.err).not.toContain("IGNORE");
     expect(r.err).not.toContain("evil.example");
-    const doc = (await run("kit", "pull", "run_buykit1", "--dir", join(dir, "buykit1"), "--json")).doc;
+    const doc = (await pullAsReader("run_buykit1", "--dir", join(dir, "buykit1"), "--json")).doc;
     expect(doc.error?.code).toBe("kit_not_bought");
     expect(doc.error?.exit).toBe(6);
     expect(doc.human).toBeUndefined();
     expect(doc.next).toHaveLength(1);
     expect(JSON.stringify(doc)).not.toContain("evil.example");
-    expect(doc.next?.[0]?.argv).toEqual(["rightnow", "run", "run_buykit1", "--wait", "--until", "done", "--json"]);
+    expect(doc.next?.[0]?.argv).toEqual(["rightnow", "run", "run_buykit1", "--json"]);
   });
 
   test("a run that ended with a confirmed gain hands on its confirmed headline, rows and grade beside its end; any other end comes alone", async () => {
@@ -605,7 +612,7 @@ describe("runs and kits", () => {
     expect(r.code).toBe(0);
     // The binary reads the machine the tests run on: anywhere but Linux with a GPU, the deploy for the GPU machine.
     // A saved session without a slug still supplies the original API workspace ID.
-    const download = ["--no-send", "--workspace-id", "ws_test01", "--json"];
+    const download = ["--expect-kit", "kit_run_ready9", "--no-send", "--workspace-id", "ws_test01", "--json"];
     expect(r.doc.next?.[0]?.argv).toEqual(servesKits()
       ? ["rightnow", "kit", "pull", "run_ready9", "--dir", "~/rightnow/run_ready9", ...download]
       : ["rightnow", "deploy", "run_ready9", ...download]);

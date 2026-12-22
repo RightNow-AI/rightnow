@@ -687,6 +687,8 @@ describe("rightnow update", () => {
       { order_state: "verified", step: { code: "pull_kit", who: "customer" } }, { kit_not_taken: true },
       { end: "kit_not_taken" }, { end: "stopped" }, { end: "run_cancelled" }, { run_cancelled: true },
       { stop_settle: { reason: "stopped" } },
+      { compiled_kit_included: true, kit_delivery: { state: "locked" } },
+      { compiled_kit_included: "false" }, { kit_delivery: { state: "pending" } },
       { order_state: "kit_paid", step: { code: "pull_kit", who: "customer" }, end: "kit_not_taken" },
       { order_state: "result_confirmed", step: "pull_kit" }, { order_state: "kit_paid" }, { order_state: null },
       { order_state: "kit_paid", step: { code: "pull_kit", who: "timer" } }]) {
@@ -771,6 +773,31 @@ describe("rightnow update", () => {
       expect(error.human).toBeUndefined();
       expect(error.hint).not.toMatch(/buy|pay|purchase/i);
       expect(error.next?.map(n => n.tool)).toEqual(["rightnow_run"]);
+    }
+    for (const kit_lock of ["clearing", undefined]) {
+      api.kitRefusals.set(id, { status: 402, code: "payment_not_cleared", data: {
+        kit_lock, opens_utc: new Date(Date.now() - 60_000).toISOString().slice(0, 19) + "Z",
+      } });
+      const error = await updateKit(s.kit, opts({ noSend: true }), io, deps()).then(() => { throw Error("Expected refusal"); }, (e: CliError) => e);
+      expect(error.code).toBe("payment_not_cleared");
+      expect(error.human).toBeUndefined();
+      expect(error.hint).not.toMatch(/retry|buy|--wait|--watch|pull again/i);
+      expect(error.next?.map(n => n.arguments)).toEqual([{ id }]);
+      expect(error.retry).toBe(false);
+    }
+    for (const lock of ["disputed", "never_clears", "returned"]) {
+      const returned = lock === "returned";
+      const code = returned ? "no_kit" : "payment_not_cleared";
+      const page = "https://www.rightnowai.co/dashboard/group/optimizations/" + id;
+      api.kitRefusals.set(id, { status: returned ? 409 : 402, code, data: { kit_lock: lock, pay_url: page } });
+      const error = await updateKit(s.kit, opts({ noSend: true }), io, deps()).then(() => { throw Error("Expected refusal"); }, (e: CliError) => e);
+      expect(error.code).toBe(code);
+      expect(error.data).toEqual({ kit_lock: lock });
+      expect(error.next).toBeUndefined();
+      expect(error.human).toBeUndefined();
+      expect(error.hint).not.toMatch(/retry|purchase|--wait|--watch|pull again/i);
+      if (returned) expect(error.message).toContain("payer's balance");
+      else expect(error.hint).toContain(page);
     }
     expect(readdirSync(s.home)).toEqual(["kit-" + id + "_a"]);
   });

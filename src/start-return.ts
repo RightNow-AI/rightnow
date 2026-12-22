@@ -32,35 +32,45 @@ interface PublicSelection {
   body: Record<string, unknown>;
   ask: { candidates: readonly Candidate[]; target: Target | null; yoursToday: unknown };
 }
-interface PublicCheck {
+// The current Start form describes a hosted production run only. Earlier
+// requests omit these fields. An explicit different choice cannot default to it.
+type StartLocation = { kind?: unknown; runs_on?: unknown };
+export function hostedStart(value: StartLocation): boolean {
+  return (value.kind === undefined || value.kind === "production") &&
+    (value.runs_on === undefined || value.runs_on === "ours");
+}
+interface PublicCheck extends StartLocation {
   model: string | null; model_public?: boolean;
   gpu: string | null; count: number | null;
 }
 
-// The public page represents exactly one GPU choice and a required target. Never sign up for a
-// weaker association when it leaves out a setting. Hash the *pressed* ask in canonical key order,
+// The public page represents exactly one GPU choice and at most one target. An ask with no target has no
+// target member at all, never null: the backend hashes the pressed ask the same way. Never sign up for a
+// weaker association when it leaves out a setting. The person's own measurements are no setting: the
+// pressed ask never holds them, so they change no digest (startPageAsk leaves them out). Hash the *pressed* ask in canonical key order,
 // not the CLI's request, an inferred revision or a reconstruction made from a later run list.
 export function startAskDigest(o: PublicSelection, check: PublicCheck | null): string | undefined {
-  const { target, candidates, yoursToday } = o.ask;
+  const { target, candidates } = o.ask;
   const only = candidates[0];
   const revision = resolvedRevision(o.body.hf_revision);
   if (o.body.hf_revision !== undefined && !revision) return;
-  if (!only || candidates.length !== 1 || !target || yoursToday != null ||
+  if (!check || !hostedStart(o.body) || !hostedStart(check) ||
+      !only || candidates.length !== 1 ||
       o.body.preference !== "speed_per_user" || o.body.engine != null || o.body.engine_version != null ||
-      check?.model_public !== true || !check.model ||
+      check.model_public !== true || !check.model ||
       o.model.toLowerCase() !== check.model.toLowerCase() ||
       check.gpu !== only.gpu_kind || check.count !== only.gpu_count) return;
-  const tenths = Math.round(target.value * 10);
-  if (target.metric !== "ms_per_token" || tenths / 10 !== target.value || !Number.isSafeInteger(tenths) ||
+  const tenths = target ? Math.round(target.value * 10) : 0;
+  if (target && (target.metric !== "ms_per_token" || tenths / 10 !== target.value || !Number.isSafeInteger(tenths) ||
       tenths < 1 || tenths > 10_000 || !Number.isSafeInteger(target.at_load) ||
-      target.at_load < 1 || target.at_load > 256) return;
+      target.at_load < 1 || target.at_load > 256)) return;
   return sha(JSON.stringify({
     hardware: { gpu_count: only.gpu_count, gpu_kind: only.gpu_kind },
     hf_repo: check.model,
     ...(revision && { hf_revision: revision }),
     kind: "production",
     runs_on: "ours",
-    target: { at_load: target.at_load, metric: target.metric, value_tenths_ms: tenths },
+    ...(target && { target: { at_load: target.at_load, metric: target.metric, value_tenths_ms: tenths } }),
   }));
 }
 

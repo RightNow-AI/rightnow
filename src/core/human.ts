@@ -2,7 +2,7 @@ import { actionAdvice, isLoopback, mayHaveReached } from "../api/client.ts";
 import { ERRORS, SIGN_IN_HINT, TRACE_REVIEW, retrySafe } from "./codes.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
 import { CliError, runPage, writeLast } from "./errors.ts";
-import { CHECK_KIT_HEAD, FUNDS_SAY_HEAD, KIT_SAY_HEAD, LOCK_SAY_HEAD, START_SAY_HEAD, nextLine, nextStep, type Human, type Next } from "./output.ts";
+import { BEFORE_START, CHECK_KIT_HEAD, DASHBOARD_FUNDS, FUNDS_SAY_HEAD, KIT_SAY_HEAD, LOCK_SAY_HEAD, START_SAY_HEAD, nextLine, nextStep, type Human, type Next } from "./output.ts";
 
 /**
  * The human blocks the CLI hands an agent (core/output.ts, Human): each names a page on RightNow's own site and the
@@ -63,7 +63,7 @@ export function barePage(link: string, code: string): boolean {
  * The owner authorizes this terminal's code on the page the server named: then the same login call finishes it. The
  * page is checked here once more (auth/login.ts checked it on the way in), so no path hands an agent a page off the site.
  */
-const OWNER_STEP = "Only the workspace owner can authorize this terminal. For kit downloads only, the owner can set RIGHTNOW_TOKEN on the server from its secret store. A server key cannot check a model or start a run.";
+const OWNER_STEP = "Only the workspace owner can authorize this terminal.";
 
 /** The sentence a person reads for a terminal's code. */
 export const approveSay = (link: string, code: string): string => `Open ${link}, enter the code ${code} and press Authorize. ${OWNER_STEP}`;
@@ -81,7 +81,7 @@ export const paySay = (link: string): string => `${KIT_SAY_HEAD}, ${link}. Once 
 export const lockSay = (link: string): string => `${LOCK_SAY_HEAD} Do not pay again. Check access on the run page, ${link}.`;
 
 /** The sentence a person reads for a run that waits on its payment: the run starts after they pay. */
-export const orderPaySay = (link: string): string => `Pay for the run on its page, ${link}. The run starts after you pay, and your agent follows it from there.`;
+export const orderPaySay = (link: string): string => `${BEFORE_START} Pay for the run on its page, ${link}. The run starts after you pay, and your agent follows it from there.`;
 
 /** The sentence a person reads for a run the account's credit pays whole: no payment, one press of Start. */
 export const startSay = (link: string): string => `${START_SAY_HEAD}, ${link}. Your credit pays it. The run starts then, and your agent follows it from there.`;
@@ -89,11 +89,14 @@ export const startSay = (link: string): string => `${START_SAY_HEAD}, ${link}. Y
 /**
  * An unregistered Start needs the original workspace and ID confirmed by the person who pressed it.
  */
-export const startPageSay = (link: string, registered = false, revision?: string): string =>
-  "Review the settings, At most and the terms before starting. If you already pressed Start, skip this page. " +
+// What to do comes first, with its link. What is good to know follows it.
+export const startPageSay = (link: string, registered = false, revision?: string, kitIncluded = false): string =>
+  "Review the settings, At most and the terms on the Start page. If you already pressed Start, skip this page. " +
   `Otherwise open ${link}` +
-  (revision ? ` and select the exact commit ${revision}. Stop if it differs or is missing. ` : ". ") +
+  (revision ? ` and select the exact commit ${revision}. Stop if it differs or is missing. ` : " . ") +
   "If everything matches, press Start once. " +
+  (kitIncluded ? "The price includes the kit if the run produces one. " : "A kit, if the run produces one, is a second payment after the result. ") +
+  BEFORE_START + " " + DASHBOARD_FUNDS + " " +
   (registered ? "Keep this link private. If no run ID comes back, confirm the workspace and run ID with your agent." :
     "Confirm the workspace and run ID with your agent.");
 
@@ -166,7 +169,7 @@ export class LogSignOut extends CliError {
 function unconfirmedStart(e: CliError): CliError {
   const reason: Partial<Record<CliError["code"], string>> = {
     request_open_exists: "An open run could not be linked to this Start.",
-    requests_open_limit: "The workspace has reached its limit for unpaid runs.",
+    requests_open_limit: "This workspace has as many open runs as it can hold.",
     insufficient_scope: "This sign-in cannot read the status.",
     token_expired: "The sign-in expired. Ask the owner to renew access.",
     keychain_unread: "Unlock the keychain to access the original sign-in.",
@@ -183,7 +186,7 @@ function unconfirmedStart(e: CliError): CliError {
 /** A person checks their own terminal. No local profile name belongs in an agent's next step. */
 export function accessRecoveryWords(code: "other_workspace" | "workspace_unverified" | "token_expired" | "keychain_unread"): string {
   const first = code === "other_workspace" || code === "workspace_unverified"
-    ? "Keep your current sign-in. If you use profiles, find the matching one in your own terminal. RIGHTNOW_TOKEN takes precedence.\nrightnow profile list"
+    ? "Keep your current sign-in. If you use profiles, find the matching one in your own terminal. RIGHTNOW_TOKEN takes precedence.\nrightnow profile list\nIf the workspace is the right one, the profile can hold a wrong workspace ID. Save a new profile with the right one."
     : ERRORS[code].say;
   return [first, "Confirm the original workspace before continuing.", "rightnow whoami --json",
     "Confirm both the API ID and slug. Keep any run ID and log cursor. Do not submit again."].join("\n");
@@ -288,14 +291,19 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
       : words[0] === "runs" ? "Keep the original lookup. Ask before listing runs and confirm the exact run ID."
       : words[0] === "logs" ? "Keep the original run ID and log cursor." : "Keep the original run ID.";
     const check = `After sign-in, run rightnow whoami --json. Continue only if data.workspace.id is ${original}${pin ? " and data.workspace.slug is " + pin : ""}. ${keep}`;
+    const named = pin ? `${pin} (API ID ${original})` : original;
     const person = traceLogin ? [
       "With approval, sign in to the original workspace.", nextLine(nextStep(["login"], null, { workspace: pin }), true),
       "Check the workspace after sign-in.", nextLine(nextStep(["whoami"], null), true),
       `Confirm ID ${original}${pin ? " and slug " + pin : ""}.`, keep,
-    ].join("\n") : `Run ${login} --json and have the workspace owner approve the sign-in. ${check}`;
+    ].join("\n") : [
+      // The command keeps both workspace checks, so the CLI compares the workspace itself. Only a Start is never repeated.
+      `Sign in to workspace ${named} first:`, "  " + login,
+      status || !["check", "runs", "run", "logs"].includes(words[0]!) ? keep : "Then run the same command again.",
+    ].join("\n");
     return Object.assign(new CliError(e.code, e.message, e.exit, `Ask before signing in. ${hint} ${check}`, {
       data: { ...e.data, ...(log && { id: log.id, next: log.next }), requested_workspace: { id: original, ...(pin && { slug: pin }) } },
-      human: { ...signIn(false, pin), say: person },
+      human: { ...signIn(!read, pin), say: traceLogin ? person : `Sign in to workspace ${named}. ${SIGN_IN_SAY}${status ? " " + keep : ""}` },
     }), { person: log && terminal ? person + "\nOnly after confirming the same account and workspace, resume here.\n" + log.line : person });
   }
   const again = new CliError(e.code, e.message, e.exit, hint, {

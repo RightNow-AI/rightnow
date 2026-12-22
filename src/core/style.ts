@@ -43,7 +43,7 @@ export function paintHelp(text: string, on: boolean): string {
       // Keys start two spaces in. A command is followed by the column gap, a flag may take an argument.
       return line.replace(/^  ((?:-h, )?--[a-z][\w-]*(?= |$)|[a-z][\w-]*(?=  |$)|[A-Z][A-Z_0-9]*(?==)|\d+(?=  |$))/, (_, key) => "  " + wrap(SGR.bold, key));
     }
-    return line.replace(/^(  )?(Usage:|Guide:|Plan:|Account:|Preview:|Online:|Agent:|Resume:|Help on one:)(?= |$)/, (_, indent, label) => (indent ?? "") + wrap(SGR.bold, label));
+    return line.replace(/^(  )?(Usage:|Guide:|Plan:|Account:|Preview:|Sign in:|Check:|Agent:|Resume:|Help on one:)(?= |$)/, (_, indent, label) => (indent ?? "") + wrap(SGR.bold, label));
   }).join("\n");
 }
 

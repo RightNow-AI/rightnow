@@ -13,6 +13,7 @@ import { emit, emitError, event, helpExample, humanWaitLine, mcpEntry, nextLine,
 import { marks } from "./core/style.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
 import { ID } from "./kit/manifest.ts";
+import { settleNetwork } from "./core/network-env.ts";
 import { readRunOnly, runOnlyEntry, RUN_ONLY_PARAMS, type RunOnly } from "./core/run-only.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
@@ -281,7 +282,9 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
   const kitOperation = (words.length === 1 && words[0] === "update") ||
     (words.length === 2 && words[0] === "kit" && words[1] === "verify" && process.env[DETACHED_ENV] !== "1");
   const traceRead = words[0] === "trace" && (words[1] === "metrics" || words[1] === "import");
-  if (!order && !follows && !kitStatusWait && !bench && !traceRead && !kitOperation) return null;
+  // The first press stops the download, says how to go on and lets the folder's locks go. The second leaves at once.
+  const pull = words.length === 2 && words[0] === "kit" && words[1] === "pull";
+  if (!order && !follows && !kitStatusWait && !bench && !traceRead && !kitOperation && !pull) return null;
   const stop = new AbortController();
   io.signal = stop.signal;
   if (order) io.order = flags.get("start-only") === true ? "registering" : flags.has("start-sha256") ? "checking" : "preparing";
@@ -388,6 +391,10 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   const bareVersion = argv.length === 1 && argv[0] === "--version";
   const json = asked(head, "json") || (agentShell() && !asked(head, "human") && !bareVersion);
   const io = processIo(json);
+  if (settleNetwork() && !server && !bareVersion) {
+    if (json) event(io, { event: "certificate_checks_kept", variable: "NODE_TLS_REJECT_UNAUTHORIZED" });
+    else io.err("NODE_TLS_REJECT_UNAUTHORIZED=0 is ignored: rightnow always checks certificates. For a company certificate, set NODE_EXTRA_CA_CERTS to its file.");
+  }
   const redirected = import.meta.main && !io.tty?.out && !server;
   if (redirected) {
     io.out = line => { redirectedOutput = appendDocument(redirectedOutput, line); };

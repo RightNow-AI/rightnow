@@ -15,6 +15,7 @@ import { INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, toolList } from "../src/mcp.ts";
 import { OUTCOME_EXIT, outcomeOf, type Waited } from "../src/remote.ts";
 import { skillBody } from "../src/setup/agent.ts";
 import { FAKE_CATALOG } from "./fake-api.ts";
+import { START_WAY } from "./start-way.ts";
 
 /**
  * The guide, the prompt a person pastes, the published prompts and the MCP instructions name commands, flags, closed
@@ -25,7 +26,7 @@ import { FAKE_CATALOG } from "./fake-api.ts";
 const catalog = buildCatalog();
 const TEXTS: Record<string, string> = {
   guide: GUIDE,
-  prompt: START_PROMPT,
+  prompt: START_WAY,
   agent_prompt: agentPromptTemplate(catalog),
   agent_review_prompt: agentReviewPromptTemplate(catalog),
   agent_continue_prompt: agentContinuePromptTemplate(catalog),
@@ -225,9 +226,10 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
       expect(text.indexOf("For not_yet on the initial request, show the reason in error.hint and stop."), name).toBeGreaterThan(uncertain);
       expect(text, name).not.toContain("If it ends with error.code not_yet, nothing was asked or charged");
     }
-    expect(START_PROMPT).toContain("If check names a reason a GPU type does not start, nothing was asked: show me the reason. Only prepare a run on a type that starts, and stop when none does.");
-    expect(START_PROMPT).toContain("a submission ends with error.code request_open_exists");
-    expect(START_PROMPT).toContain("error.data.order_id from that submission. If the ID is missing, stop.");
+    expect(START_WAY).toContain("nothing was asked: show the person the reason and what to change");
+    expect(START_WAY).toContain("proceed only for a type that starts, and stop when none does");
+    expect(START_WAY).toContain("a submission ends with error.code request_open_exists");
+    expect(START_WAY).toContain("error.data.order_id from that submission. If the ID is missing, stop.");
     // Both rules precede any request to prepare the run.
     const yes = INSTRUCTIONS.indexOf("Only for that explicit instruction to prepare the run, call rightnow_optimize");
     for (const rule of ["(data.not_yet, or a candidate's not_yet)", "data.open_order_id is set"]) {
@@ -247,7 +249,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
 
   test("Yours today names the engine it was measured on with its own flags, and the kit's engine only when the person names it (U22)", () => {
     expect(GUIDE).toContain("--today-engine ENGINE --today-engine-version VERSION` when you measured");
-    expect(GUIDE).toContain("Add `--engine ENGINE` only when the person names the engine the kit is for.");
+    expect(GUIDE).toContain("Leave `--engine` and `--preference` out: RightNow picks the engine, the goal is speed for each user, and Start cannot carry another choice today, in the dashboard neither. Never ask about them.");
     expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured and have explicit permission to share the measurements. Give engine only when the person names the engine the kit is for.");
     for (const [name, text] of Object.entries(TEXTS)) {
       if (/yours-today/.test(text)) expect(text, name).toMatch(/today-engine/);
@@ -256,7 +258,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
   });
 
   test("Check keeps cents for automation and shows the owner one run estimate in dollars", () => {
-    for (const text of [GUIDE, START_PROMPT, skillBody(), INSTRUCTIONS]) {
+    for (const text of [GUIDE, START_WAY, skillBody(), INSTRUCTIONS]) {
       expect(text).toContain("data.at_most_cents is the estimated run limit in US cents");
       expect(text).toContain("Show At most once in USD with two decimals");
       expect(text).toContain("Divide cents by 100");
@@ -318,7 +320,7 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
   // background task, or over MCP) stops after at most 10 minutes in all, then ends the turn with the run's page.
   const waits: Record<string, string> = {
     guide: GUIDE,
-    prompt: START_PROMPT,
+    prompt: START_WAY,
     skill: skillBody(),
     instructions: INSTRUCTIONS,
     agent_continue_prompt: TEXTS.agent_continue_prompt!,
@@ -347,9 +349,6 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
     expect(step6).toContain("For kit_clearing, wait on the same run. Keep foreground waits within the 10 minutes below");
     expect(step6).toContain("Resume the same wait only when the person wants to continue");
     for (const m of again) expect(m[0]).toContain("(in the foreground, only within the 10 minutes in all");
-    // The prompt a person pastes: an exit that says to start the wait again names the same bound.
-    const exits = START_PROMPT.split("\n").find((l) => l.startsWith("6. "))!;
-    for (const code of ["6", "7"]) expect(exits.slice(exits.indexOf(` ${code} `), exits.indexOf(")", exits.indexOf(` ${code} `))), code).toContain("in the foreground only within the 10 minutes below");
     // Over MCP each run wait that calls again names the same bound, the first one too.
     const calls = INSTRUCTIONS.split(/\.\s+(?=[A-Z])/).filter((s) => s.includes("rightnow_run") && s.includes("again while data."));
     expect(calls.length).toBeGreaterThanOrEqual(2);
@@ -368,7 +367,7 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
   });
 
   test("a resumed run names the confirmed ID and promises only a bounded check", () => {
-    for (const [name, text] of Object.entries({ guide: GUIDE, prompt: START_PROMPT, instructions: INSTRUCTIONS })) {
+    for (const [name, text] of Object.entries({ guide: GUIDE, prompt: START_WAY, instructions: INSTRUCTIONS })) {
       expect(text, name).toContain("Run RUN_ID is still going");
       expect(text, name).toContain("Replace RUN_ID with the confirmed ID");
       expect(text, name).toContain("within the remaining wait time");
@@ -446,8 +445,8 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
     expect(transfer).toContain("Stop on a mismatch or missing workspace details");
     expect(transfer).toContain("verify the original data.workspace.id and data.workspace.slug");
     expect(transfer).toContain("Only the owner authorizes it");
-    expect(START_PROMPT).toContain("Read step 7 here before changing machines.");
-    expect(START_PROMPT).toContain("On another machine, check its CLI and the original workspace before continuing.");
+    expect(START_WAY).toContain("Read step 7 here before changing machines.");
+    expect(transfer).toContain("rightnow version --json");
   });
 
   test("guide step 7 signs the GPU machine in with plain login, never --request", () => {
@@ -496,7 +495,7 @@ describe("the selected CLI is used after installation", () => {
   test("the guide, prompts and a skill with a known path name the full path for every command", () => {
     const texts = {
       guide: GUIDE,
-      prompt: START_PROMPT,
+      prompt: START_WAY,
       agent_prompt: TEXTS.agent_prompt!,
       agent_review_prompt: TEXTS.agent_review_prompt!,
       agent_continue_prompt: TEXTS.agent_continue_prompt!,
@@ -527,7 +526,7 @@ describe("the selected CLI is used after installation", () => {
     expect(portable).toContain(CLI_PATH);
     expect(portable).not.toContain("its installer printed");
     expect(GUIDE).toContain(CLI_PATH);
-    expect(START_PROMPT).toContain(CLI_PATH);
+    expect(START_WAY).toContain(CLI_PATH);
     expect(CLI_PATH).toContain("same Node executable and package launcher");
     expect(CLI_PATH).toContain("Never switch copies based on PATH or a reply");
     expect(GUIDE).toContain("Keep every argument after it unchanged.");
@@ -536,11 +535,10 @@ describe("the selected CLI is used after installation", () => {
 });
 
 describe("what the wait for the end's exit code means, in every text that names it", () => {
-  // Each text an agent reads the exit code of `rightnow run RUN --wait --until done` by: the guide's step 6, the pasted
-  // prompt's step 6 and the skill's step 2.
+  // Each text an agent reads the exit code of `rightnow run RUN --wait --until done` by: the guide's step 6 (the pasted
+  // prompt sends the agent there) and the skill's step 2.
   const rules: Record<string, string> = {
     guide: GUIDE.slice(GUIDE.indexOf("## 6."), GUIDE.indexOf("## 7.")),
-    prompt: START_PROMPT.split("\n").find((l) => l.startsWith("6. "))!,
     skill: skillBody().split("\n").find((l) => l.startsWith("2. "))!,
   };
   /** The exit code an exit's name ends with, as a number. */
@@ -576,7 +574,7 @@ describe("what the wait for the end's exit code means, in every text that names 
     for (const code of ["keychain_unread", "other_workspace", "workspace_unverified", "insufficient_scope", "token_expired"] as const) {
       expect(exitOf(ERRORS[code].exit), code).toBe(auth);
     }
-    for (const name of ["guide", "prompt"]) {
+    for (const name of ["guide"]) {
       const text = rules[name]!;
       const first = text.indexOf(ERROR_FIRST);
       expect(first, name).toBeGreaterThan(-1);
@@ -625,7 +623,7 @@ describe("what the wait for the end's exit code means, in every text that names 
     const six = exitOf(OUTCOME_EXIT.payment);
     expect(outcomeOf(waited({ state: "waiting", waiting_on: "payment", step: { code: "pay_run", who: "owner", until_utc: null } } as Partial<Waited["data"]>))).toBe("payment");
     expect(outcomeOf(waited({ state: "confirmed", kit_state: "payment_pending", step: { code: "kit_clearing", who: "timer", until_utc: null } } as Partial<Waited["data"]>))).toBe("payment");
-    for (const name of ["guide", "prompt"]) {
+    for (const name of ["guide"]) {
       const words = said(rules[name]!, six);
       expect(words, name).toContain("human block");
       expect(words, name).toContain("current human block once if present");
@@ -634,7 +632,7 @@ describe("what the wait for the end's exit code means, in every text that names 
       expect(words, name).not.toMatch(/^a step of (?:mine|the person's) waits/);
     }
     // In the pasted prompt, 6 is never only the kit's: the run's own payment or Start ends the wait with it too.
-    expect(said(rules.prompt!, six)).toContain("Only I press Start or pay");
+    expect(said(rules.guide!, six)).toContain("Only the owner presses Start or pays");
   });
 
   test("exit 7 waits the pause RightNow asked for, else a minute after a quick end, before the same wait again", () => {
@@ -651,7 +649,7 @@ describe("what the wait for the end's exit code means, in every text that names 
 
   test("a kit refusal cannot authorize a new purchase, a blind retry or a download", () => {
     // While a kit's payment clears, the pull's refusal has no human block: nothing is the person's to do.
-    const clearing = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "clearing" } } }, "/optimizations/run_clear001/kit");
+    const clearing = toError(402, { error: { code: "payment_not_cleared", data: { kit_lock: "clearing", opens_utc: "2030-01-01T00:00:00Z" } } }, "/optimizations/run_clear001/kit");
     expect([clearing.code, clearing.human]).toEqual(["payment_not_cleared", undefined]);
     expect(clearing.next?.length).toBe(1);
     expect(ERRORS.payment_not_cleared.next).toContain("Never pay again");
@@ -669,7 +667,7 @@ describe("what the wait for the end's exit code means, in every text that names 
 
 describe("what serves on the person's GPUs is theirs: a free_gpus block and a switch (U23)", () => {
   test("the deploy line runs again only once the person says what serves there is stopped, never in a loop", () => {
-    const texts: Record<string, string> = { guide: GUIDE, instructions: INSTRUCTIONS, json_flag: catalog.json_flag, agent_prompt: TEXTS.agent_prompt!, prompt: START_PROMPT };
+    const texts: Record<string, string> = { guide: GUIDE, instructions: INSTRUCTIONS, json_flag: catalog.json_flag, agent_prompt: TEXTS.agent_prompt!, prompt: START_WAY };
     for (const [name, text] of Object.entries(texts)) {
       expect(text, name).toMatch(/free_gpus|needs_free_gpu/);
       expect(text, name).toMatch(/(?:says|say) (?:what serves[^.]*|it) is stopped/);
@@ -689,7 +687,7 @@ describe("what serves on the person's GPUs is theirs: a free_gpus block and a sw
     expect(step11).toContain("When data.switch is true, ask instead");
     expect(TEXTS.agent_prompt).toContain("When data.switch is true, the kit needs every GPU here");
     // The Never lines ask whether to start the kit on its port, true of a start beside and of a switch alike.
-    expect(START_PROMPT).toContain("ask me in its own message whether to start the kit on its port");
+    expect(START_WAY).toContain("ask me in its own message whether to start the kit on its port");
   });
 
   test("as root on a host the start line is start_here: the guide and the deploy prompt name it, and say it keeps no stop record", () => {
@@ -712,7 +710,7 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
     expect(step3).toContain("When detect finds no engine serving here, ask the person which GPU type and count their production serving runs on");
     expect(step3).toContain("Never propose a type yourself.");
     expect(step3).toContain("promise nothing and ask RightNow for nothing");
-    expect(START_PROMPT).toContain("This machine is only a clue.");
+    expect(START_WAY).toContain("This machine is only a clue.");
   });
 
   test("the GPU machine is this one when doctor's os and gpu checks pass here, else the Linux machine with the kit's GPUs", () => {
@@ -720,8 +718,6 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
     expect(step7).toContain("On the original machine, continue to step 8 only if");
     expect(step7).toContain("reports a pass for both os and gpu in data.checks");
     expect(step7).toContain("Otherwise ask the person for the Linux machine with the kit's GPUs");
-    const last = START_PROMPT.split("\n").find((l) => l.startsWith("7. "))!;
-    expect(last).toContain("this one when rightnow doctor --json passes its os and gpu checks here and its GPUs are the kit's type, else ask me for the Linux machine with the kit's GPUs");
     // The pasted prompt wins over the guide: it keeps the guide's GPU type condition too.
     expect(step7).toContain("and its GPUs are the kit's type.");
     expect(step7).toContain("Confirm the GPU type before step 8.");
@@ -729,8 +725,7 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
   });
 
   test("the run is asked only on the GPU types that start, in the pasted prompt, the guide and the MCP instructions", () => {
-    const step5 = START_PROMPT.split("\n").find((l) => l.startsWith("5. "))!;
-    for (const text of [step5, GUIDE.slice(GUIDE.indexOf("## 5."), GUIDE.indexOf("## 6."))]) {
+    for (const text of [GUIDE.slice(GUIDE.indexOf("## 5."), GUIDE.indexOf("## 6."))]) {
       expect(text).toContain("the check's exact next entry for rightnow optimize once");
       expect(text).toContain("If the selection changes, ask before checking again");
     }
@@ -741,10 +736,9 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
 
 describe("a run's result in an agent's words: identical only on RightNow's yes, a pair of rates only on the gain's basis", () => {
   test("the starter, guide and review name the confirmed load alongside identical outputs", () => {
-    const step7 = START_PROMPT.split("\n").find((l) => l.startsWith("7. "))!;
     const step6 = GUIDE.slice(GUIDE.indexOf("## 6."), GUIDE.indexOf("## 7."));
     const review = TEXTS.agent_review_prompt!;
-    for (const [name, text] of [["prompt", step7], ["guide", step6], ["agent_review_prompt", review]] as const) {
+    for (const [name, text] of [["guide", step6], ["agent_review_prompt", review]] as const) {
       const claim = text.slice(text.indexOf("Say identical outputs on the tested requests"));
       expect(claim, name).toStartWith("Say identical outputs on the tested requests");
       expect(claim, name).toContain("data.result.identical_on_tested is true");
@@ -757,16 +751,16 @@ describe("a run's result in an agent's words: identical only on RightNow's yes, 
       expect(text, name).toContain("data.result.best when it is there");
       expect(text, name).toMatch(/[Ww]ithout it, show no pair of rates/);
     }
-    for (const [name, text] of [["prompt", step7], ["guide", step6]] as const) {
+    for (const [name, text] of [["guide", step6]] as const) {
       expect(text, name).toContain("a tiny difference on the tested requests when data.result.grade is tiny");
       expect(text, name).toContain("data.result.best.outputs is near_identical, otherwise say load unconfirmed");
     }
     expect(step6).toContain("Identical means each tested answer had the same tokens as stock and ended at the same point.");
     // One rule for a held result, in one closed member every run read hands on (data.under_review).
     expect(step6).toContain("When data.under_review is true, the result is under review: say no gain, kit or outputs of it.");
-    expect(step7).toContain("Call nothing a gain without a confirmed measurement, and when data.under_review is true name no gain, kit or outputs: the result is under review.");
+    expect(START_PROMPT).toContain("Call nothing a gain without a confirmed measurement.");
     expect(review).toContain("When data.under_review is true, the result is under review: name no gain, kit or outputs of it.");
-    for (const [name, text] of [["prompt", step7], ["guide", step6], ["agent_review_prompt", review]] as const) {
+    for (const [name, text] of [["guide", step6], ["agent_review_prompt", review]] as const) {
       expect(text, name).not.toMatch(/data\.step\.code (reads|is not) held|data\.waiting_on reads review/);
     }
     for (const [name, text] of Object.entries(TEXTS)) {

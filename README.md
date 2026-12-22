@@ -61,6 +61,30 @@ private. For a company mirror, use the exact host your administrator provides an
 signed release files. Specify the exact version to replace a different installed copy.
 Package managers use their own registries.
 
+The CLI does not read a browser's proxy settings. Set these where it runs:
+
+| Variable | What it does |
+| --- | --- |
+| `HTTPS_PROXY` | The proxy for outbound HTTPS, as `http://host:port` |
+| `NO_PROXY` | Hosts that skip the proxy. This machine's own addresses always do |
+| `NODE_EXTRA_CA_CERTS` | A file with your company's certificate, for a proxy that inspects HTTPS |
+
+### Remove the CLI
+
+1. End each sign-in first: `rightnow logout`, once for each profile you saved.
+2. Remove the program: delete `rightnow` and `THIRD-PARTY-NOTICES.txt` beside it, or uninstall the
+   npm or PyPI package with the tool that installed it.
+3. Delete the settings folder and the cache:
+
+| System | Settings | Cache |
+| --- | --- | --- |
+| Linux, macOS | `~/.config/rightnow` | `~/.cache/rightnow` |
+| Windows | `%LOCALAPPDATA%\rightnow-cli` | `%LOCALAPPDATA%\rightnow` |
+
+If you set `RIGHTNOW_CONFIG_DIR`, `XDG_CONFIG_HOME` or `XDG_CACHE_HOME`, look there instead.
+
+Kit folders are yours and stay until you delete them. A kit runs without the CLI.
+
 ## Start here
 
 Give your coding agent the model, hardware and goal. Replace the capitalized placeholders below with your settings.
@@ -106,7 +130,7 @@ The server offers `rightnow_version` and `rightnow_run_status`. Both take no arg
    - Use `--target-ms MS --at-load L` for milliseconds per output token after the first token at L simultaneous requests. Requests per second measure a different load.
    - Review any GPU choices marked **Fit unconfirmed**. An estimate alone cannot confirm that a model fits. A matching load in your benchmark only confirms the number of simultaneous requests.
 
-4. **Submit once.** A new run needs `data.can_request` set to `true` in `whoami`. Ask the owner before using `rightnow login --request --workspace SLUG` to change access. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the cost limit. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
+4. **Submit once.** A new run needs `data.can_request` set to `true` in `whoami`. Ask the owner before using `rightnow login --request --workspace SLUG` to change access. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the most the run can cost. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
 
    Use the supplied Start wait once. If the last check was pending (exit 7, `ok: true`, `data.start_state: pending`), ask before waiting longer. Use only the returned read with the exact same arguments. For an uncertain result, confirm the original workspace and run ID. Never resubmit.
 
