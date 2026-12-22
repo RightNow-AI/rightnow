@@ -1,0 +1,81 @@
+name: check
+
+# Every pull request here is held to what a release copy has to be: the version that its title names, no file that could
+# hold a secret, nothing but plain files, and every file reads. It runs nothing of the pull request: anybody can open one,
+# so it has no secret, may only read, and runs on GitHub's own machines, never on ours.
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: copy
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+      - name: What a release copy has to be
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          # Outside the copy, so that no setting of the pull request is read by the program that reads it.
+          mkdir "$RUNNER_TEMP/look" && cd "$RUNNER_TEMP/look"
+          cat > look.mjs <<'LOOK'
+          import { spawnSync } from "node:child_process";
+          import { readFileSync } from "node:fs";
+          import { join } from "node:path";
+          const [root, title] = [process.argv[2], process.env.TITLE ?? ""];
+          const wrong = [];
+          const git = spawnSync("git", ["-C", root, "ls-files", "-s", "-z"], { maxBuffer: 1 << 28 });
+          if (git.status !== 0) throw new Error("the files cannot be listed");
+          const files = git.stdout.toString("utf8").split("\0").filter(Boolean).map((l) => ({ mode: l.slice(0, 6), path: l.slice(l.indexOf("\t") + 1) }));
+          if (files.length < 50) wrong.push(`only ${files.length} files: this is no copy of a release`);
+          const SECRET = /(^|\/)(\.env(\.[^/]*)?|\.npmrc|\.pypirc|\.netrc|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?)$|\.(pem|key|p12|pfx|jks|keystore|crt|cer|der|kdbx|asc|gpg)$/i;
+          const PRIVATE = /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----\s*\r?\n\s*[A-Za-z0-9+/=]{16}/;
+          const read = (path) => readFileSync(join(root, path), "utf8");
+          const parses = {
+            json: (t) => JSON.parse(t),
+            ts: (t) => new Bun.Transpiler({ loader: "ts" }).transformSync(t),
+            js: (t) => new Bun.Transpiler({ loader: "js" }).transformSync(t),
+            yml: (t) => Bun.YAML.parse(t),
+            toml: (t) => Bun.TOML.parse(t),
+            sh: (t) => { const r = spawnSync("bash", ["-n"], { input: t }); if (r.status !== 0) throw new Error(r.stderr.toString().trim()); },
+            py: (t) => { const r = spawnSync("python3", ["-I", "-c", "import ast, sys; ast.parse(sys.stdin.read())"], { input: t }); if (r.status !== 0) throw new Error(r.stderr.toString().trim().split("\n").at(-1)); },
+          };
+          Object.assign(parses, { mts: parses.ts, cts: parses.ts, mjs: parses.js, cjs: parses.js, yaml: parses.yml });
+          for (const { mode, path } of files) {
+            const name = JSON.stringify(path);
+            if (mode !== "100644" && mode !== "100755") { wrong.push(`${name} is a link or another repository, not a file`); continue; }
+            if (SECRET.test(path)) wrong.push(`${name} is a file that holds secrets`);
+            const text = read(path);
+            if (PRIVATE.test(text)) wrong.push(`${name} holds a private key`);
+            const how = parses[path.split(".").at(-1).toLowerCase()];
+            // The compiler's own settings may hold comments.
+            if (!how || /(^|\/)tsconfig[^/]*\.json$/.test(path)) continue;
+            try { how(text); } catch (e) { wrong.push(`${name} does not read: ${String(e?.message ?? e).split("\n")[0].slice(0, 160)}`); }
+          }
+          let at = null, code = null;
+          try { at = JSON.parse(read("package.json")).version; } catch { wrong.push("package.json names no version"); }
+          try { code = /^export const VERSION = "([^"]*)";\r?$/m.exec(read("src/core/version.ts"))?.[1] ?? null; } catch { /* said below */ }
+          if (at !== code || !/^\d+\.\d+\.\d+$/.test(at ?? "")) wrong.push(`package.json says ${JSON.stringify(at)}, src/core/version.ts says ${JSON.stringify(code)}`);
+          const named = /^rightnow (\d+\.\d+\.\d+)$/.exec(title)?.[1];
+          if (named !== undefined && named !== at) wrong.push(`the title names ${named}, the copy is ${JSON.stringify(at)}`);
+          if (named === undefined && /^\s*rightnow\s*v?\d/i.test(title)) wrong.push('a release is titled "rightnow <version>", three plain numbers');
+          for (const w of wrong) console.log(`WRONG  ${w}`);
+          console.log(wrong.length ? `${wrong.length} wrong` : `${files.length} files, version ${at}: as a release copy has to be`);
+          process.exit(wrong.length ? 1 : 0);
+          LOOK
+          bun --no-env-file look.mjs "$GITHUB_WORKSPACE/copy"
