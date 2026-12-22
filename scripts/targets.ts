@@ -33,6 +33,21 @@ export const GUIDE_FILE = "agent-guide.md";
  */
 export const BOM_FILE = "rightnow-cli.cdx.json";
 
+/**
+ * The two installers a release lists in SHA256SUMS (from 2.6.26), byte for byte scripts/install.sh and install.ps1. They
+ * are served by the website and carry the key they check with, so until then no signature said which bytes are ours: now
+ * anyone can hold the served ones to the signed list. A release lists both or, before 2.6.26, neither.
+ */
+export const INSTALLER_FILES: readonly string[] = ["install.sh", "install.ps1"];
+/**
+ * Two more files of this repository that a release lists from 2.6.27: what checks its packages, and the launcher that npm's
+ * package starts. The reader that watches npm and PyPI from outside GitHub takes both out of the version's tag, and a tag
+ * is moved by anyone who may push: the signed list says which bytes are ours. A release lists both or neither.
+ */
+export const TOOL_FILES: readonly string[] = ["verify-packages.py", "launcher.cjs"];
+/** Where such a file lies in this repository, under scripts/. */
+export const placeOf = (file: string): string => (file === "launcher.cjs" ? "npm/launcher.cjs" : file);
+
 export const binaryName = (platform: string): string => `rightnow-${platform}${platform.startsWith("windows") ? ".exe" : ""}`;
 
 /** The release a release script works on: `--version <x.y.z>`, else this checkout's own (src/core/version.ts). */

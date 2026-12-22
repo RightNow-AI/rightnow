@@ -124,15 +124,15 @@ function __rightnow_candidates
             set -a -- seen --open
         end
     else if test "$node" = mcp
-        if contains -- --plan-only $seen; or contains -- --version-only $seen
-            set -a -- seen --plan-only --version-only --run-only
+        if contains -- --plan-only $seen; or contains -- --version-only $seen; or contains -- --read-only $seen
+            set -a -- seen --plan-only --version-only --read-only --run-only
         end
-        if contains -- --run-only $seen; and not contains -- --plan-only $seen; and not contains -- --version-only $seen
-            set -a -- seen --plan-only --version-only
+        if contains -- --run-only $seen; and not contains -- --plan-only $seen; and not contains -- --version-only $seen; and not contains -- --read-only $seen
+            set -a -- seen --plan-only --version-only --read-only
         else
             for name in RUN_ONLY_FLAGS
                 if contains -- $name $seen
-                    set -a -- seen --plan-only --version-only
+                    set -a -- seen --plan-only --version-only --read-only
                 end
                 set -a -- seen $name
             end

@@ -81,7 +81,7 @@ describe("a printed line is written for the shell that reads it", () => {
   });
 
   test("a human block's wait_command, and its Then run line, are written for this machine's shell", () => {
-    const pending = { api: "http://127.0.0.1:9", verification_uri: "https://www.rightnowai.co/cli/device", user_code: "BCDF-GHJK" };
+    const pending = { api: "http://127.0.0.1:9", verification_uri: "https://www.rightnowai.co/cli/device", user_code: "BCDF-GHJK", expires_utc: "2099-01-01T00:00:00Z" };
     const wait = step(EXE, "login", "--wait", "90", "--request");
     const ps = as("win32", { MSYSTEM: undefined }, () => approveTerminal(pending, wait));
     expect(ps.wait_command).toBe("C:/Users/u/.local/bin/rightnow.exe login --wait 90 --request --json");

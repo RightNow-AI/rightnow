@@ -41,8 +41,8 @@ describe("the error codes", () => {
 
   test("network errors distinguish safe retries from a busy stop or an unconfirmed write", () => {
     const safe = new Set(catalog.errors.filter((e) => e.retry_safe).map((e) => e.code));
-    // The person controls Stop. A lost write may be complete and a reopened trace file may have changed.
-    const review = new Set(["stop_busy", "answer_lost", "trace_upload_mismatch", "kit_not_newest"]);
+    // The person controls Stop. A lost write may be complete.
+    const review = new Set(["stop_busy", "answer_lost", "kit_not_newest"]);
     for (const e of catalog.errors) if (e.exit === EXIT.network) expect(safe.has(e.code), e.code).toBe(!review.has(e.code));
     expect((errorBody("stop", new CliError("answer_lost", "The stop may have reached RightNow, but its answer did not come back whole.", "network")).error as { retry_safe: boolean }).retry_safe).toBe(false);
     for (const code of ["kit_busy", "call_running", "internal", "kit_not_ready", "kit_archive_invalid"]) expect(safe.has(code)).toBe(true);
@@ -211,7 +211,9 @@ describe("the agent prompt", () => {
     expect(catalog.agent_prompt).toContain("{run}");
     expect(catalog.agent_prompt).toContain("{model}");
     expect(prompt).not.toMatch(/\{run\}|\{model\}/);
-    expect(prompt).toContain(`rightnow deploy ${RUN} --expect-kit KIT_ID --json`);
+    expect(prompt).toContain(`rightnow deploy ${RUN} --expect-kit KIT_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json`);
+    // The report goes only on the person's own yes, and the line says so.
+    expect(prompt).toContain(`my approval to send, use \`rightnow deploy ${RUN} --expect-kit KIT_ID --post --json\``);
     expect(prompt).toContain(runFolder(RUN));
     expect(prompt).toContain("the weights of Qwen/Qwen3-4B");
     expect(prompt).toContain(catalog.install.binary);
@@ -369,7 +371,7 @@ describe("the guide and the prompt that starts an optimization", () => {
       "`rightnow runs --workspace-id WORKSPACE_ID --workspace SLUG --json`",
       "`rightnow run RUN --workspace-id WORKSPACE_ID --workspace SLUG --wait --until done --json`",
       "## 7. On the GPU machine",
-      "`rightnow kit pull RUN --dir ~/rightnow/RUN --expect-kit KIT_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json`",
+      "`rightnow kit pull RUN --dir ~/rightnow/RUN --expect-kit KIT_ID --workspace SLUG --workspace-id WORKSPACE_ID --json`",
       "`rightnow kit check KIT --json`",
       "Never download weights",
       "Ask the person once before the engine starts",
@@ -631,7 +633,7 @@ describe("the MCP tools the catalog publishes", () => {
       "at-load": { type: "integer", minimum: 1, maximum: 256 },
     });
     expect(schemas.rightnow_kit_pull!.required).toContain("dir");
-    expect(schemas.rightnow_kit_pull!.dependentRequired).toMatchObject({ workspace: ["no-send"], "workspace-id": ["no-send"] });
+    expect(schemas.rightnow_kit_pull!.dependentRequired ?? {}).not.toHaveProperty("workspace");
     expect(schemas.rightnow_deploy!.dependentRequired).toMatchObject({ "resume-kit": ["dir", "model"] });
     expect(schemas).not.toHaveProperty("rightnow_profile_save");
     expect(schemas).not.toHaveProperty("rightnow_check_preview");

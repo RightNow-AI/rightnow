@@ -16,11 +16,9 @@ test("recovery examples distinguish the run, kit home, exact kit folder and mode
     expect(error.next).toContain("rightnow kit verify KIT_DIR --model MODEL_DIR --last --json");
     expect(error.next).not.toContain("--post");
   }
-  for (const error of [ERRORS.request_not_open, ERRORS.run_not_running, ERRORS.run_started, ERRORS.no_kit]) {
+  for (const error of [ERRORS.request_not_open, ERRORS.run_not_running, ERRORS.no_kit]) {
     expect(error.next).toContain("rightnow run RUN_ID --json");
   }
-  expect(ERRORS.quote_first.next).toContain("rightnow run RUN_ID --workspace-id WORKSPACE_ID --workspace SLUG --json");
-  expect(ERRORS.quote_first.next).toContain("Never resend automatically");
 });
 
 test("short and long help still work after an unfinished option", () => {

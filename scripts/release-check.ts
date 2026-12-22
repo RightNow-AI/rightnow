@@ -11,12 +11,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
 import { sshPublicKey } from "./ssh-signature.ts";
-import { binaryName, BOM_FILE, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
+import { binaryName, BOM_FILE, GUIDE_FILE, INSTALLER_FILES, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
 
 /** Signing and publishing check the same pins. Rotate this list and src/kit/keys.ts together. */
 export const RELEASE_KIT_KEYS: Readonly<Record<string, string>> = Object.freeze({
   "kit-2026-12-a": "Gy28Gd3HwI5l0f6xcBcIWs/viYh1LnHTQnExS9yYgXc=",
-  "kit-2026-12-b": "x7uIjp1uMsChvH0PUXawVW+l8ZWMsZJr1OmlrVcVhEU=",
 });
 
 /** Every kit key pin a text holds (`"id": "<32-byte key in base64>"`, quoted or not, as a bundle writes it). */
@@ -73,7 +72,7 @@ export function pinnedKeyPs1(installerText: string): { key: KeyObject; fingerpri
 }
 
 export type CheckedRelease = {
-  /** The release's files: binaries first, then the notices, then the agent guide and the bill of materials when it lists them. SHA256SUMS lists exactly these. */
+  /** The release's files: binaries first, then the notices, then the agent guide, the bill of materials and the two installers when it lists them. SHA256SUMS lists exactly these. */
   files: string[];
   sums: Map<string, string>;
   sumsBytes: Buffer;
@@ -91,8 +90,9 @@ export function checkRelease(dist: string, installerText: string, version: strin
   // From 2.1.1 a release also lists the agent guide; an older one does not. The release scan reads the guide and holds
   // it to the binaries' own before anything is signed (scan-build.ts), so a listed guide is a scanned one.
   // From 2.6.17 it also lists the bill of materials, which the release scan writes again and compares before signing.
+  // From 2.6.26 it lists the two installers, both of them; from 2.6.27 what checks the packages and npm's launcher too.
   const binaries = Object.keys(TARGETS).map(binaryName);
-  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : [])];
+  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : []), ...[INSTALLER_FILES, TOOL_FILES].flatMap((both) => (both.some((f) => sums.has(f)) ? both : []))];
   if (sums.size !== files.length || lines.length !== files.length) throw new Error(`SHA256SUMS has ${lines.length} lines for ${sums.size} names, a release has ${files.length} files`);
   const read = (file: string): Buffer => {
     const want = sums.get(file);

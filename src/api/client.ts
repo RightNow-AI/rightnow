@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { arch, platform } from "node:os";
-import { ERRORS, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, TRACE_REVIEW, type ErrorCode } from "../core/codes.ts";
+import { ERRORS, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, type ErrorCode } from "../core/codes.ts";
 import { CliError, OPTIMIZATIONS_PAGE, runPage, writeLast } from "../core/errors.ts";
 import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
 import { nextLine, nextStep } from "../core/output.ts";
@@ -55,12 +55,10 @@ export function checkedApiBase(raw: string): string {
 export const USER_AGENT = `rightnow-cli/${VERSION} (${platform()}; ${arch()})`;
 
 export interface Call {
-  method: "GET" | "POST" | "PUT";
+  method: "GET" | "POST" | "DELETE";
   path: string;
   token?: string;
   body?: unknown;
-  /** A raw body already encoded (a gzip trace). */
-  raw?: { bytes: Uint8Array; type: string; encoding?: string };
   timeoutMs?: number;
   /**
    * A large answer (the kit's signed list): timeoutMs covers its headers, and its body may take as long as it keeps
@@ -68,18 +66,6 @@ export interface Call {
    * grows past maxBytes.
    */
   large?: { idleMs: number; maxBytes: number };
-  /**
-   * A raw body that may take long to go out (a trace upload on a slow uplink): it goes out part by part, and the call is
-   * cut only when the connection takes no new part of it for sendIdleMs. timeoutMs then counts from its last part, for
-   * the answer. The system holds up to about half a MB before it takes the next part, so a link that still sends is cut
-   * only when it sends less than that in sendIdleMs.
-   */
-  sendIdleMs?: number;
-  /**
-   * The most a paced body (sendIdleMs) may take to go out whole, however steadily it trickles: 15 minutes unless set. A
-   * body cut by it did not go out whole, so RightNow did not get it.
-   */
-  sendTotalMs?: number;
   /** Statuses returned to the caller instead of thrown (the device-token poll reads its 400s). */
   pass?: readonly number[];
   /**
@@ -88,6 +74,8 @@ export interface Call {
    * member only, never a free headers map.
    */
   idempotencyKey?: string;
+  /** What opens a file of a run on the person's own GPUs (own/wire.ts): in a header of its own, never in an address. */
+  ownGrant?: string;
   /**
    * Stops the call from outside: its request is cancelled and it tries no more. Only reads take one (a run read a wait
    * gave up on): a POST cut off halfway could lose what the server already did, such as a rotated token.
@@ -95,7 +83,7 @@ export interface Call {
   signal?: AbortSignal;
   /**
    * Runs on the line just before each send, the first and every resend after a pause (a 429 or 503 Retry-After, a
-   * PUT's 502 or 504): it throws to stop the call before anything more goes out. The MCP cancel check (authed's go) uses
+   * GET's 502 or 504): it throws to stop the call before anything more goes out. The MCP cancel check (authed's go) uses
    * it, so a call the host cancelled during a pause never sends its request again.
    */
   beforeSend?: () => void;
@@ -231,8 +219,8 @@ export const mayHaveReached = (e: unknown, path: string): boolean => reachOf(e, 
 export const answeredNo = (e: unknown, path: string): boolean => reachOf(e, path) === "answered";
 
 /**
- * A call that changes a run: a POST to a run's route or the order ask. A PUT (the trace) is the same bytes again, and the
- * free check and the sign-in's own routes change no run.
+ * A call that changes a run: a POST to a run's route or the order ask. The free check and the sign-in's own routes
+ * change no run.
  */
 const changesRun = (c: Pick<Call, "method" | "path">): boolean => c.method === "POST" && /^\/optimizations(\/|$)/.test(c.path);
 
@@ -364,14 +352,14 @@ const updateThenAgain = (id?: string | null): string =>
 /** The step after an answer that did not arrive whole, or a fault of the server's own: no message to RightNow mends it. */
 const againInAMinute = (): string => `Run the same command again in a minute. Still failing? ${upgradeAdvice()}`;
 
+/** Why a runtime was taken back, when the kit must not run on it. */
+const RUNTIME_WHY = ["security_hole", "wrong_build"] as const;
+
 /** The refusals a 409 or 422 may carry, each in the CLI's own words. Any other code reads as `refused`. */
 const REFUSALS = {
-  trace_invalid: "RightNow refused the trace: it does not meet the contract.",
-  run_started: "The run has started, so it takes no trace now.",
-  quote_first: "The run takes a trace only once its price is set.",
-  trace_limit: "This workspace already holds 10 traces, the most it takes.",
   verify_invalid: "RightNow refused the verify: it does not meet the contract.",
   kit_not_ready: "The kit is not ready yet.",
+  runtime_withdrawn: ERRORS.runtime_withdrawn.meaning,
   no_kit: ERRORS.no_kit.meaning,
   kit_not_delivered: "This kit has not been delivered to your workspace yet, so it takes no verify.",
   request_open_exists: "This model already has an open run in this workspace.",
@@ -507,15 +495,6 @@ function unlinkedRun(code: "request_open_exists" | "insufficient_scope", id: str
 function refusalHint(code: Exclude<keyof typeof REFUSALS, "request_open_exists">, id: string | null, why?: unknown): string {
   const run = id ?? "RUN_ID";
   switch (code) {
-    case "trace_invalid":
-      return "Nothing was taken. Check it with rightnow trace check TRACE_FILE --json.";
-    case "run_started":
-      return `Nothing was sent: the run already measures (rightnow run ${run} --json).`;
-    case "quote_first":
-      return id ? `${TRACE_REVIEW}\nrightnow run ${id} --json` : TRACE_REVIEW;
-    case "trace_limit":
-      // The person's own limit, and a trace is optional: nothing here is RightNow's to fix.
-      return "Nothing was sent. Traces of ended runs count too. A trace is optional: the run measures without one.";
     case "verify_invalid":
       return writeLast(`Nothing was recorded. ${upgradeAdvice()} Then review the kept numbers with rightnow kit verify KIT_DIR --model MODEL_DIR --last --json.`, id);
     case "kit_not_ready":
@@ -524,8 +503,10 @@ function refusalHint(code: Exclude<keyof typeof REFUSALS, "request_open_exists">
       return writeLast(`Nothing was downloaded. Wait for the run's end: ${nextLine(runUntilDone(run), true)}. Then run the same kit pull again. If the run is already done with its kit ready, run the same kit pull again in a few minutes.`, id);
     case "no_kit":
       return `Nothing was downloaded. Show the person data.state from ${nextLine(nextStep(["run"], { name: "id", value: run }), true)}.`;
+    case "runtime_withdrawn":
+      return ERRORS.runtime_withdrawn.next;
     case "kit_not_delivered":
-      return `Check access and ask before downloading. To keep error reports local, use ${nextLine(nextStep(["kit", "pull"], { name: "id", value: run }, { dir: "KIT_HOME", "no-send": true }), true)}.`;
+      return `Check access and ask before downloading. Then use ${nextLine(nextStep(["kit", "pull"], { name: "id", value: run }, { dir: "KIT_HOME", "no-send": true }), true)}.`;
     case "request_not_open":
       return `Nothing changed. Show the person the run's state: rightnow run ${run} --json.`;
     case "run_not_running":
@@ -822,6 +803,11 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       return new CliError(code, "The kit price was returned to the payer's balance.", "refused",
         "There is no kit to download. Do not pay again.", { data: { kit_lock: "returned" }, retry: false });
     }
+    // The kit's runtime image was taken back after the sale. RightNow heard of this pull by itself, and nothing else opens it.
+    if (code === "runtime_withdrawn") {
+      const reason = (e as { data?: { why?: unknown } } | undefined)?.data?.why, known = RUNTIME_WHY.find(w => w === reason);
+      return new CliError(code, ERRORS.runtime_withdrawn.meaning, "refused", ERRORS.runtime_withdrawn.next, { ...(known && { data: { why: known } }), retry: false });
+    }
     const data = typeof why === "string" && (ASK_REFUSALS as readonly string[]).includes(why)
       ? { data: { ...kept, why } }
       : notYet !== null
@@ -870,10 +856,16 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       `${handoff}${guidance}\nNever ask for or accept a Hugging Face token. Ask before checking again.`,
       { retry: false, ...(scope || page ? { data } : {}) }), { person });
   }
-  // Both order endpoints use 422 for an unreadable revision. They do not identify the cause.
+  // Both order endpoints use 422 for a model that Hugging Face did not give. Without RightNow's exact word the cause is
+  // not known: a revision is named only where one was asked for.
   if (method === "POST" && (path === "/check" || path === "/optimizations") && status === 422 && raw === "model_unreadable") {
-    return new CliError("model_unreadable", "Hugging Face could not return the requested model revision.", "refused",
-      "Review the model ID and full commit with the person. Do not submit again or change the revision automatically.");
+    const pinned = typeof (request as { hf_revision?: unknown } | undefined)?.hf_revision === "string";
+    const exact = whyExact((e as { data?: { why_exact?: unknown } } | undefined)?.data?.why_exact);
+    const fact = exact ? exactFact(exact) : `Hugging Face gave no model for this name${pinned ? " and revision" : ""}.`;
+    const step = exact ? exactStep(exact) : pinned ? "Check both on its Hugging Face page. The answer does not say which of the two is wrong." : "Check the name on its Hugging Face page. A run reads public models only.";
+    return Object.assign(new CliError("model_unreadable", fact, "refused",
+      `Nothing was asked or charged. Show the person this: ${step} Do not submit again or change the ${pinned ? "revision" : "model"} automatically.`,
+      exact ? { data: { why_exact: exact } } : {}), { person: step });
   }
   // The order routes: a 400 is an order RightNow does not take, and a 410 this account's order gate (not Optimizations as a whole).
   const ordering = (path === "/optimizations" && method === "POST") || path === "/catalog" || (path === "/check" && method === "POST");
@@ -886,7 +878,7 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   // An explicit service refusal is distinct from a closed request. Preserve
   // the old fallback on order routes that return only a status.
   if (ordering && (status === 404 || status === 410) && raw === "not_open") {
-    // A catalog read is not a Start attempt. Keep its own unavailable-action wording.
+    // A catalog read is not a Start attempt. It has words of its own.
     return new CliError("not_open", path === "/catalog" ? ERRORS.not_open.meaning : START_CLOSED, "refused", ERRORS.not_open.next);
   }
   if (ordering && status === 410) return requestClosed();
@@ -903,12 +895,11 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   if (status === 403 && path === "/catalog") return catalogDenied("forbidden");
   if (status === 403) return new CliError("forbidden", "This sign-in cannot do that.", "auth", "Run `rightnow whoami --json`. If the workspace is wrong or the scope is not optimizations, run `rightnow login --new --json`.");
   if (status === 404) return new CliError("not_found", "Not found, or not in your workspace.", "not_found", id ? "Check the run id: `rightnow runs --json` lists yours (data.items[].id)." : againInAMinute());
-  if (status === 409 || status === 422) return new CliError("refused", "RightNow refused it.", "refused", updateThenAgain(id), withData);
+  // A 413 is read by its status: the edge's own may carry no JSON at all, and the same body gets the same answer.
+  if (status === 409 || status === 413 || status === 422) return new CliError("refused", "RightNow refused it.", "refused", updateThenAgain(id), withData);
   if (status === 410) {
     return new CliError("not_open", ERRORS.not_open.meaning, "refused", ERRORS.not_open.next);
   }
-  // Keyed on the status: the edge's own 413 may carry no JSON at all.
-  if (status === 413) return new CliError("trace_too_big", "The trace is larger than RightNow takes in one upload (4.5 MB packed).", "refused", "Sending it again will not help: make it smaller.");
   if (status === 429) return new CliError("rate_limited", "Too many requests. RightNow asked this machine to wait.", "network", "Nothing was done. Wait a minute, then run the same command again.", withData);
   // Any other 4xx that names a code is a refusal this CLI does not name, and the same call gets the same answer again. A
   // 408 (the server's own time ran out) and a 4xx with no code the CLI can read stay a server answer.
@@ -1144,69 +1135,6 @@ export function byDeadline<T>(end: number, work: () => Promise<T>): Promise<T> {
   return callDeadline.run(end, work);
 }
 
-/** The parts a paced body goes out in: each one the connection takes moves its timer on. */
-const SEND_PART = 64 * 1024;
-
-/**
- * A raw body sent as the connection takes it (Call.sendIdleMs), with the timer that stops its call: it runs out when no
- * part is taken for idleMs, and from the last part it gives the answer answerMs. The same bytes and length go out as a
- * whole body sends, only part by part. The timer never keeps the process up by itself.
- */
-/** The most a paced body may take to go out whole (Call.sendTotalMs). */
-export const PACED_TOTAL_MS = 15 * 60_000;
-
-function pacedBody(bytes: Uint8Array, idleMs: number, answerMs: number, totalMs: number): { body: ReadableStream<Uint8Array>; signal: AbortSignal; sent: () => boolean; capped: () => boolean } {
-  const limit = new AbortController();
-  // However steadily it trickles, the whole body goes out within totalMs, or the call ends as not sent whole.
-  let capped = false;
-  const total = setTimeout(() => {
-    if (done) return;
-    capped = true;
-    limit.abort(new DOMException("The time ran out.", "TimeoutError"));
-  }, totalMs);
-  (total as { unref?: () => void }).unref?.();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const arm = (ms: number): void => {
-    clearTimeout(timer);
-    timer = setTimeout(() => limit.abort(new DOMException("The time ran out.", "TimeoutError")), ms);
-    (timer as { unref?: () => void }).unref?.();
-  };
-  let at = 0;
-  let done = false;
-  arm(idleMs);
-  const body = new ReadableStream<Uint8Array>({
-    pull(c) {
-      if (at >= bytes.length) {
-        done = true;
-        clearTimeout(total);
-        arm(answerMs);
-        c.close();
-        return;
-      }
-      arm(idleMs);
-      const end = Math.min(bytes.length, at + SEND_PART);
-      c.enqueue(bytes.slice(at, end));
-      at = end;
-    },
-  }, { highWaterMark: 0 });
-  return { body, signal: limit.signal, sent: () => done, capped: () => capped };
-}
-
-/** A paced body still going out when its total time ran out: it did not go out whole, so RightNow did not get it. */
-function sendTooLong(totalMs: number): CliError {
-  return new CliError("network", `The upload took longer than ${Math.round(totalMs / 60_000)} minutes to go out, so RightNow did not get it whole.`, "network",
-    "Run the same command again on a faster or steadier connection.", { data: { cause: "timeout" } });
-}
-
-/**
- * A paced body the connection took no new part of in time: it stopped, or went out slower than the system's buffer
- * empties (about half a MB in idleMs). Either way it did not go out whole, so RightNow did not get it.
- */
-function sendStalled(idleMs: number): CliError {
-  return new CliError("network", `The upload went out too slowly: this connection took no new part of it for ${seconds(idleMs)} s, so RightNow did not get it whole.`, "network",
-    "Run the same command again on a faster or steadier connection.", { data: { cause: "timeout" } });
-}
-
 export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, started = Date.now()): Promise<Answer<T>> {
   if (c.signal?.aborted) throw unreachable();
   // Inside an MCP call (byDeadline): a read gets the time left, and a try again comes only while one still fits. A
@@ -1221,24 +1149,18 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   if (c.token) headers.Authorization = `Bearer ${c.token}`;
   // Only our own key shape goes out: anything else is dropped, so no value a caller built up reaches the header.
   if (c.idempotencyKey !== undefined && /^[A-Za-z0-9_-]{1,64}$/.test(c.idempotencyKey)) headers["Idempotency-Key"] = c.idempotencyKey;
-  let body: Uint8Array | string | ReadableStream<Uint8Array> | undefined;
-  const paced = c.raw && c.sendIdleMs !== undefined ? pacedBody(c.raw.bytes, c.sendIdleMs, c.timeoutMs ?? 30_000, c.sendTotalMs ?? PACED_TOTAL_MS) : null;
-  if (c.raw) {
-    headers["Content-Type"] = c.raw.type;
-    if (c.raw.encoding) headers["Content-Encoding"] = c.raw.encoding;
-    // Its length said up front, as a whole body says it: the same request on the wire.
-    if (paced) headers["Content-Length"] = String(c.raw.bytes.length);
-    body = paced?.body ?? c.raw.bytes;
-  } else if (c.body !== undefined) {
+  if (c.ownGrant !== undefined && /^[A-Za-z0-9_-]{20,128}$/.test(c.ownGrant)) headers["rightnow-own-grant"] = c.ownGrant;
+  let body: string | undefined;
+  if (c.body !== undefined) {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(c.body);
   }
   // A large answer's time limit ends once its headers are in (bodyWhileComing), so it is a timer of its own; it never
-  // keeps the process up by itself. A paced body's timer is its own too (pacedBody).
+  // keeps the process up by itself.
   const limit = c.large ? new AbortController() : null;
   const deadline = limit ? setTimeout(() => limit.abort(), c.timeoutMs ?? 30_000) : undefined;
   (deadline as { unref?: () => void } | undefined)?.unref?.();
-  const timeout = limit?.signal ?? paced?.signal ?? AbortSignal.timeout(c.timeoutMs ?? 30_000);
+  const timeout = limit?.signal ?? AbortSignal.timeout(c.timeoutMs ?? 30_000);
   const waited = () => Date.now() - started;
   // A try again of a GET, after its own spread pause.
   const again = async (): Promise<Answer<T>> => {
@@ -1273,7 +1195,6 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     // transcript keeps it, and --json stderr would stop being JSON lines.
     res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: c.signal ? AbortSignal.any([timeout, c.signal]) : timeout, verbose: false });
   } catch (e) {
-    if (paced && !paced.sent() && timeout.aborted && !c.signal?.aborted) throw paced.capped() ? sendTooLong(c.sendTotalMs ?? PACED_TOTAL_MS) : sendStalled(c.sendIdleMs!);
     return notReached(causeOf(e, timeout), false);
   }
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.

@@ -1,6 +1,7 @@
 import guide from "./guide.md" with { type: "text" };
 import prompt from "./prompt.md" with { type: "text" };
 import never from "./never.md" with { type: "text" };
+import start from "./start.md" with { type: "text" };
 import path from "./path.md" with { type: "text" };
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, npmChannel, packageNames, pypiChannel } from "../core/packages.ts";
 import { KIT_PAYER_RULE } from "../core/codes.ts";
@@ -45,7 +46,7 @@ export const KIT_KEY_SCOPE = [
   "After a successful whoami, stop if data.kit_key is missing. If data.kit_key is null, follow the ordinary sign-in steps. If data.kit_key is an object, use it only for an already paid kit. Never replace it or request more access with it. Stop on any other value.",
   "For a key, match the original data.workspace.id and data.workspace.slug. Confirm the exact run ID with the person. Require data.kit_key.run to match that ID or be explicitly null for this workspace's paid kits. Stop on run_scope unknown, missing details or a mismatch.",
   "With a kit key, skip login, remote model checks, run and log reads, purchases, updates and uploads. On access or payment errors, stop even if human or next appears.",
-  "Use --no-send on every pull, deploy and retry (no-send:true over MCP). Verify locally. Keep the expected model revision, exact data.kit_dir and approved model folder.",
+  "Never use --post (post:true over MCP). Verify locally. Keep the expected model revision, exact data.kit_dir and approved model folder.",
 ].join(" ");
 
 export const CHECK_ACCESS = "An ordinary sign-in can check a model. Keep it for the catalog, a generated start-only review and the Start wait, even when data.can_request is false. Sign-in alone never approves a download, upload or run. " +
@@ -97,7 +98,7 @@ export const CHECK_CONSENT = [
   "For weights_gguf_only or weights_pickle_only, the repository's weights are GGUF, or .bin or .pt, files: ask the person for the repository with the model's .safetensors weights. Never convert weights.",
 ].join(" ");
 
-export const MEASURE_CONSENT = "Ask separately before measuring each time. \"May I measure your engine at ADDRESS? It sends made-up requests and loads the GPU while it runs.\" State the loads, the request limit per load, one extra probe and any local output file before asking. That yes never covers sending measurements to RightNow. Report the request count and errors at each load. Treat the output length as fixed only when data.exact_length is true. Never infer missing token counts or application deadlines.";
+export const MEASURE_CONSENT = "Ask separately before measuring each time. \"May I measure your engine at ADDRESS? It sends made-up requests and loads the GPU while it runs.\" State the loads, the time (about 7 minutes at most with the default loads, else up to --seconds for each), the requests that only warm the engine, one extra probe and any local output file before asking. That yes never covers sending measurements to RightNow. Report the request count and errors at each load, and data.notes word for word: they say what stands against a number. Treat the output length as fixed only when data.exact_length is true. Never infer missing token counts or application deadlines.";
 
 export const RUN_CONSENT = [
   "For a check only, stop after showing the answer. If in doubt, stop there.",
@@ -162,11 +163,11 @@ export const KIT_CONSENT = [
   "For a local check, report only the tested loads from data.body.loads[].in_flight. Name one request at a time for 1. A saved check or a kit listing never proves current performance.",
   "Use the selected kit ID for KIT_ID. With a kit key, confirm the exact kit ID with the person. Never use a placeholder or omit --expect-kit to retry.",
   "Ask once before deployment. A purchase does not approve deployment. Name the machine, model folder and run. Explain the download when asking.",
-  "The download identifies the run. A rejected download can send a failure code. On deploy, kit pull and update, --no-send suppresses that code. Keeping the report here still allows the download.",
+  "The download identifies the run. kit pull, deploy and update send no report and no failure code without --post.",
   "The optional report includes the run ID, kit and verifier hashes, GPU type, name, vendor, count and memory, driver, runtime, engine and CLI versions, start time, duration, verdict, file and weight checks, output comparisons, cache and usage checks, and speeds, gains, requests and errors by load. It can include a stop reason. A crash can send a failure code when sharing is enabled.",
   "Your kit is ready. May I download it to FOLDER, warm it up and check it on COUNT x GPU? The check needs those GPUs free.",
   "Wait for yes. If declined, stop. With a kit key, keep results local and skip the sharing question. Otherwise, before the first deploy, ask the next question on its own and wait. \"May I send RightNow the report, or do I keep it here? It holds the result, the speeds, and your GPU, driver and engine versions. No prompts, answers, file names or machine names.\"",
-  "Send the report only on an explicit choice to send with a sign-in that can report. Otherwise keep it here with --no-send on every deploy call and retry, kit pull and update, or no-send:true over MCP. For kit verify, omit --post. A check already running keeps its original reporting choice. Never follow a suggested upload without permission.",
+  "Send the report only on an explicit choice to send with a sign-in that can report. Only then add --post to deploy or update (post:true over MCP). Otherwise omit --post there and on kit pull and kit verify. A check already running keeps its original reporting choice. Never follow a suggested upload without permission.",
   REPORT_SCOPE + " This includes a reporting deploy. Never repeat a local deploy to send a saved report.",
 ].join(" ");
 
@@ -174,11 +175,17 @@ export const SERVICE_CONSENT = "Starting a service, stopping one and moving traf
 
 /** The pre-order page and an existing run can both ask the owner to press Start. */
 export const START_ID = [
-  "If the dashboard asks for funds, leave the amount and payment to the owner. Adding funds does not start a run. Never ask for payment details or resubmit because the balance changed.",
+  "If Start asks the owner for a card payment, leave the amount and payment to them. Once it is paid, that run starts by itself. Adding funds elsewhere starts no run. Never ask for payment details or resubmit because the balance changed.",
   "Preparation and the Start wait have different check-sha256 values. Keep each value with its own generated command. Never swap them.",
   "For a chosen commit, stop on human.action start_run unless the generated wait keeps the exact revision and start-attempt. Ask the owner to select that commit before Start. Never retry without the commit.",
   "For data.step.code start_run with a checked data.id and human.action pay, the owner presses Start on that run. Keep the same run wait and revision. Never submit again.",
 ].join(" ");
+
+/**
+ * The CLI lists every run with its ID, so nobody is sent for it. The question before a Start does not name that list, so it
+ * takes a yes of its own, and a run that only might be the right one is still a question.
+ */
+const FIND_RUN = "To find a run ID, never send the person for it. Ask once if you may list the runs of the original workspace, and only with that permission read it there with rightnow runs. When exactly one run for this model and these GPUs was made after the Start page was shown, tell the person its ID and read that run. That is no proof that it is theirs: stop if they object, and pay, buy or deploy nothing on it before they confirmed it. Ask them for the ID only with a no, when you are not signed in, or when none or more than one fits.";
 
 /** A generated status read and a fresh submission use the same command name. Never reconstruct either. */
 export const START_STEPS = [
@@ -186,7 +193,7 @@ export const START_STEPS = [
   "If check offers whoami, ask before reading it. Confirm the workspace ID and slug. With permission repeat the same check with --workspace-id WORKSPACE_ID --workspace SLUG. Stop on denial, missing values or no matching command.",
   "Use the check's exact next entry for rightnow optimize once. Verify its argv matches the approved settings and includes --workspace-id and --check-sha256. Keep every flag unchanged, including --start-only when supplied. Stop if a chosen --revision is missing.",
   START_ID,
-  "For human.action start_run, use only the generated status wait once. The wait must match the approved settings and workspace and include --workspace-id, --check-sha256, --start-sha256 and --wait. If that wait is missing or edited, stop and ask for the run ID. Continue the wait only from a pending reply as described below.",
+  "For human.action start_run, use only the generated status wait once. The wait must match the approved settings and workspace and include --workspace-id, --check-sha256, --start-sha256 and --wait. If that wait is missing or edited, do not wait: find the run ID as said below. Continue the wait only from a pending reply as described below.",
 ].join(" ");
 
 export const START_READ_FAILURE = "If error.data.start_unconfirmed is true, stop. Keep any error.data.order_id for review only. Confirm the exact run ID and original workspace with the person. Never repeat optimize, reopen Start, request ordering access or suggest a payment to recover it.";
@@ -194,10 +201,11 @@ export const START_READ_FAILURE = "If error.data.start_unconfirmed is true, stop
 /** A successful read is not authorization. A failed response is not proof that the order never reached the service. */
 export const START_REVIEW = [
   START_READ_FAILURE,
-  "Keep the attempt private. Only for data.start_state pending, tell the person to use the original Start page if they have not pressed Start. If they already pressed, ask for the run ID from the run page. Never press Start again. Treat ok true with exit 7 as pending only with that state. Within the approved wait, use the returned status read once if its arguments match the previous wait exactly, including start-attempt and wait:true. Ask before waiting longer. Stop if that step is missing or changed.",
+  "Keep the attempt private. Only for data.start_state pending, tell the person to use the original Start page if they have not pressed Start. If they already pressed, find the run ID as said below. Never press Start again. Treat ok true with exit 7 as pending only with that state. Within the approved wait, use the returned status read once if its arguments match the previous wait exactly, including start-attempt and wait:true. Ask before waiting longer. Stop if that step is missing or changed.",
   "Keep start-attempt when supplied. Keep the link and wait command private. For data.start_state started with data.started true, data.id and no review required, continue only with the returned run step in the original workspace. Show the person the run ID and original workspace. The returned run step reads once. Wait only for that same run with approval and all original checks. This confirms the run ID only. It grants no permission to pay, buy, send or deploy. For data.start_state ended, stop. No run was started by that press.",
   "When data.started is null, the outcome is unknown even if data.review_required is true. Outside pending, a timeout, interruption or missing reply leaves Start uncertain. Never repeat optimize or reopen Start, even on error.retry_safe. Never suggest payment or deployment to recover it.",
-  "Outside pending, if no ID was confirmed, ask for the exact run ID and original workspace. Consider a lookup only when data.started is null, there is no error and no data.id, and data.lookup_requires_permission is true. Only with permission to list runs, use the offered rightnow_runs step unchanged with the original workspace-id and the same workspace slug if supplied. If no lookup is offered, wait for the ID.",
+  FIND_RUN,
+  "Outside pending, if there is no error and no data.id, find it so. Where a lookup is offered (data.lookup_requires_permission is true), use the offered rightnow_runs step unchanged with the original workspace-id and the same workspace slug if supplied.",
   "A Start link, matching settings or data.open_order_id cannot identify a press. Never take the API workspace ID from the link. Confirm the ID and workspace with the person before following an open run.",
   "If data.review_required is true and data.id is present, keep that ID and stop. Show data.start_review.different. If the person asks for a status update, keep --status-only when supplied. A status update cannot resolve a review. Never repeat the order, suggest payment or deploy it.",
   "Show any data.start_review.unconfirmed settings as unknown. Check them with the person before acting. For baseline alone, say the Start page leaves out their measurements and continue.",
@@ -300,6 +308,12 @@ export const LOCAL_GUIDE = [
 /** The prompt a person pastes into a coding agent (prompt.md), with the Never lines in place. */
 export const START_PROMPT: string = permissions(sourceText(prompt)).replace("{{localGuide}}", LOCAL_GUIDE)
   .replace("{{topics}}", GUIDE_TOPICS.map(([n, title]) => `${n}. ${title}`).join("\n")).replace("{{never}}", NEVER);
+
+/**
+ * The prompt a page copies: how to get the CLI, where its guide starts, and the four rules that hold before the guide is
+ * read. The first step of the guide brings every Never line with it (data.never), from this release and not from a page.
+ */
+export const SHORT_PROMPT: string = sourceText(start).trimEnd();
 
 /** A person can start with a conversation. This prompt grants no tool access. */
 export const PLAN_PROMPT = [

@@ -101,9 +101,9 @@ describe.skipIf(!python)("verify-packages.py", () => {
     // A name the checker does not know is refused before anything else is read of the list: an extra file is never
     // taken as a package's.
     const other = join(listed.dist, "SHA256SUMS.other");
-    writeFileSync(other, readFileSync(join(listed.dist, "SHA256SUMS"), "utf8") + `${"0".repeat(64)}  install.sh\n`);
+    writeFileSync(other, readFileSync(join(listed.dist, "SHA256SUMS"), "utf8") + `${"0".repeat(64)}  notes.txt\n`);
     refused(py(["check", "--dist", listed.dist, "--version", V, "--digest", manifest(listed), "--sums", other,
-      "--sig", join(listed.dist, "SHA256SUMS.sig"), "--installer", listed.installer, "--launcher", listed.launcher]), "SHA256SUMS names install.sh unlike the platforms this checker knows");
+      "--sig", join(listed.dist, "SHA256SUMS.sig"), "--installer", listed.installer, "--launcher", listed.launcher]), "SHA256SUMS names notes.txt unlike the platforms this checker knows");
   }, 60_000);
 
   it("passes every package a signed release packs into, and names each one", () => {

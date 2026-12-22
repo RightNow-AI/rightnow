@@ -187,7 +187,7 @@ export function synthesize(w: Window, rand: () => number = Math.random): Trace {
   return synthesizeWindow(w, rand).trace;
 }
 
-/** The local explanation stays outside the v1 trace and its upload digest. */
+/** The local explanation stays outside the v1 trace and its digest. */
 export function synthesizeWindow(w: Window, rand: () => number = Math.random) {
   const { before, after } = w;
   const n = NAMES.vllm;

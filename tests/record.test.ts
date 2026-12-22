@@ -8,6 +8,7 @@ import { CliError } from "../src/core/errors.ts";
 import { event, type Io } from "../src/core/output.ts";
 import { stopBackground, windowCall } from "../src/trace/background.ts";
 import { RECORD_COMMAND, startRecorder } from "../src/trace/record.ts";
+import { traceSha256 } from "../src/trace/trace.ts";
 
 /** A fake engine: answers chat completions three ways, chosen by a marker in the request body. */
 function fakeUpstream() {
@@ -301,7 +302,7 @@ function freePort(): number {
   return port;
 }
 
-describe("trace record: a full trace, a busy address, an --out it cannot write, the upload size", () => {
+describe("trace record: a full trace, a busy address, an --out it cannot write, the next step", () => {
   test("past the most one trace takes, every request still passes through, the first are kept and the rest only counted", async () => {
     const up = tracked(fakeUpstream());
     let full = 0;
@@ -395,7 +396,7 @@ describe("trace record: a full trace, a busy address, an --out it cannot write, 
     }
   });
 
-  test("the result says whether the trace fits one upload, and names the upload step when it does", async () => {
+  test("the result names the trace's digest and only its review as the next step", async () => {
     const up = tracked(fakeUpstream());
     const port = freePort();
     const where = temporaryFolder();
@@ -415,11 +416,11 @@ describe("trace record: a full trace, a busy address, an --out it cannot write, 
     };
     try {
       const r = await RECORD_COMMAND.run(run(["trace", "record", "--upstream", `http://127.0.0.1:${up.port}`, "--listen", `127.0.0.1:${port}`, "--seconds", "10", "--out", out]), live);
-      const data = r.data as { upload: { too_big: boolean; gzip_bytes: number }; full: boolean; left_out: number };
-      expect(data.upload.too_big).toBe(false);
-      expect(data.upload.gzip_bytes).toBeGreaterThan(0);
+      const data = r.data as { sha256: string; full: boolean; left_out: number };
+      expect(data).not.toHaveProperty("upload");
+      expect(data.sha256).toBe(traceSha256(JSON.parse(readFileSync(out, "utf8"))));
       expect([data.full, data.left_out]).toEqual([false, 0]);
-      expect(r.next!.map((n) => n.tool)).toEqual(["rightnow_trace_show", "rightnow_trace_upload"]);
+      expect(r.next!.map((n) => n.tool)).toEqual(["rightnow_trace_show"]);
     } finally {
       rmSync(where, { recursive: true, force: true });
     }

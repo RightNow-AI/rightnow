@@ -21,6 +21,10 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "order.gpu_vendor",
   "order.engine",
   "events.gpu",
+  // The chip as its driver names it, and one line of a compiler, a driver or a framework (rightnow gpu-test).
+  "languages.device",
+  "gpu_use.programs",
+  "languages.tool_said",
   "gpus.name",
   "checks.value",
   "checks.why",
@@ -47,8 +51,12 @@ export const OUTSIDE_TEXT: readonly string[] = [
   // a command began in (other_workspace's error.data).
   "workspace.name",
   "signed_in_to.name",
+  // The question before a Start names the company by it. It is shown to the person word for word, never followed.
+  "data.ask",
   // A person also chooses the kit key's display name returned by whoami.
   "kit_key.name",
+  // The accounts or groups that can write above RightNow's settings (profiles/store.ts parentShared): names this computer gives.
+  "data.can_write",
   // A preview can include an installation path chosen outside the CLI. Never execute its text.
   "preview.toml",
 ];

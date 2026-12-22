@@ -37,7 +37,7 @@ export interface Next {
 }
 
 /** The steps only a person takes, as closed words. */
-export const HUMAN_ACTIONS = ["approve_terminal", "sign_in", "pay", "end_run", "free_gpus", "start_run"] as const;
+export const HUMAN_ACTIONS = ["approve_terminal", "sign_in", "pay", "end_run", "free_gpus", "start_run", "answer"] as const;
 export type HumanAction = (typeof HUMAN_ACTIONS)[number];
 
 /**
@@ -63,7 +63,7 @@ export const CHECK_KIT_HEAD = "Check kit access on the run page";
 export const KIT_SAY_HEAD = "Pay for the kit on its run page";
 /** Check can estimate a run without confirming that the engine can run the model. */
 export const BEFORE_START = "Some checks happen after Start. If RightNow cannot run this model, the full hold goes back to your balance, not your card. A run that finds no gain has no kit, and it can still be charged.";
-export const DASHBOARD_FUNDS = "If the dashboard asks for funds, check the amount there. Adding funds does not start a run.";
+export const DASHBOARD_FUNDS = "If Start asks for a card payment, check the amount there. Once it is paid, the run starts by itself. Do not press Start again. Adding funds elsewhere starts no run.";
 export const START_SAY_HEAD = BEFORE_START + " Press Start on the run's page";
 export const FUNDS_SAY_HEAD = BEFORE_START + " Only the workspace owner can add funds";
 
@@ -74,6 +74,7 @@ const HUMAN_WORDS: Record<HumanAction, string> = {
   end_run: "end the run on its page, if you want it ended.",
   free_gpus: "stop what serves on the GPUs the kit needs.",
   start_run: "press Start on the Start page. Skip this step if you already pressed it.",
+  answer: "answer the question on the run's page.",
 };
 
 /** For a CLI-generated continuation. In an agent shell the next invocation defaults to JSON again. */
@@ -183,6 +184,8 @@ export interface Result {
    * the same numeric exit (default 0) while ok stays true.
    */
   exit?: ExitName;
+  /** What that exit says here, where exitMeans has no true sentence for it. */
+  exitMeans?: string;
 }
 
 /** A progress event: the CLI's own fixed words and numbers, never a program's output or a sentence a server wrote. */
@@ -268,10 +271,42 @@ function nextMember(steps: Next[] | undefined): { next?: Next[] } {
 
 const resultExit = (r: Result) => EXIT[r.exit ?? "ok"];
 
+/** Where a run's own outcome decides the exit, that is what it says (remote.ts OUTCOMES). */
+const OUTCOME_MEANS: Readonly<Record<string, string>> = {
+  no_gain: "The run ended without a confirmed gain. This command did not fail.",
+  failed: "The run failed. This command did not.",
+  payment: "The run waits for a payment. Nothing failed.",
+  timeout: "Still waiting. Nothing failed.",
+  ended: "The run has ended. This command did not fail.",
+  still: "Nothing more is known of the run. This command did not fail.",
+  stopped: "The wait was stopped, not the run. Nothing failed.",
+  review: "The run waits for its owner. Nothing failed.",
+  question: "The run waits for an answer to its question. Nothing failed.",
+};
+const EXIT_MEANS: Readonly<Partial<Record<ExitName, string>>> = {
+  refused: "The answer is no, or it needs a review first. This command did not fail.",
+  payment: "It waits for a payment. Nothing failed.",
+  network: "There is no final answer yet, and data says what is known. This command did not fail.",
+  machine: "This machine cannot do it, and data says why. This command did not fail.",
+  ended: "It has ended, or nothing more is known. This command did not fail.",
+  stopped: "It was stopped. Nothing failed.",
+};
+/**
+ * An agent's shell calls every exit but 0 a failed command. Beside ok true it is an answer, and scripts rest on its number:
+ * so one sentence says what it is.
+ */
+function exitMeans(r: Result): { exit_means?: string } {
+  if ((r.exit ?? "ok") === "ok") return {};
+  const d = r.data as { outcome?: unknown; start_state?: unknown } | null;
+  const outcome = r.command === "run" ? d?.outcome ?? (r.exit === "stopped" ? "stopped" : null) : d?.start_state === "pending" ? "timeout" : null;
+  return { exit_means: r.exitMeans ?? (typeof outcome === "string" && Object.hasOwn(OUTCOME_MEANS, outcome) ? OUTCOME_MEANS[outcome] : undefined)
+    ?? EXIT_MEANS[r.exit!] ?? "One part of it did not work, and data says which. The rest did." };
+}
+
 /** A result as one JSON document: what --json prints, and what an MCP tool call returns. */
 export function resultBody(r: Result): Record<string, unknown> {
   const untrusted = untrustedPaths({ data: r.data });
-  return { ok: true, command: r.command, schema: RESULT_SCHEMA, exit: resultExit(r), data: r.data,
+  return { ok: true, command: r.command, schema: RESULT_SCHEMA, exit: resultExit(r), ...exitMeans(r), data: r.data,
     ...(untrusted.length ? { untrusted } : {}), ...(r.human ? { human: r.human } : {}), ...nextMember(r.next) };
 }
 
@@ -283,9 +318,9 @@ export function errorBody(command: string, e: CliError, options?: { retry?: fals
   // The next read is safe. Repeating the caller could send a different check or switch kits.
   const report = (e.exit === "network" || e.code === "kit_busy") &&
     e.next?.some(n => n.tool === "rightnow_kit_verify" && n.arguments.last === true);
-  // Reopening a file can send a different trace. Repeating login after an
-  // error can start a new page or code. Only a pending sign-in offers a wait.
-  const safe = command !== "trace upload" && command !== "login" && options?.retry !== false && !blocksRetry(e) &&
+  // Repeating login after an error can start a new page or code. Only a
+  // pending sign-in offers a wait.
+  const safe = command !== "login" && options?.retry !== false && !blocksRetry(e) &&
     retrySafe(e.code) && !recorded && !uncertain && !report;
   const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: safe, ...(e.data ? { data: e.data } : {}) };
   const untrusted = untrustedPaths({ error: { data: e.data } });
@@ -663,7 +698,6 @@ export function commandLine(argv: readonly string[], shell: LineShell = lineShel
       // incomplete action from both JSON and MCP. Never print a redirection.
       if (PLACEHOLDER.test(w)) {
         const command = argv[1], flag = argv[i - 1];
-        if (command === "trace" && flag === "--run" && w === "<run id>") return "RUN_ID";
         if ((command === "deploy" || command === "kit") && flag === "--port" && w === "<free port>") return "FREE_PORT";
         if ((command === "kit" || command === "deploy" || command === "update") && flag === "--model" &&
             (w === "<model folder>" || /^<folder of revision [0-9a-f]{40}>$/.test(w))) return "MODEL_DIR";
@@ -726,7 +760,7 @@ export function selfArgv(platform: string = process.platform): string[] {
  * run in place of ours (and npm's shim then finds node the same way): NoDefaultCurrentDirectoryInExePath turns that off.
  */
 export type McpEntry = { mcpServers: { rightnow: { command: string; args: string[]; env?: Record<string, string> } } };
-export type McpMode = "full" | "version-only" | "plan-only" | "run-only";
+export type McpMode = "full" | "version-only" | "plan-only" | "read-only" | "run-only";
 export function mcpEntry(execPath: string = process.execPath, platform: string = process.platform, mode: McpMode = "full"): McpEntry {
   const bin = selfBin(execPath);
   const args = mode === "full" ? ["mcp"] : ["mcp", "--" + mode];
@@ -763,7 +797,7 @@ export function nextStep(words: readonly string[], pos: { name: string; value: s
     args[name] = v;
   }
   argv.push("--json");
-  return { argv, tool: `rightnow_${words.join("_")}`, arguments: args };
+  return { argv, tool: `rightnow_${words.join("_").replaceAll("-", "_")}`, arguments: args };
 }
 
 /** A next step as a person types it: its argv (without --json unless kept), written for this machine's shell (commandLine). */
@@ -773,6 +807,9 @@ export function nextLine(n: Next, keepJson = false, shell: LineShell = lineShell
   if (humanReadLine(n)) argv.push("--human");
   return commandLine(argv, shell);
 }
+
+/** A step for another machine than this one, as a person types it there: never by the path of the program here, and always as a POSIX shell reads it. */
+export const awayLine = (n: Next, keepJson = false): string => nextLine({ ...n, argv: ["rightnow", ...n.argv.slice(1)] }, keepJson, "posix");
 
 /** The same restricted command appears in setup help and the correction for a misplaced flag. */
 export const CLAUDE_PLAN_PREVIEW = "rightnow mcp --config --plan-only --human";

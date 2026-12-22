@@ -1,5 +1,5 @@
 import { actionAdvice, isLoopback, mayHaveReached } from "../api/client.ts";
-import { ERRORS, SIGN_IN_HINT, TRACE_REVIEW, retrySafe } from "./codes.ts";
+import { ERRORS, SIGN_IN_HINT } from "./codes.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
 import { CliError, runPage, writeLast } from "./errors.ts";
 import { BEFORE_START, CHECK_KIT_HEAD, DASHBOARD_FUNDS, FUNDS_SAY_HEAD, KIT_SAY_HEAD, LOCK_SAY_HEAD, START_SAY_HEAD, nextLine, nextStep, type Human, type Next } from "./output.ts";
@@ -65,8 +65,18 @@ export function barePage(link: string, code: string): boolean {
  */
 const OWNER_STEP = "Only the workspace owner can authorize this terminal.";
 
+/**
+ * How long a sign-in page or code still works, from the time the server gave it: a person who comes back later knows why
+ * it does not, and what to do.
+ */
+export function stillWorks(what: "code" | "link", expiresUtc: string, now = Date.now()): string {
+  const minutes = Math.floor((Date.parse(expiresUtc) - now) / 60_000);
+  if (Number.isNaN(minutes)) return "";
+  return ` The ${what} works for ${minutes < 1 ? "less than a minute" : minutes === 1 ? "about 1 more minute" : `about ${minutes} more minutes`}. After that, ask your agent for a new one.`;
+}
+
 /** The sentence a person reads for a terminal's code. */
-export const approveSay = (link: string, code: string): string => `Open ${link}, enter the code ${code} and press Authorize. ${OWNER_STEP}`;
+export const approveSay = (link: string, code: string, expiresUtc: string): string => `Open ${link}, enter the code ${code} and press Authorize. ${OWNER_STEP}${stillWorks("code", expiresUtc)}`;
 
 /** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in next. */
 export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.";
@@ -97,8 +107,8 @@ export const startPageSay = (link: string, registered = false, revision?: string
   "If everything matches, press Start once. " +
   (kitIncluded ? "The price includes the kit if the run produces one. " : "A kit, if the run produces one, is a second payment after the result. ") +
   BEFORE_START + " " + DASHBOARD_FUNDS + " " +
-  (registered ? "Keep this link private. If no run ID comes back, confirm the workspace and run ID with your agent." :
-    "Confirm the workspace and run ID with your agent.");
+  (registered ? "Keep this link private. Your agent can find the run, if you allow it, and tells you its ID." :
+    "Your agent can find the run, if you allow it, and tells you its ID.");
 
 /** The sentence a person reads for a run that waits on funds in the workspace's balance before its price is set. */
 export const fundsSay = (link: string): string =>
@@ -108,8 +118,8 @@ export const fundsSay = (link: string): string =>
  * The sentence a person reads for a code shown because the browser sign-in could not start: that first, then the code
  * as the way on, then the line (`retry`) that tries the browser again.
  */
-export const fallbackSay = (link: string, code: string, retry: string): string =>
-  `The browser sign-in could not start, so this terminal shows a code instead. ${approveSay(link, code)} To try the browser again later, run\n${retry}`;
+export const fallbackSay = (link: string, code: string, expiresUtc: string, retry: string): string =>
+  `The browser sign-in could not start, so this terminal shows a code instead. ${approveSay(link, code, expiresUtc)} To try the browser again later, run\n${retry}`;
 
 /**
  * A sign-in page off RightNow's own site is never opened: the step is a current rightnow, then the sign-in again.
@@ -120,7 +130,7 @@ export const OFF_SITE_STEP = "Nothing was shown. Open no page it names. Update r
  * The owner authorizes this terminal's code. With `retry` (the line that tries the browser again), the code is a stated
  * fallback: the browser sign-in could not start, and the sentence says so.
  */
-export function approveTerminal(pending: { api: string; verification_uri: string; user_code: string }, wait: Next, retry: string | null = null): Human {
+export function approveTerminal(pending: { api: string; verification_uri: string; user_code: string; expires_utc: string }, wait: Next, retry: string | null = null): Human {
   if (!shownToPerson(pending.verification_uri, pending.api)) {
     throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", writeLast(OFF_SITE_STEP));
   }
@@ -128,7 +138,7 @@ export function approveTerminal(pending: { api: string; verification_uri: string
     throw new CliError("server", "The server's sign-in answer was not complete.", "network", writeLast(`${SIGN_IN_HINT} If it repeats, update rightnow with its installer.`));
   }
   const link = pending.verification_uri;
-  const say = retry === null ? approveSay(link, pending.user_code) : fallbackSay(link, pending.user_code, retry);
+  const say = retry === null ? approveSay(link, pending.user_code, pending.expires_utc) : fallbackSay(link, pending.user_code, pending.expires_utc, retry);
   return { action: "approve_terminal", link, code: pending.user_code, say, wait_command: nextLine(wait, true) };
 }
 
@@ -199,18 +209,6 @@ export function accessRecoveryWords(code: "other_workspace" | "workspace_unverif
  * A locked keychain or expired access does not authorize a new sign-in.
  */
 export function forOrder(e: CliError, words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal = false): CliError {
-  // Transport retries can reuse a trace's checked bytes. A second CLI or MCP invocation cannot.
-  const trace = words[0] === "trace" && words[1] === "upload";
-  if (trace &&
-      (retrySafe(e.code) || e.code === "refused" || e.code === "cli_outdated")) {
-    const wait = e.data?.retry_after_s;
-    const delay = typeof wait === "number" ? `Wait ${wait} s. ` : "";
-    const cause = e.data?.cause;
-    const step = cause === "tls" || cause === "proxy" || cause === "redirect"
-      ? "Stop and have your network administrator check the connection. Leave trust settings unchanged. "
-      : e.code === "cli_outdated" ? "Check rightnow version --human on this copy before updating. " : "";
-    return new CliError(e.code, e.message, e.exit, delay + step + TRACE_REVIEW, { data: e.data });
-  }
   // Repeating an order command can change its body or sign-in and lose the original key's protection.
   if (words[0] === "optimize" && mayHaveReached(e, "/optimizations")) return unconfirmedStart(e);
   // No order endpoint is available on a checked browser review. In particular a signed-out
@@ -272,9 +270,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   // Only a signed-out session gets the browser handoff. Keep the original workspace.
   const namedRead = !observe && lookup && pin !== undefined;
   if (lookup && (e.code !== "signed_out" || e.human?.action !== "sign_in")) return e;
-  // A trace can use an ordinary sign-in. Never turn a fixed token refusal into a browser login.
-  const traceLogin = trace && e.human?.action === "sign_in";
-  const original = e.code === "signed_out" && (observe || lookup || traceLogin) ? checkedWorkspaceId(flags?.get("workspace-id")) : undefined;
+  const original = e.code === "signed_out" && (observe || lookup) ? checkedWorkspaceId(flags?.get("workspace-id")) : undefined;
   const read = observe || namedRead || original !== undefined;
   if (!read && !REQUEST_COMMANDS.includes(words.join(" "))) return e;
   const plain = "rightnow login --json";
@@ -285,25 +281,20 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   // Login can check a slug but cannot enforce the original API ID. Leave that decision with the person.
   if (original) {
     const log = pin && words[0] === "logs" && e instanceof LogSignOut ? e.position : undefined;
-    const keep = traceLogin ? "Keep the original run ID, --workspace-id, any --workspace and --trace-sha256. Review the full trace and get fresh approval. Never resend automatically."
-      : status ? "Keep the original Start wait if you have one. Do not submit again or reopen Start."
+    const keep = status ? "Keep the original Start wait if you have one. Do not submit again or reopen Start."
       : words[0] === "check" ? "Keep the original model and revision. Ask before checking again. Do not submit an order."
       : words[0] === "runs" ? "Keep the original lookup. Ask before listing runs and confirm the exact run ID."
       : words[0] === "logs" ? "Keep the original run ID and log cursor." : "Keep the original run ID.";
     const check = `After sign-in, run rightnow whoami --json. Continue only if data.workspace.id is ${original}${pin ? " and data.workspace.slug is " + pin : ""}. ${keep}`;
     const named = pin ? `${pin} (API ID ${original})` : original;
-    const person = traceLogin ? [
-      "With approval, sign in to the original workspace.", nextLine(nextStep(["login"], null, { workspace: pin }), true),
-      "Check the workspace after sign-in.", nextLine(nextStep(["whoami"], null), true),
-      `Confirm ID ${original}${pin ? " and slug " + pin : ""}.`, keep,
-    ].join("\n") : [
+    const person = [
       // The command keeps both workspace checks, so the CLI compares the workspace itself. Only a Start is never repeated.
       `Sign in to workspace ${named} first:`, "  " + login,
       status || !["check", "runs", "run", "logs"].includes(words[0]!) ? keep : "Then run the same command again.",
     ].join("\n");
     return Object.assign(new CliError(e.code, e.message, e.exit, `Ask before signing in. ${hint} ${check}`, {
       data: { ...e.data, ...(log && { id: log.id, next: log.next }), requested_workspace: { id: original, ...(pin && { slug: pin }) } },
-      human: { ...signIn(!read, pin), say: traceLogin ? person : `Sign in to workspace ${named}. ${SIGN_IN_SAY}${status ? " " + keep : ""}` },
+      human: { ...signIn(!read, pin), say: `Sign in to workspace ${named}. ${SIGN_IN_SAY}${status ? " " + keep : ""}` },
     }), { person: log && terminal ? person + "\nOnly after confirming the same account and workspace, resume here.\n" + log.line : person });
   }
   const again = new CliError(e.code, e.message, e.exit, hint, {
@@ -319,13 +310,13 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
  * Preserve the returned wait with its selected options. There is no code to type. Checked by shownToPerson like every
  * block: a link off the site is never handed to a person.
  */
-export function approveInBrowser(link: string, api: string, wait: Next): Human {
+export function approveInBrowser(link: string, api: string, wait: Next, expiresUtc: string): Human {
   if (!shownToPerson(link, api)) {
     throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", writeLast(OFF_SITE_STEP));
   }
-  const say = wait.arguments["no-browser"] === true
+  const say = (wait.arguments["no-browser"] === true
     ? "Open the link on this computer and press Authorize to sign in this terminal. " + OWNER_STEP
-    : BROWSER_SAY;
+    : BROWSER_SAY) + stillWorks("link", expiresUtc);
   return { action: "approve_terminal", link, say, wait_command: nextLine(wait, true) };
 }
 

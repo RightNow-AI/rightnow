@@ -13,8 +13,9 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
 import { GUIDE } from "../src/agent/text.ts";
-import { binaryName, BOM_FILE, COMPILE_FLAGS, GUIDE_FILE, TARGETS } from "./targets.ts";
-import { bomText } from "./sbom.ts";
+import { binaryName, BOM_FILE, COMPILE_FLAGS, GUIDE_FILE, INSTALLER_FILES, placeOf, TARGETS, TOOL_FILES } from "./targets.ts";
+import { bomText, headCommit } from "./sbom.ts";
+import { runtimePath, runtimeTable } from "./bun-runtimes.ts";
 
 const root = join(import.meta.dir, "..");
 const dist = join(root, "dist");
@@ -26,6 +27,7 @@ for (const n of names) if (!TARGETS[n]) throw new Error(`unknown target ${n}; on
 const bunNotices = readFileSync(join(import.meta.dir, "BUN-RUNTIME-NOTICES.txt"), "utf8");
 const noticed = /^Bun runtime notices, Bun ([0-9.]+)$/m.exec(bunNotices)?.[1];
 if (noticed !== Bun.version) throw new Error(`scripts/BUN-RUNTIME-NOTICES.txt is for Bun ${noticed}, this is Bun ${Bun.version}: fetch the notices for this version first`);
+if (runtimeTable().version !== Bun.version) throw new Error(`scripts/bun-runtimes.txt is for Bun ${runtimeTable().version}, this is Bun ${Bun.version}: read the table for this version first`);
 
 if (!asked.length) rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
@@ -36,7 +38,7 @@ for (const n of names) {
   const file = binaryName(n);
   const out = join(dist, file);
   const p = Bun.spawnSync(
-    ["bun", "build", "--compile", ...COMPILE_FLAGS, `--target=${TARGETS[n]}`, "--outfile", out, join(root, "src/main.ts")],
+    ["bun", "build", "--compile", ...COMPILE_FLAGS, `--target=${TARGETS[n]}`, `--compile-executable-path=${await runtimePath(n)}`, "--outfile", out, join(root, "src/main.ts")],
     { stdout: "inherit", stderr: "inherit" },
   );
   if (p.exitCode !== 0) throw new Error(`build failed for ${n}`);
@@ -49,7 +51,11 @@ sums.push(`${sha(join(dist, notices))}  ${notices}`);
 writeFileSync(join(dist, GUIDE_FILE), GUIDE);
 sums.push(`${sha(join(dist, GUIDE_FILE))}  ${GUIDE_FILE}`);
 // The bill of materials names every binary built here: a build of one target writes one of one target.
-writeFileSync(join(dist, BOM_FILE), bomText({ version: VERSION, bunVersion: Bun.version, notices: bunNotices, lock: readFileSync(join(root, "bun.lock"), "utf8"), binaries }));
+writeFileSync(join(dist, BOM_FILE), bomText({ version: VERSION, commit: headCommit(root), bunVersion: Bun.version, notices: bunNotices, lock: readFileSync(join(root, "bun.lock"), "utf8"), binaries }));
 sums.push(`${sha(join(dist, BOM_FILE))}  ${BOM_FILE}`);
+for (const f of [...INSTALLER_FILES, ...TOOL_FILES]) {
+  writeFileSync(join(dist, f), readFileSync(join(import.meta.dir, placeOf(f))));
+  sums.push(`${sha(join(dist, f))}  ${f}`);
+}
 writeFileSync(join(dist, "SHA256SUMS"), sums.join("\n") + "\n");
-console.log(`rightnow ${VERSION}: ${names.length} binaries, ${notices}, ${GUIDE_FILE}, ${BOM_FILE} and SHA256SUMS in dist/`);
+console.log(`rightnow ${VERSION}: ${names.length} binaries, ${notices}, ${GUIDE_FILE}, ${BOM_FILE}, ${[...INSTALLER_FILES, ...TOOL_FILES].join(", ")} and SHA256SUMS in dist/`);

@@ -4,7 +4,8 @@ import {
   openSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { configDir, ownerOnlyFolder, ownerOnlyProfilePath, safeProfileParent, withProfilePathChecks } from "../auth/store.ts";
+import { configDir, otherParentWriters, ownerOnlyFolder, ownerOnlyProfilePath, withProfilePathChecks } from "../auth/store.ts";
+import { accountName } from "../auth/winsec.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
 import { activeProfile, withProfile, type ProfileContext } from "./context.ts";
@@ -25,10 +26,24 @@ const LABEL = /^[a-z][a-z0-9_-]{0,31}$/;
 const directoryName = (name: string) => createHash("sha256").update(SCHEMA + "\0" + name).digest("hex");
 const unavailable = () => new CliError("profile_unavailable", "The local profile could not be read safely.", "machine",
   "Check the profile folder and its permissions. Keep the original profile selected.");
-/** Another account or group can write to the folder above, so it could put its own profiles in place of these. No path is printed. */
-const parentShared = () => new CliError("profile_unavailable", "Another account or group on this computer can write to the folder that holds RightNow's settings.", "machine",
-  (process.platform === "win32" ? "That folder is your AppData\\Local. " : "") +
-  "Make a new folder that only you can write to. Set RIGHTNOW_CONFIG_DIR to a folder inside it, then save the profile again. That folder keeps its own sign-in.");
+/** An account's name as Windows gives it, in letters, digits and a few plain signs, cut at 64: text from this machine. */
+const plainName = (name: string): string =>
+  [...name.normalize("NFC").replace(/[^\p{L}\p{M}\p{N} ._$@-]/gu, "?")].slice(0, 64).join("").trim();
+
+/**
+ * Another account or group can write to the folder above, so it could put its own profiles in place of these. No path is
+ * printed. `others`: who, as Windows' list names them. Their names stand in error.data.can_write (core/untrusted.ts) and in
+ * the person's own terminal line, never in the message or the hint.
+ */
+export function parentShared(others: readonly string[] = []): CliError {
+  const names = [...new Set(others.map((sid) => plainName(accountName(sid) ?? "")).filter(Boolean))].slice(0, 3);
+  // The person who already chose another settings folder knows which one it is.
+  const where = process.platform === "win32" && !process.env.RIGHTNOW_CONFIG_DIR ? "That folder is your AppData\\Local. " : "";
+  const todo = "Make a new folder that only you can write to. Set RIGHTNOW_CONFIG_DIR to a folder inside it, then save the profile again. That folder keeps its own sign-in.";
+  const e = new CliError("profile_unavailable", "Another account or group on this computer can write to the folder that holds RightNow's settings.", "machine",
+    where + (names.length ? "error.data.can_write names who. " : "") + todo, names.length ? { data: { can_write: names } } : {});
+  return names.length ? Object.assign(e, { person: `${where}Who else can write there: ${names.map((n) => `"${n}"`).join(", ")}. ${todo}` }) : e;
+}
 const missing = () => new CliError("profile_not_found", "No local profile has that name.", "not_found",
   "Check the spelling with rightnow profile list in your terminal.");
 const exists = () => new CliError("profile_exists", "That profile already exists.", "refused",
@@ -63,7 +78,12 @@ function folder(path: string, kind: "parent" | "root" | "child" = "root"): boole
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (!st) return false;
   if (!st.isDirectory() || st.isSymbolicLink()) throw unavailable();
-  if (process.platform === "win32" ? (kind === "parent" ? !safeProfileParent(path) : !ownerOnlyProfilePath(path, true, kind === "root"))
+  if (process.platform === "win32" && kind === "parent") {
+    const others = otherParentWriters(path);
+    if (others === null || others.length > 0) throw parentShared(others ?? []);
+    return true;
+  }
+  if (process.platform === "win32" ? !ownerOnlyProfilePath(path, true, kind === "root")
     : st.uid !== process.getuid!() || (st.mode & (kind === "parent" ? 0o022 : 0o077)) !== 0) {
     throw kind === "parent" ? parentShared() : unavailable();
   }

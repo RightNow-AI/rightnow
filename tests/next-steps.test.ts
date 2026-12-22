@@ -111,7 +111,6 @@ describe("next holds only steps an agent runs as they are", () => {
       [nextStep(["kit", "check"], kit, { model: "<folder of revision " + revision + ">" }), "--model MODEL_DIR"],
       [nextStep(["update"], kit, { model: "<model folder>", "no-send": true }), "--model MODEL_DIR --no-send"],
       [nextStep(["deploy"], { name: "id", value: "run_sample1" }, { port: "<free port>" }), "--port FREE_PORT"],
-      [nextStep(["trace", "upload"], { name: "file", value: "a.json" }, { run: "<run id>" }), "--run RUN_ID"],
     ] as const;
     for (const [step, expected] of cases) {
       const original = JSON.stringify(step);
@@ -131,7 +130,7 @@ describe("next holds only steps an agent runs as they are", () => {
     expect(resultBody({ command: "deploy", data: {}, next: [actual] }).next).toEqual([actual]);
   });
 
-  test("trace import --json: next is trace show only; the person's text still names the upload with RUN_ID", async () => {
+  test("trace import --json: next is trace show only, and the person's text ends on the same line", async () => {
     const r = await cli("trace", "import", "req.jsonl", "--out", "t.json", "--json");
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.out);
@@ -139,11 +138,7 @@ describe("next holds only steps an agent runs as they are", () => {
     expect(doc.next).toEqual([{ argv: ["rightnow", "trace", "show", join(root, "t.json"), "--json"], tool: "rightnow_trace_show", arguments: { file: join(root, "t.json") } }]);
     const text = await cli("trace", "import", "req.jsonl", "--out", "t2.json");
     expect(text.code).toBe(0);
-    const preview = await cli("trace", "show", "t2.json", "--json");
-    const digest = JSON.parse(preview.out).data.sha256;
-    expect(digest).toMatch(/^[a-f0-9]{64}$/);
-    expect(text.out).toContain("Only with approval for every row");
-    expect(text.out.split(/\r?\n/)).toContain(`rightnow trace upload ${pathWord(join(root, "t2.json"))} --run RUN_ID --workspace-id WORKSPACE_ID --workspace SLUG --trace-sha256 ${digest}`);
+    expect(text.out.trimEnd().split(/\r?\n/).slice(-2)).toEqual(["Review a sample", `rightnow trace show ${pathWord(join(root, "t2.json"))}`]);
   });
 
   test("kit check with no model's folder known: no next, and the text still says to verify with MODEL_DIR", async () => {
@@ -209,11 +204,11 @@ describe("next holds only steps an agent runs as they are", () => {
 
   test("an error keeps the steps it can run and drops the rest; none left, no next", () => {
     const show = nextStep(["trace", "show"], { name: "file", value: "/t.json" });
-    const upload = nextStep(["trace", "upload"], { name: "file", value: "/t.json" }, { run: "<run id>" });
-    const both = errorBody("trace upload", new CliError("usage", "x", "usage", "y", { next: [show, upload] }));
+    const deploy = nextStep(["deploy"], { name: "id", value: "run_sample1" }, { port: "<free port>" });
+    const both = errorBody("deploy", new CliError("usage", "x", "usage", "y", { next: [show, deploy] }));
     bodies.push(both);
     expect(both.next).toEqual([show]);
-    expect(errorBody("trace upload", new CliError("usage", "x", "usage", "y", { next: [upload] })).next).toBeUndefined();
+    expect(errorBody("deploy", new CliError("usage", "x", "usage", "y", { next: [deploy] })).next).toBeUndefined();
     // A placeholder only in the tool's arguments counts the same.
     const hidden = { ...show, arguments: { file: "<trace file>" } };
     expect(resultBody({ command: "x", data: {}, next: [hidden] }).next).toBeUndefined();

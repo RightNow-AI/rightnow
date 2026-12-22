@@ -8,13 +8,13 @@ import { emitError, errorBody, personHint, resultBody, type Io } from "../src/co
 import { pathWord } from "./path-word.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
-import { ANSWERED_REPOS, ENGINE_FILE, engineInstall, isEngineImage, isEngineWheels, keptEngine, signedEngine } from "../src/kit/engine.ts";
-import { openKit, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
+import { ANSWERED_REPOS, engineInstall, isEngineImage, isEngineWheels, signedEngine } from "../src/kit/engine.ts";
+import { openKit, writeVerifyModel } from "../src/kit/local.ts";
 import { pullKit } from "../src/kit/pull.ts";
 import { checkKit, serverKit, verifyCommand, verifyKit } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 import type { Report } from "../src/machine/doctor.ts";
-import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile, type KitFixture } from "./fake-api.ts";
+import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 import { withPlan } from "./verify-sample.ts";
 
 /**
@@ -149,98 +149,29 @@ describe("the two members, each in one exact shape", () => {
     }
   });
 
-  test("inner values cannot suppress a checked answer or turn it into a signed next step", async () => {
-    for (const [i, own] of [
-      { engine_image: IMAGE, engine_wheels: WHEELS }, { engine_image: null, engine_wheels: null },
-      { engine_image: OTHER_IMAGE }, { engine_wheels: "invalid" },
-    ].entries()) {
-      const dir = await pulled(`run_engreply${i}`, { own, answer: { engine_image: NEWER_IMAGE } });
-      expect(JSON.parse(readFileSync(join(dir, ENGINE_FILE), "utf8"))).toEqual({ engine_image: NEWER_IMAGE });
-      expect((await openKit(dir, keys)).engine).toEqual({ image: NEWER_IMAGE, wheels: null, signed: false });
-      const check = await checkKit(dir, { model }, { keys, machine: () => OLD, env: {}, platform: "linux" });
-      expect(check.data).toMatchObject({ engine_install: [`docker pull ${NEWER_IMAGE}`], engine_install_signed: false });
-      expect(resultBody(check).next).toBeUndefined();
-    }
-  });
-
-  test("the run's reply for the same kit stays unsigned regardless of the inner file", async () => {
-    const id = "run_engsame";
-    const dir = await pulled(id, {
-      own: { engine_image: IMAGE, engine_wheels: WHEELS },
-      run: { kit_id: "kit_" + id, state: "ready", engine_image: NEWER_IMAGE },
-    });
-    expect((await openKit(dir, keys)).engine).toEqual({ image: NEWER_IMAGE, wheels: null, signed: false });
-    const other = await pulled("run_engdiff", {
-      own: { engine_image: IMAGE },
-      run: { kit_id: "kit_" + id, state: "ready", engine_image: NEWER_IMAGE },
-    });
-    expect((await openKit(other, keys)).engine).toEqual({ image: null, wheels: null, signed: false });
-  });
 });
 
-describe("RightNow's answer beside the kit, kept for a check with no network", () => {
-  test("the kit's answer, else the run's newest kit when it is this one: kept in the kit folder, and a malformed member is dropped", async () => {
-    const a = await pulled("run_eng010", { answer: { engine_image: IMAGE, engine_wheels: "https://pypi.org/simple/" } });
-    expect(JSON.parse(readFileSync(join(a, ENGINE_FILE), "utf8"))).toEqual({ engine_image: IMAGE });
-    expect((await openKit(a, keys)).engine).toEqual({ image: IMAGE, wheels: null, signed: false });
-    const b = await pulled("run_eng011", { run: { kit_id: "kit_run_eng011", state: "ready", reason: "first", engine_image: IMAGE, engine_wheels: WHEELS } });
-    expect((await openKit(b, keys)).engine).toEqual({ image: IMAGE, wheels: WHEELS, signed: false });
-    // Another kit of the run, and an answer that says nothing (today's): nothing is kept.
-    const c = await pulled("run_eng012", { run: { kit_id: "kit_another1", state: "ready", engine_image: IMAGE } });
-    expect(existsSync(join(c, ENGINE_FILE))).toBe(false);
-    const d = await pulled("run_eng013", { answer: { engine_image: null }, run: { kit_id: "kit_run_eng013", state: "ready", engine_image: null } });
-    expect(existsSync(join(d, ENGINE_FILE))).toBe(false);
-  });
-
-  test("a signed list never borrows a missing or withheld member from the inner file or the answer", async () => {
-    const d = await pulled("run_eng020", { signed: { engine_image: OTHER_IMAGE }, own: { engine_image: IMAGE, engine_wheels: WHEELS }, answer: { engine_image: IMAGE, engine_wheels: `https://wheels.vllm.ai/${"b".repeat(40)}/` } });
-    expect((await openKit(d, keys)).engine).toEqual({ image: null, wheels: null, signed: true });
-    const allowed = await pulled("run_eng020a", { signed: { engine_image: NEWER_IMAGE }, own: { engine_image: IMAGE } });
-    expect((await openKit(allowed, keys)).engine).toEqual({ image: NEWER_IMAGE, wheels: null, signed: true });
-    // One outer member is authoritative for both. An answer adds nothing beside it.
+describe("what lies beside the kit", () => {
+  const BESIDE = ".rightnow-engine.json";
+  test("the signed list alone says where the engine comes from: neither the inner file, nor an answer, nor a file beside the kit", async () => {
+    const own = { engine_image: IMAGE, engine_wheels: WHEELS };
     for (const [i, [w, want]] of ([
-      [{ signed: { engine_wheels: WHEELS } }, { image: null, wheels: WHEELS }],
-      [{ signed: { engine_wheels: WHEELS }, own: { engine_image: IMAGE } }, { image: null, wheels: WHEELS }],
-      [{ signed: { engine_image: NEWER_IMAGE }, own: { engine_wheels: WHEELS } }, { image: NEWER_IMAGE, wheels: null }],
-    ] as [Where, { image: string | null; wheels: string | null }][]).entries()) {
-      const run = `run_eng02${i + 1}`;
-      const dir = await pulled(run, { ...w, answer: { engine_image: IMAGE } });
-      // Nothing is kept or asked for such a kit, and a file put there by hand is not read either.
-      expect(existsSync(join(dir, ENGINE_FILE)), run).toBe(false);
+      [{}, { image: null, wheels: null, signed: false }],
+      [{ signed: { engine_image: OTHER_IMAGE } }, { image: null, wheels: null, signed: true }],
+      [{ signed: { engine_wheels: WHEELS } }, { image: null, wheels: WHEELS, signed: true }],
+      [{ signed: { engine_image: NEWER_IMAGE } }, { image: NEWER_IMAGE, wheels: null, signed: true }],
+    ] as [Where, object][]).entries()) {
+      const run = `run_eng02${i}`, dir = await pulled(run, { ...w, own, answer: { engine_image: IMAGE }, run: { kit_id: "kit_" + run, state: "ready", engine_image: IMAGE } });
+      expect((await openKit(dir, keys)).engine, run).toEqual(want as never);
+      // Nothing is kept or asked for. One that an older CLI kept there, or somebody put there, stops nothing and says nothing.
+      expect(existsSync(join(dir, BESIDE)), run).toBe(false);
       expect(api.seen.some((x) => x.path === `/optimizations/${run}`), run).toBe(false);
-      writeFileSync(join(dir, ENGINE_FILE), JSON.stringify({ engine_image: IMAGE, engine_wheels: WHEELS }), { mode: 0o600 });
-      expect((await openKit(dir, keys)).engine, run).toEqual({ ...want, signed: true });
-    }
-  });
-
-  test("a copied folder and the outer signed list give install steps only for the approved repositories", async () => {
-    const digest = `@sha256:${"e".repeat(64)}`;
-    const others = ["docker.io.evil.example/vllm/vllm-openai", "192.0.2.7/vllm/vllm-openai", "localhost/vllm/vllm-openai", "vllm/vllm-openai/x", "x/vllm/vllm-openai", "vllm", "ghcr.io/acme/vllm"].map((r) => r + digest);
-    const copied = await pulled("run_eng025");
-    for (const [i, image] of others.entries()) {
-      const d = await pulled(`run_eng03x${i}`, { answer: { engine_image: image } });
-      expect(existsSync(join(d, ENGINE_FILE)), image).toBe(false);
-      writeFileSync(join(copied, ENGINE_FILE), JSON.stringify({ engine_image: image }), { mode: 0o600 });
-      for (const dir of [d, copied]) {
-        const r = await checkKit(dir, { model }, { keys, machine: () => OLD, env: {}, platform: "linux" });
-        expect("engine_install" in (r.data as object), image).toBe(false);
-        expect(JSON.stringify(resultBody(r)) + r.text, image).not.toMatch(/docker|sha256:/);
-      }
-    }
-    for (const repo of ["vllm/vllm-openai", "lmsysorg/sglang"]) {
-      writeFileSync(join(copied, ENGINE_FILE), JSON.stringify({ engine_image: repo + digest }), { mode: 0o600 });
-      expect((await openKit(copied, keys)).engine).toEqual({ image: repo + digest, wheels: null, signed: false });
-    }
-    for (const [i, own] of [undefined, { engine_image: IMAGE }].entries()) {
-      const dir = await pulled("run_eng026" + i, { signed: { engine_image: OTHER_IMAGE }, own, answer: { engine_image: IMAGE } });
-      const opened = await openKit(dir, keys);
-      expect(opened.engine).toEqual({ image: null, wheels: null, signed: true });
+      writeFileSync(join(dir, BESIDE), JSON.stringify(own), { mode: 0o600 });
+      expect((await openKit(dir, keys)).engine, run).toEqual(want as never);
       const check = await checkKit(dir, { model }, { keys, machine: () => OLD, env: {}, platform: "linux" });
-      expect(check.data).not.toHaveProperty("engine_install");
-      expect(JSON.stringify(resultBody(check)) + check.text).not.toContain(OTHER_IMAGE);
-      expect(JSON.stringify(resultBody(check)) + check.text).not.toContain("docker pull");
+      expect(JSON.stringify(resultBody(check)) + check.text, run).not.toContain(IMAGE);
     }
-  });
+  }, 30_000);
 
   test("installer suggestions keep each authorized digest intact and do not substitute another image", () => {
     const order = { engine: "vllm", engine_version: "0.11.0" } as const;
@@ -253,85 +184,6 @@ describe("RightNow's answer beside the kit, kept for a check with no network", (
     expect(engineInstall(order, { image: OTHER_IMAGE, wheels: null })).toBeNull();
     expect(engineInstall(order, { image: OTHER_IMAGE, wheels: WHEELS })).toEqual([PIP]);
     expect(engineInstall(order, { image: IMAGE, wheels: WHEELS + "extra/" })).toEqual([PULL]);
-  });
-
-  test("a kit pulled before RightNow said it takes the answer on the next pull; the pull never fails for it", async () => {
-    const d = await pulled("run_eng030");
-    expect(existsSync(join(d, ENGINE_FILE))).toBe(false);
-    api.runAnswers.set("run_eng030", { kit: { kit_id: "kit_run_eng030", engine_image: IMAGE } });
-    const again = await pullKit({ session, id: "run_eng030", dir: join(root, "run_eng030"), keys });
-    expect(again.already).toBe(true);
-    expect((await openKit(d, keys)).engine.image).toBe(IMAGE);
-  });
-
-  test("every pull that gets an answer keeps that one: a corrected image replaces the first, none leaves no line, and a read that failed changes nothing", async () => {
-    const run = "run_eng032";
-    const d = await pulled(run, { run: { kit_id: `kit_${run}`, engine_image: IMAGE } });
-    const pull = async (): Promise<string | null> => {
-      expect((await pullKit({ session, id: run, dir: join(root, run), keys })).already).toBe(true);
-      return (await openKit(d, keys)).engine.image;
-    };
-    expect((await openKit(d, keys)).engine.image).toBe(IMAGE);
-    api.runKits.set(run, { kit_id: `kit_${run}`, engine_image: NEWER_IMAGE });
-    expect(await pull()).toBe(NEWER_IMAGE);
-    // An empty or damaged file is no answer: the good one takes its place.
-    for (const text of ["", "{"]) {
-      writeFileSync(join(d, ENGINE_FILE), text);
-      expect(await pull()).toBe(NEWER_IMAGE);
-    }
-    // The run's newest kit is another one, which says nothing of this kit: what was kept stays.
-    api.runKits.set(run, { kit_id: "kit_another2", engine_image: IMAGE });
-    expect(await pull()).toBe(NEWER_IMAGE);
-    for (const none of [null, undefined, "docker.io.evil.example/vllm/vllm-openai@sha256:" + "e".repeat(64)]) {
-      writeFileSync(join(d, ENGINE_FILE), JSON.stringify({ engine_image: IMAGE }), { mode: 0o600 });
-      api.runKits.set(run, { kit_id: `kit_${run}`, engine_image: none });
-      expect(await pull(), String(none)).toBeNull();
-      expect(existsSync(join(d, ENGINE_FILE)), String(none)).toBe(false);
-    }
-  }, 20_000);
-
-  test("a run read that never answers holds a pull for one wait at most, is asked once, and changes nothing kept; a kit answer that says anything of the engine asks for none", async () => {
-    const run = "run_eng033";
-    let reads = 0;
-    const slow = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 60, fetch: (q) => {
-      const u = new URL(q.url);
-      if (u.pathname === `/optimizations/${run}`) {
-        reads++;
-        return new Promise<Response>(() => {});
-      }
-      return fetch(api.url + u.pathname, { headers: q.headers });
-    } });
-    const base = `http://127.0.0.1:${slow.port}`;
-    const there: Session = { ...session, base, creds: { ...session.creds, api: base } };
-    try {
-      const d = await pulled(run);
-      for (const first of [true, false]) {
-        if (first) rmSync(d, { recursive: true, force: true });
-        else writeFileSync(join(d, ENGINE_FILE), JSON.stringify({ engine_image: IMAGE }), { mode: 0o600 });
-        reads = 0;
-        const at = Date.now();
-        expect((await pullKit({ session: there, id: run, dir: join(root, run), keys })).already).toBe(!first);
-        // One wait is 5 s and a second would pass 10: a busy runner needed 6,009 ms for one.
-        expect(Date.now() - at).toBeLessThan(9_000);
-        expect(reads).toBe(1);
-        expect((await openKit(d, keys)).engine.image).toBe(first ? null : IMAGE);
-      }
-      reads = 0;
-      api.kits.set(run, { ...(api.kits.get(run) as KitFixture), answer: { engine_image: null } });
-      await pullKit({ session: there, id: run, dir: join(root, run), keys });
-      expect(reads).toBe(0);
-    } finally {
-      slow.stop(true);
-    }
-  }, 30_000);
-
-  test("the kept file counts only in its exact shape: edited by hand into another line, it says nothing", async () => {
-    const d = await pulled("run_eng031", { answer: { engine_image: IMAGE } });
-    for (const text of ["not json", "[]", JSON.stringify({ engine_image: `${IMAGE}; rm -rf /` }), " ".repeat(5000)]) {
-      writeFileSync(join(d, ENGINE_FILE), text);
-      expect(keptEngine(d)).toEqual({ image: null, wheels: null });
-      expect((await openKit(d, keys)).engine.image).toBeNull();
-    }
   });
 });
 
@@ -352,40 +204,6 @@ describe("when the engine here is another build, each step gives the exact line"
     expect(next[2]!.argv.slice(1, 4)).toEqual(["kit", "check", d]);
     expect((r.data as { engine_install_signed?: unknown }).engine_install_signed).toBe(true);
   });
-
-  test("lines only RightNow's answer names are given in text and data, marked as not signed, and are never a next step", async () => {
-    const d = await pulled("run_eng109", { answer: { engine_image: IMAGE, engine_wheels: WHEELS } });
-    const given = { engine_install: [PULL, PIP], engine_install_signed: false };
-    const r = await checkKit(d, { model }, deps(OLD));
-    expect(r.data).toMatchObject(given);
-    expect(r.text).toContain(PULL);
-    expect(r.text!.split("\n").at(-1)).toStartWith("Next: once that engine is here, rightnow kit check ");
-    expect(resultBody(r).next).toBeUndefined();
-    // Another engine build: the kit is not served, and the refusal carries the same lines, never as a next step.
-    const serve = await serverKit("serve", d, { model, io }, deps(OLD)).catch((x) => x);
-    expect(serve.code).toBe("kit_does_not_fit");
-    expect(serve.data).toMatchObject(given);
-    expect(errorBody("kit serve", serve).next).toBeUndefined();
-    const k = await openKit(d, keys);
-    const work = ensureVerifyWork(k.manifest.kit_id);
-    // Keep the copy known but the model unknown. History alone would also suppress every step.
-    writeDetached(work, { pid: 2 ** 22 + 4100, start: null, started_ms: Date.now() - 60_000, limit_s: 3600, post: false, kit_dir: k.dir });
-    copyFileSync(join(k.dir, "verify", "out.json"), join(work, k.uk.verifyOut));
-    const last = await verifyKit(d, { post: false, last: true }, io, deps(OLD));
-    expect(last.data).toMatchObject(given);
-    expect(last.text).toContain(PULL);
-    // No known model folder. Neither installation nor Send is an executable step.
-    expect(resultBody(last).next).toBeUndefined();
-    const never = async (): Promise<never> => {
-      throw new Error("nothing runs on another engine build");
-    };
-    const steps: DeploySteps = { pull: never, warm: never, verifyLast: never, verifyStart: never, line: never, check: (dir, m) => checkKit(dir, { model: m, tell: true }, deps(OLD)) };
-    const e = await refused(deploy({ id: "run_eng109", dir: d, model, io }, steps, LINUX));
-    expect(e.code).toBe("kit_does_not_fit");
-    expect(e.hint).toContain(`Get vllm 0.11.0 with ${PULL} or ${PIP} then run the same line again`);
-    expect(e.data).toMatchObject(given);
-    expect(errorBody("deploy", e).next).toBeUndefined();
-  }, 20_000);
 
   test("kit check with no engine read gives the lines too, and its next stays the kit's own step", async () => {
     const d = await pulled("run_eng101", { signed: { engine_image: IMAGE } });

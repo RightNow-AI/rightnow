@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { bomOf, bomText } from "../scripts/sbom.ts";
+import { bomCommit, bomOf, bomText, headCommit } from "../scripts/sbom.ts";
 import { checkRelease } from "../scripts/release-check.ts";
 import { lists } from "../scripts/fetch-release.ts";
 import { BOM_FILE } from "../scripts/targets.ts";
@@ -34,6 +34,18 @@ describe("the release's bill of materials", () => {
     // No time and no random serial: the same release writes the same bytes, which the release scan relies on.
     expect(bomText(input)).toBe(bomText(input));
     expect(bomText(input)).not.toMatch(/timestamp|serialNumber/);
+  });
+
+  test("names the commit the binaries were built from, once, and nothing where it is not known", () => {
+    const commit = "c".repeat(40);
+    expect(bomCommit(bomText({ ...input, commit }))).toBe(commit);
+    expect(bomText({ ...input, commit: null })).toBe(bomText(input));
+    expect(bomCommit(bomText(input))).toBeNull();
+    const bom = bomOf({ ...input, commit }) as { metadata: { component: { properties: object[] } } };
+    for (const properties of [[...bom.metadata.component.properties, ...bom.metadata.component.properties], [{ name: "rightnow:commit", value: "main" }], [{ name: "rightnow:commit" }]])
+      expect(() => bomCommit(JSON.stringify({ metadata: { component: { properties } } }))).toThrow("names no one commit");
+    expect(headCommit(root)).toMatch(/^[0-9a-f]{40}$/);
+    expect(headCommit(join(root, "no-such-folder"))).toBeNull();
   });
 
   test("lists every library the Bun notices name, with the license they state, and the build tools as excluded", () => {

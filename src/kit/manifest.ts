@@ -1,3 +1,4 @@
+import { uniqueNames } from "./contract.ts";
 import { CliError, writeLast } from "../core/errors.ts";
 import { isEngineImage, isEngineWheels } from "./engine.ts";
 
@@ -14,6 +15,12 @@ export interface KitFile {
   executable: boolean;
 }
 
+/**
+ * The signed list of a step kit (kit/step.ts). Same key, same archive, same rules for its files: only its order speaks of a
+ * chip and a runtime by their shape, where the first version names two makers and two engines.
+ */
+export const LIST_V2 = "rightnow-kit-manifest.v2";
+
 export interface Manifest {
   schema: "rightnow-kit-manifest.v1";
   run_id: string;
@@ -28,6 +35,15 @@ export interface Manifest {
   archive: { format: "tar"; sha256: string; bytes: number };
   files: KitFile[];
 }
+
+/** A step kit's signed list. Its chip and runtime are read into the members that a pull and a check show for any kit; gpu_target is what its compiled files are made for. */
+export interface StepList extends Omit<Manifest, "schema" | "order" | "engine_wheels"> {
+  schema: typeof LIST_V2;
+  order: { gpu_vendor: string; gpu_name: string; gpu_count: number; gpu_target: string; engine: string; engine_version: string };
+}
+export type AnyManifest = Manifest | StepList;
+/** The list's name alone decides which kind a kit is. */
+export const isStepList = (m: AnyManifest): m is StepList => m.schema === LIST_V2;
 
 export const RELPATH = /^(?!\/)(?!.*(^|\/)\.\.?(\/|$))[A-Za-z0-9._/-]{1,240}$/;
 export const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{5,63}$/;
@@ -66,9 +82,50 @@ function writable(path: string): boolean {
   return !parts[0]!.toLowerCase().startsWith(".rightnow-");
 }
 
+/** The first version's order: two makers and two engines, as every kit sold so far names them. */
+function firstOrder(v: unknown): void {
+  const o = obj(v, "order", ["gpu_vendor", "gpu_name", "gpu_count", "engine", "engine_version"], ["gpu_vendor", "gpu_name", "gpu_count", "engine", "engine_version"]);
+  if (o.gpu_vendor !== "nvidia" && o.gpu_vendor !== "amd") throw bad("order.gpu_vendor");
+  if (!match(o.gpu_name, /^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/)) throw bad("order.gpu_name");
+  if (!int(o.gpu_count, 1, 64)) throw bad("order.gpu_count");
+  if (o.engine !== "vllm" && o.engine !== "sglang") throw bad("order.engine");
+  if (!match(o.engine_version, /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/)) throw bad("order.engine_version");
+}
+
+/** The second version's: a chip and a runtime by their shape. No maker, chip or runtime is named here. */
+function secondOrder(v: unknown): StepList["order"] & { image: string | null } {
+  const o = obj(v, "order", ["chip", "runtime"], ["chip", "runtime"]);
+  const c = obj(o.chip, "order.chip", ["maker", "name", "target", "count"], ["maker", "name", "target", "count"]), r = obj(o.runtime, "order.runtime", ["name", "version", "image"], ["name", "version", "image"]);
+  if (!match(c.maker, /^[a-z][a-z0-9_.-]{0,31}$/)) throw bad("order.chip.maker");
+  if (!match(c.name, /^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/)) throw bad("order.chip.name");
+  if (!match(c.target, /^[a-z0-9][a-z0-9_.+-]{0,31}$/)) throw bad("order.chip.target");
+  if (!int(c.count, 1, 64)) throw bad("order.chip.count");
+  if (!match(r.name, /^[a-z][a-z0-9_.-]{0,31}$/)) throw bad("order.runtime.name");
+  if (!match(r.version, /^[0-9][0-9A-Za-z.+_-]{0,39}$/)) throw bad("order.runtime.version");
+  // By its digest or not at all: a tag can point somewhere else tomorrow.
+  if (r.image !== null && !isEngineImage(r.image)) throw bad("order.runtime.image");
+  return { gpu_vendor: c.maker as string, gpu_name: c.name as string, gpu_count: c.count as number, gpu_target: c.target as string, engine: r.name as string, engine_version: r.version as string, image: r.image as string | null };
+}
+
+/** The signed list of a kit of the kinds sold so far. A step kit's list is refused here, as any list of another version. */
 export function checkManifest(v: unknown): Manifest {
+  const m = checkList(v);
+  if (isStepList(m)) throw bad("schema");
+  return m;
+}
+
+/** A signed list as its text. One of the second version names each member once: two readers could each take another of two. */
+export function readList(text: string): AnyManifest {
+  const m = checkList(JSON.parse(text));
+  if (isStepList(m) && !uniqueNames(text)) throw bad("a member twice");
+  return m;
+}
+
+/** A signed list of either kind. */
+export function checkList(v: unknown): AnyManifest {
   const m = obj(v, "manifest", ["schema", "run_id", "kit_id", "created_utc", "purchase_id", "engine_image", "engine_wheels", "order", "archive", "files"], ["schema", "run_id", "kit_id", "created_utc", "order", "archive", "files"]);
-  if (m.schema !== "rightnow-kit-manifest.v1") throw bad("schema");
+  const second = m.schema === LIST_V2;
+  if (!second && m.schema !== "rightnow-kit-manifest.v1") throw bad("schema");
   if (!match(m.run_id, ID)) throw bad("run_id");
   if (!match(m.kit_id, ID)) throw bad("kit_id");
   if (m.purchase_id !== undefined && !match(m.purchase_id, ID)) throw bad("purchase_id");
@@ -76,12 +133,10 @@ export function checkManifest(v: unknown): Manifest {
   if (m.engine_image !== undefined && !isEngineImage(m.engine_image)) throw bad("engine_image");
   if (m.engine_wheels !== undefined && !isEngineWheels(m.engine_wheels)) throw bad("engine_wheels");
   if (!match(m.created_utc, /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/)) throw bad("created_utc");
-  const o = obj(m.order, "order", ["gpu_vendor", "gpu_name", "gpu_count", "engine", "engine_version"], ["gpu_vendor", "gpu_name", "gpu_count", "engine", "engine_version"]);
-  if (o.gpu_vendor !== "nvidia" && o.gpu_vendor !== "amd") throw bad("order.gpu_vendor");
-  if (!match(o.gpu_name, /^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/)) throw bad("order.gpu_name");
-  if (!int(o.gpu_count, 1, 64)) throw bad("order.gpu_count");
-  if (o.engine !== "vllm" && o.engine !== "sglang") throw bad("order.engine");
-  if (!match(o.engine_version, /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/)) throw bad("order.engine_version");
+  // Where a step kit's runtime comes from stands in its order alone, so these two have no place in its list.
+  if (second && (m.engine_image !== undefined || m.engine_wheels !== undefined)) throw bad("engine_image");
+  const order = second ? secondOrder(m.order) : null;
+  if (!second) firstOrder(m.order);
   const a = obj(m.archive, "archive", ["format", "sha256", "bytes"], ["format", "sha256", "bytes"]);
   if (a.format !== "tar" || !match(a.sha256, SHA) || !int(a.bytes, 1, TB)) throw bad("archive");
   if (!Array.isArray(m.files) || m.files.length < 1 || m.files.length > 100_000) throw bad("files");
@@ -99,5 +154,7 @@ export function checkManifest(v: unknown): Manifest {
   for (const key of seen) {
     for (let i = key.indexOf("/"); i !== -1; i = key.indexOf("/", i + 1)) if (seen.has(key.slice(0, i))) throw bad("files[].path is a file and a folder");
   }
-  return m as unknown as Manifest;
+  if (order === null) return m as unknown as Manifest;
+  const { image, ...rest } = order;
+  return { ...(m as unknown as StepList), order: rest, ...(image !== null && { engine_image: image }) };
 }

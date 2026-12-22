@@ -9,7 +9,7 @@ import { REPORT_CODES } from "../src/kit/report.ts";
 
 /** What leaves a customer's machine must have no field that can carry free text. */
 const DIR = join(import.meta.dir, "../contracts");
-const OUTBOUND = ["rightnow-trace.v1.schema.json", "rightnow-verify.v1.schema.json", "rightnow-verify.v2.schema.json", "rightnow-kit-report.v1.schema.json"];
+const OUTBOUND = ["rightnow-trace.v1.schema.json", "rightnow-verify.v1.schema.json", "rightnow-verify.v2.schema.json", "rightnow-step-verify.v1.schema.json", "rightnow-kit-report.v1.schema.json"];
 
 describe("contracts", () => {
   test("every schema parses", () => {

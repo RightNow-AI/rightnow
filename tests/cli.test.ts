@@ -90,19 +90,19 @@ describe("the command line", () => {
       "  RightNow optimizes your model's kernels. Serve the kit on your own GPUs.",
       "  Multiple installs? Use this CLI's full path in place of rightnow.",
       "  Sign in: rightnow login",
-      "  Check:",
-      "  rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD",
-      "  Sends your model ID and settings to RightNow. Creates no order.",
-      '  Shows "At most" and any reason the run cannot start.',
-      "  rightnow catalog lists each KIND and N.",
-      "  On the GPU machine, --gpu here reads its KIND and N.",
-      "  MS is the time per output token you want. LOAD is the requests at once.",
+      "  Check:   rightnow check ORG/NAME --gpu KIND --count N",
+      "           Sends your model ID and settings to RightNow. Creates no order.",
+      '           Shows "At most" and any reason the run cannot start.',
+      "           rightnow catalog lists each KIND and N.",
+      "           On the GPU machine, --gpu here reads its KIND and N.",
+      "           Have a speed to reach? Add --target-ms MS --at-load LOAD.",
       "  Then run the line it prints. The workspace owner presses Start in the browser.",
       "  Guide:   rightnow guide --help",
       "  Plan:    rightnow guide --plan",
       "  Account: rightnow whoami",
       "  Preview: rightnow check --dry-run ORG/NAME --gpu KIND --count N",
-      "  Keep --dry-run to preview offline. Nothing is sent. Each preview starts fresh.",
+      "           Keep --dry-run to preview offline. Nothing is sent. Each preview",
+      "           starts fresh.",
     ]);
     expect(r.out).not.toContain(VERSION);
     expect(r.out).not.toContain("Add --json");
@@ -153,7 +153,7 @@ describe("the command line", () => {
     expect(new Set(listed).size).toBe(listed.length);
     for (const w of new Set(COMMANDS.map((c) => c.words[0]!))) expect(listed, w).toContain(w);
     // --json keeps its shape: every command in the catalog's order.
-    const doc = JSON.parse(run("--json").out);
+    const doc = JSON.parse(run("--help", "--json").out);
     expect(doc.data.commands[0].words).not.toEqual(["doctor"]);
   });
 
@@ -165,7 +165,7 @@ describe("the command line", () => {
       for (const line of environment.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
     }
     const json = JSON.parse(run("--help", "--json").out);
-    expect(Object.keys(json.data).sort()).toEqual(["commands", "details", "mcp", "version"]);
+    expect(Object.keys(json.data).sort()).toEqual(["commands", "details", "for_people", "guide", "mcp", "start_here", "version"]);
   });
 
   test("deploy help separates interactive start from a verified kit under a process manager", () => {
@@ -209,7 +209,7 @@ describe("the command line", () => {
       return lines.slice(lines.indexOf("Commands:") + 1, lines.indexOf("", lines.indexOf("Commands:"))).map((l) => l.trim().split(/\s{2,}/)[0]);
     };
     const trace = run("trace", "--help").out;
-    expect(words(trace)).toEqual(["import", "metrics", "record", "check", "show", "upload"]);
+    expect(words(trace)).toEqual(["import", "metrics", "record", "check", "show"]);
     expect(trace.trimEnd().split("\n").at(-1)).toBe("Help on one: rightnow trace import --help");
     const setup = run("help", "setup").out;
     expect(setup.split("\n")[0]).toBe("Usage: rightnow setup COMMAND [ARGS]...");
@@ -305,6 +305,8 @@ describe("the command line", () => {
       "                             A changed or missing run page stops this read.",
       "  --run-settings VALUE       Keep this value when you resume. It checks the",
       "                             settings already seen on this run.",
+      "  --question-shown ID        With --wait, keep this value from the line that",
+      "                             named it. That question was shown already.",
       "  --profile PROFILE          Match the name set in RIGHTNOW_PROFILE.",
       "  --json                     One JSON document on stdout, for agents.",
       "  -h, --help                 Show this message and exit.",
@@ -364,14 +366,12 @@ describe("the command line", () => {
       expect(lines.at(-2), name).toBe("Example:");
       for (const l of lines) {
         // Keep the full approved scope on one copyable line, even if the terminal soft-wraps it.
-        if (name === "trace upload" && l === lines.at(-1)) {
-          expect(l).toBe("rightnow trace upload --dry-run --run RUN_ID --workspace-id WORKSPACE_ID --workspace SLUG --trace-sha256 SHA256 trace.json");
-        } else if ((name === "check" || name === "optimize") && l === lines.at(-1)) {
-          expect(l).toBe("rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD");
+        if ((name === "check" || name === "optimize") && l === lines.at(-1)) {
+          expect(l).toBe("rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N");
         } else expect(l.length, `${name}: ${l}`).toBeLessThanOrEqual(80);
         expect(l, name).not.toMatch(/[;–—`]|\bdata\.|\bhuman\.|\bthe person\b/u);
         if (l.trim() === "rightnow whoami --json") {
-          expect(["check", "optimize", "run", "runs", "logs", "stop", "withdraw", "trace upload", "kit pull", "deploy", "profile save"]).toContain(name);
+          expect(["check", "optimize", "run", "runs", "logs", "stop", "withdraw", "kit pull", "deploy", "profile save"]).toContain(name);
           expect(lines.some((row) => row.trimStart().startsWith("--workspace-id ID ")), name).toBe(true);
         } else if (name === "withdraw" && l.includes("--json") && l !== json) {
           expect(l).toContain("Agents, pipes and --json only return the run page.");
@@ -441,7 +441,7 @@ describe("the command line", () => {
 
   test("MCP help describes the flags even when the configuration flag is present", () => {
     expect(run("mcp", "--config", "--help")).toEqual(run("mcp", "--help"));
-    for (const restriction of ["--version-only", "--plan-only"]) {
+    for (const restriction of ["--version-only", "--plan-only", "--read-only"]) {
       expect(run("-h", "mcp", "--config=true", restriction, "--json")).toEqual(run("mcp", restriction, "--help", "--json"));
     }
     expect(run("mcp", "--config", "--help=0")).toEqual(run("mcp", "--config"));
@@ -508,6 +508,9 @@ describe("the command line", () => {
       "                     Preview locally. No sign-in, file or GPU lookup. In Codex,",
       "                     keep --plan-only in args and list only these two tools in",
       "                     enabled_tools.",
+      "  --read-only        Offer only the tools that read. None signs in, orders,",
+      "                     downloads, measures, starts or changes anything. An",
+      "                     existing sign-in is used to read runs and kits.",
       "  --run-only RUN_ID  Read one run with your sign-in. For the required workspace",
       "                     and optional checks, use --run-only --help.",
       "  --json             One JSON document on stdout, for agents.",
@@ -530,6 +533,7 @@ describe("the command line", () => {
           { name: "config", description: "Print the MCP entry for an agent's host, then exit. Starts no server. It names this binary by its full path, or from npm the rightnow command (on Windows through cmd). Use --human to put mcpServers at the top level. With --json or automatic JSON output in an agent shell, read data.mcpServers. Codex config.toml needs TOML. Do not paste this JSON there." },
           { name: "version-only", description: "Offer only rightnow_version. Use it to check the connection without signing in." },
           { name: "plan-only", description: "Offer only rightnow_version and rightnow_check_preview. Preview locally. No sign-in, file or GPU lookup. In Codex, keep --plan-only in args and list only these two tools in enabled_tools." },
+          { name: "read-only", description: "Offer only the tools that read. None signs in, orders, downloads, measures, starts or changes anything. An existing sign-in is used to read runs and kits." },
           { name: "run-only", description: expect.stringContaining("rightnow_run_status") },
           ...["workspace", "workspace-id", "revision", "run-model-sha256", "run-page-sha256", "run-settings"].map(name =>
             ({ name, description: expect.stringContaining("--run-only") })),
@@ -542,6 +546,23 @@ describe("the command line", () => {
     const r = run("deploy", "--json");
     expect(r.code).toBe(2);
     expect(JSON.parse(r.out).error.code).toBe("usage");
+  });
+
+  test("trace upload is gone: it answers as any word that is not a trace command does", () => {
+    const answer = (...args: string[]) => {
+      const json = run("trace", ...args, "--json");
+      expect(json.code, args.join(" ")).toBe(2);
+      const human = run("trace", ...args);
+      expect(human.code, args.join(" ")).toBe(2);
+      return { error: JSON.parse(json.out).error, err: human.err };
+    };
+    const upload = answer("upload", "x");
+    expect(upload.error).toMatchObject({ code: "usage", message: '"upload" is not a trace command.', retry_safe: false });
+    expect(upload.error.hint).not.toContain("trace upload");
+    const other = answer("nope", "x");
+    expect(JSON.parse(JSON.stringify(upload).replaceAll("upload", "nope"))).toEqual(other);
+    // Its old flags change nothing: no file is opened and no sign-in is asked for.
+    expect(answer("upload", "x", "--run", "run_abc123", "--dry-run").error).toEqual(upload.error);
   });
 
   test("a flag given twice and an unknown flag are refused", () => {
@@ -566,9 +587,9 @@ describe("the command line", () => {
     const show = run("trace", "show", "t.json", "--rows", "1");
     expect(show.code).toBe(0);
     expect(show.out).toContain("Showing the first 1 of 2 rows.");
-    expect(show.out).toContain("An upload includes the whole trace.");
+    expect(show.out).toContain("Trace preview. Nothing was sent.");
     expect(show.out).toContain("No prompts or model outputs.");
-    expect(show.out).toContain("Upload SHA256\n" + digest);
+    expect(show.out).toContain("Trace SHA256\n" + digest);
     expect(show.out).not.toContain("hidden");
   });
 });
@@ -597,6 +618,10 @@ describe("MCP", () => {
     expect(missing.result.structuredContent.error.code).toBe("not_found");
     const unknown = (await handle({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "rightnow_rm", arguments: {} } })) as any;
     expect(unknown.error.code).toBe(-32602);
+    // The tool that sent a trace is gone, and a host that still remembers it hears so.
+    expect((toolList() as any[]).some((t) => t.name === "rightnow_trace_upload")).toBe(false);
+    const upload = (await handle({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "rightnow_trace_upload", arguments: { file: join(dir, "t.json"), run: "run_abc123" } } })) as any;
+    expect(upload).toEqual({ jsonrpc: "2.0", id: 6, error: { code: -32602, message: "Unknown tool." } });
     // An argument the tool does not take is a tool error the model reads, not a protocol error a host may hide.
     const extra = (await handle({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "rightnow_version", arguments: { x: 1 } } })) as any;
     expect(extra.result.isError).toBe(true);

@@ -102,6 +102,10 @@ For an agent host that accepts JSON, `rightnow mcp --plan-only --config --human`
 
 Neither setup command writes MCP settings.
 
+### Let an agent look, and nothing more
+
+`rightnow mcp --read-only --config --human` prints an entry whose server offers only the tools that read: your runs, their logs, a kit's state and its check. None signs in, orders, downloads, measures, starts or changes anything, and a call to any other tool is refused. It uses the sign-in this machine already has. Keep `--read-only` in the entry.
+
 ### Let an agent check one run
 
 Choose this mode when an agent only needs to report the state of a run you already started. With your permission, use the original workspace slug and API workspace ID from `rightnow whoami --json`. The workspace ID in a dashboard link can differ. Keep any revision, model, page and settings checks from the original run command. Review `rightnow mcp --run-only --help` for those options.
@@ -127,7 +131,7 @@ The server offers `rightnow_version` and `rightnow_run_status`. Both take no arg
 3. **Check fit and cost.** To follow an existing run, skip to step 5. With permission, run `rightnow check ORG/NAME --gpu KIND --count N --workspace-id WORKSPACE_ID --workspace SLUG`. This sends the model ID and settings to RightNow without placing an order.
 
    - If you chose a model revision, add `--revision COMMIT` with the full 40-character lowercase commit. Check that the run later confirms it.
-   - Use `--target-ms MS --at-load L` for milliseconds per output token after the first token at L simultaneous requests. Requests per second measure a different load.
+   - Use `--target-ms MS --at-load L` for milliseconds per output token after the first token at L simultaneous requests. `rightnow catalog` shows how many can be ordered today. Requests per second measure a different load.
    - Review any GPU choices marked **Fit unconfirmed**. An estimate alone cannot confirm that a model fits. A matching load in your benchmark only confirms the number of simultaneous requests.
 
 4. **Submit once.** A new run needs `data.can_request` set to `true` in `whoami`. Ask the owner before using `rightnow login --request --workspace SLUG` to change access. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the most the run can cost. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
@@ -138,14 +142,14 @@ The server offers `rightnow_version` and `rightnow_run_status`. Both take no arg
 
 6. **Verify a purchased kit.** On the Linux machine with idle GPUs, confirm the run ID and model revision. If you follow the run with a named profile, leave it in the original terminal. Use a separate terminal without a profile for kit commands. Run `rightnow whoami --json` there. Stop unless the workspace slug and API ID match step 2 and the sign-in can download this kit.
 
-   With permission, run `rightnow deploy RUN_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID`. Add `--gpu KIND` for multiple GPU types. Use `--model MODEL_DIR` for a specific local model folder. This can download, warm and verify the kit. It keeps new measurements and error reports here. Keep the exact kit and model folders. Use the returned status command unchanged. A check already running keeps its original reporting choice.
+   With permission, run `rightnow deploy RUN_ID --workspace SLUG --workspace-id WORKSPACE_ID`. Add `--gpu KIND` for multiple GPU types. Use `--model MODEL_DIR` for a specific local model folder. This can download, warm and verify the kit. It keeps new measurements and error reports here. Keep the exact kit and model folders. Use the returned status command unchanged. A check already running keeps its original reporting choice.
 
 **Get a replacement without switching kits**
 
 After a separate approval, confirm the same workspace, run, GPU type and model revision. A key for a server must cover this paid kit. Use the original kit home and keep the same `--gpu KIND` if you selected one.
 
 ```sh
-rightnow kit pull RUN_ID --dir KIT_HOME --workspace SLUG --workspace-id WORKSPACE_ID --no-send --json
+rightnow kit pull RUN_ID --dir KIT_HOME --workspace SLUG --workspace-id WORKSPACE_ID --json
 ```
 
 This checks access with RightNow. A different kit goes beside the selected copy. If `data.home_current` names another folder, that folder is still selected. Neither folder name tells you which version is serving. Use the exact returned `data.kit_dir` for `rightnow kit check KIT_DIR --json`. With permission, verify this copy on the intended machine with the approved model folder. A check of the older copy cannot verify the replacement. A key for a server cannot use `rightnow update`.
@@ -153,12 +157,12 @@ This checks access with RightNow. A different kit goes beside the selected copy.
 **Review and share a check**
 
 - On the original machine and system account, `rightnow kit verify --last --model MODEL_DIR KIT_DIR --json` reads progress or a saved result. It takes no new measurements. If the kit copy or model folder is uncertain, stop before sharing or serving.
-- With a sign-in that can report, `deploy` sends new measurements by default. Keep `--no-send` on `deploy`, `kit pull`, `update` and their retries unless you approve sharing separately. Standalone `kit verify` sends only with `--post`.
+- `kit pull`, `deploy`, `update` and `kit verify` send measurements and error codes only with `--post`. `--no-send` is the default said aloud.
 - To share a saved report, review `data.body` and `data.sha256` first. Only after approval, use the offered command with `--last --post` and `--report-sha256`. For `kit verify`, read `data.verified_here` for whether the check counts on this machine, `data.posted` for delivery and `data.verdict` for the server's decision. Never resend automatically. Exit 3 can include a report from a failed check. Do not start the kit on that result.
 
 See the [command reference](docs/commands.md) for flags, error codes and exits.
 
-For a terminal result, `--json` prints one JSON document on stdout. The MCP server uses JSON-RPC over stdio. On failure, read `error.code` and `error.hint`. Review any `next` command before using it. `docs/commands.json` lists the errors and exit codes.
+For a terminal result, `--json` prints one JSON document on stdout. The MCP server uses JSON-RPC over stdio. With `ok` true, an exit other than 0 is an answer and no failure: `exit_means` says which. On failure, read `error.code` and `error.hint`. Review any `next` command before using it. `docs/commands.json` lists the errors and exit codes.
 
 **Where the sign-in is kept:**
 - The tokens go to the OS keychain (macOS Keychain, Windows Credential Manager, libsecret).
@@ -172,13 +176,13 @@ For a terminal result, `--json` prints one JSON document on stdout. The MCP serv
 
 **What goes where**
 
-- A scoped `kit pull` checks the workspace and asks RightNow for the paid kit. The archive download uses a signed link without the CLI sign-in. Keep that link private. `--no-send` keeps new reports local. It still allows the download and access checks.
+- A scoped `kit pull` checks the workspace and asks RightNow for the paid kit. The archive download uses a signed link without the CLI sign-in. Keep that link private. A refused kit is reported only with `--post`.
 - Local `kit check`, `kit status` and `kit verify` without `--post` need no RightNow sign-in. An existing background check keeps the reporting choice it started with.
-- `trace record` forwards requests to your chosen engine and sends the answers back to the client. The trace records timings, counts and fixed settings. Use `rightnow trace upload FILE --run RUN_ID --dry-run` to review the upload body locally.
+- `trace record` forwards requests to your chosen engine and sends the answers back to the client. The trace records timings, counts and fixed settings, and it stays on this machine. Use `rightnow trace show FILE` to review it.
 - `bench` sends synthetic requests to the engine you select. It can put load on that engine. Get permission first.
 - Error messages use the CLI's own wording.
 
-**Kit signing keys:** `src/kit/keys.ts` pins the public keys a kit may be signed with: `kit-2026-12-a` and, for its rotation, `kit-2026-12-b`. `kit pull` refuses a kit signed by any other key with `kit_key_unknown`.
+**Kit signing keys:** `src/kit/keys.ts` pins the public key a kit may be signed with: `kit-2026-12-a`. `kit pull` refuses a kit signed by any other key with `kit_key_unknown`.
 
 The API the CLI uses is described in `contracts/cli-api.md`. Its base is `https://www.rightnowai.co/api/cli/v1`.
 

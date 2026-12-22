@@ -272,8 +272,10 @@ describe("kit check, kit verify and deploy stop before anything starts", () => {
     const model = folder("noreadme3", without("README.md"));
     const e = await refused(deploy({ id: "run_wgt007", dir: d, model, io }, steps(kept("not_comparable"), []), LINUX));
     expect(e.code).toBe("model_files_missing");
-    expect(e.hint).toEndWith(`then verify again with rightnow kit verify ${pathWord(d)} --model MODEL_DIR --post --detach --json and run this deploy again.`);
+    expect(e.hint).toEndWith(`then verify again with rightnow kit verify ${pathWord(d)} --model MODEL_DIR --detach --json and run this deploy again.`);
     const options = { id: "run_wgt007", dir: d, model, io };
+    const sends = await refused(deploy({ ...options, post: true }, steps(kept("not_comparable"), []), LINUX));
+    expect(sends.hint).toContain("--model MODEL_DIR --post --detach");
     const missing = await deploy(options, steps(kept("verified"), []), LINUX);
     expect(missing.data).toMatchObject({ state: "not_verified", why: "selection_changed" });
     expect(missing.exit).toBe("refused");

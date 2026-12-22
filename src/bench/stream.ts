@@ -4,8 +4,9 @@ import { completionFailure } from "../core/completion.ts";
 /**
  * Completions SSE for one choice. A finished stream establishes transport completion only.
  * Count reported tokens, never packets, characters or text events. Keep no answer after its event.
+ * `onText` hears when a part with text arrived, and nothing of the text.
  */
-export function completionReader(maxTokens: number) {
+export function completionReader(maxTokens: number, onText?: (received: number) => void) {
   let last = 0;
   let finish = false;
   let mixedUsage = false;
@@ -36,6 +37,7 @@ export function completionReader(maxTokens: number) {
       if (choice.text?.length) {
         first ??= received;
         last = received;
+        onText?.(received);
         count = null; // A usage update from before the latest text is no final count.
       }
       if (choice.finish_reason != null) {

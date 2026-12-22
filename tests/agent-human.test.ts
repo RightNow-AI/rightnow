@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { toError } from "../src/api/client.ts";
 import { find, type Command } from "../src/commands.ts";
 import { CliError, forRun, writeLast } from "../src/core/errors.ts";
-import { approveInBrowser, approveSay, approveTerminal, DEVICE_PAGE, lockSay, orderPaySay, pay, paySay, SIGN_IN_SAY, signIn, SITE_ORIGIN } from "../src/core/human.ts";
+import { approveInBrowser, approveSay, approveTerminal, DEVICE_PAGE, lockSay, orderPaySay, pay, paySay, SIGN_IN_SAY, signIn, SITE_ORIGIN, stillWorks } from "../src/core/human.ts";
 import { scanText } from "../scripts/words.mjs";
 import { approveLines, BEFORE_START, emit, emitError, fitHint, HUMAN_ACTIONS, humanLines, nextStep, resultBody, type Human, type Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
@@ -13,6 +13,9 @@ import { callTool } from "../src/mcp.ts";
 import { scopesOf } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 import { fakeMeasuredOffer } from "./measured-offer.ts";
+
+/** A page or code that works for another quarter of an hour. */
+const SOON = new Date(Date.now() + 15 * 60_000 + 5_000).toISOString();
 
 /** A rightnowai.co host that is not the public site, spelled at run time (the public export refuses it as text). */
 const STAGING = `https://${["staging", "rightnowai", "co"].join(".")}`;
@@ -145,7 +148,7 @@ describe("a pay block as each reader reads it (G21)", () => {
 });
 
 describe("the human block's shape", () => {
-  const human: Human = { action: "approve_terminal", link: "https://www.rightnowai.co/cli/device", code: "BCDF-GHJK", say: approveSay("https://www.rightnowai.co/cli/device", "BCDF-GHJK"), wait_command: "rightnow login --wait 90 --json" };
+  const human: Human = { action: "approve_terminal", link: "https://www.rightnowai.co/cli/device", code: "BCDF-GHJK", say: approveSay("https://www.rightnowai.co/cli/device", "BCDF-GHJK", SOON), wait_command: "rightnow login --wait 90 --json" };
   const next = [nextStep(["login"], null, { wait: "90" })];
 
   test("under --json it sits beside data or error, before next, and only when there is one", () => {
@@ -182,15 +185,32 @@ describe("the human block's shape", () => {
     expect(b.errs.join("\n")).not.toContain("Code:");
   });
 
+  test("a sign-in says how long its code or page still works, from the time the server gave", () => {
+    const at = Date.parse("2026-12-22T10:00:00Z");
+    const left = (s: number) => stillWorks("code", new Date(at + s * 1000).toISOString(), at);
+    expect(left(900)).toBe(" The code works for about 15 more minutes. After that, ask your agent for a new one.");
+    expect(left(300)).toContain("about 5 more minutes");
+    expect(left(119)).toContain("about 1 more minute.");
+    for (const s of [59, 0, -5]) expect(left(s)).toContain("less than a minute");
+    // Without a time there is no sentence, never a guess.
+    expect(stillWorks("link", "", at)).toBe("");
+    const pending = { api: SITE_ORIGIN, verification_uri: DEVICE_PAGE, user_code: "BCDF-GHJK", expires_utc: SOON };
+    const wait = nextStep(["login"], null);
+    for (const text of [approveTerminal(pending, wait).say, approveTerminal(pending, wait, "rightnow login").say]) expect(text).toContain("The code works for about 15 more minutes.");
+    for (const manual of [undefined, true]) {
+      expect(approveInBrowser(DEVICE_PAGE, SITE_ORIGIN, nextStep(["login"], null, { "no-browser": manual as true | undefined }), SOON).say).toContain("The link works for about 15 more minutes.");
+    }
+  });
+
   test("each block carries one sentence for the person, word for word, and a pay block names its run", () => {
     expect(SIGN_IN_SAY).toBe("This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.");
-    const device = approveSay(DEVICE_PAGE, "BCDF-GHJK");
+    const device = approveSay(DEVICE_PAGE, "BCDF-GHJK", SOON);
     expect(device).toStartWith("Open https://www.rightnowai.co/cli/device, enter the code BCDF-GHJK and press Authorize.");
     for (const request of [false, true]) {
       const wait = nextStep(["login"], null, { request: request || undefined });
-      const pending = { api: SITE_ORIGIN, verification_uri: DEVICE_PAGE, user_code: "BCDF-GHJK" };
+      const pending = { api: SITE_ORIGIN, verification_uri: DEVICE_PAGE, user_code: "BCDF-GHJK", expires_utc: SOON };
       const browser = (manual: boolean) => approveInBrowser(DEVICE_PAGE, SITE_ORIGIN,
-        nextStep(["login"], null, { request: request || undefined, "no-browser": manual || undefined })).say;
+        nextStep(["login"], null, { request: request || undefined, "no-browser": manual || undefined }), SOON).say;
       for (const text of [approveTerminal(pending, wait).say, approveTerminal(pending, wait, "rightnow login").say,
         browser(false), browser(true)]) {
         expect(text).toContain("Only the workspace owner can authorize this terminal.");
@@ -200,10 +220,10 @@ describe("the human block's shape", () => {
       }
     }
     // The person's word is the page's own button: Authorize, never Allow or Approve.
-    for (const said of [SIGN_IN_SAY, approveSay(DEVICE_PAGE, "BCDF-GHJK")]) expect(said).not.toMatch(/\b(?:allow|approve)/i);
+    for (const said of [SIGN_IN_SAY, approveSay(DEVICE_PAGE, "BCDF-GHJK", SOON)]) expect(said).not.toMatch(/\b(?:allow|approve)/i);
     expect(pay("run_x12345")).toMatchObject({ run: "run_x12345", say: "Pay for the kit on its run page, https://www.rightnowai.co/dashboard/optimizations/run_x12345. Once the kit is ready, confirm where to download it with your agent." });
     expect(signIn().run).toBeUndefined();
-    for (const h of [signIn(), pay("run_x12345"), { say: approveSay(DEVICE_PAGE, "BCDF-GHJK") }]) {
+    for (const h of [signIn(), pay("run_x12345"), { say: approveSay(DEVICE_PAGE, "BCDF-GHJK", SOON) }]) {
       expect(scanText(h.say)).toEqual([]);
       expect(h.say).not.toMatch(/[;\u2013\u2014]/u);
     }
@@ -270,7 +290,9 @@ describe("sign-in through the binary", () => {
     const r = await cli(cfg, ["login", "--json"]);
     expect(r.code).toBe(0);
     expect(r.doc.data?.state).toBe("pending");
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: `${api.url}/device`, code: "BCDF-GHJK", say: approveSay(`${api.url}/device`, "BCDF-GHJK"), wait_command: "rightnow login --device --wait 90 --json" });
+    expect(r.doc.human).toEqual({ action: "approve_terminal", link: `${api.url}/device`, code: "BCDF-GHJK", say: approveSay(`${api.url}/device`, "BCDF-GHJK", r.doc.data?.expires_utc as string), wait_command: "rightnow login --device --wait 90 --json" });
+    // The time is the server's own (600 seconds here), never a number in the CLI.
+    expect(r.doc.human?.say).toMatch(/ The code works for about (?:9|10) more minutes\. After that, ask your agent for a new one\.$/);
     expect(r.doc.human?.link).toBe(r.doc.data?.verification_uri as string);
     expect(r.doc.next?.[0]?.argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--json"]);
     api.approve();
@@ -424,8 +446,8 @@ describe("sign-in through the binary", () => {
   test("the approve block itself refuses a page off the site: a loopback page only beside a loopback API", () => {
     const wait = nextStep(["login"], null, { wait: "90" });
     const site = "https://www.rightnowai.co/api/cli/v1";
-    expect(approveTerminal({ api: site, verification_uri: "https://www.rightnowai.co/cli/device", user_code: "BCDF-GHJK" }, wait).link).toBe("https://www.rightnowai.co/cli/device");
-    expect(approveTerminal({ api: "http://127.0.0.1:4100", verification_uri: "http://127.0.0.1:4100/device", user_code: "BCDF-GHJK" }, wait).link).toBe("http://127.0.0.1:4100/device");
+    expect(approveTerminal({ api: site, verification_uri: "https://www.rightnowai.co/cli/device", user_code: "BCDF-GHJK", expires_utc: SOON }, wait).link).toBe("https://www.rightnowai.co/cli/device");
+    expect(approveTerminal({ api: "http://127.0.0.1:4100", verification_uri: "http://127.0.0.1:4100/device", user_code: "BCDF-GHJK", expires_utc: SOON }, wait).link).toBe("http://127.0.0.1:4100/device");
     for (const [api, link] of [
       [site, `${STAGING}/cli/device`],
       [site, "https://rightnowai.co/cli/device"],
@@ -435,7 +457,7 @@ describe("sign-in through the binary", () => {
       [site, "https://user@www.rightnowai.co/cli/device"],
       [site, "not a page"],
     ] as const) {
-      expect(() => approveTerminal({ api, verification_uri: link, user_code: "BCDF-GHJK" }, wait), link).toThrow("not on RightNow's own site");
+      expect(() => approveTerminal({ api, verification_uri: link, user_code: "BCDF-GHJK", expires_utc: SOON }, wait), link).toThrow("not on RightNow's own site");
     }
   });
 
@@ -477,7 +499,7 @@ describe("sign-in through the binary", () => {
     // The approve block itself refuses such a page too.
     const wait = nextStep(["login"], null, { wait: "90" });
     for (const link of holding) {
-      expect(() => approveTerminal({ api: "https://www.rightnowai.co/api/cli/v1", verification_uri: link, user_code: "BCDF-GHJK" }, wait), link).toThrow("The server's sign-in answer was not complete.");
+      expect(() => approveTerminal({ api: "https://www.rightnowai.co/api/cli/v1", verification_uri: link, user_code: "BCDF-GHJK", expires_utc: SOON }, wait), link).toThrow("The server's sign-in answer was not complete.");
     }
   }, 60_000);
 
@@ -633,7 +655,7 @@ describe("whoami's scopes", () => {
       expect(r.doc.data).toMatchObject({ scope: "optimizations optimizations:request", scopes: ["optimizations", "optimizations:request"], can_request: true });
       // A person reads whether it can order, in their own words: the scope words stay in data for an agent.
       const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   yes\nNew run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
+      expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   yes\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     } finally {
       api.meScope = "optimizations";
     }
@@ -645,7 +667,7 @@ describe("whoami's scopes", () => {
     // login refuses while RIGHTNOW_TOKEN is set, so the token keeps the runs. A saved sign-in that cannot order is
     // pointed at login --request (agent-api.test.ts).
     const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no\nNew run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
+    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     expect(plain.out).not.toContain("rightnow login");
   });
 

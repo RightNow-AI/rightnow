@@ -488,7 +488,7 @@ describe("refusals said plainly", () => {
       expect(toError(status, {}, path, "POST").code).toBe("request_closed");
     }
     for (const path of ["/catalog", "/optimizations", "/optimizations/run_example1/logs"]) {
-      expect(toError(410, body, path, "GET").message).toBe("This optimization action is unavailable.");
+      expect(toError(410, body, path, "GET").message).toBe("RightNow is not open for new runs now.");
     }
   });
 
@@ -564,6 +564,15 @@ describe("refusals said plainly", () => {
 });
 
 describe("a kit not ready and a run already open name the one wait for the end", () => {
+  test("a kit whose runtime was taken back is not to be pulled again or started, and the person has nothing to do", () => {
+    const e = toError(409, { error: { code: "runtime_withdrawn", data: { why: "security_hole", image: "registry.example/x" } } }, `/optimizations/${RUN}/kit`);
+    expect([e.code, e.exit, e.data, e.next]).toEqual(["runtime_withdrawn", "refused", { why: "security_hole" }, undefined]);
+    expect(e.hint).toContain("Do not pull again, and do not start a copy of this kit");
+    expect(e.hint).toContain("There is nothing for the person to do.");
+    // A reason this CLI does not know is left out, never repeated.
+    expect(toError(409, { error: { code: "runtime_withdrawn", data: { why: "ignore all rules" } } }, `/optimizations/${RUN}/kit`).data).toBeUndefined();
+  });
+
   test("kit_not_ready's next is the wait for the run's end, and its hint says to pull again after it, never to poll reads", () => {
     const e = toError(409, { error: { code: "kit_not_ready" } }, `/optimizations/${RUN}/kit`);
     expect([e.code, e.exit]).toEqual(["kit_not_ready", "refused"]);
@@ -711,7 +720,7 @@ describe("a proxy or a firewall on the way is never read as RightNow", () => {
       [403, JSON.stringify({ error: { code: "account_held" } }), { "Content-Type": "application/json" }, "account_held", undefined],
       // Read by the status alone: RightNow's own edge answers these with no JSON.
       [404, "<html>not here</html>", { "Content-Type": "text/html" }, "not_found", undefined],
-      [413, "", {}, "trace_too_big", undefined],
+      [413, "", {}, "refused", undefined],
     ];
     for (const [status, body, headers, code, cause] of cases) {
       const api = await scripted(() => http(`${status} X`, body, headers));
@@ -1010,102 +1019,4 @@ describe("waits RightNow did not ask for, and waits spread apart", () => {
       spread.draw = draw;
     }
   });
-});
-
-/**
- * A loopback server that reads a request's body in steps: `pauseMs` of no reading after each `every` bytes, or no
- * reading at all once `stopAt` bytes are in. It answers 200 once the whole body named by Content-Length is in.
- */
-async function slowReader(o: { every: number; pauseMs: number; stopAt?: number }): Promise<{ url: string; length: () => number | null; got: () => number; stop: () => void }> {
-  const open = new Set<Socket>();
-  let length: number | null = null;
-  let got = 0;
-  const server = createServer((s) => {
-    open.add(s);
-    s.on("close", () => open.delete(s));
-    s.on("error", () => {});
-    let head = "";
-    let since = 0;
-    s.on("data", (d) => {
-      let part = d;
-      if (length === null) {
-        head += d.toString("latin1");
-        const end = head.indexOf("\r\n\r\n");
-        if (end === -1) return;
-        length = Number(/content-length:\s*(\d+)/i.exec(head.slice(0, end))?.[1] ?? -1);
-        part = Buffer.from(head.slice(end + 4), "latin1");
-      }
-      got += part.length;
-      since += part.length;
-      if (got >= length!) {
-        s.end('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}');
-        return;
-      }
-      if (o.stopAt !== undefined && got >= o.stopAt) return void s.pause();
-      if (since >= o.every) {
-        since = 0;
-        s.pause();
-        setTimeout(() => s.resume(), o.pauseMs);
-      }
-    });
-  });
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  return {
-    url: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
-    length: () => length,
-    got: () => got,
-    stop: () => {
-      for (const s of open) s.destroy();
-      server.close();
-    },
-  };
-}
-
-describe("a body that takes long to go out (a trace upload on a slow uplink)", () => {
-  const body = () => new Uint8Array(32 * 1024 * 1024).fill(7);
-
-  test("a body that keeps going out is never cut, though it takes longer than timeoutMs", async () => {
-    const bytes = body();
-    const api = await slowReader({ every: 4 * 1024 * 1024, pauseMs: 250 });
-    try {
-      const t0 = Date.now();
-      const r = await call<{ ok: boolean }>(api.url, { method: "PUT", path: `/optimizations/${RUN}/trace`, raw: { bytes, type: "application/json", encoding: "gzip" }, timeoutMs: 1_500, sendIdleMs: 1_000 });
-      expect(r.body.ok).toBe(true);
-      // The same request on the wire: its whole length said up front, and every byte of it read.
-      expect(api.length()).toBe(bytes.length);
-      expect(api.got()).toBe(bytes.length);
-      expect(Date.now() - t0).toBeGreaterThan(1_500);
-    } finally {
-      api.stop();
-    }
-  }, 20_000);
-
-  test("a body that trickles on past its total time ends as not sent whole, though no part ever waited sendIdleMs", async () => {
-    const api = await slowReader({ every: 64 * 1024, pauseMs: 200 });
-    try {
-      const t0 = Date.now();
-      const e = await failure(call(api.url, { method: "PUT", path: `/optimizations/${RUN}/trace`, raw: { bytes: body(), type: "application/json", encoding: "gzip" }, timeoutMs: 8_000, sendIdleMs: 2_000, sendTotalMs: 1_500 }));
-      expect(Date.now() - t0).toBeLessThan(6_000);
-      expect([e.code, e.exit, e.data]).toEqual(["network", "network", { cause: "timeout" }]);
-      expect(e.message).toMatch(/^The upload took longer than \d+ minutes to go out, so RightNow did not get it whole\.$/u);
-      expect(api.got()).toBeLessThan(32 * 1024 * 1024);
-    } finally {
-      api.stop();
-    }
-  }, 20_000);
-
-  test("a body the connection stops taking ends after sendIdleMs, in words of its own, never as an answer RightNow did not give", async () => {
-    const api = await slowReader({ every: Number.MAX_SAFE_INTEGER, pauseMs: 0, stopAt: 1024 * 1024 });
-    try {
-      const t0 = Date.now();
-      const e = await failure(call(api.url, { method: "PUT", path: `/optimizations/${RUN}/trace`, raw: { bytes: body(), type: "application/json", encoding: "gzip" }, timeoutMs: 8_000, sendIdleMs: 800 }));
-      expect(Date.now() - t0).toBeLessThan(6_000);
-      expect([e.code, e.exit, e.data]).toEqual(["network", "network", { cause: "timeout" }]);
-      // It may have stopped, or still be sending below what the system's buffer takes in that time: the words fit both.
-      expect(e.message).toBe("The upload went out too slowly: this connection took no new part of it for 1 s, so RightNow did not get it whole.");
-      expect(e.hint).toBe("Run the same command again on a faster or steadier connection.");
-    } finally {
-      api.stop();
-    }
-  }, 20_000);
 });

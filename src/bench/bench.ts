@@ -7,6 +7,7 @@ import { nowUtc } from "../trace/trace.ts";
 import { upstreamBase } from "../trace/record.ts";
 import { freshOut, pathArg, writeOutFile } from "../core/files.ts";
 import { comparisonLoads } from "../one-job.ts";
+import { startEcho } from "./echo.ts";
 import { completionReader } from "./stream.ts";
 import type { Command, Param } from "../commands.ts";
 
@@ -17,7 +18,31 @@ import type { Command, Param } from "../commands.ts";
  * and total throughput. The prompt is synthetic and random at its head, no prompt or answer text is ever kept, printed
  * or written, and the engine's address itself is not printed either: the result names it only as loopback, private or
  * public.
+ *
+ * Three things make a number wrong without a sign of it, so each load is held to them: an engine that is not warm yet
+ * (warm), an asker that is slower than the engine (askerLimit), and too few or too many failed requests (runLoad).
  */
+
+/** What a load is held to. A test shortens these. Nothing else changes them. */
+export const BENCH_RULES = {
+  /** Warming ends when the last 2 x open requests took what the ones before took, within this share, or after this long. */
+  warm_ms: 120_000, within: 0.2,
+  /** An answer that stood still for longer than this, and five times longer than it usually does, is no steady one. */
+  still_ms: 1_000,
+  /** Counted at each load: this many requests, 4 for each one open when that is more, and this long. */
+  least_requests: 60, least_ms: 20_000,
+  /** Over this share failed, a load is a failed one and has no speed. */
+  failed: 0.05,
+  /** Without --seconds the loads share this much each. One may take what the later ones leave over. */
+  load_ms: 140_000, later_ms: 100_000,
+  /** How long the asker is asked for its own limit at each load, and the share of it from which a load says so. */
+  asker_ms: 1_000, asker_share: 0.5,
+};
+
+/** Bun, which this CLI runs on, keeps at most so many requests open at once: more would wait here, and not in the engine. */
+const OPEN_MAX = 256;
+/** The runtime's own fetch, for our echo alone. */
+const ownFetch = globalThis.fetch;
 
 /** A stream that sends no new byte for this long is timed out: the request is counted, never hung on. */
 const READ_IDLE_MS = 60_000;
@@ -129,7 +154,18 @@ interface LoadResult {
   tok_s_per_user: { p50: number | null; p10: number | null };
   /** The time between two tokens a user sees, per request, in ms: the unit an order's target is given in. */
   ms_per_token: { p50: number | null; p90: number | null; p99: number | null };
-  throughput_tok_s: number;
+  throughput_tok_s: number | null;
+  /** Requests that only warmed the engine at this load, and whether it was steady when counting began. */
+  warm_requests: number;
+  steady: boolean;
+  /** At least 60 requests and 20 seconds were counted. */
+  enough: boolean;
+  /** Over 5 in 100 requests failed: every speed here is null. */
+  failed: boolean;
+  /** This load's requests a second as a share of what this CLI itself can ask here. Null when that was not measured. */
+  asker_percent: number | null;
+  /** Over half: the engine may be faster than these numbers. */
+  asker_near_limit: boolean;
 }
 
 interface BenchData {
@@ -143,11 +179,13 @@ interface BenchData {
   exact_length: boolean;
   started_utc: string;
   loads: LoadResult[];
+  /** What to know before one relies on a load, in this CLI's own sentences. Empty when nothing stands against them. */
+  notes: string[];
 }
 
 /** One request's end, as closed words only. A request stopped from outside is dropped: it is never a number. */
 type Attempt =
-  | { kind: "ok"; ttft_ms: number; e2e_ms: number; out_tokens: number; tok_s: number | null }
+  | { kind: "ok"; ttft_ms: number; e2e_ms: number; out_tokens: number; tok_s: number | null; stood_still: boolean }
   | { kind: "error"; word: string }
   | { kind: "dropped" };
 
@@ -156,7 +194,7 @@ type Attempt =
  * the stream's end. Only numbers leave this function: times, a token count, or one closed error word. A response body
  * is never kept or echoed: its text is read only to know whether a chunk carried any, and dropped at once.
  */
-async function oneRequest(o: { base: string; model: string; prompt: string; output: number; apiKey?: string; plain?: boolean; signal: AbortSignal }): Promise<Attempt> {
+async function oneRequest(o: { base: string; model: string; prompt: string; output: number; apiKey?: string; plain?: boolean; signal: AbortSignal; onText?: () => void; send?: typeof fetch }): Promise<Attempt> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (o.apiKey !== undefined) headers.authorization = `Bearer ${o.apiKey}`;
   const ac = new AbortController();
@@ -173,7 +211,7 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
   try {
     // A redirect is never followed: the key and the request go to the engine at --url and nowhere else, and never to
     // Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
-    const res = await fetch(`${o.base}/v1/completions`, {
+    const res = await (o.send ?? fetch)(`${o.base}/v1/completions`, {
       method: "POST",
       redirect: "error",
       verbose: false,
@@ -194,7 +232,13 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
     if (ac.signal.aborted) return interrupted();
     if (!res.ok) return { kind: "error", word: `http_${res.status}` };
     if (!reader) return { kind: "error", word: "stream_cut" };
-    const stream = completionReader(o.output);
+    const gaps: number[] = [];
+    let before: number | null = null;
+    const stream = completionReader(o.output, at => {
+      if (before !== null) gaps.push(at - before);
+      before = at;
+      o.onText?.();
+    });
     while (true) {
       clearTimeout(timer);
       timer = setTimeout(onStop, READ_IDLE_MS);
@@ -214,7 +258,7 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
     if (count === null) return { kind: "error", word: "token_count_unknown" };
     // A usage trailer can arrive long after the last text. Only the full transfer includes that wait.
     const rate = !result.mixedUsage && count > 1 && last > first ? (count - 1) * 1000 / (last - first) : null;
-    return { kind: "ok", ttft_ms: first - t0, e2e_ms: end - t0, out_tokens: count, tok_s: rate };
+    return { kind: "ok", ttft_ms: first - t0, e2e_ms: end - t0, out_tokens: count, tok_s: rate, stood_still: stoodStill(gaps) };
   } catch {
     return ac.signal.aborted ? interrupted() : { kind: "error", word: "network" };
   } finally {
@@ -225,42 +269,35 @@ async function oneRequest(o: { base: string; model: string; prompt: string; outp
   }
 }
 
+/** One long wait between two parts of an answer whose other parts came at another pace. */
+function stoodStill(gaps: readonly number[]): boolean {
+  const usual = percentile([...gaps].sort((a, b) => a - b), 50) ?? 0;
+  return gaps.some(g => g > BENCH_RULES.still_ms && g > 5 * usual);
+}
+
+interface Asked { base: string; model: string; input: number; output: number; apiKey?: string; plain: boolean; concurrency: number; signal?: AbortSignal }
+
 /**
- * One load: concurrency workers in parallel, each starting a request while the count started is under the load's
- * requests and the seconds cap has not run out. Wall time runs from the first start to the last end; the cap stops
- * new requests only, and the load ends after the ones in flight.
+ * `concurrency` requests open at once, each followed by another while `more` says so. Ends after the ones in flight, or
+ * at once when it is stopped: a request stopped from outside is never a number, so `ended` does not hear of it.
  */
-async function runLoad(o: { base: string; model: string; input: number; output: number; apiKey?: string; plain: boolean; concurrency: number; requests: number; seconds: number; signal?: AbortSignal }): Promise<LoadResult & { exact: boolean; shorter: number; timed: number }> {
+async function keepOpen(o: Asked & { more: () => boolean; ended: (a: Exclude<Attempt, { kind: "dropped" }>, start: number, end: number) => void; onText?: () => void; send?: typeof fetch }): Promise<void> {
   const stop = new AbortController();
   const active = new Set<AbortController>();
-  const ok: { ttft: number; e2e: number; out: number; tok: number | null }[] = [];
-  const errWords = new Map<string, number>();
-  let started = 0;
-  let firstStart = Infinity;
-  let lastEnd = 0;
-  const deadline = performance.now() + o.seconds * 1000;
-
   async function worker(): Promise<void> {
-    for (;;) {
-      if (stop.signal.aborted || started >= o.requests || performance.now() >= deadline) return;
-      started++;
+    while (!stop.signal.aborted && o.more()) {
       const ac = new AbortController();
       active.add(ac);
       try {
-        const s = performance.now();
-        const a = await oneRequest({ base: o.base, model: o.model, prompt: makePrompt(o.input), output: o.output, apiKey: o.apiKey, plain: o.plain, signal: ac.signal });
+        const start = performance.now();
+        const a = await oneRequest({ base: o.base, model: o.model, prompt: makePrompt(o.input), output: o.output, apiKey: o.apiKey, plain: o.plain, signal: ac.signal, onText: o.onText, send: o.send });
         if (a.kind === "dropped") return;
-        const e = performance.now();
-        firstStart = Math.min(firstStart, s);
-        lastEnd = Math.max(lastEnd, e);
-        if (a.kind === "ok") ok.push({ ttft: a.ttft_ms, e2e: a.e2e_ms, out: a.out_tokens, tok: a.tok_s });
-        else if (a.kind === "error") errWords.set(a.word, (errWords.get(a.word) ?? 0) + 1);
+        o.ended(a, start, performance.now());
       } finally {
         active.delete(ac);
       }
     }
   }
-
   const onStop = () => {
     stop.abort();
     for (const ac of active) ac.abort();
@@ -272,6 +309,90 @@ async function runLoad(o: { base: string; model: string; input: number; output: 
   } finally {
     o.signal?.removeEventListener("abort", onStop);
   }
+}
+
+/**
+ * How many requests a second this CLI itself can ask and read at a load: the same made-up prompt and the same number of
+ * parts, answered by our own echo on this machine, for about a second. Counted by the parts that were read, since at many
+ * requests open none may end in that time. Null when it could not be measured.
+ */
+export async function askerLimit(o: { input: number; output: number; concurrency: number; signal?: AbortSignal }, ms = BENCH_RULES.asker_ms): Promise<{ requests_s: number; parts_s: number } | null> {
+  if (ms <= 0 || o.signal?.aborted) return null;
+  const echo = await startEcho();
+  if (!echo) return null;
+  const end = new AbortController(), stop = () => end.abort();
+  o.signal?.addEventListener("abort", stop, { once: true });
+  let parts = 0;
+  const began = performance.now(), timer = setTimeout(stop, ms);
+  try {
+    await keepOpen({ ...o, base: echo.base, model: "echo", plain: false, signal: end.signal, send: ownFetch, more: () => performance.now() - began < ms, ended: () => {}, onText: () => { parts++; echo.read(); } });
+    const parts_s = parts * 1000 / (performance.now() - began);
+    return o.signal?.aborted || parts === 0 ? null : { requests_s: parts_s / o.output, parts_s };
+  } finally {
+    clearTimeout(timer);
+    o.signal?.removeEventListener("abort", stop);
+    echo.stop();
+  }
+}
+
+/**
+ * Ask at the load's own number open until the engine is steady. Some engines stand still for seconds in their first
+ * requests, so a fixed number of them is no measure: the last 2 x open requests have to take what the ones before took,
+ * and none of them stood still. None of these is counted.
+ */
+async function warm(o: Asked, maxMs: number): Promise<{ steady: boolean; requests: number; seconds: number }> {
+  // Only a test leaves the warming out.
+  if (BENCH_RULES.warm_ms <= 0) return { steady: true, requests: 0, seconds: 0 };
+  const n = 2 * o.concurrency, took: { ms: number; still: boolean }[] = [], began = performance.now();
+  const mean = (some: typeof took) => some.reduce((sum, t) => sum + t.ms, 0) / some.length;
+  let requests = 0, failed = 0, steady = false;
+  await keepOpen({ ...o,
+    // An engine that refuses every request is not asked for two minutes.
+    more: () => !steady && performance.now() - began < maxMs && !(took.length === 0 && failed >= Math.max(4, o.concurrency)),
+    ended: a => {
+      requests++;
+      if (a.kind === "error") { failed++; return; }
+      took.push({ ms: a.e2e_ms, still: a.stood_still });
+      if (steady || took.length < 2 * n) return;
+      const late = mean(took.slice(-n)), early = mean(took.slice(-2 * n, -n));
+      steady = Math.abs(late - early) <= BENCH_RULES.within * early && !took.slice(-2 * n).some(t => t.still);
+    } });
+  return { steady, requests, seconds: Math.round((performance.now() - began) / 100) / 10 };
+}
+
+/**
+ * One load, inside `windowMs`: first the engine is warmed, then requests are counted. With `requests` it counts that
+ * many. Without, it goes on until there are enough of them and they took long enough. Wall time runs from the first
+ * counted start to the last end: the window stops new requests only, and the load ends after the ones in flight.
+ */
+async function runLoad(o: Asked & { requests?: number; windowMs: number; limit: number | null; onWarm: (w: { steady: boolean; requests: number; seconds: number }) => void }): Promise<LoadResult & { exact: boolean; shorter: number; timed: number }> {
+  const R = BENCH_RULES, opened = performance.now();
+  const warmed = await warm(o, Math.min(R.warm_ms, Math.max(o.windowMs - R.least_ms, o.windowMs / 2)));
+  if (!o.signal?.aborted) o.onWarm(warmed);
+  const ok: { ttft: number; e2e: number; out: number; tok: number | null }[] = [];
+  const errWords = new Map<string, number>();
+  let started = 0, ended = 0, failures = 0;
+  let firstStart = Infinity;
+  let lastEnd = 0;
+  const began = performance.now(), least = Math.max(R.least_requests, 4 * o.concurrency);
+  // Warming never takes the whole window, and what is in flight at its end can still run on.
+  const deadline = Math.max(opened + o.windowMs, began + Math.min(R.least_ms, o.windowMs / 2));
+  const more = (): boolean => {
+    const now = performance.now();
+    if (now >= deadline || (o.requests !== undefined && started >= o.requests)) return false;
+    // Too many failed for any speed: no reason to load the engine for longer.
+    // The time that counts is the one the result is judged by, from the first start to the last end, never this moment.
+    if (o.requests === undefined && (failures > R.failed * Math.max(least, ended) || (started >= least && lastEnd - firstStart >= R.least_ms))) return false;
+    started++;
+    return true;
+  };
+  await keepOpen({ ...o, more, ended: (a, start, end) => {
+    ended++;
+    firstStart = Math.min(firstStart, start);
+    lastEnd = Math.max(lastEnd, end);
+    if (a.kind === "ok") ok.push({ ttft: a.ttft_ms, e2e: a.e2e_ms, out: a.out_tokens, tok: a.tok_s });
+    else { failures++; errWords.set(a.word, (errWords.get(a.word) ?? 0) + 1); }
+  } });
 
   const ttfts = ok.map((r) => r.ttft).sort((a, b) => a - b);
   const e2es = ok.map((r) => r.e2e).sort((a, b) => a - b);
@@ -287,7 +408,9 @@ async function runLoad(o: { base: string; model: string; input: number; output: 
   const r2 = (n: number | null): number | null => (n === null ? null : Math.round(n * 100) / 100);
   const errors: Record<string, number> = {};
   for (const [w, n] of [...errWords].sort(([w1], [w2]) => (w1 < w2 ? -1 : 1))) errors[w] = n;
-  return {
+  const failed = failures > R.failed * ended;
+  const asked = o.limit === null || wall <= 0 ? null : ok.length / (wall / 1000) / o.limit;
+  const result = {
     concurrency: o.concurrency,
     timed: observed.length,
     exact: ok.length > 0 && errWords.size === 0 && ok.every((r) => r.out === o.output),
@@ -300,7 +423,16 @@ async function runLoad(o: { base: string; model: string; input: number; output: 
     tok_s_per_user: { p50: r1(percentile(toks, 50)), p10: r1(percentile(toks, 10)) },
     ms_per_token: { p50: r2(percentile(mpts, 50)), p90: r2(percentile(mpts, 90)), p99: r2(percentile(mpts, 99)) },
     throughput_tok_s: wall > 0 ? r1(totalOut / (wall / 1000)) ?? 0 : 0,
+    warm_requests: warmed.requests,
+    steady: warmed.steady,
+    enough: ok.length >= R.least_requests && wall >= R.least_ms,
+    failed,
+    asker_percent: asked === null ? null : Math.min(100, Math.round(asked * 100)),
+    asker_near_limit: asked !== null && asked > R.asker_share,
   };
+  // The times of the ones that did not fail are no speed of an engine that fails.
+  return !failed ? result : { ...result, throughput_tok_s: null, ttft_ms: { p50: null, p90: null, p99: null }, e2e_ms: { p50: null, p90: null },
+    tok_s_per_user: { p50: null, p10: null }, ms_per_token: { p50: null, p90: null, p99: null } };
 }
 
 /** Every request of a load that ended in an error, whatever its word. */
@@ -312,13 +444,34 @@ const counted = (n: number, word: string): string => `${fmt(n)} ${word}${n === 1
 /** One line per load once it ended, as a person reads it while the loads run: failed when no request was answered. */
 function humanLoad(l: LoadResult, m: Marks = marks()): string {
   const ms = l.ms_per_token.p50 === null ? "" : `, ${fmt(l.ms_per_token.p50)} ms a token`;
-  const status = l.ok === 0 ? m.failed : l.ok < l.requests || l.ok < l.concurrency ? m.wait : m.done;
-  return `${status} load ${l.concurrency}  ${counted(l.requests, "request")}, ${counted(errorCount(l.errors), "error")}${ms}`;
+  const status = l.ok === 0 || l.failed ? m.failed : l.ok < l.requests || l.ok < l.concurrency || !l.steady ? m.wait : m.done;
+  return `${status} load ${l.concurrency}  ${counted(l.requests, "request")}, ${counted(errorCount(l.errors), "error")}${l.failed && l.ok > 0 ? ", failed" : ms}${l.steady ? "" : ", not steady"}`;
 }
 
 /** The line a load shows while it runs, on a terminal only: the done line takes its place. */
-function runningLoad(concurrency: number, requests: number, seconds: number, m: Marks = marks()): string {
-  return `${m.going} load ${concurrency}  ${counted(requests, "request")}, up to ${fmt(seconds)} s`;
+function runningLoad(concurrency: number, what: string, seconds: number, m: Marks = marks()): string {
+  return `${m.going} load ${concurrency}  ${what}, up to ${fmt(seconds)} s`;
+}
+
+/** The most time the loads take together, as the first line says it: "7 min", or "20 s" under a minute. */
+const inAll = (loads: number, seconds: number | undefined): string => {
+  const s = loads * (seconds ?? BENCH_RULES.load_ms / 1000);
+  return s < 60 ? `${fmt(s)} s` : `${fmt(Math.ceil(s / 60))} min`;
+};
+
+/** What stands against a load, each as the lines a terminal shows. In the result each is one text (data.notes). */
+function doubts(loads: readonly LoadResult[]): string[][] {
+  const at = (which: (l: LoadResult) => boolean): string | null => {
+    const some = loads.filter(which).map(l => l.concurrency);
+    return some.length ? `${some.length === 1 ? "load" : "loads"} ${some.join(", ")}` : null;
+  };
+  const say = (where: string | null, ...lines: string[]): string[][] => where === null ? [] : [lines.map(l => l.replace("AT", where).replace(/^l/, "L"))];
+  return [
+    ...say(at(l => l.failed), "AT failed.", `Over ${BENCH_RULES.failed * 100} in 100 requests ended in an error, so there is no speed.`),
+    ...say(at(l => !l.steady), "AT did not settle while warming up.", "The numbers there can still move."),
+    ...say(at(l => l.asker_near_limit), "At AT this computer was near its own limit.", "Your server may be faster than this."),
+    ...say(at(l => !l.enough && !l.failed), "AT counted too little for a sure number.", `Sure means ${BENCH_RULES.least_requests} requests and ${BENCH_RULES.least_ms / 1000} seconds. A longer measurement can help.`),
+  ];
 }
 
 /** Up one line and clear it: the running line a terminal shows is replaced by the load's done line. */
@@ -379,7 +532,7 @@ function parseLoads(v: string): number[] {
     const s = part.trim();
     if (!/^[0-9]+$/.test(s)) throw usage("--loads takes a comma list of whole numbers, like 1,8,32.");
     const n = Number(s);
-    if (n < 1 || n > 512) throw usage("--loads takes a concurrency from 1 to 512.");
+    if (n < 1 || n > OPEN_MAX) throw usage(`--loads takes a concurrency from 1 to ${OPEN_MAX}.`, n > OPEN_MAX ? `This CLI keeps at most ${OPEN_MAX} requests open. More would wait here and not in your engine.` : undefined);
     out.push(n);
   }
   return out.sort((a, b) => a - b);
@@ -391,21 +544,21 @@ function intArg(p: Parsed, name: string, min: number, max: number, dflt: number)
   return n;
 }
 
-export const BENCH_REQUESTS = "Limit per load, 1 to 10000 requests. The default is 4 times the load, at least 16. The CLI sends one extra probe before the first load.";
-export const BENCH_SECONDS = "Start requests for 10 to 3600 seconds per load (default 120). Requests in progress can finish later.";
+export const BENCH_REQUESTS = "Count exactly this many requests per load, 1 to 10000. By default each load counts at least 60, or 4 times the load when that is more, for at least 20 seconds. The CLI sends one extra probe first, and before each load requests that only warm the engine.";
+export const BENCH_SECONDS = "The most seconds for one load with its warming, 10 to 3600. By default all loads share 140 seconds each, 7 minutes for three. Requests in progress can finish later.";
 const BENCH_FAILED = "No request produced a usable measurement.";
 
 export const BENCH_COMMAND: Command = {
   words: ["bench"],
-  summary: "Measure the serving speed your engine delivers as it runs now, shown as Yours today: several loads of concurrent requests, numbers only, no text kept. It loads your engine, so ask the person first. Never called stock and never used for a price.",
+  summary: "Measure the serving speed your engine delivers as it runs now, shown as Yours today: several loads of concurrent requests, numbers only, no text kept. It loads your engine for up to 7 minutes with the default loads, so ask the person first. Each load is warmed until it is steady, and then counted. data.notes says what stands against a number: show it with the numbers. Never called stock and never used for a price.",
   params: [
     { name: "url", type: "string", required: true, description: "The engine to measure, e.g. http://127.0.0.1:8000 (an OpenAI-compatible completions engine, such as vLLM, SGLang or TGI)." },
     { name: "model", type: "string", required: true, description: "The name the engine serves the model under (sent in the request only)." },
-    { name: "loads", type: "string", description: "Comma list of concurrencies to measure, 1 to 512 each, at most 6 (default 1,8,32)." },
+    { name: "loads", type: "string", description: "Comma list of concurrencies to measure, 1 to 256 each, at most 6 (default 1,8,32)." },
     { name: "input-tokens", type: "number", numeric: { integer: true, minimum: 16, maximum: 32_768, default: 512 }, description: "Words of synthetic input per request, 16 to 32768 (default 512)." },
     { name: "output-tokens", type: "number", numeric: { integer: true, minimum: 8, maximum: 8_192, default: 256 }, description: "Requested output tokens per reply, 8 to 8192 (default 256). A fixed length is unconfirmed when data.exact_length is false." },
     { name: "requests", type: "number", numeric: { integer: true, minimum: 1, maximum: 10_000 }, description: BENCH_REQUESTS },
-    { name: "seconds", type: "number", numeric: { integer: true, minimum: 10, maximum: 3_600, default: 120 }, description: BENCH_SECONDS },
+    { name: "seconds", type: "number", numeric: { integer: true, minimum: 10, maximum: 3_600 }, description: BENCH_SECONDS },
     API_KEY_ENV_PARAM,
     { name: "out", type: "string", description: "Where to write the numbers (rightnow-bench.v1 JSON)." },
     { name: "force", type: "boolean", description: "Replace --out if it exists." },
@@ -425,10 +578,10 @@ export const BENCH_COMMAND: Command = {
     const loads = parseLoads(str(p, "loads") ?? "1,8,32");
     const input = intArg(p, "input-tokens", 16, 32_768, 512);
     const output = intArg(p, "output-tokens", 8, 8_192, 256);
-    const seconds = intArg(p, "seconds", 10, 3_600, 120);
+    const seconds = num(p, "seconds", 10, 3_600);
+    if (seconds !== undefined && !Number.isInteger(seconds)) throw usage("--seconds must be a whole number.");
     const requestsN = num(p, "requests", 1, 10_000);
     if (requestsN !== undefined && !Number.isInteger(requestsN)) throw usage("--requests must be a whole number.");
-    const perLoad = (c: number) => requestsN ?? Math.max(16, 4 * c);
     const { apiKey } = engineKey(p);
     const out = str(p, "out");
     // Checked before the first request: minutes of measuring are never lost to an --out that cannot be written.
@@ -437,7 +590,7 @@ export const BENCH_COMMAND: Command = {
     const live = !io.json && colourOn(io.tty?.err === true);
     const progressWidth = () => !io.json && io.tty?.err ? terminalWidth(io.tty.errColumns) : undefined;
     if (!io.json) io.err(modelLine(`${marks().going} Measuring`, model,
-      `at load${loads.length === 1 ? "" : "s"} ${loads.join(", ")}`, progressWidth()));
+      `at load${loads.length === 1 ? "" : "s"} ${loads.join(", ")}, up to ${inAll(loads.length, seconds)}`, progressWidth()));
     const data: BenchData = {
       schema: "rightnow-bench.v1",
       version: VERSION,
@@ -448,7 +601,12 @@ export const BENCH_COMMAND: Command = {
       exact_length: true,
       started_utc: nowUtc(),
       loads: [],
+      notes: [],
     };
+    // First what this CLI itself can do at each load, before the engine hears of it: it then has the machine to itself.
+    const opened = performance.now();
+    const limits: (number | null)[] = [];
+    for (const c of loads) limits.push((await askerLimit({ input, output, concurrency: c, signal: io.signal }))?.requests_s ?? null);
     // One probe first: an engine that refuses the exact-length fields (400 or 422) is measured with a plain body, and
     // reported counts below tell us if the engine actually delivered the requested length.
     const probe = await oneRequest({ base, model, prompt: makePrompt(16), output: 8, apiKey, signal: io.signal ?? new AbortController().signal });
@@ -457,17 +615,27 @@ export const BENCH_COMMAND: Command = {
     const shorter: number[] = [];
     // Keep the human sample count out of the saved document and all agent events.
     const timedReplies: number[] = [];
-    for (const c of loads) {
+    for (const [i, c] of loads.entries()) {
       if (io.signal?.aborted && !io.onEvent) break;
+      const left = loads.length * BENCH_RULES.load_ms - (performance.now() - opened) - (loads.length - 1 - i) * BENCH_RULES.later_ms;
+      const windowMs = seconds !== undefined ? seconds * 1000 : Math.max(2 * BENCH_RULES.least_ms, left);
       const columns = progressWidth();
       let redraw = "";
-      if (live && columns) {
+      const show = (what: string): void => {
+        if (!live || !columns) return;
         // Leave one cell free so a terminal never adds another row while the load runs.
-        const status = progressLine(runningLoad(c, perLoad(c), seconds), columns - 1);
-        io.err(status);
+        const status = progressLine(runningLoad(c, what, Math.round(windowMs / 1000)), columns - 1);
+        io.err((progressWidth() === columns ? redraw : "") + status);
         redraw = REDRAW.repeat(status.split("\n").length);
-      }
-      const { exact, shorter: below, timed, ...result } = await runLoad({ base, model, input, output, apiKey, plain, concurrency: c, requests: perLoad(c), seconds, signal: io.signal });
+      };
+      const counting = requestsN !== undefined ? counted(requestsN, "request") : `at least ${counted(Math.max(BENCH_RULES.least_requests, 4 * c), "request")}`;
+      show(BENCH_RULES.warm_ms > 0 ? "warming up" : counting);
+      const { exact, shorter: below, timed, ...result } = await runLoad({ base, model, input, output, apiKey, plain, concurrency: c, requests: requestsN, windowMs, limit: limits[i]!, signal: io.signal,
+        onWarm: w => {
+          if (BENCH_RULES.warm_ms <= 0) return;
+          event(io, { event: "bench_warm", concurrency: c, ...w });
+          show(counting);
+        } });
       shorter.push(below);
       timedReplies.push(timed);
       data.exact_length &&= exact;
@@ -504,6 +672,8 @@ export const BENCH_COMMAND: Command = {
     // but a partial run must not replace a complete file or offer its measurements for comparison.
     if (io.signal?.aborted) throw new CliError("bench_failed", "The benchmark stopped before it finished.", "refused",
       "No file was written. Run the benchmark again only with permission.");
+    const against = doubts(data.loads);
+    data.notes = against.map(lines => lines.join(" "));
     if (where !== null) writeOutFile(where, JSON.stringify(data, null, 2), { force: bool(p, "force"), keep: { noun: "result" } });
     // One column a load and one row a number, each named in full. The ms a token,
     // the tok/s per user and unmarked times are medians. Show p90 for first text and completion.
@@ -539,6 +709,7 @@ export const BENCH_COMMAND: Command = {
     });
     const width = !io.json && io.tty?.out ? terminalWidth(io.tty.outColumns) : undefined;
     const notes = [
+      ...against.flat(),
       ...(hasShorter ? [`Shorter replies ended before ${fmt(output)} tokens. Rates use reported counts.`] : []),
       ...(!data.exact_length && !hasShorter ? [`Requested ${fmt(output)} tokens per reply. Fixed length unconfirmed.`] : []),
       "First token uses the first text received. Completion includes the stream end.",
@@ -551,6 +722,7 @@ export const BENCH_COMMAND: Command = {
       ...(data.endpoint === "loopback" ? ["This check is for data center GPUs.", "Optimization for personal computers is in development."] : []),
       "Use the Hugging Face ID for ORG/NAME. The served name can be an alias.",
       "MS is the ms a token you want. LOAD is the requests at once to reach it at.",
+      "rightnow catalog shows how many can be ordered today.",
       ...(out === undefined ? [] : [share
         ? "This check shares your measurements, GPU and engine details with RightNow."
         : "Saved locally. The next check skips this file because a load was incomplete."]),

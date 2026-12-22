@@ -9,11 +9,14 @@ export function separateKitSale(value: unknown): boolean {
   return (b.compiled_kit_included === undefined || b.compiled_kit_included === false) && b.kit_delivery == null;
 }
 
+/** Whether somebody pressed Stop on this run: RightNow says when, in every state. An older answer had the other name. */
+export const stopPressed = (b: Record<string, unknown>): boolean => b.stop_requested_utc != null || b.stop_requested_at != null;
+
 /** A ready label never overrides a simultaneous lock or a separate sale. */
 export function noIncludedConflict(b: Record<string, unknown>, id: string, revision: string | undefined): boolean {
   return b.kit_lock == null && b.kit_lock_next == null && b.lock == null &&
     b.kit_offer == null && b.kit_offered == null && b.not_offered_why == null && b.pay_url == null &&
-    b.stop_requested_at == null && b.stop_requested_utc == null &&
+    !stopPressed(b) &&
     (b.kit_id === undefined || b.kit_id === id) &&
     (b.model_revision == null || b.model_revision === revision) &&
     (b.per_gpu_cents == null || b.per_gpu_cents === 0) &&

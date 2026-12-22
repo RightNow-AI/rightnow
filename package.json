@@ -1,6 +1,6 @@
 {
   "name": "rightnow",
-  "version": "2.6.25",
+  "version": "2.6.27",
   "private": true,
   "description": "The rightnow command: optimization as a service for any AI model on any chip, with kernels optimized for your hardware. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs.",
   "type": "module",

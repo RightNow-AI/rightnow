@@ -169,8 +169,10 @@ describe("runLiveLines", () => {
 
   test("each now word reads as the run page says it, and a word with no phrase reads as its stage's", () => {
     const said: Record<string, string> = {
+      in_line: "Queued. It starts in turn.",
       waiting_for_gpu: "Getting a GPU ready", starting: "Starting", fetching_model: "Fetching the model", preparing: "Preparing", measuring_stock: "Measuring stock",
       profiling: "Profiling", measuring_try: "Measuring a try", checking_answers: "Checking the answers", repeating_result: "Repeating the result",
+      checking_result: "Checking the result on the GPU",
       packing_result: "Writing up the result", writing_kernel: "Preparing an optimization", compiling: "Compiling the optimization",
     };
     for (const now of LIVE_NOW) {
@@ -183,6 +185,13 @@ describe("runLiveLines", () => {
     }
     expect(liveNow(live({ stop: { can: false, requested_at: "2026-12-15T12:40:00Z" } }))).toBe("Stopping");
     expect(liveNow(live({ phase: "ended", result: "gain_confirmed" }))).toBeNull();
+  });
+
+  test("a paid run in line and the last check on the GPU are said as the run page says them", () => {
+    expect(liveNow(live({ phase: "waiting", now: "in_line", stage: "queued" }))).toBe("Queued. It starts in turn.");
+    expect(liveNow(live({ now: "checking_result", stage: "packaging" }))).toBe("Checking the result on the GPU");
+    // A word that a later server sends reads as its stage, never as nothing.
+    expect(liveNow(readRunLive({ schema: "optimization-run-live.v1", phase: "running", stage: "confirming", now: "a_new_word" })!)).toBe("Repeating the result");
   });
 
   test("the queue, a running setup, a specific activity and a stop stay distinct", () => {
@@ -297,7 +306,7 @@ describe("runLiveLines", () => {
   });
 
   test("a no-gain result reports only the known cause and makes no unsupported claim about repeated tries", () => {
-    expect(noGainWords(null)).toBe("The reason was not reported.");
+    expect(noGainWords(null)).toBe("The reason could not be read here. The run page may say more.");
     expect(noGainWords("kernel_work_cut")).toBe("This run ended without a confirmed gain.");
     // Only RightNow's own record of a fault of ours says it, and only for this ending.
     expect(noGainWords("kernel_work_cut", false, true)).toBe("This run stopped on our side before it could confirm a gain.");
@@ -306,9 +315,9 @@ describe("runLiveLines", () => {
     expect(noGainWords("answers_changed")).toBe("The optimized version did not keep its outputs identical to stock.");
     expect(noGainWords("identity_unprovable")).toBe("Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.");
     const ended = { phase: "ended", stage: "done", now: null, ends_by: null, result: "no_gain", money: SETTLED, best: { stock_ms_per_token: 12.5, best_ms_per_token: null, gain_pct: null, at_load: 8, outputs: null, confirmed: false } };
-    for (const [why, sentence, word] of [[null, "The reason was not reported.", "not confirmed"], ["a_new_word", "The reason was not reported.", "not confirmed"], [undefined, "The reason was not reported.", "not confirmed"], ["kernel_work_cut", "This run ended without a confirmed gain.", "not confirmed"], ["nothing_judged", "Our engine could not test any change to your model in this run.", "not confirmed"], ["answers_changed", "The optimized version did not keep its outputs identical to stock.", "not kept"], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.", "not kept"]] as const) {
+    for (const [why, sentence, word] of [[null, "The reason could not be read here. The run page may say more.", "not confirmed"], ["a_new_word", "The reason could not be read here. The run page may say more.", "not confirmed"], [undefined, "The reason could not be read here. The run page may say more.", "not confirmed"], ["kernel_work_cut", "This run ended without a confirmed gain.", "not confirmed"], ["nothing_judged", "Our engine could not test any change to your model in this run.", "not confirmed"], ["answers_changed", "The optimized version did not keep its outputs identical to stock.", "not kept"], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.", "not kept"]] as const) {
       const lines = flat(runLiveLines(live({ ...ended, no_gain_why: why })));
-      expect(lines[0], String(why)).toBe("result | No gain confirmed");
+      expect(lines[0], String(why)).toBe(why === "nothing_judged" ? "result | Nothing tested" : "result | No gain confirmed");
       expect(lines, String(why)).toContain(sentence);
       expect(lines, String(why)).toContain("3 tries, 0 kept");
       expect(lines, String(why)).toContain(`try 1 | ${word}`);

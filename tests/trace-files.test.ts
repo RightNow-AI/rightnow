@@ -78,7 +78,7 @@ describe("only a regular file is read", () => {
   test("a folder given as the trace or the log is not_a_file, before a byte is read, for every command that reads one", async () => {
     const folder = join(dir, "a-folder");
     mkdirSync(folder, { recursive: true });
-    for (const argv of [["trace", "check", folder], ["trace", "show", folder], ["trace", "upload", folder, "--run", "run_abc123", "--dry-run"], ["trace", "import", folder, "--out", join(dir, "f.json")]]) {
+    for (const argv of [["trace", "check", folder], ["trace", "show", folder], ["trace", "import", folder, "--out", join(dir, "f.json")]]) {
       const e = await refusal(...argv);
       expect([e.code, e.exit, retrySafe(e.code)], argv.join(" ")).toEqual(["not_a_file", "usage", false]);
       expect(e.message).not.toContain(folder);
@@ -147,8 +147,8 @@ describe("only a regular file is read", () => {
 
   test("a file of 0 bytes is empty, said so without opening it: the trace commands say the trace is empty, import says the log is", async () => {
     writeFileSync(join(dir, "empty.json"), "");
-    for (const argv of [["trace", "check"], ["trace", "show"], ["trace", "upload", "--run", "run_abc123", "--dry-run"]]) {
-      const e = await refusal(argv[0]!, argv[1]!, join(dir, "empty.json"), ...argv.slice(2));
+    for (const argv of [["trace", "check"], ["trace", "show"]]) {
+      const e = await refusal(argv[0]!, argv[1]!, join(dir, "empty.json"));
       expect([e.code, e.exit, e.message], argv.join(" ")).toEqual(["trace_invalid", "refused", "The trace file is empty."]);
     }
     writeFileSync(join(dir, "empty.jsonl"), "");

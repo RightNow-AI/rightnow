@@ -13,10 +13,11 @@ import type { Report } from "../machine/doctor.ts";
 import { ownVerify, unverifiedSwitch, updateWarmRef } from "./run.ts";
 import { orderEnd } from "../run-live.ts";
 import { readVerifySnapshot } from "../verify/report.ts";
+import { reachedWords, type GainReached } from "../verify/verdict.ts";
 import { installSteps } from "./engine.ts";
 import { HOME_FILE, homeKit, locate, readHome, writeHome, type ModelRef } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
-import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openKit, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
+import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openKit, openStep, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
 import { separateKitSale } from "./delivery.ts";
 import { downloadEvents, pullKit, shareLines, SHARED_PARAM } from "./pull.ts";
@@ -37,7 +38,7 @@ const KIT_STATES = ["locked", "payment_pending", "ready"] as const;
 const REASONS = ["first", "model_revision", "engine_version", "gpu", "kernels"] as const;
 type Reason = (typeof REASONS)[number] | "unknown";
 
-const REASON_WORDS: Record<Reason, string> = {
+export const REASON_WORDS: Record<Reason, string> = {
   first: "the run's first kit",
   model_revision: "made for a new revision of the model",
   engine_version: "made for a new engine version",
@@ -90,7 +91,7 @@ export interface Updated extends Partial<ModelNotice> {
    * A background upload can fail (post_failed) or lose its reply (post_unconfirmed).
    * In the latter case posted is false until confirmed. Only offer a read of the run.
    */
-  verify: { verdict: Verified["program"]["verdict"]; posted: boolean; server: Verified["verdict"]; post_failed?: true; post_unconfirmed?: true; retry_after_s?: number; sha256?: string; receipt_saved?: false } | null;
+  verify: { verdict: Verified["program"]["verdict"]; posted: boolean; server: Verified["verdict"]; post_failed?: true; post_unconfirmed?: true; retry_after_s?: number; sha256?: string; receipt_saved?: false; gain_reached?: GainReached } | null;
   /**
    * verifying only: the new kit being checked in the background. Poll that exact
    * folder locally. Another update asks for the newest kit at the time of the call.
@@ -173,8 +174,9 @@ export interface UpdateOptions {
   /** Complete only the original background attempt, without launching another. */
   finishUpdate?: string;
   verify: boolean;
+  /** Send the verification's numbers and a refused kit's error code. Without it nothing is sent. */
   post: boolean;
-  /** Keep refusal reports and verification numbers local for this call and its retries. */
+  /** The default said aloud (runUpdate): older lines carry it, and it changes nothing. */
   noSend?: boolean;
   /** Warm and verify start even when the GPUs' use could not be read (--allow-unread-gpus). */
   allowUnread?: boolean;
@@ -197,7 +199,7 @@ const serveModel = (u: Updated) => u.serve[4] === "--model" ? u.serve[5] : undef
  * pull does with no --dir) is refused before RightNow is asked or a file is written: switching that file would make the
  * first run's process manager serve this run's kit at its next restart. The way on is this run's kit in its own folder.
  */
-function homeFor(loc: { home: string; homeRun: string | null }, run: string): void {
+export function homeFor(loc: { home: string; homeRun: string | null }, run: string): void {
   if (loc.homeRun === null || loc.homeRun === run) return;
   const mine = resolve(pathArg(`~/rightnow/${run}`));
   const pull = nextStep(["kit", "pull"], { name: "id", value: run }, {
@@ -211,7 +213,7 @@ const sameUpdate = (now: Detached | null, r: Detached) => now?.by === "update" &
   now.start === r.start && now.started_ms === r.started_ms && now.kit_dir === r.kit_dir &&
   now.post === r.post && now.post_unrecorded === r.post_unrecorded && now.warm_ref === r.warm_ref;
 
-function offerChanged(check: Next): CliError {
+export function offerChanged(check: Next): CliError {
   return new CliError("kit_not_newest", "This update no longer matches the reviewed kits or settings.", "network",
     "Nothing was switched. Check the original selection again before approving an update.\n" + nextLine(check, true),
     { data: { reason: "offer_changed" }, next: [check], retry: false });
@@ -310,7 +312,7 @@ function finishTarget(dir: string, o: UpdateOptions): string | undefined {
       !isAbsolute(dir) || resolve(dir) !== dir || !o.model || !isAbsolute(o.model) || resolve(o.model) !== o.model ||
       o.back || o.check || o.post || !o.verify || o.shared || o.allowUnread || o.expectPrevious !== undefined) {
     throw usage("Use the exact --finish-update command from the original update.",
-      "Keep the original folders, --detach and --no-send choices. A finish cannot start another verification or send a report.");
+      "Keep the original folders and --detach choice. A finish cannot start another verification or send a report.");
   }
   return id;
 }
@@ -336,7 +338,7 @@ function finishReference(dir: string, loc: ReturnType<typeof locate>, cur: Local
   const digest = createHash("sha256").update(JSON.stringify([
     "update.v1", session.base, workspace, cur.manifest.run_id, dir, cur.dir, cur.manifest_sha256,
     loc.home, loc.file ?? loc.otherHome ?? null, candidate.manifest.kit_id, candidate.dir, candidate.manifest_sha256,
-    model, print, o.noSend === true, o.detach === true, verifyWork(candidate),
+    model, print, !worker.post, o.detach === true, verifyWork(candidate),
     worker.pid, worker.start, worker.started_ms, worker.post, worker.by, ...(worker.warm_ref ? [worker.warm_ref] : []),
   ])).digest("hex");
   return candidate.manifest.kit_id + "." + digest;
@@ -498,10 +500,12 @@ export async function updateKit(dir: string, o: UpdateOptions, io: Io, d: KitDep
 }
 
 // Keep the selection from the same read, including when a check cannot offer Serve.
-function runUpdate(dir: string, o: UpdateOptions, io: Io, d: KitDeps) {
+function runUpdate(dir: string, given: UpdateOptions, io: Io, d: KitDeps) {
   const selection: SelectionCheck = {};
+  // Nothing is sent without --post, a refused download's error code included.
+  const o = { ...given, noSend: !given.post };
   return kitOpensOnce(async () => {
-    if (o.noSend && o.post) throw usage("--no-send and --post do not go together.");
+    if (given.noSend && given.post) throw usage("--no-send and --post do not go together.");
     if (o.backgroundWarm && (o.back || !o.verify || o.finishUpdate || (!o.check && (!o.fromSelection || !o.detach)))) {
       throw usage("Use --background-warm with update --check, then review the proposed local update before starting it.");
     }
@@ -518,7 +522,7 @@ function runUpdate(dir: string, o: UpdateOptions, io: Io, d: KitDeps) {
     if ((o.fromSelection !== undefined || o.fromOffer !== undefined) &&
         (typeof o.fromSelection !== "string" || !/^[a-f0-9]{64}$/.test(o.fromSelection) ||
         typeof o.fromOffer !== "string" || !/^[a-f0-9]{64}$/.test(o.fromOffer) ||
-        !o.expectKit || !o.model || !isAbsolute(o.model) || !isAbsolute(dir) || !o.verify || !o.noSend || o.post || o.shared || o.allowUnread)) {
+        !o.expectKit || !o.model || !isAbsolute(o.model) || !isAbsolute(dir) || !o.verify || o.post || o.shared || o.allowUnread)) {
       throw usage("Use the exact update command from --check.", "Check the original kit and model folders again before approving a different update.");
     }
     const target = finishTarget(dir, o);
@@ -582,10 +586,12 @@ function runUpdate(dir: string, o: UpdateOptions, io: Io, d: KitDeps) {
           "no_gpu", "gpu_unread", "kit_step_stopped", "kit_manifest_invalid"].includes(e.code)))) {
       hint = "Nothing was switched. Check the original kit and model folders. A new update requires approval.";
     }
-    const homeRepair = e.code === "kit_home_invalid" && next?.some(n => n.tool === "rightnow_kit_pull" && n.arguments["no-send"] === true);
+    // homeFor's own line already keeps the report here, also where this call may not offer it as a next step.
+    const homeRepair = e.code === "kit_home_invalid" && e.next?.some(n => n.tool === "rightnow_kit_pull");
     if (o.noSend && hint === e.hint && !homeRepair) {
-      // A generic repair can lack a trusted run ID. Never invent one or copy a run from a path.
-      if (hint?.includes("rightnow kit pull ")) {
+      // A generic repair can lack a trusted run ID. Never invent one or copy a run from a path. A pull line that already
+      // keeps the report here stays as it is.
+      if (hint && /rightnow kit pull (?![^`\n]*--no-send)/.test(hint)) {
         hint = "Confirm the run ID and folder before downloading again. Use --refresh to get the current kit. Keep --no-send on the kit pull and on every update.";
       } else if (hint && e.data?.kit_lock !== "sale_not_open" && ["kit_home_invalid", "kit_not_ready", "kit_not_bought"].includes(e.code)) {
         hint += " Keep --no-send on every retry.";
@@ -784,7 +790,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     "no-verify": o.verify ? undefined : true, post: post && !o.noSend ? true : undefined,
     detach: o.detach || undefined, shared: o.shared || undefined, "no-send": o.noSend || undefined,
   });
-  const retry = o.noSend || o.expectKit ? nextLine(again(false)) : "rightnow update";
+  const retry = nextLine(again(o.post));
   const run = cur.manifest.run_id;
   homeFor(loc, run);
   // Off Linux only --check runs. A kit is switched, warmed, verified and served on the Linux machine with the GPUs, so a
@@ -810,7 +816,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     const guidance = o.expectPrevious
       ? `Nothing was changed. On Linux, confirm kit ${cur.manifest.kit_id} is still current and kit ${o.expectPrevious} is still previous. Use the exact current folder and the previous kit's verified model folder with rightnow update CURRENT_KIT_DIR --back --expect-previous ${o.expectPrevious} --model MODEL_DIR${local} --json.`
       : o.back ? "Nothing was changed. Return to the Linux machine that serves the kit. " + rollbackHint(o.noSend === true)
-      : `Nothing was changed. On the Linux machine that serves the kit, run rightnow update KIT_DIR${local} --json. From this machine, --check only says whether a newer kit exists: ${nextLine(check, true)}`;
+      : `Nothing was changed. On the Linux machine that serves the kit, run rightnow update KIT_DIR${o.post ? " --post" : local} --json. From this machine, --check only says whether a newer kit exists: ${nextLine(check, true)}`;
     requireLinux(run, entry.os, "A kit is updated only on the Linux machine that serves it.", guidance);
   }
 
@@ -1207,7 +1213,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   checkUpdateActive(io);
   confirmOffer();
   if (finishing && !finishing.active()) throw changedUpdate(finishing.status);
-  const pulled = await pullKit({ session, id: run, dir: root, keys, checkUpdate, noSend: o.noSend, existingOnly: !!finishing || !!installed, signal: io.signal, progress: downloadEvents(io), ...(o.shared ? { shared: true } : {}) }).catch((e: unknown) => {
+  const pulled = await pullKit({ session, id: run, dir: root, keys, checkUpdate, post: o.post, existingOnly: !!finishing || !!installed, signal: io.signal, progress: downloadEvents(io), ...(o.shared ? { shared: true } : {}) }).catch((e: unknown) => {
     if (!(e instanceof CliError) || (e.code !== "kit_not_bought" && e.code !== "payment_not_cleared") || e.data?.owner_only) return failedRead(e);
     if (e.code === "payment_not_cleared" && !e.data?.opens_utc && (e.data?.kit_lock || e.next?.length)) {
       // Preserve the single status read after an elapsed opening, never a watch.
@@ -1448,7 +1454,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     state: refreshing ? "up_to_date" : "switched",
     current: ref(next),
     previous: prior,
-    verify: v ? { verdict: v.program.verdict, posted: v.posted, server: v.verdict, ...(v.receipt_saved === false ? { receipt_saved: false as const } : {}), ...uncertain, ...(postFailed ? { post_failed: true as const, sha256: v.sha256 } : {}) } : null,
+    verify: v ? { verdict: v.program.verdict, posted: v.posted, server: v.verdict, ...(v.gain_reached ? { gain_reached: v.gain_reached } : {}), ...(v.receipt_saved === false ? { receipt_saved: false as const } : {}), ...uncertain, ...(postFailed ? { post_failed: true as const, sha256: v.sha256 } : {}) } : null,
     warm,
   };
 }
@@ -1561,6 +1567,7 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
   const serve = u.serve.map(q).join(" ") + (u.serve_env ? `\n  Add --model MODEL_DIR or set ${SERVE_MODEL_ENV} in the process manager. MODEL is used only when both are omitted.` : "");
   const resultLines = () => [
     verified ? `  It passed its verify on this machine${u.verify?.posted ? " and the numbers were sent" : ""}. Its numbers: ${nextLine(lastVerifyNext(u.current.dir, serveModel(u)))}` : "  No new verification ran (--no-verify).",
+    ...(verified && u.verify?.gain_reached ? ["  " + reachedWords(u.verify.gain_reached)] : []),
     ...(u.verify?.receipt_saved === false ? ["  " + RECEIPT_LOST] : []),
     ...(u.verify?.post_unconfirmed ? ["  " + unconfirmedReport(readRun(u.run_id), u.verify.retry_after_s)] : []),
     ...(u.verify?.post_failed ? [noSend ? "  An earlier attempt to send the numbers failed. This update did not retry it." : "  " + failedSend(lastVerifyNext(u.current.dir, serveModel(u), u.verify.sha256))] : []),
@@ -1680,7 +1687,7 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
 export function updateCommand(d: KitDeps = {}): Command {
   return {
     words: ["update"],
-    summary: "Take the newest kit of the run you serve: download it beside the kit in use, check it, warm it, verify it on this machine, then switch (the kit before stays for --back). A private kit is verified first, then warmed, then switched to. Use --check first. It changes no kit and does not run a verification. Verify on idle GPUs. With --no-verify, switching still requires that kit's own prior pass on the same model folder. A refused download can send an error code. Use --no-send to keep it here. While data.state is verifying, read status with kit verify on data.new_kit.dir and the same model using --last --json. Continuing the update can switch kits. --detach runs the verify in the background in a shell too. If the kit is already selected, a completed check can return up_to_date with data.verify. The previous kit stays available for --back when one was recorded.",
+    summary: "Take the newest kit of the run you serve: download it beside the kit in use, check it, warm it, verify it on this machine, then switch (the kit before stays for --back). A private kit is verified first, then warmed, then switched to. Use --check first. It changes no kit and does not run a verification. Verify on idle GPUs. With --no-verify, switching still requires that kit's own prior pass on the same model folder. It sends no measurement and no error code unless you add --post. While data.state is verifying, read status with kit verify on data.new_kit.dir and the same model using --last --json. Continuing the update can switch kits. --detach runs the verify in the background in a shell too. If the kit is already selected, a completed check can return up_to_date with data.verify. The previous kit stays available for --back when one was recorded. A kit whose data.kit_kind is step has no warm step: in a terminal its own check runs before the switch. With --json, --detach or --no-verify, data.state needs_check names that check in next, and data.finish switches only once it said verified.",
     params: [
       { name: "dir", type: "string", positional: true, required: true, description: "The kit folder you serve (kit-<id>), or the folder that holds it (its kit home)." },
       { name: "model", type: "string", description: "The folder with the model's weights (else RIGHTNOW_MODEL_DIR, then MODEL), for the new kit's warm and verify. Read on this machine only, never sent." },
@@ -1693,8 +1700,8 @@ export function updateCommand(d: KitDeps = {}): Command {
       { name: "retry-check", type: "boolean", description: "After a failed or interrupted update, review the original result. Only with fresh approval for GPU use, run data.retry_check unchanged. It starts a new local check of the same installed kit. It never sends a report or switches kits." },
       { name: "finish-update", type: "string", description: "After verification passes and you approve the switch, use data.finish unchanged. It checks access and selects only the original kit and model. It cannot start another check or send a report. For progress use kit verify --last." },
       { name: "no-verify", type: "boolean", description: SKIP_VERIFY_HELP + " The warm step can still run. Busy GPUs skip it. If GPU use cannot be read, nothing starts and the command returns gpu_unread unless you use --allow-unread-gpus. A private kit must pass before warming." },
-      { name: "no-send", type: "boolean", description: "Keep error reports and verification numbers here. The requested check or download still runs. Use it without --post. An earlier verification can still finish sending." },
-      { name: "post", type: "boolean", description: "Send the new kit's verify numbers (rightnow-verify.v1) to the run." },
+      { name: "no-send", type: "boolean", description: "The default: error reports and verification numbers stay here. The requested check or download still runs. Not with --post. An earlier verification can still finish sending." },
+      { name: "post", type: "boolean", description: "Send the new kit's verify numbers (rightnow-verify.v1), or an error code when the kit is refused or its check crashes, to the run. Without it nothing is sent." },
       { name: "detach", type: "boolean", description: "Linux only. Warm the new kit if it has a warm step, then start its verify in the background and answer data.state verifying. A private kit warms only after that verify passed, before the switch. To read progress and the reporting choice, use kit verify --last on the new folder. Continuing the update can switch kits. Over MCP the verify always starts this way." },
       { name: "background-warm", type: "boolean", description: "With --check, prepare a local update that can warm a public kit and verify it in the background after disconnect. Review the returned command before using it. A private kit still warms only after verification, before switching." },
       ALLOW_UNREAD_PARAM,
@@ -1711,7 +1718,7 @@ export function updateCommand(d: KitDeps = {}): Command {
           throw usage(p.flags.has("expect-previous") ? "With --expect-previous, name the exact current kit folder." : "Name the current kit folder to restore the previous kit.",
             rollbackHint(bool(p, "no-send")));
         }
-        throw usage("Name the kit folder you serve.", `Like this: rightnow update --check${bool(p, "no-send") ? " --no-send" : ""} --model MODEL_DIR KIT_DIR. ${upgradeAdvice()}`);
+        throw usage("Name the kit folder you serve.", `Like this: rightnow update --check${bool(p, "no-send") ? " --no-send" : ""} --model MODEL_DIR KIT_DIR\n${upgradeAdvice()}`);
       }
       const o: UpdateOptions = { model: str(p, "model"), check: bool(p, "check"), back: bool(p, "back"),
         expectPrevious: str(p, "expect-previous"), expectKit: str(p, "expect-kit"), fromSelection: str(p, "from-selection"), fromOffer: str(p, "from-offer"),
@@ -1721,12 +1728,14 @@ export function updateCommand(d: KitDeps = {}): Command {
       if (o.post && !o.verify) throw usage("--post sends the verify's numbers, so it needs the verify (drop --no-verify).");
       if (o.detach && !o.verify) throw usage("--detach runs the new kit's verify in the background, so it needs the verify (drop --no-verify).");
       const dir = positional(p, 1, "kit folder");
+      // A step kit has a short road of its own. Loaded here: it reads this file's names, so a static import would be a cycle.
+      if (await openStep(dir, d.keys ?? KIT_KEYS)) return (await import("./step-update.ts")).updateStep(dir, { ...o, noSend: !o.post }, io, d);
       const { data: u, selected, prior, reportChoice, environmentNotice } = await runUpdate(dir, o, io, d);
       // The local kit can lack a serve line. Keep the person's target for a newer kit.
       const model = modelInput(o.model, d.env ?? process.env)?.value;
       const target = o.check && u.fits ? { dir: resolve(pathArg(dir)), model: model ? resolve(pathArg(model)) : undefined } : undefined;
-      const next = updateNext(u, { detach: o.detach === true, json: io.json, noSend: o.noSend }).filter(n => allowedNext(o, n));
-      const description = updateText({ ...u, reportChoice, environmentNotice }, o.verify, o.detach === true, o.noSend, target);
+      const next = updateNext(u, { detach: o.detach === true, json: io.json, noSend: !o.post }).filter(n => allowedNext(o, n));
+      const description = updateText({ ...u, reportChoice, environmentNotice }, o.verify, o.detach === true, !o.post, target);
       const previous = prior ? ` It records kit ${prior} as the previous selection.` : "";
       const text = selected ? `The home still names kit ${selected}.${previous}\n${description}` : description;
       // The pending model belongs to the new kit. The home still selects the old one.

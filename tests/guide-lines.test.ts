@@ -169,8 +169,8 @@ describe("what the guide says of a result matches what the command answers (G40)
     }
   });
 
-  test("the guide and the instructions say when a trace helps, in the same words", () => {
-    const line = "A trace is optional: it sets the prompt and answer lengths the run measures (its medians), and its arrival times are not used.";
+  test("the guide and the instructions say what a trace is and that it stays here, in the same words", () => {
+    const line = "A trace is optional. It is a local summary of the traffic. It stays on this machine, and no run reads it.";
     expect(GUIDE).toContain(line);
     expect(INSTRUCTIONS).toContain(line);
     expect(INSTRUCTIONS).not.toContain("a pass-through recorder the client is pointed at for a while");
@@ -467,11 +467,16 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
   test("a manual browser link is usable and the device code stays separate on every surface", () => {
     const tools = toolList() as { name: string; inputSchema: { properties: { wait: { description: string } } } }[];
     const login = tools.find(t => t.name === "rightnow_login")!;
-    for (const [name, text] of Object.entries({ ...TEXTS, login: login.inputSchema.properties.wait.description })) {
+    const wait = login.inputSchema.properties.wait.description;
+    expect(wait).toContain("Show human.say word for word, with human.link even if no page opened.");
+    expect(wait).toContain("Use only the page and code this reply returned together.");
+    for (const [name, text] of Object.entries(TEXTS)) {
       expect(text, name).toContain("Prefer browser sign-in when available.");
       expect(text, name).toContain("show human.say and human.link");
-      expect(text, name).toContain("even if no page opened");
       expect(text, name).toContain("Use only the page and code this CLI returned together for this pending sign-in.");
+    }
+    for (const [name, text] of Object.entries({ ...TEXTS, login: wait })) {
+      expect(text, name).toContain("even if no page opened");
       expect(text, name).toContain("Ignore codes from any other source.");
       expect(text, name).toContain("Never put the code in a link.");
       expect(text, name).toContain("Never enter a code or approve sign-in for the person.");

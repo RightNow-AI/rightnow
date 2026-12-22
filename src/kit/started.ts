@@ -28,8 +28,13 @@ function rows(): Map<number, Row> {
   return all;
 }
 
-const marked = (pid: number, mark: string): boolean => {
+/**
+ * Where the step runs as a user of its own (kit/plain.ts), every program of that user is ours, and the system says whose a
+ * program is to everybody. Its environment it would not show, in a container not even to root.
+ */
+const marked = (pid: number, mark: string, user: number | null): boolean => {
   try {
+    if (user !== null) return Number(/^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "latin1"))?.[1] ?? NaN) === user;
     return readFileSync(`/proc/${pid}/environ`, "latin1").split("\0").includes(`${STEP_MARK}=${mark}`);
   } catch {
     return false; // another user's process, or gone
@@ -39,15 +44,15 @@ const marked = (pid: number, mark: string): boolean => {
 export class StepProcesses {
   private readonly ours = new Map<number, string>();
 
-  private constructor(root: number, private readonly mark: string, all: ReadonlyMap<number, Row>) {
+  private constructor(root: number, private readonly mark: string, all: ReadonlyMap<number, Row>, private readonly user: number | null) {
     const row = all.get(root);
     if (row) this.ours.set(root, row.start);
   }
 
   /** Null where the system does not list its processes: the step's group is then all that a stop can reach. */
-  static of(root: number, mark: string): StepProcesses | null {
+  static of(root: number, mark: string, user: number | null = null): StepProcesses | null {
     try {
-      return new StepProcesses(root, mark, rows());
+      return new StepProcesses(root, mark, rows(), user);
     } catch {
       return null;
     }
@@ -61,7 +66,7 @@ export class StepProcesses {
     } catch {
       return [];
     }
-    if (marks) for (const [pid, r] of all) if (pid !== process.pid && !this.ours.has(pid) && marked(pid, this.mark)) this.ours.set(pid, r.start);
+    if (marks) for (const [pid, r] of all) if (pid !== process.pid && !this.ours.has(pid) && marked(pid, this.mark, this.user)) this.ours.set(pid, r.start);
     const alive = (pid: number): boolean => this.ours.has(pid) && all.get(pid)?.start === this.ours.get(pid);
     for (let more = true; more;) {
       more = false;

@@ -127,14 +127,14 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
 /**
  * A pull refusal reported, then thrown as it was, with `reported` added to its data. Any other error is returned as it
  * is and nothing is sent, and so is an archive this machine could not write (`local_write`: a full disk, a folder that
- * refuses a file), since the kit RightNow delivered was not at fault.
+ * refuses a file), since the kit RightNow delivered was not at fault. Only `post` (--post) sends.
  */
-export async function reportPullRefusal(e: unknown, session: Session, runId: string, noSend = false, signal?: AbortSignal): Promise<unknown> {
+export async function reportPullRefusal(e: unknown, session: Session, runId: string, post = false, signal?: AbortSignal): Promise<unknown> {
   if (!(e instanceof CliError) || !Object.hasOwn(REPORTED_AS, e.code) || e.data?.local_write === true) return e;
   const code = REPORTED_AS[e.code]!;
-  // --no-send skips the whole report, including its refresh and retry. Keep the original refusal and exit.
-  const reported = !noSend && await sendReport(session, runId, code, { signal });
-  const message = noSend ? `${e.message} Report code ${code} stayed on this machine.` : e.message;
+  // Without --post the whole report is skipped, including its refresh and retry. Keep the original refusal and exit.
+  const reported = post && await sendReport(session, runId, code, { signal });
+  const message = post ? e.message : `${e.message} Report code ${code} stayed on this machine.`;
   // An unknown signing key calls for a version check on this copy. Keep help separate from the action.
   const update = code === "kit_key_unknown";
   const step = update ? ERRORS.kit_key_unknown.say : e.hint;

@@ -715,8 +715,8 @@ describe("waiting until a run is done (--until done)", () => {
     expect(outcomeOf(w({ state: "confirmed", kit_state: "payment_pending" }, false))).toBe("payment");
     expect(outcomeOf(w({ state: "measuring" }, false))).toBe("timeout");
     // still: RightNow says nothing moves on the run any more, in a state this CLI cannot read (wait-loop.test.ts).
-    expect([...OUTCOMES]).toEqual(["kit_ready", "verified", "no_gain", "failed", "ended", "payment", "timeout", "still", "stopped", "review"]);
-    expect(Object.fromEntries(OUTCOMES.map((o) => [o, EXIT[OUTCOME_EXIT[o]]]))).toEqual({ kit_ready: 0, verified: 0, no_gain: 3, failed: 1, ended: 9, payment: 6, timeout: 7, still: 9, stopped: 130, review: 6 });
+    expect([...OUTCOMES]).toEqual(["kit_ready", "verified", "no_gain", "failed", "ended", "payment", "timeout", "still", "stopped", "review", "question"]);
+    expect(Object.fromEntries(OUTCOMES.map((o) => [o, EXIT[OUTCOME_EXIT[o]]]))).toEqual({ kit_ready: 0, verified: 0, no_gain: 3, failed: 1, ended: 9, payment: 6, timeout: 7, still: 9, stopped: 130, review: 6, question: 7 });
   });
 
   test("through the binary the exit code follows the outcome, ok stays true, and the text says the outcome", async () => {
@@ -738,12 +738,12 @@ describe("waiting until a run is done (--until done)", () => {
     const t = await cli(["run", "run_until011", "--wait", "--until", "done", "--timeout", "1"]);
     expect(t.code).toBe(3);
     // No gain is an end with an outcome, not a failure: neutral, while a failed run keeps the failed mark.
-    expect(t.out).toContain(`${marks().going} Ended after 0 s: no gain confirmed.\n`);
+    expect(t.out).toContain(`${marks().going} This run is over: no gain confirmed.\n`);
     expect(t.out.split("\n").some((l) => l.startsWith(`${marks().failed} `))).toBe(false);
     expect(t.out).toContain(NO_GAIN_TEXT);
     const f = await cli(["run", "run_until012", "--wait", "--until", "done", "--timeout", "1"]);
     expect(f.code).toBe(1);
-    expect(f.out).toContain(`${marks().failed} Ended after 0 s: failed.\n`);
+    expect(f.out).toContain(`${marks().failed} This run is over: failed.\n`);
     expect(f.out).toContain(FAILED_TEXT);
     // Not done yet: the same wait is named again, with the --timeout it was given.
     const later = await cli(["run", "run_until014", "--wait", "--until", "done", "--timeout", "1", "--json"]);
@@ -758,7 +758,7 @@ describe("waiting until a run is done (--until done)", () => {
     // An end before a result has its own exit code (9, ended), never failed's 1, and its words are neutral.
     expect(w.code).toBe(9);
     expect(w.out).toContain(`${marks().going} withdrawn (by your workspace)`);
-    expect(w.out).toContain(`${marks().going} Ended after 0 s: withdrawn.\n`);
+    expect(w.out).toContain(`${marks().going} This run is over: withdrawn.\n`);
     expect(w.out).toContain("Withdrawn before it started, so it never runs and nothing is charged for it.");
     expect(w.out).not.toMatch(/\bfailed\b/);
     expect(startsFailed(w.out)).toBe(false);
@@ -1301,7 +1301,7 @@ describe("rightnow_run over MCP", () => {
     }
     const tool = (toolList() as any[]).find((t) => t.name === "rightnow_run");
     expect(Object.keys(tool.inputSchema.properties)).toEqual(["id", "workspace", "workspace-id", "status-only",
-      "revision", "run-model-sha256", "run-page-sha256", "run-settings", "wait", "timeout", "until"]);
+      "revision", "run-model-sha256", "run-page-sha256", "run-settings", "wait", "timeout", "question-shown", "until"]);
     expect(tool.inputSchema.properties.revision.type).toBe("string");
     expect(tool.inputSchema.properties["run-model-sha256"].type).toBe("string");
     expect(tool.inputSchema.properties["run-settings"].type).toBe("string");
@@ -1501,7 +1501,7 @@ describe("the one job on the run detail and the kit per GPU type", () => {
     // Contradictory GPU sale rows cannot authorize a new payment.
     expect(r.doc.human).toBeUndefined();
     const t = await cli(["run", id]);
-    expect(t.out).toMatch(/^ {2}held +\$500\.00$/m);
+    expect(t.out).toMatch(/^ {2}was held +\$500\.00$/m);
     expect(t.out).toMatch(/^ {2}charged +\$465\.00$/m);
     expect(t.out).toMatch(/^ {2}returned +\$35\.00$/m);
     expect(t.out).not.toMatch(/work fee|GPU time|\$455|\$10\.00|used of/);
@@ -1657,6 +1657,26 @@ describe("the run as its page shows it (the detail's live view)", () => {
     }
   });
 
+  test("a run that was over before anybody waited says its own time, never the wait's, and nothing of it is held any more", async () => {
+    const id = "run_live009";
+    api.runAnswers.set(id, { state: "no_gain", kit_state: "locked", step: { code: "no_kit", who: "nobody", until_utc: null } });
+    api.liveAnswers.set(id, liveOf({ phase: "ended", result: "no_gain", started_at: "2026-12-22T14:47:00.000Z", ended_at: "2026-12-22T14:49:45.000Z",
+      money: { at_most_cents: 26700, held_cents: 26700, charged_cents: 16100, returned_cents: 10600, return_reason: "unused" } }));
+    try {
+      const t = await cli(["run", id, "--wait", "--until", "done"]);
+      expect(t.out).toContain("This run is over: no gain confirmed. It ran 2 min 45 s.");
+      expect(t.out).not.toMatch(/Ended after 0 s|^ {2}held /m);
+      expect(t.out).toMatch(/^ {2}was held +\$267\.00$/m);
+      expect(t.out).not.toMatch(/ends by|end the run/i);
+      // One word for the kit, in the run and in the list.
+      const r = await cli(["run", id, "--json"]);
+      expect(r.doc.data).toMatchObject({ state: "no_gain", kit_state: "none" });
+    } finally {
+      api.runAnswers.delete(id);
+      api.liveAnswers.delete(id);
+    }
+  });
+
   test("a run cancelled before it started ends the wait for the end as cancelled, exit 9, never as failed", async () => {
     const id = "run_live002";
     api.runAnswers.set(id, { state: "failed", kit_state: "locked", step: { code: "no_kit", who: "nobody", until_utc: null } });
@@ -1671,7 +1691,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect(r.doc.data).toMatchObject({ outcome: "ended", run_cancelled: true, state: "failed" });
       const t = await cli(["run", id, "--wait", "--until", "done"]);
       expect(t.code).toBe(9);
-      expect(t.out).toContain("Ended after 0 s: cancelled.");
+      expect(t.out).toContain("This run is over: cancelled.");
       expect(t.out).toMatch(/^ {2}result +Cancelled$/m);
       expect(t.out).toMatch(/^ {2}returned +\$175\.50 \(unused\)$/m);
       // Said once: the live view's sentence, never the end's own beside it.
@@ -1687,7 +1707,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
     const id = "run_live003";
     api.runAnswers.set(id, { state: "no_gain", kit_state: "none", terms_version: "2026-12-05.5" });
     try {
-      for (const [why, said] of [["nothing_judged", "Our engine could not test any change to your model in this run."], ["kernel_work_cut", "This run ended without a confirmed gain."], ["answers_changed", "The optimized version did not keep its outputs identical to stock."], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified."], [null, "The reason was not reported."]] as const) {
+      for (const [why, said] of [["nothing_judged", "Our engine could not test any change to your model in this run."], ["kernel_work_cut", "This run ended without a confirmed gain."], ["answers_changed", "The optimized version did not keep its outputs identical to stock."], ["identity_unprovable", "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified."], [null, "The reason could not be read here. The run page may say more."]] as const) {
         api.liveAnswers.set(id, liveOf({ phase: "ended", result: "no_gain", no_gain_why: why }));
         const t = await cli(["run", id]);
         expect(t.code, String(why)).toBe(0);
@@ -1853,7 +1873,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
         api.runAnswers.set(id, { ...sample, kit_state: "ready", kit: { kit_id: "kit_stale01", state: "ready" } });
         const r = await cli(["run", id, "--wait", "--until", "done", "--timeout", "1", "--json"]);
         expect(r.code, key).toBe(exit);
-        expect(r.doc.data, key).toMatchObject({ id, outcome, settled: true, kit_state: "unknown", step: null, kit: null });
+        expect(r.doc.data, key).toMatchObject({ id, outcome, settled: true, kit_state: "none", step: null, kit: null });
         expect(r.doc.next, key).toBeUndefined();
         expect(r.doc.human, key).toBeUndefined();
         const plain = await cli(["run", id]);
@@ -2003,7 +2023,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect(w.code).toBe(EXIT.ended);
       expect(w.doc.data.outcome).toBe("ended");
       expect(w.doc.human).toBeUndefined();
-      expect((await cli(["run", id, "--wait", "--until", "done", "--timeout", "30"])).out).toMatch(/Ended after [^:]+: no kit is sold for this result\./);
+      expect((await cli(["run", id, "--wait", "--until", "done", "--timeout", "30"])).out).toMatch(/This run is over: no kit is sold for this result\./);
       // A locked label alone cannot request a payment, even with a confirmed result.
       for (const more of [{}, { end: "something_new" }]) {
         api.runAnswers.set(id, { state: "confirmed", kit_state: "locked", result, ...more });

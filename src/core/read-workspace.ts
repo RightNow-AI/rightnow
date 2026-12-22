@@ -39,9 +39,10 @@ export const READ_WORKSPACE_PARAMS: Command["params"] = [
   { name: "workspace-id", type: "string", description: "Check the original API workspace ID before reading the run. Use data.workspace.id from rightnow whoami --json, never the ID in the browser link." },
 ];
 
+/** A download keeps its reports here unless --post, so its workspace checks need no other flag. */
 export const DOWNLOAD_WORKSPACE_PARAMS: Command["params"] = [
-  { name: "workspace", type: "string", description: "With --no-send, check this workspace slug before downloading. If you also give workspace-id, both must match." },
-  { name: "workspace-id", type: "string", description: "With --no-send, check the original API workspace ID before downloading. Use data.workspace.id from rightnow whoami --json." },
+  { name: "workspace", type: "string", description: "Check this workspace slug before downloading. If you also give workspace-id, both must match. Not with --post." },
+  { name: "workspace-id", type: "string", description: "Check the original API workspace ID before downloading. Use data.workspace.id from rightnow whoami --json. Not with --post." },
 ];
 
 const checkedDigest = (value: unknown): string | undefined =>
@@ -138,11 +139,11 @@ export function checkRunPage(run: string, actual?: string): void {
 /** This refusal precedes validation. Show only fixed placeholders, never supplied values. */
 function scopedPullHint(p: Parsed, tool: boolean): string {
   const keep = "Keep the original run ID, workspace checks and other options. Review any report separately before sharing it.";
-  if (tool) return 'Set "no-send": true in rightnow_kit_pull. ' + keep;
+  if (tool) return 'Leave "post" out of rightnow_kit_pull. ' + keep;
   // Don't reconstruct permission choices or mask this error with a second flag error.
   const refresh = p.flags.get("refresh");
   if (p.flags.has("shared") || (typeof refresh === "string" && !["true", "false", "1", "0"].includes(refresh))) {
-    return "Use --no-send once on the original kit pull. " + keep;
+    return "Leave --post out of the original kit pull. " + keep;
   }
   const line = ["rightnow kit pull --no-send"];
   if (p.flags.has("workspace")) line.push("--workspace SLUG");
@@ -166,10 +167,11 @@ export function downloadCommand(action: Command["run"], idAt: 1 | 2): Command["r
       throw usage("--resume-kit and --stop are local operations. Workspace checks apply only to downloads.",
         "Use the original local command with its exact run and folders. Do not repeat the download.");
     }
-    if (!bool(p, "no-send")) {
-      throw usage("Workspace checks for a download require --no-send.",
-        p.words[0] === "kit" && p.words[1] === "pull" ? scopedPullHint(p, io.entry === "mcp") :
-          "Keep the original workspace and add --no-send. Review any report separately before sharing it.");
+    // The check covers the download. A deploy's report leaves later, from a process with a sign-in of its own.
+    if (bool(p, "post")) {
+      throw usage("Workspace checks cover the download, not a report, so --post does not go with them.",
+        p.words[0] === "deploy" ? "Keep the original workspace and leave out --post. Review the report separately before sharing it."
+          : scopedPullHint(p, io.entry === "mcp"));
     }
     return scoped(p, io);
   };

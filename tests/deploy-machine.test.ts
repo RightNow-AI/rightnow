@@ -83,7 +83,7 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
       const e = await refusal(deploy({ id: "run_dmwin1", dir, io }, real(WIN, calls), WINDOWS));
       const doc = errorBody("deploy", e) as { ok: boolean; error: { code: string; exit: number; retry_safe: boolean; hint: string } };
       expect([doc.ok, doc.error.code, doc.error.exit, doc.error.retry_safe]).toEqual([false, "kit_os", 8, false]);
-      expect(doc.error.hint).toContain("then run rightnow deploy run_dmwin1 --json.");
+      expect(doc.error.hint).toContain("then run rightnow deploy run_dmwin1 --no-send --json.");
     }
     expect(calls).toEqual([]);
     expect(api.archiveHits).toBe(hits);
@@ -123,7 +123,7 @@ describe("rightnow deploy on a machine that cannot serve the kit", () => {
     const calls: string[] = [];
     const first = await refusal(deploy({ id: "run_dmgpu2", dir, io }, real(H100, calls), LINUX));
     expect(first.code).toBe("kit_does_not_fit");
-    expect(first.hint).toBe("Nothing was started. This machine's GPU is not the one the kit was made for, so running it again here changes nothing. Run rightnow deploy run_dmgpu2 --json on a Linux machine with 1x NVIDIA B200.");
+    expect(first.hint).toBe("Nothing was started. This machine's GPU is not the one the kit was made for, so running it again here changes nothing. Run rightnow deploy run_dmgpu2 --no-send --json on a Linux machine with 1x NVIDIA B200.");
     // This machine's own type given anyway: RightNow still sends the run's one kit, signed for a B200, so the pull refuses
     // it for h100 before anything is used, and names the machine the kit is for.
     const typed = await refusal(deploy({ id: "run_dmgpu2", dir, gpu: "h100", io }, real(H100, calls), LINUX));

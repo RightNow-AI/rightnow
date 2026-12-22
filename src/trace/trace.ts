@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { CliError } from "../core/errors.ts";
 
 /**
  * rightnow-trace.v1 (contracts/rightnow-trace.v1.schema.json): when each request arrived and how many tokens it
  * carried, as numbers only. This module is the CLI's own check of that contract, kept in step with the schema by
- * tests/trace.test.ts. A trace that fails it is never written and never sent.
+ * tests/trace.test.ts. A trace that fails it is never written.
  */
 
 export const COLUMNS = ["t_ms", "input_tokens", "cached_tokens", "output_tokens", "stream", "session", "prefix_group", "prefix_tokens"] as const;
@@ -33,6 +34,11 @@ export const MAX_ROWS = 1_000_000;
 export function traceFields(t: Trace) {
   return { schema: t.schema, source: t.source, arrivals: t.arrivals, counts: t.counts,
     engine: t.engine, created_utc: t.created_utc, cli_version: t.cli_version, duration_s: t.duration_s };
+}
+
+/** The digest that names one trace: over the whole trace as compact JSON, so how its file is laid out does not change it. */
+export function traceSha256(t: Trace): string {
+  return createHash("sha256").update(JSON.stringify(t), "utf8").digest("hex");
 }
 
 /** Import and metrics require a complete read. The recorder has its own rule for finishing pending replies. */

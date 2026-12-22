@@ -4,6 +4,7 @@ import { ERRORS } from "./core/codes.ts";
 import { CliError, usage } from "./core/errors.ts";
 import { pathArg } from "./core/files.ts";
 import { atLoad } from "./core/load.ts";
+import { clauseOf } from "./why-exact.ts";
 
 /**
  * The one job (RightNow's one-job order contract, v1): "reach this latency, on one of these GPUs, tell me the best fit".
@@ -64,13 +65,16 @@ export function candidatesOf(gpuArg: string, count: number | undefined): Candida
     const n = c === undefined ? count : COUNT_DIGITS.test(c) ? Number(c) : undefined;
     if (c === undefined && count === undefined) throw usage("Each GPU type needs a count: --count N, or kind:N in --gpu.", "Such as --gpu b200,h200 --count 1, or --gpu b200:1,h200:2.");
     if (n === undefined || !Number.isInteger(n) || n < 1 || n > MAX_GPUS) {
-      throw usage(`The GPU count in ${c === undefined ? "--count" : "kind:N"} must be a whole number from 1 to ${MAX_GPUS}.`);
+      throw usage(`The GPU count in ${c === undefined ? "--count" : "kind:N"} must be a whole number from 1 to ${MAX_GPUS}.`, RANGE_ONLY);
     }
     if (out.some((x) => x.gpu_kind === kind)) throw usage(`--gpu names ${kind} twice.`);
     out.push({ gpu_kind: kind, gpu_count: n });
   }
   return out;
 }
+
+/** Beside a refused count or load: what this command can write is no word about what RightNow takes. */
+export const RANGE_ONLY = "That is only the range this command can write, never what a run takes today.";
 
 /**
  * The most ms a token a target names: the bound Start and the run's lease hold too, so an ask never names a target the
@@ -86,9 +90,9 @@ export const TARGET_MS_MAX = 1_000;
  */
 export function targetOf(p: Parsed): Target | null {
   const value = num(p, "target-ms", 0.1, TARGET_MS_MAX);
-  const load = num(p, "at-load", 1, 256);
+  const load = num(p, "at-load", 1, 256, RANGE_ONLY);
   if (value === undefined && load === undefined) return null;
-  if (load !== undefined && !Number.isInteger(load)) throw usage("--at-load needs a whole number of requests in flight from 1 to 256.");
+  if (load !== undefined && !Number.isInteger(load)) throw usage("--at-load takes a whole number of requests in flight.", RANGE_ONLY);
   if (value !== undefined && Math.round(value * 10) / 10 !== value) throw usage("--target-ms takes one decimal at most.");
   if (value === undefined || load === undefined) {
     throw usage("--target-ms and --at-load go together.", load === undefined
@@ -279,8 +283,42 @@ export interface CandidateAnswer {
   gpu_count: number | null;
   level: (typeof LEVELS)[number] | "unknown";
   fit: { verdict: (typeof FIT_VERDICTS)[number] | "unknown"; why: (typeof FIT_WHY)[number] | "unknown" | null };
+  /** How much of what was asked has room, once RightNow says it: beside the verdict, never in its place. */
+  room?: Room;
+  /** The total for each place, once RightNow says it for more than one GPU type. */
+  places?: Place[];
   /** For a not_yet candidate: RightNow's closed reason, as a word. */
   not_yet: string | null;
+}
+
+/**
+ * The room for the requests asked. fits_smaller: the model fits, and not every request at once does. may_fit: not as it
+ * is, and our engine tries after Start. cannot: too large. at_once: the most requests at once that fit, absent where not
+ * even one of this length does. tokens: the length each was reckoned with, prompt and answer together.
+ */
+export const ROOM_WORDS = ["fits", "fits_smaller", "may_fit", "cannot", "not_known"] as const;
+export interface Room { word: (typeof ROOM_WORDS)[number]; at_once?: number; tokens?: number }
+/** The verdicts beside which each word can stand. A pair that says two things is not handed on. */
+const ROOM_BESIDE: Readonly<Record<Room["word"], readonly string[]>> = {
+  fits: ["fits", "tight"], fits_smaller: ["tight"], may_fit: ["does_not_fit"], cannot: ["does_not_fit"], not_known: FIT_VERDICTS,
+};
+function readRoom(v: unknown, verdict: string): Room | null {
+  const o = typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  const known = ROOM_WORDS.find(w => w === o?.word);
+  if (!o || !known || !ROOM_BESIDE[known].includes(verdict)) return null;
+  const whole = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= 1e9;
+  if (known !== "fits" && known !== "fits_smaller") return { word: known };
+  return { word: known, ...(whole(o.at_once) ? { at_once: o.at_once } : {}), ...(whole(o.tokens) ? { tokens: o.tokens } : {}) };
+}
+
+/** A candidate's fit in a person's words: the verdict alone, or how much of what was asked fits. */
+export function fitWords(c: Pick<CandidateAnswer, "fit" | "room">): string {
+  const r = c.room, n = (x: number) => x.toLocaleString("en-US");
+  if (r?.word === "may_fit") return "does not fit as it is. After Start, our engine first tries to make it fit";
+  if (r?.word !== "fits_smaller") return FIT_WORDS[c.fit.verdict];
+  const size = r.at_once !== undefined ? `fits with up to ${n(r.at_once)} request${r.at_once === 1 ? "" : "s"} at once${r.tokens !== undefined ? `, ${n(r.tokens)} tokens each` : ""}`
+    : r.tokens !== undefined ? `fits only with texts under ${n(r.tokens)} tokens` : null;
+  return size === null ? FIT_WORDS[c.fit.verdict] : `${size}. Use that size, or choose more GPUs`;
 }
 
 export function readCandidates(v: unknown): CandidateAnswer[] | null {
@@ -291,7 +329,8 @@ export function readCandidates(v: unknown): CandidateAnswer[] | null {
     const kind = typeof o.gpu_kind === "string" && GPU_KIND.test(o.gpu_kind) ? o.gpu_kind : null;
     const count = typeof o.gpu_count === "number" && Number.isInteger(o.gpu_count) && o.gpu_count > 0 && o.gpu_count <= MAX_GPUS ? o.gpu_count : null;
     const notYet = typeof o.not_yet === "string" && WORD.test(o.not_yet) ? o.not_yet : null;
-    return { gpu_kind: kind, gpu_count: count, level: pick(o.level, LEVELS), fit: { verdict: pick(f.verdict, FIT_VERDICTS), why: f.why === undefined || f.why === null ? null : pick(f.why, FIT_WHY) }, not_yet: notYet };
+    const verdict = pick(f.verdict, FIT_VERDICTS), room = readRoom(o.room, verdict), places = readPlaces(o.places);
+    return { gpu_kind: kind, gpu_count: count, level: pick(o.level, LEVELS), fit: { verdict, why: f.why === undefined || f.why === null ? null : pick(f.why, FIT_WHY) }, ...(room ? { room } : {}), ...(places ? { places } : {}), not_yet: notYet };
   });
 }
 
@@ -390,6 +429,69 @@ const gpuName = (kind: string | null): string => (kind === null ? "?" : kind.toU
 
 export const usd = (cents: number): string => `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+// ---- the total for each place a run can happen: GPUs that RightNow rents, or the buyer's own. Every GPU and every size
+// gets a total, or the one physical fact that stops it with the setups that would start.
+
+export const PLACES = ["ours", "theirs"] as const;
+/** Why no run starts in a place today. Its total still stands. */
+export const PLACE_CLOSED = ["not_rented", "in_development", "paused"] as const;
+/** A setup that would start, with its own total. */
+/** may_fit: so many GPUs may hold the model, and do not surely. Our engine tries, and its total stands. */
+/** A total of null is one that this reader is not shown: only somebody who may pay in the workspace is. */
+export interface Way { gpu: string; count: number; at_most_cents: number | null; runs_on: (typeof PLACES)[number]; may_fit?: true }
+/** too_large: no count of these GPUs holds the model. Its ways are other GPUs, where RightNow names some. */
+export type PlaceFact = { word: "needs_gpus"; ways: Way[] } | { word: "too_large"; ways?: Way[] };
+export interface Place { where: (typeof PLACES)[number]; open: boolean; at_most_cents?: number | null; may_fit?: true; why?: (typeof PLACE_CLOSED)[number] | "unknown"; fact?: PlaceFact }
+
+const isTotal = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 1e10;
+const isShown = (v: unknown): v is number | null => v === null || isTotal(v);
+const members = (v: unknown): Record<string, unknown> => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+function readFact(v: unknown): PlaceFact | null {
+  const f = members(v);
+  if (f.word === "too_large" && f.ways === undefined) return { word: "too_large" };
+  if ((f.word !== "needs_gpus" && f.word !== "too_large") || !Array.isArray(f.ways) || f.ways.length > 3 || (f.ways.length === 0 && f.word === "needs_gpus")) return null;
+  const ways = f.ways.map(members).map(w => typeof w.gpu === "string" && GPU_KIND.test(w.gpu) && Number.isInteger(w.count) && (w.count as number) >= 1 && (w.count as number) <= MAX_GPUS &&
+    isShown(w.at_most_cents) && PLACES.includes(w.runs_on as Way["runs_on"]) ? { gpu: w.gpu, count: w.count as number, at_most_cents: w.at_most_cents, runs_on: w.runs_on as Way["runs_on"], ...(w.may_fit === true && { may_fit: true as const }) } : null);
+  if (!ways.every(w => w !== null)) return null;
+  return f.word === "needs_gpus" || ways.length ? { word: f.word, ways: ways as Way[] } : { word: "too_large" };
+}
+
+/** null when RightNow sent none, or one that does not hold together: a total is never shown from half an answer. */
+export function readPlaces(v: unknown): Place[] | null {
+  if (!Array.isArray(v) || v.length === 0 || v.length > PLACES.length) return null;
+  const out: Place[] = [];
+  for (const row of v.map(members)) {
+    const where = PLACES.find(p => p === row.where), fact = row.fact === undefined ? null : readFact(row.fact);
+    if (!where || out.some(p => p.where === where) || typeof row.open !== "boolean") return null;
+    // A closed place may stand without a total: no such GPU is rented, or its price is not set. An open one never.
+    if (row.fact !== undefined ? !fact || row.open || row.at_most_cents != null : row.at_most_cents !== undefined ? !isShown(row.at_most_cents) : row.open || row.why == null) return null;
+    out.push({ where, open: row.open, ...(!fact && isShown(row.at_most_cents) && { at_most_cents: row.at_most_cents, ...(row.may_fit === true && { may_fit: true as const }) }), ...(row.open || row.why == null ? {} : { why: pick(row.why, PLACE_CLOSED) }), ...(fact && { fact }) });
+  }
+  return out;
+}
+
+const PLACE_NAME: Readonly<Record<Place["where"], string>> = { ours: "RightNow's GPUs", theirs: "your own GPUs" };
+const CLOSED_WORDS: Readonly<Record<NonNullable<Place["why"]>, string>> = {
+  not_rented: "RightNow has no GPU of this type to rent",
+  in_development: "This way is in development, so no run starts there yet",
+  paused: "New runs there are paused",
+  unknown: "No run starts there now",
+};
+/** One way out, as a person reads it: 2x MI300X on your own GPUs, at most $382.00. */
+export const wayWords = (w: Way, hidden = NOT_SHOWN): string => `${w.count}x ${gpuName(w.gpu)} on ${PLACE_NAME[w.runs_on]}, ${w.at_most_cents === null ? hidden : `at most ${usd(w.at_most_cents)}`}${w.may_fit ? ` (${MAY_FIT})` : ""}`;
+const MAY_FIT = "the model may fit there, and does not surely", NOT_SHOWN = "its total is shown only to someone who may pay in this workspace";
+/** What a place costs and whether a run starts there, in one sentence or two. */
+export function placeWords(p: Place, hidden = NOT_SHOWN): string {
+  if (p.fact?.word === "too_large") return `This model is too large for ${MAX_GPUS} of these GPUs`;
+  if (p.fact) {
+    const { count, gpu, at_most_cents: most } = p.fact.ways[0]!;
+    return `This model needs ${count}x ${gpuName(gpu)}${most === null ? "" : `: at most ${usd(most)}`}`;
+  }
+  const total = p.at_most_cents === undefined ? null : p.at_most_cents === null ? hidden : `at most ${usd(p.at_most_cents)}, the kit included${p.where === "theirs" ? " and no GPU charge" : ""}`;
+  return [total, p.may_fit ? "The model may fit these GPUs, and does not surely. More of them hold it for certain" : null, p.open ? null : CLOSED_WORDS[p.why ?? "unknown"]].filter(x => x !== null).join(". ");
+}
+export const placeRows = (places: readonly Place[] | null, hidden = NOT_SHOWN): [string, string][] => (places ?? []).map(p => [PLACE_NAME[p.where], placeWords(p, hidden)]);
+
 /**
  * The reasons RightNow names for an ask it does not start, as its closed words: a not_yet candidate's reason, a check's
  * data.not_yet and an order's 422 not_yet (error.data.not_yet). RightNow's own list (its reach rules), in its order.
@@ -397,7 +499,7 @@ export const usd = (cents: number): string => `$${(cents / 100).toLocaleString("
 export const NOT_YET = ["over_size", "gpus_unproven", "multi_gpu", "compare", "not_text", "speech", "architecture", "quantized", "remote_code", "pickle_weights", "gated",
   "internal", "unreadable", "trillion", "listing_unread", "size_unknown", "high_load", "first_token", "outputs_not_offered", "extras_not_offered", "listing_extras", "quote_unavailable", "weights_gguf_only", "weights_pickle_only",
   "second_model", "config_path", "gpu_count_off_road", "listing_paths", "weights_format",
-  "count_not_offered", "runs_paused", "dated_template"] as const;
+  "count_not_offered", "runs_paused", "dated_template", "engine_not_offered"] as const;
 
 /**
  * A not_yet reason as a person reads it: the reason alone, said as what stops this run, with no promise of when that
@@ -426,7 +528,7 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   internal: "model not found or private. Check the model ID and revision",
   unreadable: "the model did not read on Hugging Face",
   trillion: "the model is in the trillion range",
-  listing_unread: "the Hub's file list could not be read or did not match",
+  listing_unread: "Hugging Face did not give this model's file list, or it could not be read",
   size_unknown: "the Hub states no parameter count",
   high_load: "too many requests in flight for the requested outputs",
   first_token: "this run measures time per token",
@@ -445,6 +547,7 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   count_not_offered: "this run needs another number of GPUs",
   runs_paused: "new runs are paused on our side",
   dated_template: "this model writes today's date into every prompt, and a run needs prompts that stay the same from day to day",
+  engine_not_offered: "this run does not take this engine",
   listing_paths: "the file paths did not pass the check",
   weights_format: "a run needs .safetensors weights, and we found none here",
 };
@@ -503,13 +606,13 @@ export function notYetWords(word: string): string {
  * named for it, then the one figure. No level, and no line of what the figure is made of.
  */
 export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null, runCents: number | null = null,
-  requestedCount = cands?.length, kitIncluded = false, exact: string | null = null): [string, string][] {
+  requestedCount = cands?.length, kitIncluded = false, reason: (c: CandidateAnswer) => string | null = () => null): [string, string][] {
   const rows: [string, string][] = [];
   for (const c of cands ?? []) {
-    const why = c.level === "not_yet" && c.not_yet ? exact ?? notYetWords(c.not_yet) : null;
+    const fact = reason(c), why = c.level === "not_yet" && c.not_yet ? fact ? clauseOf(fact) : notYetWords(c.not_yet) : null;
     // A fit that did not read beside a reason says nothing the reason does not.
-    const said = why === null ? FIT_WORDS[c.fit.verdict] : c.fit.verdict === "unknown" ? why : `${FIT_WORDS[c.fit.verdict]} (${why})`;
-    rows.push([`${c.gpu_count ?? "?"}x ${gpuName(c.gpu_kind)}`, said]);
+    const said = why === null ? fitWords(c) : c.fit.verdict === "unknown" ? why : `${FIT_WORDS[c.fit.verdict]} (${why})`;
+    rows.push([`${c.gpu_count ?? "?"}x ${gpuName(c.gpu_kind)}`, said], ...placeRows(c.places ?? null));
   }
   // A partial answer or an unknown available choice cannot identify the kit's GPU.
   // A type that cannot fit is never the type to name in the kit instructions.

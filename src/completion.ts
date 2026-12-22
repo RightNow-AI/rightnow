@@ -62,7 +62,7 @@ function rows(commands: readonly Subject[]): Row[] {
 }
 
 export function completionScript(shell: string, commands: readonly Subject[]): string {
-  if (!SHELLS.some((s) => s === shell)) throw usage("Choose bash, zsh, fish or powershell.");
+  if (!SHELLS.some((s) => s === shell)) throw usage("There is no completion script for that shell.", "Choose bash, zsh, fish or powershell.");
   const tree = rows(commands);
   const comparison = COMPARISON_FLAGS.map(name => "--" + token(name)).join(" ");
   const runOnly = RUN_ONLY_PARAMS.map(p => "--" + token(p.name)).join(" ");
