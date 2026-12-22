@@ -88,11 +88,11 @@ Register-ArgumentCompleter -Native -CommandName rightnow,rightnow.exe -ScriptBlo
         if ($active -ccontains '--open') { $seen += '--json' }
         if ($mode -ceq '--json') { $seen += '--open' }
     } elseif ($node -ceq 'mcp') {
-        if ($seen -ccontains '--plan-only' -or $seen -ccontains '--version-only') { $seen += '--plan-only', '--version-only', '--run-only' }
-        if ($seen -ccontains '--run-only' -and $seen -cnotcontains '--plan-only' -and $seen -cnotcontains '--version-only') { $seen += '--plan-only', '--version-only' }
+        if ($seen -ccontains '--plan-only' -or $seen -ccontains '--version-only' -or $seen -ccontains '--read-only') { $seen += '--plan-only', '--version-only', '--read-only', '--run-only' }
+        if ($seen -ccontains '--run-only' -and $seen -cnotcontains '--plan-only' -and $seen -cnotcontains '--version-only' -and $seen -cnotcontains '--read-only') { $seen += '--plan-only', '--version-only', '--read-only' }
         else {
             foreach ($name in 'RUN_ONLY_FLAGS'.Split(' ')) {
-                if ($seen -ccontains $name) { $seen += '--plan-only', '--version-only' }
+                if ($seen -ccontains $name) { $seen += '--plan-only', '--version-only', '--read-only' }
                 $seen += $name
             }
         }

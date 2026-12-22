@@ -86,7 +86,7 @@ describe("kit pull", () => {
     expect(existsSync(out("prog")) ? readdirSync(out("prog")).filter((n) => !n.startsWith(".pull")) : []).toEqual([]);
     // The second pull reads the same, never "pulled" once and refused after.
     expect(await refused("run_prog01", "prog")).toBe("kit_manifest_invalid");
-    expect(api.reports.length - before).toBeGreaterThan(0);
+    expect(api.reports.length).toBe(before);
   });
 
   test("checks the signature, every file and unpacks into kit-<id>", async () => {
@@ -283,7 +283,7 @@ describe("kit pull", () => {
     } finally {
       changed.mockRestore();
     }
-    const installed = await pullKit({ id, dir, session, keys, noSend: true });
+    const installed = await pullKit({ id, dir, session, keys });
     expect(installed.already).toBe(false);
     const blocked = spyOn(windowsFolder, "checkWindowsPullLocation").mockImplementation(() => { throw new Error("unexpected write check"); });
     try {
@@ -418,7 +418,7 @@ describe("kit pull", () => {
   });
 
   test("the pinned keys are Ed25519 keys, and a pinned id signed by another key is refused", async () => {
-    expect(Object.keys(KIT_KEYS).sort()).toEqual(["kit-2026-12-a", "kit-2026-12-b"]);
+    expect(Object.keys(KIT_KEYS).sort()).toEqual(["kit-2026-12-a"]);
     for (const b64 of Object.values(KIT_KEYS)) expect(Buffer.from(b64, "base64").length).toBe(32);
     const k = makeKit("run_pin001", stdFiles(), { keyId: "kit-2026-12-a" });
     expect(() => verifyManifest(Buffer.from(k.manifest, "utf8"), k.signature, k.key_id)).toThrow("does not verify");
@@ -947,7 +947,7 @@ describe("kit pull", () => {
   test("a download whose host sends more than the signed size leaves nothing behind", async () => {
     const k = makeKit("run_more01", stdFiles());
     api.kits.set("run_more01", { ...k, archive: Buffer.concat([k.archive, Buffer.alloc(4096, 1)]) });
-    const e = await pullKit({ session, id: "run_more01", dir: out("more"), keys }).catch((x) => x);
+    const e = await pullKit({ session, id: "run_more01", dir: out("more"), keys, post: true }).catch((x) => x);
     expect([e?.code, e?.message]).toEqual(["kit_archive_invalid", "The kit archive is larger than its signed size."]);
     expect(readdirSync(out("more"))).toEqual([]);
   });
@@ -1230,7 +1230,7 @@ describe("kit pull's progress line, as a person reads it", () => {
 /** A pull that refuses, with its error as thrown. */
 async function pullError(id: string, where: string): Promise<CliError> {
   try {
-    await pullKit({ session, id, dir: out(where), keys });
+    await pullKit({ session, id, dir: out(where), keys, post: true });
   } catch (e) {
     if (e instanceof CliError) return e;
     throw e;
@@ -1238,12 +1238,24 @@ async function pullError(id: string, where: string): Promise<CliError> {
   throw new Error("pulled");
 }
 
-describe("a refused kit is told to RightNow", () => {
+describe("a refused kit is told to RightNow only with --post", () => {
   const tampered = (id: string) => {
     const k = makeKit(id, stdFiles());
     api.kits.set(id, { ...k, manifest: k.manifest.replace('"gpu_count":1', '"gpu_count":2') });
   };
   const reportsOf = (id: string) => api.reports.filter((r) => r.id === id);
+
+  test("without it nothing is sent, whatever the kit is refused for, and the refusal says so", async () => {
+    tampered("run_rep020");
+    api.kits.set("run_rep021", makeKit("run_rep021", stdFiles(), { keyId: "rn-kit-9" }));
+    api.kits.set("run_rep022", makeKit("run_rep022", stdFiles(), { archiveSha: "0".repeat(64) }));
+    for (const [id, code] of [["run_rep020", "kit_signature_bad"], ["run_rep021", "kit_key_unknown"], ["run_rep022", "kit_archive_invalid"]] as const) {
+      const e = await pullKit({ session, id, dir: out(id), keys }).then(() => { throw Error("pulled"); }, (x: CliError) => x);
+      expect(e).toMatchObject({ code, data: { reported: false } });
+      expect(e.message).toEndWith(`Report code ${code} stayed on this machine.`);
+      expect(reportsOf(id)).toEqual([]);
+    }
+  });
 
   test("one report with exactly its code and the bearer, and the refusal stays as it was", async () => {
     tampered("run_rep001");
@@ -1358,13 +1370,13 @@ describe("a refused kit is told to RightNow", () => {
     expect(e).not.toBeInstanceOf(CliError);
     expect((e as { code?: string }).code).toBe("ENOTDIR");
     const before = api.reports.length;
-    expect(await reportPullRefusal(e, session, "run_rep014")).toBe(e);
+    expect(await reportPullRefusal(e, session, "run_rep014", true)).toBe(e);
     // Any other write or read this machine refused keeps the kit's code, marked local_write, and is not reported either.
     const local = new CliError("kit_archive_invalid", "The kit archive is not valid: a file could not be written.", "refused", undefined, { data: { local_write: true } });
-    expect(await reportPullRefusal(local, session, "run_rep014")).toBe(local);
+    expect(await reportPullRefusal(local, session, "run_rep014", true)).toBe(local);
     expect(api.reports.length).toBe(before);
     // The same code for a fault of the archive itself is reported.
-    const own = await reportPullRefusal(new CliError("kit_archive_invalid", "The kit archive is not valid: it ends early.", "refused"), session, "run_rep014");
+    const own = await reportPullRefusal(new CliError("kit_archive_invalid", "The kit archive is not valid: it ends early.", "refused"), session, "run_rep014", true);
     expect((own as CliError).data).toEqual({ reported: true });
     expect(reportsOf("run_rep014").map((r) => r.body)).toEqual(['{"code":"kit_archive_invalid"}']);
   });
@@ -1514,7 +1526,7 @@ describe("a kit in place under its own name that a pull mends (its list changed,
     expect(output.join(" ")).not.toContain("--force");
     expect(api.archiveHits).toBe(hits);
     expect(api.reports.length).toBe(reports);
-    const copy = await pullKit({ session, id, dir: out("deliberate-copy"), keys, noSend: true });
+    const copy = await pullKit({ session, id, dir: out("deliberate-copy"), keys });
     expect(copy.kit_dir).not.toBe(installed.kit_dir);
     expect(copy.kit_id).toBe(installed.kit_id);
     expect(api.archiveHits).toBe(hits + 1);
@@ -1607,7 +1619,7 @@ describe("names a signed list may hold: each one a pull can write back as the on
     const files = [...stdFiles(), { path: "a/b.bin", data: Buffer.from("x") }, { path: "a//b.bin", data: Buffer.from("x") }];
     api.kits.set("run_nam002", makeKit("run_nam002", files));
     const hits = api.archiveHits;
-    const e = await pullKit({ session, id: "run_nam002", dir: out("nam2"), keys }).catch((x) => x);
+    const e = await pullKit({ session, id: "run_nam002", dir: out("nam2"), keys, post: true }).catch((x) => x);
     expect(e.code).toBe("kit_manifest_invalid");
     expect(e.data?.reported).toBe(true);
     expect(api.archiveHits).toBe(hits);
@@ -1629,7 +1641,7 @@ describe("names a signed list may hold: each one a pull can write back as the on
     }
     expect(e).toBeInstanceOf(CliError);
     expect([(e as CliError).code, (e as CliError).data?.local_write]).toEqual(["kit_archive_invalid", undefined]);
-    const told = await reportPullRefusal(e, session, "run_nam003");
+    const told = await reportPullRefusal(e, session, "run_nam003", true);
     expect((told as CliError).data?.reported).toBe(true);
   });
 
@@ -1654,13 +1666,13 @@ describe("names a signed list may hold: each one a pull can write back as the on
       const e = refusedWith(code);
       expect(e).toBeInstanceOf(CliError);
       expect([(e as CliError).code, (e as CliError).data?.local_write]).toEqual(["kit_archive_invalid", true]);
-      expect(await reportPullRefusal(e, session, "run_nam004")).toBe(e);
+      expect(await reportPullRefusal(e, session, "run_nam004", true)).toBe(e);
     }
     expect(api.reports.length).toBe(before);
     // A name the file system cannot hold as the signed list names it (EINVAL, as EEXIST above) stays the kit's fault.
     const inval = refusedWith("EINVAL");
     expect([(inval as CliError).code, (inval as CliError).data?.local_write]).toEqual(["kit_archive_invalid", undefined]);
-    expect(((await reportPullRefusal(inval, session, "run_nam004")) as CliError).data?.reported).toBe(true);
+    expect(((await reportPullRefusal(inval, session, "run_nam004", true)) as CliError).data?.reported).toBe(true);
   });
 });
 
@@ -1672,9 +1684,9 @@ describe("folder entries of a kit archive", () => {
     for (const [i, extra] of [".rightnow-lock/", ".rightnow-manifest.json/", "extra/", "ops/inner/"].entries()) {
       const id = `run_fld00${i}`;
       api.kits.set(id, makeKit(id, files, { entries: [...files.map((x) => tarEntry(x.path, x.data)), folder(extra)] }));
-      const e = await pullKit({ session, id, dir: out(`fld${i}`), keys }).catch((x) => x);
+      const e = await pullKit({ session, id, dir: out(`fld${i}`), keys, post: true }).catch((x) => x);
       expect(e).toBeInstanceOf(CliError);
-      // A fault of the archive RightNow delivered: refused, and RightNow is told.
+      // A fault of the archive RightNow delivered: refused, and with --post RightNow is told.
       expect([extra, e.message, e.data?.reported]).toEqual([extra, "The kit archive is not valid: it holds a folder the signed list does not name.", true]);
       expect(readdirSync(out(`fld${i}`))).toEqual([]);
     }

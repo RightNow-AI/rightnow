@@ -108,6 +108,36 @@ export function shareWords(share: number): string {
   return share === 0.5 ? "half" : `${Math.round(share * 100)}%`;
 }
 
+/** The least of our measured gain that any load reached on this machine: a whole percent, rounded down, at most 100. */
+export interface GainReached {
+  percent: number;
+  in_flight: number;
+}
+
+/**
+ * How much of the gain we measured this machine reached, at the load that reached least. Only loads with a gain of ours and
+ * a confirmed one here are compared: a load we did not measure, or where we measured no gain, counts for nothing. null:
+ * there is nothing to compare.
+ */
+export function gainReached(measured: readonly Pick<LoadRow, "in_flight" | "gain">[], here: readonly Pick<LoadRow, "in_flight" | "gain" | "confirmed">[]): GainReached | null {
+  let least: { share: number; in_flight: number } | null = null;
+  for (const l of here) {
+    const ours = measured.find((x) => x.in_flight === l.in_flight)?.gain ?? null;
+    if (ours === null || ours <= 1 || l.gain === null || l.confirmed === false) continue;
+    const share = (l.gain - 1) / (ours - 1);
+    if (least === null || share < least.share) least = { share, in_flight: l.in_flight };
+  }
+  if (least === null) return null;
+  // 1.24 of 1.3 is 80%, though its floating point quotient ends a hair under it.
+  return { percent: Math.min(100, Math.max(0, Math.floor(least.share * 100 + 1e-6))), in_flight: least.in_flight };
+}
+
+/** The same in words, beside "verified", never above all of it. */
+export function reachedWords(r: GainReached): string {
+  return r.percent >= 100 ? "It reached all of the gain we measured."
+    : `It reached ${r.percent}% of the gain we measured (${r.in_flight === 1 ? "one request at a time" : `at ${r.in_flight} requests at once`}).`;
+}
+
 /** Requests failed with the kit at a load where stock ran and none failed. Where stock lost some too, nothing is said of the kit. */
 export const lostWithKit = (l: LoadRow): boolean => l.stock !== null && l.stock.requests > 0 && l.stock.errors === 0 && l.ours !== null && l.ours.errors > 0;
 

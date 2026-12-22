@@ -108,6 +108,9 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** What reached RightNow and was more than a read. */
+const sent = () => api.seen.filter(x => x.method !== "GET");
+
 describe("rightnow stop", () => {
   test("in a person's own terminal, --json or not, it asks nothing and sends nothing: the run page is the person's step", async () => {
     api.stops.length = 0;
@@ -121,9 +124,9 @@ describe("rightnow stop", () => {
     expect(r.doc.error?.hint).toBe(END_HINT);
     expect(r.doc.human).toMatchObject({ action: "end_run", run: ID, link: PAGE });
     expect(r.doc.human?.say).toContain("Press Stop run on the run's page");
-    // Nothing reached RightNow: no stop, and not even the read of the sign-in.
+    // Nothing reached RightNow: no stop. The run itself is read, so that a run that is over is said to be.
     expect(api.stops).toEqual([]);
-    expect(api.seen).toEqual([]);
+    expect(sent()).toEqual([]);
     // A person reads the same: the run page, and no done line, no question.
     const t = await stop([ID]);
     expect(t.code).toBe(3);
@@ -134,7 +137,37 @@ describe("rightnow stop", () => {
     expect(times(t.screen, PAGE)).toBeGreaterThanOrEqual(1);
     expect(t.screen).not.toMatch(/Stop requested|Not stopped|Stop run [^ ]+\?/);
     expect(api.stops).toEqual([]);
-    expect(api.seen).toEqual([]);
+    expect(sent()).toEqual([]);
+  }, 60_000);
+
+  test("a run that is over, or never was, says so, and its page stays the way for every doubt", async () => {
+    try {
+      for (const [run, words] of [[{ state: "no_gain" }, "no gain confirmed"], [{ state: "stopped" }, "stopped"], [{ state: "failed" }, "failed"]] as const) {
+        api.runAnswers.set(ID, { ...run });
+        api.seen.length = 0;
+        const over = await cli({ RIGHTNOW_TOKEN: TOKEN, CLAUDECODE: "1" }, ["stop", ID, "--json"]);
+        expect(over.code, words).toBe(0);
+        expect(over.doc, words).toMatchObject({ ok: true, data: { id: ID, over: true, state: run.state } });
+        expect(over.doc.human, words).toBeUndefined();
+        const read = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["stop", ID, "--human"]);
+        expect(read.out, words).toContain("so there is nothing to stop.");
+        expect(read.out.toLowerCase(), words).toContain(words);
+        expect(sent(), words).toEqual([]);
+      }
+      // A run that somebody looks at, or whose amounts are still open, is never called over.
+      for (const open of [{ state: "confirmed", step: "settling" }, { state: "measuring", step: "held" }, { state: "measuring" },
+        // Its own state comes first: a reason or a step beside it never makes a run that works read as over.
+        ...["waiting", "measuring", "provisional"].flatMap(state => [{ state, withdrawn_reason: "person" }, { state, step: "no_kit" }, { state, end: "kit_not_taken" }, { state, stop_settle: { reason: "stopped" } }, { state, run_cancelled: true }])]) {
+        api.runAnswers.set(ID, open);
+        expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, ["stop", ID, "--json"])).doc.error?.code, JSON.stringify(open)).toBe("end_needs_person");
+      }
+    } finally {
+      api.runAnswers.delete(ID);
+    }
+    // Signed out, nothing is known about the run: its page, and no sign-in to make first.
+    const out = await cli({}, ["stop", ID, "--json"]);
+    expect(out.doc.error?.code).toBe("end_needs_person");
+    expect(JSON.stringify(out.doc)).not.toContain("login");
   }, 60_000);
 
   test("whatever RightNow would answer to a stop, none is sent: a busy, a refusal or a 503 never reaches the screen", async () => {
@@ -195,7 +228,7 @@ describe("rightnow stop", () => {
       api.seen.length = 0;
       const t = await inTerminal(["stop", ID], typed);
       expect(api.stops).toEqual([]);
-      expect(api.seen).toEqual([]);
+      expect(sent()).toEqual([]);
       expect(t.code).toBe(3);
       expect(t.screen).not.toContain("[y/N]");
       expect(t.screen).not.toContain(`Stop run ${ID}?`);
@@ -228,7 +261,7 @@ describe("rightnow stop", () => {
       expect(st.screen).not.toContain("[y/N]");
       expect(st.doc.error?.code).toBe("end_needs_person");
       expect(api.stops).toEqual([]);
-      expect(api.seen).toEqual([]);
+      expect(sent()).toEqual([]);
     } finally {
       api.runAnswers.delete(ID);
     }
@@ -256,14 +289,14 @@ describe("rightnow stop", () => {
       expect(said, act).not.toContain("Stop the run yourself");
       for (const line of ["rightnow stop", "rightnow withdraw", "--yes"]) expect(text.err, `${act}: ${line}`).not.toContain(line);
       // Nothing reached RightNow, not even the read of the sign-in's scope.
-      expect(api.seen, act).toEqual([]);
+      expect(act === "stop" ? sent() : api.seen, act).toEqual([]);
     }
     // A coding agent's shell on Windows keeps the code's own words: the Git Bash line is a person's.
     const agent = await cli({ RIGHTNOW_TOKEN: TOKEN, CLAUDECODE: "1" }, ["stop", ID, "--human"]);
     expect(agent.code).toBe(3);
     expect(agent.err).not.toContain("Git Bash");
     expect(agent.err).toContain(`rightnow run ${ID} --wait --until done --human`);
-    expect(api.seen).toEqual([]);
+    expect(sent()).toEqual([]);
   }, 60_000);
 
   test("a terminal a coding agent's host names (VS Code, Cursor, Codex, Claude Code) is refused, and nothing reaches RightNow", async () => {
@@ -278,7 +311,7 @@ describe("rightnow stop", () => {
         expect(t.doc.error?.code, label).toBe("end_needs_person");
         expect(t.doc.human, label).toMatchObject({ action: "end_run", run: ID, link: PAGE });
         expect(t.screen, label).not.toContain("[y/N]");
-        expect(api.seen, label).toEqual([]);
+        expect(act === "stop" ? sent() : api.seen, label).toEqual([]);
       }
     }
     // A person who reads a withdraw's refusal in that terminal is told why, and handed the run's page: never another
@@ -297,7 +330,7 @@ describe("rightnow stop", () => {
     expect(stopped.screen).toContain("A run is stopped on its run page only, so nothing was sent.");
     expect(stopped.screen).toContain(PAGE);
     expect(stopped.screen).not.toContain("[y/N]");
-    expect(api.seen).toEqual([]);
+    expect(sent()).toEqual([]);
   }, 180_000);
 
   test("--yes is no flag of stop or withdraw: a usage error everywhere, and nothing is sent", async () => {
@@ -351,8 +384,8 @@ describe("rightnow stop", () => {
       expect(mcp.isError).toBe(true);
       said(mcp.structuredContent.human, press);
       namesNoEnd(mcp.structuredContent, `${act} mcp`);
-      // Nothing reached RightNow: no stop, no withdraw, not even the read of the sign-in's scope.
-      expect(api.seen).toEqual([]);
+      // Nothing was sent: no stop, no withdraw. A stop in a shell reads the run, a withdraw not even its sign-in's scope.
+      expect(act === "stop" ? sent() : api.seen).toEqual([]);
       expect(api.stops).toEqual([]);
       expect(api.withdrawals).toEqual([]);
     }
@@ -408,9 +441,9 @@ describe("rightnow stop", () => {
     expect(Object.keys(tool!.inputSchema.properties)).toEqual(expect.arrayContaining(["id", "workspace"]));
     expect(Object.keys(tool!.inputSchema.properties)).not.toContain("yes");
     expect(tool!.inputSchema.required).toContain("id");
-    // The host is told a run is stopped on its page only, by the person, and that this sends nothing: the summary carries it.
-    expect(tool!.description).toContain("A run is stopped on its run page only, by the person.");
-    expect(tool!.description).toContain("This sends nothing and asks nothing");
+    // The host is told a run is stopped on its page only, by the person, and that this sends nothing.
+    expect(tool!.description).toContain("run page (end_needs_person), where only they can stop a run");
+    expect(tool!.description).toContain("This sends nothing and stops nothing.");
   });
 });
 
@@ -431,7 +464,7 @@ describe("a sign-in that may not stop or withdraw (S3)", () => {
     api.stops.length = 0;
     api.withdrawals.length = 0;
     try {
-      // A stop reads no sign-in at all: whatever this one may do, the run page is where a run is stopped, and no new
+      // A stop needs no scope at all: whatever this one may do, the run page is where a run is stopped, and no new
       // sign-in is named for it.
       api.seen.length = 0;
       const r = await inTerminal(["stop", ID, "--json"], "y\r", saved);
@@ -440,7 +473,7 @@ describe("a sign-in that may not stop or withdraw (S3)", () => {
       expect(r.doc.error?.code).toBe("end_needs_person");
       expect(r.doc.human).toMatchObject({ action: "end_run", run: ID, link: PAGE });
       expect(JSON.stringify(r.doc)).not.toContain("login");
-      expect(api.seen).toEqual([]);
+      expect(sent()).toEqual([]);
       // In the person's own terminal: withdraw reads the scope before its question, so no question shows.
       const w = await inTerminal(["withdraw", ID], "y\r", saved);
       expect(w.code).toBe(4);
@@ -671,8 +704,12 @@ describe("a withdraw whose answer did not come back whole", () => {
       const front = await endFront(how);
       try {
         const r = await inTerminal(["stop", ID, "--json"], "y\r", { RIGHTNOW_API_URL: front.url });
-        expect(r.code, how).toBe(3);
-        expect(r.doc.error?.code, how).toBe("end_needs_person");
+        // This RightNow knows no such run. The page is still there: the run can belong to another workspace.
+        expect(r.code, how).toBe(5);
+        expect(r.doc.error?.code, how).toBe("not_found");
+        expect(r.doc.error?.message, how).toBe("No run with this ID is in this workspace. A run of another workspace may still be going.");
+        expect(r.doc.human, how).toMatchObject({ action: "end_run", run: ID, link: PAGE });
+        expect(JSON.stringify(r.doc), how).not.toMatch(/nothing to stop/);
         expect(front.posts(), how).toBe(0);
       } finally {
         front.stop();

@@ -160,7 +160,7 @@ describe("a stored archive that is not its signed size", () => {
     try {
       api.kits.set(id, { ...k, url: h.url });
       const reports = api.reports.length;
-      const e = await pullErr({ session, id, dir: out("short1"), keys, backoffMs: 1 });
+      const e = await pullErr({ session, id, dir: out("short1"), keys, post: true, backoffMs: 1 });
       expect([e.code, e.message]).toEqual(["kit_archive_invalid", "The kit's stored archive is shorter than its signed size."]);
       expect(e.data).toEqual({ reported: true });
       expect(api.reports.slice(reports).map((r) => r.body)).toEqual(['{"code":"kit_archive_invalid"}']);
@@ -185,7 +185,7 @@ describe("a stored archive that is not its signed size", () => {
       try {
         api.kits.set(id, { ...k, url: h.url });
         const reports = api.reports.length;
-        const e = await pullErr({ session, id, dir: out(`short416${i}`), keys, idleMs: 300, backoffMs: 1 });
+        const e = await pullErr({ session, id, dir: out(`short416${i}`), keys, post: true, idleMs: 300, backoffMs: 1 });
         expect([e.code, e.message]).toEqual(["kit_archive_invalid", "The kit's stored archive is shorter than its signed size."]);
         expect(api.reports.slice(reports).map((r) => r.body)).toEqual(['{"code":"kit_archive_invalid"}']);
         expect(h.seen.map((s) => s.range)).toEqual(kept > 0 ? ["bytes=0-", `bytes=${kept}-`] : ["bytes=0-"]);
@@ -207,7 +207,7 @@ describe("a stored archive that is not its signed size", () => {
     });
     try {
       api.kits.set(id, { ...k, url: h.url });
-      const e = await pullErr({ session, id, dir: out("short2"), keys, idleMs: 300, backoffMs: 1 });
+      const e = await pullErr({ session, id, dir: out("short2"), keys, post: true, idleMs: 300, backoffMs: 1 });
       expect([e.code, e.message]).toEqual(["kit_archive_invalid", "The kit's stored archive is shorter than its signed size."]);
       expect(h.seen.map((s) => s.range)).toEqual(["bytes=0-", "bytes=100000-"]);
       expect(left("short2")).toEqual([]);
@@ -229,7 +229,7 @@ describe("a stored archive that is not its signed size", () => {
       const reports = api.reports.length;
       // RightNow does not take the report: the refusal still says what was done and what is next.
       api.reportAnswers.push(422);
-      const e = await pullErr({ session, id, dir: out("large1"), keys, backoffMs: 1 });
+      const e = await pullErr({ session, id, dir: out("large1"), keys, post: true, backoffMs: 1 });
       expect([e.code, e.message]).toEqual(["kit_archive_invalid", "The kit archive is larger than its signed size."]);
       expect(e.data).toEqual({ reported: false });
       expect(api.reports.length).toBe(reports + 1);
@@ -610,7 +610,7 @@ describe("an archive whose sha256 matched but whose files differ from the signed
     const files = stdFiles();
     api.kits.set(id, makeKit(id, files, { entries: [...files.map((f) => tarEntry(f.path, f.data)), tarEntry("extra.sh", Buffer.from("x"))] }));
     const reports = api.reports.length;
-    const e = await pullErr({ session, id, dir: out("content1"), keys });
+    const e = await pullErr({ session, id, dir: out("content1"), keys, post: true });
     expect([e.code, e.exit, e.message]).toEqual(["kit_content_invalid", "refused", "The kit archive is not valid: it holds a file the signed list does not name."]);
     expect(retrySafe(e.code)).toBe(false);
     expect(e.data).toEqual({ reported: true });

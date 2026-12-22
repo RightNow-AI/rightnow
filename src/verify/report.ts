@@ -506,7 +506,8 @@ export function buildVerify(kit: LocalKit, m: Measured, machine: Report): Verify
     machine: !g
       ? null
       : {
-          gpu_vendor: g.vendor,
+          // A kit that this report is about fits only these two makers: its own check refused every other machine before.
+          gpu_vendor: g.vendor as "nvidia" | "amd",
           gpu_name: GPU_NAME.test(g.name) ? g.name : "unknown",
           gpu_count: Math.min(64, Math.max(1, g.count)),
           gpu_memory_gb: Math.min(4096, Math.max(0, g.memory_gb)),

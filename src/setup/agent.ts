@@ -42,7 +42,7 @@ import type { Command } from "../commands.ts";
 
 export const TARGETS = ["claude"] as const;
 const SETUP_TARGETS = [...TARGETS, "codex"] as const;
-export const SETUP_TARGET_HINT = "Correct only the value of --target. Stop if your agent is not listed.";
+export const SETUP_TARGET_HINT = "Correct only the value of --target. Another agent needs no setup: rightnow guide prints the steps it follows in a shell, and rightnow mcp --config prints an entry for any MCP host.";
 export const CLAUDE_PLAN_HINT = "Preview Claude Code planning settings locally. No sign-in or settings change. Keep the CLI path private.\n" + CLAUDE_PLAN_PREVIEW;
 export type Target = (typeof TARGETS)[number];
 
@@ -951,7 +951,7 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
     text: lines.join("\n"),
     ...(next.length ? { next } : {}),
     // The skill is reported either way. The exit says the sign-in did not finish: its own code, or 130 for Ctrl-C.
-    ...(failed !== null ? { exit: failed.e.exit } : stopped ? { exit: "stopped" as const } : {}),
+    ...(failed !== null ? { exit: failed.e.exit, exitMeans: "The sign-in did not finish. data.skill says what became of the skill." } : stopped ? { exit: "stopped" as const } : {}),
   };
 }
 

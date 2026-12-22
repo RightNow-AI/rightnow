@@ -2,6 +2,7 @@ import { CliError } from "./core/errors.ts";
 import { atLoad, requestLoad } from "./core/load.ts";
 import { rows } from "./core/style.ts";
 import { usd, utcWords } from "./one-job.ts";
+import { agentGainRows, agentLasts, agentNow, agentRows, readAgentWork, versionRows, type AgentGain, type AgentWork, type EndWords } from "./run-agent.ts";
 
 /**
  * A run as its buyer watches it (optimization-run-live.v1, the `live` member of GET /optimizations/{id}/detail): what the
@@ -16,8 +17,8 @@ export const LIVE_PHASES = ["waiting", "running", "ended"] as const;
 /** The run's stages, in the order a run goes through them: RightNow's own closed words. */
 export const LIVE_STAGES = ["queued", "preparing", "measuring_stock", "kernel_work", "serving_setup", "confirming", "packaging", "done"] as const;
 /** What the run does now, as RightNow names it. A word the run page has no phrase for reads as its stage's phrase. */
-export const LIVE_NOW = ["waiting_for_gpu", "starting", "fetching_model", "preparing", "measuring_stock", "profiling", "writing_kernel", "compiling",
-  "measuring_try", "checking_answers", "repeating_result", "packing_result"] as const;
+export const LIVE_NOW = ["in_line", "waiting_for_gpu", "starting", "fetching_model", "preparing", "measuring_stock", "profiling", "writing_kernel", "compiling",
+  "measuring_try", "checking_answers", "repeating_result", "checking_result", "packing_result"] as const;
 export const LIVE_RESULTS = ["gain_confirmed", "no_gain", "ended_ours", "stopped", "cancelled", "could_not_run"] as const;
 /** Why a try was dropped, as a buyer reads it. Any other reason is no reason: the try reads dropped. */
 export const LIVE_TRY_WHY = ["not_faster", "answers_changed", "refused"] as const;
@@ -94,6 +95,8 @@ export interface RunLive {
   kit: (typeof LIVE_KIT)[number] | null;
   /** Reserved for the run's second button: read when RightNow sends it, and nothing is printed for it. */
   add_budget?: { can: boolean };
+  /** Present only on a run in which RightNow's agent writes the new versions: where that work stands (run-agent.ts). */
+  agent_work?: AgentWork;
 }
 
 const MS_MAX = 1e6;
@@ -185,6 +188,7 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
     (stopped && best?.best_ms_per_token != null &&
     (best.best_ms_per_token <= 0 || best.best_ms_per_token >= best.stock_ms_per_token));
   const tries = queued || result === "cancelled" ? [] : readTries(o.tries);
+  const work = readAgentWork(o.agent_work);
   return {
     phase,
     stage: oneOf(o.stage, LIVE_STAGES),
@@ -211,6 +215,7 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
     ...(result === "no_gain" && o.no_gain_why === null && tries.length > 0 && tries.every(t => !t.kept) ? { no_faster_version: true as const } : {}),
     kit: oneOf(o.kit, LIVE_KIT),
     ...(budget !== null && typeof budget.can === "boolean" ? { add_budget: { can: budget.can } } : {}),
+    ...(work ? { agent_work: work } : {}),
   };
 }
 
@@ -218,6 +223,8 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
 
 /** What the run does now, as the run page says it. A word with no phrase here reads as its stage's phrase. */
 const NOW_WORDS: Readonly<Record<LiveNow, string>> = {
+  // Paid, and no machine has taken it yet.
+  in_line: "Queued. It starts in turn.",
   waiting_for_gpu: "Waiting for a GPU",
   starting: "Starting",
   fetching_model: "Fetching the model",
@@ -229,6 +236,8 @@ const NOW_WORDS: Readonly<Record<LiveNow, string>> = {
   measuring_try: "Measuring a try",
   checking_answers: "Checking the answers",
   repeating_result: "Repeating the result",
+  // The last check, with a kit and without one: it never says that a kit is made.
+  checking_result: "Checking the result on the GPU",
   // Every run ends so, with a gain or without: it never promises a kit.
   packing_result: "Writing up the result",
 };
@@ -258,8 +267,21 @@ const RESULT_HEAD: Readonly<Record<LiveResult, string>> = {
   ended_ours: "Ended",
   stopped: "Stopped",
   cancelled: "Cancelled",
-  could_not_run: "Ended",
+  could_not_run: "Could not run",
 };
+
+/**
+ * The one name of an end, said alike on the page, in the mail and here: the order's own word `end_name`, worked out by
+ * RightNow. A word this CLI does not list says only that the run is over, and nothing about whose side it was.
+ */
+export const END_NAMES = {
+  gain: "Gain confirmed", settings: "Gain from settings", no_gain: "No gain confirmed", nothing_tested: "Nothing tested", stopped: "Stopped", cancelled: "Cancelled",
+  ours: "Stopped on our side", before_end: "Stopped before the end", could_not_run: "Could not run", no_kit: "No kit this time",
+} as const;
+export type EndName = keyof typeof END_NAMES;
+/** undefined when the order says none: an older RightNow, or a run that goes on. */
+export const readEndName = (v: unknown): EndName | undefined =>
+  v === undefined || v === null ? undefined : typeof v === "string" && Object.hasOwn(END_NAMES, v) ? (v as EndName) : "before_end";
 
 /** The sentence an end says beside its words (a run with no gain says why: noGainWords). */
 const RESULT_SAY: Readonly<Record<Exclude<LiveResult, "gain_confirmed" | "no_gain">, string>> = {
@@ -307,13 +329,15 @@ export function noGainWords(why: string | null, tested = false, ours = false): s
   if (why === "identity_unprovable") return "Your model's stock outputs changed between repeated checks, so identical outputs could not be verified.";
   if (why === "nothing_judged") return "Our engine could not test any change to your model in this run.";
   if (why === null && tested) return "No faster version passed the checks.";
-  return "The reason was not reported.";
+  // None was sent, or one that this version does not know.
+  return "The reason could not be read here. The run page may say more.";
 }
 
 /** What the run does now, as one phrase, while it waits or runs; null once it ended. */
 export function liveNow(live: RunLive): string | null {
   if (live.phase === "ended") return null;
   if (live.stop.requested_at !== null) return "Stopping";
+  if (live.agent_work && live.phase === "running") return agentNow(live.agent_work);
   // Setup can still be underway once the run has left the queue.
   if (live.phase === "running" && (live.now === "waiting_for_gpu" || (live.now === null && live.stage === "queued"))) return "Getting a GPU ready";
   const now = live.now !== null ? NOW_WORDS[live.now] : undefined;
@@ -427,6 +451,11 @@ export interface LiveSay {
   outputs?: string | null;
   /** The run's result is under review: no gain, no outputs and no end of its own is said. */
   review?: boolean;
+  /** How a run of our agent ended, by its order: a list of runs carries no live view, so the word is the order's alone. */
+  agentEnd?: EndWords | null;
+  /** The order's own name of its end, where it says one. */
+  endName?: EndName;
+  agentGain?: AgentGain | null;
 }
 
 /**
@@ -440,7 +469,8 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   const rated = said.best ?? null;
   // A completed feed can reach this display without the paired run read.
   // Keep the request and settlement, never a rate or target verdict without its grade.
-  const ungraded = ended && live.result === "gain_confirmed" && (!live.best?.confirmed || !live.best.outputs ||
+  // A version that our judge kept has its gain on the order, and never a pair of rates.
+  const ungraded = ended && live.result === "gain_confirmed" && !said.agentGain && (!live.best?.confirmed || !live.best.outputs ||
     (rated !== null && (!rated.confirmed || rated.outputs !== live.best.outputs)));
   const review = said.review === true || ungraded;
   const m = live.money;
@@ -455,37 +485,46 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   // Only the stopped attempt's own provisional time survives, never a percentage.
   const time = live.result === "stopped" && !rated && live.best?.best_ms_per_token != null && live.best.gain_pct === null
     ? msWords(live.best.best_ms_per_token) + " ms a token " + atLoad(live.best.at_load) + ", not confirmed" : null;
+  const untested = !review && ended && live.result === "no_gain" && live.no_gain_why === "nothing_judged";
+  // A gain is named by the graded result alone, never by this word beside another result.
+  const name = said.endName !== undefined && (said.endName !== "gain" || live.result === "gain_confirmed") ? END_NAMES[said.endName] : null;
   const pairs: [string, string | null][] = [
     said.review ? ["result", null] : ungraded ? ["result", "This run finished. The result is unconfirmed here."]
-      : ended ? ["result", live.result !== null ? RESULT_HEAD[live.result]
+      : ended ? ["result", live.result !== null ? name ?? said.agentEnd?.head ?? (untested ? END_NAMES.nothing_tested : RESULT_HEAD[live.result])
       : settling ? "Settling" : "Not reported"] : [said.snapshot ? "snapshot" : "now", liveNow(live)],
     // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
     // does not read it again) never passes for what the run does later.
     ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],
     ["ends by", !ended && !review && live.ends_by !== null ? utcWords(live.ends_by) : null],
+    ...(!ended && !review && live.agent_work ? agentRows(live.agent_work, live.target?.at_load ?? null) : []),
+    // The list stays after the end: it says what each version came to.
+    ...(!review && live.agent_work ? versionRows(live.agent_work) : []),
+    ...(ended && !review && said.agentGain ? agentGainRows(said.agentGain) : []),
     ...(review ? [] : bestRows(rated ?? live.best, rated !== null, ended)),
     ["yours so far", review ? null : time],
     ["outputs", review ? null : said.outputs ?? null],
     ["target", targetRow(live, rated, review)],
     ["at most", m !== null && !settled ? usd(m.at_most_cents) : null],
-    [said.costConflict ? "live held" : "held", m && (said.costConflict ||
+    [said.costConflict ? "live held" : "was held", m && (said.costConflict ||
       (ended && settled && !said.heldOnOrder && live.result !== null && live.result !== "gain_confirmed")) ? usd(m.held_cents) : null],
     [said.costConflict ? "live charged" : "charged", settled ? usd(m.charged_cents!) : null],
     [said.costConflict ? "live returned" : "returned", settled ? `${usd(m.returned_cents!)}${m.return_reason !== null ? ` (${RETURN_WORDS[m.return_reason]})` : ""}` : null],
   ];
   // The words of three endings are ruled for the page, the mail and the CLI alike (kernel-words.v2, result.end).
-  const untested = !review && ended && live.result === "no_gain" && live.no_gain_why === "nothing_judged";
   const cut = !review && ended && live.result === "no_gain" && live.no_gain_why === "kernel_work_cut";
   const spent = !review && ended && live.result === "no_gain" && live.no_gain_why === "budget_reached";
   const say: string[] = [
     ...(!ended && live.started_again ? [live.phase === "waiting" || live.started_at === null
       ? "The last attempt stopped on our side. The lost time is not charged."
       : "Started again on our side. The lost time is not charged."] : []),
+    ...(!ended && live.phase === "running" && live.agent_work && live.stop.requested_at === null ? [agentLasts(live.agent_work)].filter(x => x !== null) : []),
     ...(!ended && live.stop.can && live.stop.keeps_most ? ["If you stop after its GPU work starts, most of the amount is charged."] : []),
     ...(pending ? ["The run has ended. The final amounts are still pending."] : []),
     ...(said.specificFailure ? [] : refused ? ["Our engine could not run this model, so nothing was charged. Everything you paid for this run is back on your balance."]
-      : review ? [] : live.result === "no_gain" ? [noGainWords(live.no_gain_why, live.no_faster_version, live.end_why === "our_fault")] : live.result !== null && live.result !== "gain_confirmed" ? [RESULT_SAY[live.result]] : []),
+      : review ? [] : said.agentEnd && (live.result === "no_gain" || live.result === "ended_ours") ? [said.agentEnd.line] : live.result === "no_gain" ? [noGainWords(live.no_gain_why, live.no_faster_version, live.end_why === "our_fault")] : live.result !== null && live.result !== "gain_confirmed" ? (said.endName === "before_end" ? [] : [RESULT_SAY[live.result]]) : []),
     ...(fullReturn && (!refused || said.specificFailure) ? [untested || cut ? "Nothing was charged. Everything you paid for this run is back on your balance." : "The whole amount is back on your balance."] : []),
+    // Our agent's own ends: a charge is said where the amounts show one, and never hinted at where there is none.
+    ...(!review && ended && said.agentEnd && settled && !said.costConflict && m.charged_cents! > 0 ? ["Charged for the work done, with or without a gain."] : []),
     ...(spent && settled && !said.costConflict && m.charged_cents! > 0
       ? [m.returned_cents! > 0 ? "It was charged for the work done, and the unused amount went back to your balance." : "It was charged for the work done."] : []),
     // Said only beside a stock figure the read holds: a run can end before stock was measured.

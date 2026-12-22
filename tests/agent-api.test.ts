@@ -84,13 +84,13 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("the copied RUN_ID placeholder cannot select a run or read a trace", async () => {
+test("the copied RUN_ID placeholder cannot select a run", async () => {
   const endpoint = standIn(() => Response.json({}, { status: 404 }));
   const cfg = { RIGHTNOW_TOKEN: TOKEN, RIGHTNOW_API_URL: endpoint.url };
   try {
     for (const args of [
       ["run", "RUN_ID"], ["logs", "RUN_ID"], ["kit", "pull", "RUN_ID"], ["deploy", "RUN_ID"],
-      ["stop", "RUN_ID"], ["withdraw", "RUN_ID"], ["trace", "upload", "absent.json", "--run", "RUN_ID"],
+      ["stop", "RUN_ID"], ["withdraw", "RUN_ID"],
     ]) {
       const r = await cli(cfg, [...args, "--json"]);
       expect([r.code, r.doc.error?.code], args.join(" ")).toEqual([2, "usage"]);
@@ -222,11 +222,11 @@ describe("sign-in an agent can finish", () => {
     }
     // The stand-in's token answer names the workspace with a control code, which the CLI never prints as it is.
     expect(done.out.split("\n")[0]).toStartWith(`${marks().done} Signed in to Test `);
-    expect(done.out.split("\n").slice(1)).toEqual(["  Claude Code   rightnow setup agent", "New run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01", "Next: rightnow runs --workspace-id ws_test01", ""]);
+    expect(done.out.split("\n").slice(1)).toEqual(["  Claude Code   rightnow setup agent", "New run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01", "Next: rightnow runs --workspace-id ws_test01", ""]);
     mkdirSync(skill, { recursive: true });
     writeFileSync(join(skill, "SKILL.md"), skillBody("2.4.0"));
     const older = await cli(cfg, ["login"]);
-    expect(older.out).toBe(`${marks().done} Already signed in to Test Workspace\n  new sign-in   rightnow login --new\n  Claude Code   its skill is from 2.4.0: rightnow setup agent\nNew run: rightnow check ORG/NAME --gpu KIND --count N --target-ms MS --at-load LOAD --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
+    expect(older.out).toBe(`${marks().done} Already signed in to Test Workspace\n  new sign-in   rightnow login --new\n  Claude Code   its skill is from 2.4.0: rightnow setup agent\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     writeFileSync(join(skill, "SKILL.md"), skillBody());
     const current = await cli(cfg, ["login"]);
     expect(current.out).not.toContain("Claude Code");
@@ -387,16 +387,12 @@ describe("the API's own answers", () => {
     }
   });
 
-  test("trace upload --dry-run gives the packed size; the edge's 413 is refused, not a network fault", async () => {
-    const dry = await run("trace", "upload", "t.json", "--run", "run_abc123", "--dry-run", "--json");
-    expect(dry.code).toBe(0);
-    expect(dry.doc.data?.gzip_bytes as number).toBeGreaterThan(0);
-    expect(dry.doc.data?.too_big).toBe(false);
+  test("the edge's 413 is refused, not a network fault", async () => {
     const edge = standIn(() => new Response("Request Entity Too Large", { status: 413 }));
     try {
-      const r = await cli({ RIGHTNOW_API_URL: edge.url, RIGHTNOW_TOKEN: TOKEN }, ["trace", "upload", "t.json", "--run", "run_abc123", "--json"]);
+      const r = await cli({ RIGHTNOW_API_URL: edge.url, RIGHTNOW_TOKEN: TOKEN }, ["run", "run_abc123", "--json"]);
       expect(r.code).toBe(3);
-      expect(r.doc.error?.code).toBe("trace_too_big");
+      expect(r.doc.error?.code).toBe("refused");
     } finally {
       edge.stop();
     }
@@ -705,7 +701,7 @@ describe("kit pull makes its folder the kit home", () => {
     api.kits.set(id, makeKit(id, stdFiles()));
     const d = join(dir, "private copy");
     const io: Io = { out: () => {}, err: () => {}, json: false };
-    const r = await pullCommand({ session, id, dir: d, io, keys, noSend: true });
+    const r = await pullCommand({ session, id, dir: d, io, keys });
     const data = r.data as PulledHere;
     expect(r.next).toMatchObject([{ tool: "rightnow_kit_check", arguments: { dir: data.kit_dir } }]);
     expect(r.text).toContain(`rightnow update ${pathWord(data.home!)} --check --no-send`);
@@ -713,7 +709,7 @@ describe("kit pull makes its folder the kit home", () => {
     const before = process.env.CLAUDECODE;
     try {
       process.env.CLAUDECODE = "1";
-      const human = await pullCommand({ session, id, dir: d, io: { ...io, entry: "shell" }, keys, noSend: true });
+      const human = await pullCommand({ session, id, dir: d, io: { ...io, entry: "shell" }, keys });
       expect(human.text).toContain(`rightnow update ${pathWord(data.home!)} --check --no-send --human`);
       expect(human.text).toEndWith(`rightnow kit check ${pathWord(data.kit_dir)} --human`);
       expect(human.next).toEqual(r.next);
@@ -730,7 +726,7 @@ describe("kit pull makes its folder the kit home", () => {
     const r = await pullCommand({ session, id: "run_copy01", dir: d, io, keys });
     const kitDir = (r.data as PulledHere).kit_dir;
     expect(r.text).toContain(`Another of your own Linux machines with the same GPU type and engine version can use this kit too. Install rightnow there, then copy ${kitDir} whole, with its hidden files and file modes.`);
-    expect(r.text).toContain("kit check, warm, verify and serve need no sign-in there. Sending numbers (--post) and rightnow update need one.");
+    expect(r.text).toContain("kit check, warm, verify and serve need no sign-in there. Sending a result and rightnow update need one.");
     expect(r.text!).not.toMatch(/[;\u2013\u2014]/);
     // What the sentence says, done: no sign-in, no reachable API, and kit check and a verify read still answer.
     const was = { url: process.env.RIGHTNOW_API_URL, token: process.env.RIGHTNOW_TOKEN, cfg: process.env.RIGHTNOW_CONFIG_DIR };

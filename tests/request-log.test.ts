@@ -118,7 +118,7 @@ describe("Bun's request log never shows what rightnow sends", () => {
     // A kit signed by a key this rightnow does not hold: refused, and the refusal reported to RightNow.
     api.kits.set("run_logk01", makeKit("run_logk01", stdFiles()));
     api.tokens.add(token);
-    const r = await cli(["kit", "pull", "run_logk01", "--dir", join(dir, "kits"), "--json"], { RIGHTNOW_TOKEN: token });
+    const r = await cli(["kit", "pull", "run_logk01", "--dir", join(dir, "kits"), "--post", "--json"], { RIGHTNOW_TOKEN: token });
     expect(JSON.parse(r.out).error?.code).toBe("kit_key_unknown");
     expect(api.seen.some((s) => s.path === "/optimizations/run_logk01/kit" && s.auth)).toBe(true);
     expect(api.reports.filter((x) => x.id === "run_logk01" && x.auth).length).toBeGreaterThanOrEqual(1);

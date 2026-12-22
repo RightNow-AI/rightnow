@@ -1,10 +1,10 @@
 import { dlopen, FFIType, ptr, read, toArrayBuffer, type Pointer } from "bun:ffi";
 
 /**
- * Two reads of Windows' own records, made in this process through the system's own libraries: who owns a folder, and
- * when a process started. Each was a child program before (Windows PowerShell's Get-Acl, about a second a save) or not
- * read at all. Nothing is changed. Every failure (another system, a library that does not load, a path or a process
- * this user may not read) answers null, and the caller does what it did without the answer.
+ * Reads of Windows' own records, made in this process through the system's own libraries: who owns a folder (a child
+ * program before, Windows PowerShell's Get-Acl, about a second a save), what an account is called, and when a process
+ * started. Nothing is changed. Every failure (another system, a library that does not load, a path or a process this user
+ * may not read) answers null, and the caller does what it did without the answer.
  */
 
 type Libs = ReturnType<typeof load>;
@@ -14,6 +14,8 @@ function load() {
   const advapi = dlopen("advapi32.dll", {
     GetNamedSecurityInfoW: { args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
     ConvertSidToStringSidW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    ConvertStringSidToSidW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    LookupAccountSidW: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
   });
   const kernel = dlopen("kernel32.dll", {
     LocalFree: { args: [FFIType.ptr], returns: FFIType.ptr },
@@ -74,6 +76,34 @@ export function ownerSid(path: string): string | null {
       }
     } finally {
       if (sd[0] !== 0n) l.kernel.LocalFree(Number(sd[0]) as Pointer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What Windows calls the account or group `sid` names (a SID string, or SDDL's two letters for one), as the system gives
+ * it: text from this machine. The computer's or domain's name that comes with it is dropped. null when it has no name
+ * here (an account that is gone) or cannot be read.
+ */
+export function accountName(sid: string): string | null {
+  const l = sys();
+  if (l === null || !/^(?:[A-Z]{2}|S-1-[0-9]+(?:-[0-9]+)+)$/.test(sid)) return null;
+  try {
+    const at = new BigUint64Array(1);
+    const given = wide(sid);
+    if (!l.advapi.ConvertStringSidToSidW(ptr(given), ptr(at)) || at[0] === 0n) return null;
+    try {
+      const name = new Uint16Array(256);
+      const domain = new Uint16Array(256);
+      // The two buffers' lengths, then the kind of account, which is not read.
+      const sizes = new Uint32Array([name.length, domain.length, 0]);
+      if (!l.advapi.LookupAccountSidW(null, Number(at[0]) as Pointer, ptr(name), ptr(sizes, 0), ptr(domain), ptr(sizes, 4), ptr(sizes, 8))) return null;
+      const n = name.indexOf(0);
+      return n > 0 ? Buffer.from(name.buffer, 0, n * 2).toString("utf16le") : null;
+    } finally {
+      l.kernel.LocalFree(Number(at[0]) as Pointer);
     }
   } catch {
     return null;

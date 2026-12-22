@@ -180,7 +180,7 @@ describe("the shapes every command shares", () => {
     const command = "CUDA_VISIBLE_DEVICES=1 rightnow kit verify /srv/kits/kit-abc123 --model /srv/models/qwen3-8b-instruct";
     expect(personHint(new CliError("gpu_busy", "x", "machine", `Run it on free GPUs, the ones no engine serves on: ${command} --json`))).toBe(`Run it on free GPUs, the ones no engine serves on:\n${command}`);
     // A line of 78 or less, and every line of a list that already fits, stay as they are.
-    expect(personHint(new CliError("trace_limit", "x", "refused"))).toBe("This workspace holds the 10 traces it can take, so nothing was sent.\nA trace is optional: the run measures without one.");
+    expect(personHint(new CliError("hf_not_connected", "x", "refused"))).toBe("In the original workspace, choose Use a private model if available.\nConnect your own Hugging Face account.");
     // --json keeps the hint on one line, word for word.
     const j = capture(true);
     const long = new CliError("kit_step_failed", "x", "machine", writeLast("Its log: /srv/kits/kit-abc123/.rightnow-verify.log. Read it and fix what is on this machine. rightnow kit rollback gives the stock line meanwhile.", "run_abc123"));

@@ -11,11 +11,11 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { binaryName, BOM_FILE, DOWNLOAD_BASE, GUIDE_FILE, TARGETS, versionArg } from "./targets.ts";
+import { binaryName, BOM_FILE, DOWNLOAD_BASE, GUIDE_FILE, INSTALLER_FILES, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
 
 export const RELEASE_FILES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", "SHA256SUMS", "SHA256SUMS.sig"];
 
-/** Whether a SHA256SUMS lists `file`: the agent guide (a release from 2.1.1 does), the bill of materials (from 2.6.17). */
+/** Whether a SHA256SUMS lists `file`: the agent guide (a release from 2.1.1 does), the bill of materials (from 2.6.17), an installer (from 2.6.26). */
 export function lists(sums: string, file: string): boolean {
   return sums.split("\n").some((l) => /^[0-9a-f]{64} {2}(\S+)\r?$/.exec(l)?.[1] === file);
 }
@@ -37,7 +37,7 @@ export async function fetchRelease(dist: string, version: string, base = `${DOWN
   // The release check holds every listed file to SHA256SUMS, so a listed guide is fetched too.
   const sums = readFileSync(join(dist, "SHA256SUMS"), "utf8");
   if (listsGuide(sums)) await get(GUIDE_FILE);
-  if (lists(sums, BOM_FILE)) await get(BOM_FILE);
+  for (const f of [BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES]) if (lists(sums, f)) await get(f);
   return written;
 }
 

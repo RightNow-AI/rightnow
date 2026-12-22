@@ -3,7 +3,8 @@
  * the signed SHA256SUMS like every other release file. An enterprise's security team asks for it first.
  *
  * What it says, all of it read from files the release already holds, so nothing in it is typed by hand:
- *   - the CLI itself (rightnow-cli at the release's version), and each binary of the release with its SHA-256;
+ *   - the CLI itself (rightnow-cli at the release's version, and the commit it was built from, so the signed list leads to
+ *     that commit and no tag has to be believed: release-changes.ts), and each binary of the release with its SHA-256;
  *   - the Bun runtime every binary carries, at the version it was built with (the binaries' one runtime dependency);
  *   - what that runtime links statically and embeds, as its own pinned notices name them
  *     (scripts/BUN-RUNTIME-NOTICES.txt): JavaScriptCore, the linked libraries and the polyfills, each with its license
@@ -65,8 +66,33 @@ function lockPackages(lock: string): { name: string; version: string }[] {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** The property that names the commit. */
+const COMMIT = "rightnow:commit";
+
+/** The commit a folder of this repository stands at, or null where there is none to read (a copy without git). */
+export function headCommit(dir: string): string | null {
+  try {
+    const r = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--verify", "HEAD"], { stdout: "pipe", stderr: "ignore" });
+    const said = r.stdout.toString().trim();
+    return r.exitCode === 0 && /^[0-9a-f]{40}$/.test(said) ? said : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The commit a release's bill of materials names, or null: releases up to 2.6.26 name none. */
+export function bomCommit(text: string): string | null {
+  const said = (JSON.parse(text) as { metadata?: { component?: { properties?: { name?: unknown; value?: unknown }[] } } }).metadata?.component?.properties;
+  const values = Array.isArray(said) ? said.filter((p) => p?.name === COMMIT).map((p) => p.value) : [];
+  if (values.length === 0) return null;
+  if (values.length > 1 || typeof values[0] !== "string" || !/^[0-9a-f]{40}$/.test(values[0])) throw new Error("the bill of materials names no one commit");
+  return values[0];
+}
+
 export interface BomInput {
   version: string;
+  /** The commit the binaries were built from, where it is known. */
+  commit?: string | null;
   bunVersion: string;
   /** scripts/BUN-RUNTIME-NOTICES.txt, for bunVersion. */
   notices: string;
@@ -138,6 +164,7 @@ export function bomOf(i: BomInput): Record<string, unknown> {
         supplier: { name: "RightNow AI", url: ["https://www.rightnowai.co"] },
         purl: `pkg:npm/rightnow-cli@${i.version}`,
         description: `The rightnow command-line tool, compiled with Bun ${i.bunVersion} into standalone binaries. It has no runtime dependencies of its own.`,
+        ...(i.commit ? { properties: [{ name: COMMIT, value: i.commit }] } : {}),
       },
     },
     components: [

@@ -91,17 +91,20 @@ export function registeredStart({ status, body }: Answer<unknown>, ref: string, 
 }
 
 // A repeat check can describe the original review. It cannot reconstruct its
-// private reference or issue a replacement wait. Keep only the two known fields.
+// private reference or issue a replacement wait. Keep only the known fields.
+// waiting_for: Start was pressed and its card payment is open. RightNow says so only to a CLI that reads it.
 export function pendingStart(body: unknown, now = Date.now()) {
-  if (!fields(body, ["state", "expires_utc"]) || body.state !== "pending" ||
+  const paying = fields(body, ["state", "expires_utc", "waiting_for"]) && body.waiting_for === "payment";
+  if (!(paying || fields(body, ["state", "expires_utc"])) || body.state !== "pending" ||
       typeof body.expires_utc !== "string" || !currentExpiry(body.expires_utc, now)) return null;
-  return { state: "pending" as const, expires_utc: body.expires_utc };
+  return { state: "pending" as const, expires_utc: body.expires_utc, ...(paying && { waiting_for: "payment" as const }) };
 }
 
-export type StartRead = { state: "started"; id: string } | { state: "pending" | "ended" | "unknown" };
+export type StartRead = { state: "started"; id: string } | { state: "pending"; /** Until then the same read answers. */ until: string; paying?: true } | { state: "ended" | "unknown" };
 export function readRegisteredStart({ status, body }: Answer<unknown>, now = Date.now()): StartRead {
   if (status === 200) {
-    if (pendingStart(body, now)) return { state: "pending" };
+    const pending = pendingStart(body, now);
+    if (pending) return { state: "pending", until: pending.expires_utc as string, ...(pending.waiting_for && { paying: true }) };
     if (fields(body, ["state", "order_id"]) && body.state === "started" &&
         typeof body.order_id === "string" && ORDER_ID.test(body.order_id)) return { state: "started", id: body.order_id };
     if (fields(body, ["state"]) && body.state === "ended") return { state: "ended" };

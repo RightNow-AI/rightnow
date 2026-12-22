@@ -1,15 +1,11 @@
-import { readFileSync, rmSync } from "node:fs";
-import { replaceKitFile } from "./record.ts";
-import { join } from "node:path";
 import type { Next } from "../core/output.ts";
 import type { Manifest } from "./manifest.ts";
-import { onlyMine, SELF, type Owner } from "./owner.ts";
 
 /**
  * Where the engine build a kit was made for comes from: a public image by its digest, and the engine's own wheels folder.
  * A build between two releases cannot be installed by its version alone, so a person whose engine differs needs one exact
- * line. The outer signed list can supply either member. Only when both are absent can openKit use the checked
- * answer kept at pull (ENGINE_FILE). The inner manifest.json supplies neither, including in older kits.
+ * line. The outer signed list alone can supply either member. The inner manifest.json supplies neither, and nothing that
+ * lies beside the kit does.
  * Every image suggestion needs an exact digest and an approved repository (ANSWERED_REPOS).
  * rightnow prints the lines and never runs one: installing an engine is the person's to do.
  */
@@ -52,48 +48,10 @@ export function signedEngine(v: unknown): EngineSource | null {
   return { image, wheels: isEngineWheels(o.engine_wheels) ? o.engine_wheels : null };
 }
 
-/** The two members of an answer that is not signed: one that fails its shape, or an image of another repository, is dropped, so it is never kept or printed. */
-export function answeredMembers(v: unknown): EngineSource {
-  const { image, wheels } = signedEngine(v) ?? NONE;
-  return { image, wheels };
-}
-
-/** The outer list decides both members as a unit. Never combine two sources. */
-export function kitEngine(list: Manifest, answer: () => EngineSource): KitEngine {
+/** The outer signed list alone says it. */
+export function kitEngine(list: Manifest): KitEngine {
   const signed = signedEngine(list);
-  return signed === null ? { ...answer(), signed: false } : { ...signed, signed: true };
-}
-
-/**
- * What RightNow answered beside the kit when it was pulled, in the kit folder: kit check reads it with no network, and a
- * copy of the folder carries it. It is not signed, so it is read only as a plain file only this user can write, and only
- * what an answer may say counts (answeredMembers).
- */
-export const ENGINE_FILE = ".rightnow-engine.json";
-const ENGINE_FILE_MAX = 4096;
-
-/**
- * Keep what RightNow answers now, in place of what was kept: a corrected answer replaces a wrong one, and one that names
- * nothing leaves no file. Written whole beside its final name, then renamed over it.
- */
-export function keepEngine(dir: string, e: EngineSource, mode = 0o600): void {
-  const path = join(dir, ENGINE_FILE);
-  if (e.image === null && e.wheels === null) return rmSync(path, { force: true });
-  const kept = keptEngine(dir);
-  if (kept.image === e.image && kept.wheels === e.wheels) return;
-  replaceKitFile(path, `${JSON.stringify({ ...(e.image !== null ? { engine_image: e.image } : {}), ...(e.wheels !== null ? { engine_wheels: e.wheels } : {}) })}\n`, mode);
-}
-
-/** The kept answer of the kit in `dir`; nothing when there is none, it does not read, or another account could have written it. */
-export function keptEngine(dir: string, owner: Owner = SELF): EngineSource {
-  try {
-    const path = join(dir, ENGINE_FILE);
-    const st = owner.lstat(path);
-    if (!st.isFile() || st.isSymbolicLink() || st.size > ENGINE_FILE_MAX || !onlyMine(st, owner)) return NONE;
-    return answeredMembers(JSON.parse(readFileSync(path, "utf8")));
-  } catch {
-    return NONE;
-  }
+  return signed === null ? { ...NONE, signed: false } : { ...signed, signed: true };
 }
 
 /**

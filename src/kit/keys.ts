@@ -2,17 +2,16 @@ import { createPublicKey, verify } from "node:crypto";
 import { CliError, writeLast } from "../core/errors.ts";
 
 /**
- * The public keys a kit manifest may be signed with, pinned in the binary: the current one and the next, so RightNow
- * can rotate without a release. The private keys never leave RightNow's secrets vault; only public keys live here.
+ * The public keys a kit manifest may be signed with, pinned in the binary. The private keys never leave RightNow's
+ * secrets vault; only public keys live here.
  * Each value is the raw 32-byte Ed25519 public key in base64. There is no environment variable or flag that adds a
  * key: tests pass theirs to `verifyManifest` directly.
  *
- * kit-2026-12-a signs today and kit-2026-12-b is the rotation. Only the server that registers a kit signs; no run
- * sandbox, log or CLI ever holds a private half.
+ * Only the server that registers a kit signs; no run sandbox, log or CLI ever holds a private half. A second key,
+ * kit-2026-12-b, was pinned until 2.6.25. It signed no kit.
  */
 export const KIT_KEYS: Readonly<Record<string, string>> = Object.freeze({
   "kit-2026-12-a": "Gy28Gd3HwI5l0f6xcBcIWs/viYh1LnHTQnExS9yYgXc=",
-  "kit-2026-12-b": "x7uIjp1uMsChvH0PUXawVW+l8ZWMsZJr1OmlrVcVhEU=",
 });
 
 const SPKI_ED25519 = Buffer.from("302a300506032b6570032100", "hex");

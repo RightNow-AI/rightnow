@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
-import { COMMANDS, exampleOf, find, type Command } from "../src/commands.ts";
+import { COMMANDS, exampleOf, find, firstAnswer, type Command } from "../src/commands.ts";
 import { parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
@@ -756,7 +756,7 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     expect(t.rightnow_optimize.description).toContain("Browser review and its status wait use an ordinary sign-in.");
     // A stop needs no sign-in: it sends nothing, and the run page is where a run is stopped.
     expect(t.rightnow_stop.description).not.toContain("Needs a sign-in");
-    expect(t.rightnow_stop.description).toContain("This sends nothing and asks nothing");
+    expect(t.rightnow_stop.description).toContain("This sends nothing and stops nothing.");
     expect(t.rightnow_catalog.description).not.toMatch(/request true|rightnow_optimize/);
     // A wait for the end says how it ended in data.outcome, which the until argument names.
     expect(t.rightnow_run.description).toContain("data.outcome");
@@ -765,7 +765,7 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     expect(t.rightnow_logs.inputSchema.properties.tail.description).toContain("first read defaults to 100");
     expect(t.rightnow_logs.inputSchema.properties.tail.description).toContain("data.left_out");
     expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("data.next unchanged");
-    expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("Without tail or limit, read up to 1000 events in order");
+    expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("Reads up to 1000 events in order.");
     expect(t.rightnow_logs.inputSchema.properties.limit.description).toContain("data.more");
   });
 
@@ -836,7 +836,7 @@ describe("bad arguments are tool errors the model reads (item 35)", () => {
 });
 
 describe("trace commands an agent can follow (item 22)", () => {
-  test("trace import reads ~ as the home folder and hands the next step it can run (show); upload waits for a run id, in the text", async () => {
+  test("trace import reads ~ as the home folder and hands the one next step it can run (show), in the text too", async () => {
     const home = join(dir, "home");
     mkdirSync(home, { recursive: true });
     const r = await cli({ HOME: home, USERPROFILE: home }, "trace", "import", "~/log-missing.jsonl", "--out=~/t.json", "--json");
@@ -850,11 +850,10 @@ describe("trace commands an agent can follow (item 22)", () => {
     expect(doc.next[0].argv[1]).toBe("trace");
     expect(doc.next[0].tool).toBe("rightnow_trace_show");
     expect(doc.next[0].arguments).toEqual({ file: join(home, "t.json") });
-    // The upload needs a run id nobody knows yet: it is not a step to run as it is, so it stays in the text only.
     expect(doc.next).toHaveLength(1);
     const text = await cli({ HOME: home, USERPROFILE: home }, "trace", "import", "~/log.jsonl", "--out=~/t2.json");
-    expect(text.out).toContain("rightnow trace upload");
-    expect(text.out).toContain("--run RUN_ID");
+    expect(text.out).toContain("Review a sample\nrightnow trace show ");
+    expect(text.out).not.toMatch(/trace upload|--run/);
   });
 
   test("trace metrics says it is watching as one event line, and a stop from outside writes nothing", async () => {
@@ -895,8 +894,39 @@ describe("trace commands an agent can follow (item 22)", () => {
 });
 
 describe("help an agent can read (item 37)", () => {
-  test("--json alone is the help as JSON, every command with an example", async () => {
-    const r = await cli({}, "--json");
+  test("rightnow alone begins with three steps and stays short: the first answer an agent reads", async () => {
+    for (const [env, args] of [[{ CLAUDECODE: "1" }, []], [{}, ["--json"]]] as [Record<string, string>, string[]][]) {
+      const r = await cli(env, ...args);
+      expect(r.code).toBe(0);
+      const doc = JSON.parse(r.out);
+      expect(Object.keys(doc.data)[0]).toBe("start_here");
+      expect(r.out.indexOf('"start_here"')).toBeLessThan(120);
+      expect(doc.data.start_here.map((s: { run: string }) => s.run)).toEqual(["rightnow check ORG/NAME --gpu KIND --count N --dry-run --json",
+        "rightnow check ORG/NAME --gpu KIND --count N --body-sha256 SHA --json", "next[0].argv of the check"]);
+      expect(doc.data.start_here[1].do).toContain("rightnow login --json");
+      expect(doc.data.for_people).toContain("--human");
+      // Then every command's first word, by group, with one line each and no options.
+      const named = Object.values(doc.data.commands as Record<string, Record<string, string>>).flatMap(g => Object.keys(g));
+      for (const c of COMMANDS) expect(named, c.words[0]).toContain(c.words[0]!);
+      expect(r.out.length).toBeLessThan(3_000);
+      expect(r.out).not.toContain('"params"');
+    }
+    // A person still gets the page.
+    expect((await cli({ CLAUDECODE: "1" }, "--human")).out).toStartWith("Usage: rightnow [OPTIONS] COMMAND");
+  });
+
+  test("each line of the first steps is one this CLI takes", () => {
+    const steps = (firstAnswer().data as { start_here: { run: string }[] }).start_here.map(s => s.run).filter(l => l.startsWith("rightnow "));
+    expect(steps).toHaveLength(2);
+    for (const line of steps) {
+      const parsed = parse(line.split(" ").slice(1), new Set(["json", ...find(["check"])!.cmd.booleans!]));
+      expect(find(parsed.words)?.cmd.words).toEqual(["check"]);
+      for (const flag of parsed.flags.keys()) expect([...find(["check"])!.cmd.params.map(p => p.name), "json"]).toContain(flag);
+    }
+  });
+
+  test("--help --json is the whole help as JSON, every command with an example, behind the same three steps", async () => {
+    const r = await cli({}, "--help", "--json");
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.out);
     expect(doc.ok).toBe(true);
@@ -905,10 +935,11 @@ describe("help an agent can read (item 37)", () => {
     expect(doc.data.commands.length).toBe(COMMANDS.length + 1);
     expect(doc.data.commands.at(-1).words).toEqual(["mcp"]);
     const verify = doc.data.commands.find((c: any) => c.words.join(" ") === "kit verify");
-    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "allow-unread-gpus"]);
+    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "allow-unread-gpus", "as-root"]);
     expect(verify.example).toContain("rightnow kit verify");
     // The list is a list: one sentence each. A command's own help holds its flags' words.
     expect(r.out.length).toBeLessThan(20_000);
+    expect(Object.keys(doc.data)[0]).toBe("start_here");
     expect(doc.data.details).toBe("rightnow COMMAND --help --json");
     expect(doc.data.commands.every((c: any) => c.summary.length > 0 && c.params.every((p: any) => p.description === undefined))).toBe(true);
     const own = JSON.parse((await cli({}, "kit", "verify", "--help", "--json")).out);

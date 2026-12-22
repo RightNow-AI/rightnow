@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { VerifyBody } from "../src/verify/report.ts";
-import { judge, type Delivered } from "../src/verify/verdict.ts";
+import { gainReached, judge, reachedWords, type Delivered } from "../src/verify/verdict.ts";
 
 /**
  * The server's verdict on a posted verify: the kit's own verify program's rules (verify/verify.py), in its
@@ -35,6 +35,31 @@ function body(over: Partial<VerifyBody> = {}): VerifyBody {
     ...over,
   };
 }
+
+describe("how much of our gain a machine reached", () => {
+  const ours = [{ in_flight: 1, gain: 1.3 }, { in_flight: 8, gain: 1.5 }, { in_flight: 16, gain: 1 }, { in_flight: 32, gain: null }];
+  const here = (...loads: [number, number | null, boolean?][]) => loads.map(([in_flight, gain, confirmed]) => ({ in_flight, gain, ...(confirmed === undefined ? {} : { confirmed }) }));
+
+  test("the least share of the loads we measured, in whole percent rounded down, with its load", () => {
+    expect(gainReached(ours, here([1, 1.3], [8, 1.394]))).toEqual({ percent: 78, in_flight: 8 });
+    expect(gainReached(ours, here([1, 1.29], [8, 1.5]))).toEqual({ percent: 96, in_flight: 1 });
+    // 0.24 of 0.3 is 80%, though the quotient of the two floating point numbers ends under it.
+    expect(gainReached(ours, here([1, 1.24]))).toEqual({ percent: 80, in_flight: 1 });
+  });
+
+  test("never above all of it, and a load that is not ours, has no gain of ours or was not confirmed counts for nothing", () => {
+    expect(gainReached(ours, here([1, 1.6], [8, 1.51]))).toEqual({ percent: 100, in_flight: 8 });
+    expect(gainReached(ours, here([1, 1.3], [4, 1.01], [16, 0.9], [32, 1.02], [8, 1.1, false]))).toEqual({ percent: 100, in_flight: 1 });
+    for (const none of [here(), here([4, 1.2]), here([1, null]), here([16, 1.2], [32, 1.2])]) expect(gainReached(ours, none)).toBeNull();
+    expect(gainReached(ours, here([1, 0.9]))).toEqual({ percent: 0, in_flight: 1 });
+  });
+
+  test("the words name the load, and all of it is all of it", () => {
+    expect(reachedWords({ percent: 78, in_flight: 8 })).toBe("It reached 78% of the gain we measured (at 8 requests at once).");
+    expect(reachedWords({ percent: 96, in_flight: 1 })).toBe("It reached 96% of the gain we measured (one request at a time).");
+    expect(reachedWords({ percent: 100, in_flight: 8 })).toBe("It reached all of the gain we measured.");
+  });
+});
 
 describe("judge: the kit's verify rules, read again on the server", () => {
   // The bodies a program leaves, and the order the two judges share.

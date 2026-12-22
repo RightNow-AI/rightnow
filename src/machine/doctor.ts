@@ -40,7 +40,8 @@ export function gradeOf(c: Omit<Check, "result">, gpusRead: boolean, busy: numbe
 }
 
 export interface Gpu {
-  vendor: "nvidia" | "amd";
+  /** Its maker, in lower case. */
+  vendor: string;
   name: string;
   count: number;
   memory_gb: number;
@@ -357,7 +358,9 @@ const rows = (out: string) => out.split(/\r?\n/).map((l) => l.trim()).filter(Boo
  * and the UUID is kept beside its GpuUse for the kit's GPU guard (gpuUuid), in memory only: neither reaches the report.
  * gpu null when no GPU was read, gpus null when their use was not.
  */
-export async function readGpus(run: Run = runLocal): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null }> {
+export async function readGpus(run: Run = runLocal, platform: string = process.platform): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null }> {
+  // A Mac's own GPU shares the machine's memory. macOS does not say what uses it.
+  if (platform === "darwin") return { gpu: await readApple(run), gpus: null };
   const nvidia = await readNvidiaAll(run);
   if (nvidia) return nvidia;
   const amd = await readAmdSmi(run, true);
@@ -366,6 +369,58 @@ export async function readGpus(run: Run = runLocal): Promise<{ gpu: Gpu | null; 
   // The two ROCm queries may describe different sets. Never assume a missing usage row is idle.
   const sameCards = gpu && gpus && gpus.length === gpu.count && selectedGpu(gpu, gpus.map(g => g.index)) !== null;
   return { gpu, gpus: sameCards ? gpus : null };
+}
+
+/** What else is on one GPU: the memory that is free there, null when it was not read, how many programs its tool lists, and their names. */
+export interface Beside { free_mib: number | null; count: number; programs: string[] }
+
+/** A program by the last part of its path, in characters that hold no sentence. Null where the tool names none. */
+function programName(path: string): string | null {
+  const own = /^[A-Za-z]:\\/.test(path) ? path : path.trim().split(" ")[0]!;
+  return /^(?:\[|N\/A$|$)/.test(own) ? null : own.split(/[\\/]/).at(-1)!.replace(/[^A-Za-z0-9._+-]/g, "_").slice(0, 40) || null;
+}
+
+/**
+ * Only for `rightnow gpu-test`, which tells the person what it will run beside. By the GPU's index, as readGpus has it.
+ * The free memory is the tool's own figure: what a driver keeps for itself is neither used nor free.
+ */
+export async function readBeside(gpu: Gpu | null, run: Run = runLocal): Promise<Map<number, Beside>> {
+  const all = new Map<number, Beside>();
+  // A program that the tool does not name is counted all the same.
+  const add = (index: number, free_mib: number | null, paths: readonly unknown[]): void => {
+    all.set(index, { free_mib, count: paths.length, programs: [...new Set(paths.flatMap(p => typeof p === "string" ? programName(p) ?? [] : []))] });
+  };
+  if (gpu?.vendor === "nvidia") {
+    const [cards, apps] = await Promise.all([
+      ask(run, ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"], 20_000),
+      ask(run, ["nvidia-smi", "--query-compute-apps=gpu_uuid,process_name", "--format=csv,noheader"], 20_000),
+    ]);
+    const on = apps.ok ? rows(apps.out).map(l => [l.slice(0, l.indexOf(",")).trim(), l.slice(l.indexOf(",") + 1).trim()] as const) : [];
+    for (const l of cards.ok ? rows(cards.out) : []) {
+      const [index = "", id, free = ""] = l.split(",").map(s => s.trim());
+      if (/^\d+$/.test(index)) add(Number(index), /^\d+$/.test(free) ? Number(free) : null, on.filter(([of]) => of === id).map(([, path]) => path));
+    }
+  } else if (gpu?.vendor === "amd") {
+    const [metric, apps] = await Promise.all([ask(run, ["amd-smi", "metric", "--mem-usage", "--json"], 20_000), ask(run, ["amd-smi", "process", "--json"], 20_000)]);
+    const on = amdRows(apps);
+    for (const [index, row] of amdRows(metric) ?? []) {
+      const list = on?.get(index)?.process_list;
+      add(index, amdMiB(amdObject(row.mem_usage).free_vram), Array.isArray(list) ? list.map(p => amdObject(amdObject(p).process_info)).filter(p => p.pid !== undefined).map(p => p.name) : []);
+    }
+  }
+  return all;
+}
+
+async function readApple(run: Run): Promise<Gpu | null> {
+  const [shown, memory] = await Promise.all([ask(run, ["/usr/sbin/system_profiler", "SPDisplaysDataType", "-json"], 20_000), ask(run, ["/usr/sbin/sysctl", "-n", "hw.memsize"], 5_000)]);
+  if (!shown.ok) return null;
+  let list: unknown;
+  try { list = (JSON.parse(shown.out) as { SPDisplaysDataType?: unknown }).SPDisplaysDataType; } catch { return null; }
+  const own = (Array.isArray(list) ? list as Record<string, unknown>[] : []).find(g => /apple/i.test(String(g?.sppci_vendor ?? g?.spdisplays_vendor ?? "")));
+  const name = typeof own?.sppci_model === "string" ? own.sppci_model.replace(/[^A-Za-z0-9 ._+-]/g, " ").replace(/ +/g, " ").trim().slice(0, 64) : "";
+  if (!name) return null;
+  const gb = memory.ok ? Math.round(Number(memory.out.trim()) / 1024 ** 3) : 0;
+  return { vendor: "apple", name, count: 1, memory_gb: Number.isFinite(gb) && gb > 0 ? gb : 0, driver: "unknown", runtime: null };
 }
 
 /** rocm-smi's VRAM in use per card: its process list does not say which GPU a process is on, so memory decides. */
@@ -447,7 +502,7 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
   const checks: Omit<Check, "result">[] = [];
   const linux = platform === "linux";
   const [{ gpu, gpus }, found, sd, df, python] = await Promise.all([
-    readGpus(run),
+    readGpus(run, platform),
     readEngineFrom(run, preferred),
     ask(run, ["systemctl", "--version"], 5_000),
     ask(run, ["df", "-Pk", homedir()], 5_000),
@@ -457,7 +512,7 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
   checks.push({ id: "os", state: linux ? "true" : "false", value: platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
   const busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
   const use = !gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use.";
-  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No NVIDIA or AMD GPU was read. Check nvidia-smi, amd-smi or rocm-smi. This kit check does not block a benchmark on a running endpoint." }
+  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No GPU was read. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi. This kit check does not block a benchmark on a running endpoint." }
     : gpu.mixed ? { id: "gpu", state: "true", value: `${gpu.count} GPUs`, why: `GPU types or memory differ. Check the GPUs selected for the kit.${use}` }
     : { id: "gpu", state: "true", value: `${gpu.count} x ${gpu.name}`, why: `${gpu.memory_gb ? `${gpu.memory_gb} GB each` : "Memory unread"}, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}` });
   const engine = found?.engine ?? null;

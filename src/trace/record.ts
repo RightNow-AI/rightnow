@@ -5,9 +5,8 @@ import { event, fitHint, fmt, nextStep, terminalWidth, type Io, type Result } fr
 import { completionEvents } from "../core/sse.ts";
 import { VERSION } from "../core/version.ts";
 import type { Command } from "../commands.ts";
-import { uploadSize, uploadSizeText } from "../remote.ts";
 import { completionFailure } from "../core/completion.ts";
-import { COLUMNS, MAX_ROWS, check, nowUtc, summarize, traceFields, type Row } from "./trace.ts";
+import { COLUMNS, MAX_ROWS, check, nowUtc, summarize, traceFields, traceSha256, type Row } from "./trace.ts";
 import { showTraceEndpoint } from "./endpoint.ts";
 
 /**
@@ -457,9 +456,7 @@ export const RECORD_COMMAND: Command = {
     });
     // A file made at --out during the recording is never replaced: the trace is kept beside it, and named.
     const where = writeOutFile(out, serializeTrace(trace), { force: bool(p, "force"), keep: { noun: "trace", next: traceNext } });
-    // Said up front, as import says it: a trace too big for one upload names no upload step.
-    const { sha256, ...upload } = uploadSize(trace);
-    const after = traceNextText(where, !upload.too_big, sha256);
+    const after = traceNextText(where);
     const full = counts.left_out > 0;
     const defaults = counts.stream_defaulted ?? 0;
     const missingCache = counts.cache_defaulted ?? 0;
@@ -475,9 +472,9 @@ export const RECORD_COMMAND: Command = {
       "  The flags cannot confirm whether replies streamed.",
       ...(missingCache ? [`  Cache use was unknown for ${fmt(missingCache)} of ${fmt(counts.recorded)} requests. Those rows store zero.`] : []),
       ...(defaults ? [`  ${fmt(defaults)} missing or unreadable stream ${defaults === 1 ? "flag" : "flags"} defaulted to 0.`] : []),
-    ].join("\n") + uploadSizeText(upload, trace.source);
+    ].join("\n");
     const text = `Trace written: ${where}\n` + fitHint(details, width) + after.text;
-    return { command: "trace record", data: { file: where, fields: traceFields(trace), recorded: counts.recorded, skipped: counts.skipped, timed_out: counts.timed_out, full, left_out: counts.left_out, summary, upload, sha256 }, text, next: after.next };
+    return { command: "trace record", data: { file: where, fields: traceFields(trace), recorded: counts.recorded, skipped: counts.skipped, timed_out: counts.timed_out, full, left_out: counts.left_out, summary, sha256: traceSha256(trace) }, text, next: after.next };
     }
   },
 };

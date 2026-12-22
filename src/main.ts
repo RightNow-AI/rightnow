@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { upgradeAdvice } from "./api/client.ts";
 import { refreshesSettled } from "./auth/session.ts";
-import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
+import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
 import { applyProfile, personalTerminal } from "./profiles/profiles.ts";
 import { checkResumeTerminal } from "./profiles/run-resume.ts";
@@ -65,15 +65,16 @@ function planningHelp(name: string, head: readonly string[], error: CliError): C
   if (error.code !== "usage") return error;
   const has = (flag: string) => head.some(a => a === flag || a.startsWith(flag + "="));
   if (name === "mcp" && (has("--run-only") ||
-      (!has("--plan-only") && !has("--version-only") && RUN_ONLY_PARAMS.some(p => has("--" + p.name))))) {
+      (!has("--plan-only") && !has("--version-only") && !has("--read-only") && RUN_ONLY_PARAMS.some(p => has("--" + p.name))))) {
     return usage("Keep one run ID, its original workspace and checks. Use --run-only without another mode.", "Try: rightnow mcp --run-only --help");
   }
-  if (name === "mcp" && has("--version-only") && has("--plan-only")) {
-    return usage(error.message, "Use only one restriction. Choose --version-only for a connection test or --plan-only for a local preview.");
+  if (name === "mcp" && ["--version-only", "--plan-only", "--read-only"].filter(has).length > 1) {
+    return usage(error.message, "Use only one restriction. Choose --version-only for a connection test, --plan-only for a local preview or --read-only for the tools that read.");
   }
   const selected = name === "check" && has("--dry-run") ? "check --dry-run"
     : name === "guide" && asked(head, "plan") ? "guide --plan"
     : name === "mcp" && has("--plan-only") ? "mcp --plan-only"
+    : name === "mcp" && has("--read-only") ? "mcp --read-only"
     : name === "mcp" && has("--version-only") ? "mcp --version-only" : undefined;
   if (!selected) return error;
   return Object.assign(new CliError("usage", error.message, "usage", `Try: rightnow ${selected} --help`, { data: error.data }),
@@ -366,6 +367,7 @@ export function mcpTerminalLines(isTTY: boolean, mode: McpMode = "full"): string
   return [
     mode === "version-only" ? "Only rightnow_version is available. Keep --version-only."
       : mode === "plan-only" ? "Local plan only. Keep --plan-only. No settings are sent to RightNow."
+      : mode === "read-only" ? "Only the tools that read are available. Keep --read-only."
       : mode === "run-only" ? "One run only. The agent can read its status using the existing sign-in."
       : "Waiting for a coding agent on stdin and stdout.",
     "Ctrl-C stops it.",
@@ -426,8 +428,8 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
     }
-    // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help.
-    return emit(io, helpResult(COMMANDS, helpText()));
+    // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. The whole list only where help was asked for.
+    return emit(io, asked(head, "help") || head.includes("-h") ? helpResult(COMMANDS, helpText()) : firstAnswer());
   }
   if (first === "help") {
     // help reads its words and --json, --human and --help: any other flag is refused, as every command refuses one.
@@ -458,7 +460,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       p.flags.delete("human");
       if (p.flags.has("run-only")) mode = "run-only";
       only(p, mode === "run-only" ? MCP_HELP.params.map(f => f.name) : MCP_FLAGS);
-      for (const name of ["version-only", "plan-only"] as const) {
+      for (const name of ["version-only", "plan-only", "read-only"] as const) {
         if (!p.flags.has(name)) continue;
         if (!bool(p, name)) throw usage(`Use --${name} without a value to keep this restriction.`);
         if (mode !== "full") throw usage("Choose only one MCP restriction.");
@@ -482,11 +484,12 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     } catch (e) {
       return emitError(io, "mcp", e instanceof CliError ? planningHelp("mcp", head, e) : describeUnexpected(e));
     }
-    const { serve, toolName, planView, runStatusView } = await import("./mcp.ts");
+    const { serve, toolName, planView, readTools, runStatusView } = await import("./mcp.ts");
     for (const line of mcpTerminalLines(process.stdin.isTTY === true, mode)) process.stderr.write(`${line}\n`);
     switch (mode) {
       case "version-only": return serve(undefined, undefined, COMMANDS.filter(c => toolName(c) === "rightnow_version"));
       case "plan-only": return serve(undefined, undefined, planView());
+      case "read-only": return serve(undefined, undefined, readTools());
       case "run-only": return serve(undefined, undefined, runStatusView(selection!));
       case "full": return serve();
     }

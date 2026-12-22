@@ -2,11 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
-import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { processStarted } from "../auth/winsec.ts";
 import { upgradeAdvice } from "../api/client.ts";
-import { CliError, localWriteReason, writeLast } from "../core/errors.ts";
+import { CliError, forRun, localWriteReason, writeLast } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
 import { clean, kitKeySet } from "../auth/session.ts";
 import { event, nextLine, nextStep, shellQuote, type Io, type Next } from "../core/output.ts";
@@ -14,9 +14,10 @@ import { writeProgress } from "../core/stderr.ts";
 import { legacyPlan } from "../verify/evidence.ts";
 import { KIT_KEYS, verifyManifest } from "./keys.ts";
 import { replaceKitFile } from "./record.ts";
-import { keptEngine, kitEngine, type KitEngine } from "./engine.ts";
-import { checkManifest, ID, type Manifest } from "./manifest.ts";
+import { kitEngine, type KitEngine } from "./engine.ts";
+import { ID, isStepList, readList, type AnyManifest, type Manifest, type StepList } from "./manifest.ts";
 import { STEP_MARK, StepProcesses, stepMark } from "./started.ts";
+import { readStep, type StepManifest } from "./step.ts";
 import { sleep } from "../core/clock.ts";
 import { gpuUuid, inventoryIncludes, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
@@ -46,11 +47,18 @@ export interface LocalKit {
   bytes: number;
   /** The kit's own manifest.json: its programs and what it was measured at. */
   uk: UkKit;
-  /** Where the engine build it fits comes from: what the signed list and manifest.json say, and only when neither does, what the pull kept. */
+  /** Where the engine build it fits comes from: what the signed list and manifest.json say, or nothing. */
   engine: KitEngine;
-  /** Python's bytecode folders found in the kit. Nothing reads them: each start removes them first. Absent when there are none. */
-  leftovers?: string[];
+  /** What a file manager or a crash left in the folder, by name. None of it is part of the kit, and nothing loads it. Absent when there is none. */
+  beside?: string[];
 }
+
+/** A step kit as its folder holds it, every file checked against its signed list (kit/step.ts). Only the commands that know this kind open one. */
+export interface StepKit extends Pick<LocalKit, "dir" | "manifest_sha256" | "files" | "bytes" | "beside"> { manifest: StepList; step: StepManifest }
+
+/** A command that knows only the kits sold so far. Nothing of the kit is read or run. */
+const notThisKind = (at: Origin): unknown => forRun(new CliError("kit_not_ready", "This command cannot use this kind of kit yet.", "refused",
+  "Nothing was run. rightnow kit check says what the kit is and what it needs."), at.runId);
 
 /** The kit's four programs (kit/uk.ts). serve and rollback start an engine that runs until it is stopped. */
 export type ProgramName = "serve" | "rollback" | "warm" | "verify";
@@ -72,9 +80,29 @@ interface Origin {
  */
 function changed(what: string, at?: Origin): CliError {
   const message = `The kit folder does not match its signed list: ${what}.`;
-  if (!at) return new CliError("kit_changed", message, "refused", "Nothing was run. Confirm the run and folder before another download with rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json.");
+  if (!at) return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. Confirm the run and folder before another download with rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json.`);
   const next = nextStep(["kit", "pull"], { name: "id", value: at.runId }, { dir: at.home, "expect-kit": at.kitId, "no-send": true });
-  return new CliError("kit_changed", message, "refused", `Nothing was run. Confirm this run and GPU before another download. The changed folder moves aside when the same kit is downloaded again. Check the exact folder returned by ${nextLine(next, true)}`, { next: [next] });
+  return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. Confirm this run and GPU before another download. The changed folder moves aside when the same kit is downloaded again. Check the exact folder returned by ${nextLine(next, true)}`, { next: [next] });
+}
+
+/** One file of the kit that is not as its signed list says. */
+interface Differs { file: string; what: "missing" | "size" | "bytes" | "permission" }
+const DIFFERS: Readonly<Record<Differs["what"], string>> = { missing: "is missing", size: "has another size", bytes: "has other bytes", permission: "lost its run permission" };
+
+/** Everything in the folder that is not as signed, by name, in one refusal. */
+function notAsSigned(l: SignedList, differ: readonly Differs[], added: readonly string[]): CliError {
+  const words = [...differ.slice(0, SHOWN).map((d) => `${d.file} ${DIFFERS[d.what]}`), ...(differ.length > SHOWN ? [`${differ.length - SHOWN} more files differ`] : [])].join(", ");
+  const say = [...(words ? [`The kit folder does not match its signed list: ${words}.`] : []), ...(added.length > 0 ? [`The kit folder holds something that is not part of the kit: ${someOf(added)}.`] : [])].join(" ");
+  const data = { reason: differ.length > 0 ? "files_differ" : "entry_added", ...(added.length > 0 && { entry: added[0], entries: added.slice(0, 64) }), ...(differ.length > 0 && { differ: differ.slice(0, 64) }) };
+  if (differ.length > 0) {
+    const e = changed(words, l.at);
+    return new CliError("kit_changed", say, "refused", e.hint, { next: e.next, data });
+  }
+  return new CliError("kit_changed", say, "refused", `${TAMPERED} The kit's own files are unchanged. If you know where ${added.length === 1 ? "that entry comes" : "those entries come"} from, move ${added.length === 1 ? "it" : "them"} out of the kit folder, then run the same command again. Nothing was run.`, { data });
+}
+
+function there(path: string, owner: Owner): boolean {
+  try { owner.lstat(path); return true; } catch { return false; }
 }
 
 function regular(path: string, what: string, owner: Owner, at?: Origin): number {
@@ -144,7 +172,7 @@ const KEY_STEP = [
   upgradeAdvice(),
 ].join("\n");
 
-function checkedProgram(list: SignedList): UkKit {
+function checkedProgram(list: SoldList): UkKit {
   const uk = readUkKit(list.root, list.manifest);
   // A missing rule cannot turn a planned comparison into an older one. A second version kit's check is read in its own
   // record and judged by nothing here (verify/report.ts readRecordResult), so no plan of a first version kit applies to it.
@@ -160,17 +188,40 @@ function checkedProgram(list: SignedList): UkKit {
  */
 export async function openKit(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF, signed?: KitSignature): Promise<LocalKit> {
   const l = openList(dir, keys, owner, signed);
+  if (!sold(l)) throw notThisKind(l.at);
+  return { ...(await wholeFolder(l, keys, owner, !!signed)), manifest: l.manifest, uk: checkedProgram(l), engine: kitEngine(l.manifest) };
+}
+
+/** Open and fully check a kit folder of either kind: the kits sold so far, or a step kit. Its signed list says which. */
+export async function openAnyKit(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF, signed?: KitSignature): Promise<{ kit: LocalKit; step?: undefined } | { step: StepKit; kit?: undefined }> {
+  const l = openList(dir, keys, owner, signed);
+  if (!isStepList(l.manifest)) return { kit: await openKit(dir, keys, owner, signed) };
+  return { step: { ...(await wholeFolder(l, keys, owner, !!signed)), manifest: l.manifest, step: readStep(l.root, l.manifest) } };
+}
+
+/** The folder's kit when it is a step kit, else null: whatever else is there, its own reader says what is wrong with it. */
+export async function openStep(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF): Promise<StepKit | null> {
+  try {
+    if (!isStepList(openList(dir, keys, owner).manifest)) return null;
+  } catch {
+    return null;
+  }
+  return (await openAnyKit(dir, keys, owner)).step ?? null;
+}
+
+/** Every file of the folder against its signed list, and nothing added. */
+async function wholeFolder(l: SignedList, keys: Readonly<Record<string, string>>, owner: Owner, signed: boolean): Promise<Pick<LocalKit, "dir" | "manifest_sha256" | "files" | "bytes" | "beside">> {
   // A probe with another signature neither reads nor keeps what this command opened.
   const kits = signed ? undefined : opens.getStore();
   const same = signed ? null : seenBefore(l, keys, owner);
   kits?.delete(l.root);
   const seen = new Map<string, Seen>();
-  const bytes = await checkFiles(l, owner, l.manifest.files, same, seen);
-  const leftovers = nothingAdded(l, owner);
-  const uk = checkedProgram(l);
-  const engine = kitEngine(l.manifest, () => keptEngine(l.root, owner));
+  const differ: Differs[] = [];
+  const bytes = await checkFiles(l, owner, l.manifest.files, same, seen, differ);
+  const { added, beside } = wholeWalk(l, owner);
+  if (differ.length > 0 || added.length > 0) throw notAsSigned(l, differ, added);
   kits?.set(l.root, { keys, owner, list: l.text, signature: l.signature, files: seen });
-  return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, uk, engine, ...(leftovers.length > 0 ? { leftovers } : {}) };
+  return { dir: l.root, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, ...(beside.length > 0 ? { beside } : {}) };
 }
 
 /**
@@ -180,7 +231,10 @@ export async function openKit(dir: string, keys: Readonly<Record<string, string>
  */
 export async function peekKit(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF): Promise<Pick<LocalKit, "dir" | "manifest" | "manifest_sha256" | "uk">> {
   const l = openList(dir, keys, owner);
-  await checkFiles(l, owner, l.manifest.files.filter((f) => f.path === UK_MANIFEST), seenBefore(l, keys, owner), new Map());
+  if (!sold(l)) throw notThisKind(l.at);
+  const differ: Differs[] = [];
+  await checkFiles(l, owner, l.manifest.files.filter((f) => f.path === UK_MANIFEST), seenBefore(l, keys, owner), new Map(), differ);
+  if (differ.length > 0) throw notAsSigned(l, differ, []);
   return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), uk: checkedProgram(l) };
 }
 
@@ -195,9 +249,12 @@ interface SignedList {
   root: string;
   text: string;
   signature: string;
-  manifest: Manifest;
+  manifest: AnyManifest;
   at: Origin;
 }
+/** A list of the kits sold so far, the one kind that most commands know. */
+type SoldList = SignedList & { manifest: Manifest };
+const sold = (l: SignedList): l is SoldList => !isStepList(l.manifest);
 
 /** The kit folder, its owner, the folders above it, and its signed list against a pinned key (or `signed`, kit pull's). */
 function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Owner, signed?: KitSignature): SignedList {
@@ -251,9 +308,11 @@ function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Ow
   } catch (e) {
     // A kit pulled under a key this CLI no longer pins is mended by a pull, which keeps its files when they still match.
     if (e instanceof CliError && e.code === "kit_key_unknown") throw new CliError(e.code, e.message, e.exit, KEY_STEP);
+    // The list in this folder is not the one RightNow signed. That is the gravest thing a check can find, never a bad line.
+    if (e instanceof CliError && e.code === "kit_signature_bad" && !signed) throw new CliError(e.code, "The signed list in this folder is not the one RightNow signed.", e.exit, `${TAMPERED} Nothing was run. To go on, pull the kit again into another folder.`);
     throw e;
   }
-  const manifest = checkManifest(JSON.parse(text));
+  const manifest = readList(text);
   // From here the run id is the signed list's own: a hint may name it.
   return { root, text, signature: `${sig.key_id}\n${sig.signature}`, manifest, at: { runId: manifest.run_id, home: dirname(root), kitId: manifest.kit_id } };
 }
@@ -261,14 +320,17 @@ function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Ow
 /**
  * Every file of `files` as the signed list says: no link on the way, this user's alone, its size, its run permission,
  * and its bytes. A file `same` saw as it stands now is not hashed again. Each file is kept in `seen` as it stood before
- * it was hashed. The bytes of all the files.
+ * it was hashed. The bytes of all the files. One that is missing or not as signed goes into `differ`, so a person reads
+ * all of them at once. A link or a file of somebody else ends it at once.
  */
-async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest["files"][number][], same: Map<string, Seen> | null, seen: Map<string, Seen>): Promise<number> {
+async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest["files"][number][], same: Map<string, Seen> | null, seen: Map<string, Seen>, differ: Differs[]): Promise<number> {
   const { root, at } = l;
   let bytes = 0;
   const folders = new Set<string>();
   for (const f of files) {
     const p = join(root, f.path);
+    const not = (what: Differs["what"]) => { differ.push({ file: shownEntry(f.path), what }); };
+    let gone = false;
     // Each folder on the way inside the kit, once: one another account can write lets it swap a program after the check.
     for (let d = dirname(p); d.length > root.length && d.startsWith(root) && !folders.has(d); d = dirname(d)) {
       folders.add(d);
@@ -276,19 +338,21 @@ async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest[
       try {
         st = owner.lstat(d);
       } catch {
-        throw changed("a file of the kit is missing", at);
+        gone = true;
+        continue;
       }
       if (st.isSymbolicLink() || !st.isDirectory()) throw changed("a file of the kit is reached through a link", at);
       if (!onlyMine(st, owner)) throw kitFolderUnsafe();
     }
+    if (gone || !there(p, owner)) { not("missing"); continue; }
     const size = regular(p, "a file of the kit", owner, at);
     // A folder on the way replaced by a link resolves somewhere else.
     if (realpathSync(p) !== p) throw changed("a file of the kit is reached through a link", at);
-    if (size !== f.bytes) throw changed("a file's size differs", at);
-    if (process.platform !== "win32" && f.executable && (lstatSync(p).mode & 0o100) === 0) throw changed("a program lost its run permission", at);
+    if (size !== f.bytes) { not("size"); continue; }
+    if (process.platform !== "win32" && f.executable && (lstatSync(p).mode & 0o100) === 0) { not("permission"); continue; }
     const now = seenOf(p);
     if (now === null || same?.get(f.path) !== now) {
-      if ((await kitHashing.file(p)) !== f.sha256) throw changed("a file's bytes differ", at);
+      if ((await kitHashing.file(p)) !== f.sha256) { not("bytes"); continue; }
     }
     if (now !== null) seen.set(f.path, now);
     bytes += size;
@@ -296,37 +360,37 @@ async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest[
   return bytes;
 }
 
-/** The folders a kit's own scripts wrote beside its files before the CLI gave the engine a cache of its own. Each start leaves them unread but `nvcache`, the driver's, which the kit's verify reads by this name. */
-export const DRIVER_CACHE = "nvcache";
-const OLD_CACHES: ReadonlySet<string> = new Set(["cache", "cache-stock", DRIVER_CACHE]);
-/** Python's bytecode folder. Nothing in one is ever read: every start removes them first (dropBytecode) and writes none. */
+/**
+ * This CLI's own files at the top of a kit folder, by their exact names: the list and its signature, locks, logs, and what
+ * a check or a start keeps between two commands. An older CLI kept RightNow's answer about the engine there too: it is
+ * known by its name and never read. A file that is replaced stands beside its name for a moment, with a number of its own.
+ */
+const OWN_FILE = new RegExp(`^\\.rightnow-(?:(?:manifest|signature|engine|deploy|deploy-[A-Za-z0-9_-]{1,64}|verify\\.(?:model|posted|dispatch))\\.json|lock|run-[0-9a-f]{64}\\.lock|(?:serve|rollback|warm|verify)\\.log|verify\\.(?:pid|active|out|attempt|claim))(?:\\.takeover)?(?:(?:\\.[0-9a-f]{1,24}){1,2}\\.tmp)?$`);
+/** Python's bytecode folder. */
 const BYTECODE = "__pycache__";
-/** Names Python or a program loader would load. The driver's cache holds none of them. */
-const LOADABLE = /\.(?:py[a-z0-9]?|pth|so(?:\.[0-9.]+)?|dylib|dll|egg|zip|whl)$/i;
-/** What a file manager, a network drive or a crash leaves in any folder. None of these names can be loaded as code. */
+/** What a file manager, a network drive or a crash leaves in any folder. None of these names can be loaded as code: they are named and refuse nothing. */
 const LEFT_BEHIND = /^(?:\.DS_Store|Thumbs\.db|desktop\.ini|\.nfs[0-9a-f]{1,64}|core(?:\.[0-9]{1,10})?)$/;
 
 /** The folder entry as a person may read it: at most 80 plain characters, never a control or direction mark. */
 const shownEntry = (rel: string): string => (rel.length > 80 ? "..." + rel.slice(-77) : rel).replace(/[^\x20-\x7e]/g, "?");
+/** At most this many names in one sentence. */
+const SHOWN = 8;
+const someOf = (names: readonly string[]): string => names.slice(0, SHOWN).join(", ") + (names.length > SHOWN ? ` and ${names.length - SHOWN} more` : "");
 
 /**
- * A file ADDED to the kit folder is a change as much as a changed one: an engine or the kit's own check imports what lies
- * beside its programs. Every entry must be a file of the signed list or a folder on the way to one, a regular file of this
- * CLI's own at the top (.rightnow-*), an old cache folder, or Python's bytecode, which no start reads. Names are compared
- * exactly. The bytes of the listed files were checked before this. The driver's cache is the one folder a start still
- * reads that no signature covers: it may hold plain files of this user and nothing a loader takes. Answers the bytecode
- * folders found: this check changes nothing.
+ * The whole folder against the signed list. A file ADDED to it is a change as much as a changed one: an engine, Python or
+ * the kit's own check loads what lies beside its programs. So every entry has to be a file of the list, a folder on the way
+ * to one, or a file of this CLI's own (OWN_FILE), a regular one. Everything else is `added`, wherever it lies and whatever
+ * it is called: no folder is left out of the walk. `beside` are the few names a file manager leaves. Names are compared
+ * exactly. This changes nothing in the folder.
  */
-function nothingAdded(l: SignedList, owner: Owner): string[] {
-  const leftovers: string[] = [];
+function wholeWalk(l: SignedList, owner: Owner): { added: string[]; beside: string[] } {
+  const added: string[] = [], beside: string[] = [];
   const files = new Set(l.manifest.files.map((f) => f.path));
   const folders = new Set<string>();
   for (const path of files) for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1)) folders.add(path.slice(0, at));
-  const added = (rel: string): CliError => new CliError("kit_changed", `The kit folder holds something that is not part of the kit: ${shownEntry(rel)}`, "refused",
-    "Nothing was run. The kit's own files are unchanged. Move that entry out of the kit folder, then run the same command again.",
-    { data: { reason: "entry_added", entry: shownEntry(rel) } });
   const visit = (prefix: string): void => {
-    for (const name of readdirSync(join(l.root, prefix))) {
+    for (const name of readdirSync(join(l.root, prefix)).sort()) {
       const rel = prefix + name;
       if (files.has(rel)) continue;
       let st: Entry;
@@ -337,52 +401,36 @@ function nothingAdded(l: SignedList, owner: Owner): string[] {
         continue;
       }
       const link = st.isSymbolicLink();
-      if (!link && st.isDirectory()) {
-        if (folders.has(rel)) visit(rel + "/");
-        else if (name === BYTECODE) leftovers.push(shownEntry(rel));
-        else if (prefix === "" && name === DRIVER_CACHE) plain(rel + "/");
-        else if (!(prefix === "" && OLD_CACHES.has(name))) throw added(rel);
-        continue;
-      }
-      const ours = prefix === "" && (name.startsWith(".rightnow-") || (RESULT_NAMES as readonly string[]).includes(name));
-      if (link || !st.isFile() || !(ours || LEFT_BEHIND.test(name))) throw added(rel);
+      if (!link && st.isDirectory() && folders.has(rel)) visit(rel + "/");
+      else if (!link && st.isFile() && prefix === "" && (OWN_FILE.test(name) || (RESULT_NAMES as readonly string[]).includes(name))) continue;
+      else if (!link && st.isFile() && LEFT_BEHIND.test(name)) beside.push(shownEntry(rel));
+      else added.push(shownEntry(rel));
     }
   };
-  function plain(prefix: string): void {
-    for (const name of readdirSync(join(l.root, prefix))) {
-      const rel = prefix + name;
-      let st: Entry;
-      try {
-        st = owner.lstat(join(l.root, rel));
-      } catch {
-        continue;
-      }
-      if (st.isSymbolicLink() || !onlyMine(st, owner)) throw added(rel);
-      if (st.isDirectory()) plain(rel + "/");
-      else if (!st.isFile() || LOADABLE.test(name)) throw added(rel);
-    }
-  }
   visit("");
-  return leftovers;
+  return { added, beside };
 }
 
+/** What a person hears about a kit that is not the one they got. It comes first: a new pull is what follows, not the answer. */
+export const TAMPERED = "Somebody may have changed this kit. Do not start it, and keep it for your security team.";
+
 /**
- * Remove every bytecode folder in the kit before a program of it starts, so no compiled file beside a checked source is
- * loaded in its place. Called under the kit's lock. One that cannot be removed starts nothing. The programs get
+ * Once more right before a program of the kit starts, under its lock: no compiled file beside a checked source is loaded
+ * in its place, not even one that came after the check of the folder. One that cannot be removed starts nothing. The programs get
  * PYTHONDONTWRITEBYTECODE, so none comes back. (PYTHONPYCACHEPREFIX would also hide the installed engine's own bytecode
  * and make every start compile it again.)
  */
 export function dropBytecode(kit: Pick<LocalKit, "dir">): void {
-  const visit = (dir: string, top: boolean): void => {
+  const visit = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || (top && OLD_CACHES.has(entry.name))) continue;
+      if (!entry.isDirectory()) continue;
       const at = join(dir, entry.name);
       if (entry.name === BYTECODE) rmSync(at, { recursive: true, force: true });
-      else visit(at, false);
+      else visit(at);
     }
   };
   try {
-    visit(kit.dir, true);
+    visit(kit.dir);
   } catch {
     throw new CliError("kit_changed", "Compiled Python files in the kit folder could not be removed.", "refused",
       "Nothing was run. Remove the __pycache__ folders inside the kit folder, or pull the kit into a folder you can write to.");
@@ -450,14 +498,14 @@ export function liveAs(pid: number, start: string | undefined): boolean {
  * program it started still runs (a CLI killed hard cannot stop it), else null. The lock reads "pid start", and once a
  * program runs "pid start group group-start". When the writer's pid is this process, it holds the lock only if this
  * process holds that lock now (a container restarted with the same pids left it otherwise). A pid that now belongs to
- * a process that started at another time is not the writer.
+ * a process that started at another time is not the writer, and neither is one that ended and that nobody collected.
  */
 export function lockHolder(text: string, self = process.pid, ownHeld = false): "cli" | number | null {
   const [pidText, start, groupText, groupStart] = text.trim().split(" ");
   const pid = pidOf(pidText);
   if (pid === null) return null;
   if (pid === self) return ownHeld ? "cli" : null;
-  if (liveAs(pid, start)) return "cli";
+  if (liveAs(pid, start) && !unreaped(pid)) return "cli";
   const group = pidOf(groupText);
   return group !== null && group !== self && liveAs(group, groupStart) ? group : null;
 }
@@ -487,7 +535,7 @@ function lockGroup(paths: readonly string[], child: number): void {
  * Is a verify of this kit running now: its work folder's lock held by a live process? Only verify takes that lock (for
  * a kit made before 2026-12-04 too), so a kit that serves, holding the kit's own lock, still has its kept result read.
  */
-export function verifyRunning(kit: Pick<LocalKit, "manifest">, env: Env = process.env): boolean {
+export function verifyRunning(kit: { manifest: { kit_id: string } }, env: Env = process.env): boolean {
   return activeLock(join(verifyWork(kit.manifest.kit_id, env), LOCK));
 }
 
@@ -1306,7 +1354,7 @@ export type DetachPhase = (typeof DETACH_PHASES)[number];
  * starts), measuring (its program runs: the CLI said started and holds the work folder's lock), finishing (the program
  * ended: the CLI reads its result, and posts it with --post).
  */
-export function detachedPhase(kit: LocalKit, env: Env = process.env): DetachPhase {
+export function detachedPhase(kit: Exclude<VerifyRef, string>, env: Env = process.env): DetachPhase {
   let warming = false;
   for (const line of detachedLines(kit, env)) {
     const e = line as { event?: unknown; step?: unknown } | null;
@@ -1338,7 +1386,7 @@ function stepSignal(value: unknown): NodeJS.Signals | undefined {
 export function detachedEnd(kitId: VerifyRef, env: Env = process.env, owner: Owner = SELF): {
   ok: boolean; code: string | null; posted: boolean; verdict: unknown; reason: unknown;
   sha256: string | null; receipt_saved?: false; crashed: boolean; signal?: NodeJS.Signals;
-  retry_after_s?: number; before_send?: true; delivery_unknown?: true;
+  retry_after_s?: number; before_send?: true; delivery_unknown?: true; still_running?: number[];
 } | null {
   const last = detachedLines(kitId, env, owner).filter((l) => typeof l === "object" && l !== null && "ok" in l).at(-1) as Record<string, unknown> | undefined;
   if (!last) return null;
@@ -1352,6 +1400,7 @@ export function detachedEnd(kitId: VerifyRef, env: Env = process.env, owner: Own
   // A contradictory check stops locally before any upload. Keep only this closed
   // decision, pre-send connection failures and the bounded delay.
   const cause = errorData?.cause;
+  const held = errorData?.still_running, left = Array.isArray(held) ? held.filter((n: unknown): n is number => Number.isSafeInteger(n) && (n as number) > 1).slice(0, 64) : [];
   const beforeSend = last.ok === true
     ? data?.posted === false && data.verification_issue === "report_mismatch"
     : code === "network" && typeof cause === "string" && ["dns", "refused", "tls", "proxy", "redirect"].includes(cause);
@@ -1362,6 +1411,7 @@ export function detachedEnd(kitId: VerifyRef, env: Env = process.env, owner: Own
     ...(last.ok === false && typeof wait === "number" && Number.isInteger(wait) && wait > 0 && wait <= 3600 ? { retry_after_s: wait } : {}),
     ...(beforeSend ? { before_send: true } : {}),
     ...(last.ok === false && errorData?.post_unconfirmed === true ? { delivery_unknown: true } : {}),
+    ...(last.ok === false && left.length > 0 ? { still_running: left } : {}),
     ...(data?.receipt_saved === false ? { receipt_saved: false } : {}), crashed: last.ok !== true && verifyCrashed(code, errorData),
   };
 }
@@ -1394,8 +1444,8 @@ function backgroundGuard(need: number): void {
 export const DETACH_CLAIM = ".rightnow-verify.claim";
 
 /** A live launcher can own the kit before a PID or a result has been written. */
-export function verifyClaimed(kitId: string): boolean {
-  const claim = workFile(kitId, DETACH_CLAIM, process.env);
+export function verifyClaimed(kitId: string, env: Env = process.env): boolean {
+  const claim = workFile(kitId, DETACH_CLAIM, env);
   return !!claim && claim.size <= RECORD_MAX && activeLock(claim.path);
 }
 
@@ -1405,8 +1455,8 @@ export function verifyClaimed(kitId: string): boolean {
  * nor its output. Taken as the kit's lock is (a file made only if absent, naming this process), so one left by a CLI
  * that died is taken over.
  */
-export function claimDetach<T>(kitId: string, refused: () => CliError, fn: () => Promise<T>): Promise<T> {
-  return lockAt(join(verifyWork(kitId), DETACH_CLAIM), fn, refused);
+export function claimDetach<T>(kitId: string, refused: () => CliError, fn: () => Promise<T>, env: Env = process.env): Promise<T> {
+  return lockAt(join(verifyWork(kitId, env), DETACH_CLAIM), fn, refused);
 }
 
 /**
@@ -1473,7 +1523,17 @@ function pidSpace(): string | null {
  * names no process never do.
  */
 export function runLockDead(text: string, space = pidSpace()): boolean {
-  const m = /^pull [0-9a-f]{32} ([0-9a-f]{16}) ([1-9][0-9]{0,9}) ([0-9]{1,20})$/.exec(text);
+  const m = /^pull [0-9a-f]{32} (.+)$/.exec(text);
+  return m !== null && markGone(m[1]!, space);
+}
+
+/** This process, for a file that it may leave behind: markGone then says whether it ended. Null where a PID says nothing. */
+export function processMark(): string | null {
+  const space = pidSpace(), start = space === null ? null : processStart(process.pid);
+  return start === null ? null : `${space} ${process.pid} ${start}`;
+}
+export function markGone(mark: string, space = pidSpace()): boolean {
+  const m = /^([0-9a-f]{16}) ([1-9][0-9]{0,9}) ([0-9]{1,20})$/.exec(mark);
   if (!m || space === null || m[1] !== space || Number(m[2]) === process.pid) return false;
   return !lockHeld(`${m[2]} ${m[3]}`, process.pid, false);
 }
@@ -1771,7 +1831,7 @@ function lockOnce(path: string, line: string, key: string, busy: () => CliError)
 }
 
 /** Hold the claim while fn runs. Briefly retry passing filesystem refusals. */
-async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError): Promise<T> {
+export async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError): Promise<T> {
   const busy = refused ?? (() => new CliError("kit_busy", "Another rightnow command is running a step of this kit.", "refused", `Wait for it to finish, then run this again. If none is running, remove ${path}.`));
   const line = ownerLine();
   const key = heldKey(path);
@@ -1840,12 +1900,14 @@ export const PRIVATE_OFFLINE = ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HU
 /**
  * The caches (kit/uk.ts SERVE_CACHES) a private kit's step names: serve and the warm step (which starts serve.sh) the
  * engine's serve cache, rollback the stock cache, and each of the three the driver's cache when the kit warms. verify
- * keeps its own work folder. A public kit names the engine's alone: an engine loads the cache it finds as code, so one
- * that came with a copied kit folder is never read. Its driver cache stays in the kit folder, where its own verify reads it.
+ * keeps its own work folder. An engine and a driver load the cache they find as code, so none is ever read from the kit's
+ * folder, which others may have had in their hands.
  */
 function privateCaches(kit: LocalKit, name: ProgramName): ServeCache[] {
-  if (name === "verify") return [];
-  return [name === "rollback" ? "rollback" : "serve", ...(kit.uk.private_model && kit.uk.warm ? ["nvcache" as const] : [])];
+  const driver = kit.uk.warm ? ["nvcache" as const] : [];
+  // A public kit's check reads the driver's cache that the warm step made. A private kit's keeps to its own work folder.
+  if (name === "verify") return kit.uk.private_model ? [] : driver;
+  return [name === "rollback" ? "rollback" : "serve", ...driver];
 }
 
 /**
@@ -1879,7 +1941,9 @@ export function ensurePrivateCaches(kit: LocalKit, name: ProgramName): string | 
     for (const c of privateCaches(kit, name)) ensureServeCache(kit.manifest.kit_id, c);
   } catch (e) {
     if (kit.uk.private_model) throw e;
-    return mkdtempSync(join(tmpdir(), SPARE_CACHE));
+    const spare = mkdtempSync(join(tmpdir(), SPARE_CACHE));
+    for (const c of privateCaches(kit, name)) mkdirSync(join(spare, c), { mode: 0o700 });
+    return spare;
   }
   return undefined;
 }
@@ -1892,7 +1956,11 @@ export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: strin
   }
   // A private kit's offline names and caches (runStep makes the caches before the start).
   Object.assign(out, privateStepEnv(kit, name));
-  if (!kit.uk.private_model) for (const c of privateCaches(kit, name)) out.KIT_CACHE = cache ?? serveCache(kit.manifest.kit_id, c);
+  if (!kit.uk.private_model) for (const c of privateCaches(kit, name)) {
+    const at = cache === undefined ? serveCache(kit.manifest.kit_id, c) : join(cache, c);
+    if (c === "nvcache") Object.assign(out, { KIT_NVCACHE: at }, name !== "verify" && { CUDA_CACHE_PATH: at });
+    else out.KIT_CACHE = at;
+  }
   // No start leaves bytecode beside a file this CLI checked (dropBytecode removed what was there).
   out.PYTHONDONTWRITEBYTECODE = "1";
   if (name === "serve" || name === "rollback") {
@@ -1922,6 +1990,11 @@ export function stepEnv(env: Env, kit: LocalKit, name: ProgramName, model: strin
  * GPUs an engine is loading onto read idle until it is up, so reading them cannot tell two steps of this process apart.
  */
 let gpuSteps = 0;
+/** Hold the GPUs for `fn`: gpuGuard refuses another step of this process meanwhile. */
+export async function gpuStep<T>(fn: () => Promise<T>): Promise<T> {
+  gpuSteps++;
+  try { return await fn(); } finally { gpuSteps--; }
+}
 
 /**
  * The cards a list of visible devices gives a step, read against the GPUs read here: an index names the card of that
@@ -1957,7 +2030,7 @@ function deviceOrdinals(value: string): number[] | null {
 }
 
 /** An unread utilization check can be waived. A selection too small to run the kit cannot. */
-function visibleCards(machine: Pick<Report, "gpu" | "gpus">, env: Env) {
+export function visibleCards(machine: Pick<Report, "gpu" | "gpus">, env: Env) {
   const name = machine.gpu?.vendor === "amd" ? "HIP_VISIBLE_DEVICES" : "CUDA_VISIBLE_DEVICES";
   const listed = env[name] ?? (name === "HIP_VISIBLE_DEVICES" ? env.CUDA_VISIBLE_DEVICES : undefined);
   const gpus = machine.gpus ?? [];

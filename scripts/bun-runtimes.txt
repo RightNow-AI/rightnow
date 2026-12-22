@@ -1,0 +1,13 @@
+# The Bun programs the release is built with and carries, by their bytes: sha256 of the archive, sha256 of the program in
+# it, the archive's name, the release target. Bun 1.4.2.
+# Read on 2026-12-22 from two places that do not depend on each other, which gave the same programs byte for byte:
+#   the archives of github.com/oven-sh/bun, release bun-v1.4.2 (each also matches that release's SHASUMS256.txt)
+#   the packages @oven/bun-<platform> 1.4.2 of registry.npmjs.org (each matches the registry's own sha512)
+# A new Bun version is a new table, read the same way. Never take a value from the page the archive comes from alone.
+c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f a83d263767d839e4d2649ca8e35d07159c7afc99afdc96d731ced29e056dda0c bun-linux-x64-baseline linux-x64
+54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7 616f267a34278ff5ac282df37ffdfba1d7141f4f6926bca99af2cd6ef3ad32b1 bun-linux-aarch64 linux-arm64
+76e1db84e98f22f78de0a87e309bfbbf297732847f9720db36750646c85c8c18 16b72935ffd7a503b978c186874539c92aade4e3515b70a5abf5db2581fdef7d bun-linux-x64-musl-baseline linux-x64-musl
+71760b6c8ea30623b81a4907cb815d48e2ea266f2e73e751534a44a0607950df 1101cd0aa92ea214c2aaf4bb3761ca3c76a90aae0e6f94c07efb4e8c4f18a8fc bun-linux-aarch64-musl linux-arm64-musl
+90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f 35d20dd0263e5c950194434b925454fdfa9ba6e4467da960410fa05b08a7a5b5 bun-darwin-aarch64 darwin-arm64
+bad5bbd6cf14d0980d115f5954c9ff904df619d5e994d2da1ffccd3f316300b0 2fa513af22ac59e03aae640cad302e73cb1ddb0f6398501e2ddccf7dcd613596 bun-darwin-x64-baseline darwin-x64
+78c221c2376f79731ccf4e4af0b3bb46d81fefa3296c5abee09ad8a1b21e68c6 15277c59ccd6c6c20f8dc9716c2b59c1776320d606b6a8658f70be8799519ca4 bun-windows-x64-baseline windows-x64

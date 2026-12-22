@@ -6,22 +6,15 @@ import { CliError, usage } from "./errors.ts";
 import { nextLine, nextStep, type Next } from "./output.ts";
 import { check, nowUtc, type Trace } from "../trace/trace.ts";
 
-/** After a trace is written: show what it would send, then send it to a run. The run's id is the agent's or the person's to fill. */
-export function traceNext(file: string, sha256?: string): Next[] {
-  const at = { name: "file", value: file };
-  // A new file alone identifies no account. Keep placeholders in the person's example only.
-  const scope = sha256 ? { "workspace-id": "WORKSPACE_ID", workspace: "SLUG" } : {};
-  return [nextStep(["trace", "show"], at), nextStep(["trace", "upload"], at, { run: "<run id>", ...scope, "trace-sha256": sha256 })];
+/** After a trace is written: show what it holds. */
+export function traceNext(file: string): Next[] {
+  return [nextStep(["trace", "show"], { name: "file", value: file })];
 }
 
-/**
- * What to run after a trace is written, in a person's words. A trace that will not fit one upload names no upload
- * step: that upload is refused for certain, and the way on is the shorter trace its size text names.
- */
-export function traceNextText(where: string, fits = true, sha256?: string): { next: Next[]; text: string } {
-  const next = traceNext(where, sha256);
-  if (!fits) return { next: [next[0]!], text: `\n\nCheck what it holds: ${nextLine(next[0]!)}` };
-  return { next, text: `\n\nReview a sample\n${nextLine(next[0]!)}\nUse the original workspace ID and slug from whoami.\nOnly with approval for every row, before the run starts\n${nextLine(next[1]!)}` };
+/** What to run after a trace is written, in a person's words. */
+export function traceNextText(where: string): { next: Next[]; text: string } {
+  const next = traceNext(where);
+  return { next, text: `\n\nReview a sample\n${nextLine(next[0]!)}` };
 }
 
 /** The trace file's shape: one row a line keeps a large trace readable with head and diff. */

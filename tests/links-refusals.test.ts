@@ -429,17 +429,17 @@ describe("a run of another workspace than the person's default (workspace B)", (
     }
   });
 
-  test("a withdraw names the page its answer names, and a stop, which reads and sends nothing, hands over the run's page", async () => {
+  test("a withdraw names the page its answer names, and a stop, which sends nothing, hands over the run's page", async () => {
     // Only the person ends a run: each runs in their own terminal, answered y if anything asks.
     try {
       api.stopAnswer = { status: 200, body: { state: "measuring", kit_state: "locked", run_url: PAGE_B, stop: { requested_at: "2026-12-07T09:00:00Z" } } };
-      const sent = api.seen.length;
+      api.seen.length = 0;
       const stop = await inTerminal(["stop", RUN_B], "y\r");
       expect(stop.code).toBe(3);
       expect(stop.screen).toContain(runPage(RUN_B));
       expect(stop.screen).not.toContain("Stop requested");
-      // Nothing was read or sent for it: the run page is where a run is stopped.
-      expect(api.seen.length).toBe(sent);
+      // Nothing was sent for it: the run page is where a run is stopped.
+      expect(api.seen.filter(x => x.method !== "GET")).toEqual([]);
       // withdraw reads the order before its question: this one waits on its payment, so the question comes.
       api.runAnswers.set(RUN_B, { state: "waiting", waiting_on: "payment" });
       api.withdrawAnswer = { status: 200, body: { state: "failed", kit_state: "locked", waiting_on: "none", step: { code: "ended", who: "nobody", until_utc: null }, withdrawn_reason: "person", run_url: PAGE_B } };

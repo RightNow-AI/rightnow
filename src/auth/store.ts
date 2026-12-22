@@ -416,24 +416,29 @@ export function withProfilePathChecks<T>(work: () => T): T {
 }
 
 /** Other users may read a shared parent, but must not be able to replace
- * the collection inside it. Never modify permissions on a supplied parent. */
-export function safeProfileParent(path: string): boolean {
-  if (process.platform !== "win32") return false;
+ * the collection inside it. Never modify permissions on a supplied parent.
+ * Who else owns it or may write in it, as Windows' list names them (a SID or
+ * its two letters). [] when nobody may. null when that could not be read. */
+export function otherParentWriters(path: string): string[] | null {
+  if (process.platform !== "win32") return null;
   const identity = profileIdentity.getStore();
   const sid = identity === undefined ? currentUserSid() : identity;
-  if (!sid) return false;
+  if (!sid) return null;
   const trusted = new Set([...userNames(sid), ...MACHINE_OWNERS]);
   const owner = folderOwner(path);
-  if (!owner || !trusted.has(owner)) return false;
+  if (!owner) return null;
+  if (!trusted.has(owner)) return [owner];
   const permissions = readDacl(path);
-  if (!permissions?.aces.length) return false;
-  return permissions.aces.every(a => {
-    if (a.type === "D" || a.flags.match(/../g)?.includes("IO") || trusted.has(a.sid)) return true;
-    if (a.type !== "A") return false;
+  if (!permissions?.aces.length) return null;
+  const others = new Set<string>();
+  for (const a of permissions.aces) {
+    if (a.type === "D" || a.flags.match(/../g)?.includes("IO") || trusted.has(a.sid)) continue;
+    if (a.type !== "A") return null;
     // Read, execute, synchronize and read control only. Unknown forms fail closed.
-    if (/^0x[0-9a-f]{1,8}$/i.test(a.rights)) return (Number(a.rights) & ~0xa01200a9) === 0;
-    return /^(?:GR|GX|FR|FX|RC)+$/.test(a.rights);
-  });
+    const reads = /^0x[0-9a-f]{1,8}$/i.test(a.rights) ? (Number(a.rights) & ~0xa01200a9) === 0 : /^(?:GR|GX|FR|FX|RC)+$/.test(a.rights);
+    if (!reads) others.add(a.sid);
+  }
+  return [...others];
 }
 
 /** Read an existing profile path without changing it. Only the two roots

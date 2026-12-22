@@ -167,7 +167,7 @@ describe("an agent shell's login: the browser first, the page at once", () => {
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, approve_by: "workspace_owner", scope: "optimizations:request", new_code: true });
     expect(r.doc.data.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
     // The block a person reads: the page, who presses Allow, and the one command that waits for it.
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: BROWSER_SAY, wait_command: "rightnow login --wait 90 --request --json" });
+    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), wait_command: "rightnow login --wait 90 --request --json" });
     expect(count("/device/code")).toBe(codes);
     // The push carried the order scope and the agent's label.
     expect(api.pars.at(-1)).toMatchObject({ scope: "optimizations:request", device_label: "Claude Code" });
@@ -197,7 +197,7 @@ describe("an agent shell's login: the browser first, the page at once", () => {
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(5_000);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, scope: "optimizations" });
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: BROWSER_SAY, wait_command: "rightnow login --wait 90 --json" });
+    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), wait_command: "rightnow login --wait 90 --json" });
     // The same line again, as the guide names it, waits on the page: here the Allow comes 1.5 s in.
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     const again = cli(AGENT, config, "login", "--json");

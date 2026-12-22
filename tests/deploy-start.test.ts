@@ -119,7 +119,7 @@ describe("after the start, while the kit deploy started still runs", () => {
       expect(r).toMatchObject({ exit: "refused", data: { state: "not_verified", why: "selection_changed", rollback_line: null } });
       expect(r.text).not.toContain("--start");
       expect(r.text).not.toContain("kit serve");
-      expect(r.next).toBeUndefined();
+      expect(r.next).toMatchObject([{ tool: "rightnow_kit_verify", arguments: { dir, last: true } }]);
     }
     expect(s.calls.reserved).toEqual([]);
     expect(s.calls.spawn).toEqual([]);
@@ -363,7 +363,7 @@ describe("deploy --start --yes", () => {
     const ready = await deploy({ id: OTHER, dir: home, io: shell }, ofB, s.sys);
     const line = (ready.data as { lines: { line: string }[] }).lines[0]!.line;
     // The start line names B's own kit folder, so run as printed it opens B's kit at once and asks RightNow nothing.
-    expect(line).toBe(`rightnow deploy ${OTHER} --dir ${pathWord(kitB)} --model /models/m --start --yes`);
+    expect(line).toBe(`rightnow deploy ${OTHER} --dir ${pathWord(kitB)} --model /models/m --start --yes --no-send`);
     pulls.length = 0;
     const b = await deploy({ id: OTHER, dir: kitB, io: shell, start: true, yes: true, port: 9001 }, ofB, s.sys);
     expect(pulls).toEqual([]);
@@ -422,13 +422,13 @@ describe("deploy --start --yes", () => {
     const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true, port: 8123 }, steps(), s.sys));
     expect(e.code).toBe("start_refused");
     // The line carries the folder and the model this deploy used, so it starts the very kit that was verified.
-    const line = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --start --yes --port 8123`;
+    const line = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --start --yes --port 8123 --no-send`;
     expect(e.data).toEqual({ line });
     expect(e.hint).toContain(line);
     expect(s.calls.spawn).toEqual([]);
     // With --gpu too, and with no --port none is added.
     const g = await refused(deploy({ id: RUN, dir, gpu: "b200", model: "/data/models/x", io: shell, start: true, yes: true }, steps(), s.sys));
-    expect(g.data).toEqual({ line: `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /data/models/x --gpu b200 --start --yes` });
+    expect(g.data).toEqual({ line: `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /data/models/x --gpu b200 --start --yes --no-send` });
   });
 
   test("--start needs --yes typed with it, and --yes or --port alone are usage errors", async () => {
@@ -441,7 +441,7 @@ describe("deploy --start --yes", () => {
     // reads it plainly.
     const s = system();
     const e = await refused(deploy({ id: RUN, dir, model: "/models/m", gpu: "b200", port: 8123, io: shell, start: true }, steps(), s.sys));
-    const line = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --gpu b200 --start --yes --port 8123`;
+    const line = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --gpu b200 --start --yes --port 8123 --no-send`;
     expect([e.code, e.message]).toEqual(["usage", "--start needs --yes with it."]);
     // The kit may start beside their server or in its place (a kit that needs every GPU here): the hint says neither.
     expect(e.hint).toBe(`Type both only after the person said yes to starting the kit: ${line}`);
@@ -789,7 +789,9 @@ describe("deploy --start reads the kit's own health address and the kept verify 
         const e = await refused(start);
         expect(e).toMatchObject({ code: "start_refused", exit: "refused" });
         expect(e.hint ?? "").not.toMatch(/kit serve|--start/);
-        expect(e.next).toBeUndefined();
+        // One local read of the same folders. Nothing that measures, sends or starts.
+        expect(e.next).toHaveLength(1);
+        expect(e.next![0]!.arguments).toEqual({ dir, model, ...(e.next![0]!.tool === "rightnow_kit_check" ? {} : { last: true }) });
         if (["fit", "unread", "saved-unread"].includes(change)) {
           expect(e.hint).toContain(change === "fit" ? "engine differs" : "could not confirm the installed engine version");
           expect(e.hint).toContain("This kit needs vllm 0.11.0.");
@@ -1077,7 +1079,7 @@ describe("from verified to serving: root inside a container, the health address,
         "The kit needs 1 free GPU and 0 are free. Run it when enough are free, or ask the person.", { data: { free_gpus: [], busy_gpus: [0], needs: need } });
     } });
     const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true }, steps(), busy.sys));
-    const line = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --start --yes`;
+    const line = `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /models/m --start --yes --no-send`;
     expect(needs).toEqual([1]);
     expect([e.code, e.exit, e.message]).toEqual(["needs_free_gpu", "machine", "The kit needs 1 free GPU here, and none is free."]);
     expect(e.data).toEqual({ free_gpus: [], busy_gpus: [0], needs: 1, run: RUN });
@@ -1127,7 +1129,8 @@ describe("from verified to serving: root inside a container, the health address,
       const out: string[] = [];
       expect(emit({ ...shell, json, out: (line) => void out.push(line) }, r)).toBe(7);
       expect(out).toHaveLength(1);
-      if (json) expect(JSON.parse(out[0]!)).toEqual({ ok: true, command: "deploy", schema: RESULT_SCHEMA, exit: 7, data: pending });
+      if (json) expect(JSON.parse(out[0]!)).toEqual({ ok: true, command: "deploy", schema: RESULT_SCHEMA, exit: 7,
+        exit_means: "There is no final answer yet, and data says what is known. This command did not fail.", data: pending });
       else {
         expect(out[0]).toContain("still running");
         expect(out[0]).toContain("Wait before starting stock");
@@ -1174,7 +1177,7 @@ describe("from verified to serving: root inside a container, the health address,
     const r = await deploy({ id: RUN, dir: kit("switch-port"), io: shell }, all(2), taken.sys);
     const lines = (r.data as { lines: { name: string; line: string | null }[] }).lines;
     const start = lines.find((l) => l.name === "start_kit")!.line!;
-    expect(start).toEndWith("--start --yes");
+    expect(start).toEndWith("--start --yes --no-send");
     expect(r.data).toMatchObject({ state: "ready", switch: true, port: 8001, kit_port: 8001, health_url: "http://127.0.0.1:8001/health" });
     // Its row says the port must be free too, and the person's clients keep their port.
     expect(r.text).toContain("runs in your own terminal, once those GPUs are free\n                  and port 8001 is free too");
@@ -1196,7 +1199,7 @@ describe("from verified to serving: root inside a container, the health address,
     const r = await deploy({ id: RUN, dir: kit("portfull"), io: shell }, steps(), full.sys);
     expect(r.data).toMatchObject({ state: "ready", port: null, kit_port: 8001, health_url: null });
     const lines = (r.data as { lines: { name: string; line: string | null }[] }).lines;
-    expect(lines[0]!.line).toEndWith("--start --yes --port FREE_PORT");
+    expect(lines[0]!.line).toEndWith("--start --yes --port FREE_PORT --no-send");
     expect(r.data).toMatchObject({ serve_line: expect.stringMatching(/--port FREE_PORT$/), rollback_line: expect.stringMatching(/--port FREE_PORT$/) });
     expect(r.text).toContain("port 8001 is taken here, and so is every port up to 8101:");
     expect(r.text).not.toContain("point your traffic at port 8001");
@@ -1289,7 +1292,7 @@ describe("--no-send holds through every line deploy hands on", () => {
     const st: DeploySteps = { ...steps(), verifyLast: async () => ok({ run_id: RUN, kit_dir: dir, model_folder: "/models/m", sha256, program: { verdict: "verified" }, posted: false }) };
     const first = await deploy({ id: RUN, dir, io: shell, start: true, yes: true }, st, s.sys);
     expect(first.data).toMatchObject({ state: "started" });
-    const r = await deploy({ id: RUN, dir, io: shell }, st, s.sys);
+    const r = await deploy({ id: RUN, dir, io: shell, post: true }, st, s.sys);
     expect(r.data).toMatchObject({ state: "ready", started: { pid: 4242 }, posted: false });
     expect(r.next?.[0]?.arguments).toEqual({ dir, model: "/models/m", last: true, post: true, "report-sha256": sha256 });
     expect(r.text).toContain(`--last --post --report-sha256 ${sha256}`);
@@ -1358,8 +1361,8 @@ describe("--no-send holds through every line deploy hands on", () => {
     expect(e.code).toBe("model_files_missing");
     expect(e.hint).toContain("--detach");
     sendsNothing(e);
-    // Without --no-send the same line still sends when it ends.
-    const sends = await refused(deploy({ id: RUN, dir: kit("ns-files-send"), io }, s, system().sys));
+    // Only with --post does the same line send when it ends.
+    const sends = await refused(deploy({ id: RUN, dir: kit("ns-files-send"), io, post: true }, s, system().sys));
     expect(sends.hint).toContain("--post --detach");
   });
 });

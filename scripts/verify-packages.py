@@ -89,13 +89,18 @@ def tarball_name(name, version):
 # ---- the signed release --------------------------------------------------------------------------------------------
 
 # Files a signed SHA256SUMS may also list beside the binaries and the notices: the agent guide (from 2.1.1) and the bill
-# of materials (from 2.6.17). The packages carry neither: each one is only held to the list as signed.
-LISTED_WHEN_SENT = {"agent-guide.md", "rightnow-cli.cdx.json"}
+# of materials (from 2.6.17), and the two installers (from 2.6.26, both or neither). The packages carry none of them:
+# each one is only held to the list as signed.
+INSTALLERS = {"install.sh", "install.ps1"}
+# This checker and the launcher of npm's package (from 2.6.27, both or neither).
+TOOLS = {"verify-packages.py", "launcher.cjs"}
+LISTED_WHEN_SENT = {"agent-guide.md", "rightnow-cli.cdx.json"} | INSTALLERS | TOOLS
 
 
 def read_sums(sums_bytes):
     """The signed SHA256SUMS as a name -> sha256 map: exactly one binary per known platform and the notices, and the
-    agent guide (from 2.1.1) and the bill of materials (from 2.6.17) when it lists them, as release-check.ts reads it."""
+    agent guide (from 2.1.1), the bill of materials (from 2.6.17) and both installers (from 2.6.26) when it lists them,
+    as release-check.ts reads it."""
     sums = {}
     for line in sums_bytes.decode("utf-8").splitlines():
         m = re.fullmatch(r"([0-9a-f]{64}) [ *](\S+)", line)
@@ -103,6 +108,8 @@ def read_sums(sums_bytes):
             raise Refused("SHA256SUMS: a line that is not one sha256 and one new name: " + json.dumps(line))
         sums[m.group(2)] = m.group(1)
     want = {binary_name(p) for p in PLATFORMS} | {"THIRD-PARTY-NOTICES.txt"}
+    for both in (INSTALLERS, TOOLS):
+        want |= both if both & set(sums) else set()
     odd = (want - set(sums)) | (set(sums) - want - LISTED_WHEN_SENT)
     if odd:
         raise Refused("SHA256SUMS names " + ", ".join(sorted(odd)) + " unlike the platforms this checker knows")

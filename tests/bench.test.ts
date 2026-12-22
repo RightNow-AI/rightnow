@@ -1,9 +1,9 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
-import { BENCH_COMMAND, endpointWord, percentile, RANDOM_WORDS } from "../src/bench/bench.ts";
+import { BENCH_COMMAND, BENCH_RULES, endpointWord, percentile, RANDOM_WORDS } from "../src/bench/bench.ts";
 import { commandLine, type AgentEvent, type Io } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
 import { marks } from "../src/core/style.ts";
@@ -92,6 +92,11 @@ afterAll(() => {
 
 let dir = "";
 
+// What these cases look at is the counting itself: no warming, no look at the asker, and 16 requests are enough.
+const rules = { ...BENCH_RULES };
+beforeAll(() => { Object.assign(BENCH_RULES, { warm_ms: 0, asker_ms: 0, least_requests: 16, least_ms: 0, failed: 1 }); });
+afterAll(() => { Object.assign(BENCH_RULES, rules); });
+
 /** Every load line a bench writes carries these numbers. */
 function lineOf(events: AgentEvent[], concurrency: number): { ok: number; ttft: number; tok: number; total: number } {
   const e = events.find((x) => x.event === "bench_load" && x.concurrency === concurrency)!;
@@ -121,7 +126,7 @@ describe("rightnow bench", () => {
     expect(data.loads[1]!.ok).toBe(16); // max(16, 4 * 2)
     // events and human lines carry the loads: what is measured first, then one done line per load (no terminal: no running line)
     expect(lineOf(r.events, 2).ok).toBe(16);
-    expect(r.errLines[0]).toBe(`${marks().going} Measuring served/model at loads 1, 2`);
+    expect(r.errLines[0]).toBe(`${marks().going} Measuring served/model at loads 1, 2, up to 20 s`);
     expect(r.errLines).toHaveLength(3);
     expect(r.errLines[2]!.startsWith(`${marks().done} load 2  16 requests, 0 errors, `)).toBe(true);
     expect(r.errLines[2]!).toMatch(/, [0-9.]+ ms a token$/);
@@ -149,7 +154,7 @@ describe("rightnow bench", () => {
     delete process.env.TERM;
     try {
       const r = await runBench(["bench", "--url", `http://127.0.0.1:${up.serve.port}`, "--model", "m", "--loads", "1", "--requests", "1", "--input-tokens", "16", "--output-tokens", "8", "--seconds", "10"], { out: false, err: true });
-      expect(r.errLines[0]).toBe(`${marks().going} Measuring m at load 1`);
+      expect(r.errLines[0]).toBe(`${marks().going} Measuring m at load 1, up to 10 s`);
       expect(r.errLines[1]).toBe(`${marks().going} load 1  1 request, up to 10 s`);
       // Up one line and clear it, then the done line, green.
       expect(r.errLines[2]!.startsWith(`\u001b[1A\u001b[2K\u001b[32m${marks().done} load 1  1 request, 0 errors, `)).toBe(true);
@@ -202,7 +207,7 @@ describe("rightnow bench", () => {
     const errLines: string[] = [];
     const failed = await BENCH_COMMAND.run(run(["bench", "--url", `http://127.0.0.1:${up.serve.port}`, "--model", "m", "--loads", "1", "--requests", "2", "--input-tokens", "16", "--output-tokens", "8", "--seconds", "10"]), { out: () => {}, err: (s) => errLines.push(s), json: false }).catch((x) => x);
     expect(failed).toBeInstanceOf(CliError);
-    expect(errLines).toEqual([`${marks().going} Measuring m at load 1`, `${marks().failed} load 1  2 requests, 2 errors`]);
+    expect(errLines).toEqual([`${marks().going} Measuring m at load 1, up to 10 s`, `${marks().failed} load 1  2 requests, 2 errors`]);
   }, 40000);
 
   test("no prompt word of either list appears in any output", async () => {
@@ -266,6 +271,7 @@ describe("rightnow bench", () => {
     const bad: [string, string][] = [
       ["--loads", "0,8"],
       ["--loads", "1,8,32,64,128,256,512"],
+      ["--loads", "257"],
       ["--input-tokens", "8"],
       ["--output-tokens", "4"],
       ["--requests", "10001"],

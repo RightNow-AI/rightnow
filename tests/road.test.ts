@@ -68,7 +68,7 @@ test("--version --json names the version this build is (docs/commands.json carri
   expect(r.doc.data?.version).toBe(VERSION);
 });
 
-test("sign in, runs, trace import, check, upload, kit pull refused, sign out: through the CLI's entry", async () => {
+test("sign in, runs, trace import, check, show, kit pull refused, sign out: through the CLI's entry", async () => {
   // Sign in as an agent does: the first call returns the code at once, the person approves, the second call finishes.
   const started = await rightnow("login", "--wait", "0");
   expect(started.doc.ok).toBe(true);
@@ -86,33 +86,29 @@ test("sign in, runs, trace import, check, upload, kit pull refused, sign out: th
   expect(run.code).toBe(0);
   expect(JSON.stringify(run.doc.data)).toContain(RUN);
 
-  // A trace from their own request log: made, checked and sent; the log's prompts never leave.
+  // A trace from their own request log: made, checked and shown here; nothing of it leaves.
   const trace = join(dir, "trace.json");
   expect((await rightnow("trace", "import", join(dir, "requests.jsonl"), "--out", trace, "--engine", "vllm")).code).toBe(0);
   expect(readFileSync(trace, "utf8")).not.toContain(SECRET);
   expect((await rightnow("trace", "check", trace)).code).toBe(0);
-  const dry = await rightnow("trace", "upload", trace, "--run", RUN, "--dry-run");
-  expect(dry.code).toBe(0);
-  expect(api.traces.has(RUN)).toBe(false);
-  const sent = await rightnow("trace", "upload", trace, "--run", RUN);
-  expect(sent.code).toBe(0);
-  expect(JSON.parse(api.traces.get(RUN)!.toString("utf8"))).toEqual(JSON.parse(readFileSync(trace, "utf8")));
+  expect((await rightnow("trace", "show", trace)).code).toBe(0);
 
   // The stand-in signs its kit with a test key the release does not pin, so the entry refuses it and unpacks nothing.
   const kits = join(dir, "kits");
   mkdirSync(kits);
   const pull = await rightnow("kit", "pull", RUN, "--dir", kits);
+  expect(api.reports).toEqual([]);
   expect(pull.doc.error?.code).toBe("kit_key_unknown");
   expect(pull.code).toBe(3);
   // Claiming a pinned key's name does not help: the signature is checked against the pinned key itself.
   api.kits.set(RUN, makeKit(RUN, [{ path: "manifest.json", data: ukManifest(RUN) }], { keyId: "kit-2026-12-a" }));
-  const forged = await rightnow("kit", "pull", RUN, "--dir", kits);
+  const forged = await rightnow("kit", "pull", RUN, "--dir", kits, "--post");
   expect(forged.doc.error?.code).toBe("kit_signature_bad");
   expect(forged.code).toBe(3);
   expect(api.archiveHits).toBe(0);
   expect(existsSync(join(kits, `kit-kit_${RUN}`))).toBe(false);
-  // Each refusal told RightNow its closed code, and nothing else.
-  expect(api.reports.map((r) => r.body)).toEqual(['{"code":"kit_key_unknown"}', '{"code":"kit_signature_bad"}']);
+  // Only the refusal with --post told RightNow its closed code, and nothing else.
+  expect(api.reports.map((r) => r.body)).toEqual(['{"code":"kit_signature_bad"}']);
 
   expect((await rightnow("logout")).code).toBe(0);
   expect(api.revoked.map(t => t.slice(0, 3))).toEqual(["at_", "rt_"]);
@@ -130,7 +126,6 @@ test("sign in, runs, trace import, check, upload, kit pull refused, sign out: th
     "POST /device/token",
     "POST /optimizations/{id}/kit/report",
     "POST /token/revoke",
-    "PUT /optimizations/{id}/trace",
   ]);
   const host = (process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? "").toLowerCase();
   const user = (process.env.USERNAME ?? process.env.USER ?? "").toLowerCase();

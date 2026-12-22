@@ -179,12 +179,12 @@ export function exactDecimal(source: string, value: number): boolean {
   return normalized(source) === normalized(printed);
 }
 
-export function num(p: Parsed, name: string, min: number, max: number): number | undefined {
+export function num(p: Parsed, name: string, min: number, max: number, hint?: string): number | undefined {
   const v = str(p, name);
   if (v === undefined) return undefined;
   if (!/^[0-9]+(\.[0-9]+)?$/.test(v)) throw usage(`--${name} must be a number.`);
   const n = Number(v);
-  if (n < min || n > max) throw usage(`--${name} must be between ${min} and ${max}.`);
+  if (n < min || n > max) throw usage(`--${name} must be between ${min} and ${max}.`, hint);
   if (!exactDecimal(v, n)) throw usage(`--${name} would lose precision. Use fewer significant digits.`);
   return n;
 }

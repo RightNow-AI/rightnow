@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { store, type BrowserPending } from "../src/auth/store.ts";
 import { COMMANDS, find, type Command } from "../src/commands.ts";
@@ -105,6 +105,30 @@ test("a version-only server offers a connection check even without host filterin
   } finally { expect(await host.close()).toBe(0); }
 });
 
+test("a read-only server offers the tools that read, and answers no other", async () => {
+  const seen = api.seen.length;
+  const host = mcpServer({ RIGHTNOW_CONFIG_DIR: join(dir, "empty"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: api.url },
+    ["mcp", "--read-only"]);
+  try {
+    host.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+    expect((await host.reply(1, 5000))!.msg.result.instructions).toContain("Only the RightNow tools that read are available here.");
+    host.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    host.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    const tools: { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[] = (await host.reply(2, 5000))!.msg.result.tools;
+    expect(tools.every((t) => t.annotations.readOnlyHint && !t.annotations.destructiveHint)).toBe(true);
+    const names = tools.map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining(["rightnow_version", "rightnow_guide", "rightnow_run", "rightnow_logs", "rightnow_kit_status", "rightnow_kit_check"]));
+    // Whatever signs in, sends, downloads, measures or starts is not there, and naming it reaches nothing.
+    const acting = ["rightnow_login", "rightnow_logout", "rightnow_check", "rightnow_optimize", "rightnow_kit_pull", "rightnow_kit_verify", "rightnow_kit_warm", "rightnow_deploy", "rightnow_update", "rightnow_bench", "rightnow_trace_upload", "rightnow_trace_record"];
+    for (const [i, name] of acting.entries()) {
+      expect(names).not.toContain(name);
+      host.send(call(10 + i, name, {}));
+      expect((await host.reply(10 + i, 5000))!.msg.error).toMatchObject({ code: -32602, message: "Unknown tool." });
+    }
+    expect(api.seen.length).toBe(seen);
+  } finally { expect(await host.close()).toBe(0); }
+});
+
 test("a plan-only process refuses the live check even with a populated host environment", async () => {
   const seen = api.seen.length;
   const host = mcpServer({ RIGHTNOW_CONFIG_DIR: join(dir, "empty"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: api.url,
@@ -143,9 +167,8 @@ test("MCP rejects a pasted RUN_ID before a workspace read or kit action", async 
     RIGHTNOW_API_URL: `http://127.0.0.1:${endpoint.port}`,
   });
   try {
-    for (const [index, tool] of ["run", "logs", "kit_pull", "deploy", "stop", "withdraw", "trace_upload"].entries()) {
-      const args = tool === "trace_upload" ? { file: join(dir, "missing.json"), run: "RUN_ID" }
-        : tool === "kit_pull" ? { dir: join(dir, "missing"), id: "RUN_ID" } : { id: "RUN_ID" };
+    for (const [index, tool] of ["run", "logs", "kit_pull", "deploy", "stop", "withdraw"].entries()) {
+      const args = tool === "kit_pull" ? { dir: join(dir, "missing"), id: "RUN_ID" } : { id: "RUN_ID" };
       host.send(call(index, "rightnow_" + tool, args));
       const result = (await host.reply(index, 5000))?.msg.result;
       expect(result?.isError, tool).toBe(true);
@@ -258,19 +281,6 @@ async function devicePair(on: Fake = api): Promise<{ access_token: string; refre
 
 const inAnHour = () => new Date(Date.now() + 3_600_000).toISOString();
 
-/** A trace file of two requests, checked by rightnow_trace_import the way an agent makes one. */
-async function traceFile(name: string): Promise<string> {
-  const log = join(dir, `${name}-log.jsonl`);
-  writeFileSync(log, [0, 1].map((i) => JSON.stringify({ time: `2026-12-13T00:00:0${i}Z`, prompt_tokens: 100 + i, completion_tokens: 40 })).join("\n") + "\n");
-  const out = join(dir, `${name}-trace.json`);
-  const r = (await callTool(find(["trace", "import"])!.cmd, { file: log, out })) as any;
-  expect(r.isError).toBe(false);
-  return out;
-}
-
-/** How many trace uploads to this run reached the stand-in, refused or taken. */
-const tracePuts = (run: string) => api.seen.filter((x) => x.method === "PUT" && x.path === `/optimizations/${run}/trace`).length;
-
 // Let the workspace read succeed. Expire just this synthetic pair at its first submission
 // so the renewal still tests the in-flight order, not a failure before it could be sent.
 function expireOnOrder(token: string) {
@@ -283,6 +293,18 @@ function expireOnOrder(token: string) {
     }
   }(previous);
   return () => { api.expired = previous; };
+}
+
+// The same for a token RightNow stops taking at its first submission, as when another process renewed the pair.
+function refuseOnOrder(token: string) {
+  const { tokens } = api;
+  const has = tokens.has.bind(tokens);
+  tokens.has = (value: string) => {
+    const request = api.seen.at(-1);
+    if (value === token && request?.method === "POST" && request.path === "/optimizations") tokens.delete(value);
+    return has(value);
+  };
+  return () => { tokens.has = has; };
 }
 
 test("a slow sign-in renewal saves the new pair but cannot retry Start after the wait", async () => {
@@ -327,34 +349,23 @@ async function savedRenewal(saved: { RIGHTNOW_CONFIG_DIR: string; RIGHTNOW_KEYCH
 }
 
 describe("a call the client cancelled never reaches RightNow (item 3)", () => {
-  test("an order and a trace cancelled while the sign-in refreshes send nothing, a retry meanwhile is told the call is stopping, and the sign-in stays", async () => {
-    // A sign-in from the stand-in's own device flow, its access token already at its end, so the call refreshes first. Before
-    // each cancelled call the saved pair is put back at its end, as an hour later.
+  test("an order cancelled while the sign-in refreshes sends nothing, a retry meanwhile is told the call is stopping, and the sign-in stays", async () => {
+    // A sign-in from the stand-in's own device flow, its access token already at its end, so the call refreshes first.
     const dc = (await (await fetch(`${api.url}/device/code`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_id: "rightnow-cli", scope: "optimizations" }) })).json()) as { device_code: string };
     api.approve();
     const t = (await (await fetch(`${api.url}/device/token`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ device_code: dc.device_code, client_id: "rightnow-cli" }) })).json()) as { access_token: string; refresh_token: string };
     const saved = { RIGHTNOW_CONFIG_DIR: join(dir, "config-cancel"), RIGHTNOW_KEYCHAIN: "off" };
     const { store } = await import("../src/auth/store.ts");
     await store.write({ api: api.url, access_token: t.access_token, refresh_token: t.refresh_token, expires_utc: "2026-01-01T00:00:00Z", workspace: { id: "ws_test01", name: "Test" } }, saved);
-    const ending = async () => {
-      const now = (await store.read(saved))!;
-      await store.write({ ...now, expires_utc: "2026-01-01T00:00:00Z" }, saved);
-    };
-    const log = join(dir, "cancel-log.jsonl");
-    writeFileSync(log, [0, 1].map((i) => JSON.stringify({ time: `2026-12-13T00:00:0${i}Z`, prompt_tokens: 100 + i, completion_tokens: 40 })).join("\n") + "\n");
-    const trace = join(dir, "cancel-trace.json");
     const s = mcpServer({ RIGHTNOW_API_URL: api.url, ...saved, RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" });
     const order = { model: "Qwen/Qwen3-8B", gpu: "b200", count: 1, ...selectors };
     try {
       s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
       expect(await s.reply(1, 15_000)).toBeTruthy();
-      s.send(call(2, "rightnow_trace_import", { file: log, out: trace }));
-      expect((await s.reply(2, 15_000))?.msg.result.isError).toBe(false);
       api.orders.length = 0;
       api.refreshDelayMs = 2500;
 
       // The order: cancelled once its refresh is under way, before the order could go.
-      await ending();
       const first = (await store.read(saved))!.refresh_token;
       const refreshes = api.refreshes;
       s.send(call(10, "rightnow_optimize", order));
@@ -370,19 +381,7 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
       expect(api.orders).toEqual([]);
       expect(s.seen.some((x) => x.msg.id === 10)).toBe(false);
 
-      // The trace upload: the same.
-      await ending();
-      const second = (await store.read(saved))!.refresh_token;
-      const before = api.refreshes;
-      s.send(call(20, "rightnow_trace_upload", { file: trace, run: "run_wait01" }));
-      expect(await until(() => (api.refreshes > before ? true : undefined), 10_000)).toBe(true);
-      s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 20 } });
-      await savedRenewal(saved, second);
-      await Bun.sleep(1500);
-      expect(api.traces.has("run_wait01")).toBe(false);
-      expect(s.seen.some((x) => x.msg.id === 20)).toBe(false);
-
-      // The refreshes the cancelled calls made were kept: the sign-in still orders, once.
+      // The refresh the cancelled call made was kept: the sign-in still orders, once.
       api.refreshDelayMs = 0;
       const sent = api.seen.length;
       s.send(call(30, "rightnow_optimize", order));
@@ -402,43 +401,22 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
     const pair = await devicePair();
     const saved = { RIGHTNOW_CONFIG_DIR: join(dir, "config-cancel-expired"), RIGHTNOW_KEYCHAIN: "off" };
     await store.write({ api: api.url, access_token: pair.access_token, refresh_token: pair.refresh_token, expires_utc: inAnHour(), workspace: { id: "ws_test01", name: "Test" } }, saved);
-    const endedEarly = async () => {
-      const now = (await store.read(saved))!;
-      api.expired.add(now.access_token);
-      await store.write({ ...now, expires_utc: inAnHour() }, saved);
-    };
-    const trace = await traceFile("cancel-expired");
     const s = mcpServer({ RIGHTNOW_API_URL: api.url, ...saved, RIGHTNOW_TOKEN: "", RIGHTNOW_NO_BROWSER: "1" });
     try {
       s.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
       expect(await s.reply(1, 15_000)).toBeTruthy();
-      // The first save can take longer than the former 4.5 s sleep on CI.
-      api.refreshDelayMs = 5200;
-
-      // The trace upload: its first send is refused, then the call is cancelled while the pair is renewed.
-      await endedEarly();
-      const sent = tracePuts("run_late01");
-      const before = api.refreshes;
-      s.send(call(20, "rightnow_trace_upload", { file: trace, run: "run_late01" }));
-      expect(await until(() => (api.refreshes > before ? true : undefined), 10_000)).toBe(true);
-      s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 20 } });
-      const renewed = await savedRenewal(saved, pair.refresh_token);
-      await Bun.sleep(1500);
-      expect(tracePuts("run_late01") - sent).toBe(1);
-      expect(api.traces.has("run_late01")).toBe(false);
-      expect(s.seen.some((x) => x.msg.id === 20)).toBe(false);
 
       // A two-GPU comparison: the workspace read succeeds, then the submission hears token_expired.
       api.refreshDelayMs = 3000;
       api.orders.length = 0;
       const was = api.refreshes;
       const start = api.seen.length;
-      const restore = expireOnOrder(renewed.access_token);
+      const restore = expireOnOrder(pair.access_token);
       try {
         s.send(call(30, "rightnow_optimize", { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1", ...selectors }));
         expect(await until(() => (api.refreshes > was ? true : undefined), 10_000)).toBe(true);
         s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 30 } });
-        await savedRenewal(saved, renewed.refresh_token);
+        await savedRenewal(saved, pair.refresh_token);
         await Bun.sleep(1500);
         const sent = api.seen.slice(start).filter(r => r.path === "/me" || r.path === "/optimizations");
         expect(sent.map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/optimizations"]]);
@@ -462,19 +440,20 @@ describe("a call the client cancelled never reaches RightNow (item 3)", () => {
     const saved = { RIGHTNOW_CONFIG_DIR: env.RIGHTNOW_CONFIG_DIR, RIGHTNOW_KEYCHAIN: "off" };
     const ws = { id: "ws_test01", name: "Test" };
     await store.write({ api: api.url, access_token: mine.access_token, refresh_token: mine.refresh_token, expires_utc: inAnHour(), workspace: ws }, saved);
-    api.tokens.delete(mine.access_token);
-    const trace = await traceFile("cancel-adopt");
+    const restore = refuseOnOrder(mine.access_token);
     const stop = new AbortController();
-    const sent = tracePuts("run_adopt01");
+    const asked = () => api.seen.filter((x) => x.method === "POST" && x.path === "/optimizations").length;
+    const sent = asked(), orders = api.orders.length;
     const other = (async () => {
-      await until(() => (tracePuts("run_adopt01") > sent ? true : undefined), 10_000);
+      await until(() => (asked() > sent ? true : undefined), 10_000);
       await store.write({ api: api.url, access_token: theirs.access_token, refresh_token: theirs.refresh_token, expires_utc: inAnHour(), workspace: ws }, saved);
       stop.abort();
     })();
-    const r = (await withEnv(env, () => callTool(find(["trace", "upload"])!.cmd, { file: trace, run: "run_adopt01" }, { signal: stop.signal }))) as any;
+    const r = (await withEnv(env, () => callTool(find(["optimize"])!.cmd, { model: "Qwen/Qwen3-8B", gpu: "b200:1,h200:1", ...selectors }, { signal: stop.signal }))) as any;
     await other;
-    expect(tracePuts("run_adopt01") - sent).toBe(1);
-    expect(api.traces.has("run_adopt01")).toBe(false);
+    restore();
+    expect(asked() - sent).toBe(1);
+    expect(api.orders).toHaveLength(orders);
     expect(r.structuredContent.error?.code).toBe("call_cancelled");
     // The pair taken up stays saved here.
     expect((await store.read(saved))?.refresh_token).toBe(theirs.refresh_token);
@@ -485,7 +464,7 @@ describe("a call cancelled during a pause never sends its request again", () => 
   // RightNow answers a changing request 429 or 503 with Retry-After: the CLI pauses, then sends it again. A cancel that
   // lands during the pause must stop that resend, or an order is made for a host that got no answer.
   const busy = (status: number) => {
-    const seen = { post: 0, put: 0, me: 0 };
+    const seen = { post: 0, me: 0 };
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -495,7 +474,6 @@ describe("a call cancelled during a pause never sends its request again", () => 
           return Response.json({ workspace, scope: "optimizations:request" });
         }
         if (req.method === "POST") seen.post += 1;
-        if (req.method === "PUT") seen.put += 1;
         if (req.method === "GET") return Response.json({ error: "not_found", message: "Not found." }, { status: 404 });
         return Response.json({ error: "busy", message: "Busy." }, { status, headers: { "Retry-After": "2" } });
       },
@@ -519,24 +497,6 @@ describe("a call cancelled during a pause never sends its request again", () => 
       expect(r.structuredContent.error.message).not.toContain("Nothing was sent");
       expect(r.structuredContent.next).toBeUndefined();
       expect(r.structuredContent.human).toBeUndefined();
-    } finally {
-      b.server.stop(true);
-    }
-  }, 30_000);
-
-  test("a trace upload answered 503 and cancelled during the pause is sent once", async () => {
-    const b = busy(503);
-    try {
-      const trace = await traceFile("pause-trace");
-      const stop = new AbortController();
-      setTimeout(() => stop.abort(), 300);
-      const env = { RIGHTNOW_API_URL: b.url, RIGHTNOW_TOKEN: TOKEN, RIGHTNOW_CONFIG_DIR: join(dir, "config-pause-trace") };
-      const r = (await withEnv(env, () => callTool(find(["trace", "upload"])!.cmd, { file: trace, run: "run_pause01" }, { signal: stop.signal }))) as any;
-      await Bun.sleep(2500);
-      expect(b.seen.put).toBe(1);
-      expect(r.structuredContent.error).toMatchObject({ code: "call_cancelled", exit: 130, retry_safe: false });
-      expect(r.structuredContent.error.message).not.toContain("Nothing was sent");
-      expect(r.structuredContent.error.hint).toContain("original workspace and run ID");
     } finally {
       b.server.stop(true);
     }
@@ -815,23 +775,29 @@ describe("arguments speak in the tool's own words (item 67)", () => {
     }
     const by = Object.fromEntries(tools().map((t) => [t.name, t.inputSchema.properties]));
     const deploy = tools().find(t => t.name === "rightnow_deploy")!;
-    expect(deploy.description).toContain('"no-send":true');
+    expect(deploy.description).toContain("Sends no measurement and no error report unless post is true, which needs its own yes.");
+    expect(by.rightnow_deploy!.post!.description).toStartWith("Only with a separate yes: send");
     expect(deploy.description).toContain("never starts or stops a service");
     for (const name of ["start", "stop", "yes", "port"]) expect(deploy.inputSchema.properties).not.toHaveProperty(name);
     expect(by.rightnow_run!["status-only"]!.description).toContain("data.review_required true. No outcome, wait, link, payment or kit action.");
-    const skip = by.rightnow_update!["no-verify"]!.description;
-    expect(skip).toContain("must already have passed its own verification on the same unchanged model folder");
-    expect(skip).toMatch(/gpu_unread,? unless (?:you use )?allow_unread_gpus true\./);
+    expect(by.rightnow_update!["no-verify"]!.description).toContain("must already have passed its own verification on the same unchanged model folder");
+    for (const name of ["rightnow_update", "rightnow_deploy", "rightnow_kit_warm", "rightnow_kit_verify"]) {
+      expect(by[name]!.allow_unread_gpus!.description, name).toMatch(/Only after gpu_unread, on a clear yes .* If unsure, stop\./);
+    }
     expect(by.rightnow_withdraw!.id!.description).toBe("The run's id (rightnow_runs, data.items[].id).");
     const local = by.rightnow_deploy!["no-send"]!.description;
-    expect(local).toContain("Keep new measurements and error reports here.");
-    expect(local).toContain("A verification already running keeps its original reporting choice.");
+    expect(local).toContain("The default. Changes nothing.");
+    expect(local).toContain("A running verification keeps its choice.");
     expect(local).not.toContain("post:true");
-    expect(by.rightnow_kit_pull!["no-send"]!.description).toContain("without reporting an error code");
+    expect(by.rightnow_kit_pull!.post!.description).toStartWith("Only with a separate yes: tell RightNow the error code");
     // Exercise conversion directly. An upload is never the advice for a local-only call.
     expect(toolWords("kit verify --last --post", find(["deploy"])!.cmd)).toBe("rightnow_kit_verify {last:true, post:true}");
-    expect(by.rightnow_optimize!.workspace!.description).toContain("is refused (other_workspace), and nothing is sent.");
-    expect(by.rightnow_optimize!.gpu!.description).toContain("as rightnow_catalog names it");
+    expect(by.rightnow_check!.workspace!.description).toContain("is refused (other_workspace), and nothing is sent.");
+    expect(by.rightnow_check!.gpu!.description).toContain("as rightnow_catalog names them");
+    // An order points back to the check for a setting, so the check has to explain each one.
+    const back = Object.entries(by.rightnow_optimize!).filter(([, p]) => p.description === "As in rightnow_check.");
+    expect(back.length).toBeGreaterThan(5);
+    for (const [name] of back) expect(by.rightnow_check![name]!.description.length, name).toBeGreaterThan(15);
     for (const step of ["check", "manifest", "warm", "verify", "serve", "rollback"]) {
       const params = by[`rightnow_kit_${step}`]!;
       expect(params.dir!.description).toContain("data.kit_dir from rightnow_kit_pull");

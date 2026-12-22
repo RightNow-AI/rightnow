@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CliError, localWriteReason, writeLast } from "../core/errors.ts";
-import { RELPATH, type Manifest } from "./manifest.ts";
+import { RELPATH, type AnyManifest } from "./manifest.ts";
 import type { KitModes } from "./pull.ts";
 
 /**
@@ -106,7 +106,7 @@ export interface Unpacked {
 const PRIVATE: KitModes = { folder: 0o700, file: 0o600, program: 0o700 };
 
 /** `write` is for tests only: one write of a file's bytes, returning those it took (writeAll). */
-export function unpack(archive: string, dest: string, m: Manifest, modes: KitModes = PRIVATE, write?: (fd: number, part: Uint8Array) => number): Unpacked {
+export function unpack(archive: string, dest: string, m: Pick<AnyManifest, "files">, modes: KitModes = PRIVATE, write?: (fd: number, part: Uint8Array) => number): Unpacked {
   const want = new Map(m.files.map((f) => [f.path, f]));
   // The folders the listed files sit in: the only folder entries an archive may hold. Their files make them.
   const folders = new Set<string>();

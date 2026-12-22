@@ -543,7 +543,10 @@ describe("a file added to a kit folder", () => {
     const dir = kitDir("run_added01");
     expect(await refused(dir)).toBeNull();
     const cases: [string, "file" | "folder" | "link"][] = [["verify/contextvars.py", "file"], ["sitecustomize.py", "file"], ["loader.so", "file"],
-      ["notes.txt", "file"], ["plugins", "folder"], ["verify/extra", "folder"], [".rightnow-hooks", "folder"], ["shortcut", "link"]];
+      ["notes.txt", "file"], ["plugins", "folder"], ["verify/extra", "folder"], [".rightnow-hooks", "folder"], ["shortcut", "link"],
+      // No place is left out: neither a cache, nor what Python prepares, nor a name that only begins like one of this CLI's own.
+      ["cache", "folder"], ["cache-stock", "folder"], ["nvcache", "folder"], ["__pycache__", "folder"], ["verify/__pycache__", "folder"], ["verify/verify.cpython-312.pyc", "file"], [".rightnow-other.txt", "file"], [".rightnow-serve.log.py", "file"],
+      [".rightnow-lock", "folder"], ["verify/.rightnow-lock", "file"], [".rightnow-manifest.json.txt", "file"], [".rightnow-deploy-a b.json", "file"]];
     for (const [rel, kind] of cases) {
       const at = join(dir, rel);
       mkdirSync(dirname(at), { recursive: true });
@@ -553,48 +556,55 @@ describe("a file added to a kit folder", () => {
       const e = await refused(dir);
       expect(e, rel).toMatchObject({ code: "kit_changed", data: { reason: "entry_added", entry: rel } });
       expect(e!.message, rel).toContain(rel);
-      expect(e!.hint, rel).toContain("Move that entry out of the kit folder");
+      expect(e!.hint, rel).toStartWith("Somebody may have changed this kit. Do not start it, and keep it for your security team.");
+      expect(e!.hint, rel).toContain("move it out of the kit folder");
       rmSync(at, { recursive: true, force: true });
       expect(await refused(dir), rel).toBeNull();
     }
     // A name is shown in plain characters only.
     writeFileSync(join(dir, "a\u202eb.txt"), "x");
-    expect((await refused(dir))!.message).toEndWith("a?b.txt");
+    expect((await refused(dir))!.message).toEndWith("a?b.txt.");
   });
 
-  test("what the CLI, an older start, a file manager or a crash leaves never stops a kit", async () => {
+  test("this CLI's own files stop no kit, and what a file manager or a crash leaves is named and stops none", async () => {
     const dir = kitDir("run_added02");
-    for (const name of [".rightnow-serve.log", ".rightnow-deploy-run_x.json", ".rightnow-lock", "uk-verify-out.v1", ".DS_Store", "Thumbs.db", "core", "core.4211", ".nfs0000000a"]) writeFileSync(join(dir, name), "x");
-    for (const name of ["cache", "cache-stock"]) {
-      mkdirSync(join(dir, name));
-      writeFileSync(join(dir, name, "compiled.py"), "x");
-    }
-    mkdirSync(join(dir, "nvcache", "ab"), { recursive: true });
-    writeFileSync(join(dir, "nvcache", "ab", "index"), "x");
-    expect(await refused(dir)).toBeNull();
-    // The driver's cache is still read by a start: it may hold nothing a loader takes.
-    writeFileSync(join(dir, "nvcache", "ab", "torch.so.2"), "x");
-    expect(await refused(dir)).toMatchObject({ code: "kit_changed", data: { entry: "nvcache/ab/torch.so.2" } });
+    const own = [".rightnow-serve.log", ".rightnow-warm.log", ".rightnow-deploy.json", ".rightnow-deploy-run_x.json", ".rightnow-lock", ".rightnow-lock.takeover", `.rightnow-lock.4211.${"a1".repeat(4)}.tmp`, `.rightnow-run-${"0".repeat(64)}.lock`,
+      ".rightnow-engine.json", ".rightnow-verify.pid", ".rightnow-verify.model.json", `.rightnow-verify.model.json.${"0f".repeat(12)}.tmp`, "uk-verify-out.v1"];
+    for (const name of own) writeFileSync(join(dir, name), "x");
+    expect((await openKit(dir, keys)).beside).toBeUndefined();
+    const left = [".DS_Store", ".nfs0000000a", "Thumbs.db", "core", "core.4211"];
+    for (const name of left) writeFileSync(join(dir, name), "x");
+    expect((await openKit(dir, keys)).beside).toEqual(left);
+    const said = await checkKit(dir, {}, { keys, machine: () => B200, env: {}, platform: "linux" });
+    expect(said.text).toContain("Also in the folder, and not part of the kit: .DS_Store, .nfs0000000a, Thumbs.db, core, core.4211.");
   });
 
-  test("bytecode is named by the check, removed before a start, and never through a link", async () => {
+  test("everything that is not as signed is named at once: what differs, what is missing and what came in", async () => {
+    const dir = kitDir("run_added04"), kit = await openKit(dir, keys), [a, b, c] = kit.manifest.files.map(f => f.path) as [string, string, string];
+    writeFileSync(join(dir, a), Buffer.alloc(kit.manifest.files[0]!.bytes, 1));
+    rmSync(join(dir, b));
+    writeFileSync(join(dir, c), "longer than it was, whatever that is".repeat(2000));
+    writeFileSync(join(dir, "one.py"), "x");
+    mkdirSync(join(dir, "verify", "__pycache__"), { recursive: true });
+    const e = (await refused(dir))!;
+    expect(e.message).toBe(`The kit folder does not match its signed list: ${a} has other bytes, ${b} is missing, ${c} has another size. The kit folder holds something that is not part of the kit: one.py, verify/__pycache__.`);
+    expect(e.data).toMatchObject({ reason: "files_differ", entries: ["one.py", "verify/__pycache__"], differ: [{ file: a, what: "bytes" }, { file: b, what: "missing" }, { file: c, what: "size" }] });
+    expect(e.hint).toStartWith("Somebody may have changed this kit. Do not start it, and keep it for your security team.");
+  });
+
+  test("what Python prepared after the check of the folder is removed before a start, and never through a link", async () => {
     const dir = kitDir("run_added03");
     const outside = mkdtempSync(join(root, "outside-"));
     mkdirSync(join(outside, "__pycache__"));
     writeFileSync(join(outside, "__pycache__", "kept.pyc"), "x");
+    const kit = await openKit(dir, keys);
     mkdirSync(join(dir, "verify", "__pycache__"), { recursive: true });
     writeFileSync(join(dir, "verify", "__pycache__", "verify.cpython-312.pyc"), "planted");
-    const kit = await openKit(dir, keys);
-    expect(kit.leftovers).toEqual(["verify/__pycache__"]);
-    expect(existsSync(join(dir, "verify", "__pycache__"))).toBe(true);
     symlinkSync(outside, join(dir, "linked"), process.platform === "win32" ? "junction" : "dir");
     dropBytecode(kit);
     expect(existsSync(join(dir, "verify", "__pycache__"))).toBe(false);
     expect(existsSync(join(outside, "__pycache__", "kept.pyc"))).toBe(true);
-    rmSync(join(dir, "linked"), { recursive: true, force: true });
-    expect((await openKit(dir, keys)).leftovers).toBeUndefined();
   });
-
   test("a key typed as a flag is never printed, in either form", () => {
     const typed = ["sh", "serve-stock.sh", "--api-key", "k 1", "k3", "--port", "8001", "--api-key=k2", "--hf-token", "hf_abc", "--host", "0.0.0.0"];
     expect(maskWords(typed)).toEqual(["sh", "serve-stock.sh", "--api-key", "***", "***", "--port", "8001", "--api-key=***", "--hf-token", "***", "--host", "0.0.0.0"]);
@@ -2043,9 +2053,9 @@ describe("the serve line after a verify names the folder that verify measured", 
       else expect(preview.data).not.toHaveProperty("engine_line");
     }
     writeFileSync(join(dir, "verify", "loads.json"), "{}");
-    for (const action of ["serve", "rollback"] as const) {
-      await expect(serverKit(action, dir, { model: folder, io }, local)).rejects.toMatchObject({ code: "kit_changed" });
-    }
+    await expect(serverKit("serve", dir, { model: folder, io }, local)).rejects.toMatchObject({ code: "kit_changed" });
+    // The way back never waits for the check, and runs nothing of the kit.
+    expect((await serverKit("rollback", dir, { model: folder, io, run: false }, local)).data).toMatchObject({ ran: false, kit_used: false, kit_state: "kit_changed" });
   });
 
   test.skipIf(!linux)("serve and stock previews preserve an explicit child and its measured folder", async () => {
@@ -2322,6 +2332,35 @@ describe("RightNow's verdict on the numbers sent is kept beside the result (U4)"
     return { d, k, work };
   };
 
+  test("a pass says how much of our gain the least load reached here, and a result that does not count says nothing", async () => {
+    const run = "run_share01";
+    const { d, k, work } = await keptKit(run);
+    const ours = k.uk.loads.filter((l) => l.gain !== null && l.gain > 1);
+    expect(ours.length).toBeGreaterThan(1);
+    const least = ours.at(-1)!;
+    const reads = async (share: number, over: object = {}) => {
+      const out = measured(k.uk.sha256) as unknown as { loads: { load: number; gain: number | null }[] };
+      for (const l of out.loads) {
+        const gain = ours.find((x) => x.in_flight === l.load)?.gain;
+        if (gain) l.gain = 1 + (l.load === least.in_flight ? share : 1) * (gain - 1);
+      }
+      writeFileSync(join(work, VERIFY_OUT), JSON.stringify({ ...out, ...over }));
+      return verifyKit(d, { model, post: false, last: true }, io, deps());
+    };
+    const pass = await reads(0.785);
+    expect(pass.data).toMatchObject({ verified_here: true, gain_reached: { percent: 78, in_flight: least.in_flight } });
+    expect(pass.text).toContain(`It reached 78% of the gain we measured (at ${least.in_flight} requests at once).`);
+    // It is this machine's to read: the body a send would carry has no such member.
+    expect(JSON.stringify((pass.data as Verified).body)).not.toContain("gain_reached");
+    const more = await reads(1.4);
+    expect(more.data).toMatchObject({ gain_reached: { percent: 100 } });
+    expect(more.text).toContain("It reached all of the gain we measured.");
+    expect(more.text).not.toMatch(/1[0-9]{2}% of the gain/);
+    const below = await reads(0.2, { verdict: "below_our_measure" });
+    expect(below.data).not.toHaveProperty("gain_reached");
+    expect(below.text).not.toContain("It reached");
+  });
+
   test("a no on the numbers sent is kept: --last reads it as sent and not verified, with no serve line and no send line", async () => {
     const { d, k, work } = await keptKit("run_sent01");
     api.verifyVerdicts.set("run_sent01", "below_our_measure");
@@ -2429,8 +2468,9 @@ describe("RightNow's verdict on the numbers sent is kept beside the result (U4)"
       spawnDetached: (argv) => { spawned.push(argv); return 4242; }, proc: () => ({ start: "1", session: 4242, cmdline: "sh serve.sh" }), bootId: () => "boot-1", writePrivate: () => {}, remove: () => {},
     };
     const shell: Io = { ...io, entry: "shell" };
-    // Not sent yet: ready, and next sends the kept numbers, bound to the folder checked here.
-    const ready = await deploy({ id: run, dir: d, io }, real(), sys);
+    // Not sent yet: ready, and only with --post does next send the kept numbers, bound to the folder checked here.
+    expect((await deploy({ id: run, dir: d, io }, real(), sys)).next).toBeUndefined();
+    const ready = await deploy({ id: run, dir: d, io, post: true }, real(), sys);
     expect(ready.data).toMatchObject({ state: "ready", posted: false, server_verdict: null });
     const reviewed = (await verifyKit(d, { model: folder, post: false, last: true }, io, deps())).data as Verified;
     expect(ready.next?.[0]?.arguments).toEqual({ dir: d, model: folder, last: true, post: true, "report-sha256": reviewed.sha256 });
@@ -2738,7 +2778,8 @@ describe("a verify kept by a CLI before 2.6.11 names no model folder (U2 after a
       const r = await deploy({ id: run, dir: d, model, io: shell, start, yes: start, noSend: true }, real(started), sys(spawned));
       expect(r.exit).toBe("refused");
       expect(r.data).toMatchObject({ state: "not_verified", why: "selection_changed", verification_source: "saved" });
-      expect(r.next).toBeUndefined();
+      expect(r.next).toMatchObject([{ tool: "rightnow_kit_verify", arguments: { last: true } }]);
+      expect(r.next![0]!.arguments.post).toBeUndefined();
       expect(r.text).not.toContain("--start");
       expect(r.text).not.toContain("--post");
     }
@@ -2802,8 +2843,8 @@ describe("a verify kept by a CLI before 2.6.11 names no model folder (U2 after a
     const spawned: string[][] = [];
     const e = await deploy({ id: "run_old04", dir: d, model: plain, io: shell, start: true, yes: true }, real(started), sys(spawned)).catch((x) => x);
     expect([e.code, e.exit, e.data?.reason]).toEqual(["start_refused", "refused", "model_unknown"]);
-    expect(e.next?.[0]?.argv).toEqual(["rightnow", "deploy", "run_old04", "--dir", d, "--model", plain, "--json"]);
-    expect(e.hint).toContain(`Verify the kit on this model folder first: rightnow deploy run_old04 --dir ${pathWord(d)} --model ${pathWord(plain)}.`);
+    expect(e.next?.[0]?.argv).toEqual(["rightnow", "deploy", "run_old04", "--dir", d, "--model", plain, "--no-send", "--json"]);
+    expect(e.hint).toContain(`Verify the kit on this model folder first: rightnow deploy run_old04 --dir ${pathWord(d)} --model ${pathWord(plain)} --no-send.`);
     expect(started).toEqual([]);
     expect(spawned).toEqual([]);
     // Without --start the same deploy verifies that folder, as before: warm (when the kit has one) and a verify.

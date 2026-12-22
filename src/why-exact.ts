@@ -5,12 +5,17 @@
  */
 const WORDS = {
   gpu_kind_not_offered: { fact: "This run needs another GPU type.", step: "Choose another GPU type." },
+  // An engine's own word and three of Hugging Face, each said once RightNow sends it.
+  engine_not_offered: { fact: "This run does not take this engine.", step: "Check again without naming an engine. RightNow picks one, and the run's page names it." },
+  model_not_found: { fact: "Hugging Face has no model with this name.", step: "Check the name on its Hugging Face page." },
+  revision_not_found: { fact: "Hugging Face has no such version of this model.", step: "Check the full commit on its Hugging Face page." },
+  hub_unanswered: { fact: "Hugging Face did not answer just now.", step: "Try again." },
   gpu_count_not_offered: { fact: "This run needs another number of GPUs.", step: "Choose another count." },
   heads_do_not_split: { fact: "This model does not split across this many GPUs.", step: "Choose another count." },
   weights_do_not_fit: { fact: "This model's weights do not fit on these GPUs.", step: "Choose more GPU memory or a smaller model." },
   size_over_limit: { fact: "This model is too large for this setup.", step: "Try a smaller model." },
   gated_model: { fact: "This model is gated.", step: "Choose an open one." },
-  private_or_missing: { fact: "This model may be missing or restricted.", step: "Check its name and revision." },
+  private_or_missing: { fact: "This model may be missing or restricted.", step: "Check its name and revision. A run reads public models only." },
   no_root_config: { fact: "This repository has no config.json file at its top level.", step: "Choose the repository with the model's original files." },
   kind_not_run: { fact: "A run needs a model that generates its output one token at a time.", step: "Choose another model." },
   custom_code: { fact: "This model needs its own Python code, and a run loads no code from a repository.", step: "Choose another model." },
@@ -37,7 +42,9 @@ export const whyExact = (v: unknown): WhyExact | null => (typeof v === "string" 
 export const exactFact = (w: WhyExact): string => WORDS[w].fact;
 export const exactStep = (w: WhyExact): string => WORDS[w].step;
 /** The fact inside another sentence: its own words, with no full stop. */
-export const exactClause = (w: WhyExact): string => {
-  const f = WORDS[w].fact.slice(0, -1);
+export const clauseOf = (fact: string): string => {
+  const f = fact.slice(0, -1);
   return f[0]!.toLowerCase() + f.slice(1);
 };
+/** Nobody is told to check a revision that they did not name. */
+export const asNamed = (words: string, revision?: string): string => (revision ? words : words.replace(/ and revision\b/g, ""));

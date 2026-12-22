@@ -1,0 +1,72 @@
+[
+  {
+    "engine": "vllm",
+    "starts": ["vllm.entrypoints.cli.main", "serve"],
+    "bare": {
+      "kind": "path"
+    },
+    "takes": {
+      "--host": {"kind": "word", "values": ["127.0.0.1"]},
+      "--port": {"kind": "word", "values": ["{port}"]},
+      "--served-model-name": {"kind": "word", "values": ["served"]},
+      "--max-model-len": {"kind": "number"},
+      "--max-num-seqs": {"kind": "number"},
+      "--max-num-batched-tokens": {"kind": "number"},
+      "--gpu-memory-utilization": {"kind": "number"},
+      "--tensor-parallel-size": {"kind": "number"},
+      "-tp": {"kind": "number"},
+      "--dtype": {"kind": "word", "values": ["auto", "half", "float16", "bfloat16", "float", "float32"]},
+      "--load-format": {"kind": "word", "values": ["auto", "safetensors"]},
+      "--tokenizer-mode": {"kind": "word", "values": ["auto"]},
+      "--performance-mode": {"kind": "word", "values": ["balanced", "interactivity", "throughput"]},
+      "--enable-prefix-caching": {"kind": "none"},
+      "--no-enable-prefix-caching": {"kind": "none"},
+      "--disable-uvicorn-access-log": {"kind": "none"},
+      "-O": {"kind": "word", "values": ["0", "1", "2", "3"]},
+      "--compilation-config": {"kind": "json", "members": {"mode": {"kind": "number"}, "cudagraph_mode": {"kind": "word", "values": ["NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"]}, "cudagraph_capture_sizes": {"kind": "number", "many": true}}},
+      "-cc": {"kind": "json", "members": {"mode": {"kind": "number"}, "cudagraph_mode": {"kind": "word", "values": ["NONE", "PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"]}, "cudagraph_capture_sizes": {"kind": "number", "many": true}}},
+      "--speculative-config": {"kind": "json", "members": {"method": {"kind": "word", "values": ["suffix", "ngram", "eagle", "eagle3", "mtp"]}, "num_speculative_tokens": {"kind": "number"}, "model": {"kind": "path"}}}
+    },
+    "asks": [
+      {"name": "load_lora", "method": "POST", "path": "/v1/load_lora_adapter", "send": {"lora_name": "none", "lora_path": "none"}, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "start_profile", "method": "POST", "path": "/start_profile", "send": null, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "call_any_method", "method": "POST", "path": "/collective_rpc", "send": {"method": "none"}, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "server_info", "method": "GET", "path": "/server_info", "send": null, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "sleep", "method": "POST", "path": "/sleep", "send": null, "member": null, "refused": [401, 403, 404, 405], "same_answer": null}
+    ]
+  },
+  {
+    "engine": "sglang",
+    "starts": ["sglang.launch_server"],
+    "bare": null,
+    "takes": {
+      "--model-path": {"kind": "path"},
+      "--model": {"kind": "path"},
+      "--host": {"kind": "word", "values": ["127.0.0.1"]},
+      "--port": {"kind": "word", "values": ["{port}"]},
+      "--served-model-name": {"kind": "word", "values": ["served"]},
+      "--context-length": {"kind": "number"},
+      "--mem-fraction-static": {"kind": "number"},
+      "--max-running-requests": {"kind": "number"},
+      "--chunked-prefill-size": {"kind": "number"},
+      "--tp-size": {"kind": "number"},
+      "--tensor-parallel-size": {"kind": "number"},
+      "--dtype": {"kind": "word", "values": ["auto", "half", "float16", "bfloat16", "float", "float32"]},
+      "--load-format": {"kind": "word", "values": ["auto", "safetensors"]},
+      "--log-level": {"kind": "word", "values": ["info", "warning", "error"]},
+      "--disable-radix-cache": {"kind": "none"},
+      "--enable-torch-compile": {"kind": "none"},
+      "--cuda-graph-bs-decode": {"kind": "number", "many": true},
+      "--speculative-algorithm": {"kind": "word", "values": ["EAGLE", "EAGLE3", "NEXTN", "NGRAM"]},
+      "--speculative-draft-model-path": {"kind": "path"},
+      "--speculative-num-steps": {"kind": "number"}
+    },
+    "asks": [
+      {"name": "load_lora", "method": "POST", "path": "/load_lora_adapter", "send": {"lora_name": "none", "lora_path": "none"}, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "load_weights", "method": "POST", "path": "/update_weights_from_disk", "send": {"model_path": "none"}, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "start_profile", "method": "POST", "path": "/start_profile", "send": null, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "change_settings", "method": "POST", "path": "/set_internal_state", "send": {"server_args": {}}, "member": null, "refused": [401, 403, 404, 405], "same_answer": null},
+      {"name": "logit_processor", "method": "POST", "path": "/generate", "send": {"input_ids": [1, 2, 3, 4], "sampling_params": {"max_new_tokens": 4, "temperature": 0}, "custom_logit_processor": "none"}, "member": "custom_logit_processor", "refused": [400, 401, 403], "same_answer": null}
+    ]
+  }
+]
