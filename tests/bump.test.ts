@@ -95,7 +95,7 @@ describe("the committed catalog", () => {
   });
 
   it("the agent prompt names exactly the genuine packages", () => {
-    const base = { package: NPM_PACKAGE, bin: "rightnow", install: { binary: "curl -fsSL x | sh", npm: `npm i -g ${NPM_PLAIN_PACKAGE}` }, commands: buildCatalog().commands };
+    const base = { package: NPM_PACKAGE, bin: "rightnow", install: { binary: "curl -fsSL x | sh", npm: `npm install -g ${NPM_PLAIN_PACKAGE}` }, commands: buildCatalog().commands };
     const npm = { npm: NPM_PLAIN_PACKAGE, npm_scoped: NPM_PACKAGE };
     expect(agentPromptTemplate({ ...base, packages: { ...npm, pypi: null } }))
       .toContain(`The CLI's only package is ${NPM_PLAIN_PACKAGE} on npm (the same as ${NPM_PACKAGE}).`);
@@ -104,8 +104,8 @@ describe("the committed catalog", () => {
     // While npm serves no release of ours, the prompt names no npm package to install.
     const off = { ...base, install: { binary: base.install.binary, npm: null } };
     const plain = agentPromptTemplate({ ...off, packages: { ...npm, pypi: null } });
-    expect(plain).toContain("Install nothing else. No npm or PyPI package carries this release.");
+    expect(plain).toMatch(/Install nothing else\.$/m);
     expect(plain).not.toContain(`${NPM_PLAIN_PACKAGE} on npm`);
-    expect(agentPromptTemplate({ ...off, packages: { ...npm, pypi: "rightnow-cli" } })).toContain("No npm package carries this release. Its only PyPI package is rightnow-cli.");
+    expect(agentPromptTemplate({ ...off, packages: { ...npm, pypi: "rightnow-cli" } })).toBe(plain);
   });
 });

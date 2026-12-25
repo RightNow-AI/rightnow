@@ -9,7 +9,8 @@ import { commandLine, event, fmt, nextLine, nextStep, type Io, type Next, type R
 import { marks, rows } from "../core/style.ts";
 import { markGone, processMark, visibleCards } from "../kit/local.ts";
 import { STEP_MARK, stepMark, StepProcesses } from "../kit/started.ts";
-import { readBeside, readGpus, runLocal, type GpuUse, type Run } from "./doctor.ts";
+import { readAddressing, readBeside, readGpus, runLocal, type GpuUse, type Run } from "./doctor.ts";
+import { toolsOfMac } from "./mac-tools.ts";
 import { ANSWERS, LANGUAGES, type Row, type Tool } from "./gpu-languages.ts";
 
 /**
@@ -62,13 +63,6 @@ const placeOf = (path: string, env: Env): string | null => {
   const at = env[m[1]!];
   return at && isAbsolute(at) ? join(at, m[2]!) : null;
 };
-
-/**
- * On a Mac /usr/bin holds stand-ins for the developer tools, python3 among them: with no such tools installed, starting one
- * opens a window that offers to install them. Nothing is installed here, so they then count as not there.
- */
-const toolsOfMac = (env: Env, exists: (path: string) => boolean): boolean =>
-  ["$DEVELOPER_DIR", "/Library/Developer/CommandLineTools/usr/bin", "/Applications/Xcode.app/Contents/Developer"].some(p => { const at = placeOf(p, env); return at !== null && exists(at); });
 
 export function findTool(tool: Tool, env: Env, platform: string = process.platform, exists: (path: string) => boolean = existsSync): string | null {
   const standIns = platform === "darwin" && !toolsOfMac(env, exists);
@@ -285,7 +279,8 @@ interface Site { gpu: Awaited<ReturnType<typeof readGpus>>["gpu"]; use: Use; ful
 
 /** This machine's GPU, and what else is on the one that the test will take: the first that this shell shows a program. */
 async function readSite(run: Run, env: Env, platform: string): Promise<Site> {
-  const machine = await readGpus(run, platform), beside = await readBeside(machine.gpu, run);
+  const [machine, addressing] = await Promise.all([readGpus(run, platform), readAddressing(run, platform)]), beside = await readBeside(machine.gpu, run);
+  if (machine.gpu?.vendor === "nvidia" && addressing) machine.gpu.addressing_mode = addressing;
   const all = [...machine.gpus ?? []].sort((a, b) => a.index - b.index), { name, chosen, unmapped } = visibleCards(machine, env);
   // Its memory can be read where its use was not. -1: this shell chose one that was not read.
   const first = all[0]?.index ?? Math.min(...beside.keys()), index = unmapped ? -1 : chosen ? chosen.cards[0]?.index ?? -1 : first;
@@ -331,9 +326,12 @@ function sweepPlaces(): void {
 
 const list = (names: readonly string[]): string => names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 
-/** What the whole test says of this chip, from what was seen here and nothing else. */
-function verdict(all: readonly Language[], left: readonly Row[]): { chip: "new_kernels" | "ready_made_only" | "none"; says: string } {
-  const right = all.filter(l => l.state === "right"), own = right.filter(l => l.new_kernel), wrong = all.filter(l => l.state === "wrong_answers");
+/** On Windows the compilers of the chips' makers build with Microsoft's own. */
+const HOST = "On Windows they need Microsoft's C++ compiler too, and this shell finds no cl.exe. Install Visual Studio Build Tools with its C++ part, open its developer prompt and run this test there.";
+
+/** What the whole test says of this chip, from what was seen here and nothing else. `noHost`: Windows, and no compiler of Microsoft's on the path. */
+function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean): { chip: "new_kernels" | "ready_made_only" | "none"; says: string } {
+  const right = all.filter(l => l.state === "right"), unbuilt = all.filter(l => l.state === "does_not_build"), own = right.filter(l => l.new_kernel), wrong = all.filter(l => l.state === "wrong_answers");
   const names = (some: readonly { language: string }[]): string => list(some.map(l => l.language));
   const chip = own.length ? "new_kernels" : right.length ? "ready_made_only" : "none";
   const says = [
@@ -342,7 +340,8 @@ function verdict(all: readonly Language[], left: readonly Row[]): { chip: "new_k
       : all.some(l => l.state !== "not_found") ? "No kernel ran on this chip here with every answer right. Each language says why."
       : "No language for a GPU was found here.",
     ...(wrong.length ? [`Do not rely on ${names(wrong)} here: answers were wrong.`] : []),
-    ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : ["Before another test, install the compiler of the chip's maker."]),
+    ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : unbuilt.length ? [`${names(unbuilt)} ${unbuilt.length === 1 ? "is" : "are"} here and could not build a kernel. The compiler's own line says why.`, ...(noHost ? [HOST] : [])]
+      : ["Before another test, install the compiler of the chip's maker."]),
     ...(own.length ? ["That is what an optimization needs from a chip. It says nothing about how much faster a model gets."] : []),
   ].join(" ");
   return { chip, says };
@@ -445,8 +444,8 @@ export async function runGpuTest(p: Parsed, io: Io, d: GpuTestDeps = {}): Promis
   }
   const order = (l: Language): number => wanted.findIndex(r => r.id === l.id);
   all.sort((a, b) => order(a) - order(b));
-  const { chip, says } = verdict(all, later), { gpu, use } = site;
-  const data = { schema: "rightnow-gpu-test.v1", dry_run: false, chip, says, gpu: gpu && { vendor: gpu.vendor, name: gpu.name, count: gpu.count, memory_gb: gpu.memory_gb }, gpu_use: use,
+  const { chip, says } = verdict(all, later, platform === "win32" && findTool({ names: ["cl"] }, env, platform) === null), { gpu, use } = site;
+  const data = { schema: "rightnow-gpu-test.v1", dry_run: false, chip, says, gpu: gpu && { vendor: gpu.vendor, name: gpu.name, count: gpu.count, memory_gb: gpu.memory_gb, ...(gpu.addressing_mode && { addressing_mode: gpu.addressing_mode }) }, gpu_use: use,
     languages: all, left: later.map(r => r.id), ...(running.length ? { still_running: running } : {}) };
   const seen = all.filter(l => l.state !== "not_found"), gone = all.filter(l => l.state === "not_found");
   return { command: "gpu-test", data, ...(later.length ? { next: [again({ only: later.map(r => r.id).join(",") })] } : {}),

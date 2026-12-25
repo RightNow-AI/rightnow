@@ -1,4 +1,5 @@
 import { usage, CliError } from "./errors.ts";
+import { personsScreen } from "./screen.ts";
 
 /** The docs use this token where there is no known run. It otherwise fits the ID syntax. */
 export const RUN_PLACEHOLDER = "RUN_ID";
@@ -14,6 +15,19 @@ export function requireRunSelection(id: string, hint = RUN_SELECTION_HINT): void
     throw usage("RUN_ID is a placeholder.", hint);
   }
 }
+
+/**
+ * A run ID of RightNow is a UUID. One with a prefix and an underscore, as in the examples of our docs, is left for the
+ * server to judge. A plain word and a UUID that was cut short are neither.
+ */
+const RUN_ID_FORM = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Za-z0-9]+_[A-Za-z0-9_-]{1,60})$/i;
+/** A word or a cut ID is said here, before anything is sent: no other workspace holds a run of that name either. */
+export function requireRunId(id: string, hint: string): void {
+  if (!RUN_ID_FORM.test(id)) throw usage("That is not a run id.", `A run ID has 36 characters in five groups, with hyphens between them. ${hint}`);
+}
+
+/** The page of a run on our own site, in the default workspace or a named one, with whatever tab or place stands behind it. */
+const RUN_PAGE = /^https:\/\/www\.rightnowai\.co\/dashboard\/(?:[A-Za-z0-9_-]{1,64}\/)?optimizations\/([A-Za-z0-9_-]{6,64})\/?(?:[?#].*)?$/;
 
 /** Parsed command line: the command words, the flags, and the rest after `--`. */
 export interface Parsed {
@@ -103,7 +117,8 @@ export function parse(argv: readonly string[], booleans: ReadonlySet<string> = n
       }
       throw notAFlag(a, " Flags start with two dashes.");
     }
-    words.push(a);
+    // The link of a run's page names the run as well as its ID does. The sign-in still decides which workspace is asked.
+    words.push(RUN_PAGE.exec(a)?.[1] ?? a);
   }
   return { words, flags, rest };
 }
@@ -182,12 +197,46 @@ export function exactDecimal(source: string, value: number): boolean {
 export function num(p: Parsed, name: string, min: number, max: number, hint?: string): number | undefined {
   const v = str(p, name);
   if (v === undefined) return undefined;
-  if (!/^[0-9]+(\.[0-9]+)?$/.test(v)) throw usage(`--${name} must be a number.`);
+  if (!/^-?[0-9]+(\.[0-9]+)?$/.test(v)) throw usage(`--${name} must be a number.`);
   const n = Number(v);
-  if (n < min || n > max) throw usage(`--${name} must be between ${min} and ${max}.`, hint);
+  if (v.startsWith("-") || n < min || n > max) throw usage(`--${name} must be between ${min} and ${max}.`, hint);
   if (!exactDecimal(v, n)) throw usage(`--${name} would lose precision. Use fewer significant digits.`);
   return n;
 }
+
+/** How alike two names are, as difflib reads it: twice the longest common subsequence over both lengths. */
+function alike(typed: string, b: string): number {
+  let row: number[] = new Array<number>(b.length + 1).fill(0);
+  for (const ch of typed) {
+    const next = [0];
+    for (let j = 0; j < b.length; j++) next.push(ch === b[j] ? row[j]! + 1 : Math.max(row[j + 1]!, next[j]!));
+    row = next;
+  }
+  return (2 * row[b.length]!) / (typed.length + b.length);
+}
+
+/** The names most like the one typed, the closest first, at most `most` of them and none under `least`. */
+export const nearest = (typed: string, names: readonly string[], most: number, least = 0): string[] =>
+  names.map(name => ({ name, by: alike(typed, name) })).filter(n => n.by >= least).sort((a, b) => b.by - a.by).slice(0, most).map(n => n.name);
+
+/**
+ * The closest name, at least 0.6 alike.
+ * `swapped` takes two neighbouring letters that changed places as the same name.
+ */
+export function near(typed: string, names: readonly string[], swapped = false): string | undefined {
+  const turned = (b: string) => typed.length === b.length &&
+    [...typed].some((_, i) => typed !== b && typed.slice(0, i) + (typed[i + 1] ?? "") + typed[i] + typed.slice(i + 2) === b);
+  let best: string | undefined;
+  let top = 0;
+  for (const n of names) {
+    const r = swapped && turned(n) ? 1 : alike(typed, n);
+    if (r >= 0.6 && r > top) [best, top] = [n, r];
+  }
+  return best;
+}
+
+/** How many flags a person is shown for one that no name is near to. */
+const LIKELY = 4;
 
 /** Refuse the first unknown flag. A mode can give a specific hint for that flag alone. */
 export function only(p: Parsed, allowed: readonly string[], correction?: (name: string) => string | undefined): void {
@@ -196,7 +245,14 @@ export function only(p: Parsed, allowed: readonly string[], correction?: (name: 
     if (!ok.has(name)) {
       const hint = allowed.length ? `Flags of this command: ${[...allowed, "json"].map((f) => `--${f}`).join(", ")}.` : "This command takes no flags but --json.";
       const shown = flagShown(`--${name}`);
-      throw usage(shown === null ? "A flag given is not one this command reads." : `${shown} is not a flag of this command.`, correction?.(name) ?? hint);
+      const fix = correction?.(name);
+      const e = usage(shown === null ? "A flag given is not one this command reads." : `${shown} is not a flag of this command.`, fix ?? hint);
+      // A person who mistyped one flag reads that flag, never the whole list.
+      const person = personsScreen() && fix === undefined, meant = person && shown !== null ? near(name, allowed, true) : undefined;
+      if (meant !== undefined) throw Object.assign(e, { person: `Did you mean --${meant}?` });
+      // Nothing is near: a few flags that it may be, and the command's help has the rest (personWords in output.ts).
+      const own = allowed.filter(f => f !== "json");
+      throw person && own.length > LIKELY ? Object.assign(e, { likely: nearest(name, own, LIKELY).map(f => `--${f}`) }) : e;
     }
   }
 }

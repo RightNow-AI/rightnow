@@ -1,8 +1,10 @@
 import { actionAdvice, isLoopback, mayHaveReached } from "../api/client.ts";
 import { ERRORS, SIGN_IN_HINT } from "./codes.ts";
+import { KIT_IN_PRICE, NO_KIT_BUILD, type KitPayment } from "./money.ts";
+import { LENT_AT, LENT_GET } from "./packages.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
 import { CliError, runPage, writeLast } from "./errors.ts";
-import { BEFORE_START, CHECK_KIT_HEAD, DASHBOARD_FUNDS, FUNDS_SAY_HEAD, KIT_SAY_HEAD, LOCK_SAY_HEAD, START_SAY_HEAD, nextLine, nextStep, type Human, type Next } from "./output.ts";
+import { beforeStart, CHECK_KIT_HEAD, CODE_PRESSES, DASHBOARD_FUNDS, fundsSayHead, KIT_SAY_HEAD, LOCK_SAY_HEAD, OWN_CHARGED, startSayHead, nextLine, nextStep, waitFor, type Human, type Next } from "./output.ts";
 
 /**
  * The human blocks the CLI hands an agent (core/output.ts, Human): each names a page on RightNow's own site and the
@@ -76,13 +78,13 @@ export function stillWorks(what: "code" | "link", expiresUtc: string, now = Date
 }
 
 /** The sentence a person reads for a terminal's code. */
-export const approveSay = (link: string, code: string, expiresUtc: string): string => `Open ${link}, enter the code ${code} and press Authorize. ${OWNER_STEP}${stillWorks("code", expiresUtc)}`;
+export const approveSay = (link: string, code: string, expiresUtc: string): string => `Open ${link}, enter the code ${code}, press ${CODE_PRESSES}. ${OWNER_STEP}${stillWorks("code", expiresUtc)}`;
 
 /** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in next. */
 export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.";
 
 /** The sentence a person reads when a RightNow page opened in this machine's own browser. */
-export const BROWSER_SAY = "A RightNow page opened in your browser on this computer. Press Authorize there to sign in this terminal. If no page opened, open the link on this computer. " + OWNER_STEP;
+export const BROWSER_SAY = "A RightNow page opened in your default browser on this computer. Press Authorize there to sign in this terminal. If no page opened, open the link on this computer, or ask me for a code. " + OWNER_STEP;
 
 /** The sentence a person reads for a kit to pay. */
 export const paySay = (link: string): string => `${KIT_SAY_HEAD}, ${link}. Once the kit is ready, confirm where to download it with your agent.`;
@@ -90,29 +92,60 @@ export const paySay = (link: string): string => `${KIT_SAY_HEAD}, ${link}. Once 
 /** A status check only. The lock does not establish how or when access can change. */
 export const lockSay = (link: string): string => `${LOCK_SAY_HEAD} Do not pay again. Check access on the run page, ${link}.`;
 
-/** The sentence a person reads for a run that waits on its payment: the run starts after they pay. */
-export const orderPaySay = (link: string): string => `${BEFORE_START} Pay for the run on its page, ${link}. The run starts after you pay, and your agent follows it from there.`;
+/** The sentence a person reads for a run that waits on its payment: the run starts after they pay. `theirs`: it is on their own GPUs. */
+export const orderPaySay = (link: string, theirs = false): string => `${beforeStart(theirs)} Pay for the run on its page, ${link}. The run starts after you pay, and your agent follows it from there.`;
 
-/** The sentence a person reads for a run the account's credit pays whole: no payment, one press of Start. */
-export const startSay = (link: string): string => `${START_SAY_HEAD}, ${link}. Your credit pays it. The run starts then, and your agent follows it from there.`;
+/** The sentence a person reads for a run that the account's balance pays whole: no payment, one press of Start. */
+export const startSay = (link: string, theirs = false): string => `${startSayHead(theirs)}, ${link}. Your balance pays it. The run starts then, and your agent follows it from there.`;
 
+/** Before Start of a run on the person's own GPUs: what has to lie on that computer, and what the run fetches to it by itself. */
+export const MODEL_THERE = "Before you press Start, the model has to be on the computer with these GPUs.";
+export const TEST_DATA = "The run also downloads a few GB of test data to your machine.";
+const GETS_MODEL = "This line gets the model there:";
 /**
- * An unregistered Start needs the original workspace and ID confirmed by the person who pressed it.
+ * The same message as an agent writes it on: its chat reads markdown, and an agent that is careful with it puts a backslash
+ * before a star or an underscore. A line that was copied from there then names no folder. So every line to type stands in code
+ * marks here, and the long one in a block of its own. A terminal gets the plain one.
  */
-// What to do comes first, with its link. What is good to know follows it.
-export const startPageSay = (link: string, registered = false, revision?: string, kitIncluded = false): string =>
-  "Review the settings, At most and the terms on the Start page. If you already pressed Start, skip this page. " +
-  `Otherwise open ${link}` +
-  (revision ? ` and select the exact commit ${revision}. Stop if it differs or is missing. ` : " . ") +
-  "If everything matches, press Start once. " +
-  (kitIncluded ? "The price includes the kit if the run produces one. " : "A kit, if the run produces one, is a second payment after the result. ") +
-  BEFORE_START + " " + DASHBOARD_FUNDS + " " +
-  (registered ? "Keep this link private. Your agent can find the run, if you allow it, and tells you its ID." :
-    "Your agent can find the run, if you allow it, and tells you its ID.");
+export const typedInCode = (say: string): string => say
+  .replace(/ run (rightnow [^`\n]*?) and leave it open\./, " run `$1` and leave it open.")
+  .replace(`run ${LENT_GET} there first, then `, `run \`${LENT_GET}\` there first, then `)
+  .replace(/, then (~\/\.local\/bin\/rightnow [^`\n]*?)\.$/m, ", then `$1`.")
+  .replace(new RegExp(`${GETS_MODEL} (.+)$`, "m"), (_, line: string) => `${GETS_MODEL}\n\n   \`\`\`sh\n   ${line}\n   \`\`\`\n`);
+/**
+ * What a person hears before Start, in five short points: what to look at, the page, one press, the money, the kit.
+ * `notice` names what the link leaves out. `connect`: the run is on their own GPUs, so the command that lends that computer
+ * comes first, because the page asks which computer it is. `get`: the line that gets the model onto it, which a run there waits
+ * for. `fewer`: what to add to it on a computer with more GPUs than the run takes. Everything else is for the agent, in `aboutStart`.
+ */
+export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = ""): string => [
+  ...(connect === null ? [] : [`On the computer with these GPUs, run ${connect} and leave it open. It shows a code, and the Start page asks for that computer. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}.`]),
+  ...(get === null ? [] : [`${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
+  "Review the settings, At most and the terms on the Start page" +
+    (revision ? `, and select the exact commit ${revision}. Stop if it differs or is missing.` : ".") + (notice ? " " + notice : ""),
+  `If you already pressed Start, skip this page. Otherwise open ${registered ? "this private link: " : ""}${link}`,
+  "If everything matches, press Start once. If a card payment follows, check the amount and pay there. Once it is paid, the run starts by itself: do not press Start again.",
+  // A page that is shown again names no computer to lend, and still the line that gets the model there: each is of their own GPUs alone.
+  connect === null && get === null ? "What is not charged goes back to your balance, not your card, and all of it if RightNow cannot run this model. A run that finds no gain can still be charged."
+    : `What is not charged goes back to your balance, not your card, and all of it if the run ends without a gain before our first compiled version is on your machine. ${OWN_CHARGED} A run that finds no gain can still be charged.`,
+  ...(kit === "none" ? [NO_KIT_BUILD] : kit === "included" ? [KIT_IN_PRICE] : kit ? ["A kit, if the run makes one, is a second payment after the result."] : []),
+].map((point, i) => `${i + 1}. ${point}`).join("\n");
+
+export const NO_RETURN = "No automatic return. Confirm the original workspace and exact run ID after Start.";
+/** The same for a run on the person's own GPUs, with the two commands that find it and follow it. */
+export const FIND_PRESS = "RightNow cannot tell this terminal of that press. After Start, rightnow runs shows the run, and rightnow run ID --wait follows it.";
+/** The rest about Start, for the agent: it answers from this when its person asks. A page without a registration names no run by itself. */
+export const aboutStart = (registered: boolean, get: string | null = null): string[] => [
+  ...(get === null ? [] : [`Tell them before they press Start: the model has to be on the computer with these GPUs, and this line gets it there: ${get}`, "If you work on that computer, run that line only with their yes."]),
+  beforeStart(get !== null),
+  DASHBOARD_FUNDS,
+  ...(registered ? ["Keep the link private."] : [NO_RETURN]),
+  "After Start you can find the run, if they allow it. Then tell them its ID.",
+];
 
 /** The sentence a person reads for a run that waits on funds in the workspace's balance before its price is set. */
-export const fundsSay = (link: string): string =>
-  `${FUNDS_SAY_HEAD} to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`;
+export const fundsSay = (link: string, theirs = false): string =>
+  `${fundsSayHead(theirs)} to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`;
 
 /**
  * The sentence a person reads for a code shown because the browser sign-in could not start: that first, then the code
@@ -139,7 +172,7 @@ export function approveTerminal(pending: { api: string; verification_uri: string
   }
   const link = pending.verification_uri;
   const say = retry === null ? approveSay(link, pending.user_code, pending.expires_utc) : fallbackSay(link, pending.user_code, pending.expires_utc, retry);
-  return { action: "approve_terminal", link, code: pending.user_code, say, wait_command: nextLine(wait, true) };
+  return { action: "approve_terminal", link, code: pending.user_code, say, ...waitFor(wait) };
 }
 
 /**
@@ -156,7 +189,8 @@ export function signInStep(step: Next): Human {
   const say = step.arguments.new === true
     ? "This sign-in expired. Start a new one only with your approval. The workspace owner presses Authorize on the RightNow page."
     : SIGN_IN_SAY;
-  return { action: "sign_in", link: DEVICE_PAGE, say, wait_command: nextLine(step, true) };
+  // No link here: the page or the code exists only once the sign-in has begun, and that answer brings it.
+  return { action: "sign_in", say, wait_command: nextLine(step, true) };
 }
 
 /**
@@ -175,8 +209,29 @@ export class LogSignOut extends CliError {
   }
 }
 
+/** The start of every text about an answer that was lost. */
+const LOST = "A run may have started.";
+
+/**
+ * A Start whose answer was lost: the one read that lists the workspace's runs, and what to know this run by. Words only.
+ * No next step and no human block comes with them, so nothing runs by itself and no rule of a Start changes.
+ */
+export function lostStart(scope: { workspace?: unknown; "workspace-id"?: unknown } = {}): { hint: string; person: string } {
+  const { workspace } = scope;
+  const look = nextStep(["runs"], null, { workspace: typeof workspace === "string" && SLUG.test(workspace) ? workspace : undefined,
+    "workspace-id": checkedWorkspaceId(scope["workspace-id"]) });
+  return {
+    hint: `${LOST} Confirm the original workspace and run ID before continuing. Do not submit again or reopen Start. ` +
+      `To find it, ask: "May I list this workspace's runs?" With a yes: \`${nextLine(look, true)}\`. ` +
+      "Look for this model, these GPUs and the hour of this order. None or more than one: ask the person for its ID. Nobody starts it again before that, here or on the page. The console lists it too.",
+    person: [`${LOST} Do not submit again.`, "Nobody starts it again, here or on the page, before you have looked for it.",
+      "Confirm the original workspace and run ID in your runs. Look for this model,", "these GPUs and the hour of this order:",
+      nextLine(look), "The console lists it too."].join("\n"),
+  };
+}
+
 /** A lost order response or failed status read leaves the outcome unconfirmed. */
-function unconfirmedStart(e: CliError): CliError {
+function unconfirmedStart(e: CliError, scope: Parameters<typeof lostStart>[0]): CliError {
   const reason: Partial<Record<CliError["code"], string>> = {
     request_open_exists: "An open run could not be linked to this Start.",
     requests_open_limit: "This workspace has as many open runs as it can hold.",
@@ -188,9 +243,9 @@ function unconfirmedStart(e: CliError): CliError {
   };
   const message = reason[e.code] ?? (e.exit === "refused" || e.exit === "payment" ? "The status check was refused." : e.message);
   const open = typeof e.data?.order_id === "string" ? "Open run " + e.data.order_id + ". " : "";
-  return new CliError(e.code, message, e.exit,
-    open + "A run may have started. Confirm the original workspace and run ID before continuing. Do not submit again or reopen Start.",
-    { data: { ...e.data, start_unconfirmed: true } });
+  const lost = lostStart(scope);
+  return Object.assign(new CliError(e.code, message, e.exit, open + lost.hint, { data: { ...e.data, start_unconfirmed: true } }),
+    { person: open + lost.person });
 }
 
 /** A person checks their own terminal. No local profile name belongs in an agent's next step. */
@@ -209,8 +264,12 @@ export function accessRecoveryWords(code: "other_workspace" | "workspace_unverif
  * A locked keychain or expired access does not authorize a new sign-in.
  */
 export function forOrder(e: CliError, words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal = false): CliError {
+  // The watch of a Start page has said its error in full, with the run or the same read beside it (watch-press.ts).
+  if ("watched" in e) return e;
   // Repeating an order command can change its body or sign-in and lose the original key's protection.
-  if (words[0] === "optimize" && mayHaveReached(e, "/optimizations")) return unconfirmedStart(e);
+  // An answer that came back whole and names no run is lost as well (remote.ts readOrder).
+  const scope = { workspace, "workspace-id": flags?.get("workspace-id") };
+  if (words[0] === "optimize" && (mayHaveReached(e, "/optimizations") || (e.code === "server" && e.data?.start_unconfirmed === true))) return unconfirmedStart(e, scope);
   // No order endpoint is available on a checked browser review. In particular a signed-out
   // workspace read may only offer a plain, scoped sign-in, even before the fresh Check.
   const prepare = flags?.get("start-only");
@@ -222,7 +281,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   const status = words[0] === "optimize" && (("startRead" in e && e.startRead === true) ||
     (flags?.has("check-sha256") && (wait === true || wait === "true" || wait === "1")));
   const observe = status || (words[0] === "runs" && flags?.has("workspace-id"));
-  if (status && e.code !== "usage" && e.code !== "signed_out") return unconfirmedStart(e);
+  if (status && e.code !== "usage" && e.code !== "signed_out") return unconfirmedStart(e, scope);
   if (words[0] === "optimize" && !e.data?.order_id) {
     const advice = actionAdvice(e);
     if (advice) return new CliError(e.code, e.message, e.exit,
@@ -272,7 +331,10 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   if (lookup && (e.code !== "signed_out" || e.human?.action !== "sign_in")) return e;
   const original = e.code === "signed_out" && (observe || lookup) ? checkedWorkspaceId(flags?.get("workspace-id")) : undefined;
   const read = observe || namedRead || original !== undefined;
-  if (!read && !REQUEST_COMMANDS.includes(words.join(" "))) return e;
+  if (!read && !REQUEST_COMMANDS.includes(words.join(" "))) {
+    // A lookup only reads, so the sign-in that its hint names is its next step.
+    return lookup && !e.next ? Object.assign(e, { next: [nextStep(["login"], null)] }) : e;
+  }
   const plain = "rightnow login --json";
   if ((e.code !== "signed_out" && e.code !== "token_expired" && e.code !== "keychain_unread") || !e.hint?.includes(plain)) return e;
   const login = "rightnow login" + (read ? "" : " --request") + (pin ? " --workspace " + pin : "");
@@ -280,7 +342,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   if (e.code === "keychain_unread") return new CliError(e.code, e.message, e.exit, hint, e.data ? { data: e.data } : {});
   // Login can check a slug but cannot enforce the original API ID. Leave that decision with the person.
   if (original) {
-    const log = pin && words[0] === "logs" && e instanceof LogSignOut ? e.position : undefined;
+    const log = words[0] === "logs" && e instanceof LogSignOut ? e.position : undefined;
     const keep = status ? "Keep the original Start wait if you have one. Do not submit again or reopen Start."
       : words[0] === "check" ? "Keep the original model and revision. Ask before checking again. Do not submit an order."
       : words[0] === "runs" ? "Keep the original lookup. Ask before listing runs and confirm the exact run ID."
@@ -317,7 +379,7 @@ export function approveInBrowser(link: string, api: string, wait: Next, expiresU
   const say = (wait.arguments["no-browser"] === true
     ? "Open the link on this computer and press Authorize to sign in this terminal. " + OWNER_STEP
     : BROWSER_SAY) + stillWorks("link", expiresUtc);
-  return { action: "approve_terminal", link, say, wait_command: nextLine(wait, true) };
+  return { action: "approve_terminal", link, say, ...waitFor(wait) };
 }
 
 /**
@@ -331,12 +393,12 @@ export type OwnerPress = "pay" | "start" | "funds" | "sort" | "check_kit";
  * press `start` (its step start_run: the account's credit pays it whole), once the owner presses Start there. With
  * `funds` (its step add_funds) the owner adds funds to the balance first, and the run's price then shows on its page.
  * `wait` is the one wait line the agent runs next: the wait for the end, with the --timeout of the wait that returned
- * the block.
+ * the block. `theirs`: the run is on the person's own GPUs, where another rule says when it is charged.
  */
-export function pay(run: string, link: string = runPage(run), order = false, press: OwnerPress = "pay", wait: Next = runUntilDone(run)): Human {
+export function pay(run: string, link: string = runPage(run), order = false, press: OwnerPress = "pay", wait: Next = runUntilDone(run), theirs = false): Human {
   const say = press === "check_kit" ? `${CHECK_KIT_HEAD}, ${link}. Confirm the current status before any purchase or download.`
-    : press === "sort" ? lockSay(link) : press === "funds" ? fundsSay(link) : order ? (press === "start" ? startSay : orderPaySay)(link) : paySay(link);
-  return { action: "pay", run, link, say, wait_command: nextLine(wait, true) };
+    : press === "sort" ? lockSay(link) : press === "funds" ? fundsSay(link, theirs) : order ? (press === "start" ? startSay : orderPaySay)(link, theirs) : paySay(link);
+  return { action: "pay", run, link, say, ...waitFor(wait) };
 }
 
 /**

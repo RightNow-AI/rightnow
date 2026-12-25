@@ -15,6 +15,9 @@ export const SLUG = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 export const checkedWorkspaceId = (id: unknown): string | undefined =>
   typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id) ? id : undefined;
 
+/** A read that named one workspace while this sign-in holds another. The first two sentences are the code's own (codes.ts). */
+const OTHER_WORKSPACE = "Keep your current sign-in. Check the original workspace and any existing run ID before continuing. " +
+  "rightnow whoami shows the workspace of this sign-in. The same command without --workspace and --workspace-id reads there.";
 const LOCAL_WORKSPACE_HINT = "For a local preview you can omit both --workspace and --workspace-id. Keep --dry-run.";
 
 export function pinOf(p: Parsed, mode?: "preview"): string | null {
@@ -36,14 +39,17 @@ export function expectedWorkspace(p: Parsed, mode?: "preview"): string | undefin
 
 export const READ_WORKSPACE_PARAMS: Command["params"] = [
   { name: "workspace", type: "string", description: "Check this workspace slug before reading the run. If you also give workspace-id, both must match." },
-  { name: "workspace-id", type: "string", description: "Check the original API workspace ID before reading the run. Use data.workspace.id from rightnow whoami --json, never the ID in the browser link." },
+  { name: "workspace-id", type: "string", generated: true, description: "Check the original API workspace ID before reading the run. Use data.workspace.id from rightnow whoami --json, never the ID in the browser link." },
 ];
 
-/** A download keeps its reports here unless --post, so its workspace checks need no other flag. */
-export const DOWNLOAD_WORKSPACE_PARAMS: Command["params"] = [
-  { name: "workspace", type: "string", description: "Check this workspace slug before downloading. If you also give workspace-id, both must match. Not with --post." },
-  { name: "workspace-id", type: "string", description: "Check the original API workspace ID before downloading. Use data.workspace.id from rightnow whoami --json. Not with --post." },
+const downloadWorkspace = (not: string): Command["params"] => [
+  { name: "workspace", type: "string", description: `Check this workspace slug before downloading. If you also give workspace-id, both must match.${not}` },
+  { name: "workspace-id", type: "string", generated: true, description: `Check the original API workspace ID before downloading. Use data.workspace.id from rightnow whoami --json.${not}` },
 ];
+/** A download keeps its reports here unless --post, so its workspace checks need no other flag. */
+export const DOWNLOAD_WORKSPACE_PARAMS = downloadWorkspace(" Not with --post.");
+/** The same for a command that has no --post and sends no report. */
+export const PACK_WORKSPACE_PARAMS = downloadWorkspace("");
 
 const checkedDigest = (value: unknown): string | undefined =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
@@ -82,6 +88,8 @@ interface RunRead {
   slug?: string;
   id?: string;
   verifiedId?: string;
+  /** The short address in the answer that confirmed the ID. */
+  verifiedSlug?: string;
   // The local sign-in can constrain a subsequent read. It never verifies one.
   resumeId?: string;
   cursor?: string;
@@ -207,6 +215,9 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
       try {
         return await action(p, io);
       } catch (e) {
+        // A sign-in can be held to a short address, never to an ID. One lost on the way is asked for in the workspace that
+        // this read confirmed before.
+        if (e instanceof CliError && e.code === "signed_out" && !read.slug && read.verifiedSlug) p.flags.set("workspace", read.verifiedSlug);
         // Early cancellation can precede even the first page or the first session read.
         // Use only the validated read, never a raw reproduction of a browser option.
         if (read.initial && io.signal?.aborted && !isRunMismatch(e)) {
@@ -238,12 +249,13 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
         // The existing command validates the run and cursor before any signed-in read.
         // Keep the original request without suggesting a login or an automatic retry.
         const id = read.id ?? read.verifiedId;
-        const request = { ...(id && { id }), ...(read.slug && { slug: read.slug }) };
-        const name = [read.slug, id].filter(Boolean).join(" / ");
+        const slug = read.slug ?? read.verifiedSlug;
+        const request = { ...(id && { id }), ...(slug && { slug }) };
+        const name = [slug, id].filter(Boolean).join(" / ");
         const position = read.cursor ? " Last log cursor: " + read.cursor : "";
         const message = lostAccess ? e.message : e.code === "other_workspace" ? "The workspace does not match." : "The workspace could not be confirmed.";
         const subject = read.run ? "run " + read.run : "the run list";
-        throw new CliError(e.code, message + " Stopped reading " + subject + (name ? " in " + name : "") + "." + position, e.exit, lostAccess ? e.hint : undefined, {
+        throw new CliError(e.code, message + " Stopped reading " + subject + (name ? " in " + name : "") + "." + position, e.exit, lostAccess ? e.hint : e.code === "other_workspace" ? OTHER_WORKSPACE : undefined, {
           retry: e.retry,
           data: { ...e.data, ...(read.run && { id: read.run }), ...(name && { requested_workspace: request }), ...(read.cursor && { next: read.cursor }) },
         });
@@ -307,6 +319,11 @@ export function readWorkspaceId(): string | undefined {
   return active.getStore()?.verifiedId;
 }
 
+/** The short address that came with the confirmed ID. It is shown, and a new sign-in can be held to it. */
+export function readWorkspaceSlug(): string | undefined {
+  return active.getStore()?.verifiedSlug;
+}
+
 export function rememberPosition(cursor: string | null): void {
   const read = active.getStore();
   if (read) read.cursor = cursor ?? undefined;
@@ -344,6 +361,7 @@ export function checkReadWorkspace(identity: object & { workspace?: { id?: unkno
     if (!id || (read.slug && !slug)) throw new CliError("workspace_unverified", "The workspace could not be confirmed.", "auth");
     if ((expected && id !== expected) || (read.slug && slug !== read.slug)) throw new CliError("other_workspace", "The workspace does not match.", "auth");
     read.verifiedId = id;
+    read.verifiedSlug = slug;
     if (!expected) read.initial?.refresh();
   }).catch(e => {
     if (!isWorkspaceMismatch(e)) read.checks.delete(identity);

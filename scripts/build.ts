@@ -13,9 +13,10 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
 import { GUIDE } from "../src/agent/text.ts";
-import { binaryName, BOM_FILE, COMPILE_FLAGS, GUIDE_FILE, INSTALLER_FILES, placeOf, TARGETS, TOOL_FILES } from "./targets.ts";
+import { binaryName, BOM_FILE, COMPILE_FLAGS, GUIDE_FILE, INSTALLER_FILES, placeOf, ROAD_FLAGS, TARGETS, TOOL_FILES } from "./targets.ts";
 import { bomText, headCommit } from "./sbom.ts";
 import { runtimePath, runtimeTable } from "./bun-runtimes.ts";
+import { withoutWindow } from "./no-window.ts";
 
 const root = join(import.meta.dir, "..");
 const dist = join(root, "dist");
@@ -38,10 +39,11 @@ for (const n of names) {
   const file = binaryName(n);
   const out = join(dist, file);
   const p = Bun.spawnSync(
-    ["bun", "build", "--compile", ...COMPILE_FLAGS, `--target=${TARGETS[n]}`, `--compile-executable-path=${await runtimePath(n)}`, "--outfile", out, join(root, "src/main.ts")],
+    ["bun", "build", "--compile", ...COMPILE_FLAGS, ...ROAD_FLAGS, `--target=${TARGETS[n]}`, `--compile-executable-path=${await runtimePath(n)}`, "--outfile", out, join(root, "src/main.ts")],
     { stdout: "inherit", stderr: "inherit" },
   );
   if (p.exitCode !== 0) throw new Error(`build failed for ${n}`);
+  if (n.startsWith("windows")) writeFileSync(out, withoutWindow(readFileSync(out)));
   sums.push(`${sha(out)}  ${file}`);
   binaries.push({ file, sha256: sha(out) });
 }

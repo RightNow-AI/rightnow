@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { Io } from "../src/core/output.ts";
+import { LEFT, type Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
 import { ctrlC, main, STOPPED_EXIT, stoppedHere, type Interrupts } from "../src/main.ts";
 import { CliError } from "../src/core/errors.ts";
+import { lostStart } from "../src/core/human.ts";
 import { WAIT_ENDED } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
@@ -202,7 +203,7 @@ describe("Ctrl-C on a follow or a wait", () => {
       expect(doc).not.toHaveProperty("human");
       // The confirmed API workspace scopes a separate lookup. It cannot identify the run.
       expect(doc.data).toMatchObject({ start_unconfirmed: true, lookup_requires_permission: true });
-      expect(doc).toMatchObject({ next: [{ tool: "rightnow_runs", arguments: { workspace: "studio", "workspace-id": "ws_test01" } }] });
+      expect(doc).toMatchObject({ next: [{ tool: "rightnow_runs", arguments: { "workspace-id": "ws_test01" } }] });
       expect(JSON.stringify(doc)).not.toContain(WS);
       expect(api.seen.slice(before).map(c => c.path)).toEqual(["/me", "/optimizations", "/me", "/check"]);
       expect(doc.data.id).toBeUndefined();
@@ -239,7 +240,7 @@ describe("Ctrl-C on a follow or a wait", () => {
     expect(unsent.text).toContain("Stopped waiting. No order was submitted.");
     expect(stoppedHere("optimize", null, "preparing")).toEqual(unsent);
     const sent = stoppedHere("optimize", new Error("aborted"));
-    expect(sent.data).toEqual({ stopped: true, started: null, start_unconfirmed: true });
+    expect(sent.data).toEqual({ stopped: true, started: null, start_unconfirmed: true, next_step: lostStart().hint });
     expect(sent.text).toContain("Do not submit again.");
     for (const phase of ["submitting", "checking"] as const) {
       const uncertain = stoppedHere("optimize", null, phase);
@@ -318,6 +319,27 @@ describe("Ctrl-C on a follow or a wait", () => {
       const quiet = interrupts();
       expect(ctrlC({ ...io }, words, new Map(flags.map((f) => [f, true])), quiet.sig), words.join(" ")).toBeNull();
       expect(quiet.presses).toEqual([]);
+    }
+  });
+
+  test("while programs of ours work on this computer no press and no signal ends the CLI, and each says whose word it was", () => {
+    for (const [first, reason] of [["press", undefined], ["term", LEFT]] as const) {
+      const it = interrupts(), said: string[] = [], io: Io = { out: s => said.push(s), err: s => said.push(s), json: false };
+      const h = ctrlC(io, ["optimize"], new Map([["gpu", "here"]]), it.sig)!;
+      let ended = 0;
+      io.signal!.addEventListener("abort", () => ended++);
+      io.holds = "Ctrl-C ends this paid run";
+      const term = () => it.terms.forEach(t => t());
+      if (first === "press") it.press(); else term();
+      // However often it comes, from the keys or from outside: the work is told once, and this program waits for its end.
+      it.press(); term(); it.press();
+      expect([ended, it.exits, said, h.forced(), h.stopped()], first).toEqual([1, [], [], false, true]);
+      if (reason) expect(io.signal!.reason).toBe(reason); else expect(io.signal!.reason).not.toBe(LEFT);
+      // The work is over. Whoever is still held up here gets out at once, as ever.
+      io.holds = undefined;
+      it.press();
+      expect(it.exits).toEqual([130]);
+      h.off();
     }
   });
 

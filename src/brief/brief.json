@@ -1,0 +1,729 @@
+{
+ "schema": "rightnow-brief.v1",
+ "about": [
+  "The short form that a buyer's own tool fills in about the server that runs today, and sends when its person has seen it whole and said yes. It holds numbers and closed words, and nothing that is not named here.",
+  "EVERY FACT IS THERE OR IS null. null says: I looked, and nobody can say. Then the first row of `unsaid` whose `when` holds stands in, and the buyer is told so. A fact without `unsaid` is needed. A fact whose `when` does not hold is not asked. A fact speaks only of facts above it.",
+  "when: all of its facts have to hold, or, in a list, one of its records. A fact holds when it is one of the words given; or, in a record: has = one of its entries is or contains one of these, lacks = none does, not = it is none of these, over and under = than a number or than another fact ([fact], or [fact, place] for one of its numbers, from 0), empty = nothing is in it.",
+  "bytes: so many are read at most. They are counted before anything else is done with a brief.",
+  "may_lack: this fact may be left out, and that says the same as null. Such a member of a record is there in every record of the list, or in none of them.",
+  "find: how it is found on the machine at hand."
+ ],
+ "bytes": 4096,
+ "facts": [
+  {
+   "fact": "server.engine",
+   "type": "word",
+   "of": [
+    "vllm",
+    "sglang",
+    "llamacpp",
+    "ollama",
+    "lmstudio",
+    "mlx",
+    "library",
+    "other",
+    "none"
+   ],
+   "asks": "What runs the model today: a serving engine by its name, the library inside your own program (library), another engine (other), or nothing yet (none).",
+   "hint": "The tool finds it out by itself.",
+   "find": {
+    "any": "`rightnow brief --url ENGINE` finds it. Else the file that starts it: compose, Kubernetes, systemd, a script or a notebook."
+   }
+  },
+  {
+   "fact": "server.version",
+   "type": "name",
+   "like": "[0-9]{1,4}(\\.[0-9]{1,8}){1,3}",
+   "when": {
+    "server.engine": {
+     "not": [
+      "lmstudio",
+      "other",
+      "none"
+     ]
+    }
+   },
+   "asks": "Its version.",
+   "kind": "digits and points alone, like 1.2.3",
+   "hint": "Without what stands behind them: 0.20.2 for 0.20.2rc1.",
+   "find": {
+    "any": "`pip show NAME` where it runs, the tag of its image, or `curl -s http://127.0.0.1:8000/version` with its own port. For library: the version of the package that loads the model."
+   },
+   "unsaid": [
+    {
+     "value": null,
+     "says": "The newest version we have."
+    }
+   ]
+  },
+  {
+   "fact": "model.packed",
+   "type": "word",
+   "of": [
+    "BF16",
+    "F16",
+    "F32",
+    "IQ1_M",
+    "IQ1_S",
+    "IQ2_M",
+    "IQ2_S",
+    "IQ2_XS",
+    "IQ2_XXS",
+    "IQ3_M",
+    "IQ3_S",
+    "IQ3_XS",
+    "IQ3_XXS",
+    "IQ4_NL",
+    "IQ4_XS",
+    "PTQ1_0",
+    "Q1_0",
+    "Q2_0",
+    "Q2_K",
+    "Q2_K_S",
+    "Q3_K",
+    "Q3_K_L",
+    "Q3_K_M",
+    "Q3_K_S",
+    "Q4_0",
+    "Q4_1",
+    "Q4_K",
+    "Q4_K_M",
+    "Q4_K_S",
+    "Q5_0",
+    "Q5_1",
+    "Q5_K",
+    "Q5_K_M",
+    "Q5_K_S",
+    "Q6_K",
+    "Q8_0",
+    "TQ1_0",
+    "TQ2_0"
+   ],
+   "when": {
+    "server.engine": [
+     "llamacpp",
+     "ollama",
+     "lmstudio"
+    ]
+   },
+   "asks": "The form in which the file of your model is packed.",
+   "hint": "It is what stands in the name of a .gguf file before its ending, in capital letters.",
+   "find": {
+    "any": "The engine tells it itself: `ollama show NAME` as its quantization, and LM Studio in its list of models. Else the name of the .gguf file says it."
+   },
+   "unsaid": [
+    {
+     "value": "Q4_K_M",
+     "says": "The usual form of such a file, Q4_K_M."
+    }
+   ],
+   "may_lack": true
+  },
+  {
+   "fact": "model.loaded",
+   "type": "word",
+   "of": [
+    "saved",
+    "float32",
+    "float16",
+    "bfloat16",
+    "fp8",
+    "int8",
+    "int4",
+    "nf4",
+    "awq",
+    "gptq",
+    "gguf",
+    "mlx",
+    "other_bits"
+   ],
+   "when": {
+    "server.engine": {
+     "not": [
+      "llamacpp",
+      "ollama",
+      "lmstudio",
+      "mlx",
+      "none"
+     ]
+    }
+   },
+   "asks": "How your program or your engine loads it: as it is saved, in one kind of float, or in a form of fewer bits.",
+   "hint": "saved unless the program or the start line says something else. A model whose files are packed already is saved.",
+   "find": {
+    "any": "--dtype and --quantization in the start line of an engine: the tool reads them there. dtype or torch_dtype in from_pretrained. Without it transformers before version 5 loads in float32, and later as saved. load_in_8bit is int8, load_in_4bit is nf4 or int4, a .gguf file is gguf."
+   },
+   "unsaid": [
+    {
+     "value": "saved",
+     "says": "It is loaded as it is saved."
+    }
+   ]
+  },
+  {
+   "fact": "traffic.open_usual",
+   "type": "whole",
+   "least": 1,
+   "most": 1024,
+   "asks": "How many requests are open at once in ONE server, most of the time.",
+   "hint": "Open means asked and not yet answered whole. It is no number of users and no number a second. More than 1024: write 1024.",
+   "find": {
+    "any": "`rightnow brief --url ENGINE`. Else the requests a second, times the seconds that one takes. A program that writes texts in batches: the size of a batch."
+   },
+   "unsaid": [
+    {
+     "when": {
+      "server.engine": {
+       "not": [
+        "llamacpp",
+        "ollama",
+        "lmstudio",
+        "mlx",
+        "library"
+       ]
+      }
+     },
+     "value": 8,
+     "says": "Eight requests are open at once."
+    },
+    {
+     "value": 1,
+     "says": "One request at a time."
+    }
+   ]
+  },
+  {
+   "fact": "traffic.open_peak",
+   "type": "whole",
+   "least": 1,
+   "most": 1024,
+   "asks": "The most that are open at once in ONE server in an ordinary week.",
+   "hint": "At least the usual number. More than 1024: write 1024.",
+   "find": {
+    "any": "Ask the person: nobody else knows an ordinary week."
+   },
+   "unsaid": [
+    {
+     "same_as": "traffic.open_usual",
+     "says": "Never more than usual."
+    }
+   ]
+  },
+  {
+   "fact": "traffic.prompt",
+   "type": "lengths",
+   "least": 1,
+   "most": 1048576,
+   "many": 2,
+   "digits": 2,
+   "asks": "How long a whole prompt is, in tokens, everything before the answer counted.",
+   "kind": "two whole numbers with two digits that count: what half of them and what 95 of 100 do not go over",
+   "hint": "For instance [1200, 6300], from at least 100 requests. Fewer: null.",
+   "find": {
+    "any": "`rightnow brief --url ENGINE` reads it from the engine's own page."
+   },
+   "unsaid": [
+    {
+     "value": [
+      16,
+      512,
+      3072,
+      3072
+     ],
+     "says": "Prompts of 16 to 3072 tokens."
+    }
+   ]
+  },
+  {
+   "fact": "traffic.answer",
+   "type": "lengths",
+   "least": 1,
+   "most": 1048576,
+   "many": 2,
+   "digits": 2,
+   "asks": "How long an answer is, in tokens. Words that it thinks before it answers count too.",
+   "kind": "two whole numbers with two digits that count: what half of them and what 95 of 100 do not go over",
+   "hint": "For instance [1200, 6300], from at least 100 requests. Fewer: null.",
+   "find": {
+    "any": "`rightnow brief --url ENGINE` says it with the length of the prompts."
+   },
+   "unsaid": [
+    {
+     "value": [
+      100,
+      170,
+      300,
+      300
+     ],
+     "says": "Answers of 100 to 300 tokens."
+    }
+   ]
+  },
+  {
+   "fact": "traffic.longest",
+   "type": "whole",
+   "least": 1024,
+   "most": 1048576,
+   "asks": "How many tokens the longest request has, prompt and answer together.",
+   "hint": "The most that was really there, and no more than the model takes. Below 1024: null.",
+   "find": {
+    "any": "The same as the lengths, or how many tokens your server is set to take."
+   },
+   "unsaid": [
+    {
+     "value": null,
+     "says": "The longest is reckoned from the lengths."
+    }
+   ]
+  },
+  {
+   "fact": "traffic.days",
+   "type": "whole",
+   "least": 1,
+   "most": 7,
+   "asks": "Over how many whole days these numbers of the traffic were seen.",
+   "hint": "Less than a day: null. A glance at a server says nothing of what is usual. More than a week: write 7.",
+   "find": {
+    "any": "`rightnow brief --url ENGINE` says it from the engine's own page: how long the server has been up. For stored requests: the days between the first and the last."
+   },
+   "unsaid": [
+    {
+     "value": null,
+     "says": "Nobody said over how many days these numbers were seen."
+    }
+   ]
+  },
+  {
+   "fact": "uses",
+   "type": "some",
+   "of": [
+    "temperature",
+    "top_p",
+    "stop_words",
+    "json_schema",
+    "tools",
+    "logprobs",
+    "several_choices",
+    "adapters",
+    "chat"
+   ],
+   "asks": "What your requests ask of the server beside plain text. All of it has to go on working.",
+   "hint": "chat: it sends messages with roles, and the server makes the prompt of them by the model's own chat form. [] when none of them is used. Something that has no word here is not kept: tell your person.",
+   "find": {
+    "any": "Search the code that asks the model for temperature, top_p, stop, response_format, tools, logprobs, n, the name of an adapter, and messages or an address that ends in chat/completions."
+   },
+   "unsaid": [
+    {
+     "value": [
+      "temperature",
+      "top_p",
+      "stop_words",
+      "json_schema",
+      "tools",
+      "logprobs",
+      "several_choices",
+      "adapters",
+      "chat"
+     ],
+     "says": "All of them are used, so all of them are kept."
+    }
+   ],
+   "may_lack": true
+  },
+  {
+   "fact": "today",
+   "type": "speeds",
+   "of": {
+    "open": {
+     "least": 1,
+     "most": 1024
+    },
+    "first_us": {
+     "many": 2,
+     "least": 1,
+     "most": 3600000000,
+     "digits": 2,
+     "may_lack": true
+    },
+    "word_us": {
+     "many": 2,
+     "least": 1,
+     "most": 3600000000,
+     "digits": 2,
+     "may_lack": true
+    },
+    "whole_us": {
+     "many": 2,
+     "least": 1,
+     "most": 3600000000,
+     "digits": 2
+    }
+   },
+   "most": 3,
+   "loads": [
+    1,
+    [
+     "traffic.open_usual"
+    ],
+    [
+     "traffic.open_peak"
+    ]
+   ],
+   "asks": "How fast your server answers today, measured on your side: with 1 request open, with the usual number and with the most.",
+   "hint": "In millionths of a second, each time as two numbers of two digits that count: what half of the answers and what 95 of 100 do not go over. first_us: until the first word. word_us: between two words. whole_us: until the last word. For instance {\"open\": 6, \"first_us\": [120000, 310000], \"word_us\": [14000, 19000], \"whole_us\": [2600000, 7400000]}. A load at which a request failed has no row. A model that writes no text has whole_us alone, until the whole answer is there.",
+   "find": {
+    "any": "`rightnow brief --url ENGINE --bench` asks your server and measures it. Not measured: null. Do not guess it."
+   },
+   "unsaid": [
+    {
+     "value": null,
+     "says": "Nobody measured your server on your side. We measure it on ours."
+    }
+   ]
+  },
+  {
+   "fact": "today_texts",
+   "type": "word",
+   "of": [
+    "theirs",
+    "people",
+    "made"
+   ],
+   "when": {
+    "today": {
+     "empty": false
+    }
+   },
+   "asks": "What your server was asked with: your own stored requests (theirs), texts that people wrote (people), or texts that a program made (made).",
+   "find": {
+    "any": "The tool that measured it says it."
+   },
+   "unsaid": [
+    {
+     "value": "made",
+     "says": "Nobody said what your server was asked with."
+    }
+   ]
+  },
+  {
+   "fact": "known",
+   "type": "known",
+   "of": {
+    "open_usual": "traffic.open_usual",
+    "open_peak": "traffic.open_peak",
+    "prompt": "traffic.prompt",
+    "answer": "traffic.answer",
+    "today": "today"
+   },
+   "words": [
+    "measured",
+    "told"
+   ],
+   "asks": "How each of these numbers is known: a program measured it, or somebody told it.",
+   "hint": "For instance {\"open_usual\": \"measured\", \"open_peak\": \"told\", \"prompt\": \"measured\", \"answer\": \"measured\"}. A number that is null has no word here.",
+   "find": {
+    "any": "What a program printed is measured. What a person says, or what you reckoned from it, is told."
+   },
+   "unsaid": [
+    {
+     "value": null,
+     "says": "Nobody said how the numbers are known, so they count as told."
+    }
+   ]
+  }
+ ],
+ "rules": [
+  {
+   "word": "packed_again",
+   "fact": "model.packed",
+   "stops": false,
+   "when": {
+    "server.engine": [
+     "llamacpp",
+     "ollama",
+     "lmstudio"
+    ],
+    "model.packed": {
+     "not": [
+      ""
+     ]
+    }
+   },
+   "says": "Your own file stays where it is, and nobody asks for it. To measure beside your engine we pack the public files the same way, as {value}. Tell your person."
+  },
+  {
+   "word": "fewer_bits_today",
+   "fact": "model.loaded",
+   "stops": false,
+   "when": {
+    "server.engine": [
+     "library",
+     "other"
+    ],
+    "model.loaded": [
+     "fp8",
+     "int8",
+     "int4",
+     "nf4",
+     "awq",
+     "gptq",
+     "gguf",
+     "mlx",
+     "other_bits"
+    ]
+   },
+   "says": "We measure beside the model as its files are, not beside your form of it. If that form has a repository of its own with .safetensors files, name that one. Tell your person."
+  },
+  {
+   "word": "wider_today",
+   "fact": "model.loaded",
+   "stops": false,
+   "when": {
+    "server.engine": [
+     "library",
+     "other"
+    ],
+    "model.loaded": [
+     "float32"
+    ]
+   },
+   "says": "We measure beside the model as it is saved. If its files are in 16 bits, your answers of today are a little more exact than the ones we hold ours to. Tell your person."
+  },
+  {
+   "word": "peak_below_usual",
+   "fact": "traffic.open_peak",
+   "other": [
+    "traffic.open_usual"
+   ],
+   "stops": true,
+   "when": {
+    "traffic.open_peak": {
+     "under": [
+      "traffic.open_usual"
+     ]
+    }
+   },
+   "says": "The peak is lower than the usual number: {value} and {other}. The peak is the most that are open at once."
+  },
+  {
+   "word": "longest_too_short",
+   "fact": "traffic.longest",
+   "other": [
+    "traffic.prompt",
+    1
+   ],
+   "stops": true,
+   "when": {
+    "traffic.longest": {
+     "under": [
+      "traffic.prompt",
+      1
+     ]
+    }
+   },
+   "says": "The longest request cannot have {value} tokens when half of the prompts have up to {other}. Count prompt and answer together."
+  }
+ ],
+ "null": " Where nobody can say it: null.",
+ "kinds": {
+  "record": "a record of facts",
+  "whole": "a whole number",
+  "word": "one of these words: {of}",
+  "speeds": "a list of up to three records, one for each load, each of {of}",
+  "known": "a record with one of these words for each number that you gave: measured, told",
+  "some": "a list of these words, each at most once: {of}"
+ },
+ "problems": {
+  "wrong_schema": {
+   "stops": true,
+   "says": "A brief begins with \"schema\": \"{value}\"."
+  },
+  "missing": {
+   "stops": true,
+   "says": "{fact} is missing. {asks} It is {kind}. {hint} {find}{null}"
+  },
+  "needed": {
+   "stops": true,
+   "says": "{fact} cannot be null. {asks} It is {kind}. {hint} {find}"
+  },
+  "unknown": {
+   "stops": true,
+   "says": "{fact} has a member that the form does not ask for, its number {value}. Take it out: only what is asked may leave this machine."
+  },
+  "wrong_kind": {
+   "stops": true,
+   "says": "{fact} has to be {kind}. {hint}"
+  },
+  "too_low": {
+   "stops": true,
+   "says": "{fact} is {value}, and the least is {least}. {hint}"
+  },
+  "too_high": {
+   "stops": true,
+   "says": "{fact} is {value}, and the most is {most}. {hint}"
+  },
+  "not_asked": {
+   "stops": false,
+   "says": "{fact} is not asked of such a model or server. It is left out."
+  },
+  "too_large": {
+   "stops": true,
+   "says": "The brief has {value} bytes, and at most {most} are read. Nothing in it was looked at."
+  },
+  "not_json": {
+   "stops": true,
+   "says": "This is no record in JSON, so nothing in it was looked at."
+  },
+  "too_exact": {
+   "stops": true,
+   "says": "{fact} is {value}. Give it with at most {digits} digits that count, like 1200 for 1234. {hint}"
+  },
+  "speeds_off": {
+   "stops": true,
+   "says": "In {fact}, record {value}: {name} has to be {wants}. {hint}"
+  },
+  "speeds_load": {
+   "stops": true,
+   "says": "{fact} has a record with {value} requests open. It is measured with 1, with the usual number and with the most, each once: {wants}."
+  },
+  "known_missing": {
+   "stops": true,
+   "says": "Say of {name} in {fact} how it is known: measured or told."
+  },
+  "lengths_fall": {
+   "stops": true,
+   "says": "{fact} has to rise from the first number to the last. {hint}"
+  }
+ },
+ "loaded": {
+  "about": "What a flag of a start line says of the form that the model is loaded in: a word of model.loaded. A later flag says more than an earlier one. Files that are packed already are as saved.",
+  "flags": {
+   "--dtype": {
+    "half": "float16",
+    "float16": "float16",
+    "bfloat16": "bfloat16",
+    "float": "float32",
+    "float32": "float32"
+   },
+   "--quantization": {
+    "fp8": "fp8",
+    "bitsandbytes": "nf4",
+    "int8": "int8",
+    "int4": "int4"
+   },
+   "-q": {
+    "fp8": "fp8",
+    "bitsandbytes": "nf4",
+    "int8": "int8",
+    "int4": "int4"
+   }
+  }
+ },
+ "measure": {
+  "about": "Where numbers stand in what an engine prints of itself and in stored requests. NO TEXT IS READ: a stored request whose tokens nobody counted says nothing of lengths. `page`: names of an engine's metrics page, those of a histogram without `_bucket`; the counts of one bound add up over all lines. open and waits together are one look at how many are open. took: the time of all answers together, and since: when the server began. The one through the time since the other is how many were open on the average, to the next whole number. It counts from `day` seconds on, and where it is more than the looks say. `log`: a line of an engine's log. Where a log tells each request by itself, begins, wrote and ends say so by the number of its place: how many words were written, and how many the whole text has then. `row`: members of one stored request as JSON, the first name that is there counts, at any depth. samples: so many looks at least that have one open or more: the usual number is what half of them do not go over, the peak is the most of them. shares: so many of a hundred requests do not go over each of the lengths, and between two bounds of a histogram they are taken to lie evenly. from: so many requests at least, else nothing is said of lengths. A length and a time have two digits that count, and a half goes up: 1250 is 1300.",
+  "page": {
+   "prompt": [
+    "vllm:request_prompt_tokens",
+    "sglang:prompt_tokens_histogram"
+   ],
+   "answer": [
+    "vllm:request_generation_tokens",
+    "sglang:generation_tokens_histogram"
+   ],
+   "open": [
+    "vllm:num_requests_running",
+    "sglang:num_running_reqs",
+    "llamacpp:requests_processing"
+   ],
+   "waits": [
+    "vllm:num_requests_waiting",
+    "sglang:num_queue_reqs",
+    "llamacpp:requests_deferred"
+   ],
+   "took": [
+    "vllm:e2e_request_latency_seconds_sum",
+    "sglang:e2e_request_latency_seconds_sum"
+   ],
+   "since": "process_start_time_seconds"
+  },
+  "row": {
+   "prompt_tokens": [
+    "prompt_tokens",
+    "input_tokens",
+    "input_length",
+    "prompt_len",
+    "num_prompt_tokens",
+    "tokens_in"
+   ],
+   "answer_tokens": [
+    "completion_tokens",
+    "output_tokens",
+    "output_length",
+    "output_len",
+    "generated_tokens",
+    "num_generation_tokens",
+    "tokens_out"
+   ],
+   "start": [
+    "start",
+    "started_at",
+    "start_time",
+    "request_time",
+    "created_at",
+    "created",
+    "timestamp",
+    "arrived_at",
+    "time"
+   ],
+   "end": [
+    "end",
+    "ended_at",
+    "end_time",
+    "finished_at",
+    "completed_at",
+    "response_time"
+   ],
+   "took_ms": [
+    "latency_ms",
+    "duration_ms",
+    "elapsed_ms",
+    "e2e_ms",
+    "took_ms"
+   ],
+   "took_s": [
+    "latency",
+    "duration",
+    "elapsed",
+    "latency_s",
+    "duration_s",
+    "e2e_latency"
+   ]
+  },
+  "log": {
+   "open": [
+    "Running: ([0-9]+) reqs",
+    "#running-req: ([0-9]+)"
+   ],
+   "waits": [
+    "Waiting: ([0-9]+) reqs",
+    "#queue-req: ([0-9]+)"
+   ],
+   "begins": [
+    "slot +launch_slot_: id +([0-9]+) \\| task [0-9]+ \\| processing task"
+   ],
+   "wrote": [
+    "slot +print_timing: id +([0-9]+) .* +eval time = .* / +([0-9]+) tokens"
+   ],
+   "ends": [
+    "slot +release: id +([0-9]+) .* n_tokens = ([0-9]+)"
+   ]
+  },
+  "samples": 20,
+  "day": 86400,
+  "shares": [
+   50,
+   95
+  ],
+  "from": 100
+ }
+}

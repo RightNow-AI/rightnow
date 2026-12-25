@@ -1,36 +1,276 @@
 import { CliError } from "./core/errors.ts";
-import type { Result } from "./core/output.ts";
+import { fitHint, nextLine, nextStep, type Result } from "./core/output.ts";
 import { marks, rows } from "./core/style.ts";
-import { call } from "./api/client.ts";
-import { candidateWords, fitWords, placeRows, readCandidates, readPlaces, type Candidate } from "./one-job.ts";
-import { readCheck } from "./remote.ts";
+import { call, startStop, startStopHint, startStopMeaning } from "./api/client.ts";
+import { candidateWords, fitWords, gpuName, kitLine, ownFirst, placeRows, readCandidates, readPlaces, type Candidate, type Place } from "./one-job.ts";
+import { loadWords } from "./core/load.ts";
+import { ANSWER_RULES, answersName, rulesOf, type AnswerRule } from "./answers.ts";
+import { goalWords, holdFocus, NO_OWN_ENGINE, NOT_A_PROMISE, type Goal } from "./focus.ts";
+import { goalSays, type AnswersWith } from "./goal-words.ts";
+import { rememberList, seenList } from "./known-words.ts";
+import { BY_KIND, INSTEAD_STEP, insteadAgain, insteadFor, insteadWords, offerOf, stopToday } from "./offer.ts";
+import { callsOf, holdSizes, type Size } from "./sizes.ts";
+import { lendsOne, openKindsSay, ownRoadHere } from "./place.ts";
+import { ownTakes, readCardHours } from "./core/own-takes.ts";
+import { benchFits } from "./no-target.ts";
+import { OWN_CARDS_CHECKED, OWN_CARDS_STEP, ownCardsSay, readStartsNow } from "./open-cards.ts";
+import { exitOf, fewerThere, heldByStop, nothingToday, placesReason, readOwnSeveral, reasonOf, refused, takesSetup, type CheckReason } from "./can-start.ts";
+import { BY_GPU_WHY, COUNTED_STEP, NEW_RUN_PAGE, OWN_OR_PERSONAL, PERSONAL_TOO, readCatalog, readCheck, type Catalog } from "./remote.ts";
+import { readSignature, signatureLines, SIGNATURE_WORDS } from "./signature.ts";
 import { asNamed, clauseOf, exactFact, exactStep } from "./why-exact.ts";
+import { YES_COVERS_SIGN_IN } from "./ask-first.ts";
 
 /**
  * A check without a sign-in: whether a public model fits a GPU and what a run costs at the most, for anybody. How
- * long a run takes is not said: RightNow does not tell it beside a total. It carries the model and the GPU and nothing of the person: no target, no number of theirs, no
+ * long a run takes is said only where RightNow says it (card_hours). It carries the model and the GPU and nothing of the person: no target, no number of theirs, no
  * workspace. RightNow answers it from what its public calculator shows, starts nothing and keeps no name beside an address.
  */
 const UNSEEN = "sign in to see its total";
-const NEXT = "This is an estimate for anybody, made without a sign-in. Tell the person whether the model fits and what a run costs at the most, with the word for each place. How long a run takes is not known here: never guess it. Nothing was ordered. To start a run they sign in first: ask, then run rightnow login --json and the same check again.";
+const FULL_SHOP: ReadonlySet<string> = new Set(["shop_full", "engine_full_today"]);
+const NO_ANSWER = "RightNow cannot say more about this model without a sign-in. Tell the person that, and never guess a fit or a price. Nothing was ordered. A sign-in is the way on, but not for their own private model: that one cannot be ordered today. " + YES_COVERS_SIGN_IN;
+/** What a run costs is named only where a place has a total. A closed one has none. */
+const nextOf = (places: readonly Place[] | null, hours: string | null): string => `This is an estimate for anybody, made without a sign-in. Tell the person whether the model fits${places?.some(p => typeof p.at_most_cents === "number" || p.fact?.ways?.some(w => w.at_most_cents !== null)) ? " and what a run costs at the most" : ""}, with the word for each place. ${hours ? `On their own GPUs: ${hours}` : "How long a run takes is not known here: never guess it."} Nothing was ordered.`;
+/** Said only where a run could start: a sign-in opens nothing for a setup that no run takes. */
+const SIGN_IN = " If they want this estimate alone, stop here. To start a run they sign in first. " + YES_COVERS_SIGN_IN;
 
-export interface LookBody { hf_repo: string; hf_revision?: string; gpu_kind: string; gpu_count: number; kind?: "personal" }
+/** Why there is no answer about a model that RightNow could not read for anybody. It is never the word for a private one. */
+const NOT_READ = "not_read_without_sign_in";
+
+export interface LookBody { hf_repo: string; hf_revision?: string; gpu_kind: string; gpu_count: number; kind?: "personal"; /** A company asks about its own GPUs, so the answer is about those alone. */ runs_on?: "theirs" }
 
 /** The answer, or null where this RightNow has no such address yet: then a check needs the sign-in as before. */
-export async function look(base: string, body: LookBody, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
-  const r = await call<Record<string, unknown>>(base, { method: "POST", path: "/look", body, signal, pass: [404, 410] });
+export async function look(base: string, body: LookBody, signal?: AbortSignal, once?: { retry: false; timeoutMs: number }): Promise<Record<string, unknown> | null> {
+  const ask = (body: LookBody, pass: number[]) => call<Record<string, unknown>>(base, { method: "POST", path: "/look", body, signal, ...once, pass });
+  let r = await ask(body, body.runs_on ? [400, 404, 410] : [404, 410]);
+  // A RightNow that does not know the member refuses the question whole. The same one without it is less than the person said yes to.
+  if (r.status === 400) { const { runs_on: _place, ...rest } = body; r = await ask(rest, [404, 410]); }
   return r.status === 200 && typeof r.body === "object" && r.body !== null && !Array.isArray(r.body) ? r.body : null;
 }
 
+/**
+ * What can be ordered, for anybody: the catalog's own members, asked with nothing in it, not even a model's name. null:
+ * RightNow gave no list. Whether it lists it to a sign-in alone or something on the way refused is not told apart, because a
+ * refusal without a body reads the same from both. A RightNow that nobody reached, that failed or that asked to wait is
+ * thrown as what it is: a sign-in mends none of the three.
+ */
+export async function lookList(base: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+  const r = await call<Record<string, unknown>>(base, { method: "GET", path: "/look", signal, retry: false, timeoutMs: 10_000, pass: [400, 401, 403, 404, 405, 410] })
+    .catch((e: unknown) => { if (signal?.aborted || (e instanceof CliError && e.exit === "network" && e.data?.cause !== "proxy")) throw e; return null; });
+  return r?.status === 200 && Array.isArray(r.body?.gpus) ? r.body : null;
+}
+
+/** What was typed beyond the model and its GPUs, by the name of its flag. */
+type Flags = Readonly<Record<string, string | undefined>>;
+/** What the list has an answer to. An engine is not in it. */
+const IN_LIST = ["focus", "at-load", "usual-load", "answers", "preference", "sizes"];
+/** The model's answer is there by then: the list is waited for this much longer and no more. */
+const LATE_MS = 1_000;
+
+/**
+ * The same list beside the question about the model, in the same moment, so nobody waits for one after the other. Asked only
+ * where the person named something that it answers. One that was read a short while ago is not asked for again. A list that
+ * fails or comes too late is null: then the answer is the one without it.
+ */
+export function listBeside(base: string, flags: Flags, signal?: AbortSignal): { asked: boolean; soon: () => Promise<Catalog | null>; stop: () => void } {
+  if (!IN_LIST.some(name => flags[name] !== undefined)) return { asked: false, soon: async () => null, stop: () => {} };
+  const seen = seenList()?.list, end = new AbortController(), stop = () => end.abort();
+  const list = seen ? Promise.resolve(seen) : lookList(base, signal ? AbortSignal.any([signal, end.signal]) : end.signal).then(raw => raw && rememberList(readCatalog(raw))).catch(() => null);
+  return { asked: true, stop, soon: async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>(done => { timer = setTimeout(done, LATE_MS, null); });
+    try { return await Promise.race([list, late]); } finally { clearTimeout(timer); stop(); }
+  } };
+}
+
+/** What the list says of one thing that the person named, in closed words. `rules`: which rules for the answers take that load, none where the list is empty. `for_some`: those rules are there for some kinds of model alone. */
+export interface Heard { flag: string; goal?: string; load?: number; word: "can_aim" | "every_run" | "cannot_aim" | "number_not_taken" | "taken" | "some_models" | "not_taken"; rules?: AnswerRule[]; for_some?: true; /** Sizes that are not taken, and what goes in their place: how many go in one call. */ usual_load?: number }
+/** Those words, and the same as sentences. A list speaks of any model, so nothing in it says how far this one gets. */
+export interface ListSays { heard: Heard[]; says: string }
+
+const joined = (xs: readonly string[], word: string): string => (xs.length > 1 ? `${xs.slice(0, -1).join(", ")} ${word} ${xs.at(-1)}` : xs.join(""));
+const upTo = (n: number, calls: boolean): string => (n === 1 ? loadWords(n, calls) : `up to ${loadWords(n, calls)}`);
+const ruleName = (r: AnswerRule): string => answersName(r)[0]!.toLowerCase() + answersName(r).slice(1);
+/** Rules inside a sentence: `identical answers`, `answers as accurate as the original`. */
+const withRules = (all: readonly AnswerRule[]): string => joined([...(all.includes("identical") ? ["identical answers"] : []),
+  ...(r => r.length ? [`answers ${joined(r.map(ruleName), "or")}`] : [])(all.filter(r => r !== "identical"))], "or");
+/** What every run of a text model measures and shows, whatever it aims for. */
+const MEASURED: Readonly<Record<string, string>> = { first_word: "the first word", words_after: "the words after it", all_together: "the requests a second" };
+const refusal = (hold: () => void): CliError | null => { try { hold(); return null; } catch (e) { if (e instanceof CliError) return e; throw e; } };
+
+/**
+ * What RightNow's list says of each thing that the person named: a goal, how many requests at once and which rule for the
+ * answers takes them, that rule, a preference, the sizes of their requests. `kind`: what this model answers with, as
+ * RightNow said. `noText`: it writes no text, so a usual load is how many go in one call. What the list does not say has no
+ * line here.
+ */
+export function listSays(list: Catalog, flags: Flags, goals: readonly Goal[] = [], sizes: readonly Size[] = [], kind?: AnswersWith, noText = false): ListSays {
+  const heard: Heard[] = [], says: string[] = [], text = kind === "text", asWords = (all: readonly Goal[]) => joined(all.map(goalWords), "and");
+  const rows = list.outputs ?? [], takesLoad = (o: (typeof rows)[number], load: number) => o.max_load === null || o.max_load >= load;
+  const word = (g: Goal): Heard["word"] => {
+    // A number that no rule for the answers takes is no goal of a run, wherever the goal itself is offered.
+    if (list.focus?.some(o => o.goal === g.goal)) return refusal(() => holdFocus([g], list.focus))?.data?.which === "out_of_bounds" || (g.goal === "at_once" && g.value !== null && rows.length > 0 && !rows.some(o => takesLoad(o, g.value!))) ? "number_not_taken" : "can_aim";
+    // Without a number this is what each run of a text model works on. A no would turn somebody away from the very thing they get.
+    return g.goal === "words_after" && g.value === null && text && !flags.preference ? "every_run" : "cannot_aim";
+  };
+  const at = (w: Heard["word"]) => goals.filter(g => word(g) === w), can = at("can_aim"), no = at("cannot_aim"), off = at("number_not_taken"), every = at("every_run");
+  heard.push(...goals.map(g => ({ flag: "focus", goal: g.goal, word: word(g) })));
+  if (can.length) says.push(`A run can aim for that today: ${asWords(can)}. ${NOT_A_PROMISE}`);
+  if (every.length) says.push(`Every run works on that, with no goal named: ${goalSays(undefined, kind)}.`);
+  if (no.length) says.push(`A run cannot aim for ${list.focus ? "that" : "a goal of your own"} today: ${asWords(no)}.`);
+  if (off.length) says.push(`A run cannot aim for that number today: ${asWords(off)}.`, ...off.flatMap(g => refusal(() => holdFocus([g], list.focus))?.message ?? []));
+  if (no.length + off.length && !can.length && !every.length && !flags.preference) says.push(text ? "It makes each answer faster after its first word." : kind ? `What it works on: ${goalSays(undefined, kind)}.` : "It makes each answer faster.");
+  const shown = text ? [...no, ...off].flatMap(g => MEASURED[g.goal] ?? []) : [];
+  if (shown.length) says.push(`${(s => s[0]!.toUpperCase() + s.slice(1))(joined(shown, "and"))} ${shown.length === 1 && shown[0] === MEASURED.first_word ? "is" : "are"} measured and shown all the same.`);
+
+  const rule = ANSWER_RULES.find(r => r === flags.answers), typed = flags["at-load"] ?? flags["usual-load"], many = goals.find(g => g.goal === "at_once")?.value ?? undefined;
+  const loads: [string, number | undefined][] = [[flags["at-load"] !== undefined ? "at-load" : "usual-load", typed === undefined ? undefined : Number(typed)], ["focus", many]];
+  // A rule that RightNow has for some kinds of model is a maybe for this one: the list was read with no model named.
+  const forAll = (r: AnswerRule): boolean => rows.some(o => !o.kinds && rulesOf(o.outputs).includes(r));
+  let ruled = false, maybe = false;
+  if (rows.length) for (const [flag, load] of loads) {
+    if (load === undefined) continue;
+    const takes = (r: AnswerRule): boolean => rows.some(o => rulesOf(o.outputs).includes(r) && takesLoad(o, load));
+    const known = ANSWER_RULES.filter(r => rows.some(o => rulesOf(o.outputs).includes(r))), taking = known.filter(takes), sure = taking.filter(forAll), rules = sure.length ? sure : taking, own = rule !== undefined && known.includes(rule) ? rule : undefined;
+    const taken = own ? takes(own) : rules.length > 0, some = taken && !(own ? forAll(own) : sure.length), few = (is: boolean): string => (is ? ", for some models" : "");
+    maybe ||= some || (own !== undefined && !taken && rules.length > 0 && !sure.length);
+    const row = { load, rules, ...(rules.length && !sure.length && { for_some: true as const }) };
+    if (flag === "focus") Object.assign(heard.find(h => h.goal === "at_once")!, row);
+    else heard.push({ flag, word: some ? "some_models" : taken ? "taken" : "not_taken", ...row });
+    if (flag === "focus" && load === Number(typed)) continue;
+    const most = (r: AnswerRule): number => Math.max(...rows.filter(o => rulesOf(o.outputs).includes(r)).map(o => o.max_load ?? Infinity));
+    // Where it is no goal, a target still names it. Only a model that answers with text surely has one.
+    const goalless = flag === "focus" && word(goals.find(g => g.goal === "at_once")!) !== "can_aim";
+    if (goalless && !text) continue;
+    const calls = noText && flag === "usual-load";
+    const run = goalless ? `With a target (--target-ms MS --at-load ${load}), a run` : "A run";
+    if (!rules.length) says.push(`A run does not take ${loadWords(load, calls)} today. It takes ${upTo(Math.max(...known.map(most)), calls)}${few(!known.some(r => forAll(r) && most(r) === Math.max(...known.map(most))))}.`);
+    else if (own && !taken) says.push(`With ${withRules([own])}, a run takes ${upTo(most(own), calls)}. ${goalless ? run : "It"} takes ${loadWords(load, calls)} with ${withRules(rules)}${few(!sure.length)}.`);
+    else says.push(`${run} takes ${loadWords(load, calls)}${own ? ` with ${withRules([own])}` : rules.length === known.length && known.length > 1 ? ", whichever rule holds the answers" : ` with ${withRules(rules)}`}${few(some)}.` +
+      (!own && known.includes("identical") && !takes("identical") ? ` With identical answers it takes ${upTo(most("identical"), calls)}.` : ""));
+    ruled ||= own !== undefined;
+  }
+  if (rule && rows.length) {
+    const has = rows.some(o => rulesOf(o.outputs).includes(rule));
+    // The two rules that are not identical are one choice to a person, and which of them a model takes is the check's to say.
+    if (has || rule === "identical" || rows.every(o => o.outputs === "identical")) {
+      const some = has && !forAll(rule);
+      maybe ||= some;
+      heard.push({ flag: "answers", word: some ? "some_models" : has ? "taken" : "not_taken" });
+      if (!ruled) says.push(`A run ${has ? "can" : "cannot"} hold the answers to that rule today${some ? ", for some models" : ""}: ${ruleName(rule)}.`);
+    }
+  }
+  if (maybe) says.push("The check after the sign-in says whether this model is one of them.");
+  if (flags.preference !== undefined && list.preferences.length) {
+    const has = list.preferences.includes(flags.preference), step = has ? undefined : stopToday(flags.preference, offerOf(list), { gpu: null, count: null, preference: flags.preference, focus: flags.focus })?.step;
+    heard.push({ flag: "preference", word: has ? "can_aim" : "cannot_aim" });
+    says.push(`A run ${has ? "can" : "cannot"} aim for the preference ${flags.preference} today.${has ? ` ${NOT_A_PROMISE}` : step ? ` ${step}` : ""}`);
+  }
+  if (sizes.length) {
+    const held = refusal(() => holdSizes(sizes, list.sizesMost)), calls = noText && list.sizesMost === undefined && !flags["usual-load"] ? callsOf(sizes) : undefined;
+    heard.push({ flag: "sizes", word: held ? "not_taken" : "taken", ...(calls !== undefined && { usual_load: calls }) });
+    says.push(...(held ? [held.message, ...(calls === undefined ? [] : [`It does take how many you send in one call: --usual-load ${calls}.`])] : ["A run takes the sizes your code sends."]));
+  }
+  return { heard, says: says.join(" ") };
+}
+
+/** What the same check has to leave out after the sign-in, where RightNow would refuse it. A load that another rule takes stays: the check says which rule. */
+function leaveOut(heard: readonly Heard[], flags: Flags): string {
+  const out = [...(flags.engine ? [`the engine ${flags.engine}`] : []), ...heard.flatMap(h => h.goal && h.word !== "can_aim" ? [`the goal ${h.goal}`] : []),
+    ...heard.flatMap(h => h.flag === "preference" && h.word === "cannot_aim" ? [`the preference ${flags.preference}`] : h.flag === "sizes" && h.word === "not_taken" ? ["the sizes"] : [])];
+  const calls = heard.find(h => h.usual_load !== undefined)?.usual_load;
+  return (out.length ? ` In that check leave out what a run does not take today: ${joined(out, "and")}.` : "") + (calls === undefined ? "" : ` Add usual-load ${calls} to it: that is how many they send in one call.`);
+}
+
+/**
+ * What a check asked for and this answer does not hold: goals, a target, an engine, a preference, a rule for the answers.
+ * The question to RightNow has no place for them, so the fit and the total come first and the wish is named beside them. A
+ * sign-in that is asked for before any answer loses the person. `flags`: as they were typed. `list`: what RightNow's list
+ * says of them, told first. `noText`: the model writes none. Only what it leaves open is not in this answer. An answer without a total keeps its own words:
+ * no wish opens a setup that no run takes.
+ */
+export function notLooked(answer: Result, flags: Flags, goals?: readonly Goal[], list?: ListSays | null, noText = false): Result {
+  const data = answer.data as Record<string, unknown>, heard = list?.heard.length ? list : null;
+  // The row of the person's own GPUs is what --own asks about, so that one is looked at.
+  const theirs = Array.isArray(data.places) && data.places.some(p => (p as { where?: unknown } | null)?.where === "theirs");
+  const left = Object.fromEntries(Object.entries(flags).filter((e): e is [string, string] => e[1] !== undefined && !(e[0] === "own" && theirs) && !heard?.heard.some(h => h.flag === e[0]))), open = Object.keys(left).length > 0;
+  if (!open && !heard) return answer;
+  const held = { ...data, ...(open && { not_looked_at: left }), ...(heard && { list_says: heard.heard }) };
+  if (data.places === undefined || answer.exit !== undefined) return { ...answer, data: held };
+  const at = flags["at-load"], says = [...(left.focus ? goals ?? [] : []).map(goalWords), left["target-ms"] && `${left["target-ms"]} ms per token${at ? ` at ${at} at once` : ""}`,
+    left.preference && `the preference ${left.preference}`, left.sizes && "the sizes your code sends", left.answers && `the rule ${left.answers} for the answers`, left.own && "that the run is on the GPUs of your own company", left["usual-load"] && loadWords(Number(left["usual-load"]), noText)].filter(Boolean).join(", ");
+  const engine = left.engine ? NO_OWN_ENGINE : null, fact = says ? `Not in this answer: ${says}. RightNow looks at that after a sign-in${left.focus && goals?.length ? ", and says there which goals a run takes today" : ""}.` : null, lines = answer.text!.split("\n");
+  return { ...answer, data: { ...held, next_step: [heard && `What they named, by RightNow's public list. Tell the person this first: ${heard.says}`, engine && `${engine} Tell the person.`, fact && `${fact} Tell the person.`, String(data.next_step) + leaveOut(heard?.heard ?? [], flags)].filter(Boolean).join(" ") },
+    text: [...lines.slice(0, -1), ...[heard?.says, engine, fact].flatMap(s => (s ? [fitHint(s, 78)] : [])), lines.at(-1)].join("\n") };
+}
+
+/** Whether the answer stops at the name of the GPU alone: nobody compared it with RightNow's list, which needs a sign-in. */
+export const nameOpen = (raw: Record<string, unknown>): boolean => readPlaces(raw.places) === null && [raw.why, raw.why_exact].some(word => typeof word === "string" && BY_KIND.includes(word));
+/** Whether another spelling of the name is worth a question. One word says that the list has no such name, also where RightNow sent closed places beside it. */
+export const nameUnknown = (raw: Record<string, unknown>): boolean => nameOpen(raw) || [raw.why, raw.why_exact].includes("gpu_kind_not_offered");
+
 /** Every member is read as an ordinary check's. A total is never shown from an answer about another model or GPU. */
-export function lookResult(raw: Record<string, unknown>, asked: Candidate & { model: string; revision?: string | undefined }): Result {
-  const read = readCheck({ reach: raw.reach, why: raw.why, why_exact: raw.why_exact, not_yet: raw.not_yet });
+export function lookResult(raw: Record<string, unknown>, asked: Candidate & { model: string; revision?: string | undefined; personal?: true; /** The run is for a company's own GPUs (--own). For a person's own use RightNow gives their row alone. */ own?: true; /** The hours of a personal run, for the next check. */ between?: string | undefined; /** The run aims for a goal of the person's own, so the usual one is not named. */ aims?: true }): Result {
+  const read = readCheck({ reach: raw.reach, why: raw.why, why_exact: raw.why_exact, not_yet: raw.not_yet, instead: raw.instead, answers_with: raw.answers_with, own_cards_open: raw.own_cards_open }), starts = readStartsNow(raw);
   if (raw.model !== asked.model || raw.gpu !== asked.gpu_kind || raw.count !== asked.gpu_count) throw new CliError("server", "RightNow answered about another model or GPU.", "network", "Nothing was ordered. Run the same check again later.");
-  const row = readCandidates([{ gpu_kind: raw.gpu, gpu_count: raw.count, level: "instant", fit: raw.fit, room: raw.room, not_yet: null }])![0]!, places = readPlaces(raw.places);
-  const stopped = read.why !== null || read.reach === "cannot_run", exact = stopped ? read.why_exact : undefined;
-  const data = { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, startable: false, ...(read.why !== null && { why: read.why }), ...(read.why_exact && { why_exact: read.why_exact }),
-    ...(!stopped && { fit: row.fit, ...(row.room && { room: row.room }) }), ...(places && { places }), next_step: exact ? `${exactFact(exact)} ${asNamed(exactStep(exact), asked.revision)} Nothing was ordered.` : NEXT };
-  return { command: "check", data, text: [`${marks().going} Checked ${asked.model} on ${candidateWords([asked])}, without a sign-in. Nothing was ordered.`,
-    ...rows([["Fit", exact ? clauseOf(exactFact(exact)) : stopped ? "RightNow cannot read this model as a public one" : fitWords(row)], ...placeRows(places, UNSEEN)]),
-    "To start a run, sign in: rightnow login"].join("\n") };
+  // Nobody is signed in, so nothing is connected yet, and waiting here changes nothing: the sign-in comes first.
+  const signature = readSignature(raw.signature, asked.model);
+  if (signature) {
+    const lines = signatureLines(signature, NEW_RUN_PAGE);
+    return { command: "check", data: { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, ...refused("access"), ...(read.why !== null && { why: read.why }), signature,
+      next_step: `${SIGNATURE_WORDS.title} Show the person human.say word for word, with every step and address in it. Never accept, sign or connect for them, and never ask for a Hugging Face token. The second step needs a sign-in to RightNow. ${YES_COVERS_SIGN_IN} Add --wait to it: it goes on by itself once they signed.` },
+      human: { action: "sign_model", link: signature.page, say: lines.join(" "), wait_command: "" },
+      text: [`${marks().going} Checked ${asked.model} on ${candidateWords([asked])}, without a sign-in. Nothing was ordered.`, ...lines.map(l => `  ${l}`), "To connect it and to start a run, sign in: rightnow login"].join("\n") };
+  }
+  // RightNow gives one answer, on purpose, to a name that Hugging Face does not have, to a model whose owner asks for a yes
+  // first and to a private one. So none of the three is said here: a public model with a slip in its name is not private.
+  if (read.why === "private_model" && !read.why_exact) {
+    const fact = `RightNow could not read ${asked.model} without a sign-in, so this answer says nothing about fit or cost.`;
+    return { command: "check", data: { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, ...refused("access"), why: NOT_READ,
+      next_step: `${fact} That does not say that the model is private: its name can be written another way, or its owner asks for a yes first. Tell the person that, and never that RightNow cannot run this model. Compare the name with its Hugging Face page. Nothing was ordered. If the name is right, a sign-in is the way on: the check then says what is missing. ${YES_COVERS_SIGN_IN}` },
+      text: [`${marks().going} Checked ${asked.model} on ${candidateWords([asked])}, without a sign-in. Nothing was ordered.`, "  RightNow could not read this model without a sign-in, so no fit and no cost.", "  It can still be a public one. Compare the name with its Hugging Face page.",
+        "If the name is right, sign in and check again: rightnow login"].join("\n") };
+  }
+  const row = readCandidates([{ gpu_kind: raw.gpu, gpu_count: raw.count, level: "instant", fit: raw.fit, room: raw.room, not_yet: null }])![0]!, said = readPlaces(raw.places);
+  // A company that asked about its own GPUs hears of ours only where a run starts on them now. A row of ours that is shut would else be the reason of the no.
+  const own = asked.own ? said?.filter(p => p.where === "theirs") : undefined, places = own?.length && !said!.some(p => p.where === "ours" && p.open) ? own : said;
+  // A stop that only names the GPU is about RightNow's own. Beside a total for each place it says nothing of the person's, so it never stands above it.
+  const byGpu = places !== null && read.why !== null && BY_GPU_WHY.includes(read.why), known = !byGpu || row.fit.verdict !== "unknown";
+  const instead = places?.some(p => p.open) ? null : insteadFor(read.instead, { ...asked, personal: !!asked.personal }), named = instead ? insteadWords(instead, gpuName, { theirs: !!asked.personal }) : null;
+  const next = instead ? nextStep(["check"], { name: "model", value: asked.model }, { revision: asked.revision, ...insteadAgain(instead), ...(asked.personal && { personal: true, between: asked.between }) }) : null;
+  const stopped = !byGpu && (read.why !== null || read.reach === "cannot_run");
+  // A stop about a name that nobody compared says that, and never that the run needs another card.
+  if (nameOpen(raw)) {
+    const fact = `RightNow starts nothing for a GPU named ${gpuName(asked.gpu_kind)}. Without a sign-in this name was not compared with its list, so the same card may stand there under another spelling.`;
+    return { command: "check", data: { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, ...refused("gpu"), ...starts, gpu_name_checked: false, ...(instead && { instead }),
+      next_step: `${fact} Tell the person, and never say that they need another GPU. With a sign-in the same check compares the name. ${YES_COVERS_SIGN_IN} Nothing was ordered.${named ? ` ${named} ${INSTEAD_STEP}` : ""}` },
+      ...(next && { next: [next] }), text: [`${marks().going} Checked ${asked.model} on ${candidateWords([asked])}, without a sign-in. Nothing was ordered.`,
+        `  RightNow starts nothing for a GPU named ${gpuName(asked.gpu_kind)}.`, "  Its list of names needs a sign-in, so another spelling was not looked for.", ...(named ? [named, `Next: ${nextLine(next!)}`] : []), "To compare the name and to start a run, sign in: rightnow login"].join("\n") };
+  }
+  const exact = stopped ? read.why_exact : undefined;
+  // How long their own GPUs are taken, where RightNow says it and a run could start there: a company plans its night by that.
+  const span = !stopped && places?.some(p => p.where === "theirs" && p.open) ? readCardHours(raw.card_hours) : null, takes = span && ownTakes(span).at(-1)!;
+  // The one decision (can-start.ts): what stops this setup, and where nothing does, only the sign-in is missing.
+  // A stop that everybody reads may not be one for somebody who signed in, so there the sign-in stays the way on.
+  // Only a stop that is the same for everybody: every place is taken. What belongs to one workspace is said after its sign-in.
+  const taken = raw.start_open === false ? startStop(raw.start_stop, raw) : undefined, crowded = !stopped && taken && FULL_SHOP.has(taken.start_stop) ? taken : undefined, full = heldByStop(places) ? crowded : undefined;
+  const shut = !stopped && places !== null && !places.some(p => p.open), why: CheckReason = stopped ? reasonOf(read.why_exact ?? read.why ?? read.not_yet) ?? "unknown"
+    // A place can be named open with its total while every one is taken: the shop is what stops it now, not the sign-in.
+    : full ? "shop" : shut ? placesReason(places, { gpu: asked.gpu_kind, count: asked.gpu_count, word: null, instead }) : "sign_in";
+  // RightNow's own word that a run there starts on fewer of these GPUs: then the number is what stops it, as signed in.
+  const several = readOwnSeveral(raw.own_several), number = why === "own_gpus" && several !== null && several.takes < asked.gpu_count, withOne = number && !(crowded && several.computer_with_one === "starts") ? several.computer_with_one : undefined;
+  // Beside a full shop no other way is named, whatever shuts this setup. That number is a way on where the model fits on it, and where a computer with more can lend it or one with it was named.
+  const fewer = number && shut && !crowded && !named && ownRoadHere() && withOne !== "too_small" && (withOne || lendsOne()) && places.every(p => !p.fact && !p.disk) ? several.takes : null, whose = { revision: asked.revision, ...(asked.personal ? { personal: true as const, between: asked.between } : { own: true as const }) };
+  // The very ask would start on these GPUs of the person's own: a check of each of the first two, for the same kind of run.
+  const cards = shut && !crowded && !named && !fewer && ownRoadHere() && ["gpu", "count", "own_gpus"].includes(why) ? (read.own_cards_open ?? []).filter(kind => kind !== asked.gpu_kind) : [];
+  const checks = (fewer ? [{ gpu: asked.gpu_kind, count: fewer }] : cards.slice(0, OWN_CARDS_CHECKED).map(gpu => ({ gpu, count: asked.gpu_count }))).map(set => nextStep(["check"], { name: "model", value: asked.model }, { ...whose, ...set }));
+  const nothing = cards.length || !shut || named || why === "shop" ? "" : fewer ? fewerThere(fewer, asked.gpu_count, { personal: !!asked.personal, lendsOne: lendsOne(), ...(fewer === 1 && withOne && { withOne }) }) : nothingToday(why, { personal: !!asked.personal, tooLarge: places.some(p => p.fact && !p.fact.alone && !p.fact.counted_with), open: why === "kind" || why === "model" ? openKindsSay(raw.open_kinds) : null, bench: benchFits({ no_token_target: raw.no_token_target, answers_with: read.answers_with }, why === "kind"), count: asked.gpu_count, on: gpuName(asked.gpu_kind), lendsOne: lendsOne(), withOne });
+  // Without --own or --personal nobody said whose use it is, and the total is a company's.
+  const orPersonal = !stopped && !asked.own && !asked.personal && !cards.length && !fewer && ownRoadHere() && places?.some(p => p.where === "theirs" && typeof p.at_most_cents === "number") ? PERSONAL_TOO : "";
+  const data = { signed_in: false, model: asked.model, gpu: asked.gpu_kind, count: asked.gpu_count, ...refused(number ? "count" : why), ...(!byGpu && read.why !== null && { why: read.why }), ...(!byGpu && read.why_exact && { why_exact: read.why_exact }), ...(instead && { instead }),
+    ...(!stopped && read.answers_with && { answers_with: read.answers_with, ...(!asked.aims && { goal_says: goalSays(undefined, read.answers_with) }) }), ...(!stopped && known && { fit: row.fit, ...(row.room && { room: row.room }) }), ...(places && { places: ownFirst(places) }), ...(span && { card_hours: span }), ...(cards.length && { own_cards_open: read.own_cards_open }), ...(number && { own_several: several }), ...(full && { start_open: false, ...full }), ...starts, // What can be ordered stands in place of the reason's own step.
+    next_step: (exact ? `${exactFact(exact)} ${named ? "" : `${asNamed(exactStep(exact), asked.revision)} `}Nothing was ordered.` : stopped && !places ? NO_ANSWER : (full ? `${startStopMeaning(full)} ${startStopHint(full)} ${takesSetup(places) ? "This setup can be ordered as it is: only a free place is missing now. " : ""}` : "") + nextOf(places, takes) + (orPersonal && ` ${orPersonal}`) + (cards.length ? ` ${ownCardsSay(cards)} ${OWN_CARDS_STEP}${asked.personal ? "" : ` ${OWN_OR_PERSONAL}`}` : nothing ? ` ${nothing}${fewer ? ` ${asked.personal || asked.own ? "" : `${OWN_OR_PERSONAL} `}Ask whether they want that, and only then run next.` : ""}` : SIGN_IN) + (places?.some(p => p.fact?.counted_with) ? ` ${COUNTED_STEP}` : "")) + (named ? ` ${named} ${INSTEAD_STEP}` : "") };
+  // A model that RightNow cannot read as a public one may be read once its owner signed in.
+  return { command: "check", data, ...(next ? { next: [next] } : checks.length ? { next: checks } : {}), ...exitOf(why, next !== null || checks.length > 0 || why === "access", nothing !== ""), text: [`${marks().going} Checked ${asked.model} on ${candidateWords([asked])}, without a sign-in. Nothing was ordered.`,
+    ...rows([...(!stopped && read.answers_with && !asked.aims ? [["Goal", goalSays(undefined, read.answers_with)] as [string, string]] : []), ...(known ? [["Fit", exact ? clauseOf(exactFact(exact)) : stopped ? "not said without a sign-in" : fitWords(row)] as [string, string]] : []), ...placeRows(places, asked.gpu_kind, UNSEEN, asked.gpu_count, full ? "full" : undefined)]), ...(full ? [fitHint(`${startStopMeaning(full)} ${startStopHint(full)}`, 78)] : []), ...(takes ? [fitHint(`On your own GPUs: ${takes}`, 78)] : []), ...(orPersonal ? [fitHint(orPersonal, 78)] : []), ...kitLine(places), ...(named ? [named, `Next: ${nextLine(next!)}`] : []),
+    ...(cards.length ? [fitHint(ownCardsSay(cards), 78), ...(asked.personal ? [] : [fitHint(OWN_OR_PERSONAL, 78)])] : fewer ? [fitHint(nothing, 78), ...(asked.personal || asked.own ? [] : [fitHint(OWN_OR_PERSONAL, 78)])] : []), ...checks.map(step => `Next: ${nextLine(step)}`), (!fewer && nothing) || "To start a run, sign in: rightnow login"].join("\n") };
 }

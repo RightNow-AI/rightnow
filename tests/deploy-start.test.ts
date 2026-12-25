@@ -3,6 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { agentAbove } from "../src/core/agent.ts";
 import { bool, parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { RESULT_SCHEMA, emit, emitError, errorBody, type Io, type Result } from "../src/core/output.ts";
@@ -305,7 +306,7 @@ describe("deploy --start --yes", () => {
     expect(Object.keys(s.calls.written)).toEqual([join(home, deployRecord(RUN))]);
     writeFileSync(join(home, deployRecord(RUN)), s.calls.written[join(home, deployRecord(RUN))]!);
     const stop = stopFrom(r, RUN, home);
-    expect(r.text).toContain(`To stop only this kit: ${stop}`);
+    expect(r.text).toEndWith(`To stop only this kit: ${stop}\nBack to the original: point your traffic at your own server, then stop the kit.`);
     // The stop line is said, never a next step: once traffic is on the kit, stopping it stops the person's serving.
     expect(r.next).toBeUndefined();
     const stopped = await deploy({ id: RUN, dir: home, io: shell, stop: true }, st, s.sys);
@@ -418,7 +419,7 @@ describe("deploy --start --yes", () => {
 
   test("a shell with no terminal on stdin (an agent's command tool) refuses and hands the person the exact line; nothing spawns", async () => {
     const dir = kit("tty");
-    const s = system({ stdinTty: () => false });
+    const s = system({ person: () => false });
     const e = await refused(deploy({ id: RUN, dir, io: shell, start: true, yes: true, port: 8123 }, steps(), s.sys));
     expect(e.code).toBe("start_refused");
     // The line carries the folder and the model this deploy used, so it starts the very kit that was verified.
@@ -429,6 +430,13 @@ describe("deploy --start --yes", () => {
     // With --gpu too, and with no --port none is added.
     const g = await refused(deploy({ id: RUN, dir, gpu: "b200", model: "/data/models/x", io: shell, start: true, yes: true }, steps(), s.sys));
     expect(g.data).toEqual({ line: `rightnow deploy ${RUN} --dir ${pathWord(dir)} --model /data/models/x --gpu b200 --start --yes --no-send` });
+  });
+
+  test.skipIf(process.platform !== "linux")("whether a person types here is asked of the programs above this one too", () => {
+    const code = `Object.defineProperty(process.stdin, "isTTY", { value: true }); const { REAL_SYSTEM } = await import(${JSON.stringify(join(import.meta.dir, "../src/kit/deploy-start.ts"))}); console.log(REAL_SYSTEM.person({ entry: "shell", json: false, tty: { out: true, err: true } }))`;
+    // The mark is taken from the program itself, and the shell that started it still has it.
+    const says = (mark: object) => { const p = Bun.spawnSync(["sh", "-c", '"$@"; exit 0', "sh", "env", "-u", "CLAUDECODE", process.execPath, "--no-env-file", "-e", code], { env: { PATH: process.env.PATH, HOME: root, ...mark }, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000 }); return p.stdout.toString().trim() || p.stderr.toString(); };
+    expect([says({ CLAUDECODE: "1" }), says({ CI: "true" }), says({})]).toEqual(["false", "false", String(!agentAbove())]);
   });
 
   test("--start needs --yes typed with it, and --yes or --port alone are usage errors", async () => {
@@ -1084,7 +1092,7 @@ describe("from verified to serving: root inside a container, the health address,
     expect([e.code, e.exit, e.message]).toEqual(["needs_free_gpu", "machine", "The kit needs 1 free GPU here, and none is free."]);
     expect(e.data).toEqual({ free_gpus: [], busy_gpus: [0], needs: 1, run: RUN });
     // The person typed the start in their own terminal: the line to run again is that same start, and no agent gets a step.
-    expect(e.human).toMatchObject({ action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-kit`, wait_command: line });
+    expect(e.human).toMatchObject({ action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-deploy`, wait_command: line });
     expect(e.human?.say).toBe("The kit needs 1 free GPU here, and none is free. Stop what serves on this machine's GPUs yourself, then run the same deploy line again.");
     expect(e.next).toBeUndefined();
     expect(busy.calls.spawn).toEqual([]);
@@ -1141,7 +1149,8 @@ describe("from verified to serving: root inside a container, the health address,
     let gone = false;
     const ends = system({ sleep: async () => { gone = true; }, stopGroup: () => {}, proc: () => (gone ? null : { start: "123456", session: 4242, cmdline: "sh serve.sh" }) });
     const ended = await deploy({ id: RUN, dir, io: shell, stop: true }, steps(), ends.sys);
-    expect(ended.data).toEqual({ ...pending, state: "stopped" });
+    expect(ended.data).toEqual({ ...pending, state: "stopped", way_back: "Back to the original: your own server. If it is off, start it as before the kit." });
+    expect(ended.text).toEndWith(`\n${(ended.data as { way_back: string }).way_back}`);
     expect(emit(shell, ended)).toBe(0);
     expect(emit({ ...shell, json: false }, ended)).toBe(0);
     expect(ends.calls.removed).toEqual([join(dir, deployRecord(RUN))]);

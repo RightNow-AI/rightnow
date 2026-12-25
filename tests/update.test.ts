@@ -27,6 +27,7 @@ import { pullCommand } from "../src/remote.ts";
 import { newestKit, UPDATE_COMMAND, UPDATE_ON_LINUX, updateCommand, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { calls } from "./over-mcp.ts";
 import { withPlan } from "./verify-sample.ts";
 
 /**
@@ -141,6 +142,8 @@ const progress = (dir: string, folder = model) => ({
   argv: ["rightnow", "kit", "verify", dir, "--model", folder, "--last", "--json"],
   tool: "rightnow_kit_verify", arguments: { dir, model: folder, last: true },
 });
+/** The same step as a tool result holds it, with no shell line. */
+const watch = (dir: string, folder = model) => calls([progress(dir, folder)])[0]!;
 
 describe("the run's newest kit, as the server lists it", () => {
   test("only an id-shaped kit counts; unknown states and reasons read as unknown; a gain outside reason is dropped", () => {
@@ -186,7 +189,20 @@ describe("rightnow update", () => {
       expect(text).toContain("kit serve " + folder + " --model /models/selected");
       expect(text).not.toMatch(/later updates|only a restart|follow updates/);
     }
+    // Locked, it can still be the last kit that the run lists. It is not called the newest, as if it could be had.
+    for (const [more, watched] of [[{}, true], [{}, false], [{ runs_here: false }, true], [{ update_blocked: "already_selected" as const }, true]] as const) {
+      const u = { ...status, ...more, newest: { kit_id: current.kit_id, state: "locked" } } as never, text = updateText(u, watched);
+      expect(text).toContain("It is locked there now, so it cannot be pulled again.");
+      expect(text).not.toContain("newest");
+    }
     const back = updateText({ ...status, state: "switched_back", previous: old }, false);
+    expect(back).toContain("RightNow was not asked, so a kit that was taken back is not known here.");
+    // The same after a way back whose model folder or whose machine needs a word of its own.
+    for (const more of [{ model_status: "unknown", verify_line: "rightnow kit verify kit" }, { fits: { machine: "unknown", gpu: "unknown", driver: "unknown", mismatches: [] } }]) {
+      const said = updateText({ ...status, state: "switched_back", previous: old, ...more } as never, false);
+      expect(said).toContain("Nothing was started.");
+      expect(said).toContain("RightNow was not asked, so a kit that was taken back is not known here.");
+    }
     expect(back).toContain("A service that names a kit folder stays on that kit.");
     expect(back).toContain("To use the selected kit, restart with the kit home");
     expect(back).toContain("--back --expect-previous kit_old");
@@ -566,8 +582,7 @@ describe("rightnow update", () => {
         detach: true, "expect-kit": id + "_b" } });
       expect(take.arguments["from-selection"]).toMatch(/^[a-f0-9]{64}$/);
       expect(take.arguments["from-offer"]).toMatch(/^[a-f0-9]{64}$/);
-      expect(take.argv).toContain("--expect-kit");
-      expect(take.argv).toContain("--from-selection");
+      expect(take).not.toHaveProperty("argv");
       const input = take.arguments;
       const check = { ...review, dir: s.kit };
       const unchanged = () => {
@@ -579,7 +594,7 @@ describe("rightnow update", () => {
       const mismatch = async (args = input, command = cmd) => {
         const refusal = await call(args, command);
         expect(refusal.error).toMatchObject({ code: "kit_not_newest", exit: 7, retry_safe: false });
-        expect(refusal.error?.hint).toContain("--check");
+        expect(refusal.error?.hint).toContain("check:true");
         expect(refusal.next?.map(n => n.arguments)).toEqual([check]);
         expect(refusal.next?.[0]?.tool).toBe("rightnow_update");
         expect(refusal.data?.take).toBeUndefined();
@@ -611,7 +626,7 @@ describe("rightnow update", () => {
       const originalKit = api.kits.get(id)!, originalOffer = api.runKits.get(id)!;
       offer(id, "c");
       await mismatch();
-      const refused = await cmd.run(parse(take.argv.slice(1), new Set(cmd.booleans)), io).catch(e => e);
+      const refused = await cmd.run(parse(argvOf(cmd, take.arguments), new Set(cmd.booleans)), io).catch(e => e);
       expect(refused.code).toBe("kit_not_newest");
       expect(refused.next[0].arguments).toEqual(check);
       api.runKits.delete(id);
@@ -672,7 +687,7 @@ describe("rightnow update", () => {
       expect(check.text).toContain("Access is unconfirmed");
       expect(check.text).not.toMatch(/buy the kit|once it is paid|payment is due/i);
       const tool = await callTool(cmd, { dir: s.kit, check: true }) as any;
-      expect(tool.structuredContent.next).toEqual(read);
+      expect(tool.structuredContent.next).toEqual(calls(read));
       expect(tool.structuredContent.human).toBeUndefined();
       expect(readdirSync(s.home)).toEqual(["kit-" + id + "_a"]);
     });
@@ -684,7 +699,7 @@ describe("rightnow update", () => {
     offer(id, "b");
     for (const status of [{ kit_state: "locked" }, { kit_state: "payment_pending" }, { state: "failed" },
       { step: { code: "ended" } }, { step: "kit_locked" }, { step: "kit_clearing" }, { step: null },
-      { waiting_on: "review" }, { under_review: true }, { stop_requested_at: "2026-12-01T00:00:00Z" },
+      { waiting_on: "review" }, { under_review: true },
       { order_state: "verified", step: { code: "pull_kit", who: "customer" } }, { kit_not_taken: true },
       { end: "kit_not_taken" }, { end: "stopped" }, { end: "run_cancelled" }, { run_cancelled: true },
       { stop_settle: { reason: "stopped" } },
@@ -701,6 +716,32 @@ describe("rightnow update", () => {
       expect((await refused(updateKit(s.kit, opts(), io, deps()))).code).toBe("kit_not_paid");
     }
     expect(readdirSync(s.home)).toEqual(["kit-" + id + "_a"]);
+  });
+
+  test("a kit that RightNow took back is told as that, and no line starts it", async () => {
+    const id = "run_upd_back", s = await served(id);
+    api.runKits.set(id, { ...api.runKits.get(id)!, state: "locked" });
+    const locked = (reason: string | null) => api.runAnswers.set(id, { compiled_kit_included: true, kit_delivery: { state: "locked", reason } });
+    // Locked for another reason, the kit in use is still the person's to start.
+    locked(null);
+    const shut = await updateKit(s.kit, opts({ check: true }), io, deps());
+    expect([shut.kit_note, updateText(shut, true).includes("Do not start a copy")]).toEqual([undefined, false]);
+    locked("called_back");
+    for (const check of [true, false]) {
+      const u = await updateKit(s.kit, opts({ check }), io, deps()), text = updateText(u, true);
+      expect(u).toMatchObject({ state: "up_to_date", serve: [], kit_note: expect.stringContaining("Kit taken back.") });
+      expect([text.includes("Do not start a copy"), text.includes("kit serve"), text.includes("newest"), updateNext(u)]).toEqual([true, false, false, []]);
+    }
+    expect(readHome(s.home)).toBeNull();
+  });
+
+  test("a Stop that was pressed takes no kit back that the run's own answer calls ready", async () => {
+    const id = "run_upd_stopped", s = await served(id);
+    offer(id, "b");
+    for (const stop of [{}, { stop_requested_at: "2026-12-01T00:00:00Z" }, { stop_requested_utc: "2026-12-01T00:00:00Z" }]) {
+      api.runAnswers.set(id, stop);
+      expect((await updateKit(s.kit, opts({ check: true }), io, deps())).ready_to_take, JSON.stringify(stop)).toBe(true);
+    }
   });
 
   test("a different run in the update reply cannot change the selection or offer a download", async () => {
@@ -1275,6 +1316,7 @@ describe("rightnow update", () => {
     const calls = runCalls("run_upd04");
     const back = await updateKit(s.home, opts({ back: true }), io, deps());
     expect(back.state).toBe("switched_back");
+    expect(back.not_asked).toBe("RightNow was not asked, so a kit that was taken back is not known here.");
     expect(updateText(back, false)).toContain("A service that names a kit folder stays on that kit.");
     expect(updateText(back, false)).toContain(`rightnow kit serve ${q(s.home)} `);
     expect(updateText(back, false)).toContain(`rightnow update ${q(s.kit)} --back --expect-previous run_upd04_b`);
@@ -1524,9 +1566,8 @@ describe("rightnow update", () => {
       const [step] = r.structuredContent.next;
       expect(step?.tool).toBe("rightnow_update");
       expect(step?.arguments).toEqual({ ...args, "no-send": true });
-      expect(step?.argv).toContain("--check");
-      expect(r.structuredContent.error.hint).toContain("--check");
-      if (local) expect(r.structuredContent.error.hint).toContain("--no-send");
+      expect(r.structuredContent.error.hint).toContain("check:true");
+      if (local) expect(r.structuredContent.error.hint).toContain('"no-send":true');
       else expect(r.structuredContent.error.hint).not.toContain(model);
       offer(id, "b");
       const replay = await callTool(cmd, step!.arguments) as unknown as { structuredContent: { data: unknown; next?: Next[] } };
@@ -1791,12 +1832,11 @@ describe("rightnow update", () => {
     const cmd = updateCommand(deps());
     for (const check of [true, false]) {
       const r = await callTool(cmd, { dir: kitB, check, "no-send": true }) as unknown as { structuredContent: { error: { hint: string }; next?: Next[] } };
-      expect(r.structuredContent.error.hint).toContain("--no-send");
+      expect(r.structuredContent.error.hint).toContain("no-send");
+      expect(r.structuredContent.error.hint).not.toContain("--no-send");
       if (check) expect(r.structuredContent.next).toBeUndefined();
       else {
         expect(r.structuredContent.next?.[0]?.arguments).toMatchObject({ id: "run_upd20", refresh: true, "no-send": true });
-        expect(r.structuredContent.next?.[0]?.argv).toContain("--refresh");
-        expect(r.structuredContent.next?.[0]?.argv).toContain("--no-send");
       }
     }
     offer("run_upd20", "b");
@@ -1922,7 +1962,7 @@ describe("rightnow update", () => {
     expect(same).toMatchObject({ state: "up_to_date", runs_here: false, serve: [] });
     expect(same.serve_env).toBeUndefined();
     expect(updateNext(same)).toEqual([]);
-    expect(updateText(same, true)).toBe(`Kit ${same.current.kit_id} is the newest kit of run run_upd17. For a kit you own from another run, pull and verify it separately.\n  ${UPDATE_ON_LINUX}`);
+    expect(updateText(same, true)).toBe(`You have the newest kit of this run.\n  ${UPDATE_ON_LINUX}`);
     // A newer kit that is ready: the same, with no update line this machine cannot run.
     offer("run_upd17", "b");
     const newer = await updateKit(s.kit, opts({ check: true }), io, deps(MAC));
@@ -2009,7 +2049,7 @@ describe("background kit updates in a shell and over MCP", () => {
     let worker: Detached | null = null;
     try {
       const started = await call(approved!.arguments);
-      expect(started).toMatchObject({ ok: true, data: { state: "verifying", serve: [] }, next: [progress(folder)] });
+      expect(started).toMatchObject({ ok: true, data: { state: "verifying", serve: [] }, next: [watch(folder)] });
       const kit = await openKit(folder, keys);
       worker = readDetached(kit);
       expect(worker).toMatchObject({ by: "update", kit_dir: folder, post: false, limit_s: 10800 });
@@ -2017,7 +2057,7 @@ describe("background kit updates in a shell and over MCP", () => {
       for (let i = 0; i < 100 && local.detachedPhase(kit) !== "warming"; i++) await Bun.sleep(25);
       const progressRead = await verifyKit(folder, { model, last: true, post: false }, io, d);
       expect(progressRead.data).toMatchObject({ phase: "warming", state: "running", post: false });
-      expect((await call(ask)).next).toEqual([progress(folder)]);
+      expect((await call(ask)).next).toEqual([watch(folder)]);
       expect((await call(approved!.arguments)).ok).toBeFalse();
       expect(started.data!.finish!.arguments["background-warm"]).toBeUndefined();
       expect((await call(started.data!.finish!.arguments)).ok).toBeFalse();
@@ -2031,7 +2071,7 @@ describe("background kit updates in a shell and over MCP", () => {
     expect(detachedAlive(worker!)).toBeFalse();
     const failed = await call(ask);
     expect(failed.data?.prior_check).toMatchObject({ state: "failed", code: "kit_step_failed", phase: "warming" });
-    expect(failed.next).toEqual([progress(folder)]);
+    expect(failed.next).toEqual([watch(folder)]);
     expect(failed.data?.retry_check?.arguments).toMatchObject({ "background-warm": true, "retry-check": true, "no-send": true });
     expect((await call(query)).data?.retry_check).toBeUndefined();
     const failure = await cmd.run(parse(argvOf(cmd, ask), new Set(cmd.booleans)), { ...io, json: false });
@@ -2062,7 +2102,7 @@ describe("background kit updates in a shell and over MCP", () => {
     const retried = await call(guarded);
     const second = readDetached(kit)!;
     for (let i = 0; i < 200 && detachedAlive(second); i++) await Bun.sleep(25);
-    expect(retried).toMatchObject({ ok: true, data: { state: "verifying", serve: [] }, next: [progress(folder)] });
+    expect(retried).toMatchObject({ ok: true, data: { state: "verifying", serve: [] }, next: [watch(folder)] });
     expect(second).not.toEqual(worker);
     expect(second).toMatchObject({ warm_ref: worker!.warm_ref, post: false });
     expect(detachedAlive(second)).toBeFalse();
@@ -2122,7 +2162,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       const started = await call(take.arguments);
       const worker = readDetached(id + "_b")!;
       try {
-        expect(started.next).toEqual([progress(candidate, folder)]);
+        expect(started.next).toEqual([watch(candidate, folder)]);
         for (let i = 0; i < 400 && !existsSync(join(folder, "warming")); i++) await Bun.sleep(25);
         expect(existsSync(join(folder, "warming"))).toBeTrue();
         expect(existsSync(join(folder, "measured"))).toBeFalse();
@@ -2191,7 +2231,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       const live = await call(read);
       expect(live.data?.prior_check?.state).toBe("running");
       expect(live.data?.take).toBeUndefined();
-      expect(live.next).toEqual([progress(kit.dir)]);
+      expect(live.next).toEqual([watch(kit.dir)]);
       expect((await call(take.arguments)).ok).toBeFalse();
       expect(api.seen.slice(from).some(x => x.path.endsWith("/kit"))).toBeFalse();
       expect(readHome(s.home)).toEqual(original);
@@ -2244,7 +2284,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
         if (observed) expect(error?.message).toContain("signal " + observed);
         expect(JSON.stringify(error)).not.toContain("do not display this");
       }
-      expect(result.next).toEqual([progress(kit.dir)]);
+      expect(result.next).toEqual([watch(kit.dir)]);
       expect(human.text).toContain(message);
       expect(JSON.stringify([human, result])).not.toMatch(/do not display this|unknown_word/);
       if (state === "unconfirmed") expect(result.data.retry_check).toBeUndefined();
@@ -2331,7 +2371,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       expect(before.data).toMatchObject({ ready_to_take: false, prior_check: { dir: kit.dir, kit_id: kit.manifest.kit_id } });
       expect(before.data?.take).toBeUndefined();
       expect(before.data?.finish).toBeUndefined();
-      expect(before.next).toEqual([progress(kit.dir)]);
+      expect(before.next).toEqual([watch(kit.dir)]);
       const human = await cmd.run(parse(argvOf(cmd, read), new Set(cmd.booleans)), { ...io, json: false });
       expect(human.text).toContain("--last");
       expect(human.text).not.toContain("download and verify");
@@ -2350,7 +2390,8 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       expect(retry?.arguments).toMatchObject({ dir: s.kit, model, "expect-kit": k.kit_id,
         "retry-check": true, detach: true, "no-send": true });
       expect(retry!.arguments).not.toEqual(first.arguments);
-      expect(human.text).toContain(nextLine(retry!));
+      // The tool names the call alone. The line of the same step is what the shell prints.
+      expect(human.text).toContain(nextLine((human.data as { retry_check: Next }).retry_check));
       const guarded = retry!.arguments;
       const nested = updateCommand({ ...deps(), platform: "linux", env: { ...deps().env, [local.DETACHED_ENV]: "1" } });
       await expect(nested.run(parse(argvOf(nested, guarded), new Set(nested.booleans)), mcp)).rejects.toMatchObject({ code: "kit_busy" });
@@ -2375,7 +2416,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
         const attempts = await Promise.all([call(guarded), call(guarded)]);
         const launched = attempts.filter(x => x.ok && x.data?.finish);
         expect(launched).toHaveLength(1);
-        expect(launched[0]?.next).toEqual([progress(kit.dir)]);
+        expect(launched[0]?.next).toEqual([watch(kit.dir)]);
         expect(launched[0]?.data?.finish?.arguments["no-send"]).toBeTrue();
         expect((await call(guarded)).ok).toBeFalse();
         expect(readDetached(kit)?.post).toBeFalse();
@@ -2475,10 +2516,10 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       };
       try {
         expect(data.state).toBe("verifying");
-        expect(reply.next).toEqual([progress(dir, folder)]);
+        expect(reply.next).toEqual([agent ? watch(dir, folder) : progress(dir, folder)]);
         expect(data.finish.tool).toBe("rightnow_update");
         expect(data.finish.arguments).toEqual({ ...input, "finish-update": expect.stringMatching(new RegExp("^" + kit_id + "[.][a-f0-9]{64}$")) });
-        expect(data.finish.argv).not.toContain("--post");
+        expect(data.finish.arguments).not.toHaveProperty("post");
         if ("text" in reply) expect(reply.text).toContain(nextLine(data.finish));
         for (const change of [
           { dir: checked ? s.home : s.kit }, { model }, { detach: !input.detach }, { "finish-update": kit_id + "." + "f".repeat(64) },
@@ -2532,7 +2573,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       if (checked) {
         const duplicate = await callTool(cmd, checked.data.take.arguments);
         expect(duplicate).toMatchObject({ isError: true, structuredContent: {
-          error: { code: "kit_busy", retry_safe: false }, next: [progress(dir, folder)],
+          error: { code: "kit_busy", retry_safe: false }, next: [watch(dir, folder)],
         } });
         expect(readFileSync(home, "utf8")).toBe(original);
         expect(readDetached(kit)).toEqual(worker);
@@ -2635,7 +2676,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       expect(shell.next).toEqual([progress(dir)]);
       expect(shell.text).not.toContain("rightnow update ");
       expect(agent).toMatchObject({ isError: false, structuredContent: {
-        data: { state: "verifying", new_kit: { dir }, serve: [] }, next: [progress(dir)],
+        data: { state: "verifying", new_kit: { dir }, serve: [] }, next: [watch(dir)],
       } });
       offer(id, "c");
       const requests = api.seen.length, archives = api.archiveHits, reports = api.reports.length;
@@ -2646,13 +2687,13 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       try {
         let step = shell.next![0]!;
         for (let i = 0; i < 24; i++) {
-          expect(step).toEqual(progress(dir));
+          expect(step).toMatchObject(watch(dir));
           const result = i % 2
             ? (await callTool(verify, step.arguments) as unknown as { structuredContent: { data: unknown; next: Next[] } }).structuredContent
-            : await verify.run(parse(step.argv.slice(1), new Set(verify.booleans)), io);
+            : await verify.run(parse(argvOf(verify, step.arguments), new Set(verify.booleans)), io);
           expect(result.data).toMatchObject({ state: "running", post, kit_dir: dir, run_id: id });
           expect(result.data).not.toHaveProperty("posted");
-          expect(result.next).toEqual([progress(dir)]);
+          expect(result.next).toEqual([i % 2 ? watch(dir) : progress(dir)]);
           step = result.next![0]!;
         }
       } finally {
@@ -2782,7 +2823,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
     expect(Number.isInteger(still.seconds)).toBe(true);
     expect(still.seconds).toBeGreaterThanOrEqual(before);
     expect(still.seconds).toBeLessThanOrEqual(after);
-    expect(updateText(still, true)).toContain(`rightnow kit verify ${pathWord(kitB)} --model ${pathWord(model)} --last (it has run ${still.seconds} s of at most 600 s)`);
+    expect(updateText(still, true)).toContain(`rightnow kit verify ${pathWord(kitB)} --model ${pathWord(model)} --last (it has run ${still.seconds} s)`);
     // A later --no-send leaves the existing worker's choice intact. Reading status
     // takes no further action and never proves the report was received.
     const cmd = updateCommand(d);
@@ -3123,7 +3164,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
     expect(poll.text).not.toContain("kit serve");
     const agent = await callTool(command, retry);
     expect(agent).toMatchObject({ isError: false, structuredContent: {
-      data: { state: "verifying", serve: [] }, next: [progress(newest.dir, a)],
+      data: { state: "verifying", serve: [] }, next: [watch(newest.dir, a)],
     } });
     expect(JSON.stringify(agent)).not.toContain("serve_env");
     // No result from this attempt. Keep the old child as the retry target, never as a rollback slot.
@@ -3976,7 +4017,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
         if (mode === "failed") expect(body).toMatchObject({ error: { code: "update_not_verified", hint: expect.stringContaining("foreground"), data: { post_unconfirmed: true, retry_after_s: 37 } } });
         if (mode === "mcp") expect(body.data?.verify).toEqual({ verdict: "verified", gain_reached: { percent: 98, in_flight: 1 }, posted: false, server: null, post_unconfirmed: true, retry_after_s: 37 });
         if (mode === "confirmed") expect(body.data?.verify).toEqual({ verdict: "verified", gain_reached: { percent: 98, in_flight: 1 }, posted: true, server: "verified" });
-        expect(body.next).toEqual(mode === "confirmed" ? undefined : [step]);
+        expect(body.next).toEqual(mode === "confirmed" ? undefined : calls([step]));
         if (["missing", "failed", "invalid"].includes(mode)) {
           expect(readDetached(kit.kit_id)?.by).toBe("update");
           for (const poll of [args, { dir: s.home, model }, args]) {
@@ -4073,7 +4114,7 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       writeDetached(work, { pid: 2 ** 22 + 4000, start: null, started_ms: Date.now() - 60_000,
         limit_s: 600, post: true, kit_dir: kit.kit_dir, by: "update" });
       const error = { code: cause === "server" ? "server" : "network",
-        ...(cause === "missing" ? {} : { data: { cause, retry_after_s: cause === "reset" ? 1.5 : 3601 } }) };
+        ...(cause === "missing" ? {} : { data: { cause, retry_after_s: cause === "reset" ? 1.5 : cause === "timeout" ? 3601 : 86_401 } }) };
       writeFileSync(join(work, DETACH_OUT), cause === "cut" ? '{"ok":' : JSON.stringify(cause === "incomplete" ? { ok: true } : { ok: false, error }));
       copyFileSync(join(kit.kit_dir, "verify", "out.json"), join(work, opened.uk.verifyOut));
       // As runStep writes it: the model record when the measuring began, before its result.
@@ -4086,7 +4127,9 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
         expect(result.verify).toMatchObject({ posted: false, post_failed: true });
         expect(updateNext(result)[0]?.arguments).toMatchObject({ dir: kit.kit_dir, model, last: true, post: true, "report-sha256": result.verify!.sha256 });
       } else {
-        expect(result.verify).toEqual({ verdict: "verified", gain_reached: { percent: 98, in_flight: 1 }, posted: false, server: null, post_unconfirmed: true });
+        expect(result.verify).toEqual({ verdict: "verified", gain_reached: { percent: 98, in_flight: 1 }, posted: false, server: null, post_unconfirmed: true,
+          // A pause of up to a day is kept as RightNow named it. A longer one, or half a second, is nobody's word.
+          ...(cause === "timeout" && { retry_after_s: 3601 }) });
         expect(updateNext(result).map(n => n.argv)).toEqual([["rightnow", "run", run, "--json"]]);
       }
     }
@@ -4296,7 +4339,7 @@ describe("in a shell, rightnow update --detach starts the new kit's verify in th
       const poll = await callTool(command, { dir: s.home, model, detach: true, "no-send": true });
       expect(poll).toMatchObject({ isError: false, structuredContent: {
         data: { state: "verifying", current: { dir: s.kit }, new_kit: { dir: kitB }, serve: [] },
-        next: [progress(kitB)],
+        next: [watch(kitB)],
       } });
       expect(JSON.stringify(poll)).not.toContain("serve_env");
 

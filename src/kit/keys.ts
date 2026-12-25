@@ -1,5 +1,6 @@
 import { createPublicKey, verify } from "node:crypto";
 import { CliError, writeLast } from "../core/errors.ts";
+import { signedLines } from "./signed.ts";
 
 /**
  * The public keys a kit manifest may be signed with, pinned in the binary. The private keys never leave RightNow's
@@ -9,10 +10,20 @@ import { CliError, writeLast } from "../core/errors.ts";
  *
  * Only the server that registers a kit signs; no run sandbox, log or CLI ever holds a private half. A second key,
  * kit-2026-12-b, was pinned until 2.6.25. It signed no kit.
+ *
+ * kit-2027-01-a follows kit-2026-12-a. Its private half was made inside a key service that gives none out, and it signs the
+ * five lines of signed.ts.
  */
 export const KIT_KEYS: Readonly<Record<string, string>> = Object.freeze({
   "kit-2026-12-a": "Gy28Gd3HwI5l0f6xcBcIWs/viYh1LnHTQnExS9yYgXc=",
+  "kit-2027-01-a": "UWH0MN3IGJQU5HsYX9JRboSCRj0dumN4FA+fe7PbdrQ=",
 });
+
+/**
+ * The keys that sign a kit's list itself, byte for byte. Every other key signs the five lines that name the list
+ * (signed.ts): a key pinned later is read that way without a word here, and no kit can ask for the older form.
+ */
+export const RAW_KIT_KEYS: readonly string[] = Object.freeze(["kit-2026-12-a"]);
 
 const SPKI_ED25519 = Buffer.from("302a300506032b6570032100", "hex");
 
@@ -27,7 +38,7 @@ export function verifyManifest(bytes: Uint8Array, signatureB64: string, keyId: s
   if (raw.length !== 32) throw new CliError("kit_key_unknown", "A pinned kit key is malformed.", "refused", writeLast("Update the CLI the way it was installed, then run this again."));
   if (!/^[A-Za-z0-9+/]{86}==$/.test(signatureB64)) throw new CliError("kit_signature_bad", "The kit's signature does not verify, so it is not used.", "refused", writeLast(SIGNATURE_STEP));
   const key = createPublicKey({ key: Buffer.concat([SPKI_ED25519, raw]), format: "der", type: "spki" });
-  if (!verify(null, bytes, key, Buffer.from(signatureB64, "base64"))) {
+  if (!verify(null, RAW_KIT_KEYS.includes(keyId) ? bytes : signedLines("kit-manifest", keyId, bytes), key, Buffer.from(signatureB64, "base64"))) {
     throw new CliError("kit_signature_bad", "The kit's signature does not verify, so it is not used.", "refused", writeLast(SIGNATURE_STEP));
   }
 }

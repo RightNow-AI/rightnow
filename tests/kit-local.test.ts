@@ -1,7 +1,6 @@
 import { withBackground } from "./deploy-background.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { sign } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { homedir } from "node:os";
@@ -16,6 +15,7 @@ import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
 import { HOME_FILE, writeHome } from "../src/kit/home.ts";
 import { DETACH_CLAIM, DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, detachedPhase, dropBytecode, kitHashing, kitOpensOnce, LOCK, lockHeld, logTail, maskSecrets, maskWords, modelPrint, openKit, processStart, programLimitS, readDetached, readVerifyModel, readVerifyPosted, resolveModel, runStep, servesElsewhere, shellWords, shownOutput, snapshotRevision, stepEnv, VERIFY_ATTEMPT, VERIFY_MODEL, VERIFY_POSTED, verifyOutSha, withLock, withPullLock, writeDetached, writeVerifyModel } from "../src/kit/local.ts";
 import type { Entry, Owner } from "../src/kit/owner.ts";
+import { othersInGroup } from "../src/kit/own-group.ts";
 import { LOG_MAX, readLog } from "../src/kit/on.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "../src/kit/pull.ts";
 import { STEP_MARK, StepProcesses, stepMark } from "../src/kit/started.ts";
@@ -28,7 +28,7 @@ import type { Report } from "../src/machine/doctor.ts";
 import { buildVerify, readVerifyOut } from "../src/verify/report.ts";
 import { spawnSync } from "node:child_process";
 import { KIT_CACHE_DIR, POD_CACHE, POD_DIR, kubeManifest, kubeRefusal, readyProbe } from "../src/kit/kube.ts";
-import { fakeApi, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { fakeApi, measured, sha, signKit, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 import { encode, samplePlan, sampleReport, withPlan } from "./verify-sample.ts";
 
 /**
@@ -112,7 +112,7 @@ function kitDir(name: string, s: Programs = {}): string {
     files: files.map((f) => ({ path: f.path, sha256: sha(f.data), bytes: f.data.length, executable: f.executable === true })),
   });
   writeFileSync(join(dir, MANIFEST_FILE), manifest, { mode: 0o644 });
-  writeFileSync(join(dir, SIGNATURE_FILE), JSON.stringify({ key_id: "rn-kit-test", signature: sign(null, Buffer.from(manifest), testKeys.privateKey).toString("base64") }), { mode: 0o644 });
+  writeFileSync(join(dir, SIGNATURE_FILE), JSON.stringify({ key_id: "rn-kit-test", signature: signKit(manifest) }), { mode: 0o644 });
   return dir;
 }
 
@@ -196,7 +196,20 @@ describe("kit check: the folder against its signed list and its own manifest.jso
     const hint = (refusal as CliError).hint;
     expect(hint).toContain("rightnow version --human on the same copy");
     expect(hint).toContain("rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json\n");
-    expect(hint).not.toMatch(/with its installer|npm i -g|install\.(sh|ps1)/);
+    expect(hint).not.toMatch(/with its installer|npm i(?:nstall)? -g|install\.(sh|ps1)/);
+  });
+
+  test("under a key that this CLI does not know, a damaged list is named as damaged, and nobody says that a whole one is unchanged", async () => {
+    const dir = kitDir("run_check2b"), at = async () => (await openKit(dir).catch((e: unknown) => e)) as CliError;
+    const whole = await at();
+    expect([whole.code, whole.message.includes("damaged")]).toEqual(["kit_key_unknown", false]);
+    expect(whole.hint!.split("\n")[0]).toContain("Without that key this check cannot tell whether the signed list was changed.");
+    writeFileSync(join(dir, MANIFEST_FILE), readFileSync(join(dir, MANIFEST_FILE), "utf8").slice(0, -20));
+    const broken = await at();
+    expect([broken.code, broken.exit, broken.message]).toEqual(["kit_key_unknown", "refused", "The kit's signed list is damaged, and its signature names a key this CLI does not know. The kit is not used."]);
+    // The way back is the same one, on a line of its own.
+    expect(broken.hint!.split("\n")).toContain("rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json");
+    expect(broken.hint).not.toContain("cannot tell whether");
   });
 
   test("a changed byte, a missing file, an edited list and a plain folder are refused", async () => {
@@ -298,8 +311,9 @@ describe("kit check: the folder against its signed list and its own manifest.jso
       chmodSync(above, 0o1777);
       expect(await code(openKit(d, keys))).toBe("ok");
       chmodSync(above, 0o770);
-      // Group-writable is fine only by this user's private group: its own primary group, numbered as the user is.
-      const privateGroup = statSync(above).gid === process.getegid?.() && process.getegid?.() === process.geteuid?.();
+      // Group-writable is fine only by this user's private group: its own primary group with no other member (own-group.test.ts).
+      const mine = statSync(above).gid === process.getegid?.(), alone = othersInGroup(process.getegid!(), process.geteuid!());
+      const privateGroup = mine && (alone === false || (alone === null && process.getegid?.() === process.geteuid?.()));
       expect(await code(openKit(d, keys))).toBe(privateGroup ? "ok" : "kit_folder_unsafe");
     } finally {
       chmodSync(above, was);
@@ -564,6 +578,44 @@ describe("a file added to a kit folder", () => {
     // A name is shown in plain characters only.
     writeFileSync(join(dir, "a\u202eb.txt"), "x");
     expect((await refused(dir))!.message).toEndWith("a?b.txt.");
+  });
+
+  test("a cache that the kit's own signed scripts keep in its folder is named as that and still refused, without the alarm", async () => {
+    // The lines of an older kit's start scripts, whose README warms it by hand in this folder.
+    const own = { serve: 'export CUDA_CACHE_PATH="$KIT/nvcache"\nexport VLLM_CACHE_ROOT="${KIT_CACHE:-$KIT/cache}"\necho serving', rollback: 'export VLLM_CACHE_ROOT="${KIT_CACHE:-$KIT/cache-stock}"\necho stock' };
+    const dir = kitDir("run_added05", own), alarm = "Somebody may have changed this kit.";
+    for (const name of ["nvcache", "cache", "cache-stock"]) {
+      mkdirSync(join(dir, name));
+      writeFileSync(join(dir, name, "entry"), "x");
+    }
+    const e = (await refused(dir))!;
+    expect(e).toMatchObject({ code: "kit_changed", exit: "refused", data: { reason: "own_cache", entries: ["cache", "cache-stock", "nvcache"] } });
+    expect(e.message).toBe("The kit's own files are unchanged. The folder also holds cache, cache-stock, nvcache, which the kit's own programs make when they are started by hand.");
+    expect(`${e.message} ${e.hint}`).not.toContain("omebody may have changed");
+    // Each line moves one of them out of the folder, and then the kit is whole again.
+    const moves = e.hint!.split("\n").filter((l) => l.startsWith("mv "));
+    expect(moves).toEqual(["cache", "cache-stock", "nvcache"].map((n) => `mv ${shellQuote(join(dir, n))} ${shellQuote(join(dirname(dir), `${n}-of-run_adde`))}`));
+    // A foreign entry beside them, a changed file of the kit, a file or a link of such a name: the alarm, as before.
+    writeFileSync(join(dir, "loader.so"), "x");
+    expect(await refused(dir)).toMatchObject({ data: { reason: "entry_added", entries: ["cache", "cache-stock", "loader.so", "nvcache"] } });
+    expect((await refused(dir))!.hint).toStartWith(alarm);
+    rmSync(join(dir, "loader.so"));
+    const op = join(dir, "ops/op_0001.cubin"), whole = readFileSync(op);
+    writeFileSync(op, Buffer.alloc(50_000, 4));
+    expect(await refused(dir)).toMatchObject({ data: { reason: "files_differ" } });
+    expect((await refused(dir))!.hint).toContain(alarm);
+    writeFileSync(op, whole);
+    for (const name of ["nvcache", "cache", "cache-stock"]) renameSync(join(dir, name), join(dirname(dir), `${name}-aside`));
+    expect(await refused(dir)).toBeNull();
+    writeFileSync(join(dir, "nvcache"), "x");
+    expect((await refused(dir))!.hint).toStartWith(alarm);
+    rmSync(join(dir, "nvcache"));
+    symlinkSync(join(dirname(dir), "nvcache-aside"), join(dir, "nvcache"), process.platform === "win32" ? "junction" : "dir");
+    expect((await refused(dir))!.hint).toStartWith(alarm);
+    rmSync(join(dir, "nvcache"), { recursive: true, force: true });
+    // A name that no script of this kit has is foreign.
+    mkdirSync(join(dir, "nvcache2"));
+    expect((await refused(dir))!.hint).toStartWith(alarm);
   });
 
   test("this CLI's own files stop no kit, and what a file manager or a crash leaves is named and stops none", async () => {
@@ -1046,6 +1098,13 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
     expect(err?.code).toBe("kit_step_failed");
     expect(err?.data?.log_tail).toContain("boom-line");
     expect(Buffer.byteLength(err!.data!.log_tail.join("\n"))).toBeLessThanOrEqual(4096);
+  });
+
+  test("a failed step's last lines hold the person's home folder as ~, and its log file keeps the path", async () => {
+    const d = kitDir("run_step19", { verify: 'import os, sys\nprint("no file at " + os.environ["HOME"] + "/models/one", flush=True)\nsys.exit(3)' }), home = dirname(d);
+    const err = await verifyCommand(d, { model, post: false, last: false }, io, { keys, machine: () => B200, env: { ...process.env, HOME: home } }).then(() => null, (x: unknown) => x as { code: string; data: { log: string; log_tail: string[] } });
+    expect([err?.code, err?.data.log_tail]).toEqual(["kit_step_failed", ["no file at ~/models/one"]]);
+    expect(readFileSync(err!.data.log, "utf8")).toContain(`no file at ${home}/models/one`);
   });
 
   test("what a failing program prints is shown with no secret in it, and its log file keeps every byte", async () => {
@@ -1936,7 +1995,7 @@ describe("a check says what its program knew, and never that an engine did not s
     ["the engine with the kit went first and did not start", { ...gone, stopped: "start", stock: null, ours: down }, "Not judged: the check stopped before it had tried the engine without the kit. Run it again."],
     ["the kit's side was never begun", { ...gone, stopped: "start" }, "Not judged: the check stopped before it had tried the engine with the kit. Run it again."],
     ["it did not compare several at once", { verdict: "not_comparable", ours: { ...base.ours, under_load: null } }, "Not judged. The answer comparison at the tested load is incomplete. Run the check again."],
-    ["whole, as sold", {}, "No: with the kit the engine answered exactly as stock (sold exact), 8 of 8 check prompts the same. Checked with 1 and 32 requests in flight."],
+    ["whole, as sold", {}, "No: with the kit the engine answered exactly as stock (sold exact), 8 of 8 check prompts the same. Checked with 1 and 32 requests at once."],
   ];
   rows.forEach(([name, over, line], i) => {
     test(`a person reads of ${name}`, async () => {
@@ -2464,7 +2523,7 @@ describe("RightNow's verdict on the numbers sent is kept beside the result (U4)"
     };
     const spawned: string[][] = [];
     const sys: StartSystem = {
-      ...REAL_SYSTEM, platform: "linux", stdinTty: () => true, gpuPresent: () => true, isRoot: () => false, guardGpus: () => {}, answers: async () => true, sleep: async () => {}, portFree: async () => true, serveEnv: async () => ({}),
+      ...REAL_SYSTEM, platform: "linux", person: () => true, gpuPresent: () => true, isRoot: () => false, guardGpus: () => {}, answers: async () => true, sleep: async () => {}, portFree: async () => true, serveEnv: async () => ({}),
       spawnDetached: (argv) => { spawned.push(argv); return 4242; }, proc: () => ({ start: "1", session: 4242, cmdline: "sh serve.sh" }), bootId: () => "boot-1", writePrivate: () => {}, remove: () => {},
     };
     const shell: Io = { ...io, entry: "shell" };
@@ -2694,7 +2753,7 @@ describe("a verify kept by a CLI before 2.6.11 names no model folder (U2 after a
     line: async (name) => ({ command: "x", data: name === "serve" ? { line: "serve-line", port: 8001, health_url: "http://127.0.0.1:8001/health", health_path: "/health" } : { line: "rollback-line" }, text: "" }),
   });
   const sys = (spawned: string[][]): StartSystem => ({
-    ...REAL_SYSTEM, platform: "linux", stdinTty: () => true, gpuPresent: () => true, isRoot: () => false, guardGpus: () => {}, answers: async () => true, sleep: async () => {}, portFree: async () => true, serveEnv: async () => ({}),
+    ...REAL_SYSTEM, platform: "linux", person: () => true, gpuPresent: () => true, isRoot: () => false, guardGpus: () => {}, answers: async () => true, sleep: async () => {}, portFree: async () => true, serveEnv: async () => ({}),
     spawnDetached: (argv) => { spawned.push(argv); return 4242; }, proc: () => ({ start: "1", session: 4242, cmdline: "sh serve.sh" }), bootId: () => "boot-1", writePrivate: () => {}, remove: () => {},
   });
   const shell: Io = { ...io, entry: "shell" };
@@ -3299,12 +3358,12 @@ describe("each open checks the signed files, reusing only reliable file identiti
   test("upgrade day: kit check says the kit runs on one engine build, before an upgrade and after one", async () => {
     const d = kitDir("run_upgr01");
     const before = await checkKit(d, {}, { keys, machine: () => B200 });
-    expect(before.text).toMatch(/engine build +only vllm 0\.11\.0: on any other build, stock serves/);
+    expect(before.text).toMatch(/engine build +only vllm 0\.11\.0\n +on any other build the kit is off: vllm starts without it\n +where the kit served before, and nothing starts elsewhere\n/);
     expect(before.text).not.toContain("a new run makes a kit");
     // The engine here moved to 0.12.0: the kit's own build is named again, with the lines that get it, and no run is
     // offered for the new build (RightNow takes one engine build today).
     const moved = await checkKit(d, {}, { keys, machine: () => ({ ...B200, engine: { name: "vllm", version: "0.12.0" } }) });
-    expect(moved.text).toMatch(/engine build +only vllm 0\.11\.0: on any other build, stock serves/);
+    expect(moved.text).toMatch(/engine build +only vllm 0\.11\.0\n +on any other build the kit is off: vllm starts without it\n +where the kit served before, and nothing starts elsewhere\n/);
     expect(moved.text).not.toContain("a new run");
   });
 
@@ -3411,7 +3470,12 @@ describe("kit manifest: a Deployment that is ready only while the kit is ON (goa
     expect(c.securityContext).toEqual({ allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } });
     expect(c.command[5]).toContain('CLI = "/usr/local/bin/rightnow"');
     expect(k.yaml).toContain("# The image must hold the signed rightnow CLI at /usr/local/bin/rightnow");
-    expect(k.yaml).toContain("# A pod whose verify does not pass serves nothing, and its log says why. Nothing falls back to stock.");
+    // One truth about stock: a pod never serves it, and one machine does after an upgrade. kit check says the same two.
+    expect(k.yaml).toContain("# A pod serves only with the kit on. If its verify does not pass, as on another engine build, it serves nothing, not even stock, and its log says why.");
+    expect(k.yaml).toContain("# On one machine it is different: after an engine upgrade, rightnow kit serve --run serves stock there, at stock's speed.");
+    expect(k.yaml).toContain("# During an update the running pods serve until a new one is ready.");
+    // No length is said that the kit does not name.
+    expect(k.yaml).not.toMatch(/at most \d+ min|\d+ min\b/);
     expect(k.yaml).toContain("# The Service does not limit who reaches the engine.");
     expect(c.readinessProbe.exec.command).toEqual(["sh", "-c", k.probe]);
     expect(svc!.spec.selector).toEqual(dep!.spec.selector.matchLabels);

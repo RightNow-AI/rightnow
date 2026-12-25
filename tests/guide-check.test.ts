@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { checkGuide, GUIDE_SHA256, guideUrl, sha256 } from "../src/agent/check.ts";
 import type { CliError } from "../src/core/errors.ts";
-import { GUIDE, GUIDE_URL } from "../src/agent/text.ts";
+import { GUIDE, PAGE, GUIDE_URL } from "../src/agent/text.ts";
 import { listsGuide } from "../scripts/fetch-release.ts";
 import { distGuideHits } from "../scripts/scan-build.ts";
 import { GUIDE_FILE } from "../scripts/targets.ts";
@@ -84,12 +84,12 @@ describe("rightnow guide --check", () => {
     expect(r.doc.error?.message).toContain("larger than the guide");
   });
 
-  test("without --check it prints the guide with its hash and sends nothing", async () => {
+  test("without --check it prints the one page with the hash of the whole guide and sends nothing", async () => {
     const before = api.seen.length;
     const p = Bun.spawn(["bun", MAIN, "guide", "--json"], { cwd: dir, env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const doc = JSON.parse((await new Response(p.stdout).text()).trim()) as Doc;
     expect(await p.exited).toBe(0);
-    expect(doc.data?.guide).toBe(GUIDE);
+    expect(doc.data?.guide).toBe(PAGE);
     expect(doc.data?.guide_sha256).toBe(GUIDE_SHA256);
     expect(api.seen.length).toBe(before);
   });

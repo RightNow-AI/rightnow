@@ -4,11 +4,13 @@ import { desktopInterfaces, desktopOptions } from "./login-desktop.ts";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { AUTHORIZE_ORIGIN } from "../src/auth/browser.ts";
+import { agentLabel } from "../src/auth/login.ts";
 import { find } from "../src/commands.ts";
 import { BROWSER_SAY } from "../src/core/human.ts";
 import { callTool } from "../src/mcp.ts";
 import { store, type BrowserPending, type Credentials, type DevicePending, type Pending } from "../src/auth/store.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
+import { personWait } from "./person-wait.ts";
 
 /**
  * The browser goes first wherever a browser can open, and the code is a stated fallback only: a person's
@@ -77,7 +79,7 @@ async function cli(extra: Record<string, string>, config: string, ...args: strin
 }
 
 /** The next step a result handed on, run as it is (its argv, with this repo's entry for the binary). */
-const runNext = (extra: Record<string, string>, config: string, doc: any) => cli(extra, config, ...(doc.next[0].argv as string[]).slice(1));
+const runNext = (extra: Record<string, string>, config: string, doc: any) => cli(extra, config, ...(doc.human?.after_they_pressed ? personWait(doc) : doc.next[0]).argv.slice(1));
 
 /** What a watched page that ended with no sign-in of its own answers: never signed in, and the sign-in to run again. */
 function endedWithout(r: Awaited<ReturnType<typeof cli>>): void {
@@ -167,10 +169,10 @@ describe("an agent shell's login: the browser first, the page at once", () => {
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, approve_by: "workspace_owner", scope: "optimizations:request", new_code: true });
     expect(r.doc.data.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
     // The block a person reads: the page, who presses Allow, and the one command that waits for it.
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), wait_command: "rightnow login --wait 90 --request --json" });
+    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), after_they_pressed: { command: "rightnow login --wait 90 --request --json", tool: "rightnow_login", arguments: { wait: 50, request: true } } });
     expect(count("/device/code")).toBe(codes);
     // The push carried the order scope and the agent's label.
-    expect(api.pars.at(-1)).toMatchObject({ scope: "optimizations:request", device_label: "Claude Code" });
+    expect(api.pars.at(-1)).toMatchObject({ scope: "optimizations:request", device_label: agentLabel("Claude Code", process.platform, {}) });
     // The keeper holds the page; the console's Allow signs this machine in with nothing typed.
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     expect(rec.method).toBe("browser");
@@ -197,7 +199,7 @@ describe("an agent shell's login: the browser first, the page at once", () => {
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(5_000);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, scope: "optimizations" });
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), wait_command: "rightnow login --wait 90 --json" });
+    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), after_they_pressed: { command: "rightnow login --wait 90 --json", tool: "rightnow_login", arguments: { wait: 50 } } });
     // The same line again, as the guide names it, waits on the page: here the Allow comes 1.5 s in.
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     const again = cli(AGENT, config, "login", "--json");
@@ -214,15 +216,15 @@ describe("an agent shell's login: the browser first, the page at once", () => {
     expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
     const page = store.readPending(cfgEnv(config)) as BrowserPending;
     const polls = api.pars.length;
-    const wait = first.doc.next[0];
+    const wait = personWait(first.doc);
     expect(wait.arguments).toEqual({ "no-browser": true, wait: 50, request: true });
     expect(wait.argv).toEqual(["rightnow", "login", "--no-browser", "--wait", "90", "--request", "--json"]);
-    expect(first.doc.human.wait_command).toBe(wait.argv.join(" "));
+    expect(first.doc.human.after_they_pressed.command).toBe(wait.argv.join(" "));
     expect(first.doc.human.say).toContain("Open the link on this computer");
     expect(first.doc.human.say).not.toContain("page opened");
     const again = await cli(AGENT, config, "login", "--no-browser", "--request", "--wait", "0");
     expect(again.doc.data.link).toBe(first.doc.data.link);
-    expect(again.doc.next[0]).toEqual(wait);
+    expect(personWait(again.doc)).toEqual(wait);
     for (const seconds of ["0", "1"]) {
       const human = await cli(AGENT, config, "login", "--no-browser", "--request", "--wait", seconds, "--human");
       expect(human.code).toBe(0);
@@ -260,13 +262,14 @@ describe("the keeper is this call's own", () => {
     const before = api.pars.length;
     const r = await cli(AGENT, config, "login", "--new", "--no-browser", "--request", "--workspace", "acme", "--wait", "1");
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser" });
-    const step = r.doc.next[0];
+    const step = personWait(r.doc);
     expect(step.arguments).toEqual({ "no-browser": true, wait: 50, request: true, workspace: "acme" });
     expect(step.argv).toEqual(["rightnow", "login", "--no-browser", "--wait", "90", "--request", "--workspace", "acme", "--json"]);
-    expect(r.doc.human.wait_command).toBe(step.argv.join(" "));
+    expect(r.doc.human.after_they_pressed.command).toBe(step.argv.join(" "));
     const same = await cli(AGENT, config, ...step.argv.slice(1).map((word: string) => word === "90" ? "0" : word));
     expect(same.doc.data.link).toBe(r.doc.data.link);
-    expect(same.doc.next).toEqual([step]);
+    expect(personWait(same.doc)).toEqual(step);
+    expect(same.doc.next).toBeUndefined();
     expect(api.pars.length - before).toBe(1);
   }, 30_000);
 
@@ -550,8 +553,8 @@ describe("a browser that cannot start: one code, stated, kept", () => {
       expect(r.doc.human.say).toContain("The browser sign-in could not start");
       expect(r.doc.human.say).toContain("rightnow login --request");
       // The wait it hands on is for this code: --device, so a browser that starts working later never replaces it.
-      expect(r.doc.next[0].argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--request", "--json"]);
-      expect(r.doc.human.wait_command).toBe("rightnow login --device --wait 90 --request --json");
+      expect(personWait(r.doc).argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--request", "--json"]);
+      expect(r.doc.human.after_they_pressed.command).toBe("rightnow login --device --wait 90 --request --json");
       expect(count("/device/code") - codes).toBe(1);
       expect(device(config)?.why).toBe("fallback");
       // Nothing polls a code nobody was shown: no keeper left waiting on its own code.
@@ -571,7 +574,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
     expect(r.ms).toBeLessThan(4_500);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "device", why: "fallback", new_code: true });
     expect(r.doc.human.say).toContain("The browser sign-in could not start");
-    expect(r.doc.human.wait_command).toBe("rightnow login --device --wait 90 --request --json");
+    expect(r.doc.human.after_they_pressed.command).toBe("rightnow login --device --wait 90 --request --json");
     expect(api.pars.length).toBe(pars);
   }, 20_000);
 
@@ -602,7 +605,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
       expect(count("/device/code")).toBe(codes);
       expect(device(config)).toMatchObject({ device_code: "dc_disk0001", why: "fallback" });
       // The wait it handed on reads the same answer: the same code, still a stated fallback.
-      const again = await runNext(AGENT, config, { next: [{ argv: [...r.doc.next[0].argv.slice(0, -1).map((w: string) => (w === "90" ? "1" : w)), "--json"] }] });
+      const again = await runNext(AGENT, config, { next: [{ argv: [...personWait(r.doc).argv.slice(0, -1).map((w: string) => (w === "90" ? "1" : w)), "--json"] }] });
       expect(again.doc.data).toMatchObject({ method: "device", why: "fallback", new_code: false, user_code: "DISK-WXYZ" });
       expect(again.doc.human.say).toContain("The browser sign-in could not start");
     } finally {
@@ -675,8 +678,8 @@ describe("a pending code never holds back the browser", () => {
       const first = await cli({ ...AGENT, ...env, SSH_TTY: "fixture" }, config, "login", "--device", "--workspace", "sample");
       expect(first.code).toBe(0);
       expect(first.doc.data).toMatchObject({ method: "device", why: "device_flag", new_code: true });
-      expect(first.doc.next[0].argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--workspace", "sample", "--json"]);
-      expect(first.doc.human.wait_command).toBe(first.doc.next[0].argv.join(" "));
+      expect(personWait(first.doc).argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--workspace", "sample", "--json"]);
+      expect(first.doc.next).toBeUndefined();
       deviceApi.approve();
       const done = await runNext(env, config, first.doc);
       expect(done.code).toBe(0);
@@ -699,7 +702,7 @@ describe("a pending code never holds back the browser", () => {
     store.writePending(rec, cfgEnv(b));
     const d = await cli({}, b, "login", "--device", "--json");
     expect(d.doc.data).toMatchObject({ method: "device", why: "fallback", new_code: false, user_code: "FALL-WXYZ" });
-    expect(d.doc.next[0].argv).toContain("--device");
+    expect(personWait(d.doc).argv).toContain("--device");
   }, 30_000);
 });
 
@@ -780,6 +783,32 @@ describe("an earlier page that ended with nobody watching", () => {
     }
   }, 30_000);
 
+  test("logout cancels an open sign-in: its helper ends by itself, no other process is touched, and its page signs nobody in", async () => {
+    const config = fresh("logout-ends-keeper");
+    await cli(AGENT, config, "login", "--json");
+    const rec = store.readPending(cfgEnv(config)) as BrowserPending;
+    const runs = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    expect(runs(rec.pid)).toBe(true);
+    const out = await cli(AGENT, config, "logout", "--json");
+    expect(out.doc.data).toMatchObject({ signed_out: true, open_sign_in_cancelled: true });
+    for (let i = 0; i < 300 && runs(rec.pid); i++) await Bun.sleep(100);
+    expect(runs(rec.pid)).toBe(false);
+    // Nothing listens on its page's way back any more, and nothing of it is left here.
+    await expect(fetch(`http://127.0.0.1:${rec.port}/callback`)).rejects.toThrow();
+    expect(store.readPending(cfgEnv(config))).toBeNull();
+    // With none open there is none to cancel. A record that names a stranger's process never ends that process.
+    expect((await cli(AGENT, config, "logout", "--json")).doc.data).not.toHaveProperty("open_sign_in_cancelled");
+    const stranger = Bun.spawn(["bun", "-e", "setTimeout(() => {}, 20000)"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      store.writePending({ ...rec, pid: stranger.pid, expires_utc: new Date(Date.now() + 300_000).toISOString().replace(/\.\d{3}Z$/, "Z") }, cfgEnv(config));
+      await cli(AGENT, config, "logout", "--json");
+      await Bun.sleep(500);
+      expect(stranger.exitCode).toBeNull();
+    } finally {
+      stranger.kill();
+    }
+  }, 60_000);
+
   test("a page the person turned down stays the answer: the next start says so, and starts nothing", async () => {
     const config = fresh("stale-denied");
     const first = await cli(AGENT, config, "login", "--json");
@@ -822,7 +851,7 @@ describe("over MCP", () => {
       const first = (await callTool(login, { request: true }, { waitCapS: 50 })) as any;
       expect(first.isError).toBe(false);
       expect(first.structuredContent.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
-      expect(first.structuredContent.next[0].arguments).toEqual({ wait: 50, request: true });
+      expect(personWait(first.structuredContent).arguments).toEqual({ wait: 50, request: true });
       noteKeeper(page);
       const down = fresh("mcp-down");
       process.env.RIGHTNOW_CONFIG_DIR = down;
@@ -833,7 +862,7 @@ describe("over MCP", () => {
       expect(fb.isError).toBe(false);
       expect(fb.structuredContent.data).toMatchObject({ state: "pending", method: "device", why: "fallback", new_code: true });
       expect(fb.structuredContent.human.say).toContain("The browser sign-in could not start");
-      expect(fb.structuredContent.next[0].arguments).toEqual({ device: true, wait: 50, request: true });
+      expect(personWait(fb.structuredContent).arguments).toEqual({ device: true, wait: 50, request: true });
     } finally {
       network.mockRestore();
       api.parAnswer = null;
@@ -921,7 +950,7 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
       const first = await cli(AGENT, config, "login", "--new", "--request", "--workspace", "acme");
       expect(first.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
       // The wait it hands on keeps the pin and the scope.
-      expect(first.doc.next[0].argv.join(" ")).toContain("--request --workspace acme");
+      expect(personWait(first.doc).argv.join(" ")).toContain("--request --workspace acme");
       const rec = await browserRecord(config);
       const revoked = api.revoked.length;
       api.authorizeHandle = idOf(rec);

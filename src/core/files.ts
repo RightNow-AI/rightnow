@@ -1,5 +1,5 @@
 import { existsSync, linkSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { basename, dirname, extname, join, posix, resolve, win32 } from "node:path";
 import type { Parsed } from "./args.ts";
 import { CliError, usage } from "./errors.ts";
@@ -43,21 +43,81 @@ export function homeFolder(env: Record<string, string | undefined> = process.env
   return h && (platform === "win32" ? win32 : posix).isAbsolute(h) ? h : fallback();
 }
 
+/** The names of this user's home folder: as HOME has it, as the system's own record has it, and where the two lead, since a home can be a link. */
+export function homeNames(env: Record<string, string | undefined> = process.env): string[] {
+  const names = new Set<string>();
+  for (const read of [() => homeFolder(env), homedir, () => userInfo().homedir]) try {
+    const home = read();
+    names.add(home);
+    names.add(realpathSync.native(home));
+  } catch { /* No such record, or no such folder. */ }
+  return [...names];
+}
+
+const quoted = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+/** One character of a folder's name as a program prints it: as it is, as in a web address, or as JSON and Python write one that is not plain. */
+const printed = (c: string): string => {
+  if (/[\w.-]/.test(c)) return quoted(c);
+  let web = c;
+  try { web = encodeURIComponent(c); } catch { /* Half a character. */ }
+  return `(?:${quoted(c)}|${quoted(web)}|\\\\{1,2}[ux]0*${c.codePointAt(0)!.toString(16)})`;
+};
+/** Where a path begins: after no letter of a name, or after a flag of one letter ("-I/root") or a printed line end ("\n/root"). */
+const NAMED = "(?<![\\p{L}\\p{N}_.~%+-])", BEGINS = `(?:${NAMED}|(?<=(?:\\\\|${NAMED}-)\\p{L}))`;
+/**
+ * A line of a program's output with the home folder in it as "~", since its name is often the person's own. A separator
+ * may be doubled, turned or written as in a web address. Another folder whose name only begins like it stays as it is,
+ * and a home without a name of its own ("/" in a container, or a whole disk) is nothing to hide. One of a single name
+ * ("/root", "/app") counts only where a path begins: "/usr/src/app" is another folder. A line that was `cut` can end in
+ * half of the name: that half goes too.
+ */
+export function homeMask(homes: readonly string[]): (line: string, cut?: boolean) => string {
+  const between = "(?:[\\\\/]|%2f|%5c)", folders = [...new Set(homes.flatMap(h => [h, h.normalize("NFC"), h.normalize("NFD")]))].map(h => ({ root: /^[\\/]/.test(h), names: h.split(/[\\/]+/).filter(Boolean) }))
+    .filter(h => h.names.length > (h.root ? 0 : 1)).sort((a, b) => b.names.length - a.names.length)
+    .map(h => [...(h.root && h.names.length === 1 ? [BEGINS] : []), ...(h.root ? [between] : []), ...h.names.flatMap((n, i) => [...(i > 0 ? [`${between}+`] : []), ...[...n].map(printed)])]);
+  if (folders.length === 0) return line => line;
+  const home = new RegExp(`(?:${folders.map(f => f.join("")).join("|")})(?![\\p{L}\\p{N}_-])`, "giu"), half = new RegExp(`(?:${folders.map(f => f.reduceRight((rest, c) => `${c}(?:${rest})?`)).join("|")})$`, "iu");
+  return (line, cut = false) => (cut ? line.replace(half, "") : line).replace(home, "~");
+}
+
 /**
  * A path as a person or an agent gives it: `~` and `~/...` (or `~\...`) are this user's home folder, as a shell would
  * read them. A path that reaches the CLI without a shell (MCP, `--dir=~/x`) is read the same way. `~user` is refused.
  */
 export function pathArg(v: string): string {
+  if (v.includes("\0")) throw usage("A path cannot hold a zero byte.", "Give the name again.");
   if (v === "~") return homeFolder();
   if (v.startsWith("~/") || v.startsWith("~\\")) return join(homeFolder(), v.slice(2));
   if (/^~[^/\\]/.test(v)) throw usage("A path that starts with ~ and a user name is not read.", "Give it as an absolute path.");
   return v;
 }
 
+/** A file that is there and stays shut for this user: a read refused, never a write. Null for any other fault. */
+export function unreadable(e: unknown, what: string): CliError | null {
+  return ["EACCES", "EPERM"].includes(errno(e))
+    ? new CliError("not_readable", `This user may not read that ${what}.`, "machine", `Nothing was read or written. Give this user the right to read it, or name a copy that is yours.`) : null;
+}
+
+/** UTF-16, as some Windows shells write a file: by its first two bytes, or by the empty byte beside each letter. */
+export const utf16 = (b: Uint8Array): boolean =>
+  (b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff) || (b.length >= 4 && ((b[0] !== 0 && b[1] === 0 && b[2] !== 0 && b[3] === 0) || (b[0] === 0 && b[1] !== 0 && b[2] === 0 && b[3] !== 0)));
+export const isUtf16 = (what: string): CliError =>
+  new CliError("trace_invalid", `The ${what} is UTF-16, so nothing was read.`, "refused", "Save it as UTF-8, then run the command again.");
+
 const errno = (e: unknown): string => (e as { code?: unknown } | null)?.code as string ?? "";
 
 /** The names Windows keeps for its devices, as a path of their own. */
 const DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN\$|CONOUT\$)$/i;
+/** The same names with any ending, a stream or blanks after them: what is written there is gone, or no program opens it again. */
+const DEVICE_FILE = /^(?:CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$) *(?:[.:]|$)/i;
+
+/** --out on Windows with a device's name (NUL, con.json), in any folder: refused before anything is read or made. */
+export function notDevice(path: string, platform: string = process.platform): void {
+  if (platform === "win32" && DEVICE_FILE.test(win32.basename(path))) {
+    throw new CliError("out_unusable", "Windows keeps that name for a device, so --out cannot be a file there.", "usage",
+      "Give --out another file name, then run the same command again.", { data: { reason: "bad_name" } });
+  }
+}
 
 /**
  * A file to read whole (a log, a trace): only a regular file. A folder, a device (NUL, CON, /dev/stdin), a FIFO or a
@@ -90,7 +150,8 @@ export function regularFile(path: string, what: string): { full: string; size: n
     // A path the system still opens as a device (a volume itself, a device's name on an older Windows) answers EINVAL
     // or EISDIR: never a file.
     if (["EINVAL", "EISDIR", "ENAMETOOLONG"].includes(errno(e))) throw notFile();
-    throw e;
+    if (errno(e) === "ELOOP") throw new CliError("not_a_file", `That ${what} is a link that leads back to itself.`, "usage", `Name the ${what} itself.`);
+    throw unreadable(e, what) ?? e;
   }
   if (!st.isFile()) throw notFile();
   return { full, size: st.size };
@@ -100,9 +161,11 @@ export function readTraceFile(path: string): Trace {
   const { full, size } = regularFile(path, "trace file");
   if (size === 0) throw new CliError("trace_invalid", "The trace file is empty.", "refused");
   if (size > 512 * 1024 * 1024) throw new CliError("trace_too_big", "The trace file is larger than 512 MB.", "refused");
-  let value: unknown;
+  let value: unknown, bytes: Buffer;
+  try { bytes = readFileSync(full); } catch (e) { throw unreadable(e, "trace file") ?? e; }
+  if (utf16(bytes)) throw isUtf16("trace file");
   try {
-    value = JSON.parse(readFileSync(full, "utf8"));
+    value = JSON.parse(bytes.toString("utf8"));
   } catch {
     throw new CliError("trace_invalid", "The trace file is not JSON.", "refused");
   }
@@ -150,7 +213,8 @@ const tempOf = (full: string): string => join(dirname(full), `.${basename(full)}
  * once. Returns the full path. The words name the reason (out_unusable, error.data.reason), never the path. A file
  * already at --out is the caller's to refuse (exists), unless --force.
  */
-export function outFile(path: string): string {
+export function outFile(path: string, platform: string = process.platform): string {
+  notDevice(path, platform);
   const full = resolve(path);
   // Windows keeps these out of a file's name, and a : names a stream inside another file: the hidden name beside --out
   // would make that other file. Refused before anything is made.
@@ -175,9 +239,30 @@ export function outFile(path: string): string {
   return full;
 }
 
-/** --out checked before any work (outFile), then refused when a file is there and --force is not given. Its full path. */
-export function freshOut(out: string, force: boolean): string {
+/**
+ * Are `a` and `b` one file, by whatever names (a link, a second name, other letters)? By the system's own device and
+ * number for it, and by its real path where a file system gives no such number. A file that is not there is no other.
+ */
+export function sameFile(a: string, b: string, numberOf: (path: string) => { dev: bigint; ino: bigint } = (path) => statSync(path, { bigint: true })): boolean {
+  try {
+    const [x, y] = [numberOf(a), numberOf(b)];
+    if (x.ino !== 0n && x.ino === y.ino && x.dev === y.dev) return true;
+    return sameFileKey(realpathSync.native(a)) === sameFileKey(realpathSync.native(b));
+  } catch (e) {
+    if (errno(e) === "ENOENT") return false;
+    throw e;
+  }
+}
+
+/**
+ * --out checked before any work (outFile), then refused when a file is there and --force is not given. `input`, the
+ * file the command reads, is never the one it writes, with --force too. Its full path.
+ */
+export function freshOut(out: string, force: boolean, input?: { file: string; noun: string }): string {
   const full = outFile(out);
+  if (input && sameFile(full, input.file)) {
+    throw new CliError("exists", `--out names the ${input.noun} itself, so nothing was written.`, "refused", "Give --out the name of a new file.", { data: { reason: "same_file" } });
+  }
   if (existsSync(full) && !force) throw new CliError("exists", `${basename(full)} already exists.`, "refused", "Pass --force to replace it.");
   return full;
 }

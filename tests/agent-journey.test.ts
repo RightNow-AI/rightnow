@@ -8,7 +8,7 @@ import { find } from "../src/commands.ts";
 import { bool, parse, str, type Parsed } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
-import { emit, errorBody, type Io, type Result } from "../src/core/output.ts";
+import { emit, errorBody, type Io, type Next, type Result } from "../src/core/output.ts";
 import { downloadCommand } from "../src/core/read-workspace.ts";
 import { deploy, type DeploySteps } from "../src/kit/deploy.ts";
 import { REAL_SYSTEM, type StartSystem } from "../src/kit/deploy-start.ts";
@@ -17,10 +17,11 @@ import type { Report } from "../src/machine/doctor.ts";
 import { kitPullCommand } from "../src/remote.ts";
 import { servesKits } from "../src/core/agent.ts";
 import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
+import { personWait } from "./person-wait.ts";
 
 /**
  * An agent's whole journey, as one that trusts nothing but the answers would take it: a check with two GPU types and a
- * target, then only next[0] of each answer, until a ready kit names its step: the pull on a machine that serves kits,
+ * target, then only the step each answer names (human.after_they_pressed beside a page to show, else next[0]), until a ready kit names its step: the pull on a machine that serves kits,
  * else the deploy for the Linux machine with the GPUs, which is the guide's own line. Then that deploy line on machines
  * that cannot serve the kit, which must end with exit 8 and name nothing to
  * run again. Everything runs against tests/fake-api.ts: the commands that only talk to RightNow as the binary runs them
@@ -43,8 +44,8 @@ interface Doc {
   command: string;
   data?: Record<string, unknown>;
   error?: { code: string; message: string; hint: string | null; exit: number; retry_safe: boolean; data?: Record<string, unknown> };
-  next?: { argv: string[]; tool: string; arguments: Record<string, unknown> }[];
-  human?: { action: string; run?: string; link?: string; say: string; wait_command?: string };
+  next?: { argv: string[]; tool: string; arguments: Record<string, unknown>; run_on?: string }[];
+  human?: { action: string; run?: string; link?: string; say: string; after_they_pressed?: { command: string; tool?: string; arguments?: Record<string, unknown> } };
 }
 
 let root = "";
@@ -177,11 +178,12 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     const first = api.seen.length;
     let doc = await step(["rightnow", "check", "Qwen/Qwen3-8B", "--gpu", "b200,h200", "--count", "1", "--target-ms", "12", "--at-load", "8", "--workspace", "studio", "--json"]);
     expect(api.seen.slice(first).map(r => [r.method, r.path])).toEqual([["GET", "/me"], ["POST", "/check"]]);
-    expect(doc.next?.[0]?.arguments).toMatchObject({ workspace: "studio", "workspace-id": "ws_test01" });
+    expect(doc.next?.[0]?.arguments).toMatchObject({ "workspace-id": "ws_test01" });
     expect(doc.next?.[0]?.arguments["check-sha256"]).toMatch(/^[a-f0-9]{64}$/);
-    let deployNext: { argv: string[]; tool: string; arguments: Record<string, unknown> } | null = null;
-    while (doc.next?.length) {
-      const n = doc.next[0]!;
+    let deployNext: Next | null = null;
+    // A step the person has to see something for first stands in the human block, any other in next.
+    const following = (doc: Doc) => doc.human?.after_they_pressed ? personWait(doc) : doc.next?.[0];
+    for (let n = following(doc); n; n = following(doc)) {
       // A ready kit on a machine that cannot serve it: the next step is deploy, stated for the Linux machine with the
       // GPUs (the run's text says so). The agent stops here and goes there.
       if (n.tool === "rightnow_deploy") {
@@ -204,17 +206,17 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     }
     // The order names the one wait line, until done: one wait follows the run from the person's payment to its ready kit.
     expect(ran.map((r) => r.tool)).toEqual(["rightnow_check", "rightnow_optimize", "rightnow_run", ...(gpuHere ? ["rightnow_kit_pull", "rightnow_kit_check"] : [])]);
-    expect(ran[1]!.doc.next?.[0]?.argv.join(" ")).toBe(ran[1]!.doc.human?.wait_command);
+    expect(ran[1]!.doc.next).toBeUndefined();
     const view = "https://www.rightnowai.co/dashboard/ws_console1/optimizations/" + ID;
     expect(ran[1]!.doc.human?.link).toBe(view);
-    const wait = ran[1]!.doc.next![0]!;
+    const wait = personWait(ran[1]!.doc);
     const settings = String(wait.arguments["run-settings"]);
     expect(settings).toMatch(/^v2\.[0-7][0-3](?:\.[\w-]{43}){3}$/);
     const page = createHash("sha256").update(view).digest("hex");
-    expect(wait.arguments).toEqual({ id: ID, wait: true, until: "done", workspace: "studio", "workspace-id": "ws_test01",
+    expect(wait.arguments).toEqual({ id: ID, wait: true, until: "done", "workspace-id": "ws_test01",
       "run-page-sha256": page, "run-settings": settings });
-    expect(wait.argv).toEqual(["rightnow", "run", ID, "--wait", "--until", "done", "--workspace", "studio",
-      "--workspace-id", "ws_test01", "--run-page-sha256", page, "--run-settings", settings, "--json"]);
+    expect(wait.argv).toEqual(["rightnow", "run", ID, "--wait", "--until", "done",
+      "--workspace-id", "ws_test01", "--run-page-sha256", page, "--run-settings", settings, "--news-exit", "0", "--json"]);
     for (const { doc } of ran) for (const next of doc.next ?? []) {
       if (next.tool === "rightnow_run") continue;
       expect(next.argv).not.toContain("--run-settings");
@@ -231,21 +233,21 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     const kitDir = join(home, "rightnow", ID);
     expect(ran[2]!.doc.data).toMatchObject({ kit_state: "ready", settled: true, outcome: "kit_ready" });
     // The guide's one line for steps 8 to 10, run as an agent runs it: again and again until something ends it.
-    const line = GUIDE.match(/`(rightnow deploy RUN --expect-kit KIT_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json)`/)![1]!
+    const line = GUIDE.match(/`(rightnow deploy RUN --expect-kit KIT_ID --no-send --workspace-id WORKSPACE_ID --json)`/)![1]!
       .replace("RUN", ID).replace("KIT_ID", "kit_" + ID).replace("SLUG", "studio").replace("WORKSPACE_ID", "ws_test01").split(" ");
-    const download = { id: ID, "expect-kit": "kit_" + ID, "no-send": true, workspace: "studio", "workspace-id": "ws_test01" };
+    const download = { id: ID, "expect-kit": "kit_" + ID, "no-send": true, "workspace-id": "ws_test01" };
     expect(ran[2]!.doc.next?.[0]?.arguments).toMatchObject(download);
     expect(ran[2]!.doc.next?.[0]?.argv.slice(-6)).toEqual(line.slice(-6));
     if (gpuHere) {
       // A ready kit, pulled into ~/rightnow/RUN and checked as signed. The check's machine cannot run it, so kit check
-      // names no next.
+      // names the one step on the machine that can.
       expect(ran[3]!.doc.data).toMatchObject({ run_id: ID });
       expect(existsSync(kitDir)).toBe(true);
       expect(doc.data).toMatchObject({ run_id: ID, runs_here: false });
-      expect(doc.next).toBeUndefined();
+      expect(doc.next?.map((n) => [n.tool, n.run_on])).toEqual([["rightnow_deploy", "the Linux machine with the GPUs"]]);
     } else {
       // Nothing was pulled into this machine: the ready kit's next is the guide's own deploy line, for the GPU machine.
-      expect(deployNext).toEqual({ argv: line, tool: "rightnow_deploy", arguments: download });
+      expect(deployNext).toEqual({ argv: line, tool: "rightnow_deploy", arguments: download, run_on: "the Linux machine with the GPUs" });
       expect(existsSync(kitDir)).toBe(false);
     }
     const asked = api.seen.length;

@@ -44,7 +44,7 @@ export interface Judged {
 
 export const WORDS: Record<string, string> = {
   verified: "Verified on your GPUs: the answers are as sold, and every load reached at least half of the measured gain in a short check.",
-  below_speed: "Below what we measured on the same GPU and engine build. Keep stock serving. The run page shows the next step.",
+  below_speed: "Below our measure on the same GPU and engine build. Keep stock serving. The run page shows the next step.",
   answers_changed: "With the kit the answers were not at the grade it was sold at. Keep stock serving. The run page shows the next step.",
   requests_failed: "Some requests failed with the kit, and none failed without it at the same load. Keep stock serving. The run page shows the next step.",
   ops_unused: "The engine with the kit did not use the kit's ops. Keep stock serving. The run page shows the next step.",

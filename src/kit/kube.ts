@@ -260,7 +260,6 @@ function checkedStart(kit: LocalKit, cli: string): string {
   // with the kit's command. Keep the claim immutable throughout the run.
   const optimized = kit.uk.optimized;
   const markers = optimized ? '("KITOPS_MARKER", "KITGEN_MARKER")' : '()';
-  const limitMin = Math.ceil((programLimitS(kit, "verify") ?? 0) / 60);
   const check = String.raw`import hashlib, os, re, stat, sys
 
 COPY = ${optimized ? "True" : "False"}
@@ -396,7 +395,7 @@ except (KeyError, OSError, ValueError):
     sys.exit("Kit not started (kit_work_unsafe). This container could not make its private folders in /tmp.")
 
 sys.stderr.write("rightnow: verifying kit ${kit.manifest_sha256} on this pod's GPUs before it serves; "
-                 "the server is not up until the verify ends (at most ${limitMin} min).\n")
+                 "the server is not up until the verify ends.\n")
 stopped = []
 started = time.monotonic()
 try:
@@ -549,9 +548,11 @@ export function kubeManifest(kit: LocalKit, o: KubeOptions): Kube {
     "# Use an image with a numeric non-root user ID. That user needs read access to both volumes and a writable /tmp.",
     ...(optimized ? [
       `# The image must hold the signed rightnow CLI at ${o.cli ?? POD_CLI} (installed with its signature check).`,
-      `# Each pod copies the checked kit into its own /tmp and runs the kit's verify on its own GPUs before it serves (at most ${Math.ceil((programLimitS(kit, "verify") ?? 0) / 60)} min).`,
+      `# Each pod copies the checked kit into its own /tmp and runs the kit's verify on its own GPUs before it serves.`,
       "# The server is not up until that verify passes, and a restart verifies again. The pod's log says how long the verify took.",
-      "# A pod whose verify does not pass serves nothing, and its log says why. Nothing falls back to stock.",
+      "# A pod serves only with the kit on. If its verify does not pass, as on another engine build, it serves nothing, not even stock, and its log says why.",
+      "# On one machine it is different: after an engine upgrade, rightnow kit serve --run serves stock there, at stock's speed.",
+      "# During an update the running pods serve until a new one is ready. A first start has none, and this Service reaches these pods alone: keep what serves now until then.",
       `# Each pod needs a writable /tmp of its own (no read-only root filesystem) with room for the kit's ${gib(kit)} GiB and the engine's caches.`,
     ] : []),
     optimized ? "# The engine image needs python3, sh and awk." : "# The engine image needs python3 and sh.",

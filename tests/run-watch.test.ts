@@ -1,15 +1,22 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { OWN_ROAD } from "../src/own/ship.ts";
 import type { Session } from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
-import { BEFORE_START, emitError, fitHint, type AgentEvent, type Io } from "../src/core/output.ts";
-import { liveLine, motionOn, type LiveTerminal } from "../src/core/live.ts";
-import { readRun, stageList, tick, waitForRun, watchRun, withDetail, WATCH_RUN_MS, type RunFeed, type WaitClock } from "../src/remote.ts";
+import { BEFORE_START, beforeStart, emitError, fitHint, type AgentEvent, type Io } from "../src/core/output.ts";
+import { beside, liveLine, motionOn, still, type LiveTerminal } from "../src/core/live.ts";
+import { authorizeWait, readRun, stageList, tick, waitForRun, watchRun, withDetail, WATCH_RUN_MS, type RunFeed, type WaitClock } from "../src/remote.ts";
+import { onPersonsScreen } from "../src/core/screen.ts";
 import { colourOn, marks } from "../src/core/style.ts";
-import { readEvent, RECONNECT_GIVE_UP_MS } from "../src/logs/logs.ts";
+import { lostLine, readEvent, RECONNECT_GIVE_UP_MS } from "../src/logs/logs.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 import { measuredOffer } from "./measured-offer.ts";
+
+// The words of a release without the road to a person's own computer. With it: same-as-the-page.test.ts.
+const roadHere = OWN_ROAD.open;
+beforeAll(() => { OWN_ROAD.open = false; });
+afterAll(() => { OWN_ROAD.open = roadHere; });
 
 // `rightnow run RUN --watch`: the reference CLI's re-attach in our words. The run page first, a line per move, the pay
 // page once, the run's stages as a tree as they finish, one live line that moves while it waits, Ctrl-C stops following
@@ -70,7 +77,7 @@ describe("rightnow run RUN --watch", () => {
     expect(io.lines.slice(1)).toEqual([
       "● waiting, kit not ready",
       fitHint(BEFORE_START, 80) + `\n● Your step: the owner pays on the run's page: https://www.rightnowai.co/dashboard/optimizations/${id}`,
-      "○ measuring, kit not ready",
+      "○ running, kit not ready",
       "✓ confirmed, kit ready",
     ]);
     expect(r.exit).toBe("ok");
@@ -82,6 +89,23 @@ describe("rightnow run RUN --watch", () => {
     const tail = r.text!.split("\n").slice(-2);
     expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --expect-kit kit_${id} --no-send`]);
     expect(r.text!.match(/View the run at/g)).toHaveLength(1);
+  });
+
+  test("a watch of a run on their own GPUs says that place's words about money, once, and hands them to an agent", async () => {
+    const id = "run_watchown", waits = { ...payRun(id), runs_on: "theirs" };
+    for (const json of [false, true]) {
+      api.runAnswers.set(id, waits);
+      const session = sessionFor(api.url), first = await readRun(session, id);
+      const clock = testClock(slept => { if (slept.length === 2) api.runAnswers.set(id, { ...pullKit(id), runs_on: "theirs" }); });
+      const io = ioFor(json);
+      await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+      if (json) expect(io.events.filter(e => e.event === "run_waits_on_person").map(e => e.before_start)).toEqual([beforeStart(true)]);
+      else {
+        expect(io.lines.join("\n").split(fitHint(beforeStart(true), 80))).toHaveLength(2);
+        expect(io.lines.join("\n")).not.toContain(fitHint(BEFORE_START, 80));
+        expect(fitHint(beforeStart(true), 80).split("\n").every(line => line.length <= 80)).toBe(true);
+      }
+    }
   });
 
   test("in a pipe or a log the watch's lines go to stdout in order, before its result, and none to stderr", async () => {
@@ -230,13 +254,13 @@ describe("rightnow run RUN --watch", () => {
             if (available) {
               const beforeBuy = text.slice(0, text.indexOf("buy the kit"));
               expect(beforeBuy).toContain("confirmed, kit offered");
-              expect(beforeBuy).toMatch(/stock +3\.29 ms a token at 4 requests in flight/);
-              expect(beforeBuy).toMatch(/yours +3\.00 ms a token at 4 requests in flight, 9\.50% faster than stock/);
-              expect(beforeBuy).toMatch(/outputs +identical outputs on the tested requests, 4 requests in flight/);
-              expect(beforeBuy).toMatch(/charged +\$70\.00/);
-              expect(beforeBuy).toMatch(/returned +\$20\.00 \(unused\)/);
+              expect(beforeBuy).toMatch(/stock +3\.29 ms per token with 4 requests at once/);
+              expect(beforeBuy).toMatch(/yours +3\.00 ms per token with 4 requests at once, 9\.50% faster than stock/);
+              expect(beforeBuy).toMatch(/outputs +identical outputs on the tested requests, 4 requests at once/);
+              expect(beforeBuy).toMatch(/charged +USD 70\.00/);
+              expect(beforeBuy).toMatch(/returned +USD 20\.00 \(unused\)/);
               expect(text.match(/9\.50% faster than stock/g)).toHaveLength(1);
-            } else expect(text).not.toMatch(/faster than stock|identical outputs|charged +\$/);
+            } else expect(text).not.toMatch(/faster than stock|identical outputs|charged +(?:\$|USD)/);
           }
         } finally {
           api.runAnswers.delete(id);
@@ -274,10 +298,10 @@ describe("rightnow run RUN --watch", () => {
         const report = (redirected ? io.lines : io.outs).join("\n");
         expect(report).toMatch(/9\.50% faster than stock[\s\S]*Your step: buy the kit[\s\S]*kit ready/);
         if (cost) {
-          expect(report).toMatch(/charged +\$5\.00[\s\S]*returned +\$0\.00[\s\S]*Your step: buy the kit/);
-          expect(r.text).not.toMatch(/charged +\$5\.00|returned +\$0\.00/);
-          if (changed) expect(r.text).toMatch(/charged +\$4\.75[\s\S]*returned +\$0\.25/);
-        } else expect(report).not.toMatch(/charged|returned|\$/);
+          expect(report).toMatch(/charged +USD 5\.00[\s\S]*returned +USD 0\.00[\s\S]*Your step: buy the kit/);
+          expect(r.text).not.toMatch(/charged +USD 5\.00|returned +USD 0\.00/);
+          if (changed) expect(r.text).toMatch(/charged +USD 4\.75[\s\S]*returned +USD 0\.25/);
+        } else expect(report).not.toMatch(/charged|returned|(?:\$|USD)/);
         if (!redirected) for (const line of report.split("\n")) expect(line).toMatch(/^\d\d:\d\d:\d\d UTC  /);
         expect(r.exit).toBe("ok");
         expect(r.text).toContain("Next: rightnow kit pull");
@@ -317,7 +341,7 @@ describe("rightnow run RUN --watch", () => {
       expect(r.text).toMatch(/^ {2}result +Cancelled$/m);
       expect(io.lines.join("\n")).not.toMatch(/failed|✗/);
       expect(io.lines.at(-1)).toBe("○ cancelled, kit none");
-      expect(r.text).toMatch(/^ {2}returned +\$90\.00 \(unused\)$/m);
+      expect(r.text).toMatch(/^ {2}returned +USD 90\.00 \(unused\)$/m);
       expect(r.text).not.toMatch(/failed/);
     } finally {
       api.runAnswers.delete(id);
@@ -374,6 +398,102 @@ function liveTerm(cols = 100) {
   const term: LiveTerminal = { write: (s) => void writes.push(s), columns: () => cols, tty: () => true };
   return { term, writes, ticks, ticker: (tick: () => void) => { ticks.push(tick); return () => void ticks.splice(0); } };
 }
+
+const ERASED = "\r\u001b[2K", XTERM = { env: { TERM: "xterm", NO_COLOR: "1" }, platform: "linux" };
+test("a line from the other half of the window comes only after the moving line was erased, and that one stands below it again", () => {
+  const t = liveTerm(), all: string[] = [], line = liveLine(ioFor(), { ...XTERM, term: t.term, ticker: t.ticker });
+  t.term.write = s => void all.push(s);
+  line.set(() => "the run is followed");
+  beside(() => all.push("a piece works here\n"), t.term);
+  expect(all).toEqual([`${ERASED}the run is followed`, ERASED, "a piece works here\n", `${ERASED}the run is followed`]);
+  line.stop();
+  all.length = 0;
+  beside(() => all.push("and without a line\n"), t.term);
+  expect(all).toEqual(["and without a line\n"]);
+});
+
+test("a window has one moving line: the newest that says something, and the one before it once that is done", () => {
+  const t = liveTerm(), now = () => t.writes.at(-1), one = () => liveLine(ioFor(), { ...XTERM, term: t.term, ticker: tick => { t.ticks.push(tick); return () => void t.ticks.splice(t.ticks.indexOf(tick), 1); } });
+  const lend = one(), watch = one();
+  lend.set(() => "lent");
+  expect(now()).toBe(`${ERASED}lent`);
+  watch.set(() => "followed");
+  expect(now()).toBe(`${ERASED}followed`);
+  for (const tick of [...t.ticks]) tick();
+  lend.draw();
+  expect(now()).toBe(`${ERASED}followed`);
+  watch.set(null);
+  expect(now()).toBe(`${ERASED}lent`);
+  watch.set(() => "followed");
+  watch.stop();
+  expect(now()).toBe(`${ERASED}lent`);
+  lend.stop();
+  expect(now()).toBe(ERASED);
+});
+
+test("a question has the bottom row for itself: nothing moves under it, and what others print waits for the answer", async () => {
+  const t = liveTerm(), all: string[] = [], line = liveLine(ioFor(), { ...XTERM, term: t.term, ticker: t.ticker }), answer = Promise.withResolvers<boolean>();
+  t.term.write = s => void all.push(s);
+  line.set(() => "moves");
+  const asked = still(() => answer.promise, t.term);
+  all.length = 0;
+  for (const tick of [...t.ticks]) tick();
+  beside(() => all.push("a stage is over\n"), t.term);
+  expect(all).toEqual([]);
+  answer.resolve(true);
+  expect(await asked).toBe(true);
+  expect(all).toEqual(["a stage is over\n", `${ERASED}moves`]);
+  line.stop();
+});
+
+test("what Ctrl-C does now is never cut, whatever else has to go", () => {
+  const says = "Ctrl-C ends this paid run for good", shown = (cols: number, words: string) => {
+    const t = liveTerm(cols), line = liveLine(ioFor(), { ...XTERM, term: t.term, ticker: t.ticker });
+    line.set(() => words, () => says);
+    line.stop();
+    return t.writes[0]!.replace(ERASED, "");
+  };
+  expect(shown(80, "Optimizing")).toBe(`Optimizing   ${says}`);
+  for (const cols of [36, 40, 60, 80]) {
+    const row = shown(cols, "Our agent writes and tests a version of a part of this model  12 min");
+    expect(row.endsWith(says), `${cols} ${row}`).toBe(true);
+    expect(Bun.stringWidth(row)).toBeLessThan(cols);
+  }
+  // The time stands whole before it, and the name of the work is what is cut.
+  expect(shown(80, "Our agent writes and tests a version of a part of this model  12 min")).toMatch(/^Our agent writes .*[a-z]  12 min   Ctrl-C ends/);
+});
+
+test("a watch beside a piece of the run on this computer says what Ctrl-C does there at each moment, also where RightNow is lost", async () => {
+  const id = "run_beside01", session = sessionFor(api.url), t = liveTerm(100), io = ioFor(), frames: string[] = [];
+  api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+  io.holds = "Ctrl-C ends this paid run";
+  const clock = testClock(slept => {
+    for (const tick of [...t.ticks]) tick();
+    frames.push(t.writes.at(-1)!);
+    // The piece is over, and the run goes on at RightNow.
+    if (slept.length === 2) io.holds = undefined;
+    if (slept.length === 4) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+  });
+  await watchRun({ session, id, first: await readRun(session, id), io, clock, env: XTERM.env, platform: "linux", term: t.term, ticker: t.ticker });
+  expect(frames[0]).toEndWith("   Ctrl-C ends this paid run");
+  expect(frames[3]).not.toContain("Ctrl-C");
+  expect([lostLine(null, true), lostLine(null, true, "Ctrl-C ends this paid run")]).toEqual(["Lost RightNow, trying again. Ctrl-C stops following, not the run.", "Lost RightNow, trying again. Ctrl-C ends this paid run."]);
+});
+
+test("a person who has to press Authorize sees a line that moves, and what Ctrl-C does there with and without an order", async () => {
+  const shown = async (order: Io["order"], io = ioFor()) => {
+    const t = liveTerm();
+    io.order = order;
+    const line = await onPersonsScreen([], () => authorizeWait(io, { term: t.term, ticker: t.ticker, env: XTERM.env }));
+    line?.stop();
+    return line === null ? null : t.writes[0]!.replace(ERASED, "");
+  };
+  expect(await shown("preparing")).toMatch(/^\S Waiting for you to press Authorize   0:00   Ctrl-C stops, nothing is ordered$/);
+  expect(await shown(undefined)).toMatch(/   0:00   Ctrl-C stops$/);
+  // Nothing moves for --json, and nothing for a reader who is no person at a screen: they read the line of before.
+  expect(await shown(undefined, ioFor(true))).toBeNull();
+  expect(authorizeWait(ioFor(), { term: liveTerm().term, env: XTERM.env })).toBeNull();
+});
 
 test("the live line is cut by the cells a terminal shows, never inside a sign, and a screen of one cell gets none", () => {
   const shown = (cols: number, words: string) => {
@@ -597,6 +717,69 @@ describe("the run's stages in a watch", () => {
     expect(io.outs).toEqual([]);
   });
 
+  test("a run on the person's own machine: the watch says when it waits for that machine and how it goes on, once, in the live line too", async () => {
+    const id = "run_ownmachine1";
+    const runs = (own_run: object, more: object = {}) => ({ state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" }, runs_on: "theirs", own_run, ...more });
+    const away = (last: string) => runs({ state: "away", last_heard_utc: last, returns_by_utc: "2026-12-23T10:00:00Z" });
+    const session = sessionFor(api.url);
+    const follow = async (json: boolean, tty: { out: boolean; err: boolean }) => {
+      api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 5, events: [ev("measuring_stock", "stock_measured", "started", 0)] });
+      api.runAnswers.set(id, runs({ state: "working" }));
+      const t = liveTerm(100), io = ioFor(json, tty), frames = new Map<number, string>();
+      const clock = testClock(sleeps => {
+        const at = sleeps.reduce((total, delay) => total + delay, 0) / 1000;
+        for (const beat of t.ticks) beat();
+        frames.set(at, t.writes.at(-1) ?? "");
+        // Two tests follow one another, then it falls silent, is heard once more, comes back, and rests by its hours.
+        if (at === 20) api.runAnswers.set(id, runs({ state: "idle" }));
+        if (at === 40) api.runAnswers.set(id, away("2026-12-23T09:00:00Z"));
+        if (at === 80) api.runAnswers.set(id, away("2026-12-23T09:01:00Z"));
+        if (at === 120) api.runAnswers.set(id, runs({ state: "working" }));
+        if (at === 160) api.runAnswers.set(id, runs({ state: "resting", rests_until_utc: "2026-12-23T18:00:00Z" }));
+        if (at === 200) api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", runs_on: "theirs", own_run: { state: "away" } });
+      });
+      const r = await watchRun({ session, id, first: await readRun(session, id), io, clock, env: { NO_COLOR: "1" }, platform: "linux", term: t.term, ticker: t.ticker });
+      expect(r.exit).toBe("ok");
+      return { io, frames, r };
+    };
+    try {
+      const AWAY = ["  Your machine has not answered since 2026-12-23 09:00 UTC.", "  Open its window. The run goes on where it stopped.", "  If it does not come back by 2026-12-23 10:00 UTC, the run ends.", "  The run's page shows the command for that machine."];
+      const lines = [`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, "○ running, kit not ready", "○ machine away, kit not ready", ...AWAY, "○ running, kit not ready",
+        "○ resting, kit not ready", "  Your machine rests until 2026-12-23 18:00 UTC.", "  The run goes on then, and resting costs nothing.", "✓ confirmed, kit ready"];
+      const seen = await follow(false, { out: true, err: true });
+      expect(seen.io.lines.join("\n").split("\n").filter(line => !/^ {2}\S .*(Measuring stock|Finishing)/.test(line))).toEqual(lines);
+      expect(seen.frames.get(20)).toContain("Measuring stock");
+      expect(seen.frames.get(70)).toContain("machine away");
+      expect(seen.frames.get(70)).not.toContain("Measuring stock");
+      expect(seen.frames.get(150)).toContain("Measuring stock");
+      expect(seen.frames.get(190)).toContain("resting");
+      // A log gets the same lines, each with its time, and an agent the closed word with each move.
+      const piped = await follow(false, { out: false, err: false });
+      expect(piped.io.outs.join("\n").split("\n").map(line => line.replace(/^\d\d:\d\d:\d\d UTC {2}/, "")).filter(line => !/^ {2}\S .*(Measuring stock|Finishing)/.test(line))).toEqual(lines);
+      const agent = await follow(true, { out: false, err: false });
+      expect(agent.io.events.filter(e => e.event === "run_move").map(e => [e.state, e.own_state])).toEqual([["measuring", "away"], ["measuring", "working"], ["measuring", "resting"], ["confirmed", "ended"]]);
+      expect([...agent.io.lines, ...agent.io.outs]).toEqual([]);
+    } finally {
+      api.eventsAnswers.delete(id);
+    }
+  });
+
+  test("a wait for one move ends when the person's own machine falls silent or comes back, and says what it was", async () => {
+    const id = "run_ownmachine2", session = sessionFor(api.url);
+    const at = (state: string, runs_on = "theirs") => api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" }, runs_on, own_run: { state } });
+    const wait = async (from: string, to: string, runs_on?: string) => {
+      at(from, runs_on);
+      return waitForRun({ session, id, first: await readRun(session, id), capS: 30, clock: testClock(() => at(to, runs_on)) });
+    };
+    expect(await wait("working", "away")).toMatchObject({ changed: true, previous_state: "measuring", data: { own_run: { state: "away" } } });
+    expect(await wait("away", "working")).toMatchObject({ changed: true, was: "machine away" });
+    // One test after another is no move, and a run on our GPUs never has one of these.
+    expect(await wait("working", "idle")).toMatchObject({ changed: false });
+    const ours = await wait("working", "away", "ours");
+    expect(ours.changed).toBe(false);
+    expect(ours).not.toHaveProperty("was");
+  });
+
   // queued (one host event with the GPUs), preparing (2 min), measuring stock, then kernel work under way. An off-list
   // stage and an off-list step come in too: neither is ever printed.
   const early = [
@@ -636,7 +819,7 @@ describe("the run's stages in a watch", () => {
     const r = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux", term: t.term, ticker: t.ticker });
     expect(io.lines).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
-      "○ measuring, kit not ready",
+      "○ running, kit not ready",
       ...tree.slice(0, 3),
       ...tree.slice(3),
       "✓ confirmed, kit ready",
@@ -751,7 +934,7 @@ describe("the run's stages in a watch", () => {
     const r = await watchRun({ session, id, first, io, clock, env: { TERM: "dumb" }, platform: "linux", term: liveTerm().term });
     expect(io.lines).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
-      "○ measuring, kit not ready",
+      "○ running, kit not ready",
       ...tree.slice(0, 3),
       "  ○ Optimizing            ~35 min left",
       "  ○ Optimizing            failed",
@@ -787,6 +970,35 @@ describe("the run's stages in a watch", () => {
     // The stage under way said once, by its phrase, and no step's word, on the list or off it.
     expect(io.outs.filter((l) => l.includes("○ Optimizing"))).toEqual(["09:08:20 UTC    ○ Optimizing            ~35 min left"]);
     expect(io.outs.join("\n")).not.toMatch(/kernel|gemm/);
+    api.eventsAnswers.delete(id);
+  });
+
+  test("a target far below what the GPU can do is said once in an attempt, and never in place of the stage its line moves to", async () => {
+    const id = "run_stage015";
+    // RightNow's own line: it says that the work began too.
+    const line = { source: "host", seq: 22, at_utc: "2026-12-22T09:03:41Z", stage: "kernel_work", step: "target_beyond", status: "started", eta_s: null, estimate: false, deadline_at: null, least_ms: 96.5, target_ms: 12 };
+    const far = [...early.slice(0, 5), line], { least_ms: _, ...bare } = line;
+    api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
+    api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: far });
+    const session = sessionFor(api.url);
+    const first = await readRun(session, id);
+    const clock = testClock((slept) => {
+      if (slept.length === 2) api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: [...far, { ...line, seq: 23 }] });
+      // A new attempt starts its list again, and this one names no time.
+      if (slept.length === 3) api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, attempt: 2, restarted: true, events: [ev("measuring_stock", "stock_measured", "done", 900), { ...bare, seq: 31, at_utc: "2026-12-22T10:00:00Z" }] });
+      if (slept.length === 5) {
+        api.eventsAnswers.set(id, { order_state: "kit_delivered", poll_after_s: null, attempt: 2, restarted: true, events: [] });
+        api.runAnswers.set(id, { state: "confirmed", kit_state: "ready" });
+      }
+    });
+    const io = ioFor(false, { out: false, err: false });
+    await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
+    const said = io.outs.map((l) => l.slice(14)).filter((l) => /far below|Measuring stock|Optimizing|started again/.test(l));
+    expect(said).toEqual([
+      "  ✓ Measuring stock", "  Your target is far below what this GPU can do with this model. The work of this model alone takes about 96.5 ms.", "  ○ Optimizing",
+      expect.stringContaining("attempt 2: the run started again"),
+      "  ✓ Measuring stock", "  Your target is far below what this GPU can do with this model.", "  ○ Optimizing", expect.stringMatching(/✓ Optimizing/),
+    ]);
     api.eventsAnswers.delete(id);
   });
 
@@ -866,10 +1078,10 @@ describe("the run's stages in a watch", () => {
     // The finished stage comes before the move it led to, and every stage is said by the end.
     expect(io.lines).toEqual([
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
-      "○ measuring, kit not ready",
+      "○ running, kit not ready",
       ...tree.slice(0, 3),
       tree[3],
-      expect.stringMatching(/^○ measuring, kit not ready, /),
+      expect.stringMatching(/^○ running, kit not ready, /),
       ...tree.slice(4),
       "✓ confirmed, kit ready",
     ]);
@@ -923,13 +1135,13 @@ describe("the run's stages in a watch", () => {
       const lostAt = at(/^Lost RightNow at /);
       const backAt = at(/^Back at /);
       const keptAt = io.lines.indexOf(tree[3]!);
-      const movedAt = at(/^○ measuring, kit not ready, /);
+      const movedAt = at(/^○ running, kit not ready, /);
       // The events read failed after the move was seen: it was read again, and its stage came before the move.
       expect(lostAt).toBeGreaterThan(0);
       expect(backAt).toBeGreaterThan(lostAt);
       expect(keptAt).toBeGreaterThan(backAt);
       expect(movedAt).toBeGreaterThan(keptAt);
-      expect(io.lines.filter((l) => /^○ measuring, kit not ready, /.test(l))).toHaveLength(1);
+      expect(io.lines.filter((l) => /^○ running, kit not ready, /.test(l))).toHaveLength(1);
       expect(io.lines.slice(-2)).toEqual([...tree.slice(4), "✓ confirmed, kit ready"]);
     } finally {
       proxy.stop(true);
@@ -1038,6 +1250,26 @@ describe("the run's stages in a watch", () => {
     expect(list.live("⠋", Date.parse(at(90)))).toBe("  ⠋ Preparing             1 min");
     expect(list.finished(true).map((f) => f.line)).toEqual(["  ✓ Preparing"]);
     expect(list.live("⠋", Date.parse(at(90)))).toBe(null);
+  });
+
+  test("a person reads one time for a step: the clock that ran and the line that stays count from the same moment", () => {
+    const read = (...events: Record<string, unknown>[]) => events.map(readEvent), t0 = Date.parse(at(0));
+    const steps = () => {
+      const list = stageList(marks({}, "linux"));
+      list.add(read(ev("preparing", "model_checked", "started", 0), ev("preparing", "model_checked", "done", 9)));
+      const running = list.live("⠋", t0 + 14_000);
+      list.add(read(ev("done", "run_ended", "started", 14), ev("done", "run_ended", "done", 40)));
+      return { running, stays: list.finished(false).map(f => f.line), last: list.live("⠋", t0 + 55_000), end: list.finished(true).map(f => f.line) };
+    };
+    const person = onPersonsScreen([], steps), other = steps();
+    expect(person.running).toBe("  ⠋ Preparing             14 s");
+    expect(person.stays).toEqual(["  ✓ Preparing             14 s"]);
+    expect(person.last).toBe("  ⠋ Finishing             26 s");
+    expect(person.end).toEqual(["  ✓ Finishing             26 s"]);
+    // Everybody else keeps the time between a step's own first and last event.
+    expect(other.stays).toEqual(["  ✓ Preparing             9 s"]);
+    expect(other.last).toBe("  ⠋ Finishing             done  41 s");
+    expect(other.end).toEqual(["  ✓ Finishing             26 s"]);
   });
 
   test("the live line's estimate counts down from its step, and says nothing once it has run out", () => {

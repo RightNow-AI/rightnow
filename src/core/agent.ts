@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 /**
  * True when this CLI runs inside a coding agent's shell, so every command answers as if --json were given (main.ts).
@@ -36,6 +36,35 @@ export function agentHost(env: Record<string, string | undefined> = process.env)
   if (env.CLAUDECODE === "1") return "Claude Code";
   if (env.CODEX_SANDBOX !== undefined || env.CODEX_SANDBOX_NETWORK_DISABLED !== undefined) return "Codex";
   return null;
+}
+
+/** What coding agents and editors leave in the shell that they open. Only whether one of these stands there is asked, never what it holds. */
+const MARKS = ["AI_AGENT", "CLAUDECODE", "CLINE_ACTIVE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "CURSOR_AGENT", "CURSOR_TRACE_ID", "GEMINI_CLI", "GOOSE_TERMINAL", "OPENCODE", "VSCODE_PID"] as const;
+/** Whether a coding agent or an editor opened this shell, by any mark of one, an empty one too. */
+export const agentMarks = (env: Record<string, string | undefined>): boolean => env.TERM_PROGRAM === "vscode" || MARKS.some(name => env[name] !== undefined);
+/** Those of them that an editor leaves in every terminal it opens, for its person and for its agent alike. Every other one is an agent's own. */
+const EDITOR: readonly string[] = ["CURSOR_TRACE_ID", "VSCODE_PID"];
+/** Whether an agent itself opened this shell, by a mark that no editor leaves for its person. */
+export const agentsOwn = (env: Record<string, string | undefined>): boolean => MARKS.some(name => !EDITOR.includes(name) && env[name] !== undefined);
+
+/**
+ * Whether one of the programs above this one was opened by a coding agent or an editor. `env -u`, `script` and `sudo` take
+ * the marks from the last shell alone, and they still stand in the ones above it. Only Linux tells it. A program that may
+ * not be read here says nothing, and what is read is neither kept nor shown.
+ */
+export function agentAbove(read: (path: string) => string = path => readFileSync(path, "latin1"), parent: number = process.ppid, marks: typeof agentMarks = agentMarks): boolean {
+  for (let pid = parent, steps = 0; pid > 1 && steps < 100; steps++) {
+    try {
+      const words = read(`/proc/${pid}/environ`).split("\0").map(l => l.split("="));
+      if (marks(Object.fromEntries(words.map(([name, ...rest]) => [name, rest.join("=")])))) return true;
+    } catch { /* A program of another account. */ }
+    try {
+      const stat = read(`/proc/${pid}/stat`);
+      // The name of a program can hold a space and a bracket, so what follows is counted from the last one.
+      pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+    } catch { return false; }
+  }
+  return false;
 }
 
 /** The device files a GPU's driver makes: NVIDIA's control device, AMD's compute device, and WSL2's GPU paravirtualization device. */

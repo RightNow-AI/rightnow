@@ -32,7 +32,7 @@ function rows(commands: readonly Subject[]): Row[] {
     roots.add(root);
     if (words[1]) families.set(root, [...(families.get(root) ?? []), words[1]]);
     const seen = new Set(["json", "human", "help", "version"]);
-    const flags = c.params.filter((p) => !p.positional).map((p) => {
+    const flags = c.params.filter((p) => !p.positional && !p.unoffered).map((p) => {
       const key = token(p.name);
       if (seen.has(key)) throw new Error("Invalid completion metadata.");
       seen.add(key);

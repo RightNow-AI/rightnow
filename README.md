@@ -1,10 +1,10 @@
 # rightnow
 
-The `rightnow` command, for RightNow optimizations.
+`rightnow`: kernels generated for your model. The command orders, checks and serves them on your own GPUs, and the compiled kit is yours to keep.
 
 - Use the CLI in a terminal or give your coding agent the prompt from the dashboard. An MCP host can run `rightnow mcp` to offer tools.
 - You can record traffic as a trace of timings, token counts and engine details. The trace contains no prompts or answers.
-- After purchase, verify the kit on your own GPUs. Starting a service is a separate step.
+- When a run ends with a kit, verify it on your own GPUs. Starting a service is a separate step.
 
 The binaries are signed, on releases.rightnowai.co.
 
@@ -19,17 +19,23 @@ For a project or virtual environment, update the CLI there. Use a global update 
 curl -fsSL https://www.rightnowai.co/cli/install.sh | sh
 ```
 
-**Windows PowerShell 5.1 or PowerShell 7 on Windows**
+**Windows, or anywhere with Node 18 or newer**
+
+```sh
+npm install -g rightnow-cli
+```
+
+**Windows without Node, in PowerShell 5.1 or PowerShell 7**
 
 ```powershell
 irm https://www.rightnowai.co/cli/install.ps1 | iex
 ```
 
-Both installers check SHA256SUMS against the same pinned Ed25519 release key before anything is written
+The installer scripts check SHA256SUMS against the same pinned Ed25519 release key before anything is written
 (`scripts/install.sh`, `scripts/install.ps1`; the PowerShell one carries its own RFC 8032 check, since Windows has none
 built in). The website serves the same files at `https://www.rightnowai.co/cli/`.
 
-npm serves this CLI from 2.6.16 on: `npm i -g rightnow-cli` (the same as `@rightnowai/cli`). A version can reach npm a
+npm serves this CLI from 2.6.16 on: `npm install -g rightnow-cli` (the same as `@rightnowai/cli`). A version can reach npm a
 little after the installers. The npm packages (`scripts/npm-pack.ts`) carry the same binaries, and their launcher
 makes the same check before every start (`scripts/npm/launcher.cjs`): the platform package carries the release's
 SHA256SUMS and its signature, the launcher's package carries the pinned key, and a binary whose sha256 is not the
@@ -53,8 +59,9 @@ only where each step runs.
 | Host | When it is needed |
 | --- | --- |
 | `www.rightnowai.co` | Download the installer, sign in and use the API |
-| `releases.rightnowai.co` | Download the standalone program and signed release files |
-| `storage.googleapis.com` | Download a kit on the machine doing the pull |
+| `releases.rightnowai.co` | Download the standalone program and signed release files, also for `rightnow kit pack` |
+| `kits.rightnowai.co` | Download a kit on the machine doing the pull |
+| `storage.googleapis.com` | The same kit's second address. Version 2.6.27 and older use it alone |
 
 A machine using a local kit offline does not need download access. Keep signed download links
 private. For a company mirror, use the exact host your administrator provides and mirror the
@@ -71,15 +78,19 @@ The CLI does not read a browser's proxy settings. Set these where it runs:
 
 ### Remove the CLI
 
-1. End each sign-in first: `rightnow logout`, once for each profile you saved.
-2. Remove the program: delete `rightnow` and `THIRD-PARTY-NOTICES.txt` beside it, or uninstall the
+1. If you ever lent this computer for a run: `rightnow connect --stop`, then
+   `rightnow connect --remove-python`.
+2. End each sign-in: `rightnow logout`, once for each profile you saved. It also asks RightNow to end it.
+3. If you installed the skill for Claude Code: `rightnow setup agent --target claude --remove`, and once more
+   with `--project` in each project that has it. Take the RightNow entry out of the settings of any other agent.
+4. Remove the program: delete `rightnow` and `THIRD-PARTY-NOTICES.txt` beside it, or uninstall the
    npm or PyPI package with the tool that installed it.
-3. Delete the settings folder and the cache:
+5. Delete the settings folder, the cache, and what `rightnow connect` kept:
 
-| System | Settings | Cache |
-| --- | --- | --- |
-| Linux, macOS | `~/.config/rightnow` | `~/.cache/rightnow` |
-| Windows | `%LOCALAPPDATA%\rightnow-cli` | `%LOCALAPPDATA%\rightnow` |
+| System | Settings | Cache | Kept by `rightnow connect` |
+| --- | --- | --- | --- |
+| Linux, macOS | `~/.config/rightnow` | `~/.cache/rightnow` | `~/.rightnow` |
+| Windows | `%LOCALAPPDATA%\rightnow-cli` | `%LOCALAPPDATA%\rightnow` | `%USERPROFILE%\.rightnow` |
 
 If you set `RIGHTNOW_CONFIG_DIR`, `XDG_CONFIG_HOME` or `XDG_CACHE_HOME`, look there instead.
 
@@ -87,11 +98,13 @@ Kit folders are yours and stay until you delete them. A kit runs without the CLI
 
 ## Start here
 
+In your own terminal, type `rightnow` alone. It shows what stands on this computer and a list of what you can do next. Nothing is sent before you pick something.
+
 Give your coding agent the model, hardware and goal. Replace the capitalized placeholders below with your settings.
 
 > I serve ORG/NAME on N GPUs of type KIND. Reduce the time per output token for each user. Show a local plan first. Ask before reading files, contacting a service or making changes. Ask one question at a time. Stop at the plan until I approve the next step.
 
-For a conversation that uses only what you share, copy the prompt from `rightnow guide --plan`. It asks one question at a time and stops at a local plan. Use `rightnow guide` for the full workflow. You can also choose the model, hardware and goal in the dashboard.
+For a conversation that uses only what you share, copy the prompt from `rightnow guide --plan`. It asks one question at a time and stops at a local plan. Use `rightnow guide` for the full workflow. You can also choose the model, hardware and goal in the console.
 
 For an agent host that accepts JSON, `rightnow mcp --plan-only --config --human` prints the local planning configuration. For Codex, use the TOML preview below. Keep `--plan-only` in the entry. This server offers only `rightnow_version` and `rightnow_check_preview`. The preview shows the proposed check body without signing in, reading a benchmark file, inspecting a GPU or contacting RightNow. Your agent host can retain what you enter. A separate service check needs your permission.
 
@@ -124,32 +137,32 @@ The server offers `rightnow_version` and `rightnow_run_status`. Both take no arg
 
    **Preview offline.** Run `rightnow check --dry-run ORG/NAME --gpu KIND --count N` to see the exact request body for typed settings. You can add a revision and a target as in step 3. Nothing is sent. This skips sign-in, file and hardware reads, fit and cost. Leave out `--gpu here` and `--yours-today`. Keep the output private if it includes a private model name.
 
-2. **Confirm your workspace.** Run `rightnow whoami --json`. Reuse your sign-in. On `signed_out`, use `rightnow login` for a model check or an existing run, then check again. Keep `data.workspace.id` as `WORKSPACE_ID` and `data.workspace.slug` as `SLUG`. Stop if either is missing or changes. The browser link can use a different ID.
+2. **Confirm your workspace.** Run `rightnow whoami --json`. Reuse your sign-in. On `signed_out`, use `rightnow login` for a model check or an existing run, then check again. Keep `data.workspace.id` as `WORKSPACE_ID`, and `data.workspace.slug` as `SLUG` for a later sign-in. Stop if either is missing or changes. The browser link can use a different ID.
 
-   If `data.kit_key` is `null`, continue to step 3. A key for a server only allows downloads of purchased kits. Confirm that `data.kit_key.run` matches the exact run ID or is explicitly `null` for this workspace's paid kits. With a matching key, skip to step 6 and keep reports local. Stop if access is missing or unknown. Leave the key in place.
+   If `data.kit_key` is `null`, continue to step 3. A key for a server only allows downloads of the kits of paid runs. Confirm that `data.kit_key.run` matches the exact run ID or is explicitly `null` for this workspace's paid kits. With a matching key, skip to step 6 and keep reports local. Stop if access is missing or unknown. Leave the key in place.
 
-3. **Check fit and cost.** To follow an existing run, skip to step 5. With permission, run `rightnow check ORG/NAME --gpu KIND --count N --workspace-id WORKSPACE_ID --workspace SLUG`. This sends the model ID and settings to RightNow without placing an order.
+3. **Check fit and cost.** To follow an existing run, skip to step 5. With permission, run `rightnow check ORG/NAME --gpu KIND --count N --workspace-id WORKSPACE_ID`. This sends the model ID and settings to RightNow without placing an order.
 
    - If you chose a model revision, add `--revision COMMIT` with the full 40-character lowercase commit. Check that the run later confirms it.
-   - Use `--target-ms MS --at-load L` for milliseconds per output token after the first token at L simultaneous requests. `rightnow catalog` shows how many can be ordered today. Requests per second measure a different load.
+   - Use `--target-ms MS --at-load L` for milliseconds per token after the first, with L requests at once. `rightnow catalog` shows how many can be ordered today. Requests per second measure a different load.
    - Review any GPU choices marked **Fit unconfirmed**. An estimate alone cannot confirm that a model fits. A matching load in your benchmark only confirms the number of simultaneous requests.
 
 4. **Submit once.** A new run needs `data.can_request` set to `true` in `whoami`. Ask the owner before using `rightnow login --request --workspace SLUG` to change access. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the most the run can cost. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
 
    Use the supplied Start wait once. If the last check was pending (exit 7, `ok: true`, `data.start_state: pending`), ask before waiting longer. Use only the returned read with the exact same arguments. For an uncertain result, confirm the original workspace and run ID. Never resubmit.
 
-5. **Follow or resume.** Recheck the workspace. Use the supplied run command unchanged. Keep `--run-page-sha256`, `--run-model-sha256`, `--revision`, `--run-settings` and `--status-only` when present. A status-only check leaves the request under review. If you have only a confirmed `RUN_ID` for a run with no outstanding review, use `rightnow run --workspace-id WORKSPACE_ID --workspace SLUG RUN_ID --watch`. Closing the watch leaves the run alone. To stop the run itself, use Stop on its dashboard page.
+5. **Follow or resume.** Recheck the workspace. Use the supplied run command unchanged. Keep `--run-page-sha256`, `--run-model-sha256`, `--revision`, `--run-settings` and `--status-only` when present. A status-only check leaves the request under review. If you have only a confirmed `RUN_ID` for a run with no outstanding review, use `rightnow run --workspace-id WORKSPACE_ID RUN_ID --watch`. Closing the watch leaves the run alone. To stop the run itself, use Stop on its dashboard page.
 
-6. **Verify a purchased kit.** On the Linux machine with idle GPUs, confirm the run ID and model revision. If you follow the run with a named profile, leave it in the original terminal. Use a separate terminal without a profile for kit commands. Run `rightnow whoami --json` there. Stop unless the workspace slug and API ID match step 2 and the sign-in can download this kit.
+6. **Verify the kit of a run.** On the Linux machine with idle GPUs, confirm the run ID and model revision. If you follow the run with a named profile, leave it in the original terminal. Use a separate terminal without a profile for kit commands. Run `rightnow whoami --json` there. Stop unless the workspace slug and API ID match step 2 and the sign-in can download this kit.
 
-   With permission, run `rightnow deploy RUN_ID --workspace SLUG --workspace-id WORKSPACE_ID`. Add `--gpu KIND` for multiple GPU types. Use `--model MODEL_DIR` for a specific local model folder. This can download, warm and verify the kit. It keeps new measurements and error reports here. Keep the exact kit and model folders. Use the returned status command unchanged. A check already running keeps its original reporting choice.
+   With permission, run `rightnow deploy RUN_ID --workspace-id WORKSPACE_ID`. Add `--gpu KIND` for multiple GPU types. Use `--model MODEL_DIR` for a specific local model folder. This downloads and checks the kit. A kit with its own test is tested only by the `kit verify` line that comes back. A kit of the older form is warmed and verified in the background. It keeps new measurements and error reports here. Keep the exact kit and model folders. Use the returned status command unchanged. A check already running keeps its original reporting choice.
 
 **Get a replacement without switching kits**
 
 After a separate approval, confirm the same workspace, run, GPU type and model revision. A key for a server must cover this paid kit. Use the original kit home and keep the same `--gpu KIND` if you selected one.
 
 ```sh
-rightnow kit pull RUN_ID --dir KIT_HOME --workspace SLUG --workspace-id WORKSPACE_ID --json
+rightnow kit pull RUN_ID --dir KIT_HOME --workspace-id WORKSPACE_ID --json
 ```
 
 This checks access with RightNow. A different kit goes beside the selected copy. If `data.home_current` names another folder, that folder is still selected. Neither folder name tells you which version is serving. Use the exact returned `data.kit_dir` for `rightnow kit check KIT_DIR --json`. With permission, verify this copy on the intended machine with the approved model folder. A check of the older copy cannot verify the replacement. A key for a server cannot use `rightnow update`.
@@ -182,7 +195,7 @@ For a terminal result, `--json` prints one JSON document on stdout. The MCP serv
 - `bench` sends synthetic requests to the engine you select. It can put load on that engine. Get permission first.
 - Error messages use the CLI's own wording.
 
-**Kit signing keys:** `src/kit/keys.ts` pins the public key a kit may be signed with: `kit-2026-12-a`. `kit pull` refuses a kit signed by any other key with `kit_key_unknown`.
+**Kit signing keys:** `src/kit/keys.ts` pins the public keys a kit may be signed with: `kit-2027-01-a` and the older `kit-2026-12-a`. `kit pull` refuses a kit signed by any other key with `kit_key_unknown`. The older key signs the kit's list itself. Every key pinned after it signs five lines that name the list (`src/kit/signed.ts`), and the CLI alone decides which form belongs to a key.
 
 The API the CLI uses is described in `contracts/cli-api.md`. Its base is `https://www.rightnowai.co/api/cli/v1`.
 

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mayHaveReached, repeatKey } from "../api/client.ts";
 import { authed, type Session } from "../auth/session.ts";
+import { RETRY_MOST_S } from "../core/clock.ts";
 import { isErrorCode } from "../core/codes.ts";
 import { CliError, isWorkspaceMismatch } from "../core/errors.ts";
 import { nextLine, nextStep, type Next } from "../core/output.ts";
@@ -20,7 +21,7 @@ export function detachedPostUnknown(end: ReturnType<typeof detachedEnd>, post: b
 }
 
 export function uncertainPost(delay: unknown) {
-  const wait = typeof delay === "number" && Number.isInteger(delay) && delay > 0 && delay <= 3600;
+  const wait = typeof delay === "number" && Number.isInteger(delay) && delay > 0 && delay <= RETRY_MOST_S;
   return { post_unconfirmed: true as const, ...(wait && { retry_after_s: delay }) };
 }
 

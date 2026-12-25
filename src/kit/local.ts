@@ -3,13 +3,13 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { closeSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { processStarted } from "../auth/winsec.ts";
 import { upgradeAdvice } from "../api/client.ts";
 import { CliError, forRun, localWriteReason, writeLast } from "../core/errors.ts";
-import { pathArg } from "../core/files.ts";
+import { homeMask, homeNames, pathArg } from "../core/files.ts";
 import { clean, kitKeySet } from "../auth/session.ts";
-import { event, nextLine, nextStep, shellQuote, type Io, type Next } from "../core/output.ts";
+import { awayLine, event, fmt, GPU_MACHINE, nextLine, nextStep, shellQuote, awayStep, fitHint, type Io, type Next } from "../core/output.ts";
 import { writeProgress } from "../core/stderr.ts";
 import { legacyPlan } from "../verify/evidence.ts";
 import { KIT_KEYS, verifyManifest } from "./keys.ts";
@@ -17,16 +17,16 @@ import { replaceKitFile } from "./record.ts";
 import { kitEngine, type KitEngine } from "./engine.ts";
 import { ID, isStepList, readList, type AnyManifest, type Manifest, type StepList } from "./manifest.ts";
 import { STEP_MARK, StepProcesses, stepMark } from "./started.ts";
-import { readStep, type StepManifest } from "./step.ts";
-import { sleep } from "../core/clock.ts";
-import { gpuUuid, inventoryIncludes, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
+import { readStep, STEP_SCHEMA, type StepManifest } from "./step.ts";
+import { RETRY_MOST_S, sleep } from "../core/clock.ts";
+import { gpuUuid, heldOnly, inventoryIncludes, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
-import { HOME_FILE, resolveKitDir } from "./home.ts";
+import { HOME_FILE, kitFolder, pullBeside, resolveKitDir } from "./home.ts";
 import { LOG_MAX, type KitWatch } from "./on.ts";
 import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, passingRefusal, sha256File, SIGNATURE_FILE } from "./pull.ts";
 import { verifyCrashed } from "./report.ts";
-import { ensureServeCache, ensureVerifyWork, PROGRAM_FILES, readUkKit, RESULT_NAMES, serveCache, UK_MANIFEST, verifyRoot, verifyWork, verifyWorkPrivate, type ServeCache, type UkKit, type VerifyRef } from "./uk.ts";
+import { ensureServeCache, ensureVerifyWork, KIT_SCHEMAS, KIT_SCHEMA_V2, PROGRAM_FILES, readUkKit, RESULT_NAMES, serveCache, UK_MANIFEST, verifyRoot, verifyWork, verifyWorkPrivate, type ServeCache, type UkKit, type VerifyRef } from "./uk.ts";
 import { modelListPaths, privateFolderPrint } from "./weights.ts";
 
 /**
@@ -56,9 +56,9 @@ export interface LocalKit {
 /** A step kit as its folder holds it, every file checked against its signed list (kit/step.ts). Only the commands that know this kind open one. */
 export interface StepKit extends Pick<LocalKit, "dir" | "manifest_sha256" | "files" | "bytes" | "beside"> { manifest: StepList; step: StepManifest }
 
-/** A command that knows only the kits sold so far. Nothing of the kit is read or run. */
-const notThisKind = (at: Origin): unknown => forRun(new CliError("kit_not_ready", "This command cannot use this kind of kit yet.", "refused",
-  "Nothing was run. rightnow kit check says what the kit is and what it needs."), at.runId);
+/** A command that is for another kind of kit. Nothing of the kit is read or run, and the same line again ends the same way. */
+const notThisKind = (at: Origin): unknown => forRun(new CliError("kit_not_ready", "This command is not for this kind of kit.", "refused",
+  "Nothing was run. rightnow kit check says what the kit is and what it needs.", { retry: false }), at.runId);
 
 /** The kit's four programs (kit/uk.ts). serve and rollback start an engine that runs until it is stopped. */
 export type ProgramName = "serve" | "rollback" | "warm" | "verify";
@@ -72,25 +72,131 @@ interface Origin {
   runId: string;
   home: string;
   kitId: string;
+  /** The kit folder itself: a pull moves it aside only while it has the name that a pull gives. */
+  root: string;
 }
 
 /**
  * A kit that changed since it was pulled. Once the signature has verified, the hint is the exact pull that mends it:
- * `kit pull` moves the changed folder aside and downloads the kit again in its place.
+ * `kit pull` moves the changed folder aside and downloads the kit again in its place. Before that `at` is the folder.
  */
-function changed(what: string, at?: Origin): CliError {
+function changed(what: string, at: Origin | string): CliError {
   const message = `The kit folder does not match its signed list: ${what}.`;
-  if (!at) return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. Confirm the run and folder before another download with rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json.`);
+  if (typeof at === "string") {
+    const { words, next } = again(at);
+    return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. ${words}`, { next: [next] });
+  }
   const next = nextStep(["kit", "pull"], { name: "id", value: at.runId }, { dir: at.home, "expect-kit": at.kitId, "no-send": true });
-  return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. Confirm this run and GPU before another download. The changed folder moves aside when the same kit is downloaded again. Check the exact folder returned by ${nextLine(next, true)}`, { next: [next] });
+  return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. ${basename(at.root) === "kit-" + at.kitId ? "This folder is kept: the download moves it aside." : "This folder stays as it is."} Download the kit again: ${nextLine(next, true)}`, { next: [next] });
+}
+
+/** The person's runs, each with its ID: the step where nothing on this machine can name the run. */
+const myRuns = (): Next => nextStep(["runs"], null);
+/** Nothing in the folder can be believed about its run, so no download line is made of it. */
+const AGAIN_FROM_RUNS = "Nothing in this folder can name its run for certain. rightnow runs lists your runs with their IDs. Once you confirmed the run, rightnow kit pull with its ID downloads the kit again.";
+/**
+ * The way to a whole kit while the folder's own list cannot be believed. The home file beside the folder names the run
+ * that it was pulled for. That is a hint and no proof, and it needs none: the pull checks what it downloads.
+ */
+function again(root: string): { words: string; next: Next } {
+  const next = pullBeside(root);
+  return next ? { words: `The file ${HOME_FILE} beside this folder names its run. Download the kit of that run again: ${nextLine(next, true)}`, next }
+    : { words: AGAIN_FROM_RUNS, next: myRuns() };
+}
+
+/**
+ * Why a path holds no kit, in closed words. Two of them are about a folder that carries RightNow's own marks: its signed
+ * list is gone, or the kit that its home file names. Those two are grave. In the others nothing of a kit is there.
+ */
+export type NoKit = "no_path" | "not_a_folder" | "unreadable" | "empty" | "holds_kits" | "other_folder" | "no_signed_list" | "kit_gone";
+/** Whether this refusal is about a folder that carries RightNow's marks and no kit that holds. */
+export const marksWithoutKit = (e: CliError): boolean => e.code === "kit_not_found" && (e.data?.reason === "no_signed_list" || e.data?.reason === "kit_gone");
+const NO_KIT: Readonly<Record<Exclude<NoKit, "holds_kits" | "no_signed_list" | "kit_gone">, string>> = {
+  no_path: "There is no folder at that path.",
+  not_a_folder: "That path is a file, not a kit folder.",
+  unreadable: "That folder cannot be read here.",
+  empty: "That folder is empty. There is no kit in it.",
+  other_folder: "There is no kit in that folder.",
+};
+/** The signed list is gone, so nothing here says whether the folder is as RightNow signed it. */
+export const NO_LIST = "If this was your kit, somebody may have changed it. Do not start it, and keep it for your security team.";
+
+/** A path that holds no kit. It is a wrong path, never an alarm, and the path itself is not repeated. */
+function noKit(reason: keyof typeof NO_KIT): CliError {
+  return new CliError("kit_not_found", NO_KIT[reason], "not_found",
+    "Nothing was run or changed. Give the folder that rightnow kit pull made: its name starts with kit-. No kit on this machine yet? rightnow runs lists your runs, and rightnow kit pull with a run's ID downloads its kit.",
+    { data: { reason }, next: [myRuns()] });
+}
+
+/** Whether a folder carries a mark of RightNow's own: the name that a pull gives, a file that this CLI writes, or a kit's own manifest. */
+function carriesMarks(root: string, names: readonly string[]): boolean {
+  if (kitFolder(basename(root)) || names.some((n) => n === HOME_FILE || OWN_FILE.test(n))) return true;
+  if (!names.includes(UK_MANIFEST)) return false;
+  try {
+    const at = join(root, UK_MANIFEST), st = lstatSync(at);
+    if (!st.isFile() || st.size > MAX_MANIFEST) return false;
+    const text = readFileSync(at, "utf8");
+    return [...KIT_SCHEMAS, KIT_SCHEMA_V2, STEP_SCHEMA].some((s) => text.includes(`"${s}"`));
+  } catch {
+    // One that is there and cannot be read may be a kit's.
+    return true;
+  }
+}
+
+/** A folder with no signed list: a kit that lost it, a folder that holds kits, or nothing of ours. `named`: a home file names it as its kit. */
+function noList(root: string, named: boolean): CliError {
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return noKit("unreadable");
+  }
+  if (!named && names.length === 0) return noKit("empty");
+  if (named || carriesMarks(root, names)) {
+    const { words, next } = again(root);
+    return new CliError("kit_not_found", "This kit folder has no signed list, so nothing shows that it is as RightNow signed it.", "not_found",
+      `${NO_LIST} Nothing was run. A copy of a kit needs its hidden files too: their names start with a dot. ${words}`, { data: { reason: "no_signed_list" satisfies NoKit }, next: [next] });
+  }
+  const kits = names.filter((n) => kitFolder(n) && existsSync(join(root, n, MANIFEST_FILE))).sort();
+  if (kits.length === 0) return noKit("other_folder");
+  const next = nextStep(["kit", "check"], { name: "dir", value: join(root, kits[0]!) });
+  return new CliError("kit_not_found", `That folder is no kit itself. It holds ${kits.length === 1 ? "one" : fmt(kits.length)}: ${someOf(kits)}.`, "not_found",
+    `Nothing was run or changed. Give the kit folder itself: ${nextLine(next, true)}`, { data: { reason: "holds_kits" satisfies NoKit, kits: kits.slice(0, 64) }, next: [next] });
 }
 
 /** One file of the kit that is not as its signed list says. */
-interface Differs { file: string; what: "missing" | "size" | "bytes" | "permission" }
-const DIFFERS: Readonly<Record<Differs["what"], string>> = { missing: "is missing", size: "has another size", bytes: "has other bytes", permission: "lost its run permission" };
+interface Differs { file: string; what: "missing" | "size" | "bytes" | "permission" | "unreadable" }
+const DIFFERS: Readonly<Record<Differs["what"], string>> = { missing: "is missing", size: "has another size", bytes: "has other bytes", permission: "lost its run permission", unreadable: "cannot be read by this user" };
+
+/** A line of a kit's own start script that keeps a cache in the kit folder, as an older kit's README starts it by hand. */
+const OWN_CACHE = /^export [A-Z_]*CACHE[A-Z_]*="(?:\$\{[A-Z_]+:-)?\$KIT\/([A-Za-z0-9_-]{1,64})\}?"$/gm;
+/**
+ * Whether all that came in is caches that the kit's own signed scripts keep in this folder. Only after every signed
+ * file was found whole, so the names are RightNow's own words. A link, a file and a folder of another account are none.
+ * The folder is refused all the same: an engine loads a cache as code, and nothing here says who wrote this one.
+ */
+function onlyOwnCaches(l: SignedList, owner: Owner, added: readonly string[]): boolean {
+  const names = new Set<string>();
+  for (const file of [PROGRAM_FILES.serve, PROGRAM_FILES.rollback]) {
+    if (l.manifest.files.some((f) => f.path === file)) for (const m of readFileSync(join(l.root, file), "utf8").matchAll(OWN_CACHE)) names.add(m[1]!);
+  }
+  return added.length > 0 && added.every((name) => {
+    if (!names.has(name)) return false;
+    const st = owner.lstat(join(l.root, name));
+    return st.isDirectory() && !st.isSymbolicLink() && onlyMine(st, owner);
+  });
+}
 
 /** Everything in the folder that is not as signed, by name, in one refusal. */
-function notAsSigned(l: SignedList, differ: readonly Differs[], added: readonly string[]): CliError {
+function notAsSigned(l: SignedList, differ: readonly Differs[], added: readonly string[], ownCaches = false): CliError {
+  if (ownCaches) {
+    const one = added.length === 1, id = l.manifest.kit_id.replace(/^kit_/, "").slice(0, 8);
+    const lines = added.map((name) => `mv ${shellQuote(join(l.root, name))} ${shellQuote(join(dirname(l.root), `${name}-of-${id}`))}`);
+    return new CliError("kit_changed", `The kit's own files are unchanged. The folder also holds ${someOf(added)}, which the kit's own programs make when they are started by hand.`, "refused",
+      [`This is no sign of a change to the kit. Move ${one ? "it" : "them"} out of the kit folder, then run the same command again:`, ...lines,
+        `The programs make ${one ? "it" : "them"} again when they need ${one ? "it" : "them"}. Started with rightnow, the kit keeps ${one ? "it" : "them"} outside this folder. Nothing was run.`].join("\n"),
+      { data: { reason: "own_cache", entry: added[0], entries: added.slice(0, 64) } });
+  }
   const words = [...differ.slice(0, SHOWN).map((d) => `${d.file} ${DIFFERS[d.what]}`), ...(differ.length > SHOWN ? [`${differ.length - SHOWN} more files differ`] : [])].join(", ");
   const say = [...(words ? [`The kit folder does not match its signed list: ${words}.`] : []), ...(added.length > 0 ? [`The kit folder holds something that is not part of the kit: ${someOf(added)}.`] : [])].join(" ");
   const data = { reason: differ.length > 0 ? "files_differ" : "entry_added", ...(added.length > 0 && { entry: added[0], entries: added.slice(0, 64) }), ...(differ.length > 0 && { differ: differ.slice(0, 64) }) };
@@ -105,7 +211,11 @@ function there(path: string, owner: Owner): boolean {
   try { owner.lstat(path); return true; } catch { return false; }
 }
 
-function regular(path: string, what: string, owner: Owner, at?: Origin): number {
+/** Whether the file system refused to let this user read a file: its rights are shut, which is neither a full disk nor a program that holds it. */
+const mayNotRead = (e: unknown): boolean => ["EACCES", "EPERM"].includes((e as NodeJS.ErrnoException | null)?.code ?? "");
+
+/** `what` is the word of a refusal: a file of the kit by its own name, as a person may read it (shownEntry). */
+function regular(path: string, what: string, owner: Owner, at: Origin | string): number {
   let st: Entry;
   try {
     st = owner.lstat(path);
@@ -114,7 +224,7 @@ function regular(path: string, what: string, owner: Owner, at?: Origin): number 
   }
   if (st.isSymbolicLink()) throw changed(`${what} is a link`, at);
   if (!st.isFile()) throw changed(`${what} is not a file`, at);
-  if (!onlyMine(st, owner)) throw kitFolderUnsafe();
+  if (!onlyMine(st, owner)) throw kitFolderUnsafe(what);
   return st.size;
 }
 
@@ -164,13 +274,22 @@ export interface KitSignature {
   signature: string;
 }
 
-/** The step after a kit whose key this CLI no longer pins: a pull keeps files that still match and takes today's signature. */
-const KEY_STEP = [
-  "No kit code ran. Confirm the run and folder, then pull the kit to refresh its signature. Matching files stay in place.",
-  "rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json",
-  "If the pull gives the same error, follow these steps.",
-  upgradeAdvice(),
-].join("\n");
+/**
+ * The step after a kit whose key this CLI no longer pins: a pull keeps files that still match and takes today's signature.
+ * Without the key nobody can tell a changed list from the signed one, so that is said. A list that is no list at all is
+ * damaged whatever its key.
+ */
+function unknownKey(e: CliError, root: string, list: string): CliError {
+  const pull = pullBeside(root);
+  let damaged = false;
+  try { JSON.parse(list); } catch { damaged = true; }
+  return new CliError(e.code, damaged ? "The kit's signed list is damaged, and its signature names a key this CLI does not know. The kit is not used." : e.message, e.exit, [
+    `No kit code ran. ${damaged ? TAMPERED : "Without that key this check cannot tell whether the signed list was changed."} ${pull ? "Pull" : "Confirm the run and folder, then pull"} the kit to refresh its signature. Matching files stay in place.`,
+    pull ? nextLine(pull, true) : "rightnow kit pull RUN_ID --dir KIT_HOME --no-send --json",
+    "If the pull gives the same error, follow these steps.",
+    upgradeAdvice(),
+  ].join("\n"), pull ? { next: [pull] } : undefined);
+}
 
 function checkedProgram(list: SoldList): UkKit {
   const uk = readUkKit(list.root, list.manifest);
@@ -219,7 +338,7 @@ async function wholeFolder(l: SignedList, keys: Readonly<Record<string, string>>
   const differ: Differs[] = [];
   const bytes = await checkFiles(l, owner, l.manifest.files, same, seen, differ);
   const { added, beside } = wholeWalk(l, owner);
-  if (differ.length > 0 || added.length > 0) throw notAsSigned(l, differ, added);
+  if (differ.length > 0 || added.length > 0) throw notAsSigned(l, differ, added, differ.length === 0 && onlyOwnCaches(l, owner, added));
   kits?.set(l.root, { keys, owner, list: l.text, signature: l.signature, files: seen });
   return { dir: l.root, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), files: l.manifest.files.length, bytes, ...(beside.length > 0 ? { beside } : {}) };
 }
@@ -236,6 +355,12 @@ export async function peekKit(dir: string, keys: Readonly<Record<string, string>
   await checkFiles(l, owner, l.manifest.files.filter((f) => f.path === UK_MANIFEST), seenBefore(l, keys, owner), new Map(), differ);
   if (differ.length > 0) throw notAsSigned(l, differ, []);
   return { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex"), uk: checkedProgram(l) };
+}
+
+/** The same for a folder of either kind. A step kit's signed list alone says which kit it is: none of its files are read here. */
+export async function peekAnyKit(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS, owner: Owner = SELF): Promise<{ dir: string; manifest: AnyManifest; manifest_sha256: string }> {
+  const l = openList(dir, keys, owner);
+  return sold(l) ? peekKit(dir, keys, owner) : { dir: l.root, manifest: l.manifest, manifest_sha256: createHash("sha256").update(l.text, "utf8").digest("hex") };
 }
 
 /** The files of this very kit (its list, its signature, the same keys) as this command saw them when it hashed them, or null. */
@@ -275,61 +400,70 @@ function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Ow
   try {
     root = realpathSync(target);
     top = owner.lstat(root);
-    if (!top.isDirectory()) throw new Error("not a folder");
-  } catch {
-    throw new CliError("kit_not_found", "That folder is not a kit folder.", "not_found", "Give the folder `rightnow kit pull` printed (kit-<id>).");
+  } catch (e) {
+    throw noKit(["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "") ? "no_path" : "unreadable");
   }
+  if (!top.isDirectory()) throw noKit("not_a_folder");
   const mPath = join(root, MANIFEST_FILE);
   const sPath = join(root, SIGNATURE_FILE);
   try {
     lstatSync(mPath);
   } catch {
-    throw new CliError("kit_not_found", "That folder is not a kit folder (it has no signed list).", "not_found", "Give the folder `rightnow kit pull` printed (kit-<id>).");
+    throw noList(root, target !== given);
   }
   if (!onlyMine(top, owner)) throw kitFolderUnsafe();
   // Another account that can rename the kit folder could put its own in its place after the check below.
   if (!foldersAboveSafe(dirname(root), owner)) throw kitAboveUnsafe();
-  if (regular(mPath, "the signed list", owner) > MAX_MANIFEST) throw changed("the signed list is too large");
+  if (regular(mPath, "the signed list", owner, root) > MAX_MANIFEST) throw changed("the signed list is too large", root);
   let sig: { key_id?: unknown; signature?: unknown } | KitSignature;
   if (signed) {
     sig = signed;
   } else {
-    regular(sPath, "the signature", owner);
+    regular(sPath, "the signature", owner, root);
     try {
       sig = JSON.parse(readFileSync(sPath, "utf8"));
     } catch {
-      throw changed("the signature is not readable");
+      throw changed("the signature is not readable", root);
     }
   }
-  const text = readFileSync(mPath, "utf8");
-  if (typeof sig?.key_id !== "string" || typeof sig?.signature !== "string") throw changed("the signature is not readable");
+  let text: string;
+  try {
+    text = readFileSync(mPath, "utf8");
+  } catch (e) {
+    if (mayNotRead(e)) throw changed("the signed list cannot be read by this user", root);
+    throw e;
+  }
+  if (typeof sig?.key_id !== "string" || typeof sig?.signature !== "string") throw changed("the signature is not readable", root);
   try {
     verifyManifest(Buffer.from(text, "utf8"), sig.signature, sig.key_id, keys);
   } catch (e) {
     // A kit pulled under a key this CLI no longer pins is mended by a pull, which keeps its files when they still match.
-    if (e instanceof CliError && e.code === "kit_key_unknown") throw new CliError(e.code, e.message, e.exit, KEY_STEP);
+    if (e instanceof CliError && e.code === "kit_key_unknown") throw unknownKey(e, root, text);
     // The list in this folder is not the one RightNow signed. That is the gravest thing a check can find, never a bad line.
-    if (e instanceof CliError && e.code === "kit_signature_bad" && !signed) throw new CliError(e.code, "The signed list in this folder is not the one RightNow signed.", e.exit, `${TAMPERED} Nothing was run. To go on, pull the kit again into another folder.`);
+    if (e instanceof CliError && e.code === "kit_signature_bad" && !signed) {
+      const { words, next } = again(root);
+      throw new CliError(e.code, "The signed list in this folder is not the one RightNow signed.", e.exit, `${TAMPERED} Nothing was run. ${words}`, { next: [next] });
+    }
     throw e;
   }
   const manifest = readList(text);
   // From here the run id is the signed list's own: a hint may name it.
-  return { root, text, signature: `${sig.key_id}\n${sig.signature}`, manifest, at: { runId: manifest.run_id, home: dirname(root), kitId: manifest.kit_id } };
+  return { root, text, signature: `${sig.key_id}\n${sig.signature}`, manifest, at: { runId: manifest.run_id, home: dirname(root), kitId: manifest.kit_id, root } };
 }
 
 /**
  * Every file of `files` as the signed list says: no link on the way, this user's alone, its size, its run permission,
  * and its bytes. A file `same` saw as it stands now is not hashed again. Each file is kept in `seen` as it stood before
  * it was hashed. The bytes of all the files. One that is missing or not as signed goes into `differ`, so a person reads
- * all of them at once. A link or a file of somebody else ends it at once.
+ * all of them at once. A link or a file of somebody else ends it at once, by its name too.
  */
 async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest["files"][number][], same: Map<string, Seen> | null, seen: Map<string, Seen>, differ: Differs[]): Promise<number> {
   const { root, at } = l;
   let bytes = 0;
   const folders = new Set<string>();
   for (const f of files) {
-    const p = join(root, f.path);
-    const not = (what: Differs["what"]) => { differ.push({ file: shownEntry(f.path), what }); };
+    const p = join(root, f.path), name = shownEntry(f.path);
+    const not = (what: Differs["what"]) => { differ.push({ file: name, what }); };
     let gone = false;
     // Each folder on the way inside the kit, once: one another account can write lets it swap a program after the check.
     for (let d = dirname(p); d.length > root.length && d.startsWith(root) && !folders.has(d); d = dirname(d)) {
@@ -341,18 +475,28 @@ async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest[
         gone = true;
         continue;
       }
-      if (st.isSymbolicLink() || !st.isDirectory()) throw changed("a file of the kit is reached through a link", at);
-      if (!onlyMine(st, owner)) throw kitFolderUnsafe();
+      const folder = shownEntry(relative(root, d).replaceAll("\\", "/"));
+      if (st.isSymbolicLink()) throw changed(`the folder ${folder} is a link`, at);
+      if (!st.isDirectory()) throw changed(`${folder} is not a folder`, at);
+      if (!onlyMine(st, owner)) throw kitFolderUnsafe(`the folder ${folder}`);
     }
     if (gone || !there(p, owner)) { not("missing"); continue; }
-    const size = regular(p, "a file of the kit", owner, at);
+    const size = regular(p, name, owner, at);
     // A folder on the way replaced by a link resolves somewhere else.
-    if (realpathSync(p) !== p) throw changed("a file of the kit is reached through a link", at);
+    if (realpathSync(p) !== p) throw changed(`${name} is reached through a link`, at);
     if (size !== f.bytes) { not("size"); continue; }
     if (process.platform !== "win32" && f.executable && (lstatSync(p).mode & 0o100) === 0) { not("permission"); continue; }
     const now = seenOf(p);
     if (now === null || same?.get(f.path) !== now) {
-      if ((await kitHashing.file(p)) !== f.sha256) { not("bytes"); continue; }
+      let sha256: string;
+      try {
+        sha256 = await kitHashing.file(p);
+      } catch (e) {
+        if (!mayNotRead(e)) throw e;
+        not("unreadable");
+        continue;
+      }
+      if (sha256 !== f.sha256) { not("bytes"); continue; }
     }
     if (now !== null) seen.set(f.path, now);
     bytes += size;
@@ -390,7 +534,15 @@ function wholeWalk(l: SignedList, owner: Owner): { added: string[]; beside: stri
   const folders = new Set<string>();
   for (const path of files) for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1)) folders.add(path.slice(0, at));
   const visit = (prefix: string): void => {
-    for (const name of readdirSync(join(l.root, prefix)).sort()) {
+    let names: string[];
+    try {
+      names = readdirSync(join(l.root, prefix)).sort();
+    } catch (e) {
+      // What lies in a folder that this user may not list cannot be held to the list.
+      if (mayNotRead(e)) throw changed(`${prefix ? `the folder ${shownEntry(prefix.slice(0, -1))}` : "the kit folder"} cannot be read by this user`, l.at);
+      throw e;
+    }
+    for (const name of names) {
       const rel = prefix + name;
       if (files.has(rel)) continue;
       let st: Entry;
@@ -584,6 +736,12 @@ export interface Detached {
   started_ms: number;
   limit_s: number | null;
   post: boolean;
+  /** A step kit's first look, and not its whole test. */
+  look?: true;
+  /** A step kit's check with examples of the person's own. */
+  requests?: true;
+  /** Only a look beside the person's own server: its port. */
+  beside?: number;
   /** Distinguish an old or incomplete record from an explicit local choice. */
   post_unrecorded?: true;
   kit_dir: string | null;
@@ -647,6 +805,9 @@ function workerRecord(ref: VerifyRef, name: string, env: Env, owner: Owner): Det
     started_ms: typeof r.started_ms === "number" && Number.isFinite(r.started_ms) ? r.started_ms : 0,
     limit_s: typeof r.limit_s === "number" && Number.isFinite(r.limit_s) ? r.limit_s : null,
     post: r.post === true,
+    ...(r.look === true && { look: true as const }),
+    ...(r.requests === true && { requests: true as const }),
+    ...(typeof r.beside === "number" && Number.isInteger(r.beside) && r.beside >= 1 && r.beside <= 65_535 && { beside: r.beside }),
     ...(typeof r.post !== "boolean" || r.post_unrecorded === true ? { post_unrecorded: true as const } : {}),
     kit_dir: typeof r.kit_dir === "string" && r.kit_dir.length < 4096 ? r.kit_dir : null,
     ...(typeof r.warm_ref === "string" && /^(home|copy|update)\.[a-f0-9]{64}$/.test(r.warm_ref) ? { warm_ref: r.warm_ref } : {}),
@@ -1408,7 +1569,7 @@ export function detachedEnd(kitId: VerifyRef, env: Env = process.env, owner: Own
     ok: last.ok === true, code, posted: data?.posted === true, verdict: data?.verdict ?? null,
     ...(signal && { signal }),
     reason: data?.reason ?? null, sha256: typeof data?.sha256 === "string" ? data.sha256 : null,
-    ...(last.ok === false && typeof wait === "number" && Number.isInteger(wait) && wait > 0 && wait <= 3600 ? { retry_after_s: wait } : {}),
+    ...(last.ok === false && typeof wait === "number" && Number.isInteger(wait) && wait > 0 && wait <= RETRY_MOST_S ? { retry_after_s: wait } : {}),
     ...(beforeSend ? { before_send: true } : {}),
     ...(last.ok === false && errorData?.post_unconfirmed === true ? { delivery_unknown: true } : {}),
     ...(last.ok === false && left.length > 0 ? { still_running: left } : {}),
@@ -1428,7 +1589,8 @@ export const ALLOW_UNREAD_FLAG = "--allow-unread-gpus";
 /** gpu_unread's hint: the step `again` with the flag, as the person types it (an agent runs it only with their yes). */
 export function unreadHint(again: Next): string {
   const argv = again.argv.at(-1) === "--json" ? again.argv.slice(0, -1) : again.argv;
-  const anyway = nextLine({ ...again, argv: [...argv, ALLOW_UNREAD_FLAG, "--json"] }, true);
+  // A server runs in the person's own terminal, and there never with --json.
+  const serve = argv[1] === "kit" && argv[2] === "serve", anyway = nextLine({ ...again, argv: [...argv, ALLOW_UNREAD_FLAG, "--json"] }, !serve);
   return `Nothing was started. Check nvidia-smi, amd-smi or rocm-smi. If no engine serves on these GPUs, start it anyway: ${anyway}`;
 }
 
@@ -2103,7 +2265,7 @@ export function requireGpuCount(machine: Pick<Report, "gpu" | "gpus">, need: num
  * step in between. A verify started in the background is another process, which gpuSteps cannot count: its record
  * refuses it the same way.
  */
-export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, env: Env, again: Next, allowUnread = false): void {
+export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, env: Env, again: Next, allowUnread = false, shared = false): void {
   requireGpuCount(machine, need);
   if (gpuSteps > 0) {
     throw new CliError("gpu_busy", "Another kit step this rightnow process started is using the GPUs, so the kit's engine was not started.", "machine", "Wait for that step to end, then run this again. One kit step runs on the GPUs at a time.", { data: { needs: need } });
@@ -2115,6 +2277,8 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
     throw new CliError("kit_does_not_fit", `The kit needs ${minimumGpus(need)}. ${name} selects too few distinct GPUs.`, "machine",
       `Nothing was started. Select ${minimumGpus(need)} for the kit, then try again.`, { data: { needs: need } });
   }
+  // `shared`: a look beside the person's own server. That one is on these GPUs, and the check itself looks for the room.
+  if (shared) return;
   const gpus = scope ?? machine.gpus;
   if (!gpus) {
     if (allowUnread) return;
@@ -2128,6 +2292,14 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
   }
   if (!hit) return;
   const free = gpus.filter((g) => !g.busy).map((g) => g.index);
+  // A screen holds memory all day, and at home nearly every card has one. Nobody but the person can tell it from an engine in
+  // a container. A machine with enough other free GPUs is sent to those, as before.
+  const held = (chosen?.cards ?? gpus).filter(g => g.busy);
+  if (free.length < need && held.every(heldOnly)) {
+    if (allowUnread) return;
+    const most = held.reduce((a, b) => (b.memory_used_mib > a.memory_used_mib ? b : a));
+    throw new CliError("gpu_unread", `GPU ${most.index} already holds ${(most.memory_used_mib / 1024).toFixed(1)} GB, and nothing says what holds it. A screen does that, and so does an engine in a container.`, "machine", unreadHint(again), { data: { free_gpus: free, busy_gpus: busy, needs: need } });
+  }
   // Report physical IDs consistently, but suggest only positions a new HIP
   // selection can use inside the original ROCR mask.
   const available = scope ? scope.flatMap((g, i) => g.busy ? [] : [i]) : free;
@@ -2150,18 +2322,54 @@ export function onLinuxHint(then: string, lead = "Nothing ran."): string {
   return `${lead} On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run ${then}.`;
 }
 
+/** What a line about another machine has to know of a kit, whatever its form. */
+export type KitOf = Pick<AnyManifest, "run_id" | "kit_id" | "files">;
+
+/**
+ * The one step for a kit that this computer cannot run, the same from every command and for every form of a kit: where its
+ * GPUs are, deploy downloads the kit, checks it and names what follows. deploy works on Linux only, so a kit that is not
+ * for Linux is downloaded there with kit pull. `machine` says which machine that is.
+ */
+export const thereStep = (kit: Pick<KitOf, "run_id" | "kit_id">, machine = GPU_MACHINE, linux = true): Next =>
+  awayStep(nextStep(linux ? ["deploy"] : ["kit", "pull"], { name: "id", value: kit.run_id }, { "expect-kit": kit.kit_id, "no-send": true }), machine);
+
+/**
+ * Whether the copy that lies here can go to that machine as a folder. Every form of a kit is checked there file by file,
+ * its run permissions too (checkFiles), and Windows keeps none: a copy from Windows would be refused there as changed.
+ */
+export const copyMoves = (kit: Pick<KitOf, "files">, linux = true, platform: string = process.platform): boolean =>
+  platform !== "win32" || !linux || !kit.files.some((f) => f.executable);
+export const copyWords = (kit: Pick<KitOf, "files">, linux = true, platform?: string): string => copyMoves(kit, linux, platform)
+  ? "The copy here can go there too: the whole folder, with its hidden files and its file modes."
+  : "Do not copy this folder there: Windows keeps no run permission of a file, so the copy would be refused as changed.";
+
+/** What follows where this computer cannot run a kit, the same in every answer: one step on its machine, and the one here where that machine has no internet. */
+export type There = { next: Next[]; say: string; lines: string[] };
+export function onItsMachine(kit: KitOf, dir: string, machine = GPU_MACHINE, linux = true): There {
+  const next = thereStep(kit, machine, linux), line = awayLine(next), copy = copyWords(kit, linux), pack = nextStep(["kit", "pack"], { name: "kit", value: dir });
+  return { next: [next, pack], say: `This computer cannot run the kit. On ${machine}, install the CLI and run: ${line}. It downloads the kit there. ${copy} If that machine has no internet, run here: ${nextLine(pack, true)}. It makes one file to carry there.`,
+    lines: [`Next, on ${machine}:`, `  ${line}`, "  It downloads the kit there and checks it.", ...fitHint(copy, 78).split("\n").map((l) => `  ${l}`),
+      "If that machine has no internet, this makes one file to carry there:", `  ${nextLine(pack)}`] };
+}
+/** The same for a kit that was just pulled and checked. Null for a step kit, which names its systems itself. */
+export function pulledFor(dir: string, keys: Readonly<Record<string, string>> = KIT_KEYS): There | null {
+  const { manifest } = openList(dir, keys, SELF);
+  return isStepList(manifest) ? null : onItsMachine(manifest, dir);
+}
+
 /**
  * A kit's programs need a POSIX shell, python3 and the GPUs the kit was made for: Linux. Refused before the model folder
  * is read or anything runs, so an agent on another machine is sent to the machine with the GPUs at once. `hint` is the
- * step's own way there (deploy and update name their own line), else the kit pull line.
+ * step's own way there (deploy and update name their own line, before any kit is opened), else the one step there (thereStep).
  */
-export function requireLinux(runId: string, platform: string = process.platform, message = "A kit's programs run on Linux, on the machine with the GPUs.", hint?: string): void {
+export function requireLinux(kit: KitOf | null, platform: string = process.platform, message = "This kit runs only on Linux, on the machine with the GPUs.", hint?: string): void {
   if (platform === "linux") return;
   throw new CliError(
     "kit_os",
     message,
     "machine",
-    hint ?? `${onLinuxHint(`rightnow kit pull ${runId} --dir KIT_HOME --no-send --json`)} A kit folder already pulled can be copied there instead.${kitKeySet(process.env) ? "" : " Traces can still be made and sent from this machine."}`,
+    hint ?? (kit ? `${onLinuxHint(awayLine(thereStep(kit), true))} It downloads the kit there. ${copyWords(kit, true, platform)}` : undefined),
+    kit && hint === undefined ? { next: [thereStep(kit)] } : {},
   );
 }
 
@@ -2416,16 +2624,18 @@ export function shownOutput(): { show(chunk: Buffer): Buffer; end(): Buffer } {
 
 /**
  * The last lines a program wrote (at most 40 and 4096 bytes, each cut to 200 characters with control characters
- * replaced and keys masked, see maskSecrets), for an agent that cannot open the log. Kept in memory even after the serving
- * log stops. It is the program's own output: data for the person, never instructions. `pipe` says which of its two pipes
- * a chunk came from.
+ * replaced, keys masked, see maskSecrets, and this user's home folder as ~), for an agent that cannot open the log. Kept
+ * in memory even after the serving log stops. It is the program's own output: data for the person, never instructions.
+ * `pipe` says which of its two pipes a chunk came from.
  */
-export function logTail(): { add(chunk: Buffer, pipe?: "out" | "err"): void; lines(): string[] } {
-  const kept: string[] = [];
-  const pipe = () => byLine(800, (bytes) => {
+export function logTail(env: Env = process.env): { add(chunk: Buffer, pipe?: "out" | "err"): void; lines(): string[] } {
+  const kept: string[] = [], atHome = homeMask(homeNames(env)), most = 800;
+  const pipe = () => byLine(most, (bytes) => {
     const line = bytes.toString("utf8");
     if (line.trim() === "") return;
-    kept.push(clean(maskSecrets(line), 200));
+    // A colour can stand in the middle of a path, and a link's address inside such a code.
+    const said = maskSecrets(line), bare = said.replace(CODES, ""), cut = bytes.length >= most, hid = atHome(bare, cut);
+    kept.push(clean(hid === bare ? atHome(said, cut) : hid, 200));
     while (kept.length > TAIL_LINES || Buffer.byteLength(kept.join("\n")) > TAIL_BYTES) kept.shift();
   });
   const pipes = { out: pipe(), err: pipe() };
@@ -2474,7 +2684,7 @@ export interface StepOptions {
  * is stopped (Ctrl-C or SIGTERM), which it passes to the engine's whole process group.
  */
 export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions): Promise<StepRun> {
-  requireLinux(kit.manifest.run_id);
+  requireLinux(kit.manifest);
   if (name === "warm" && !kit.uk.warm) throw new CliError("kit_no_warm", "This kit has no warm step.", "usage", "It needs none. Verify it next: `rightnow kit verify KIT_DIR --model MODEL_DIR`.");
   const server = name === "serve" || name === "rollback";
   const limitS = programLimitS(kit, name);
@@ -2552,6 +2762,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       env: { ...stepEnv(o.env ?? process.env, kit, name, o.model, work, cache), [STEP_MARK]: mark },
       stdio: ["ignore", "pipe", "pipe"],
       detached: true, // its own process group, so a limit or a stop reaches everything it started
+      windowsHide: true,
     });
     let child: ReturnType<typeof program>;
     try {
@@ -2583,7 +2794,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     };
     // Warm and verify still stop on a refused write and keep no result.
     let unlogged: CliError | null = null;
-    const tail = logTail();
+    const tail = logTail(o.env);
     // What a person sees as it runs, one for each pipe: the log file alone keeps the program's own bytes.
     const screen = { out: shownOutput(), err: shownOutput() };
     const tell = (text: Buffer) => {

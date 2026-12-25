@@ -6,6 +6,7 @@ import type { Session } from "../src/auth/session.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { errorBody, personHint } from "../src/core/output.ts";
+import { onPersonsScreen } from "../src/core/screen.ts";
 import { dayLine, eventLine, followLogs, LOG_HEAD, LOGS_COMMAND, pageFrom, passing, readEvent, RECONNECT_GIVE_UP_MS, type EventsPage, type RunEvent } from "../src/logs/logs.ts";
 import { marks } from "../src/core/style.ts";
 import { argvOf, toolList } from "../src/mcp.ts";
@@ -771,9 +772,10 @@ test("a person reads the run as its page shows it first, from one read of its de
       "  as of          2026-12-06 09:00 UTC",
       "  ends by        2026-12-06 10:00 UTC",
       // The view's gain beside its load: no pair of rates and no outputs word of its own (the run read's result names them).
-      "  yours so far   20.00% faster than stock at 8 requests in flight",
-      "  target         10 ms a token at 8 requests in flight, met",
-      "  at most        $175.50",
+      "  yours so far   20.00% faster than stock with 8 requests at once",
+      "  target         10 ms per token with 8 requests at once, met",
+      "  at most        USD 175.50",
+      "  held           USD 175.50",
       "  2 tries, 1 kept",
       "    try 1   kept, 20.00% faster than stock",
       "    try 2   not faster",
@@ -810,6 +812,38 @@ test("a person reads the run as its page shows it first, from one read of its de
     expect(person.outs).toEqual([LOG_HEAD, "12-06", row("", "09:00:01", "measure", "ok")]);
   } finally {
     none.stop();
+  }
+});
+
+test("the log of a run on the person's own machine opens with where that machine stands, never with a machine of ours", async () => {
+  const live = { schema: "optimization-run-live.v1", id: RUN, phase: "running", stage: "queued", now: "waiting_for_gpu", updated_at: null, agent_work: { state: "starting" } };
+  for (const [order, said, not] of [
+    [{ runs_on: "theirs", own_run: { state: "away" } }, /^  snapshot +Machine away$/m, /Getting a GPU|starting|This takes/],
+    [{ runs_on: "theirs", own_run: { state: "working" } }, /^  snapshot +Your machine is loading the model\.$/m, /A machine is starting/],
+    [{ runs_on: "ours", own_run: { state: "away" } }, /^  snapshot +A machine is starting and loading the model\.$/m, /away|Your machine/],
+  ] as const) {
+    const api = eventsApi({ "": page([ev(1, { stage: "preparing", status: "started" })], { more_expected: false }) }, { id: RUN, live }, { id: RUN, state: "measuring", kit_state: "locked", result: null, ...order });
+    try {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, follow: true, tail: null, after: null, io: person.io, clock: testClock() });
+      const text = person.outs.join("\n");
+      expect(text).toMatch(said);
+      expect(text).not.toMatch(not);
+    } finally { api.stop(); }
+  }
+});
+
+test("the log opens with how long the step that runs now usually takes, and says nothing of a step without a figure", async () => {
+  const live = { schema: "optimization-run-live.v1", id: RUN, phase: "running", stage: "measuring_stock", now: "measuring_stock", updated_at: null };
+  for (const [usual_minutes, says] of [[{ measuring: 25 }, true], [{ gpu: 2 }, false], [undefined, false]] as const) {
+    const api = eventsApi({ "": page([ev(1, { stage: "measuring_stock", status: "started" })], { more_expected: false }) }, { id: RUN, live: { ...live, usual_minutes } }, { id: RUN, state: "measuring", kit_state: "locked", result: null });
+    try {
+      const person = testIo();
+      await followLogs({ session: sessionFor(api.url), id: RUN, follow: true, tail: null, after: null, io: person.io, clock: testClock() });
+      const text = person.outs.join("\n");
+      if (says) expect(text).toContain("Measuring stock. Usually about 25 minutes.");
+      else expect(text).not.toMatch(/usual/i);
+    } finally { api.stop(); }
   }
 });
 
@@ -908,7 +942,7 @@ test("the log keeps events without projecting an old gain over a hold, disputed 
       expect(text).not.toMatch(/%|gain confirmed|faster|identical/i);
       if (summary === settling) {
         expect(text).toMatch(/settling/i);
-        expect(text).not.toMatch(/not reported|still pending|charged|returned|\$/i);
+        expect(text).not.toMatch(/not reported|still pending|charged|returned|(?:\$|USD)/i);
       } else expect(text).not.toMatch(/settling|still pending/i);
     } finally {
       api.stop();
@@ -1503,5 +1537,70 @@ describe("rightnow logs: a read that always ends, and the pace an agent keeps", 
     } finally {
       api.stop();
     }
+  });
+});
+
+describe("the log at a person's own terminal", () => {
+  /** A follow with its moving line written down: what it drew at each tick, as `writes`, and the lines that stay. */
+  async function followed(o: { pages: Record<string, unknown>; detail?: Record<string, unknown>; person?: boolean; start?: string }) {
+    const api = eventsApi(o.pages, o.detail), { io, outs, errs, events } = testIo({ tty: { out: true, err: true } }), writes: string[] = [], ticks: (() => void)[] = [];
+    let t = Date.parse(o.start ?? "2026-12-06T09:30:00Z");
+    // Half of each wait passes before the line draws itself again.
+    const clock: WaitClock = { now: () => t, sleep: async ms => { t += ms / 2; for (const tick of ticks) tick(); t += ms / 2; } };
+    const does = () => followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock, env: { NO_COLOR: "1" }, platform: "linux",
+      term: { write: s => void writes.push(s), columns: () => 100, tty: () => true }, ticker: tick => { ticks.push(tick); return () => void ticks.splice(0); } });
+    try {
+      const result = await (o.person === false ? does() : onPersonsScreen([], does));
+      return { result, outs, errs, events, ticking: ticks.length, drawn: writes.map(w => Bun.stripANSI(w).trim()).filter(Boolean) };
+    } finally {
+      api.stop();
+    }
+  }
+  const same = (n: number, at: string, more: object = {}) => ev(n, { stage: "kernel_work", step: "tried", status: "done", at_utc: `2026-12-06T09:${at}Z`, ...more });
+
+  test("equal lines one after the other are one line with how many there were", async () => {
+    const pages = { "": page([same(1, "00:01"), same(2, "00:01"), same(3, "00:01"), same(4, "00:02", { status: "started" }), same(5, "00:03"), same(6, "01:09")]) };
+    const line = (time: string, status: string) => row("", time, "Optimizing", status);
+    const person = await followed({ pages }), agent = await followed({ pages, person: false });
+    const own = person.outs.filter(l => /^\d\d:/.test(l));
+    expect(own).toHaveLength(3);
+    expect(own[0]).toMatch(/^09:00:01 {2}Optimizing +done {2,}3 times$/);
+    expect(own[1]).toBe(line("09:00:02", "started"));
+    expect(own[2]).toMatch(/^09:00:03 {2}Optimizing +done {2,}2 times, until 09:01:09$/);
+    for (const l of own) expect(l.length).toBeLessThanOrEqual(80);
+    // Every event is still handed on by itself, and anybody else reads each line.
+    expect(agent.outs.filter(l => /^\d\d:/.test(l))).toEqual([line("09:00:01", "done"), line("09:00:01", "done"), line("09:00:01", "done"), line("09:00:02", "started"), line("09:00:03", "done"), line("09:01:09", "done")]);
+    expect(person.events).toEqual(agent.events);
+    expect((person.result.data as { events: RunEvent[] }).events).toHaveLength(6);
+  });
+
+  test("equal lines of two days stay two", async () => {
+    const { outs } = await followed({ pages: { "": page([same(1, "00:01"), same(2, "00:01", { at_utc: "2026-12-07T09:00:01Z" })]) } });
+    expect(outs.filter(l => /^\d\d:/.test(l))).toEqual([row("", "09:00:01", "Optimizing", "done"), row("", "09:00:01", "Optimizing", "done")]);
+  });
+
+  test("a queued run has one line that moves and counts from RightNow's own last word", async () => {
+    let reads = 0;
+    const waits = { schema: "optimization-run-live.v1", id: RUN, phase: "waiting", now: "in_line", updated_at: "2026-12-06T09:25:00Z" };
+    const pages = { "": () => ++reads < 3 ? page([], { more_expected: true, next: null, poll_after_s: 10 }) : page([same(1, "30:15", { status: "started" })], { next: "c1" }) };
+    const person = await followed({ pages, detail: { id: RUN, live: waits } });
+    expect(person.drawn[0]).toMatch(/^\S Queued {2}5 min/);
+    expect(person.drawn.join("\n")).not.toMatch(/Queued {2}\d+ s$/m);
+    expect(person.ticking).toBe(0);
+    reads = 0;
+    expect((await followed({ pages, detail: { id: RUN, live: waits }, person: false })).drawn).toEqual([]);
+  });
+
+  test("a stage that says nothing new for a minute says for how long, and a lost connection counts to the next try", async () => {
+    let fails = 3;
+    const pages = {
+      "": page([same(1, "29:00", { status: "started" })], { more_expected: true, next: "c1", poll_after_s: 60 }),
+      c1: () => fails-- > 0 ? new Response(null, { status: 500 }) : page([same(2, "33:00")], { next: "c2" }),
+    };
+    const { drawn, errs, outs } = await followed({ pages, detail: { id: RUN, live: { schema: "optimization-run-live.v1", id: RUN, phase: "running", now: "measuring_try", updated_at: "2026-12-06T09:29:00Z" } } });
+    expect(drawn.some(d => /^\S Optimizing {2}no change for 1 min/.test(d))).toBe(true);
+    expect(drawn.some(d => /^\S Retry in \d+ s$/.test(d))).toBe(true);
+    expect(errs.filter(l => l.includes("Lost RightNow"))).toHaveLength(1);
+    expect(outs.at(-1)).toBe(row("", "09:33:00", "Optimizing", "done"));
   });
 });

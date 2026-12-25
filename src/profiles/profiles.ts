@@ -1,10 +1,11 @@
 import { inCi } from "../auth/login.ts";
 import type { Command, Param } from "../commands.ts";
-import { agentShell, hostLabel } from "../core/agent.ts";
+import { agentAbove, agentMarks, agentsOwn } from "../core/agent.ts";
 import { bool, only, req, str, type Parsed } from "../core/args.ts";
 import { usage } from "../core/errors.ts";
 import { positional } from "../core/files.ts";
 import type { Io, Result } from "../core/output.ts";
+import { screensAsked } from "../interactive.ts";
 import type { ProfileContext } from "./context.ts";
 import { listProfiles, loadProfile, saveProfile, type Profile } from "./store.ts";
 
@@ -31,12 +32,23 @@ function requireShell(io: Io): void {
 const LOCAL_LIST = "Run rightnow profile list in your own terminal outside an editor or agent.";
 
 // --human changes formatting only. It cannot make a captured terminal private.
-export function personalTerminal(io: Io, env: Env): boolean {
-  return io.entry === "shell" && !io.json && io.tty?.out === true && io.tty.err === true &&
-    process.stdin.isTTY === true && !inCi(env) && !agentShell(env) && hostLabel(env) === null &&
-    env.AI_AGENT === undefined && env.CLAUDECODE === undefined && env.CODEX_THREAD_ID === undefined &&
-    env.VSCODE_PID === undefined && env.CURSOR_TRACE_ID === undefined;
-}
+const terminalHere = (io: Io, env: Env): boolean => io.entry === "shell" && !io.json && io.tty?.out === true && io.tty.err === true &&
+  process.stdin.isTTY === true && !inCi(env);
+export const personalTerminal = (io: Io, env: Env): boolean => terminalHere(io, env) && !agentMarks(env);
+/** The terminal of an editor, with no mark of an agent of its own, here or in a program above: a person can sit there, and so can the editor's agent. */
+export const editorTerminal = (io: Io, env: Env, above = (): boolean => agentAbove(undefined, undefined, agentsOwn)): boolean =>
+  terminalHere(io, env) && agentMarks(env) && !agentsOwn(env) && !above();
+/**
+ * Where our screens open: at a person's own terminal, and in an editor's for the one call that asked for them (interactive.ts).
+ * It decides how something looks and whether a list can be picked from. It is never a yes: those ask personHere.
+ */
+export const screensHere = (io: Io, env: Env, above?: () => boolean): boolean => personalTerminal(io, env) || (screensAsked() && editorTerminal(io, env, above));
+/**
+ * Whether a person sits here themselves, for every yes that starts something on somebody's computer: the lending of it, a
+ * look beside their server, the start of a kit. A coding agent can open a terminal of its own and take its marks away from
+ * it, so the programs above this one count too. An agent brings the yes of its person as a code instead (core/asking.ts).
+ */
+export const personHere = (io: Io, env: Env, above: () => boolean = agentAbove): boolean => personalTerminal(io, env) && !above();
 
 function listEntry(p: Profile, env: Env): string {
   return p.name + (p.environment ? " (" + p.environment + ")" : "") +

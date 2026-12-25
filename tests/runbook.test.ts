@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fakeApi, type Fake } from "./fake-api.ts";
 import { servesKits } from "../src/core/agent.ts";
+import { expectPreview } from "./over-mcp.ts";
+import { personWait } from "./person-wait.ts";
 
 /**
  * The first real run, rehearsed: the exact commands an agent runs, in order (hand the person the old order's page to
@@ -60,7 +62,9 @@ describe("the first real run, rehearsed against the fake API", () => {
     try {
       // 1. The old order: only the person withdraws it, on its run page. The agent, in its own shell, gets
       // end_needs_person and the human block with that page to show them, and the stand-in sees no withdrawal.
+      api.runAnswers.set(ORDER_ID, { state: "waiting", waiting_on: "payment" });
       const wd = await cli({ RIGHTNOW_TOKEN: TOKEN, CLAUDECODE: "1" }, ["withdraw", ORDER_ID, "--json"]);
+      api.runAnswers.delete(ORDER_ID);
       expect(wd.code).toBe(3);
       expect(wd.doc.ok).toBe(false);
       expect(wd.doc.command).toBe("withdraw");
@@ -68,7 +72,7 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(wd.doc.human).toMatchObject({ action: "end_run", run: ORDER_ID, link: `https://www.rightnowai.co/dashboard/optimizations/${ORDER_ID}` });
       expect(wd.doc.human?.say).toContain("Press Withdraw on the run's page");
       expect(api.withdrawals).toEqual([]);
-      expect(api.seen).toEqual([]);
+      expect(api.seen.filter((x) => x.method !== "GET")).toEqual([]);
 
       // 2. The catalog names the GPU the ask is about.
       const cat = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["catalog", "--json"]);
@@ -93,23 +97,23 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(first.doc.error).toMatchObject({ code: "workspace_confirmation_required", data: {
         model_sent: false, workspace: { id: "ws_test01", slug: "studio" },
       } });
-      expect(first.doc.next).toBeUndefined();
+      expectPreview(first.doc.next, { model: "Qwen/Qwen3-4B", count: 1, "workspace-id": "ws_test01" });
       expect(api.seen.slice(before).map(c => c.path)).toEqual(["/me"]);
       const who = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami", "--json"]);
       expect(who.code).toBe(0);
       const workspace = who.doc.data?.workspace as { id: string; slug: string };
       expect(workspace).toMatchObject({ id: "ws_test01", slug: "studio" });
-      const ck = await cli({ RIGHTNOW_TOKEN: TOKEN }, [...check, "--workspace-id", workspace.id, "--workspace", workspace.slug, "--json"]);
+      const ck = await cli({ RIGHTNOW_TOKEN: TOKEN }, [...check, "--workspace-id", workspace.id, "--json"]);
       expect(ck.code).toBe(0);
       expect(ck.doc.ok).toBe(true);
       expect(ck.doc.command).toBe("check");
       expect(ck.doc.data).toEqual({ model: "Qwen/Qwen3-4B", gpu: "b200", count: 1, reach: "quote_at_once", why: null, declined_reason: null,
-        before_start: expect.stringMatching(/after Start.*hold.*balance.*card/i),
-        about_run: ["A kit from this run works only on B200.", expect.stringMatching(/one request at a time/), expect.stringMatching(/nothing more to try.*At most/)],
+        before_start: expect.stringMatching(/agent generates the kernels.*hold.*balance.*card/i),
+        about_run: [expect.stringMatching(/^At most: /), "A kit from this run is for this version of the model on B200. Another one is a new order.", expect.stringMatching(/one request at a time/), expect.stringMatching(/nothing more to try/)],
         unconfirmed_fits: [{ gpu_kind: "b200", gpu_count: 1 }],
-        unquoted: null, gain_state: "measured", step: { code: "pay_run", who: "owner", until_utc: null }, at_most_cents: 100000, kit_payment: "second_payment" });
+        unquoted: null, gain_state: "measured", step: { code: "pay_run", who: "owner", until_utc: null }, at_most_cents: 100000, startable: true });
       expect(api.checks.at(-1)).toEqual(offline.doc.data?.body);
-      expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", ...check.slice(1), "--workspace", workspace.slug,
+      expect(ck.doc.next?.[0]?.argv).toEqual(["rightnow", "optimize", ...check.slice(1),
         "--workspace-id", workspace.id, "--check-sha256", expect.stringMatching(/^[a-f0-9]{64}$/), "--json"]);
       expect(api.orders).toHaveLength(0);
 
@@ -126,15 +130,15 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(or.doc.data?.run_url).toBe(RUN_PAGE);
       expect(or.doc.human?.action).toBe("pay");
       expect(or.doc.human?.link).toBe(RUN_PAGE);
-      // The one wait line: the same as the pay block's wait_command.
+      // The one wait line: the same as the pay block names for after the payment.
       const page = createHash("sha256").update(RUN_PAGE).digest("hex");
-      const resume = or.doc.next![0]!;
+      const resume = personWait(or.doc);
       const settings = resume.arguments["run-settings"];
       expect(settings).toMatch(/^v1\.[0-7][0-9a-f]\.[A-Za-z0-9_-]{43}$/);
-      expect(resume.argv).toEqual(["rightnow", "run", RUN_ID, "--wait", "--until", "done", "--workspace", workspace.slug,
-        "--workspace-id", workspace.id, "--run-page-sha256", page, "--run-settings", String(settings), "--json"]);
-      expect(resume.arguments).toMatchObject({ id: RUN_ID, workspace: workspace.slug, "workspace-id": workspace.id, "run-page-sha256": page });
-      expect(or.doc.human?.wait_command).toBe(or.doc.next![0]!.argv.join(" "));
+      expect(resume.argv).toEqual(["rightnow", "run", RUN_ID, "--wait", "--until", "done",
+        "--workspace-id", workspace.id, "--run-page-sha256", page, "--run-settings", String(settings), "--news-exit", "0", "--json"]);
+      expect(resume.arguments).toMatchObject({ id: RUN_ID, "workspace-id": workspace.id, "run-page-sha256": page });
+      expect(or.doc.next).toBeUndefined();
       const post = api.seen.find((x) => x.path === "/optimizations" && x.method === "POST");
       expect(post).toBeDefined();
       expect(post!.key).toMatch(/^o[0-9a-f]{40}$/);
@@ -179,12 +183,12 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(rdy.code).toBe(0);
       expect(rdy.doc.ok).toBe(true);
       expect(rdy.doc.human).toBeUndefined();
-      const download = ["--expect-kit", ready.kit.kit_id, "--no-send", "--workspace", workspace.slug, "--workspace-id", workspace.id, "--json"];
+      const download = ["--expect-kit", ready.kit.kit_id, "--no-send", "--workspace-id", workspace.id, "--json"];
       expect(rdy.doc.next?.[0]?.argv).toEqual(servesKits()
         ? ["rightnow", "kit", "pull", RUN_ID, "--dir", "~/rightnow/" + RUN_ID, ...download]
         : ["rightnow", "deploy", RUN_ID, ...download]);
       expect(rdy.doc.next?.[0]?.arguments).toMatchObject({ id: RUN_ID, "no-send": true,
-        workspace: workspace.slug, "workspace-id": workspace.id });
+        "workspace-id": workspace.id });
 
       // 7. A settling run (RightNow settles its own result) never asks for payment, whatever waiting_on reads: the step decides.
       api.runAnswers.set(RUN_ID, { state: "confirmed", kit_state: "locked", waiting_on: "payment", step: { code: "settling", who: "us", until_utc: null } });

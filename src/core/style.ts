@@ -55,6 +55,11 @@ export function dimLine(s: string, on: boolean): string {
   return on ? wrap(SGR.dim, s) : s;
 }
 
+/** The row of a list that is chosen now. Its sign says it too, so nobody needs the weight of the letters. */
+export function boldLine(s: string, on: boolean): string {
+  return on ? wrap(SGR.bold, s) : s;
+}
+
 /**
  * Paints the lines a command wrote, by what each one starts with. Nothing else is coloured, so a colour always means
  * the same thing.

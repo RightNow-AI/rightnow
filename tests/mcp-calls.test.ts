@@ -123,7 +123,7 @@ test("a read-only server offers the tools that read, and answers no other", asyn
     for (const [i, name] of acting.entries()) {
       expect(names).not.toContain(name);
       host.send(call(10 + i, name, {}));
-      expect((await host.reply(10 + i, 5000))!.msg.error).toMatchObject({ code: -32602, message: "Unknown tool." });
+      expect((await host.reply(10 + i, 5000))!.msg.error).toMatchObject({ code: -32602, message: expect.stringMatching(new RegExp("^Unknown tool " + name + "\\. ")) });
     }
     expect(api.seen.length).toBe(seen);
   } finally { expect(await host.close()).toBe(0); }
@@ -714,7 +714,7 @@ describe("a later sign-in call over MCP waits for the Allow (item 64)", () => {
       expect(second.structuredContent.data.state).toBe("signed_in");
       expect(Date.now() - started).toBeGreaterThan(1000);
     });
-    expect(INSTRUCTIONS).toContain("While data.state is pending, call rightnow_login with the latest next[0].arguments unchanged.");
+    expect(INSTRUCTIONS).toContain("While data.state is pending, do show_first and end your turn. Once the person says that they pressed Authorize, call rightnow_login with the latest human.after_they_pressed.arguments unchanged.");
     expect(INSTRUCTIONS).toContain("up to 50 s for the owner to press Authorize");
     expect(INSTRUCTIONS).not.toContain("rightnow_login again with the same arguments");
     expect(INSTRUCTIONS).not.toContain("waits for the person to press Authorize. Otherwise");
@@ -767,6 +767,7 @@ describe("arguments speak in the tool's own words (item 67)", () => {
       expect(t.description, t.name).not.toMatch(/--[a-z]|\brightnow [a-z]|\bexit [0-9]/);
       for (const [name, p] of Object.entries(t.inputSchema.properties)) {
         const at = `${t.name}.${name}`;
+        if (p.description === undefined) continue; // Its name says it, or another tool does (rightnow_check, rightnow_whoami).
         expect(p.description, at).not.toMatch(/(^|[\s(`{])--[a-z]/);
         expect(p.description, at).not.toMatch(/\brightnow [a-z]/);
         expect(p.description, at).not.toMatch(/\bexit [0-9]/i);
@@ -784,18 +785,14 @@ describe("arguments speak in the tool's own words (item 67)", () => {
     for (const name of ["rightnow_update", "rightnow_deploy", "rightnow_kit_warm", "rightnow_kit_verify"]) {
       expect(by[name]!.allow_unread_gpus!.description, name).toMatch(/Only after gpu_unread, on a clear yes .* If unsure, stop\./);
     }
-    expect(by.rightnow_withdraw!.id!.description).toBe("The run's id (rightnow_runs, data.items[].id).");
-    const local = by.rightnow_deploy!["no-send"]!.description;
-    expect(local).toContain("The default. Changes nothing.");
-    expect(local).toContain("A running verification keeps its choice.");
-    expect(local).not.toContain("post:true");
+    expect(INSTRUCTIONS).toContain("A running verification keeps its reporting choice: no-send is the default and changes nothing.");
     expect(by.rightnow_kit_pull!.post!.description).toStartWith("Only with a separate yes: tell RightNow the error code");
     // Exercise conversion directly. An upload is never the advice for a local-only call.
     expect(toolWords("kit verify --last --post", find(["deploy"])!.cmd)).toBe("rightnow_kit_verify {last:true, post:true}");
     expect(by.rightnow_check!.workspace!.description).toContain("is refused (other_workspace), and nothing is sent.");
     expect(by.rightnow_check!.gpu!.description).toContain("as rightnow_catalog names them");
     // An order points back to the check for a setting, so the check has to explain each one.
-    const back = Object.entries(by.rightnow_optimize!).filter(([, p]) => p.description === "As in rightnow_check.");
+    const back = Object.entries(by.rightnow_optimize!).filter(([, p]) => p.description === undefined);
     expect(back.length).toBeGreaterThan(5);
     for (const [name] of back) expect(by.rightnow_check![name]!.description.length, name).toBeGreaterThan(15);
     for (const step of ["check", "manifest", "warm", "verify", "serve", "rollback"]) {
@@ -804,10 +801,9 @@ describe("arguments speak in the tool's own words (item 67)", () => {
       expect(params.dir!.description).toContain("current selection");
       if (step === "verify") expect(params.dir!.description).toContain("data.new_kit.dir");
       if (step === "manifest" || step === "check") continue;
-      expect(params.model!.description).toContain("RIGHTNOW_MODEL_DIR, then MODEL");
       expect(params.model!.description).toContain("Never sent");
     }
-    expect(by.rightnow_kit_check!.model!.description).toContain("Hugging Face cache");
+    expect(INSTRUCTIONS).toContain("Without it they take RIGHTNOW_MODEL_DIR, then MODEL, and rightnow_kit_check looks in the Hugging Face cache too.");
     // The shell keeps its own words.
     const shell = find(["update"])!.cmd.params.find((p) => p.name === "no-verify")!.description;
     expect(shell).toMatch(/gpu_unread,? unless (?:you use )?--allow-unread-gpus\./);

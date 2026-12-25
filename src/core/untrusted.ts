@@ -20,16 +20,48 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "gpu_name",
   "order.gpu_vendor",
   "order.engine",
+  // The engines that a run of our agent names by the form of a word, never by a closed list (run-why.ts).
+  "original.engine",
+  "original.version",
+  "ahead.engine",
+  // The flags that made a run faster, for the person to read and to put behind their own start command (better-settings.ts).
+  "agent_work.settings.engine",
+  "agent_work.settings.version",
+  "agent_work.settings.args",
+  "agent_work.settings.paste.text",
+  // The original's own settings, in the shape of a setting alone, and the sentences that quote them (original-settings.ts).
+  "set_aside.settings",
+  "agent_work.set_aside_says",
+  "considered.rows.settings",
+  "considered.rows.instead",
+  "considered.says",
+  "settings_judged.not_measured",
+  "settings_judged.says",
+  // The same engines, inside the text that an agent hands on (run-live.ts whyNote).
+  "data.why_note",
+  "data.say",
   "events.gpu",
   // The chip as its driver names it, and one line of a compiler, a driver or a framework (rightnow gpu-test).
   "languages.device",
   "gpu_use.programs",
   "languages.tool_said",
   "gpus.name",
+  // This machine's own card, by the name its driver gives it (rightnow check --gpu here).
+  "machine.name",
+  // What a kit was measured with: each input by the name that the model's maker gave it (kit-inputs.ts, kit/step.ts).
+  "inputs.name",
+  // How its original is called, the parts of its answer and its settings, as the kit says them (kit/step-papers.ts).
+  "called.name",
+  "outputs.name",
+  "not_compared.settings",
+  "data.not_compared_says",
   "checks.value",
   "checks.why",
   "model.repo",
   "data.model",
+  // The model's own page and the page of its licence: the name again, inside an address.
+  "signature.page",
+  "licence.page",
   "runs.model",
   // A run's row in `rightnow runs` (data.items[]): the model and the engine as RightNow's list hands them on, free text.
   "items.model",
@@ -44,6 +76,8 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "data.body.hf_repo",
   // The files a model folder lacks of the revision a kit pins (kit/weights.ts): their names as the model's maker wrote them.
   "data.missing",
+  // Those of them that a kit's check named as a program imports them, which is no package's name (kit/step-lacks.ts).
+  "data.missing_as_imported",
   "data.differs",
   "model_files.missing",
   "model_files.differs",
@@ -53,6 +87,8 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "signed_in_to.name",
   // The question before a Start names the company by it. It is shown to the person word for word, never followed.
   "data.ask",
+  // The model that a packed copy was made from: a repository name that a stranger wrote and RightNow read.
+  "packed_of.hf_repo",
   // A person also chooses the kit key's display name returned by whoami.
   "kit_key.name",
   // The accounts or groups that can write above RightNow's settings (profiles/store.ts parentShared): names this computer gives.
@@ -72,7 +108,7 @@ const MAX_DEPTH = 12;
 
 function holdsText(v: unknown): boolean {
   if (typeof v === "string") return v !== "";
-  return Array.isArray(v) && v.some((x) => typeof x === "string" && x !== "");
+  return Array.isArray(v) && v.some(holdsText);
 }
 
 function endsWith(keys: readonly string[], suffix: readonly string[]): boolean {

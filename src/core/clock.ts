@@ -12,6 +12,27 @@ export interface WaitClock {
   sleep: (ms: number, signal?: AbortSignal) => Promise<unknown>;
 }
 
+/** The longest wait that RightNow's Retry-After is told as: a day, said whole. */
+export const RETRY_MOST_S = 86_400;
+/** The longest a watch or a follow sleeps on such a wait before it looks again. */
+export const RETRY_SLEEP_S = 3600;
+
+/**
+ * A span of whole seconds as a person reads it: 45 s, 10 min, 6 h, 1 min 30 s. Nothing is cut off, so "at most 1 min 30 s"
+ * never reads as a shorter wait than the one that runs.
+ */
+export function span(s: number): string {
+  if (s < 60) return `${s} s`;
+  const parts = [[Math.floor(s / 3600), "h"], [Math.floor((s % 3600) / 60), "min"], [s % 60, "s"]] as const;
+  return parts.filter(([n]) => n > 0).map(([n, u]) => `${n} ${u}`).join(" ");
+}
+
+/** A moment by this computer's clock, as short as it can be: the day stands in it only where it is not the day of `now`. */
+export function shortTime(at: number, now: number): string {
+  const d = new Date(at), time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return d.toDateString() === new Date(now).toDateString() ? time : `${d.toLocaleDateString("en-GB", { weekday: "long" })}, ${d.getDate()} ${d.toLocaleDateString("en-GB", { month: "long" })}, ${time}`;
+}
+
 /** The clock a wait counts its own time on: the clock's own forward-only reading, else its `now`. */
 export const monoOf = (c: WaitClock): (() => number) => c.mono ?? c.now;
 

@@ -56,10 +56,10 @@ if command -v apk >/dev/null; then apk add --no-cache openssl libstdc++ >/dev/nu
 else DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssl >/dev/null; fi
 installer | sh -s -- --version "$V" --install-dir /tmp/rn-bin | tee /tmp/install.log
 grep -q "Signature verified" /tmp/install.log || fail "the installer did not verify the signature"
-grep -qx "Downloading rightnow-$WANT" /tmp/install.log || fail "the installer did not pick rightnow-$WANT"
-# This commit's installer ends with the MCP entry, naming the binary by its full path (the website's copy may be older).
+grep -qxE " *Downloading rightnow-$WANT" /tmp/install.log || fail "the installer did not pick rightnow-$WANT"
+# This commit's installer names the binary by its full path (the website's copy may be older).
 if [ "$FROM" = packed ]; then
-  grep -qxF '  {"mcpServers":{"rightnow":{"command":"/tmp/rn-bin/rightnow","args":["mcp"]}}}' /tmp/install.log || fail "the installer did not print the MCP entry"
+  grep -qE 'Installed   /tmp/rn-bin/rightnow$' /tmp/install.log || fail "the installer did not print the full path of the binary"
 fi
 got=$(/tmp/rn-bin/rightnow --version) || fail "the binary did not start"
 echo "$got"

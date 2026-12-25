@@ -36,6 +36,24 @@ export function isModelId(v: string): boolean {
   return parts.every((p) => PART.test(p) && !p.includes("--") && !p.includes("..")) && !v.endsWith(".git");
 }
 
+/** Pages of the hub that stand where a model's owner would. */
+const NOT_OWNERS = new Set(["api", "blog", "collections", "datasets", "docs", "learn", "models", "organizations", "papers", "posts", "settings", "spaces", "tasks"]);
+/** One of the hub's two hosts and a model's page there: the page itself, its files (tree) or one of them (blob, resolve), with what the browser put behind it. */
+const MODEL_PAGE = /^(?:https:\/\/)?(?:huggingface|hf)\.co\/([^/?#\s]+)\/([^/?#\s]+)(?:\/(?:tree|blob|resolve)\/([^/?#\s]+)(?:\/[^?#\s]*)?)?\/?(?:[?#]\S*)?$/;
+/**
+ * The model that an address of its Hugging Face page names, or its plain name with a slash at the end. The branch main is
+ * what every check reads by itself, so it names no revision. A full commit is the revision. Any other branch, tag or
+ * short commit moves or can mean two, so it is left out, and `left_out` says that. null: anything else, which is read as
+ * it was typed.
+ */
+export function modelOfLink(v: string): { model: string; revision?: string; left_out?: true } | null {
+  const m = MODEL_PAGE.exec(v) ?? /^([^/?#\s]+)\/([^/?#\s]+)\/$/.exec(v);
+  const model = m && `${m[1]}/${m[2]}`;
+  if (!m || !model || NOT_OWNERS.has(m[1]!) || !isModelId(model)) return null;
+  const named = m[3];
+  return { model, ...(named !== undefined && named !== "main" && (/^[0-9a-f]{40}$/.test(named) ? { revision: named } : { left_out: true as const })) };
+}
+
 /** The most entries read in one snapshot, and how deep: a model folder holds tens of files, never thousands. */
 const MAX_ENTRIES = 10_000;
 const MAX_DEPTH = 3;
@@ -107,6 +125,23 @@ function indexShards(snapshot: string): string[] {
   } catch {
     return [];
   }
+}
+
+/** The largest config.json read. */
+const MAX_CONFIG = 4 * 1024 * 1024;
+/** The model's own config.json in the local cache, or null: not here, or not one object. */
+export function hfConfig(id: string, env: Env): Record<string, unknown> | null {
+  for (const root of hfRoots(env)) {
+    const folder = modelFolder(root.path, id);
+    if (!folder) continue;
+    const snap = snapshotOf(folder);
+    if (!snap) return null;
+    try {
+      const path = join(snap.path, "config.json"), st = statSync(path), v: unknown = st.isFile() && st.size <= MAX_CONFIG ? JSON.parse(readFileSync(path, "utf8")) : null;
+      return typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : null;
+    } catch { return null; }
+  }
+  return null;
 }
 
 /**

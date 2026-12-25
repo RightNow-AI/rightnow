@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://rightnowai.co/contracts/rightnow-kit-manifest.v1.schema.json",
   "title": "rightnow-kit-manifest.v1",
-  "description": "What the API hands the CLI for a paid kit: the files the archive must hold, each with its sha256, signed by RightNow with Ed25519 over the manifest's exact bytes. The CLI refuses a manifest whose signature does not verify against a pinned key, an archive whose sha256 differs, and any entry that is not a plain file or folder at a relative path inside the kit. What each program of the kit is comes from the kit's own manifest.json (uk-kit-manifest.v1), which must be one of the files listed here; the CLI runs only `sh serve.sh`, `sh serve-stock.sh`, `python3 nvcache-warm.py <kit>` and `python3 verify/verify.py` from it.",
+  "description": "What the API hands the CLI for a paid kit: the files the archive must hold, each with its sha256, signed by RightNow with Ed25519 over the manifest's exact bytes, or by a later key over five lines that name them (cli-api.md). The CLI refuses a manifest whose signature does not verify against a pinned key, an archive whose sha256 differs, and any entry that is not a plain file or folder at a relative path inside the kit. What each program of the kit is comes from the kit's own manifest.json (uk-kit-manifest.v1), which must be one of the files listed here; the CLI runs only `sh serve.sh`, `sh serve-stock.sh`, `python3 nvcache-warm.py <kit>` and `python3 verify/verify.py` from it.",
   "type": "object",
   "additionalProperties": false,
   "required": [

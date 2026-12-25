@@ -1,23 +1,32 @@
 #!/usr/bin/env bun
 import { upgradeAdvice } from "./api/client.ts";
+import { RULES_PAGE } from "./ask-first.ts";
 import { refreshesSettled } from "./auth/session.ts";
 import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
-import { applyProfile, personalTerminal } from "./profiles/profiles.ts";
+import { homeHere } from "./home.ts";
+import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
+import { applyProfile, editorTerminal, personalTerminal, personHere, screensHere } from "./profiles/profiles.ts";
 import { checkResumeTerminal } from "./profiles/run-resume.ts";
 import { runWithProfile } from "./profiles/invoke.ts";
-import { asked, beforeEnd, bool, flagShown, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed } from "./core/args.ts";
-import { CliError, describeUnexpected, EXIT, isRunMismatch, usage } from "./core/errors.ts";
-import { forOrder } from "./core/human.ts";
-import { emit, emitError, event, helpExample, humanWaitLine, mcpEntry, nextLine, nextStep, processIo, type Io, type McpMode, type Result } from "./core/output.ts";
+import { asked, beforeEnd, bool, flagShown, near, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed } from "./core/args.ts";
+import { BILLING_URL } from "./core/codes.ts";
+import { endLending } from "./place.ts";
+import { CliError, describeUnexpected, EXIT, isRunMismatch, PRICING_TEXT, usage } from "./core/errors.ts";
+import { forOrder, lostStart } from "./core/human.ts";
+import { emit, emitError, event, fitHint, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, type Io, type McpMode, type Result } from "./core/output.ts";
 import { marks } from "./core/style.ts";
+import { saysWhenSlow } from "./core/slow.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
 import { ID } from "./kit/manifest.ts";
 import { settleNetwork } from "./core/network-env.ts";
+import { heldToNpm } from "./core/npm-program.ts";
+import { closeOwnConsole } from "./core/own-console.ts";
 import { readRunOnly, runOnlyEntry, RUN_ONLY_PARAMS, type RunOnly } from "./core/run-only.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
 import { stoppedBeforeStart } from "./start-return.ts";
+import { readerGone } from "./core/stderr.ts";
 import { afterDocument, appendDocument, waitForOutput, writeDocument, writeLogPage } from "./core/stdout.ts";
 
 /** `rightnow mcp --help` and `rightnow help mcp`: the same Usage, Options and Example shape as every command's help. --json keeps its own document. */
@@ -41,7 +50,7 @@ function helpOf(words: readonly string[]): Result | null {
  * Words a person types for a command that has another name here. Spelling alone would point them elsewhere (upgrade is
  * near update, which takes a newer kit, and ls is near logs), so these are read first.
  */
-function otherName(word: string): { person: string; command?: string } | undefined {
+function otherName(word: string): { person: string; command?: string; hint?: string } | undefined {
   if (word === "upgrade" || word === "self-update") {
     const example = localExample("rightnow version --human");
     const steps = example === "rightnow version --human" ? upgradeAdvice() : "For CLI upgrade instructions on this copy, run\n" + example;
@@ -49,9 +58,24 @@ function otherName(word: string): { person: string; command?: string } | undefin
   }
   if (["ls", "list", "status", "ps"].includes(word)) return { person: "Did you mean: " + localExample("rightnow runs"), command: "runs" };
   if (["auth", "signin", "sign-in"].includes(word)) return { person: "Did you mean: rightnow login", command: "login" };
+  if (["look", "gpus", "offer", "today"].includes(word)) return { person: "Did you mean: " + localExample("rightnow catalog"), command: "catalog" };
   // A person looking for profiles can read the local help before making an account call.
   if (["profiles", "context", "contexts"].includes(word)) return { person: "Try " + localExample("rightnow profile --help") };
   if (["config", "workspace", "workspaces"].includes(word)) return { person: "Try " + localExample("rightnow whoami --help") };
+  if (["price", "prices", "pricing", "cost", "costs", "quote"].includes(word)) return { command: "check", hint: `It says what a run costs at most. The public price page: ${PRICING_TEXT}`,
+    person: `What a run costs at most: ${localExample("rightnow check MODEL --gpu KIND")}\nThe public price page: ${PRICING_TEXT}` };
+  // Two commands end a run, each at its own time, so neither is named alone.
+  if (["cancel", "abort", "kill"].includes(word)) return { hint: "Before payment, `rightnow withdraw RUN_ID` takes a run back. Later, `rightnow stop RUN_ID` names the page where the person ends it.",
+    person: `Before payment, this takes a run back: ${localExample("rightnow withdraw RUN_ID")}\nLater, this names the page where you end it: ${localExample("rightnow stop RUN_ID")}` };
+  if (["refund", "refunds", "money", "money back", "money-back", "moneyback"].includes(word)) return { hint: `What a run may charge and what comes back: ${RULES_PAGE}`,
+    person: `What a run may charge and what comes back:\n${RULES_PAGE}` };
+  if (["invoice", "invoices", "receipt", "receipts", "bill", "bills", "billing", "balance", "credit", "credits", "topup", "top-up", "top", "add-funds", "funds", "pay", "payment", "payments"].includes(word)) return {
+    hint: `The balance, the payments and the invoices are in the console, under Settings, Billing: ${BILLING_URL}`, person: `Balance, payments and invoices are in the console, under Settings, Billing:\n${BILLING_URL}` };
+  // Near in spelling to the command that lends this computer, and they want the end of that.
+  const ends = word === "disconnect" ? endLending() : null;
+  if (ends) return { hint: `\`${ends}\` ends the lending of this computer.`, person: `To end the lending of this computer: ${localExample(ends)}` };
+  // Near in spelling to a command for something else (detect, doctor, connect, shape, deploy, trace, setup), and none does what they say.
+  if (["delete", "docs", "contact", "usage", "demo", "trial", "train", "speedup"].includes(word)) return { person: "Try: rightnow --help" };
   return undefined;
 }
 
@@ -107,25 +131,6 @@ function notACommand(words: readonly string[], helpRequest = false, options: rea
     }
   }
   const group = groupOf(head ?? "");
-  // The closest name as difflib reads it: twice the longest common subsequence over both lengths, at least 0.6.
-  const near = (typed: string, names: readonly string[]): string | undefined => {
-    const ratio = (b: string) => {
-      let row: number[] = new Array<number>(b.length + 1).fill(0);
-      for (const ch of typed) {
-        const next = [0];
-        for (let j = 0; j < b.length; j++) next.push(ch === b[j] ? row[j]! + 1 : Math.max(row[j + 1]!, next[j]!));
-        row = next;
-      }
-      return (2 * row[b.length]!) / (typed.length + b.length);
-    };
-    let best: string | undefined;
-    let top = 0;
-    for (const n of names) {
-      const r = ratio(n);
-      if (r >= 0.6 && r > top) [best, top] = [n, r];
-    }
-    return best;
-  };
   // The command meant, as the agent reads it: first in the hint, and as error.data.did_you_mean.
   const meant = (command: string | undefined, hint: string, message: string, person: string): CliError =>
     Object.assign(
@@ -137,14 +142,18 @@ function notACommand(words: readonly string[], helpRequest = false, options: rea
     const other = helpRequest && (head === "upgrade" || head === "self-update")
       ? { command: "version", person: "Try: rightnow version --help" }
       : otherName(head ?? "");
-    const close = near(head ?? "", [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])]);
+    const heads = [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])];
+    const close = near(head ?? "", heads);
     // A command reaches here only through `rightnow help` (help run extra): it points at its own help, never at itself.
     const guess = close === undefined || close === "help" || close === head ? undefined : close;
-    const person = other?.person ?? (close === undefined || close === "help" ? "Try: rightnow --help" : close === head ? `Try: rightnow ${close} --help` : `Did you mean: rightnow ${close}`);
+    // Two letters that changed places are the likelier slip, so a person is offered that name first.
+    const likely = personsScreen() ? near(head ?? "", heads, true) : close;
+    const person = other?.person ?? (likely === undefined || likely === "help" ? "Try: rightnow --help" : likely === head ? `Try: rightnow ${likely} --help`
+      : personsScreen() ? `Did you mean:\n  ${ownLine(likely)}` : `Did you mean: rightnow ${likely}`);
     // The word is quoted back only when it reads as one (args.ts wordShown): a key pasted there never is.
     const shown = wordShown(head ?? "");
     const command = other === undefined ? guess : other.command;
-    return planningHelp(command ?? "", options, meant(command, "Run `rightnow --help` for the list.", shown === null ? "A word given is not a rightnow command." : `"${shown}" is not a rightnow command.`, person));
+    return planningHelp(command ?? "", options, meant(command, other?.hint ?? "Run `rightnow --help` for the list.", shown === null ? "A word given is not a rightnow command." : `"${shown}" is not a rightnow command.`, person));
   }
   const list = group.map((c) => `rightnow ${c.words.join(" ")}`).join(", ");
   const subs = groupInOrder(head!).map((c) => c.words.slice(1).join(" "));
@@ -193,6 +202,7 @@ function commandOf(head: readonly string[]): ReturnType<typeof find> {
  * let finish first, the way the process always ends (settled).
  */
 function closedPipe(e: NodeJS.ErrnoException): void {
+  if (readerGone()) return;
   if (e?.code !== "EPIPE") throw e;
   void settled().then(() => process.exit(EXIT.ok));
 }
@@ -273,6 +283,7 @@ function stopTraceRead(io: Io, command: string): number {
  * cleanup or record an already launched worker before exiting, even after a second press.
  * Other kit steps and trace record keep their own
  * (they pass the stop to the engine's process group, or hold it until a file is written). null for any other command.
+ * While `io.holds` stands programs of ours work on this computer inside `optimize`, and no press and no signal exits.
  */
 export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<string, unknown>, sig: Interrupts = PROCESS_INTERRUPTS) {
   const order = words.length === 1 && words[0] === "optimize";
@@ -293,10 +304,12 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
   let writing: AbortController | undefined;
   const leave = (): void => {
     if (writing) return writing.abort();
+    // What works on this computer is ended first, and a run that somebody paid for stands: nobody pressed anything.
+    if (io.holds !== undefined) return stop.abort(LEFT);
     if (forced) return;
     forced = true;
     stop.abort();
-    if (order) emit(io, stoppedHere("optimize", null, io.order, io));
+    if (order) emit(io, stoppedHere("optimize", null, io.order, io, flags));
     if (bench) stopBenchmark(io);
     if (traceRead) stopTraceRead(io, words.join(" "));
     sig.exit(STOPPED_EXIT);
@@ -304,7 +317,9 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
   const press = (): void => {
     // runStep stops the entire foreground group and discards a partial result.
     // Never force an exit that could strand that group or interrupt a home swap.
-    if (kitOperation && !writing) return stop.abort();
+    // One press ends no paid run that works on this computer: the first one only says so.
+    if (io.holds !== undefined && !writing && io.counts?.() === false) return;
+    if ((kitOperation || io.holds !== undefined) && !writing) return stop.abort();
     if (writing || stop.signal.aborted) return leave();
     stop.abort();
     if (order && io.order === "submitting") {
@@ -331,7 +346,8 @@ export function ctrlC(io: Io, words: readonly string[], flags: ReadonlyMap<strin
  * The validated read owns its continuation. Before validation there is no safe command to replay.
  * Only a cancellation known to precede sending can rule out submission.
  */
-export function stoppedHere(command: string, e: unknown, order?: Io["order"], io?: Pick<Io, "entry" | "json">): Result {
+export function stoppedHere(command: string, e: unknown, order?: Io["order"], io?: Pick<Io, "entry" | "json">,
+  flags: ReadonlyMap<string, unknown> = new Map()): Result {
   const m = marks();
   if (command === "kit status") {
     return { command, exit: "stopped", data: { stopped: true },
@@ -352,8 +368,9 @@ export function stoppedHere(command: string, e: unknown, order?: Io["order"], io
         text: `${m.going} Stopped waiting after a rate limit. RightNow did not accept this request.` };
     }
     const unsent = order === "preparing" || (order === undefined && e instanceof CliError && e.code === "call_cancelled");
-    const said = unsent ? "Stopped waiting. No order was submitted." : "Stopped waiting. Do not submit again. Confirm the original workspace and run ID.";
-    return { command, exit: "stopped", data: { stopped: true, ...(unsent ? { asked: false } : { started: null, start_unconfirmed: true }) }, text: `${m.going} ${said}` };
+    const lost = lostStart(Object.fromEntries(flags));
+    const said = unsent ? "Stopped waiting. No order was submitted." : `Stopped waiting.\n${lost.person}`;
+    return { command, exit: "stopped", data: { stopped: true, ...(unsent ? { asked: false } : { started: null, start_unconfirmed: true, next_step: lost.hint }) }, text: `${m.going} ${said}` };
   }
   return { command, exit: "stopped", data: { stopped: true }, text: `${m.going} Stopped. No stop request was sent.` };
 }
@@ -393,6 +410,20 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   const bareVersion = argv.length === 1 && argv[0] === "--version";
   const json = asked(head, "json") || (agentShell() && !asked(head, "human") && !bareVersion);
   const io = processIo(json);
+  if (argv.length === 1 && argv[0] === "--interactive") return screensOnce(io, interrupts);
+  const does = () => answer(argv, head, afterEnd, server, bareVersion, json, io, interrupts);
+  return !server && screensHere(io, process.env) ? onPersonsScreen(flagsIn(head), does) : does();
+}
+
+/** `rightnow --interactive` (interactive.ts). An agent with a mark of its own, a pipe, --json and CI are refused like any flag that is not theirs. */
+function screensOnce(io: Io, interrupts: Interrupts): Promise<number> | number {
+  if (!personalTerminal(io, process.env) && !editorTerminal(io, process.env)) return emitError(io, "help", usage(INTERACTIVE.person, INTERACTIVE.person_step));
+  return withScreens(() => main([], interrupts));
+}
+/** The flags of a line by their names. */
+const flagsIn = (head: readonly string[]): string[] => head.filter(a => a.startsWith("--")).map(a => a.slice(2).split("=")[0]!);
+
+async function answer(argv: readonly string[], head: readonly string[], afterEnd: boolean, server: boolean, bareVersion: boolean, json: boolean, io: Io, interrupts: Interrupts): Promise<number> {
   if (settleNetwork() && !server && !bareVersion) {
     if (json) event(io, { event: "certificate_checks_kept", variable: "NODE_TLS_REJECT_UNAUTHORIZED" });
     else io.err("NODE_TLS_REJECT_UNAUTHORIZED=0 is ignored: rightnow always checks certificates. For a company certificate, set NODE_EXTRA_CA_CERTS to its file.");
@@ -428,8 +459,18 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
     }
+    // A person alone gets the first screen, and what they pick there runs as if they had typed it. An agent that opened a
+    // terminal of its own is no person (profiles.ts personHere), and the first screen knows nothing of a selected profile. In an
+    // editor's terminal it opens for the one call that asked for it (interactive.ts), and what acts on the computer still asks personHere.
+    if (argv.length === 0 && personsScreen() && !process.env.RIGHTNOW_PROFILE && (personHere(io, process.env) || (screensAsked() && editorTerminal(io, process.env)))) {
+      const next = await homeHere(io);
+      return typeof next === "number" ? next : onPersonsScreen(flagsIn(next), () => answer(next, next, false, false, false, json, io, interrupts));
+    }
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. The whole list only where help was asked for.
-    return emit(io, asked(head, "help") || head.includes("-h") ? helpResult(COMMANDS, helpText()) : firstAnswer());
+    if (asked(head, "help") || head.includes("-h")) return emit(io, helpResult(COMMANDS, helpText()));
+    const plain = firstAnswer();
+    // Nobody is taken for a person here. Whoever is one reads how to say it, once.
+    return emit(io, argv.length === 0 && editorTerminal(io, process.env) && !screensAsked() ? { ...plain, text: `${plain.text}\n\n${fitHint(INTERACTIVE.asks, Math.min(80, process.stdout.columns ?? 80))}` } : plain);
   }
   if (first === "help") {
     // help reads its words and --json, --human and --help: any other flag is refused, as every command refuses one.
@@ -478,8 +519,12 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
       if (mode === "run-only") selection = readRunOnly(p);
       // The entry an agent's host takes, with this binary's own path: printed, never written into a host's settings.
       if (config) {
+        await heldToNpm();
         const entry = selection ? runOnlyEntry(selection) : mcpEntry(process.execPath, process.platform, mode);
-        return emit(io, { command: "mcp", data: entry, text: JSON.stringify(entry) });
+        // npm's command is found on PATH, where another copy can come first. The entry alone does not say so.
+        const byName = !selection && entry.mcpServers.rightnow.command !== process.execPath;
+        if (byName && !io.json) io.err(`This entry starts the rightnow that comes first on PATH.\nIt was printed by ${VERSION} at\n  ${process.execPath}\nIf rightnow version shows another one, start that copy instead.`);
+        return emit(io, { command: "mcp", data: byName ? { ...entry, printed_by: { version: VERSION, path: process.execPath }, note: "This entry starts the rightnow that comes first on PATH. Compare rightnow version --json with printed_by.version before you use it. If they differ, ask the person which copy to use." } : entry, text: JSON.stringify(entry) });
       }
     } catch (e) {
       return emitError(io, "mcp", e instanceof CliError ? planningHelp("mcp", head, e) : describeUnexpected(e));
@@ -569,7 +614,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
         };
       }
     }
-    const result = await runWithProfile(profile, io, () => found.cmd.run(parsed!, io));
+    const result = await saysWhenSlow(name, parsed!, io, () => runWithProfile(profile, io, () => found.cmd.run(parsed!, io)));
     if (pipeExit !== undefined) {
       // A stopped watch cannot put its recovery line in the blocked pipe. A closed reader exits quietly.
       const resume = result.next?.[0];
@@ -593,7 +638,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
     // Kit operations own their cancellation. Never hide an uncertain send, identity
     // failure or a completed worker's result under a generic stop message.
     if (stop?.stopped() && !stop.keepDelivered && !isRunMismatch(e)) {
-      emit(io, stoppedHere(name, e, io.order, io));
+      emit(io, stoppedHere(name, e, io.order, io, parsed?.flags));
       return STOPPED_EXIT;
     }
     // Never suggest a service call for a malformed preview or a check with unread flags after --.
@@ -615,13 +660,13 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
           "Keep --dry-run. Use one --gpu with comma-separated choices.\nFor example, --gpu a:1,b:2\nNothing was sent."));
       }
       const missingModel = !afterEnd && parsed?.words.length === 1;
-      if (missingModel) return emitError(io, name, withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed)));
+      if (missingModel) return emitError(io, name, withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed));
       return emitError(io, name, usage(e.message, "Keep --dry-run for a local preview. Nothing was sent."));
     }
     // A command that orders signs in again with a sign-in that may order, in the call's workspace (core/human.ts forOrder).
     const workspace = parsed?.flags.get("workspace");
     const terminal = !io.json && io.tty?.out === true && io.tty.err === true;
-    return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed)) : describeUnexpected(e),
+    return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed) : describeUnexpected(e),
       found.cmd.words, typeof workspace === "string" ? workspace : undefined, parsed?.flags, terminal));
   } finally {
     // A full pipe can still hold the only reply. Keep the original handlers through cleanup
@@ -633,6 +678,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
 
 
 if (import.meta.main) {
+  closeOwnConsole();
   // The CLI a detached verify runs as (kit verify --detach) has no terminal to lose: a hangup does not stop it.
   if (process.env[DETACHED_ENV] === "1") process.on("SIGHUP", () => {});
   // The sign-in keeper (login --json, RIGHTNOW_LOGIN_KEEPER) waits on the browser the same way: the terminal that

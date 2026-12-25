@@ -1,6 +1,8 @@
 import { VERSION } from "../src/core/version.ts";
+import { OPENING } from "../src/opening.ts";
 
-export { TARGETS } from "../src/core/platform-targets.ts";
+import { TARGETS } from "../src/core/platform-targets.ts";
+export { TARGETS };
 
 /**
  * The flags every release binary is compiled with (build.ts), after `bun build --compile`. A compiled Bun binary loads
@@ -11,6 +13,13 @@ export const COMPILE_FLAGS: readonly string[] = Object.freeze([
   "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json",
   "--minify", "--sourcemap=none",
 ]);
+
+/**
+ * Leaves the road that is closed (src/own) out of what a release carries, for as long as src/opening.ts opens
+ * nothing: src/own/road.ts reads this name. That one line puts the road into the next build by itself.
+ */
+export const CLOSED_ROAD: readonly string[] = Object.freeze(["--define", "OWN_ROAD_LEFT_OUT=true"]);
+export const ROAD_FLAGS: readonly string[] = OPENING === null ? CLOSED_ROAD : Object.freeze([]);
 
 /**
  * What no compile flag covers (Bun 1.4.2): the variables Bun reads from the environment before the binary's own code
@@ -49,6 +58,8 @@ export const TOOL_FILES: readonly string[] = ["verify-packages.py", "launcher.cj
 export const placeOf = (file: string): string => (file === "launcher.cjs" ? "npm/launcher.cjs" : file);
 
 export const binaryName = (platform: string): string => `rightnow-${platform}${platform.startsWith("windows") ? ".exe" : ""}`;
+/** Every file a build's SHA256SUMS lists, in the order the origin check is given them. */
+export const RELEASE_NAMES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", GUIDE_FILE, BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES];
 
 /** The release a release script works on: `--version <x.y.z>`, else this checkout's own (src/core/version.ts). */
 export function versionArg(argv: readonly string[] = process.argv.slice(2)): string {

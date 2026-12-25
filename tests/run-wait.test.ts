@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { OWN_ROAD } from "../src/own/ship.ts";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Session } from "../src/auth/session.ts";
 import { find } from "../src/commands.ts";
 import { CliError, runPage } from "../src/core/errors.ts";
 import { parse } from "../src/core/args.ts";
-import { BEFORE_START, emit, fitHint, MCP_CALL_WAIT_S, type Io, type Next } from "../src/core/output.ts";
+import { realClock } from "../src/core/clock.ts";
+import { hfThere } from "../src/core/packages.ts";
+import { BEFORE_START, beforeStart, emit, fitHint, MCP_CALL_WAIT_S, type Io, type Next } from "../src/core/output.ts";
 import { callTool, INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, toolList, waitCapOf } from "../src/mcp.ts";
 import { kitPullCommand, NO_GAIN_TEXT, NO_GAIN_TEXT_PAGE, noGainText, FAILED_TEXT, FAILED_TEXT_PAGE, failedText, OUTCOME_EXIT, OUTCOMES, outcomeOf, readRun, RUN_POLL_MS, WAIT_ENDED, waitForRun, type WaitClock, type Waited } from "../src/remote.ts";
 import { EXIT } from "../src/core/errors.ts";
@@ -14,6 +17,12 @@ import { servesKits } from "../src/core/agent.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
 import { fakeMeasuredOffer, measuredOffer } from "./measured-offer.ts";
+import { personWait } from "./person-wait.ts";
+
+// The words of a release without the road to a person's own computer. With it: same-as-the-page.test.ts.
+const roadHere = OWN_ROAD.open;
+beforeAll(() => { OWN_ROAD.open = false; });
+afterAll(() => { OWN_ROAD.open = roadHere; });
 
 /**
  * `rightnow run <id> --wait`: it reads the run, then waits until the run moves, settles, or the time is up, and says
@@ -415,7 +424,7 @@ describe("rightnow run --wait through the binary", () => {
     expect(r.doc.next.map((n: { tool: string }) => n.tool)).toEqual([servesKits() ? "rightnow_kit_pull" : "rightnow_deploy"]);
     const plain = await cli(["run", "run_cli0002", "--json"]);
     // No run minutes beside the run's money: RightNow's run_minutes is never handed on.
-    expect(Object.keys(plain.doc.data)).toEqual(["id", "order", "state", "kit_state", "waiting_on", "held_at", "trace", "result", "kit", "step", "run_url", "withdrawn_reason", "declined_reason", "terms_version", "under_review"]);
+    expect(Object.keys(plain.doc.data)).toEqual(["id", "order", "state", "kit_state", "waiting_on", "held_at", "trace", "result", "kit", "step", "run_url", "withdrawn_reason", "declined_reason", "terms_version", "under_review", "say", "next_step"]);
   });
 
   test("a person's step and how a wait ended on it show in a pipe too, on stdout, and the JSON's pay block names the one wait line", async () => {
@@ -426,12 +435,14 @@ describe("rightnow run --wait through the binary", () => {
     expect(t.out).toMatch(new RegExp(`^${esc(marks().wait)} Stopped waiting after \\d+ s: the next step is yours\\.\\n${esc(fitHint(BEFORE_START, 80))}\\n${esc(marks().wait)} Your step: pay on the run's page\\.$`, "m"));
     const j = await cli(["run", "run_cli0005", "--wait", "--until", "done", "--timeout", "1", "--json"]);
     const hash = createHash("sha256").update(runPage("run_cli0005")).digest("hex");
-    const settings = waitSettings(j.doc.next.at(-1));
+    const wait = personWait(j.doc);
+    const settings = waitSettings(wait);
     expect(j.doc.human).toEqual({ action: "pay", run: "run_cli0005", link: "https://www.rightnowai.co/dashboard/optimizations/run_cli0005",
       say: BEFORE_START + " Pay for the run on its page, https://www.rightnowai.co/dashboard/optimizations/run_cli0005. The run starts after you pay, and your agent follows it from there.",
-      wait_command: `rightnow run run_cli0005 --wait --until done --timeout 1 --run-page-sha256 ${hash} --run-settings ${settings} --json` });
-    // human.wait_command and next name the same wait: one line, never three.
-    expect(j.doc.next.at(-1).argv.join(" ")).toBe(j.doc.human.wait_command);
+      after_they_pressed: { command: `rightnow run run_cli0005 --wait --until done --timeout 1 --run-page-sha256 ${hash} --run-settings ${settings} --news-exit 0 --json`,
+        tool: "rightnow_run", arguments: { id: "run_cli0005", wait: true, until: "done", timeout: 1, "run-page-sha256": hash, "run-settings": settings } } });
+    // One wait line, in the block: next offers none beside it.
+    expect(j.doc.next).toBeUndefined();
     expect(j.doc.data.outcome).toBe("payment");
     // The step the run already waits on is said once, at the wait's start, as one event line: never again while it waits.
     expect(j.err.trim().split("\n").map((l: string) => JSON.parse(l))).toEqual([{ event: "run_waits_on_person", action: "pay", link: "https://www.rightnowai.co/dashboard/optimizations/run_cli0005", before_start: BEFORE_START }]);
@@ -499,6 +510,13 @@ describe("rightnow run --wait through the binary", () => {
       expect(r.doc.error.code).toBe("usage");
     }
   });
+
+  test("the corrected wait stays in the workspace that the call named", async () => {
+    const r = await cli(["run", "run_cli0003", "--until", "done", "--workspace", "studio", "--workspace-id", "ws_test01", "--json"]);
+    expect([r.code, r.doc.error.message]).toEqual([2, "--until goes with --wait."]);
+    // The ID binds the call, so the line needs no name beside it.
+    for (const part of ["--wait", "--until done", "--workspace-id ws_test01"]) expect(r.doc.error.hint).toContain(part);
+  });
 });
 
 describe("a ready kit's next, by the machine that reads it", () => {
@@ -525,7 +543,7 @@ describe("a ready kit's next, by the machine that reads it", () => {
     const id = "run_where001";
     api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", step: "pull_kit", kit: { kit_id: "kit_current", state: "ready" } });
     const deployNext = { argv: ["rightnow", "deploy", id, "--expect-kit", "kit_current", "--no-send", "--json"], tool: "rightnow_deploy",
-      arguments: { id, "expect-kit": "kit_current", "no-send": true } };
+      arguments: { id, "expect-kit": "kit_current", "no-send": true }, run_on: "the Linux machine with the GPUs" };
     // A run read, and a wait for the end that finds the kit ready.
     for (const args of [["run", id], ["run", id, "--wait", "--until", "done"]]) {
       const laptop = await readHere(args, false);
@@ -535,6 +553,7 @@ describe("a ready kit's next, by the machine that reads it", () => {
       // On a Linux machine with a GPU nothing changes: the pull into ~/rightnow/RUN is the Next line.
       const gpu = await readHere(args, true);
       expect(gpu.r.next?.[0]?.tool).toBe("rightnow_kit_pull");
+      expect(gpu.r.next?.[0]).not.toHaveProperty("run_on");
       expect(gpu.r.next?.[0]?.arguments).toMatchObject({ id, refresh: true, "no-send": true });
       expect(gpu.out).toContain(`Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --expect-kit kit_current --no-send`);
       expect(gpu.out).not.toContain("Linux machine with the GPUs");
@@ -591,6 +610,152 @@ describe("rightnow run --wait on a person's terminal", () => {
     }
   }
   const page = (id: string) => `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`;
+
+  test("a run on their own GPUs that waits for its owner says that place's words about money, on the terminal, in JSON and in the event", async () => {
+    const id = "run_ownpay1", waits = (code: string, more: object) => ({ state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage(id), step: { code, who: "owner", until_utc: null }, ...more });
+    try {
+      for (const code of ["pay_run", "start_run", "add_funds"]) for (const [more, theirs] of [[{ runs_on: "theirs" }, true], [{ runs_on: "ours" }, false], [{}, false]] as const) {
+        api.runAnswers.set(id, waits(code, more));
+        const label = `${code} ${JSON.stringify(more)}`, words = ["run", id, "--wait", "--until", "done", "--timeout", "1"];
+        const t = await waitHere(words, { out: true, err: true });
+        expect(t.err.split(fitHint(beforeStart(theirs), 80)), label).toHaveLength(2);
+        expect(t.err + t.out, label).not.toContain(fitHint(beforeStart(!theirs), 80));
+        // And in the one answer without a wait.
+        const one = await waitHere(["run", id], { out: true, err: true });
+        expect((one.out + one.err).replace(/\s+/g, " "), label).toContain(beforeStart(theirs));
+        expect((one.out + one.err).replace(/\s+/g, " "), label).not.toContain(beforeStart(!theirs));
+        const j = await cli([...words, "--json"]);
+        expect(j.doc.human.say, label).toStartWith(`${beforeStart(theirs)} `);
+        expect(j.err.trim().split("\n").map((l: string) => JSON.parse(l)).filter((e: { event: string }) => e.event === "run_waits_on_person").map((e: { before_start: string }) => e.before_start), label).toEqual([beforeStart(theirs)]);
+      }
+    } finally { api.runAnswers.delete(id); }
+  // Nine times two real waits of a second each, on a machine that others use too.
+  }, 60_000);
+
+  test("a run on the person's own machine: a wait says at its start and its end how it goes on, to a person and to an agent", async () => {
+    let named: object = {};
+    const id = "run_ttyown1", going = (own_run: object) => ({ state: "measuring", kit_state: "locked", waiting_on: "none", step: { code: "measuring", who: "us" }, runs_on: "theirs", own_run, ...named });
+    const AWAY = ["Your machine does not answer.", "Open its window. The run goes on where it stopped.", "The run's page shows the command for that machine."];
+    api.runAnswers.set(id, going({ state: "away" }));
+    // The command waits on the real clock, which stands still here but for its sleeps. The machine comes back meanwhile.
+    let t = 0, then = "working", more: object = {};
+    const clocks = [spyOn(realClock, "now").mockImplementation(() => 1_800_000_000_000 + t), spyOn(realClock, "mono" as "now").mockImplementation(() => t),
+      spyOn(realClock, "sleep").mockImplementation(async ms => { t += ms; api.runAnswers.set(id, going({ state: then, ...more })); })];
+    try {
+      const back = await waitHere(["run", id, "--wait", "--timeout", "30"], { out: false, err: true });
+      expect(back.err).toContain(["machine away, kit not ready", ...AWAY.map(line => `  ${line}`)].join("\n"));
+      expect(back.out).toMatch(/Moved after \d+ s \(it was machine away\)\./);
+      expect(back.out).not.toContain("does not answer");
+      then = "away";
+      const gone = await waitHere(["run", id, "--wait", "--timeout", "30"], { out: false, err: true });
+      expect(gone.err.split(AWAY[0]!)).toHaveLength(2);
+      expect(gone.out).toMatch(/Moved after \d+ s \(it was running\)\./);
+      for (const line of AWAY) expect(gone.out).toContain(line);
+      // Nothing is measured now, and there may be something to do.
+      expect(gone.out).not.toMatch(/the run measures|nothing for you to do/);
+      // A wait for the end comes back too: when it does not answer, and when it has not taken the run.
+      for (const [first, stays] of [["working", "away"], ["waiting", "waiting"]] as const) {
+        api.runAnswers.set(id, going({ state: first }));
+        then = stays;
+        const told = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "900"], { out: false, err: true });
+        expect(told.code, stays).toBe(7);
+        expect(told.r.data, stays).toMatchObject({ outcome: "machine", settled: false, own_run: { state: stays }, next_step: "Tell the person data.own_note now: the run waits for that. Then run next." });
+        expect(told.out, stays).toMatch(/Stopped waiting after [\d a-z]+: the run needs you at your own machine\./);
+        expect(told.r.next?.[0]?.argv.slice(1, 6), stays).toEqual(["run", id, "--wait", "--until", "done"]);
+        expect(told.out).not.toContain("time limit");
+      }
+      // A look through the model's files that lasts is the same: the page of the run says nothing of it, so the end does.
+      api.runAnswers.set(id, going({ state: "checking" }));
+      then = "checking";
+      const looks = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "900"], { out: false, err: true });
+      expect(looks.code).toBe(7);
+      expect(looks.out).toMatch(/the run needs you at your own machine\.\n  Your machine takes the run once the model is on it and its GPU is free\.\n  Keep its window open: it says what is missing\.\nNext: /);
+      // With the model's name the line that gets missing files stands there too. A machine that is away needs its window first.
+      named = { model: "org/a-model", hf_revision: "c".repeat(40) };
+      for (then of ["checking", "waiting", "away"]) {
+        api.runAnswers.set(id, going({ state: then === "away" ? "working" : then }));
+        const gets = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "900"], { out: false, err: true }), line = hfThere("org/a-model", "c".repeat(40));
+        expect(gets.out.includes(`\n  If files of the model are missing there, this line gets them:\n  ${line}\n`), then).toBe(then !== "away");
+        expect((gets.r.data as { next_step: string }).next_step.includes(`this line gets them on that computer: ${line} Then run next.`), then).toBe(then !== "away");
+      }
+      // It let go of the run because the model was not there: said so, with that line, for whoever waits and whoever only reads.
+      const hour = { away_why: "model_never_came", returns_by_utc: "2027-01-15T09:00:00Z" }, line = hfThere("org/a-model", "c".repeat(40));
+      const GONE = ["The model was not ready on your machine, so it let go of the run.", "Get the model there, then run the command there again. The same run goes on.", "If it does not come back by 2027-01-15 09:00 UTC, the run ends.", AWAY[2]!];
+      then = "away";
+      more = hour;
+      const GET = `Tell the person data.own_note now: the run waits for that. This line gets the model on that computer: ${line} Then run next.`;
+      for (const [words, own_run, says] of [[["--wait", "--until", "done", "--timeout", "900"], { state: "working" }, GONE], [[], { state: "away", ...hour }, GONE],
+        // A list or a short read names no hour, so the hour itself is said.
+        [[], { state: "away", away_why: hour.away_why }, [...GONE.slice(0, 2), "It ends if that takes longer than an hour.", AWAY[2]!]]] as const) {
+        api.runAnswers.set(id, going(own_run));
+        const gone = await waitHere(["run", id, ...words], { out: false, err: true }), name = `${words.length}\n${gone.out}\n${gone.err}`;
+        expect(gone.out.split([...says.map(x => fitHint(`  ${x}`, 80)), "  This line gets the model there:", `  ${line}`].join("\n")), name).toHaveLength(2);
+        expect(gone.r.data, name).toMatchObject({ own_note: says.join(" "), next_step: GET, own_run: { state: "away", away_why: "model_never_came" }, ...(words.length && { outcome: "machine" }) });
+        expect(`${gone.out}${gone.err}`, name).not.toMatch(/does not answer|network|If files of the model are missing/);
+      }
+      // Any other word there, or that word beside another state, is left out and the plain sentence stands.
+      for (const own_run of [{ state: "away", away_why: "a_new_word" }, { state: "away", away_why: ["model_never_came"] }, { state: "away", away_why: true }]) {
+        api.runAnswers.set(id, going(own_run));
+        const plain = await waitHere(["run", id], { out: false, err: true });
+        expect((plain.r.data as { own_run: object }).own_run).toEqual({ state: "away" });
+        expect(plain.out).toContain(AWAY[0]!);
+        expect(plain.out).not.toContain(line);
+      }
+      for (const state of ["working", "waiting", "resting"]) {
+        api.runAnswers.set(id, going({ state, away_why: "model_never_came" }));
+        expect((await waitHere(["run", id], { out: false, err: true })).r.data, state).not.toHaveProperty("own_run.away_why");
+      }
+      named = more = {};
+      api.runAnswers.set(id, going({ state: "away" }));
+      const was = { ...process.env };
+      Object.assign(process.env, { RIGHTNOW_API_URL: api.url, RIGHTNOW_TOKEN: TOKEN });
+      const agent = (await callTool(find(["run"])!.cmd, { id }).finally(() => {
+        for (const k of ["RIGHTNOW_API_URL", "RIGHTNOW_TOKEN"]) if (was[k] === undefined) delete process.env[k]; else process.env[k] = was[k];
+      })) as any;
+      expect(agent.structuredContent.data).toMatchObject({ state: "measuring", own_run: { state: "away" }, own_note: AWAY.join(" ") });
+      expect(agent.structuredContent.data.next_step).toBe("Tell the person data.own_note now: the run waits for that. Then run next.");
+      // A machine that was lent a moment ago takes the run by itself, so nobody is told to do something in its first minutes.
+      api.runAnswers.set(id, going({ state: "waiting" }));
+      Object.assign(process.env, { RIGHTNOW_API_URL: api.url, RIGHTNOW_TOKEN: TOKEN });
+      const early = (await callTool(find(["run"])!.cmd, { id }).finally(() => {
+        for (const k of ["RIGHTNOW_API_URL", "RIGHTNOW_TOKEN"]) if (was[k] === undefined) delete process.env[k]; else process.env[k] = was[k];
+      })) as any;
+      expect(early.structuredContent.data.own_note).toStartWith("Your machine takes the run once the model is on it");
+      expect(early.structuredContent.data).not.toHaveProperty("next_step");
+    } finally { for (const clock of clocks) clock.mockRestore(); }
+  });
+
+  test("a wait for the end hands the run back once when the person's own machine needs them, and goes on through all else", async () => {
+    const id = "run_ownneeds1", session = sessionFor(api.url);
+    const going = (own_run: object) => ({ state: "measuring", kit_state: "locked", waiting_on: "none", step: { code: "measuring", who: "us" }, runs_on: "theirs", own_run });
+    /** `then`: what its machine says from the first sleep on. How long that one wait took, in seconds. */
+    const outcomes: string[] = [];
+    const waited = async (first: object, then: object, capS = 900): Promise<number> => {
+      let t = 0;
+      api.runAnswers.set(id, going(first));
+      const clock: WaitClock = { now: () => t, sleep: async ms => { t += ms; api.runAnswers.set(id, going(then)); } };
+      const w = await waitForRun({ session, id, first: await readRun(session, id), capS, clock, until: "settled" });
+      outcomes.push(outcomeOf(w));
+      return w.waited_s;
+    };
+    const works = { state: "working" }, away = { state: "away" }, newer = { state: "resting", take_runner: "0.5.0" }, taken = { state: "waiting" };
+    // It does not answer, or it waits for a newer program: at once, whatever it did before.
+    for (const [first, then] of [[works, away], [works, newer], [taken, away], [away, newer], [newer, { ...newer, take_runner: "0.6.0" }]] as const) expect(await waited(first, then), JSON.stringify([first, then])).toBeLessThan(120);
+    expect(outcomes.splice(0)).toEqual(Array(5).fill("machine"));
+    // Who was told already is not told again by the next wait, and a rest that ends by itself needs nobody.
+    for (const [first, then] of [[away, away], [newer, newer], [works, works], [works, { state: "idle" }], [works, { state: "resting", rests_until_utc: "2027-01-15T10:00:00Z" }], [works, { state: "resting" }]] as const) expect(await waited(first, then), JSON.stringify([first, then])).toBe(900);
+    expect(outcomes.splice(0)).toEqual(Array(6).fill("timeout"));
+    // Right after a start it takes the run by itself, so a wait that begins with that word stands by for half a minute. After any
+    // other word RightNow says it because something is missing there, and the person hears it at once.
+    expect(await waited(taken, taken, 20)).toBe(20);
+    const late = await waited(taken, taken);
+    expect(late).toBeGreaterThanOrEqual(30);
+    expect(late).toBeLessThan(120);
+    for (const first of [works, { state: "checking" }, { state: "idle" }]) expect(await waited(first, taken), first.state).toBeLessThan(120);
+    // It took the run within that time: nobody is told anything.
+    expect(await waited(taken, works)).toBe(900);
+    expect(outcomes).toEqual(["timeout", "machine", "machine", "machine", "machine", "timeout"]);
+  });
 
   test("live on stderr: the run page, the wait, where the run stands and the person's step under their mark; the end on stdout", async () => {
     const id = "run_tty0001";
@@ -654,7 +819,7 @@ describe("rightnow run --wait on a person's terminal", () => {
 
   test("each step a person takes reads in its own words, within 80 columns, and an unspecified kit step gives no payment instruction", async () => {
     const cases: [string, Record<string, unknown>, string][] = [
-      ["run_tty0010", { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage("run_tty0010"), step: { code: "start_run", who: "owner", until_utc: null } }, "press Start on the run's page; your credit pays it"],
+      ["run_tty0010", { state: "waiting", kit_state: "locked", waiting_on: "payment", pay_url: runPage("run_tty0010"), step: { code: "start_run", who: "owner", until_utc: null } }, "press Start on the run's page; your balance pays it"],
       ["run_tty0011", { state: "confirmed", kit_state: "locked", step: { code: "kit_locked", who: "owner", until_utc: null } }, "this kit is locked. Check access on the run page"],
       ["run_tty0012", fakeMeasuredOffer(api, "run_tty0012", runPage("run_tty0012")), "buy the kit on the run's page"],
       ["run_tty0013", { state: "confirmed", kit_state: "locked" }, ""],
@@ -715,8 +880,8 @@ describe("waiting until a run is done (--until done)", () => {
     expect(outcomeOf(w({ state: "confirmed", kit_state: "payment_pending" }, false))).toBe("payment");
     expect(outcomeOf(w({ state: "measuring" }, false))).toBe("timeout");
     // still: RightNow says nothing moves on the run any more, in a state this CLI cannot read (wait-loop.test.ts).
-    expect([...OUTCOMES]).toEqual(["kit_ready", "verified", "no_gain", "failed", "ended", "payment", "timeout", "still", "stopped", "review", "question"]);
-    expect(Object.fromEntries(OUTCOMES.map((o) => [o, EXIT[OUTCOME_EXIT[o]]]))).toEqual({ kit_ready: 0, verified: 0, no_gain: 3, failed: 1, ended: 9, payment: 6, timeout: 7, still: 9, stopped: 130, review: 6, question: 7 });
+    expect([...OUTCOMES]).toEqual(["kit_ready", "verified", "no_gain", "failed", "ended", "payment", "timeout", "still", "stopped", "review", "question", "machine", "gpu_started", "first_faster"]);
+    expect(Object.fromEntries(OUTCOMES.map((o) => [o, EXIT[OUTCOME_EXIT[o]]]))).toEqual({ kit_ready: 0, verified: 0, no_gain: 3, failed: 1, ended: 9, payment: 6, timeout: 7, still: 9, stopped: 130, review: 6, question: 7, machine: 7, gpu_started: 7, first_faster: 7 });
   });
 
   test("through the binary the exit code follows the outcome, ok stays true, and the text says the outcome", async () => {
@@ -738,7 +903,7 @@ describe("waiting until a run is done (--until done)", () => {
     const t = await cli(["run", "run_until011", "--wait", "--until", "done", "--timeout", "1"]);
     expect(t.code).toBe(3);
     // No gain is an end with an outcome, not a failure: neutral, while a failed run keeps the failed mark.
-    expect(t.out).toContain(`${marks().going} This run is over: no gain confirmed.\n`);
+    expect(t.out).toContain(`${marks().going} This run is over: no faster version found.\n`);
     expect(t.out.split("\n").some((l) => l.startsWith(`${marks().failed} `))).toBe(false);
     expect(t.out).toContain(NO_GAIN_TEXT);
     const f = await cli(["run", "run_until012", "--wait", "--until", "done", "--timeout", "1"]);
@@ -748,7 +913,7 @@ describe("waiting until a run is done (--until done)", () => {
     // Not done yet: the same wait is named again, with the --timeout it was given.
     const later = await cli(["run", "run_until014", "--wait", "--until", "done", "--timeout", "1", "--json"]);
     const settings = waitSettings(later.doc.next.at(-1));
-    expect(later.doc.next.at(-1)).toMatchObject({ argv: ["rightnow", "run", "run_until014", "--wait", "--until", "done", "--timeout", "1", "--run-settings", settings, "--json"], tool: "rightnow_run", arguments: { id: "run_until014", wait: true, until: "done", timeout: 1, "run-settings": settings } });
+    expect(later.doc.next.at(-1)).toMatchObject({ argv: ["rightnow", "run", "run_until014", "--wait", "--until", "done", "--timeout", "1", "--run-settings", settings, "--news-exit", "0", "--json"], tool: "rightnow_run", arguments: { id: "run_until014", wait: true, until: "done", timeout: 1, "run-settings": settings } });
   }, 60_000);
 
   test("a withdrawn run ends neutral with its own exit code, never failed, and a run that ended names no wait again", async () => {
@@ -1159,19 +1324,22 @@ describe("rightnow_run over MCP", () => {
     try {
       const started = Date.now();
       // The test shortens the cap through the call's context (code); serve() never sets it.
-      const r = (await callTool(runCmd, { id: "run_mcp0001", wait: true, timeout: 3600 }, { waitCapS: 2 })) as any;
+      const r = (await callTool(runCmd, { id: "run_mcp0001", wait: true, timeout: MCP_RUN_WAIT_MAX_S }, { waitCapS: 2 })) as any;
       const ms = Date.now() - started;
       expect(r.isError).toBe(false);
       expect(ms).toBeLessThan(8_000);
       expect(r.structuredContent.data).toMatchObject({ changed: false, settled: false });
       const settings = waitSettings(r.structuredContent.next[0]);
-      expect(r.structuredContent.next).toEqual([{ argv: ["rightnow", "run", "run_mcp0001", "--wait", "--timeout", "3600", "--run-settings", settings, "--json"], tool: "rightnow_run", arguments: { id: "run_mcp0001", wait: true, timeout: 3600, "run-settings": settings } }]);
+      expect(r.structuredContent.next).toEqual([{ tool: "rightnow_run", arguments: { id: "run_mcp0001", wait: true, timeout: MCP_RUN_WAIT_MAX_S, "run-settings": settings } }]);
       // Its arguments take the tool's own types, so a host that checks them against the tool's schema sends them as given.
       const schema = (toolList() as any[]).find((t) => t.name === "rightnow_run").inputSchema.properties;
       for (const [k, v] of Object.entries(r.structuredContent.next[0].arguments)) expect(typeof v, k).toBe(schema[k].type);
       // Without a timeout past the plain cap, the same wait is named as before.
       const plain = (await callTool(runCmd, { id: "run_mcp0001", wait: true }, { waitCapS: 1 })) as any;
-      expect(plain.structuredContent.next).toEqual([{ argv: ["rightnow", "run", "run_mcp0001", "--wait", "--json"], tool: "rightnow_run", arguments: { id: "run_mcp0001", wait: true } }]);
+      expect(plain.structuredContent.next).toEqual([{ tool: "rightnow_run", arguments: { id: "run_mcp0001", wait: true } }]);
+      // More than one call may wait is refused in words, and the answer says how to wait longer: call again.
+      const long = (await callTool(runCmd, { id: "run_mcp0001", wait: true, timeout: 3600 })) as any;
+      expect(long.structuredContent.error).toMatchObject({ code: "usage", message: expect.stringMatching(/^timeout must be between [0-9]+ and 600\.$/), hint: expect.stringContaining("Repeat it with the same arguments") });
     } finally {
       restore();
     }
@@ -1215,13 +1383,13 @@ describe("rightnow_run over MCP", () => {
         process.env.RIGHTNOW_API_URL = url;
         process.env.RIGHTNOW_TOKEN = TOKEN;
         const started = Date.now();
-        const r = (await callTool(runCmd, { id, wait: true, timeout: 3600 }, { waitCapS: 2 })) as any;
+        const r = (await callTool(runCmd, { id, wait: true, timeout: MCP_RUN_WAIT_MAX_S }, { waitCapS: 2 })) as any;
         const ms = Date.now() - started;
         expect(ms, url).toBeLessThan(4_000);
         expect(r.isError).toBe(true);
         expect(r.structuredContent.error.code).toBe("network");
-        expect(r.structuredContent.error.hint).toContain(`rightnow run ${id} --wait`);
-        expect(r.structuredContent.next).toEqual([{ argv: ["rightnow", "run", id, "--wait", "--timeout", "3600", "--json"], tool: "rightnow_run", arguments: { id, wait: true, timeout: 3600 } }]);
+        expect(r.structuredContent.error.hint).toContain(`rightnow_run {id:"${id}"`);
+        expect(r.structuredContent.next).toEqual([{ tool: "rightnow_run", arguments: { id, wait: true, timeout: MCP_RUN_WAIT_MAX_S } }]);
       }
       await Bun.sleep(300);
       // The slow read was hung up on, not left running in the server; the busy one was not tried again.
@@ -1240,7 +1408,7 @@ describe("rightnow_run over MCP", () => {
     try {
       api.runAnswers.set("run_mcp0010", { state: "measuring" });
       const started = Date.now();
-      const r = (await callTool(runCmd, { id: "run_mcp0010", wait: true, until: "done", timeout: 3600 }, { waitCapS: 2 })) as any;
+      const r = (await callTool(runCmd, { id: "run_mcp0010", wait: true, until: "done", timeout: MCP_RUN_WAIT_MAX_S }, { waitCapS: 2 })) as any;
       expect(Date.now() - started).toBeLessThan(8_000);
       expect(r.isError).toBe(false);
       expect(r.structuredContent.data).toMatchObject({ settled: false, outcome: "timeout" });
@@ -1277,7 +1445,7 @@ describe("rightnow_run over MCP", () => {
     process.env.RIGHTNOW_NO_BROWSER = "1";
     try {
       const started = Date.now();
-      const r = (await callTool(find(["login"])!.cmd, { wait: 900 }, { waitCapS: 1 })) as any;
+      const r = (await callTool(find(["login"])!.cmd, { wait: MCP_CALL_WAIT_S }, { waitCapS: 1 })) as any;
       expect(Date.now() - started).toBeLessThan(3_000);
       expect(r.isError).toBe(true);
       expect(r.structuredContent.error.code).toBe("network");
@@ -1301,23 +1469,22 @@ describe("rightnow_run over MCP", () => {
     }
     const tool = (toolList() as any[]).find((t) => t.name === "rightnow_run");
     expect(Object.keys(tool.inputSchema.properties)).toEqual(["id", "workspace", "workspace-id", "status-only",
-      "revision", "run-model-sha256", "run-page-sha256", "run-settings", "wait", "timeout", "question-shown", "until"]);
+      "revision", "run-model-sha256", "run-page-sha256", "run-settings", "wait", "timeout", "question-shown", "told", "until"]);
     expect(tool.inputSchema.properties.revision.type).toBe("string");
     expect(tool.inputSchema.properties["run-model-sha256"].type).toBe("string");
     expect(tool.inputSchema.properties["run-settings"].type).toBe("string");
     expect(tool.inputSchema.required).toEqual(["id"]);
     expect(tool.inputSchema.properties.until.enum).toEqual(["done"]);
-    expect(tool.inputSchema.additionalProperties).toBe(false);
     expect(tool.inputSchema.properties.timeout.description).toContain(`at most ${MCP_CALL_WAIT_S} s`);
     expect(tool.inputSchema.properties.timeout.description).toContain(`at most ${MCP_RUN_WAIT_MAX_S}`);
     expect(MCP_CALL_WAIT_S).toBe(50);
-    expect(INSTRUCTIONS).toContain('rightnow_run {id, "workspace-id":WORKSPACE_ID, workspace:SLUG, wait:true}');
-    expect(INSTRUCTIONS).toContain(`call rightnow_run {id, "workspace-id":WORKSPACE_ID, workspace:SLUG, wait:true, until:"done"} again while data.settled is false`);
-    expect(INSTRUCTIONS).toContain(`give timeout (at most ${MCP_RUN_WAIT_MAX_S})`);
+    expect(INSTRUCTIONS).toContain('rightnow_run {id, "workspace-id":WORKSPACE_ID, wait:true}');
+    expect(INSTRUCTIONS).toContain(`Call rightnow_run {id, "workspace-id":WORKSPACE_ID, wait:true, until:"done"} again while data.settled is false`);
+    expect(INSTRUCTIONS).toContain(`for at most ${MCP_RUN_WAIT_MAX_S / 60} minutes in all`);
     // The person's step is shown once, and a clearing payment is no step of theirs.
     expect(INSTRUCTIONS).toContain("Show a human block once per step");
     expect(INSTRUCTIONS).toContain("kit_clearing");
-    expect(INSTRUCTIONS).toContain("Read human first, then error, then next.");
+    expect(INSTRUCTIONS).toContain("Do show_first before any other call: write it to the person and end your turn. Call human.after_they_pressed only once they say that it is done. Without show_first read error, then next.");
     expect(INSTRUCTIONS).not.toMatch(/[;–—]/);
     // run's own help reads the same way: no semicolon and no dash in what it prints.
     for (const text of [runCmd.summary, ...runCmd.params.map((p) => p.description)]) expect(text).not.toMatch(/[;–—]/);
@@ -1332,7 +1499,7 @@ describe("rightnow_run over MCP", () => {
     process.env.RIGHTNOW_NO_BROWSER = "1";
     try {
       const started = Date.now();
-      const r = (await callTool(find(["login"])!.cmd, { wait: 900 }, { waitCapS: 1 })) as any;
+      const r = (await callTool(find(["login"])!.cmd, { wait: MCP_CALL_WAIT_S }, { waitCapS: 1 })) as any;
       expect(Date.now() - started).toBeLessThan(8_000);
       expect(r.isError).toBe(false);
       expect(r.structuredContent.data.state).toBe("pending");
@@ -1367,17 +1534,16 @@ describe("the one job on the run detail and the kit per GPU type", () => {
     kits: [{ gpu_kind: "b200", kit_id: "3f1c2a8e-0b1d-4c5e-9f2a-7d6e5c4b3a21", state: "ready", band: null }, { gpu_kind: "h200", kit_id: null, state: "locked", band: null }],
   };
 
-  test("an unavailable hourly GPU cost stays visible once below the results, and null in JSON", async () => {
+  test("an hourly GPU cost that nobody gave is no column and no sentence, and null in JSON", async () => {
     const id = "run_empty_cost";
     api.runAnswers.set(id, { state: "confirmed", kit_state: "locked" });
     const fit_table = ONE_JOB.fit_table.map(row => ({ ...row, cents_per_hour: 987600, cents_per_hour_source: "default" }));
     api.detailAnswers.set(id, { ...ONE_JOB, fit_table });
     try {
       const text = (await cli(["run", id])).out;
-      expect(text).toContain("stock ms a token");
-      expect(text).not.toContain("$ an hour");
-      expect(text.match(/Your hourly GPU cost is unavailable\./g)).toHaveLength(1);
-      expect(text.indexOf("Your hourly GPU cost")).toBeGreaterThan(text.indexOf("GPUs needed"));
+      expect(text).toContain("stock ms per token");
+      expect(text).not.toContain("USD an hour");
+      expect(text).not.toContain("hourly GPU cost");
       const json = await cli(["run", id, "--json"]);
       expect(json.doc.data.one_job.fit_table.map((r: { cents_per_hour: unknown }) => r.cents_per_hour)).toEqual([null, null]);
       expect(text).not.toContain("9876.00");
@@ -1414,7 +1580,7 @@ describe("the one job on the run detail and the kit per GPU type", () => {
       best_fit: { gpu_kind: "b200", gpu_count: 1, reason: "lowest_cost_meeting_target" },
       fit_table: [
         { gpu_kind: "b200", gpu_count: 1, stock_ms: 14.2, ours_ms: 11.6, verdict: "meets", gpus_needed: 1, cents_per_hour: 1700, source: "their" },
-        { gpu_kind: "h200", gpu_count: 1, stock_ms: 19.8, ours_ms: null, verdict: "unknown", gpus_needed: null, cents_per_hour: null, source: "unknown" },
+        { gpu_kind: "h200", gpu_count: 1, stock_ms: 19.8, ours_ms: null, verdict: "unknown", gpus_needed: null, cents_per_hour: null, source: null },
       ],
       cost: null,
       ends_by: "2026-12-06T10:00:00.000Z",
@@ -1426,7 +1592,7 @@ describe("the one job on the run detail and the kit per GPU type", () => {
     const t = await cli(["run", id]);
     expect(t.out).toContain("  best fit   1x B200 (the lowest cost that meets the target)");
     expect(t.out).toContain("2026-12-06 10:00 UTC");
-    expect(t.out).toContain("stock ms a token");
+    expect(t.out).toContain("stock ms per token");
     expect(t.out).toContain("17.00 (yours)");
     expect(t.out).not.toContain("IGNORE");
     // A run whose detail has no one_job reads as before: no one_job member at all.
@@ -1501,10 +1667,10 @@ describe("the one job on the run detail and the kit per GPU type", () => {
     // Contradictory GPU sale rows cannot authorize a new payment.
     expect(r.doc.human).toBeUndefined();
     const t = await cli(["run", id]);
-    expect(t.out).toMatch(/^ {2}was held +\$500\.00$/m);
-    expect(t.out).toMatch(/^ {2}charged +\$465\.00$/m);
-    expect(t.out).toMatch(/^ {2}returned +\$35\.00$/m);
-    expect(t.out).not.toMatch(/work fee|GPU time|\$455|\$10\.00|used of/);
+    expect(t.out).toMatch(/^ {2}was held +USD 500\.00$/m);
+    expect(t.out).toMatch(/^ {2}charged +USD 465\.00$/m);
+    expect(t.out).toMatch(/^ {2}returned +USD 35\.00$/m);
+    expect(t.out).not.toMatch(/work fee|GPU time|USD 455|USD 10\.00|used of/);
     // The cost rows sit beside the kits, one row a GPU type, each named as a person reads the GPU.
     expect(t.out).toMatch(/^  kit B200 +ready$/m);
     expect(t.out).toMatch(/^  kit H200 +locked$/m);
@@ -1514,18 +1680,18 @@ describe("the one job on the run detail and the kit per GPU type", () => {
     for (const used_cents of [0, 250]) {
       api.detailAnswers.set(id, { ...ONE_JOB, cost: { work_fee_cents: 45500, held_cents: 50000, used_cents, returned_cents: null, gpu: [] } });
       const running = await cli(["run", id]);
-      expect(running.out).toMatch(/^ {2}held +\$500\.00$/m);
+      expect(running.out).toMatch(/^ {2}held +USD 500\.00$/m);
       expect(running.out).not.toMatch(/^ {2}(charged|returned)|455|457/m);
       expect((await cli(["run", id, "--json"])).doc.data.one_job.cost).toEqual({ held_cents: 50000, charged_cents: null, returned_cents: null });
     }
     // A figure so far, when RightNow sends one itself.
     api.detailAnswers.set(id, { ...ONE_JOB, cost: { held_cents: 50000, charged_cents: 1200, returned_cents: null } });
-    expect((await cli(["run", id])).out).toMatch(/^ {2}charged +\$12\.00 so far$/m);
+    expect((await cli(["run", id])).out).toMatch(/^ {2}charged +USD 12\.00 so far$/m);
     // A hold given back whole (a failure on RightNow's side): what its GPUs used was never charged.
     api.detailAnswers.set(id, { ...ONE_JOB, cost: { work_fee_cents: 45500, held_cents: 50000, used_cents: 1000, returned_cents: 50000, gpu: [] } });
     const back = await cli(["run", id]);
-    expect(back.out).toMatch(/^ {2}charged +\$0\.00$/m);
-    expect(back.out).toMatch(/^ {2}returned +\$500\.00$/m);
+    expect(back.out).toMatch(/^ {2}charged +USD 0\.00$/m);
+    expect(back.out).toMatch(/^ {2}returned +USD 500\.00$/m);
     // The three figures sent as they are, with no line beside them: read as sent. A kit's price is the run page's to say.
     api.detailAnswers.set(id, { ...ONE_JOB, cost: { held_cents: 50000, charged_cents: 41000, returned_cents: 9000 },
       fit_table: [{ ...ONE_JOB.fit_table[0], cents_per_hour: 777700, cents_per_hour_source: "default" }],
@@ -1640,10 +1806,10 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect(t.code).toBe(0);
       expect(t.out).toMatch(/^ {2}now +Measuring a try$/m);
       // The gain so far beside its load: no pair of rates without the result's best, and no outputs from a progress view.
-      expect(t.out).toMatch(/^ {2}yours so far +12\.50% faster than stock at 8 requests in flight$/m);
+      expect(t.out).toMatch(/^ {2}yours so far +12\.50% faster than stock with 8 requests at once$/m);
       expect(t.out).not.toMatch(/^ {2}stock /m);
       expect(t.out).not.toMatch(/outputs|identical/);
-      expect(t.out).toMatch(/^ {2}at most +\$175\.50$/m);
+      expect(t.out).toMatch(/^ {2}at most +USD 175\.50$/m);
       expect(t.out).toContain("  2 tries, 1 kept");
       expect(t.out).toMatch(/^ {4}try 1 +kept, 12\.50% faster than stock$/m);
       expect(t.out).toMatch(/^ {4}try 2 +answers changed$/m);
@@ -1664,9 +1830,9 @@ describe("the run as its page shows it (the detail's live view)", () => {
       money: { at_most_cents: 26700, held_cents: 26700, charged_cents: 16100, returned_cents: 10600, return_reason: "unused" } }));
     try {
       const t = await cli(["run", id, "--wait", "--until", "done"]);
-      expect(t.out).toContain("This run is over: no gain confirmed. It ran 2 min 45 s.");
+      expect(t.out).toContain("This run is over: no faster version found. It ran 2 min 45 s.");
       expect(t.out).not.toMatch(/Ended after 0 s|^ {2}held /m);
-      expect(t.out).toMatch(/^ {2}was held +\$267\.00$/m);
+      expect(t.out).toMatch(/^ {2}was held +USD 267\.00$/m);
       expect(t.out).not.toMatch(/ends by|end the run/i);
       // One word for the kit, in the run and in the list.
       const r = await cli(["run", id, "--json"]);
@@ -1693,7 +1859,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect(t.code).toBe(9);
       expect(t.out).toContain("This run is over: cancelled.");
       expect(t.out).toMatch(/^ {2}result +Cancelled$/m);
-      expect(t.out).toMatch(/^ {2}returned +\$175\.50 \(unused\)$/m);
+      expect(t.out).toMatch(/^ {2}returned +USD 175\.50 \(unused\)$/m);
       // Said once: the live view's sentence, never the end's own beside it.
       expect(t.out.match(/Cancelled before it started/g)).toHaveLength(1);
       expect(t.out).not.toContain("failed");
@@ -1712,11 +1878,11 @@ describe("the run as its page shows it (the detail's live view)", () => {
         const t = await cli(["run", id]);
         expect(t.code, String(why)).toBe(0);
         expect(t.out.split(said).length - 1, String(why)).toBe(1);
-        expect(t.out, String(why)).toContain(why === "kernel_work_cut" ? "There is no kit. Your payment stays as credit." : "No gain confirmed, so there is no kit. Your payment stays as credit.");
+        expect(t.out, String(why)).toContain(why === "kernel_work_cut" ? "There is no kit. Your payment stays as credit." : "No faster version found, so there is no kit. Your payment stays as credit.");
         expect(t.out, String(why)).not.toContain("stock was fastest");
       }
       expect(noGainText({ terms_version: "2026-12-05.5", live: { no_gain_why: "kernel_work_cut" } as never })).toBe("This run ended without a confirmed gain. There is no kit. Your payment stays as credit.");
-      expect(noGainText({ terms_version: null, live: { no_gain_why: "nothing_judged" } as never })).toBe("No gain confirmed. Our engine could not test any change to your model in this run. There is no kit. The run page says what happens to your payment.");
+      expect(noGainText({ terms_version: null, live: { no_gain_why: "nothing_judged" } as never })).toBe("No faster version found. Our engine could not test any change to your model in this run. There is no kit. The run page says what happens to your payment.");
     } finally {
       api.runAnswers.delete(id);
       api.liveAnswers.delete(id);
@@ -1729,7 +1895,8 @@ describe("the run as its page shows it (the detail's live view)", () => {
     try {
       const r = await cli(["run", id, "--wait", "--until", "done", "--json"]);
       expect(r.code).toBe(0);
-      expect(r.doc.data).toMatchObject({ outcome: "kit_ready", kit_state: "ready", kit: { state: "ready" } });
+      expect(r.doc.data).toMatchObject({ outcome: "kit_ready", kit_state: "ready", kit: { state: "ready" }, say: "Your kit is ready.",
+        next_step: "Tell the person data.say word for word and show them the result. Ask before you go on with the kit: after a yes, run next." });
       expect(r.doc.human).toBeUndefined();
       expect(r.doc.next.map((n: { tool: string }) => n.tool)).toEqual([servesKits() ? "rightnow_kit_pull" : "rightnow_deploy"]);
       const t = await cli(["run", id]);
@@ -1746,21 +1913,24 @@ describe("the run as its page shows it (the detail's live view)", () => {
       api.runAnswers.set(id, { state: "verified", kit_state: "ready", step: { code: "check_below", who: "customer", until_utc: null } });
       const r = await cli(["run", id, "--wait", "--until", "done", "--json"]);
       expect(r.code).toBe(0);
-      expect(r.doc.data).toMatchObject({ outcome: "kit_ready", state: "confirmed", step: { code: "check_below" } });
+      // No command of the kit stands in next, so none is named.
+      expect(r.doc.data).toMatchObject({ outcome: "kit_ready", state: "confirmed", step: { code: "check_below" }, say: "Your kit is ready.",
+        next_step: "Tell the person data.say word for word and show them the result and data.run_url. Then stop." });
+      expect(r.doc).not.toHaveProperty("next");
       const t = await cli(["run", id]);
       expect(t.out).not.toContain("verified");
-      expect(t.out.replace(/\s+/g, " ")).toContain("your last check did not confirm our result. Read its numbers on the run page");
+      expect(t.out.replace(/\s+/g, " ")).toContain("your last check came out below our measure. Read its numbers on the run page");
       // The newest verify passed: verified, as RightNow says it.
       api.runAnswers.set(id, { state: "verified", kit_state: "ready", step: { code: "done", who: "nobody", until_utc: null } });
       const ok = await cli(["run", id, "--wait", "--until", "done", "--json"]);
-      expect(ok.doc.data).toMatchObject({ outcome: "verified", state: "verified" });
+      expect(ok.doc.data).toMatchObject({ outcome: "verified", state: "verified", say: "Your kit is verified." });
     } finally {
       api.runAnswers.delete(id);
     }
   });
 
   /** What identical covers, right under an outputs row that says identical. */
-  const IDENTICAL = /^ {2}outputs +identical outputs on the tested requests, 8 requests in flight\n {2}Identical means each tested answer had the same tokens as stock and ended at the same point\.$/m;
+  const IDENTICAL = /^ {2}outputs +identical outputs on the tested requests, 8 requests at once\n {2}Identical means each tested answer had the same tokens as stock and ended at the same point\.$/m;
 
   test("the outputs read identical only on RightNow's yes (result.identical_on_tested), tiny on a tiny grade, and never bit-identical", async () => {
     const id = "run_live006";
@@ -1822,23 +1992,23 @@ describe("the run as its page shows it (the detail's live view)", () => {
       api.runAnswers.set(id, ratedSummary);
       const single = await cli(["run", id]);
       expect(single.out).not.toMatch(/faster|identical|fused/);
-      expect(single.out).toMatch(/run stock +14\.20 ms a token at 8 requests in flight/);
+      expect(single.out).toMatch(/run stock +14\.20 ms per token with 8 requests at once/);
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best }));
       const rated = await cli(["run", id]);
-      expect(rated.out).toMatch(/^ {2}stock +14\.20 ms a token at 8 requests in flight$/m);
-      expect(rated.out).toMatch(/^ {2}yours +12\.40 ms a token at 8 requests in flight, 12\.50% faster than stock$/m);
+      expect(rated.out).toMatch(/^ {2}stock +14\.20 ms per token with 8 requests at once$/m);
+      expect(rated.out).toMatch(/^ {2}yours +12\.40 ms per token with 8 requests at once, 12\.50% faster than stock$/m);
       expect(rated.out).not.toMatch(/fused|\b110\b/);
       // Neither snapshot can override a conflicting gain.
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed",
         best: { stock_ms_per_token: 14, best_ms_per_token: 12, gain_pct: 16.67, at_load: 8, outputs: "identical", confirmed: true } }));
       const viewed = await cli(["run", id]);
-      expect(viewed.out).toMatch(/run stock +14\.20 ms a token at 8 requests in flight/);
-      expect(viewed.out).toMatch(/live stock +14\.00 ms a token at 8 requests in flight/);
+      expect(viewed.out).toMatch(/run stock +14\.20 ms per token with 8 requests at once/);
+      expect(viewed.out).toMatch(/live stock +14\.00 ms per token with 8 requests at once/);
       expect(viewed.out).not.toMatch(/faster|16\.67|12\.50|identical/);
       // A live comparison by itself cannot confirm the gain.
       api.runAnswers.set(id, { state: "confirmed", kit_state: "ready", result: { grade: { word: "exact" }, headline: row, rows: [row], end: { result: "gain_confirmed" } } });
       const own = await cli(["run", id]);
-      expect(own.out).toMatch(/live stock +14\.00 ms a token at 8 requests in flight/);
+      expect(own.out).toMatch(/live stock +14\.00 ms per token with 8 requests at once/);
       expect(own.out).not.toMatch(/faster|16\.67|identical/);
       // --json hands on result.best and RightNow's yes when it sends them, its members alone, and nothing when it does not.
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best }));
@@ -1925,7 +2095,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
     }
   });
 
-  test("a held result reads Result under review, with no gain, kit or outputs; a paid run held before any result is paused on our side", async () => {
+  test("a held result reads Result under review, with no gain, kit or outputs; a paid run held before any result is on hold on our side", async () => {
     const id = "run_live008";
     const best = { stock_ms_per_token: 14.2, best_ms_per_token: 12.4, gain_pct: 12.5, at_load: 8, outputs: "identical", confirmed: true };
     const result = { grade: { word: "exact" }, headline: null, rows: [], end: { result: "gain_confirmed" }, best, identical_on_tested: true };
@@ -1940,7 +2110,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
         const t = await cli(["run", id]);
         const said = JSON.stringify(held);
         expect(t.out, said).toContain("Result under review");
-        expect(t.out, said).not.toMatch(/paused on our side|before it starts|% faster|identical|outputs|ms a token|^ {2}kit |^Next: /im);
+        expect(t.out, said).not.toMatch(/on hold|paused|before it starts|% faster|identical|outputs|ms per token|^ {2}kit |^Next: /im);
         // An agent reads the same rule in one closed member.
         expect((await cli(["run", id, "--json"])).doc.data.under_review, said).toBe(true);
       }
@@ -1950,7 +2120,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
       api.liveAnswers.set(id, liveOf({ phase: "ended", stage: "done", result: "gain_confirmed", best, tries: [{ n: 1, kept: true, why: null, gain_pct: 12.5 }] }));
       const viewed = await cli(["run", id]);
       expect(viewed.out).toContain("Result under review");
-      expect(viewed.out).not.toMatch(/% faster|Gain confirmed|identical|outputs|ms a token at 8 requests in flight,/i);
+      expect(viewed.out).not.toMatch(/% faster|Gain confirmed|identical|outputs|ms per token with 8 requests at once,/i);
       // rightnow logs reads the run beside its detail: its view of a held run names no gain or result either.
       api.eventsAnswers.set(id, { order_state: "running", poll_after_s: null, more_expected: false, events: [] });
       const logged = await cli(["logs", id]);
@@ -1962,10 +2132,10 @@ describe("the run as its page shows it (the detail's live view)", () => {
       expect((await cli(["run", id, "--json"])).doc.data.under_review).toBe(false);
       api.eventsAnswers.delete(id);
       api.liveAnswers.delete(id);
-      // Held before any result (the paid queue): paused on our side, as before, never under review.
+      // Held before any result (the paid queue): on hold on our side, never under review.
       api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "start", step: { code: "held", who: "us", until_utc: null }, held_at: "2026-12-15T10:00:00Z", result: null });
       const queued = await cli(["run", id]);
-      expect(queued.out).toContain("paused on our side");
+      expect(queued.out).toContain("on hold on our side");
       // The hold's time is when RightNow ends the run. Without its own word for that, no time reads as a restart.
       for (const [ending, said] of [[undefined, false], [true, true]] as const) {
         api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "start", held_at: "2026-12-15T10:00:00Z", result: null,
@@ -1975,7 +2145,7 @@ describe("the run as its page shows it (the detail's live view)", () => {
         expect(held.out.replace(/\s+/g, " ").includes("RightNow ends this run and returns its payment by 2026-12-15 10:10 UTC")).toBe(said);
         expect((await cli(["run", id, "--json"])).doc.data.step.ending).toBe(ending);
       }
-      expect(queued.out).toMatch(/^ {2}paused since +2026-12-15 10:00 UTC$/m);
+      expect(queued.out).toMatch(/^ {2}on hold since +2026-12-15 10:00 UTC$/m);
       expect(queued.out).not.toContain("under review");
       expect((await cli(["run", id, "--json"])).doc.data.under_review).toBe(false);
     } finally {

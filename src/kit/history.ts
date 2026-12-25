@@ -2,9 +2,10 @@ import { lstatSync, opendirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { utcTime } from "../api/client.ts";
 import { homeKit, type Home } from "./home.ts";
-import { openKit, peekKit, type LocalKit } from "./local.ts";
+import { openAnyKit, peekAnyKit, type LocalKit, type StepKit } from "./local.ts";
 import { ID } from "./manifest.ts";
 import { MANIFEST_FILE, SIGNATURE_FILE } from "./pull.ts";
+import { ownModel } from "./step-model.ts";
 import { shownSelection, UK_MANIFEST } from "./uk.ts";
 
 // The home records only two selections. A third folder may be an interrupted
@@ -16,15 +17,24 @@ const MAX_OTHERS = 16;
 const MAX_FILES = 10_000;
 const MAX_BYTES = 256 * 1024 * 1024;
 
+/** A kit of either kind, as openAnyKit gives it. */
+export type Opened = { kit: LocalKit; step?: undefined } | { step: StepKit; kit?: undefined };
+export type ShownModel = ReturnType<typeof shownSelection> | { repo: string; revision: string | null; own?: true };
+/** What a kit says of its model: the revision that it pins, and the model where that alone does not name it. */
+export function modelOfKit(o: Opened): { model_revision: string | null; model?: ShownModel } {
+  if (o.step) {
+    const m = o.step.step.model, own = ownModel(m);
+    return { model_revision: own ? null : m.revision, model: own ? { repo: m.repo, revision: null, own } : { repo: m.repo, revision: m.revision } };
+  }
+  const own = o.kit.uk.private_model;
+  // A private kit names no revision: its selection, and only there (the digest's first 12 hex digits).
+  return { model_revision: o.kit.uk.model?.revision ?? null, ...(own ? { model: shownSelection(own) } : {}) };
+}
+
 type Selection = "current" | "previous" | "other";
-function version(kit: LocalKit, selection: Selection) {
-  const own = kit.uk.private_model;
-  return {
-    selection, kit_id: kit.manifest.kit_id, created_utc: utcTime(kit.manifest.created_utc),
-    model_revision: kit.uk.model?.revision ?? null,
-    // A private kit names no revision: its selection, and only there (the digest's first 12 hex digits).
-    ...(own ? { model: shownSelection(own) } : {}),
-  };
+function version(o: Opened, selection: Selection) {
+  const { manifest } = o.step ?? o.kit;
+  return { selection, kit_id: manifest.kit_id, ...(o.step ? { kit_kind: "step" as const } : {}), created_utc: utcTime(manifest.created_utc), ...modelOfKit(o) };
 }
 
 function smallFile(dir: string, name: string, limit: number) {
@@ -33,7 +43,7 @@ function smallFile(dir: string, name: string, limit: number) {
 }
 
 /** Local inventory by signed build time. Neither a deployment log nor a list of rollback targets. */
-export async function kitHistory(root: string, home: Home, selected: LocalKit, prior: LocalKit | null, keys: Readonly<Record<string, string>>) {
+export async function kitHistory(root: string, home: Home, selected: Opened, prior: Opened | null, keys: Readonly<Record<string, string>>) {
   const entries = [version(selected, "current")];
   if (prior) entries.push(version(prior, "previous"));
   let partial = false, others = 0, files = 0, bytes = 0;
@@ -54,7 +64,7 @@ export async function kitHistory(root: string, home: Home, selected: LocalKit, p
           continue;
         }
         // Check the signed identity and cost before hashing the other files.
-        const peek = await peekKit(dir, keys);
+        const peek = await peekAnyKit(dir, keys);
         if (peek.dir !== dir || peek.manifest.run_id !== home.run_id || name !== "kit-" + peek.manifest.kit_id) {
           partial = true;
           continue;
@@ -63,9 +73,9 @@ export async function kitHistory(root: string, home: Home, selected: LocalKit, p
         if (size > MAX_BYTES - bytes || peek.manifest.files.length > MAX_FILES - files) { partial = true; continue; }
         bytes += size;
         files += peek.manifest.files.length;
-        const kit = await openKit(dir, keys);
+        const found = await openAnyKit(dir, keys), kit = found.step ?? found.kit;
         if (kit.dir !== dir || peek.manifest_sha256 !== kit.manifest_sha256) { partial = true; continue; }
-        entries.push(version(kit, "other"));
+        entries.push(version(found, "other"));
       } catch {
         // The folder name and even a repair hint can contain private data.
         partial = true;

@@ -13,6 +13,12 @@ function failed(e: unknown): void {
   lost = true;
 }
 
+let told: (() => void) | null = null;
+/** A command with work of its own to end first hears that nobody reads stdout any more. Until null is given, this program does not leave under it. */
+export const onReaderGone = (then: (() => void) | null): void => { told = then; };
+/** For the program's own watch on stdout: whether such a command is at work. It was told. */
+export const readerGone = (): boolean => { told?.(); return told !== null; };
+
 export function writeProgress(data: string | Buffer): void {
   if (lost) return;
   if (!listening) {

@@ -10,12 +10,15 @@ import { createHash, createPublicKey, verify, type KeyObject } from "node:crypto
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
+import { OPENING } from "../src/opening.ts";
+import type { OldKey } from "./release-changes.ts";
 import { sshPublicKey } from "./ssh-signature.ts";
 import { binaryName, BOM_FILE, GUIDE_FILE, INSTALLER_FILES, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
 
 /** Signing and publishing check the same pins. Rotate this list and src/kit/keys.ts together. */
 export const RELEASE_KIT_KEYS: Readonly<Record<string, string>> = Object.freeze({
   "kit-2026-12-a": "Gy28Gd3HwI5l0f6xcBcIWs/viYh1LnHTQnExS9yYgXc=",
+  "kit-2027-01-a": "UWH0MN3IGJQU5HsYX9JRboSCRj0dumN4FA+fe7PbdrQ=",
 });
 
 /** Every kit key pin a text holds (`"id": "<32-byte key in base64>"`, quoted or not, as a bundle writes it). */
@@ -23,12 +26,19 @@ export function kitKeyPins(text: string): [string, string][] {
   return [...text.matchAll(/["'`]?([A-Za-z0-9._-]{1,32})["'`]?\s*:\s*["'`]([A-Za-z0-9+/]{43}=)["'`]/g)].map((m) => [m[1]!, m[2]!]);
 }
 
-/** Why a binary's kit keys are not the release's: it holds each release key, and no other kit key pin. */
-export function binaryKitKeyHits(file: string, binary: Uint8Array, release: Readonly<Record<string, string>> = RELEASE_KIT_KEYS): string[] {
+/** The keys that sign work for a customer's own computer, from the one line that opens that road. None while it is closed. */
+export const RELEASE_WORK_KEYS: Readonly<Record<string, string>> = Object.freeze({ ...OPENING?.keys });
+
+/**
+ * Why a binary's keys are not the release's: it holds each release key and each work key of this checkout's one line, and
+ * no other pin. older: a release of another version, which may have gone out before that road was open.
+ */
+export function binaryKitKeyHits(file: string, binary: Uint8Array, release: Readonly<Record<string, string>> = RELEASE_KIT_KEYS, work: Readonly<Record<string, string>> = RELEASE_WORK_KEYS, older = false): string[] {
   const text = Buffer.from(binary.buffer, binary.byteOffset, binary.byteLength).toString("latin1");
   const pins = kitKeyPins(text);
   const hits = Object.entries(release).filter(([id, key]) => !pins.some(([i, k]) => i === id && k === key)).map(([id]) => `${file}: does not hold the release's ${id}`);
-  for (const [id, key] of pins) if (release[id] !== key) hits.push(`${file}: pins ${id} to a key that is not the release's`);
+  for (const [id, key] of older ? [] : Object.entries(work)) if (!pins.some(([i, k]) => i === id && k === key)) hits.push(`${file}: does not hold the key ${id} that signs work, and this release opens that road`);
+  for (const [id, key] of pins) if (release[id] !== key && work[id] !== key) hits.push(`${file}: pins ${id} to a key that is not the release's`);
   if (/\d+\.\d+\.\d+-street\b/.test(text)) hits.push(file + ": a street version cannot ship");
   return hits;
 }
@@ -57,6 +67,25 @@ export function pinnedKey(installerText: string): { key: KeyObject; fingerprint:
   const ssh = /^RELEASE_KEY_SSH="([^"]*)"$/m.exec(installerText)?.[1];
   if (ssh !== undefined && ssh !== sshPublicKey(key)) throw new Error("the ssh form of the key in install.sh is another key");
   return { key, fingerprint };
+}
+
+/** A public key's fingerprint, from its 32 bytes in base64. */
+export const fingerprintOf = (key: string): string => sha(Buffer.from(key, "base64"));
+
+/**
+ * On the day the release key changes: whether this is the one list the old key is still taken for (OLD_RELEASE_KEY,
+ * release-changes.ts). It is signed with that key and it is the very list the commit names, so whoever took the old key
+ * can sign another list and it opens nothing.
+ */
+export function opensWithOld(old: OldKey, sums: Uint8Array, sig: Uint8Array): boolean {
+  try {
+    const raw = Buffer.from(old.key, "base64");
+    if (raw.length !== 32 || sha(sums) !== old.list) return false;
+    const key = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw]), format: "der", type: "spki" });
+    return verify(null, sums, key, sig.length === 64 ? sig : Buffer.from(Buffer.from(sig).toString("utf8").trim(), "base64"));
+  } catch {
+    return false;
+  }
 }
 
 /** The release key scripts/install.ps1 pins (base64 SPKI and fingerprint), checked against its own fingerprint. */
@@ -104,12 +133,13 @@ export function checkRelease(dist: string, installerText: string, version: strin
   for (const f of files) {
     const bytes = read(f);
     if (binaries.includes(f)) {
-      const hits = binaryKitKeyHits(f, bytes);
+      const hits = binaryKitKeyHits(f, bytes, undefined, undefined, version !== VERSION);
       if (hits.length) throw new Error(hits.join(", "));
     }
   }
   if (!read("THIRD-PARTY-NOTICES.txt").toString("utf8").startsWith(`rightnow ${version}: `)) throw new Error(`dist/ is not rightnow ${version}: its notices name another version`);
   const { key, fingerprint } = pinnedKey(installerText);
+  // Over SHA256SUMS itself, byte for byte, as every installer reads it: the five lines of src/kit/signed.ts are for a kit and a work item.
   const sig = readFileSync(join(dist, "SHA256SUMS.sig"));
   if (!verify(null, sumsBytes, key, sig.length === 64 ? sig : Buffer.from(sig.toString("utf8").trim(), "base64"))) throw new Error("SHA256SUMS.sig does not verify with the pinned key");
   return { files, sums, sumsBytes, sig, fingerprint, read };

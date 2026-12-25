@@ -30,7 +30,7 @@ export const isEngineWheels = (v: unknown): v is string => typeof v === "string"
 
 /** Compare the whole repository name. A signature alone does not select an installation source. */
 export const ANSWERED_REPOS: readonly string[] = ["vllm/vllm-openai", "lmsysorg/sglang"];
-const installableImage = (v: unknown): v is string =>
+export const installableImage = (v: unknown): v is string =>
   isEngineImage(v) && ANSWERED_REPOS.includes(v.slice(0, v.indexOf("@")));
 
 const NONE: EngineSource = { image: null, wheels: null };

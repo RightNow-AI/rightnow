@@ -129,13 +129,13 @@ describe("rightnow bench", () => {
     expect(r.errLines[0]).toBe(`${marks().going} Measuring served/model at loads 1, 2, up to 20 s`);
     expect(r.errLines).toHaveLength(3);
     expect(r.errLines[2]!.startsWith(`${marks().done} load 2  16 requests, 0 errors, `)).toBe(true);
-    expect(r.errLines[2]!).toMatch(/, [0-9.]+ ms a token$/);
+    expect(r.errLines[2]!).toMatch(/, [0-9.]+ ms per token$/);
     // The table stays within 80 columns, under Yours today: one column a load, each number named in full in the CLI's
-    // own words (ms a token, the first token's p90), and the check to run next.
+    // own words (ms per token, the first token's p90), and the check to run next.
     const text = r.text.split("\n");
     expect(text[0]).toBe("Yours today: served/model (numbers only, no prompt or answer text was kept)");
     expect(text[2]).toMatch(/^ +load 1  load 2$/);
-    expect(text.slice(3, 10).map((l) => l.replace(/ {2,}.*$/, ""))).toEqual(["requests", "errors", "ms a token", "tok/s per user", "first token ms", "first token p90 ms", "tok/s total"]);
+    expect(text.slice(3, 10).map((l) => l.replace(/(?<=\S) {2,}.*$/, ""))).toEqual(["requests", "errors", "ms per token", "tokens per second", "  for each request", "first token ms", "first token p90 ms"]);
     expect(text[3]).toMatch(/^requests +16 +16$/);
     expect(text[4]).toMatch(/^errors +0 +0$/);
     expect(text[10]).toMatch(/^completion ms +[0-9]+ +[0-9]+$/);

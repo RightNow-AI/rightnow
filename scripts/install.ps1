@@ -23,19 +23,20 @@
 # Only the official source allows an explicit opt-in below when the signature
 # is missing. A bad signature or a checksum mismatch always ends the install.
 #
-# The installer does not change your PATH unless you ask it to (-AddToPath, or
-# RIGHTNOW_ADD_TO_PATH=1). Without that it prints the one line that adds the
-# folder to your user PATH. Run through `irm | iex`, it also adds the folder to
-# the PATH of the window you ran it in, so `rightnow` works there at once; that
-# change ends with the window.
+# The installer changes your user PATH only after your y, or when you ask it to
+# (-AddToPath, or RIGHTNOW_ADD_TO_PATH=1). At a terminal it shows the folder and
+# asks. Enter is a no. A script, CI and a coding agent are not asked, and nothing
+# is written. Run through `irm | iex`, it also adds the folder to the PATH of the
+# window you ran it in, so `rightnow` works there at once; that change ends with
+# the window.
 #
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.27'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.27
+#   $env:RIGHTNOW_VERSION = '2.6.29'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.29
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.27" or "v2.6.27".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.29" or "v2.6.29".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -124,12 +125,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# block's own: an alias named Fail would turn every refusal (the signature
 	# check included) into a printed line. Refuse to run under one.
 	$shadowed = @(Get-Alias -ErrorAction SilentlyContinue | Where-Object { $_.Name -in @(
-		'Say', 'Fail', 'Get-Sha256Hex', 'Get-BytesSha256Hex', 'EdMod', 'EdInv', 'EdInt', 'EdAdd', 'EdMul', 'EdEqual', 'EdDecode',
-		'Test-Ed25519', 'ConvertFrom-Hex', 'Test-Ed25519Works', 'Get-ReleaseKey', 'Assert-HttpsUri', 'Get-MirrorFolder',
-		'Get-HttpClient', 'Save-RnFile', 'Get-ManifestHash', 'Read-Signature', 'Assert-MirrorFloor', 'Invoke-Version') } | ForEach-Object { $_.Name })
+		'Say', 'SayDim', 'SayDone', 'SayDownloading', 'Fail', 'Get-Sha256Hex', 'Get-BytesSha256Hex', 'EdMod', 'EdInv', 'EdInt', 'EdAdd', 'EdMul', 'EdEqual', 'EdDecode',
+		'Test-Ed25519', 'ConvertFrom-Hex', 'Test-Ed25519Works', 'Get-ReleaseKey', 'Assert-HttpsUri', 'Get-MirrorFolder', 'Get-Reason',
+		'Get-HttpClient', 'Get-FreeMb', 'Fail-Write', 'Remove-LeftOver', 'Save-RnFile', 'Get-ManifestHash', 'Read-Signature', 'Assert-MirrorFloor', 'Invoke-Version',
+		'Test-PersonHere', 'Add-ToUserPath') } | ForEach-Object { $_.Name })
 	if ($shadowed.Count -gt 0) {
 		Write-Host ('rightnow install: this window has an alias named like a step of this installer (' + ($shadowed -join ', ') + '), so it would not run as written. Nothing has been installed.') -ForegroundColor Red
-		Write-Host '  Run it in a new PowerShell window.' -ForegroundColor Red
+		Write-Host '  Run it in a new terminal window.' -ForegroundColor Red
 		Set-Variable -Name rightnowInstallFailed -Value $true -Scope 1
 		return
 	}
@@ -138,11 +140,15 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# What a person behind a company proxy can do about a download that did not arrive.
 	$BLOCKED_HINT = 'Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com.'
 	$OTHER_WAY_HINT = 'For other install options, see https://www.rightnowai.co/docs/optimizations/cli'
+	$BROKE_OFF = 'The download broke off. Run the line again.'
 	$ARTIFACT = 'rightnow-windows-x64.exe'
 	$BINARY = 'rightnow.exe'
 	$NOTICES = 'THIRD-PARTY-NOTICES.txt'
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
+	# The free space an install takes, in MB, for the one sentence that says a disk is full. The release names no
+	# sizes, so this is a constant: the Windows build of 2.6.29 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
+	$NEEDED_MB = 90
 
 	# The minimum version for official releases. The `latest` file is
 	# not signed, and every older release still verifies, so without this floor
@@ -150,7 +156,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.27'
+	$MIN_RELEASE = '2.6.29'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -160,7 +166,72 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$RELEASE_KEY_SPKI = 'MCowBQYDK2VwAyEAoeoLzC8fs/bb5EjXzee7Dgc/nC+Ygxc0nnapscwgfyg='
 	$RELEASE_KEY_FINGERPRINT = '234718cf3920ba73985a1f747e8929f08e88a95aa0af581843d3ef93009eb41f'
 
+	# What a person sees. Colour, and a line that goes when its work is done, only
+	# in a console window: a file, a pipe and any other host get plain whole
+	# lines. This file stays ASCII, so the check mark is written by its code, and
+	# only where it surely shows: Windows Terminal, or a UTF-8 output encoding.
+	$live = $false
+	try { $live = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsOutputRedirected } catch { }
+	$utf8 = $false
+	try { $utf8 = [Console]::OutputEncoding.CodePage -eq 65001 } catch { }
+	$mark = if ($utf8 -or ($live -and $env:WT_SESSION)) { [string][char]0x2713 } else { '+' }
+	$colour = $live -and -not $env:NO_COLOR
+	$screen = @{ Waiting = 0 }
+
 	function Say([string]$Line) { Write-Host $Line }
+	function SayDim([string]$Line) { if ($colour) { Write-Host $Line -ForegroundColor DarkGray } else { Write-Host $Line } }
+	# The one line that stands while the program downloads. SayDone writes over it.
+	function SayDownloading($Bytes) {
+		$line = '  Downloading' + $(if ($Bytes -ge 1MB) { ' {0:0} MB' -f ($Bytes / 1MB) } else { '' })
+		SayDim $line
+		$screen.Waiting = $line.Length
+	}
+	function SayDone([string]$Line) {
+		if ($screen.Waiting -and $live) {
+			try {
+				$row = [Console]::CursorTop - 1
+				[Console]::SetCursorPosition(0, $row)
+				[Console]::Write(' ' * $screen.Waiting)
+				[Console]::SetCursorPosition(0, $row)
+			} catch { }
+		}
+		$screen.Waiting = 0
+		if ($colour) {
+			Write-Host '  ' -NoNewline
+			Write-Host $mark -ForegroundColor Green -NoNewline
+			Write-Host " $Line"
+		} else { Write-Host "  $mark $Line" }
+	}
+
+	# Whether a person sits here who can answer: a console window, nothing
+	# redirected, and no mark of a coding agent, an editor or CI. The marks are
+	# those of src/core/agent.ts. Whether one is set is all that is asked, never
+	# what it holds.
+	function Test-PersonHere {
+		if ($Host.Name -ne 'ConsoleHost') { return $false }
+		try { if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) { return $false } } catch { return $false }
+		if (@([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^[-/]noni[a-z]*$' }).Count -gt 0) { return $false }
+		foreach ($name in @('AI_AGENT', 'CLAUDECODE', 'CLINE_ACTIVE', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID', 'CURSOR_AGENT',
+			'CURSOR_TRACE_ID', 'GEMINI_CLI', 'GOOSE_TERMINAL', 'OPENCODE', 'VSCODE_PID')) {
+			if (Test-Path -LiteralPath "Env:$name") { return $false }
+		}
+		if ($env:TERM_PROGRAM -eq 'vscode') { return $false }
+		if (([string]$env:CI).Trim() -notmatch '\A(0|false)?\z') { return $false }
+		return -not (@($env:GITHUB_ACTIONS, $env:GITLAB_CI, $env:BUILDKITE) -contains 'true')
+	}
+
+	# The folder at the end of the user PATH: the stored value, %VARS% unexpanded,
+	# written back as the same expandable kind; then the change is announced so new
+	# terminals see it.
+	function Add-ToUserPath([string]$Folder) {
+		$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+		try {
+			$raw = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+			$joined = if ($raw) { $raw.TrimEnd(';') + ';' + $Folder } else { $Folder }
+			$envKey.SetValue('Path', $joined, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+		} finally { $envKey.Dispose() }
+		[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', $null, 'User')
+	}
 
 	# The failure, then each indented line of context under it. The message
 	# travels in the exception; the outer handler prints it once.
@@ -335,7 +406,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# --------------------------------------------------------------- transfers
 
 	function Assert-HttpsUri([Uri]$Uri) {
-		if (-not $Uri.IsAbsoluteUri -or $Uri.Scheme -ne 'https') { Fail 'downloads require an HTTPS URL.' @([string]$Uri) }
+		if (-not $Uri.IsAbsoluteUri -or $Uri.Scheme -ne 'https') { Fail 'downloads require an HTTPS URL. Nothing has been installed.' }
 		if ($Uri.UserInfo) { Fail 'downloads require an HTTPS URL without user information.' }
 		if ($Uri.OriginalString -match '[\s\x00-\x1f\x7f]') { Fail 'download URLs must not contain whitespace or control characters.' }
 	}
@@ -387,32 +458,80 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		return $state.Client
 	}
 
+	# The free space, in whole MB, that this account has on the disk of $Folder, or $null where Windows does not say.
+	function Get-FreeMb([string]$Folder) {
+		try { return [long][math]::Floor((New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Folder)))).AvailableFreeSpace / 1MB) }
+		catch { return $null }
+	}
+
+	# Ends the install because a file could not be written: how much room there is, how much it takes, and where.
+	function Fail-Write([string]$Destination, [long]$MaxBytes, [string]$Reason) {
+		$folder = Split-Path -Parent $Destination
+		$need = $(if ($MaxBytes -ge $MAX_BINARY) { $NEEDED_MB } else { 1 })
+		$free = Get-FreeMb $folder
+		$other = $(if ($folder -eq $tempDir) { 'point TEMP at another folder' } else { 'pick another folder with -InstallDir' })
+		$advice = "Free some space, or $other. Then run the line again."
+		if ($null -ne $free -and $free -lt $need) {
+			Fail "not enough free space in $folder" @("It has $free MB free and RightNow needs $need MB there. Nothing has been installed.", $advice)
+		}
+		Fail "could not write to $folder" @($Reason, "RightNow needs $need MB there. Nothing has been installed.", $advice)
+	}
+
+	# An install that was killed outright leaves its two downloads in $InstallDir, up to 90 MB. Takes away only a file
+	# this script made: the exact name with a process number at its end, a plain file and no link, of this user, not
+	# written to for a day. Nothing here stops an install.
+	function Remove-LeftOver([string]$Folder) {
+		try {
+			$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+			$name = '\A\.(' + [regex]::Escape($ARTIFACT) + '|' + [regex]::Escape($NOTICES) + ')\.download\.[0-9]{1,10}\z'
+			foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force -ErrorAction Stop)) {
+				if ($item.PSIsContainer -or $item.Name -cnotmatch $name) { continue }
+				if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+				if ($item.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddDays(-1)) { continue }
+				try {
+					$owner = (Get-Acl -LiteralPath $item.FullName -ErrorAction Stop).GetOwner([System.Security.Principal.SecurityIdentifier])
+					if ($owner -eq $me) { Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop }
+				} catch { }
+			}
+		} catch { }
+	}
+
+	# Why a transfer failed, in this machine's own words. PowerShell 7 ends some of them with the line the server sent,
+	# after a colon and in quotes: those stop at the colon.
+	function Get-Reason($Caught) {
+		return ($Caught.Exception.GetBaseException().Message -replace "(?s): '.*", '.') -replace '[\x00-\x1f\x7f]', ' '
+	}
+
 	# Saves $Url to $Destination (a new file). Returns $true, or $false when the
 	# file is not there (404 or a missing mirror file); any other failure ends
-	# the install.
-	function Save-RnFile([string]$Url, [string]$Destination, [long]$MaxBytes) {
+	# the install. With $Tell it says that it downloads, and how much.
+	function Save-RnFile([string]$Url, [string]$Destination, [long]$MaxBytes, [bool]$Tell = $false) {
 		$mirror = Get-MirrorFolder $Url
 		if ($null -ne $mirror) {
 			if (-not (Test-Path -LiteralPath $mirror -PathType Leaf)) { return $false }
 			if ((Get-Item -LiteralPath $mirror).Length -gt $MaxBytes) { Fail "$Url is larger than this installer accepts." }
-			Copy-Item -LiteralPath $mirror -Destination $Destination
+			if ($Tell) { SayDownloading (Get-Item -LiteralPath $mirror).Length }
+			[System.IO.File]::OpenRead($mirror).Dispose()
+			try { Copy-Item -LiteralPath $mirror -Destination $Destination -ErrorAction Stop }
+			catch { Fail-Write $Destination $MaxBytes $_.Exception.GetBaseException().Message }
 			return $true
 		}
 		$current = New-Object Uri $Url
+		$file = $Url.Substring($Url.LastIndexOf('/') + 1)
 		$client = Get-HttpClient
 		for ($hop = 0; $hop -le 5; $hop++) {
 			Assert-HttpsUri $current
 			try {
 				$response = $client.GetAsync($current, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
 			} catch {
-				Fail "could not reach $($current.Host)." @($_.Exception.GetBaseException().Message, 'Nothing has been installed. Check the network or proxy, then run this again.', $BLOCKED_HINT, $OTHER_WAY_HINT)
+				Fail "could not reach $($current.Host)." @((Get-Reason $_), 'Nothing has been installed. Check the network or proxy, then run this again.', $BLOCKED_HINT, $OTHER_WAY_HINT)
 			}
 			try {
 				$code = [int]$response.StatusCode
 				if ($code -eq 301 -or $code -eq 302 -or $code -eq 303 -or $code -eq 307 -or $code -eq 308) {
 					$next = $response.Headers.Location
-					if ($null -eq $next) { Fail "$current answered a redirect with no address." }
-					if (-not $next.IsAbsoluteUri) { $next = New-Object Uri ($current, $next) }
+					if ($null -ne $next -and -not $next.IsAbsoluteUri) { try { $next = New-Object Uri ($current, $next) } catch { $next = $null } }
+					if ($null -eq $next) { Fail "$($current.Host) answered a redirect with no address for $file. Nothing has been installed." }
 					$current = $next
 					continue
 				}
@@ -421,9 +540,10 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 					Fail "the proxy between this machine and $($current.Host) asked for a sign-in that this window's Windows account does not pass." @(
 						'Nothing has been installed. Ask your IT team to allow releases.rightnowai.co and www.rightnowai.co, or run this from a network without that proxy.')
 				}
-				if ($code -lt 200 -or $code -ge 300) { Fail "downloading $current failed: HTTP $code." }
+				if ($code -lt 200 -or $code -ge 300) { Fail "downloading $file from $($current.Host) failed: HTTP $code. Nothing has been installed." }
 				$length = $response.Content.Headers.ContentLength
-				if ($null -ne $length -and $length -gt $MaxBytes) { Fail "$current is larger than this installer accepts." }
+				if ($null -ne $length -and $length -gt $MaxBytes) { Fail "$file from $($current.Host) is larger than this installer accepts. Nothing has been installed." }
+				if ($Tell) { SayDownloading $length }
 				$in = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
 				$out = New-Object System.IO.FileStream ($Destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
 				try {
@@ -435,18 +555,30 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 					# --speed-time 60 and --max-time 120).
 					$watch = [System.Diagnostics.Stopwatch]::StartNew()
 					while ($true) {
-						$task = $in.ReadAsync($buffer, 0, $buffer.Length)
-						try { $arrived = $task.Wait([TimeSpan]::FromSeconds(60)) }
-						catch { Fail "downloading $current failed." @($_.Exception.GetBaseException().Message, 'Nothing has been installed. Check the network or proxy, then run this again.', $BLOCKED_HINT, $OTHER_WAY_HINT) }
-						if (-not $arrived) { Fail "$current stopped sending for a minute." @('Nothing has been installed. Check the network or proxy, then run this again.') }
+						# A broken line can throw at the call or in the wait.
+						try {
+							$task = $in.ReadAsync($buffer, 0, $buffer.Length)
+							$arrived = $task.Wait([TimeSpan]::FromSeconds(60))
+						}
+						catch { Fail $BROKE_OFF @((Get-Reason $_), 'Nothing has been installed.', $OTHER_WAY_HINT) }
+						if (-not $arrived) { Fail $BROKE_OFF @("$($current.Host) sent nothing for a minute. Nothing has been installed.", $OTHER_WAY_HINT) }
 						$read = $task.Result
 						if ($read -le 0) { break }
 						$total += $read
-						if ($total -gt $MaxBytes) { Fail "$current is larger than this installer accepts." }
-						if ($MaxBytes -le 8MB -and $watch.Elapsed.TotalSeconds -gt 120) { Fail "$current took more than two minutes for a small file." @('Nothing has been installed. Check the network or proxy, then run this again.') }
-						$out.Write($buffer, 0, $read)
+						if ($total -gt $MaxBytes) { Fail "$file from $($current.Host) is larger than this installer accepts. Nothing has been installed." }
+						if ($MaxBytes -le 8MB -and $watch.Elapsed.TotalSeconds -gt 120) { Fail "$file from $($current.Host) took more than two minutes for a small file." @('Nothing has been installed. Check the network or proxy, then run this again.') }
+						try { $out.Write($buffer, 0, $read) }
+						catch { Fail-Write $Destination $MaxBytes $_.Exception.GetBaseException().Message }
 					}
-				} finally { $out.Dispose(); $in.Dispose() }
+					# A line cut in the middle can look like the end of the file.
+					if ($null -ne $length -and $total -lt $length) { Fail $BROKE_OFF @('Nothing has been installed.', $OTHER_WAY_HINT) }
+					try { $out.Flush() }
+					catch { Fail-Write $Destination $MaxBytes $_.Exception.GetBaseException().Message }
+				} finally {
+					# Everything is on the disk by now, or the reason why not is on its way: closing never puts another in its place.
+					try { $out.Dispose() } catch { }
+					$in.Dispose()
+				}
 				return $true
 			} finally { $response.Dispose() }
 		}
@@ -556,6 +688,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if ($PSVersionTable.PSVersion.Major -lt 5) {
 			Fail "PowerShell $($PSVersionTable.PSVersion) is too old; this needs Windows PowerShell 5.1 or PowerShell 7."
 		}
+		$emulated = $false
 		$arch = $env:PROCESSOR_ARCHITEW6432
 		if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 		switch ($arch) {
@@ -564,7 +697,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 				if ([Environment]::OSVersion.Version.Build -lt 22000) {
 					Fail 'this is Windows 10 on ARM, which cannot run x64 programs.' @('The RightNow CLI ships for x64 Windows; Windows 11 on ARM runs it.')
 				}
-				Say 'Windows on ARM: installing the x64 build, which Windows 11 runs through its x64 emulation.'
+				$emulated = $true
 			}
 			default { Fail "this machine is $arch; the RightNow CLI ships for 64-bit Windows (x64) only." }
 		}
@@ -605,6 +738,8 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 
 		# ------------------------------------------------------- where from
 		$releaseVersion = ''
+		# The end says that the signature was checked only where this start checked it.
+		$signatureChecked = $false
 		if ($BaseUrl) {
 			if ($allowUnsigned) {
 				Fail 'a mirror requires a signed SHA256SUMS. Nothing has been installed.' @(
@@ -631,12 +766,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.27'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.29'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
-			if ($releaseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$') {
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.27.')
+			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
+				# What came is never shown: it is not signed, and it can be a page of something in between.
+				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.29.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -661,7 +798,11 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 				'or install from Git Bash: curl -fsSL https://www.rightnowai.co/cli/install.sh | sh')
 		}
 
-		Say "Installing rightnow from $sourceLabel"
+		Say ''
+		Say ('RightNow CLI' + $(if ($releaseVersion) { " $releaseVersion" } else { '' }))
+		if (-not $sourceIsRelease) { SayDim "  From $sourceLabel" }
+		if ($emulated) { SayDim '  Windows on ARM: this is the x64 build, which Windows 11 runs through its x64 emulation.' }
+		Say ''
 		$sums = Join-Path $tempDir 'SHA256SUMS'
 		if (-not (Save-RnFile "$sourceBase/SHA256SUMS" $sums $MAX_SMALL)) {
 			Fail "$sourceLabel has no SHA256SUMS." @('Nothing has been installed. This release is incomplete.')
@@ -676,7 +817,6 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 			Say 'SIGNATURE NOT CHECKED: SHA256SUMS.sig is not there and RIGHTNOW_ALLOW_UNSIGNED=1. The checksums below are not authenticated.'
 		} else {
-			Say 'Verifying signature'
 			$signature = Read-Signature $sigFile
 			if ($null -eq $signature) {
 				Fail 'SHA256SUMS.sig is not an Ed25519 signature. Nothing has been installed.' @(
@@ -696,7 +836,8 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 					'between you and it is rewriting the response.',
 					'Do not run these bytes. Report it to security@rightnowai.co.')
 			}
-			Say "Signature verified. SHA256SUMS was signed by release key $RELEASE_KEY_FINGERPRINT"
+			SayDone 'Signature verified'
+			$signatureChecked = $true
 		}
 
 		# --------------------------------------------------------- the binary
@@ -714,9 +855,9 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		$probe = Join-Path $InstallDir (".rightnow-write-check.$PID")
 		try { [System.IO.File]::WriteAllBytes($probe, [byte[]]@()); Remove-Item -LiteralPath $probe -Force }
 		catch { Fail "cannot write to $InstallDir." @($_.Exception.GetBaseException().Message, $writeHint) }
+		Remove-LeftOver $InstallDir
 		$staged = Join-Path $InstallDir (".$ARTIFACT.download.$PID")
-		Say "Downloading $ARTIFACT"
-		if (-not (Save-RnFile "$sourceBase/$ARTIFACT" $staged $MAX_BINARY)) {
+		if (-not (Save-RnFile "$sourceBase/$ARTIFACT" $staged $MAX_BINARY $true)) {
 			Fail "$sourceLabel lists $ARTIFACT but does not serve it." @('Nothing has been installed. This release is incomplete.')
 		}
 		$actual = Get-Sha256Hex $staged
@@ -735,7 +876,6 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if ($noticesExpected -eq 'invalid') { Fail "SHA256SUMS must contain exactly one valid sha256 hash for $NOTICES." @('Nothing has been installed.') }
 		if ($noticesExpected) {
 			$stagedNotices = Join-Path $InstallDir (".$NOTICES.download.$PID")
-			Say "Downloading $NOTICES"
 			if (-not (Save-RnFile "$sourceBase/$NOTICES" $stagedNotices ($MAX_SMALL * 8))) {
 				Fail "could not download $NOTICES listed in SHA256SUMS." @('Nothing has been installed. This release is incomplete.')
 			}
@@ -781,6 +921,17 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 		}
 
+		# The version that stands here now, from the first line of the notices
+		# beside it. An existing program is never run to learn it.
+		$replaced = ''
+		try {
+			if (Test-Path -LiteralPath $destination -PathType Leaf) {
+				$titleLine = [string](Get-Content -LiteralPath (Join-Path $InstallDir $NOTICES) -TotalCount 1 -ErrorAction Stop)
+				$title = [regex]::Match($titleLine, '\Arightnow ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:-[0-9A-Za-z.]{1,20})?): third-party notices\z')
+				if ($title.Success) { $replaced = $title.Groups[1].Value }
+			}
+		} catch { $replaced = '' }
+
 		# ------------------------------------------------------ into place
 		if ($stagedNotices) {
 			$noticesDestination = Join-Path $InstallDir $NOTICES
@@ -811,9 +962,10 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		$staged = ''
 		$noticesReplaced = $false
 		if ($noticesBackup) { Remove-Item -LiteralPath $noticesBackup -Force -ErrorAction SilentlyContinue; $noticesBackup = '' }
+		$stillRunning = ''
 		if ($previous) {
 			try { Remove-Item -LiteralPath $previous -Force }
-			catch { Say "The previous rightnow.exe is still running. It stays at $previous; delete it once it stops." }
+			catch { $stillRunning = "The previous rightnow.exe is still running. It stays at $previous; delete it once it stops." }
 		}
 
 		# An older, unrelated program also named rightnow (the Python package
@@ -836,31 +988,33 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		} catch { $olderKept = '' }
 
 		# ----------------------------------------------------------- report
-		Say ''
-		Say "Installed $installedVersion to $destination"
+		# A good run says what was checked, where the program is and what to type
+		# next. Every other line below is said only where it applies.
+		$newVersion = $installedVersion -creplace '\Arightnow ', ''
+		# A mirror with no version named says its version only now.
+		SayDone ('Installed' + $(if ($releaseVersion) { '' } else { " $newVersion" }) + "   $destination")
+		if ($replaced -and $replaced -cne $newVersion) {
+			$older = [version]($replaced -replace '-.*$', '') -le [version]($newVersion -replace '-.*$', '')
+			SayDim ('    ' + $(if ($older) { 'Updated from ' } else { 'Replaced ' }) + $replaced)
+		}
+		if ($stillRunning) { Say ''; Say $stillRunning }
 		if ($olderKept) {
 			Say ''
-			Say 'WindowsApps\rightnow.bat was the launcher of an older program also named rightnow'
-			Say '(the Python package rightnow-cli 1.x). It is kept, unchanged, at:'
+			Say 'An older program also named rightnow (the Python package rightnow-cli 1.x) was set aside, unchanged:'
 			Say "  $olderKept"
 		}
 		$userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
 		$machinePath = [string][Environment]::GetEnvironmentVariable('Path', 'Machine')
 		# On the machine PATH already, new terminals find it too: nothing to add.
 		$onUserPath = @(($userPath + ';' + $machinePath) -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) }).Count -gt 0
-		if (-not $onUserPath -and $AddToPath) {
-			# The stored value, %VARS% unexpanded, written back as the same
-			# expandable kind; then the change is announced so new terminals
-			# see it.
-			$envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-			try {
-				$raw = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-				$joined = if ($raw) { $raw.TrimEnd(';') + ';' + $InstallDir } else { $InstallDir }
-				$envKey.SetValue('Path', $joined, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-			} finally { $envKey.Dispose() }
-			[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', $null, 'User')
+		# In a PATH a ; ends one folder and a % starts a variable, so a folder with
+		# either in its name would stand there as something else: it is never added.
+		$pathFits = $InstallDir -notmatch '[;%]'
+		$pathAdded = $false
+		if (-not $onUserPath -and $AddToPath -and $pathFits) {
+			Add-ToUserPath $InstallDir
 			$onUserPath = $true
-			Say "Added $InstallDir to your user PATH. New terminals will find rightnow."
+			$pathAdded = $true
 		}
 		$onSessionPath = @($env:Path -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')) }).Count -gt 0
 		# `powershell -c "irm ... | iex"` from cmd, Git Bash or CI ends with this
@@ -868,18 +1022,9 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		$hostArgs = @([Environment]::GetCommandLineArgs() | Select-Object -Skip 1)
 		$oneShot = (@($hostArgs | Where-Object { $_ -match '^[-/](c|co|com|comm|comma|comman|command|e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand|f|fi|fil|file)$' }).Count -gt 0) -and
 			(@($hostArgs | Where-Object { $_ -match '^[-/]noe(x(it?)?)?$' }).Count -eq 0)
+		$nameWorksHere = $onSessionPath -or (-not $rightnowInstallAsFile -and -not $oneShot)
 		if (-not $onSessionPath -and -not $rightnowInstallAsFile) {
 			$env:Path = $env:Path.TrimEnd(';') + ';' + $InstallDir
-			if (-not $oneShot) { Say 'rightnow works in this window now.' }
-		}
-		if (-not $onUserPath) {
-			Say ''
-			Say "$InstallDir is not on your user PATH, so new terminals will not find rightnow."
-			Say 'To add it, run the installer again with -AddToPath, or with this set first:'
-			Say ''
-			Say "  `$env:RIGHTNOW_ADD_TO_PATH = '1'"
-			Say ''
-			Say 'Until then the full paths below work.'
 		}
 		# Another rightnow earlier on this window's PATH (a new terminal gets
 		# the same order: machine, then user) would run in place of this one
@@ -906,20 +1051,21 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} catch { }
 			Say ''
 			Say "Another rightnow comes first on your PATH: $firstOther"
-			if ($isOlder) {
-				Say 'It is an older, unrelated program (the Python package rightnow-cli 1.x).'
-				Say 'Use the full paths below to run the new copy.'
-				Say "Put $InstallDir before $(Split-Path -Parent $firstOther) on your PATH to make it the default."
-			} else {
-				Say "Typing rightnow runs that one, not this one. Put $InstallDir before"
-				Say "$(Split-Path -Parent $firstOther) on your PATH, or use the full paths below."
-			}
+			Say ($(if ($isOlder) { 'It is an older, unrelated program (the Python package rightnow-cli 1.x).' } else { 'Typing rightnow runs that one, not this one.' }) +
+				" Put $InstallDir before $(Split-Path -Parent $firstOther) on your PATH, or use the full path below.")
 		}
-		# Exact lines with the full path, doctor first: they run before PATH is set and in a new terminal.
-		# PowerShell runs a quoted path only after &. cmd takes no single quotes, so its line (which Git Bash
-		# runs too) has double quotes, which a Windows path never holds.
+		if ($pathAdded) {
+			Say ''
+			Say "Added $InstallDir to your user PATH."
+		} elseif ($AddToPath -and -not $onUserPath) {
+			Say ''
+			Say "$InstallDir was not added to your user PATH: a folder there cannot have ; or % in its name."
+		}
+		# The name where typing it in this window runs this copy, else the full
+		# path. PowerShell runs a quoted path only after &.
 		# PowerShell treats U+2018 through U+201B as single quotes too. Double each mark in place.
 		$psPath = $destination -replace "['\u2018\u2019\u201A\u201B]", '$&$&'
+		$rn = if ($nameWorksHere -and -not $firstOther) { 'rightnow' } else { "& '$psPath'" }
 		# Bun reads these before rightnow starts, and this window still has
 		# them: the check above ran without them, the lines below would not.
 		# Named, never their value.
@@ -931,41 +1077,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if ($bunSet.Count -gt 0) {
 			$bunIt = if ($bunSet.Count -gt 1) { 'them' } else { 'it' }
 			Say ''
-			Say ((($bunSet -join ' and ') + $(if ($bunSet.Count -gt 1) { ' are' } else { ' is' })) + " set in this window. rightnow is built with Bun, which reads $bunIt")
-			Say "before rightnow starts, so the lines below may not run here. Unset $bunIt first:"
-			Say ''
-			Say ('  Remove-Item ' + (($bunSet | ForEach-Object { "Env:$_" }) -join ', '))
+			Say (($bunSet -join ' and ') + $(if ($bunSet.Count -gt 1) { ' are' } else { ' is' }) + " set in this window. rightnow is built with Bun, which reads $bunIt first, so it may not start.")
+			Say ("Unset $bunIt" + ': Remove-Item ' + (($bunSet | ForEach-Object { "Env:$_" }) -join ', '))
 		}
-		Say ''
-		Say 'Next, check this machine. In PowerShell:'
-		Say ''
-		Say "  & '$psPath' doctor"
-		Say ''
-		# Two sign-ins, by role: the machine that asks for runs signs in with
-		# --request (its owner authorizes it once), and a machine that only pulls
-		# and verifies kits signs in with plain login.
-		Say 'Then sign in to ask for runs from this machine:'
-		Say ''
-		Say "  & '$psPath' login --request"
-		Say ''
-		Say 'Or, on a machine that only pulls and verifies kits:'
-		Say ''
-		Say "  & '$psPath' login"
-		Say ''
-		Say 'No workspace owner to authorize that machine? An owner makes a key for a server.'
-		Say 'Set it as RIGHTNOW_TOKEN from your secret store, and no sign-in is needed.'
-		Say ''
-		Say 'In cmd or Git Bash, the same lines:'
-		Say ''
-		Say "  `"$destination`" doctor"
-		Say "  `"$destination`" login --request"
-		Say "  `"$destination`" login"
-		Say ''
 		# Claude Code reads the skill setup agent writes, in CLAUDE_CONFIG_DIR
-		# when it is a full path, else in %USERPROFILE%\.claude. With none
-		# there, or one an older rightnow wrote (its stamp line names the
-		# version), the line that writes it comes next. A link or a file of the
-		# person's own is left to setup agent, which keeps it.
+		# when it is a full path, else in %USERPROFILE%\.claude. Where an older
+		# rightnow wrote it (its stamp line names the version), the line says so.
+		# A link or a file of the person's own is left to setup agent, which keeps it.
 		$skillSay = ''
 		try {
 			$claudeDir = ''
@@ -977,9 +1095,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 				$skillDirItem = Get-Item -LiteralPath $skillDir -Force -ErrorAction SilentlyContinue
 				$skillItem = Get-Item -LiteralPath $skillFile -Force -ErrorAction SilentlyContinue
 				$skillLinked = ($skillDirItem -and ($skillDirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) -or ($skillItem -and ($skillItem.Attributes -band [IO.FileAttributes]::ReparsePoint))
-				if ($skillLinked) { }
-				elseif (-not $skillItem) { $skillSay = 'Then, for Claude Code' }
-				elseif (-not $skillItem.PSIsContainer) {
+				if ($skillItem -and -not $skillLinked -and -not $skillItem.PSIsContainer) {
 					$skillFrom = [regex]::Match([IO.File]::ReadAllText($skillFile), '(?m)^<!-- written by rightnow setup agent ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})[ -].*-->')
 					$thisVersion = [regex]::Match($installedVersion, '^rightnow ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})')
 					if ($skillFrom.Success -and $thisVersion.Success -and ([version]$skillFrom.Groups[1].Value -lt [version]$thisVersion.Groups[1].Value)) {
@@ -989,34 +1105,36 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 		} catch { $skillSay = '' }
 		if ($skillSay) {
-			Say 'Optional Claude Code setup can write the skill on this machine.'
-			Say 'It checks your sign-in with RightNow and may open your browser.'
 			Say ''
-			Say "$skillSay, in PowerShell:"
-			Say ''
-			Say "  & '$psPath' setup agent"
-			Say ''
+			Say "${skillSay}: $rn setup agent"
 		}
-		# The MCP entry names the binary by its absolute path, escaped for JSON,
-		# with its members in a fixed order.
-		$mcpPath = $destination.Replace('\', '\\').Replace('"', '\"')
-		Say "Optional MCP setup for your coding agent. Choose one entry."
-		Say "For a connection check, print a version-only entry in PowerShell."
-		Say ""
-		Say "  & '$psPath' mcp --config --version-only --human"
-		Say ""
-		Say "Review the entry before adding it. Ask your agent to call rightnow_version."
-		Say ""
-		Say "To use the full MCP tool list, review this entry instead."
+
+		# ---------------------------------------------------------- the end
 		Say ''
-		Say ('  {"mcpServers":{"rightnow":{"command":"' + $mcpPath + '","args":["mcp"]}}}')
-		if (-not $onUserPath) {
-			Say "$InstallDir is not on your user PATH: the entry names the full path, so it works anyway."
+		if ($colour) { Write-Host $mark -ForegroundColor Green -NoNewline } else { Write-Host $mark -NoNewline }
+		Say (" RightNow $newVersion is installed." + $(if ($signatureChecked) { ' Its signature was checked.' } else { '' }))
+		# Behind another rightnow this folder would not be the one that is found, so
+		# the line above says what to do and nothing is offered.
+		if (-not $onUserPath -and $pathFits -and -not $firstOther) {
+			Say ''
+			Say '  To type only rightnow in every new terminal, this line goes into your user PATH:'
+			Say "  $InstallDir"
+			Say '  Back again: delete that line.'
+			if (Test-PersonHere) {
+				# Only y and yes are a yes. Enter, the end of the input and any other
+				# word are a no.
+				Write-Host 'Write it? [y/N] ' -NoNewline
+				if ([string][Console]::ReadLine() -match '\A(y|yes)\z') {
+					try {
+						Add-ToUserPath $InstallDir
+						$pathAdded = $true
+					} catch { Say '  It could not be written into your user PATH.' }
+				}
+			}
 		}
 		Say ''
-		Say "Every command: & '$psPath' --help"
-		Say ''
-		Say 'This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.'
+		Say "  Next, type:  $rn"
+		if (-not $firstOther -and ($pathAdded -or ($onUserPath -and $rn -ne 'rightnow'))) { Say '  In a new terminal, rightnow is enough.' }
 	} catch {
 		Write-Host $_.Exception.Message -ForegroundColor Red
 		# The block's caller reads this; nothing is returned through the

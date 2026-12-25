@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { RULES_PAGE } from "../src/ask-first.ts";
+import { find } from "../src/commands.ts";
 import { mcpTerminalLines } from "../src/main.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
@@ -63,6 +65,61 @@ describe("a command under another name", () => {
     // upgrade names no command of rightnow's: no guess.
     expect(JSON.parse((await cli("upgrade", "--json")).out).error).not.toHaveProperty("data");
   });
+});
+
+describe("an everyday word that no command is called", () => {
+  /** The person's lines after the first one, without the --human that a line keeps in an agent's shell, and the agent's error. */
+  const heard = async (...words: string[]) => {
+    const [person, agent] = await Promise.all([cli(...words, "--human"), cli(...words, "--json")]);
+    expect([person.code, person.out, agent.code]).toEqual([2, "", 2]);
+    return { lines: person.err.trimEnd().split("\n").slice(1).map(line => line.trim().replace(/ --human$/, "")), error: JSON.parse(agent.out).error as { hint: string; data?: unknown } };
+  };
+
+  test("a price leads to check and to the public price page, and never to profile", async () => {
+    for (const word of ["price", "prices", "pricing", "cost", "costs", "quote"]) {
+      const { lines, error } = await heard(word);
+      expect(lines, word).toEqual(["What a run costs at most: rightnow check MODEL --gpu KIND", "The public price page: https://www.rightnowai.co/pricing.md"]);
+      expect([error.hint, error.data], word).toEqual(["Did you mean `rightnow check`? It says what a run costs at most. The public price page: https://www.rightnowai.co/pricing.md", { did_you_mean: "check" }]);
+    }
+    expect((await cli("help", "price", "--human")).err).toContain("\n  Try: rightnow check --help");
+  });
+
+  test("the end of a run names both commands, each with what it is for", async () => {
+    for (const word of ["cancel", "abort", "kill"]) {
+      const { lines, error } = await heard(word);
+      expect(lines, word).toEqual(["Before payment, this takes a run back: rightnow withdraw RUN_ID", "Later, this names the page where you end it: rightnow stop RUN_ID"]);
+      expect([error.hint, error.data], word).toEqual(["Before payment, `rightnow withdraw RUN_ID` takes a run back. Later, `rightnow stop RUN_ID` names the page where the person ends it.", undefined]);
+    }
+  });
+
+  test("money back leads to the page of the money rules, in one word, in two and in quotes", async () => {
+    for (const words of [["refund"], ["refunds"], ["money", "back"], ["money back"], ["money-back"]]) {
+      const { lines, error } = await heard(...words);
+      expect(lines, words.join(" ")).toEqual(["What a run may charge and what comes back:", RULES_PAGE]);
+      expect([error.hint, error.data], words.join(" ")).toEqual([`What a run may charge and what comes back: ${RULES_PAGE}`, undefined]);
+    }
+  });
+
+  test("a word for money leads to the page with the balance, the payments and the invoices", async () => {
+    for (const words of [["invoice"], ["receipts"], ["bill"], ["billing"], ["balance"], ["topup"], ["top-up"], ["top", "up"], ["add-funds"], ["pay"]]) {
+      const { lines, error } = await heard(...words);
+      expect(lines, words.join(" ")).toEqual(["Balance, payments and invoices are in the console, under Settings, Billing:", "https://www.rightnowai.co/dashboard/settings/billing"]);
+      expect([error.hint, error.data], words.join(" ")).toEqual(["The balance, the payments and the invoices are in the console, under Settings, Billing: https://www.rightnowai.co/dashboard/settings/billing", undefined]);
+    }
+  });
+
+  test("a word that is only spelled like a command for something else gets no wrong neighbour", async () => {
+    for (const word of ["delete", "docs", "contact", "usage", "demo", "trial", "train", "speedup"]) {
+      const { lines, error } = await heard(word);
+      expect([lines, error.hint, error.data], word).toEqual([["Try: rightnow --help"], "Run `rightnow --help` for the list.", undefined]);
+    }
+    // They want the end of a lending, and the nearest command begins one.
+    const { lines, error } = await heard("disconnect");
+    expect([lines, error.hint, error.data]).toEqual([["To end the lending of this computer: rightnow connect --stop"], "`rightnow connect --stop` ends the lending of this computer.", undefined]);
+    // A slip of the finger still finds its command, and no table word is a command.
+    expect((await heard("profle")).lines).toEqual(["Did you mean: rightnow profile"]);
+    for (const word of ["price", "cost", "cancel", "abort", "refund", "money", "delete", "disconnect"]) expect(find([word]), word).toBeNull();
+  }, 60_000);
 });
 
 describe("a flag alone that is no option", () => {

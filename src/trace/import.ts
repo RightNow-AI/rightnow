@@ -1,5 +1,6 @@
 import { randomBytes, createHmac } from "node:crypto";
 import { CliError } from "../core/errors.ts";
+import { isUtf16, unreadable, utf16 } from "../core/files.ts";
 import { VERSION } from "../core/version.ts";
 import { completionFailure } from "../core/completion.ts";
 import { COLUMNS, MAX_ROWS, check, nowUtc, requireActiveTrace, type Row, type Trace } from "./trace.ts";
@@ -228,15 +229,20 @@ export async function importFile(full: string, opts: ImportOptions, signal?: Abo
   const im = new Importer(opts);
   const decoder = new TextDecoder();
   const lines = new LineCutter((line) => (line === null ? im.skipLine() : im.line(line)));
+  let first = true;
   try {
     for await (const part of Bun.file(full).stream()) {
       requireActiveTrace(signal);
+      if (first && utf16(part)) throw isUtf16("log file");
+      first = false;
       lines.push(decoder.decode(part, { stream: true }));
     }
     requireActiveTrace(signal);
     lines.push(decoder.decode());
     lines.end();
     return im.finish();
+  } catch (e) {
+    throw unreadable(e, "log file") ?? e;
   } finally {
     im.drop();
   }

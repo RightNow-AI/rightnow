@@ -1,0 +1,54 @@
+{
+  "about": "Every address that this CLI calls under the API's base, with what stands for a changing part in braces. tests/addresses.test.ts holds it to the source.",
+  "calls": [
+    ["POST", "device/code"],
+    ["POST", "device/token"],
+    ["POST", "par"],
+    ["POST", "token"],
+    ["POST", "token/refresh"],
+    ["POST", "token/revoke"],
+    ["GET", "me"],
+    ["GET", "catalog"],
+    ["POST", "check"],
+    ["POST", "look"],
+    ["POST", "starts"],
+    ["GET", "starts/{32 hex}"],
+    ["POST", "sources"],
+    ["POST", "briefs/{64 hex}"],
+    ["GET", "optimizations"],
+    ["POST", "optimizations"],
+    ["GET", "optimizations/{ID}"],
+    ["GET", "optimizations/{ID}/detail"],
+    ["GET", "optimizations/{ID}/events"],
+    ["POST", "optimizations/{ID}/withdraw"],
+    ["GET", "optimizations/{ID}/kit"],
+    ["POST", "optimizations/{ID}/kit/report"],
+    ["POST", "optimizations/{ID}/verify"],
+    ["POST", "own-machines"],
+    ["DELETE", "own-machines/{22 to 128 of A-Za-z0-9_-}"],
+    ["POST", "own-runs/{ID}/grant"],
+    ["POST", "own-runs/{ID}/next"],
+    ["POST", "own-runs/{ID}/results"],
+    ["POST", "own-runs/{ID}/release"],
+    ["GET", "own-runs/{ID}/builds/{64 hex}"],
+    ["GET", "own-runs/{ID}/model"]
+  ],
+  "older_versions_still_call": [
+    ["PUT", "optimizations/{ID}/trace"],
+    ["POST", "optimizations/{ID}/stop"]
+  ],
+  "kit_archives": {
+    "about": "Where a kit's archive is downloaded: these two addresses are not under the API's base. The first gets the short-lived token that its answer carries (pull_link), and no other request ever does. The second is signed, and gets none.",
+    "with_the_token": ["GET", "https://kits.rightnowai.co/kits/{order}/{kit}.tar"],
+    "signed": ["GET", "https://storage.googleapis.com/{the signed address of the answer}"]
+  },
+  "release_files": {
+    "about": "Where rightnow kit pack gets this CLI's own program for another computer: the release that the installers take. No token and nothing of the kit goes there. The list of sums is held to the pinned key, and the program to that list.",
+    "calls": [
+      ["GET", "https://releases.rightnowai.co/rightnow-cli/{version}/SHA256SUMS"],
+      ["GET", "https://releases.rightnowai.co/rightnow-cli/{version}/SHA256SUMS.sig"],
+      ["GET", "https://releases.rightnowai.co/rightnow-cli/{version}/THIRD-PARTY-NOTICES.txt"],
+      ["GET", "https://releases.rightnowai.co/rightnow-cli/{version}/{program}"]
+    ]
+  }
+}

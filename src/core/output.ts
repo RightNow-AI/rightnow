@@ -1,6 +1,9 @@
+import { personsScreen, typedHere } from "./screen.ts";
 import { agentShell, servesKits } from "./agent.ts";
 import { ERRORS, retrySafe } from "./codes.ts";
 import { blocksRetry, CliError, EXIT, type ExitName } from "./errors.ts";
+import { typedInCode } from "./human.ts";
+import { BREAKS, usd } from "./money.ts";
 import { writeProgress } from "./stderr.ts";
 import { colourOn, marks, paintHelp, paintLines, rows } from "./style.ts";
 import { untrustedPaths } from "./untrusted.ts";
@@ -34,11 +37,40 @@ export interface Next {
   argv: string[];
   tool: string | null;
   arguments: Record<string, unknown>;
+  /** Only on a step for another machine than this one: that machine, in words. Here the step would be refused. */
+  run_on?: string;
 }
 
 /** The steps only a person takes, as closed words. */
-export const HUMAN_ACTIONS = ["approve_terminal", "sign_in", "pay", "end_run", "free_gpus", "start_run", "answer"] as const;
+export const HUMAN_ACTIONS = ["approve_terminal", "sign_in", "pay", "end_run", "free_gpus", "start_run", "answer", "sign_model"] as const;
 export type HumanAction = (typeof HUMAN_ACTIONS)[number];
+
+/**
+ * What the person says once their part of a step on a page is done, or null where there is no such page yet. An agent runs
+ * whatever wait an answer offers in the same breath, and what it writes between two commands its person may never see.
+ * Only the last message of its turn is always read. So an answer with such a block offers no wait that holds the turn:
+ * show_first says what to write and to end the turn, and the step for afterwards stands under a name of its own
+ * (AfterPress). The one exception is the watch of a Start page, for a background task (watchesStart). Every action is
+ * decided here.
+ */
+export const SEEN_FIRST: Readonly<Record<HumanAction, string | null>> = {
+  /** The page to press Authorize on, or the code to type there. */
+  approve_terminal: "they pressed Authorize",
+  /** Nothing to open yet. Its line asks for the page or the code, and that answer shows it. */
+  sign_in: null,
+  /** The run's page: a payment, funds, Start, or a kit's access to check. */
+  pay: "it is done",
+  /** The run's page, where they end it. */
+  end_run: "it is done",
+  /** Its line is the same deploy again, for after their word. It waits for nobody. */
+  free_gpus: null,
+  /** The Start page, with the most the run can cost. */
+  start_run: "they pressed Start",
+  /** The question of the run. */
+  answer: "they answered",
+  /** The steps at the model's owner. */
+  sign_model: "it is done",
+};
 
 /**
  * A step only a person can take (approve this terminal, sign in, pay, end a run, stop what serves on the GPUs a kit
@@ -50,22 +82,49 @@ export interface Human {
   action: HumanAction;
   /** The run (the order) a pay, end_run or free_gpus block is for. A start_run block names none: no run exists before Start. */
   run?: string;
-  link: string;
+  /** The page to open. Absent while there is none yet: a sign-in that has not begun. */
+  link?: string;
   code?: string;
   /** One sentence for the person, shown word for word: what is theirs to do and where. The CLI's own words. */
   say: string;
   wait_command: string;
+  /** The same step as the MCP tool call. Set by the block's own maker only where no `next` of the answer carries it. */
+  then?: { tool: string; arguments: Next["arguments"] };
 }
+
+/** What the agent runs once the person says that their part is done: the line, and the same step as the MCP tool call. */
+export interface AfterPress {
+  command: string;
+  tool?: string;
+  arguments?: Next["arguments"];
+}
+
+/** A block's wait, as the line and as the tool call of the same step. */
+export const waitFor = (step: Next): Pick<Human, "wait_command" | "then"> =>
+  ({ wait_command: nextLine(step, true), ...(step.tool ? { then: { tool: step.tool, arguments: step.arguments } } : {}) });
 
 /** A lock keeps the existing pay block shape but never asks for a payment. */
 export const LOCK_SAY_HEAD = "This kit is locked.";
 export const CHECK_KIT_HEAD = "Check kit access on the run page";
 export const KIT_SAY_HEAD = "Pay for the kit on its run page";
-/** Check can estimate a run without confirming that the engine can run the model. */
-export const BEFORE_START = "Some checks happen after Start. If RightNow cannot run this model, the full hold goes back to your balance, not your card. A run that finds no gain has no kit, and it can still be charged.";
+/**
+ * Check can estimate a run without confirming that the engine can run the model. This text is of a run on GPUs that RightNow
+ * rents, and of one whose place nobody knows. `beforeStart` picks by the place, `beforeStartOf` tells which one a text opens with.
+ */
+export const BEFORE_START = "Our agent generates the kernels. If RightNow cannot run this model, the full hold goes back to your balance, not your card. A run that finds no gain has no kit, and it can still be charged.";
 export const DASHBOARD_FUNDS = "If Start asks for a card payment, check the amount there. Once it is paid, the run starts by itself. Do not press Start again. Adding funds elsewhere starts no run.";
-export const START_SAY_HEAD = BEFORE_START + " Press Start on the run's page";
-export const FUNDS_SAY_HEAD = BEFORE_START + " Only the workspace owner can add funds";
+/** From when a run on the person's own GPUs is charged: the website's own sentence, word for word. */
+export const OWN_CHARGED = "On your own GPUs, a run is charged for what it used from the moment our first compiled version is on your machine, unless the fault was ours.";
+const BEFORE_START_THEIRS = `Our agent generates the kernels. Until our first compiled version is on your machine, the full hold goes back to your balance, not your card, if the run ends without a gain. ${OWN_CHARGED} A run that finds no gain has no kit, and it can still be charged.`;
+export const beforeStart = (theirs: boolean): string => theirs ? BEFORE_START_THEIRS : BEFORE_START;
+/** The one of the two that this text opens with, or null. No other text is ever passed on in its place. */
+export const beforeStartOf = (text: unknown): string | null =>
+  typeof text === "string" ? [BEFORE_START, BEFORE_START_THEIRS].find(own => text.startsWith(own)) ?? null : null;
+export const startSayHead = (theirs: boolean): string => beforeStart(theirs) + " Press Start on the run's page";
+export const fundsSayHead = (theirs: boolean): string => beforeStart(theirs) + " Only the workspace owner can add funds";
+export const START_SAY_HEAD = startSayHead(false);
+/** In either place. */
+const opensWith = (say: string, head: (theirs: boolean) => string): boolean => say.startsWith(head(false)) || say.startsWith(head(true));
 
 const HUMAN_WORDS: Record<HumanAction, string> = {
   approve_terminal: "Authorize this terminal",
@@ -75,6 +134,7 @@ const HUMAN_WORDS: Record<HumanAction, string> = {
   free_gpus: "stop what serves on the GPUs the kit needs.",
   start_run: "press Start on the Start page. Skip this step if you already pressed it.",
   answer: "answer the question on the run's page.",
+  sign_model: "do the steps above at Hugging Face. Only you can.",
 };
 
 /** For a CLI-generated continuation. In an agent shell the next invocation defaults to JSON again. */
@@ -94,14 +154,16 @@ export function humanLoginLine(step: Next): string {
  */
 export function humanLines(h: Human, person = false, next?: readonly Next[], narrow?: { width: number; page?: string; singleRun?: boolean }, io?: Io): string[] {
   const lines = actionLines(h, person, next, narrow, io);
-  if (h.action !== "start_run" && !(h.action === "pay" && h.say.startsWith(BEFORE_START))) return lines;
+  // The points of a Start page do not open with the text: on their own GPUs the one about money has that place's sentence.
+  const before = h.action === "start_run" ? beforeStart(h.say.includes(OWN_CHARGED)) : h.action === "pay" ? beforeStartOf(h.say) : null;
+  if (before === null) return lines;
   const width = narrow?.width ?? terminalWidth(io?.tty?.out ? io.tty.outColumns : undefined);
-  return [fitHint(BEFORE_START, width), ...(h.action === "start_run" ? [fitHint(DASHBOARD_FUNDS, width)] : []), ...lines];
+  return [fitHint(before, width), ...(h.action === "start_run" ? [fitHint(DASHBOARD_FUNDS, width)] : []), ...lines];
 }
 
 function actionLines(h: Human, person: boolean, next?: readonly Next[], narrow?: { width: number; page?: string; singleRun?: boolean }, io?: Io): string[] {
   // A terminal's sign-in: its own block (approveLines), then the command that waits for it.
-  if (h.action === "approve_terminal") return [...approveLines(h.link, h.code), `Then run: ${humanWaitLine(h.wait_command, io)}`];
+  if (h.action === "approve_terminal") return [...approveLines(h.link ?? "", h.code), `Then run: ${humanWaitLine(h.wait_command, io)}`];
   // The person's own line follows the run on their screen (--watch, not an MCP flag, so the step has no tool form).
   // Rendering happens after the command returns. Use the same typed selection as the wait.
   const wait = next?.find(n => n.tool === "rightnow_run" && n.arguments.id === h.run)?.arguments;
@@ -120,15 +182,17 @@ function actionLines(h: Human, person: boolean, next?: readonly Next[], narrow?:
   if (h.action === "sign_in" && !h.code) return [];
   const step = h.action === "pay" && h.say.startsWith(LOCK_SAY_HEAD) ? "check kit access on the run page. Do not pay again."
     : h.action === "pay" && h.say.startsWith(CHECK_KIT_HEAD) ? "check kit access on the run page."
-    : h.action === "pay" && h.say.startsWith(START_SAY_HEAD) ? "press Start on the run page. Your credit covers this run."
+    : h.action === "pay" && opensWith(h.say, startSayHead) ? "press Start on the run page. Your balance covers this run."
     : h.action === "pay" && h.say.startsWith(KIT_SAY_HEAD) ? "buy the kit on the run's page."
-    : h.action === "pay" && h.say.startsWith(FUNDS_SAY_HEAD) ? "ask the workspace owner to add funds in the console."
+    : h.action === "pay" && opensWith(h.say, fundsSayHead) ? "ask the workspace owner to add funds in the console."
     : HUMAN_WORDS[h.action];
-  const repeated = person && h.action === "pay" && h.link === narrow?.page && !/[?#]/.test(h.link);
+  // Its steps and their addresses stand right above it.
+  if (h.action === "sign_model") return [`${marks().wait} Your step: ${HUMAN_WORDS.sign_model}`, ...(run ? [`  Then run: ${run}`] : [])];
+  const repeated = person && h.action === "pay" && h.link === narrow?.page && !/[?#]/.test(h.link ?? "");
   const label = `${marks().wait} Your step: `;
   let owner = label + step;
   if (repeated && narrow && owner.length > narrow.width) {
-    if (h.say.startsWith(START_SAY_HEAD)) owner = label + "press Start.\n  Your credit covers this run.";
+    if (opensWith(h.say, startSayHead)) owner = label + "press Start.\n  Your balance covers this run.";
     else if (step === HUMAN_WORDS.pay) owner = label + "pay on that page.";
   }
   const lines = [owner, ...(repeated ? [] : [`  Open: ${h.link}`]), ...(h.code ? [`  Code: ${h.code}`] : [])];
@@ -148,6 +212,9 @@ function actionLines(h: Human, person: boolean, next?: readonly Next[], narrow?:
   return h.action === "start_run" && !run ? lines : [...lines, `  Then run: ${run}`];
 }
 
+/** The two presses of the page that takes a code: it checks the code first. The page of a browser sign-in has Authorize alone. */
+export const CODE_PRESSES = "Continue, then Authorize";
+
 /**
  * A terminal's sign-in as a person reads it: the step on one line, then the page, the code when there is one and who
  * approves it, then `more` (until when a code works, what to do instead). A code is approved on the page it names, by
@@ -159,12 +226,11 @@ function actionLines(h: Human, person: boolean, next?: readonly Next[], narrow?:
 export function approveLines(link: string, code?: string | null, more: readonly (readonly [string, string | null | undefined])[] = []): string[] {
   const m = marks();
   return code
-    ? [`${m.wait} ${HUMAN_WORDS.approve_terminal}`, ...rows([["Open", link], ["Code", code], ["Who", "the workspace owner, in any browser signed in to RightNow"], ...more])]
+    ? [`${m.wait} ${HUMAN_WORDS.approve_terminal}`, ...rows([["Open", link], ["Code", code], ["Press", CODE_PRESSES], ["Who", "the workspace owner, in any browser signed in to RightNow"], ...more])]
     : [`${m.wait} Press Authorize in your browser to sign in this terminal`, ...rows([["Link", link], ["Where", "this computer, in the browser where you use RightNow"], ["Who", "the workspace owner"], ...more])];
 }
 
-/** The longest one MCP tool call waits for something to move: under the 60 s a client commonly waits for one call. */
-export const MCP_CALL_WAIT_S = 50;
+export { MCP_CALL_WAIT_S } from "./waits.ts";
 
 export interface Result {
   command: string;
@@ -173,7 +239,7 @@ export interface Result {
   text?: string;
   /** A step only a person can take, printed beside data under --json (and over MCP), and after the text in a terminal. */
   human?: Human;
-  /** The validated page already shown for a run payment or Start covered by credit. Terminal layout only. */
+  /** The validated page already shown for a run payment or Start covered by the balance. Terminal layout only. */
   shownOrderPage?: string;
   /** What to run next, printed beside data under --json (and over MCP). */
   next?: Next[];
@@ -186,6 +252,8 @@ export interface Result {
   exit?: ExitName;
   /** What that exit says here, where exitMeans has no true sentence for it. */
   exitMeans?: string;
+  /** The step that starts a kit which passed its own check here. For the person's own window that got it (kit-after.ts): never printed, and never in --json or over MCP. */
+  starts?: Next;
 }
 
 /** A progress event: the CLI's own fixed words and numbers, never a program's output or a sentence a server wrote. */
@@ -201,8 +269,20 @@ export interface Io {
   json: boolean;
   /** Stops a long step from outside (an MCP cancel): it ends as if the person pressed Ctrl-C. */
   signal?: AbortSignal;
+  /**
+   * Set while programs of ours work on this very computer beside what the command shows: a piece of a run that it is lent to,
+   * or a kit's own check. Nobody forces an exit then (main.ts ctrlC): what works here is ended in its own way first. The
+   * words say what Ctrl-C does at this moment, and the line that moves shows them. A person's own terminal alone sets it.
+   */
+  holds?: string;
+  /** While `holds` stands: whether this press of Ctrl-C counts. One press ends no run that is paid (core/press.ts). */
+  counts?(): boolean;
   /** Local interruption state, never an argument. An ID is recorded only from an acknowledged submission. */
   order?: "preparing" | "submitting" | "rate_limited" | "registering" | "checking" | { id: string; state?: string; scope?: RunScope };
+  /** The page behind the link was opened, and this command has said so: a lost answer that begins the wait again says it no second time. */
+  pageOpened?: true;
+  /** A person's own short command goes on from its check by itself, so the question of that check is shown to nobody. */
+  noQuestion?: true;
   /** Takes the progress events instead of stderr (the MCP server turns them into progress notifications). */
   onEvent?: (e: AgentEvent) => void;
   /** The most seconds one call may wait for something to move. Set by the MCP server in code, never by an argument. */
@@ -223,6 +303,9 @@ export interface Io {
    */
   servesKits?: boolean;
 }
+
+/** Why `Io.signal` ended where that is no word of the person: this program was asked to end from outside, or its computer shuts down. */
+export const LEFT = "left";
 
 /** A narrower terminal takes precedence over the usual 80-column layout. */
 export function terminalWidth(columns?: number): number {
@@ -265,23 +348,114 @@ export function runnable(n: Next): boolean {
  * person's text only, where the command built it. No step left: no `next` at all.
  */
 function nextMember(steps: Next[] | undefined): { next?: Next[] } {
-  const ready = steps?.filter(runnable) ?? [];
+  const ready = steps?.filter(runnable).map(asTask) ?? [];
   return ready.length ? { next: ready } : {};
+}
+
+/**
+ * The wait for a run's end, as an agent gets its line. A coding agent runs it as a background task and shows any exit but 0
+ * as a failed one, so news of a run that goes on ends this line with 0, and data.outcome says what it is. A line without the
+ * option keeps its 7 for scripts. The option is a shell's alone: a tool call has no exit, so `arguments` never carries it.
+ */
+export const NEWS_EXIT = "news-exit";
+const taskWords = (argv: readonly string[]): string[] => argv.includes(`--${NEWS_EXIT}`) || !/^(?:run|optimize)$/.test(argv[1] ?? "") ||
+  !argv.includes("--wait") || argv[argv.indexOf("--until") + 1] !== "done" || argv.at(-1) !== "--json" ? [...argv] : [...argv.slice(0, -1), `--${NEWS_EXIT}`, "0", "--json"];
+const asTask = (n: Next): Next => ({ ...n, argv: taskWords(n.argv) });
+/** The same for a line that a human block keeps as text: the step that it was written from says it best, for a path in it can hold a space. */
+const asTaskLine = (line: string, step?: Next): string => {
+  if (step) return nextLine(asTask(step), true);
+  const words = line.split(" "), task = taskWords(words);
+  return task.length === words.length ? line : task.join(" ");
+};
+
+/** A hint's own line for a step that `next` names: that step as `next` gives it, with --json only where the hint had it. */
+function inHint(line: string, next: readonly Next[] = []): string {
+  for (const n of next) for (const json of [true, false]) if (nextLine(n, json) === line) return nextLine(asTask(n), json);
+  return line;
+}
+
+/** A step that holds the agent until something moves. */
+const waits = (n: Next): boolean => n.argv.some((w) => /^--(?:wait|watch|follow)(?:=|$)/.test(w));
+
+/**
+ * The watch of a Start page: the one wait an answer with such a block still offers. A background task returns at once, so
+ * the message with the page and the most it can cost stays the last one of the turn (SEEN_FIRST), and the person who
+ * pressed and walked away needs no way back into the chat. Nothing else in `next` may hold the agent.
+ */
+const watchesStart = (n: Next): boolean => n.argv[1] === "optimize" && n.argv.includes("--start-attempt") && n.argv.includes("--until");
+/** What the agent promises its person beside the link, for the two kinds of host. Each is true only where it stands. */
+const I_WATCH = "I watch for your press and follow the run while this session stays open, so you need not come back to tell me. It can take more than an hour. I write when GPU work begins, when a first faster version is measured, and when it ends or needs you.";
+const I_CANNOT_WATCH = "I cannot watch for your press from here. Tell me once you pressed Start, and I look the run up.";
+/** How show_first ends: the turn ends with the message, and the next command waits for the person's word. */
+const endTurn = (said: string, then: string): string => `Write this to your person and end your turn. When they say that ${said}, ${then}`;
+
+/** What the agent reads before anything else: the message its person needs now, and what comes after their answer. */
+function showFirst(h: Human, said: string, after: AfterPress | undefined, watch: Next | undefined, data: unknown): string {
+  const most = (data as { at_most_cents?: unknown } | null | undefined)?.at_most_cents;
+  const message = [
+    // The price stands beside the link, never for a kit that is locked or bought on its own.
+    ...((h.action === "start_run" || beforeStartOf(h.say) !== null) && typeof most === "number" ? [`At most ${usd(most)}.`] : []),
+    h.action === "start_run" ? typedInCode(h.say) : h.say,
+    ...(h.link && !h.say.includes(h.link) ? [`Link: ${h.link}`] : []),
+    ...(h.code && !h.say.includes(h.code) ? [`Code: ${h.code}`] : []),
+    ...(h.action === "start_run" && after ? [watch ? I_WATCH : I_CANNOT_WATCH] : []),
+  ].join("\n");
+  if (watch && after) return [
+    "Do these two, in this order.",
+    `1. If you can run a command in the background, start this one there now. It waits for their press, then follows the run, and ends by itself. It only reads: it never presses Start and never orders.\n${nextLine(asTask(watch), true)}`,
+    `2. Write this to your person as the last message of your turn:\n\n${message}`,
+    `Without background tasks start nothing now, and write this in place of the last line: ${I_CANNOT_WATCH}\nWhen they say that ${said}, run:\n${after.command}`,
+  ].join("\n\n");
+  return `Before you run anything else, your person has to read this:\n\n${message}\n\n${endTurn(said, after ? `run:\n${after.command}` : "go on.")}`;
+}
+
+/** Which call sees the press of Start over MCP: a host without a watch looks for it once the person is back. */
+const SEES_START = " That call sees the press and names the run. rightnow_run cannot: it needs the run's ID.";
+
+/** show_first for a host that has the tools and no shell: the tool in place of the line. */
+export function showFirstOverMcp(text: string, after: AfterPress): string {
+  const line = `run:\n${after.command}`;
+  return after.tool && text.endsWith(line) ? `${text.slice(0, -line.length)}call ${after.tool} with human.after_they_pressed.arguments.${after.tool === "rightnow_optimize" ? SEES_START : ""}` : text;
+}
+
+/** The block and the next steps as an agent gets them (SEEN_FIRST). The command's own result keeps its steps as they are. */
+function personFirst(human: Human | undefined, next: Next[] | undefined, data: unknown): {
+  first: { show_first?: string };
+  steps: { human?: Human | (Omit<Human, "wait_command" | "then"> & { after_they_pressed?: AfterPress }); next?: Next[] };
+} {
+  if (!human) return { first: {}, steps: nextMember(next) };
+  const said = SEEN_FIRST[human.action];
+  const { wait_command: command, then, ...block } = human;
+  const own = (n: Next) => command !== "" && nextLine(n, true) === command;
+  const step = next?.find(own);
+  if (said === null) return { first: {}, steps: { human: command ? { ...human, wait_command: asTaskLine(command, step) } : human, ...nextMember(next) } };
+  const after: AfterPress | undefined = command ? { command: asTaskLine(command, step), ...(step ? waitFor(step).then : then) } : undefined;
+  const watch = human.action === "start_run" ? next?.find(watchesStart) : undefined;
+  return {
+    first: { show_first: showFirst(human, said, after, watch, data) },
+    steps: { human: { ...block, ...(after ? { after_they_pressed: after } : {}) }, ...nextMember(next?.filter((n) => n === watch || (!own(n) && !waits(n)))) },
+  };
 }
 
 const resultExit = (r: Result) => EXIT[r.exit ?? "ok"];
 
+/** A wait whose time is over while the run goes on: neither a failure nor an end. */
+export const STILL_WAITING = "Still waiting. Nothing failed.";
+/** A wait that ended to tell something once (run-news.ts). */
+export const NEWS_TOLD = "The run goes on. data.say is news for the person. Nothing failed.";
 /** Where a run's own outcome decides the exit, that is what it says (remote.ts OUTCOMES). */
 const OUTCOME_MEANS: Readonly<Record<string, string>> = {
   no_gain: "The run ended without a confirmed gain. This command did not fail.",
   failed: "The run failed. This command did not.",
   payment: "The run waits for a payment. Nothing failed.",
-  timeout: "Still waiting. Nothing failed.",
+  timeout: STILL_WAITING,
   ended: "The run has ended. This command did not fail.",
   still: "Nothing more is known of the run. This command did not fail.",
   stopped: "The wait was stopped, not the run. Nothing failed.",
   review: "The run waits for its owner. Nothing failed.",
   question: "The run waits for an answer to its question. Nothing failed.",
+  gpu_started: NEWS_TOLD,
+  first_faster: NEWS_TOLD,
 };
 const EXIT_MEANS: Readonly<Partial<Record<ExitName, string>>> = {
   refused: "The answer is no, or it needs a review first. This command did not fail.",
@@ -296,8 +470,9 @@ const EXIT_MEANS: Readonly<Partial<Record<ExitName, string>>> = {
  * so one sentence says what it is.
  */
 function exitMeans(r: Result): { exit_means?: string } {
-  if ((r.exit ?? "ok") === "ok") return {};
-  const d = r.data as { outcome?: unknown; start_state?: unknown } | null;
+  const d = r.data as { outcome?: unknown; start_state?: unknown; changed?: unknown; settled?: unknown; question?: unknown } | null;
+  // A wait for one move that saw none ends as a wait for the end does: the same words, whatever its exit is.
+  if ((r.exit ?? "ok") === "ok") return r.command === "run" && (d?.outcome === "gpu_started" || d?.outcome === "first_faster") ? { exit_means: NEWS_TOLD } : r.command === "run" && d?.changed === false && d.settled === false && d.outcome === undefined && !d.question ? { exit_means: STILL_WAITING } : {};
   const outcome = r.command === "run" ? d?.outcome ?? (r.exit === "stopped" ? "stopped" : null) : d?.start_state === "pending" ? "timeout" : null;
   return { exit_means: r.exitMeans ?? (typeof outcome === "string" && Object.hasOwn(OUTCOME_MEANS, outcome) ? OUTCOME_MEANS[outcome] : undefined)
     ?? EXIT_MEANS[r.exit!] ?? "One part of it did not work, and data says which. The rest did." };
@@ -306,8 +481,9 @@ function exitMeans(r: Result): { exit_means?: string } {
 /** A result as one JSON document: what --json prints, and what an MCP tool call returns. */
 export function resultBody(r: Result): Record<string, unknown> {
   const untrusted = untrustedPaths({ data: r.data });
-  return { ok: true, command: r.command, schema: RESULT_SCHEMA, exit: resultExit(r), ...exitMeans(r), data: r.data,
-    ...(untrusted.length ? { untrusted } : {}), ...(r.human ? { human: r.human } : {}), ...nextMember(r.next) };
+  const { first, steps } = personFirst(r.human, r.next, r.data);
+  return { ok: true, ...first, command: r.command, schema: RESULT_SCHEMA, exit: resultExit(r), ...exitMeans(r), data: r.data,
+    ...(untrusted.length ? { untrusted } : {}), ...steps };
 }
 
 /** A failure as one JSON document: what --json prints, and what an MCP tool call returns. */
@@ -322,10 +498,13 @@ export function errorBody(command: string, e: CliError, options?: { retry?: fals
   // pending sign-in offers a wait.
   const safe = command !== "login" && options?.retry !== false && !blocksRetry(e) &&
     retrySafe(e.code) && !recorded && !uncertain && !report;
-  const error = { code: e.code, message: e.message, hint: e.hint ?? null, exit: EXIT[e.exit], retry_safe: safe, ...(e.data ? { data: e.data } : {}) };
+  // A line of the hint that `next` names too is the same command there and here.
+  const hint = e.hint?.split("\n").map(line => inHint(line, e.next)).join("\n") ?? null;
+  const error = { code: e.code, message: e.message, hint, exit: EXIT[e.exit], retry_safe: safe, ...(e.data ? { data: e.data } : {}) };
   const untrusted = untrustedPaths({ error: { data: e.data } });
-  return { ok: false, command, schema: RESULT_SCHEMA, exit: error.exit, error,
-    ...(untrusted.length ? { untrusted } : {}), ...(e.human ? { human: e.human } : {}), ...nextMember(e.next) };
+  const { first, steps } = personFirst(e.human, e.next, e.data);
+  return { ok: false, ...first, command, schema: RESULT_SCHEMA, exit: error.exit, error,
+    ...(untrusted.length ? { untrusted } : {}), ...steps };
 }
 
 export function emit(io: Io, r: Result): number {
@@ -339,7 +518,7 @@ export function emit(io: Io, r: Result): number {
     const narrow = owner || ((width < 80 || singleRun) && r.shownOrderPage) ? { width, page: r.shownOrderPage, singleRun } : undefined;
     const text = [r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human, tty, r.next, narrow, io) : []), ...(r.tail ?? [])].join("\n");
     const help = r.command === "help" || (r.command === "mcp" && text.startsWith("Usage:"));
-    io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(text, colourOn(tty)));
+    io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(personsScreen() && tty ? narrowed(text, io.tty?.outColumns) : text, colourOn(tty)));
   }
   return resultExit(r);
 }
@@ -380,11 +559,19 @@ const PLAIN_WORDS = new Set(
 
 /** The lines of other programs a hint may hold, each copied whole from one line. */
 const OTHER_LINES = new Set(["docker pull", "pip install", "hf download"]);
+/** The same two programs started as a module of a Python: `PYTHON -I -m huggingface_hub.cli.hf download`. */
+const MODULES = new Set(["pip install", "huggingface_hub.cli.hf download"]);
+/** Where the argument of such a line stands in the words, from its first word on. Null: no such line begins here. */
+function otherLine(words: readonly string[], at: number): number | null {
+  if (OTHER_LINES.has(`${words[at]!.replace(/^[("'`]+/, "")} ${words[at + 1]}`)) return at + 2;
+  const m = words[at + 1] === "-I" ? at + 2 : at + 1;
+  return words[m] === "-m" && MODULES.has(`${words[m + 1]} ${words[m + 2]}`) ? m + 3 : null;
+}
 
 // Keep the quoted arguments written by commandLine intact, including doubled PowerShell
 // quotes and POSIX apostrophes. Only the even parts contain prose or unquoted flags.
 function hintParts(line: string): string[] {
-  return line.includes("rightnow")
+  return line.includes("rightnow") || line.includes(" -m huggingface_hub.cli.hf ")
     ? line.split(/(?<![^ `])((?:"[^"]*"|'(?:[^']|''|'\\'')*')[.,;:!?)]*)(?=[ `]|$)/)
     : [line];
 }
@@ -397,15 +584,17 @@ function hintParts(line: string): string[] {
  * by && are one line to copy, so one piece.
  */
 function hintPieces(text: string): string[] {
-  const words = hintParts(text).flatMap((part, i) => i % 2 ? [part] : part.split(" ").filter(Boolean));
+  const words = hintParts(text).flatMap((part, i) => i % 2 ? [part] : part.split(BREAKS).filter(Boolean));
   const bare = (w: string) => w.replace(/^[("'`]+/, "").replace(/[.,;:!?)"'`]+$/, "");
   const endsClause = (w: string) => /[.,;:!?)]$/.test(w);
   const isCli = (w: string | undefined) => w !== undefined && /(?:^rightnow(?:\.exe)?|[\\/]rightnow[^\\/]*)$/.test(bare(w));
   const pieces: string[] = [];
   for (let i = 0; i < words.length; i++) {
     // A line of another program a hint gives (kit/engine.ts, kit/weights.ts): its argument, then each flag with its value.
-    if (OTHER_LINES.has(`${bare(words[i]!)} ${words[i + 1]}`)) {
-      let end = i + 2;
+    const argument = otherLine(words, i);
+    if (argument !== null) {
+      let end = argument;
+      if (pieces.at(-1) === "&") words[i] = `${pieces.pop()} ${words[i]}`;
       while (/^--[a-z]/.test(words[end + 1] ?? "")) end += 2;
       pieces.push(words.slice(i, end + 1).join(" "));
       i = end;
@@ -545,20 +734,21 @@ function personWords(e: CliError, command: string | undefined, limit: number): s
   const help = command !== undefined && command !== "help" && /^[a-z]+( [a-z]+)?$/.test(command) ? "Try: " + show("rightnow " + command + " --help") : null;
   const withHelp = (lines: string[]) => [...lines, ...(help ? [help] : [])].join("\n");
   // A malformed RIGHTNOW_TOKEN is fixed in the environment, not in the command's flags (auth/session.ts current()).
-  if (e.code === "usage" && e.message === "RIGHTNOW_TOKEN is not a token.") return "Unset RIGHTNOW_TOKEN, or set a current one.";
+  if (e.code === "usage" && e.message === "RIGHTNOW_TOKEN is not a token.") return "Unset RIGHTNOW_TOKEN, or set a current one. A key for a server is made on the run's Kit page: Key for a server.";
   if (!e.hint) return e.code === "usage" && help ? help : ERRORS[e.code].say;
   if (e.hint === "This command takes no flags but --json.") return withHelp(["This command takes no flags."]);
   const flags = /^Flags of this command: (.+)\.$/.exec(e.hint);
   if (flags) {
-    // A long list wraps with its names under the first one.
-    const names = flags[1]!.split(", ").filter((x) => x !== "--json");
+    // A long list wraps with its names under the first one. A person's own terminal has the likely ones alone (core/args.ts).
+    const { likely } = e as CliError & { likely?: string[] };
+    const names = likely ?? flags[1]!.split(", ").filter((x) => x !== "--json"), head = likely ? "Some of its flags:" : "Flags:";
     const lines: string[] = [];
-    let line = "Flags:";
+    let line = head;
     names.forEach((f, i) => {
       const piece = ` ${f}${i < names.length - 1 ? "," : ""}`;
-      if (line !== "Flags:" && line.length + piece.length > limit - 2) {
+      if (line !== head && line.length + piece.length > limit - 2) {
         lines.push(line);
-        line = `      ${piece}`;
+        line = " ".repeat(head.length) + piece;
       } else line += piece;
     });
     return withHelp([...lines, line]);
@@ -605,6 +795,15 @@ function personWords(e: CliError, command: string | undefined, limit: number): s
   return plain;
 }
 
+/** A paid run that waits for its GPUs, in its page's own words for the money. */
+const CANCEL_ORDER = "While its page shows Cancel order, press it there and the run never starts. What you paid for it then goes back to your balance in full.";
+/** The button of the run's page that the refusal names. It follows the run, not the command that asked. */
+const pressed = (e: CliError, command: string): string => "press" in e && typeof e.press === "string" ? e.press : command;
+
+/** Beside Stop run: about what it would charge now, where the run's page says so, else the word to look there first. */
+const stopCharge = (e: CliError, command: string): string => pressed(e, command) !== "stop" ? "" :
+  ` ${"charge" in e && typeof e.charge === "string" ? e.charge : "Review any charge before deciding."}`;
+
 export function emitError(io: Io, command: string, e: CliError): number {
   if (io.json) {
     io.out(JSON.stringify(errorBody(command, e)));
@@ -615,16 +814,18 @@ export function emitError(io: Io, command: string, e: CliError): number {
     const end = io.tty?.out && io.tty.err && e.code === "end_needs_person" && e.human?.action === "end_run" &&
       (command === "stop" || command === "withdraw") ? e.human : undefined;
     const message = (end && "person" in e && typeof e.person === "string" ? e.person : e.message).replace(/`/g, "");
-    const title = end || width < HINT_WIDTH ? fitHint(message, width).replaceAll("\n", "\n  ") : message;
+    // What stands in the way of a stop or a withdrawal takes more than one line on most screens.
+    const ends = io.tty?.err === true && (command === "stop" || command === "withdraw");
+    const title = end || ends || width < HINT_WIDTH ? fitHint(message, width).replaceAll("\n", "\n  ") : message;
     io.err(paintLines(`${marks().failed} ${title}`, colourOn(io.tty?.err === true)));
     if (end) {
-      const action = command === "stop" ? "To end it now, press Stop run." : "To prevent it from starting, press Withdraw.";
+      const press = pressed(e, command);
+      const action = press === "stop" ? "To end it now, press Stop run." : press === "withdraw" ? "To prevent it from starting, press Withdraw." : CANCEL_ORDER;
       const instruction = action.length > width ? action.replace(", ", ",\n") : action;
-      const charge = command === "stop" ? " Review any charge before deciding." : "";
-      const notice = fitHint(`Confirm workspace and run ID.${charge}\n${instruction} This cannot be undone.`, width);
+      const notice = fitHint(`Confirm workspace and run ID.${stopCharge(e, command)}\n${instruction} This cannot be undone.`, width);
       // Keep each copyable value intact, on its own line when the label would crowd it.
       const row = (label: string, value: string) => `  ${label}${label.length + 1 + value.length <= width ? " " : "\n"}${value}`;
-      const lines = [`${marks().wait} ${notice.replaceAll("\n", "\n  ")}`, row("Open:", end.link), row("Then run:", humanWaitLine(end.wait_command, io))];
+      const lines = [`${marks().wait} ${notice.replaceAll("\n", "\n  ")}`, row("Open:", end.link ?? ""), row("Then run:", humanWaitLine(end.wait_command, io))];
       io.err(paintLines(lines.join("\n"), colourOn(true)));
       return EXIT[e.exit];
     }
@@ -632,9 +833,9 @@ export function emitError(io: Io, command: string, e: CliError): number {
     if (e.code === "not_found" && typeof workspace?.name === "string" && workspace.name !== "") {
       io.err(`  Workspace   ${JSON.stringify(workspace.name)}`);
     }
-    io.err(personHint(e, command, width).split("\n").map((l) => width < HINT_WIDTH && l.length > width ? l : `  ${l}`).join("\n"));
+    io.err((pressed(e, command) === "cancel" ? fitHint(CANCEL_ORDER, width) : personHint(e, command, width)).split("\n").map((l) => width < HINT_WIDTH && l.length > width ? l : `  ${l}`).join("\n"));
     const person = e.human ? humanLines(e.human, io.tty?.out === true, e.next, undefined, io) : [];
-    if (command === "stop" && e.human?.action === "end_run") person.unshift("  Confirm workspace and run ID. Review any charge before deciding.");
+    if (command === "stop" && e.human?.action === "end_run") person.unshift(`  Confirm workspace and run ID.${stopCharge(e, command)}`);
     if (person.length) io.err(paintLines(person.join("\n"), colourOn(io.tty?.err === true)));
   }
   return EXIT[e.exit];
@@ -701,6 +902,8 @@ export function commandLine(argv: readonly string[], shell: LineShell = lineShel
         if ((command === "deploy" || command === "kit") && flag === "--port" && w === "<free port>") return "FREE_PORT";
         if ((command === "kit" || command === "deploy" || command === "update") && flag === "--model" &&
             (w === "<model folder>" || /^<folder of revision [0-9a-f]{40}>$/.test(w))) return "MODEL_DIR";
+        if (command === "kit" && flag === "--sounds" && w === "<folder of recordings>") return "SOUNDS_DIR";
+        if (command === "kit" && flag === "--requests" && w === "<folder of examples>") return "EXAMPLES_DIR";
       }
       if (shell === "posix") return shellQuote(w);
       if (i === 0) {
@@ -751,6 +954,9 @@ export function selfArgv(platform: string = process.platform): string[] {
   return [platform === "linux" ? "/proc/self/exe" : process.execPath];
 }
 
+/** Our own program inside npm's package, where npm keeps it from one version to the next. Whoever gives an entry with it has it checked first (npm-program.ts). */
+export const isNpmProgram = (path: string): boolean => NPM_PROGRAM.test(path);
+const NPM_PROGRAM = /^[A-Za-z]:\\(?!.*\\_npx\\).*\\node_modules\\@rightnowai\\cli-windows-[a-z0-9]+\\bin\\rightnow\.exe$/i;
 /**
  * The MCP entry for an agent's host, its members in the installers' fixed order: this binary's absolute path when this
  * process is the installed binary, else `rightnow` (npm's command, whose launcher checks the binary's signature at every
@@ -758,17 +964,28 @@ export function selfArgv(platform: string = process.platform): string[] {
  * file, which such a start never finds, so cmd starts it there (/d: no AutoRun line of cmd's own reaches the server's
  * stdout). cmd looks in the folder it starts in before PATH, so a rightnow.cmd planted in a project the agent opens would
  * run in place of ours (and npm's shim then finds node the same way): NoDefaultCurrentDirectoryInExePath turns that off.
+ * But cmd and node are programs with a console: a host without one gets a black window for as long as the server runs, and only
+ * our own program asks Windows for none (scripts/no-window.ts). So there the entry names the program of npm's own package by its
+ * path, as after our installer. An update by npm lays the new one at the same path. A copy that npx fetched for one call has no
+ * path that stays, so that one keeps cmd.
  */
 export type McpEntry = { mcpServers: { rightnow: { command: string; args: string[]; env?: Record<string, string> } } };
 export type McpMode = "full" | "version-only" | "plan-only" | "read-only" | "run-only";
 export function mcpEntry(execPath: string = process.execPath, platform: string = process.platform, mode: McpMode = "full"): McpEntry {
   const bin = selfBin(execPath);
   const args = mode === "full" ? ["mcp"] : ["mcp", "--" + mode];
+  if (platform === "win32" && NPM_PROGRAM.test(execPath)) return { mcpServers: { rightnow: { command: execPath, args } } };
   if (platform === "win32" && bin === "rightnow") {
     return { mcpServers: { rightnow: { command: "cmd", args: ["/d", "/c", "rightnow", ...args], env: { NoDefaultCurrentDirectoryInExePath: "1" } } } };
   }
   return { mcpServers: { rightnow: { command: bin, args } } };
 }
+
+/**
+ * What still takes the short address beside the ID: a saved report is held to both, and its receipts keep both. A sign-in
+ * takes the short address alone (login has no ID to compare), so it never comes here with one.
+ */
+const TAKES_BOTH = ["kit verify"];
 
 /** A next step for the command `words`: its argv (ending in --json) and the same MCP tool call. */
 export function nextStep(words: readonly string[], pos: { name: string; value: string } | null, flags: Record<string, string | number | true | undefined> = {}): Next {
@@ -785,6 +1002,9 @@ export function nextStep(words: readonly string[], pos: { name: string; value: s
     // Only run reads accept the page and settings. A download keeps the workspace alone.
     if (read || download) flags = { ...flags, ...readFlags(pos.value, words[0] === "run") };
   }
+  // One company has one ID. It never changes, and every command compares it with the sign-in's own before it reads or sends.
+  // The short address says the same a second time and can be renamed, so no line carries it beside the ID.
+  if (flags["workspace-id"] !== undefined && !TAKES_BOTH.includes(words.join(" "))) flags = { ...flags, workspace: undefined };
   for (const [name, v] of Object.entries(flags)) {
     if (v === undefined) continue;
     if (v === true) argv.push(`--${name}`);
@@ -800,16 +1020,65 @@ export function nextStep(words: readonly string[], pos: { name: string; value: s
   return { argv, tool: `rightnow_${words.join("_").replaceAll("-", "_")}`, arguments: args };
 }
 
+/** The machine that every form of deploy asks for. */
+export const GPU_MACHINE = "the Linux machine with the GPUs";
+/** A step for another machine than this one. An agent reads that in the step itself, as a person reads it beside the line. */
+export const awayStep = (n: Next, machine = GPU_MACHINE): Next => ({ ...n, argv: ["rightnow", ...n.argv.slice(1)], run_on: machine });
+export { onPersonsScreen, personsScreen } from "./screen.ts";
+
+/**
+ * What a read carries from one step to the next so that an agent never follows another run or another company. A person's
+ * own sign-in and the run's ID say both already, so their line goes without. Only reads: a line that orders, stops or
+ * withdraws keeps every word it has, since those words are what keeps it from happening twice.
+ */
+const CARRIED = ["--workspace-id", "--run-page-sha256", "--run-settings", "--run-model-sha256"];
+const READS = ["run", "runs", "logs", "check"];
+function personArgv(argv: readonly string[]): readonly string[] {
+  const typed = typedHere();
+  if (!typed || !(READS.includes(argv[1] ?? "") || (argv[1] === "kit" && argv[2] === "pull"))) return argv;
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const name = argv[i]!.split("=")[0]!;
+    // Whoever named a company keeps it in the line, by the name that they gave or by its ID.
+    if (!CARRIED.includes(name) || typed.has(name.slice(2)) || (name === "--workspace-id" && typed.has("workspace"))) out.push(argv[i]!);
+    else if (!argv[i]!.includes("=")) i++;
+  }
+  return out;
+}
+
 /** A next step as a person types it: its argv (without --json unless kept), written for this machine's shell (commandLine). */
-export function nextLine(n: Next, keepJson = false, shell: LineShell = lineShell()): string {
+export const nextLine = (n: Next, keepJson = false, shell: LineShell = lineShell()): string => lineOf({ ...n, argv: [...personArgv(n.argv)] }, keepJson, shell);
+function lineOf(n: Next, keepJson: boolean, shell: LineShell): string {
   if (keepJson || n.argv.at(-1) !== "--json") return commandLine(n.argv, shell);
   const argv = n.argv.slice(0, -1);
   if (humanReadLine(n)) argv.push("--human");
   return commandLine(argv, shell);
 }
+/** A line of this CLI that a person can copy, by the name that this program has here. */
+export const ownLine = (...words: string[]): string => commandLine([selfBin(), ...words]);
+
+/**
+ * Text for a terminal narrower than the 80 columns that it was written for: no line breaks inside a word. What stands beside
+ * a name goes on under itself. A link and a line to copy stay in one piece, so the terminal alone wraps them.
+ */
+export function narrowed(text: string, columns: number | undefined): string {
+  if (!columns || columns >= 80 || columns < 24) return text;
+  const own = selfBin();
+  return text.split("\n").flatMap(line => {
+    if (line.length < columns || /https?:\/\//.test(line) || line.includes(`${own} `)) return [line];
+    const lead = /^ */.exec(line)![0].length, under = " ".repeat(line[12] === " " && line[13] !== " " && line.slice(0, 12).trim() ? 13 : lead);
+    const out = [" ".repeat(lead)];
+    for (const [i, word] of line.slice(lead).split(/(?<=\S)(?<!\bUSD(?= \d)) (?=\S)/).entries()) {
+      const last = out.at(-1)!;
+      if (i > 0 && last.trim() && last.length + 1 + word.length >= columns) out.push(under + word.trimStart());
+      else out[out.length - 1] = last + (i > 0 && last.trim() ? " " : "") + word;
+    }
+    return out;
+  }).join("\n");
+}
 
 /** A step for another machine than this one, as a person types it there: never by the path of the program here, and always as a POSIX shell reads it. */
-export const awayLine = (n: Next, keepJson = false): string => nextLine({ ...n, argv: ["rightnow", ...n.argv.slice(1)] }, keepJson, "posix");
+export const awayLine = (n: Next, keepJson = false): string => lineOf({ ...n, argv: ["rightnow", ...n.argv.slice(1)] }, keepJson, "posix");
 
 /** The same restricted command appears in setup help and the correction for a misplaced flag. */
 export const CLAUDE_PLAN_PREVIEW = "rightnow mcp --config --plan-only --human";

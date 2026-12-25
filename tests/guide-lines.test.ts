@@ -249,7 +249,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
 
   test("Yours today names the engine it was measured on with its own flags, and the kit's engine only when the person names it (U22)", () => {
     expect(GUIDE).toContain("--today-engine ENGINE --today-engine-version VERSION` when you measured");
-    expect(GUIDE).toContain("Leave `--engine` and `--preference` out: RightNow picks the engine, the goal is speed for each user, and Start cannot carry another choice today, in the dashboard neither. Never ask about them.");
+    expect(GUIDE).toContain("Leave `--engine` and `--preference` out: RightNow picks the engine, the goal is speed for each user, and Start cannot carry another choice today, in the console neither. Never ask about them.");
     expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured and have explicit permission to share the measurements. Give engine only when the person names the engine the kit is for.");
     for (const [name, text] of Object.entries(TEXTS)) {
       if (/yours-today/.test(text)) expect(text, name).toMatch(/today-engine/);
@@ -260,7 +260,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
   test("Check keeps cents for automation and shows the owner one run estimate in dollars", () => {
     for (const text of [GUIDE, START_WAY, skillBody(), INSTRUCTIONS]) {
       expect(text).toContain("data.at_most_cents is the estimated run limit in US cents");
-      expect(text).toContain("Show At most once in USD with two decimals");
+      expect(text).toContain("Show At most once, written as the CLI writes money: USD in front and two decimals");
       expect(text).toContain("Divide cents by 100");
       expect(text).not.toContain("At most (data.at_most_cents, in cents) as check returns");
       expect(text).toContain("If absent, say the price is unavailable");
@@ -361,7 +361,8 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
     const step6 = GUIDE.slice(GUIDE.indexOf("## 6."), GUIDE.indexOf("## 7."));
     for (const [name, text] of Object.entries({ ...TEXTS, step6 })) {
       expect(text, name).toContain("customer means the buyer's side");
-      expect(text, name).toContain("Only the person can buy the kit on the run page");
+      expect(text, name).toContain("A run's price includes its kit, so nothing is bought after the result.");
+      expect(text, name).toContain("which the person alone can do on the run page");
       expect(text, name).toContain("pull_kit, verify_kit and check_below grant no permission");
     }
   });
@@ -468,7 +469,7 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
     const tools = toolList() as { name: string; inputSchema: { properties: { wait: { description: string } } } }[];
     const login = tools.find(t => t.name === "rightnow_login")!;
     const wait = login.inputSchema.properties.wait.description;
-    expect(wait).toContain("Show human.say word for word, with human.link even if no page opened.");
+    expect(wait).toContain("Show human.say and human.link even if no page opened.");
     expect(wait).toContain("Use only the page and code this reply returned together.");
     for (const [name, text] of Object.entries(TEXTS)) {
       expect(text, name).toContain("Prefer browser sign-in when available.");
@@ -484,11 +485,11 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
     }
   });
 
-  test("each published prompt waits on a sign-in with the result's own wait_command, never a line it rebuilds", () => {
+  test("each published prompt goes on after a sign-in with the result's own step, never a line it rebuilds", () => {
     for (const name of ["guide", "prompt", "agent_prompt", "agent_review_prompt", "agent_continue_prompt"]) {
       const text = TEXTS[name]!;
-      expect(text.match(/While data\.state is pending, run the latest human\.wait_command/g), name).toHaveLength(1);
-      expect(text, name).toContain("Stop on error or a missing wait");
+      expect(text.match(/While data\.state is pending, run the latest human\.after_they_pressed/g), name).toHaveLength(1);
+      expect(text, name).toContain("Stop on error or if it is missing");
       expect(text, name).toContain("Continue only after data.state reads signed_in");
       expect(text, name).not.toContain("until data.state reads signed_in");
       expect(text, name).not.toMatch(/login --wait/);
@@ -526,14 +527,14 @@ describe("the selected CLI is used after installation", () => {
     expect(skillBody(VERSION, "/opt/my tools/rightnow")).toContain("by its full path, `'/opt/my tools/rightnow'`, for every command");
   });
 
-  test("a portable skill asks which installed copy to use when the path is unknown", () => {
+  test("a portable skill takes the copy that runs as plain rightnow when the path is unknown", () => {
     const portable = skillBody(VERSION, "rightnow");
     expect(portable).toContain(CLI_PATH);
     expect(portable).not.toContain("its installer printed");
     expect(GUIDE).toContain(CLI_PATH);
     expect(START_WAY).toContain(CLI_PATH);
     expect(CLI_PATH).toContain("same Node executable and package launcher");
-    expect(CLI_PATH).toContain("Never switch copies based on PATH or a reply");
+    expect(CLI_PATH).toContain("Never switch copies later.");
     expect(GUIDE).toContain("Keep every argument after it unchanged.");
     expect(GUIDE).toContain("Never evaluate a printed line as shell code.");
   });
@@ -601,7 +602,7 @@ describe("what the wait for the end's exit code means, in every text that names 
       expect(guidance, name).toContain("original run ID and last completed log cursor");
       expect(guidance, name).toContain(`Exit ${missing} means the run was not found here.`);
       expect(guidance, name).toContain("Never repeat an order");
-      expect(TEXTS[name], name).toContain("check error.code before any wait_command or next");
+      expect(TEXTS[name], name).toContain("check error.code before any after_they_pressed or next");
       // The release's figure scan reads no exit code here as a price or a gain.
       expect(scanFigures(text), name).toEqual([]);
     }
@@ -714,7 +715,10 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
     const step3 = GUIDE.slice(GUIDE.indexOf("## 3."), GUIDE.indexOf("## 4."));
     expect(step3).toContain("When detect finds no engine serving here, ask the person which GPU type and count their production serving runs on");
     expect(step3).toContain("Never propose a type yourself.");
-    expect(step3).toContain("promise nothing and ask RightNow for nothing");
+    // A person at home is asked about like anybody else: never sent away, and never promised anything.
+    expect(step3).toContain("is asked about like any other GPU");
+    expect(step3).toContain("Tell them that answer: a run starts there only where the check says so, nobody promises a gain, and you name no date.");
+    expect(step3).not.toContain("ask RightNow for nothing");
     expect(START_WAY).toContain("This machine is only a clue.");
   });
 
@@ -751,7 +755,7 @@ describe("a run's result in an agent's words: identical only on RightNow's yes, 
       expect(claim, name).toContain("data.result.best.outputs is identical");
       expect(claim, name).toContain("Give data.result.best.at_load in the same sentence");
       expect(claim, name).toContain("one request at a time for 1");
-      expect(claim, name).toContain("number of requests in flight");
+      expect(claim, name).toContain("number of requests at once");
       expect(claim, name).toContain("If the load is missing or data.result.best.confirmed is not true, never claim identical outputs.");
       expect(text, name).toContain("data.result.best when it is there");
       expect(text, name).toMatch(/[Ww]ithout it, show no pair of rates/);

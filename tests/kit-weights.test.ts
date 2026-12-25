@@ -12,9 +12,11 @@ import { modelPrint, openKit, readVerifyModel, VERIFY_MODEL, writeDetached, writ
 import { pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyCommand, verifyKit } from "../src/kit/run.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
+import { HF_FROM } from "../src/hf-line.ts";
 import { modelFilesShort, modelList, modelListPaths } from "../src/kit/weights.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { hfPython, python } from "./hf-python.ts";
 import { withPlan } from "./verify-sample.ts";
 
 /**
@@ -150,7 +152,7 @@ describe("kit check, kit verify and deploy stop before anything starts", () => {
     const model = folder("nodocs", without(...docs));
     const e = await refused(checkKit(d, { model }, deps));
     expect([e.code, e.exit, e.message]).toEqual(["model_files_missing", "usage", "The model folder lacks 3 files of the revision the kit pins."]);
-    expect(e.hint).toBe(`Nothing was started. Missing: .gitattributes, LICENSE, README.md. Get that revision whole with ${DOWNLOAD} (it prints the folder to give with --model), then run the same command again.`);
+    expect(e.hint).toBe(`Nothing was started. Missing: .gitattributes, LICENSE, README.md. Get that revision whole with ${DOWNLOAD} (it prints the folder to give with --model), then run the same command again. ${HF_FROM}`);
     expect(e.data).toMatchObject({ missing: docs, differs: [], revision: REVISION, download_line: DOWNLOAD });
     expect(errorBody("kit check", e).untrusted).toEqual(["error.data.missing"]);
     // A terminal prints the line whole, so it copies from one line.
@@ -226,6 +228,23 @@ describe("kit check, kit verify and deploy stop before anything starts", () => {
     expect(JSON.stringify(errorBody("kit check", e))).not.toMatch(/[\u0080-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
   });
 
+  test.skipIf(process.platform === "win32" || !python)("a model that is not here yet: the line starts by the Python of this computer that holds the command, else one sentence stands beside it", async () => {
+    const d = await pulled("run_wgt012", asList(FILES)), { made, started } = hfPython(root), at = (path: string) => ({ ...deps, env: { PATH: path, HOME: root, HF_HOME: join(root, "no-cache") } });
+    const here = await checkKit(d, {}, at(made("holds"))), fresh = await checkKit(d, {}, at(made("lacks", false)));
+    const line = (here.data as { download_line: string }).download_line;
+    expect(started(line)).toEqual(DOWNLOAD.split(" ").slice(1));
+    expect(here.data).not.toHaveProperty("download_help");
+    expect([here.text!.includes(line), here.text!.includes(HF_FROM)]).toEqual([true, false]);
+    expect(fresh.data).toMatchObject({ download_line: DOWNLOAD, download_help: HF_FROM });
+    expect([fresh.text!.includes(DOWNLOAD), fresh.text!.split(HF_FROM).length]).toEqual([true, 2]);
+    // A folder that lacks files says the same in its error, which an agent reads as data.
+    const model = folder("lacksreadme", without("README.md")), e = await refused(checkKit(d, { model }, at(made("holds"))));
+    expect(started((e.data as { download_line: string }).download_line)).toEqual(DOWNLOAD.split(" ").slice(1));
+    expect([e.hint!.includes(HF_FROM), "download_help" in e.data!]).toEqual([false, false]);
+    const v = await refused(verifyKit(d, { model, post: false, last: false }, io, at(made("holds"))));
+    expect(started((v.data as { download_line: string }).download_line)).toEqual(DOWNLOAD.split(" ").slice(1));
+  });
+
   test("kit verify, in the foreground and with --detach: refused before its program or a background process starts", async () => {
     const d = await pulled("run_wgt005", asList(FILES));
     const model = folder("noreadme", without("README.md"));
@@ -272,7 +291,7 @@ describe("kit check, kit verify and deploy stop before anything starts", () => {
     const model = folder("noreadme3", without("README.md"));
     const e = await refused(deploy({ id: "run_wgt007", dir: d, model, io }, steps(kept("not_comparable"), []), LINUX));
     expect(e.code).toBe("model_files_missing");
-    expect(e.hint).toEndWith(`then verify again with rightnow kit verify ${pathWord(d)} --model MODEL_DIR --detach --json and run this deploy again.`);
+    expect(e.hint).toEndWith(`then verify again with rightnow kit verify ${pathWord(d)} --model MODEL_DIR --detach --json and run this deploy again. ${HF_FROM}`);
     const options = { id: "run_wgt007", dir: d, model, io };
     const sends = await refused(deploy({ ...options, post: true }, steps(kept("not_comparable"), []), LINUX));
     expect(sends.hint).toContain("--model MODEL_DIR --post --detach");

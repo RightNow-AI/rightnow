@@ -22,7 +22,7 @@ export function expectClosedContract(path: string): void {
 /** Where a value breaks one of these contracts. It knows only the few words of a schema that they use. */
 export function breaks(path: string, value: unknown): string[] {
   const root = JSON.parse(readFileSync(path, "utf8")), out: string[] = [];
-  const is = (t: string, v: unknown) => t === "null" ? v === null : t === "integer" ? Number.isInteger(v) : t === "object" ? typeof v === "object" && v !== null && !Array.isArray(v) : typeof v === t;
+  const is = (t: string, v: unknown) => t === "null" ? v === null : t === "integer" ? Number.isInteger(v) : t === "array" ? Array.isArray(v) : t === "object" ? typeof v === "object" && v !== null && !Array.isArray(v) : typeof v === t;
   const check = (s: Record<string, any>, v: any, at: string): void => {
     if (s.$ref) return check(root.$defs[s.$ref.split("/").at(-1)], v, at);
     if (s.anyOf) { const n = out.length; if (!s.anyOf.some((one: Record<string, any>) => { check(one, v, at); const ok = out.length === n; out.length = n; return ok; })) out.push(at); return; }

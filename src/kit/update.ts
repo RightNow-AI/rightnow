@@ -19,7 +19,7 @@ import { HOME_FILE, homeKit, locate, readHome, writeHome, type ModelRef } from "
 import { KIT_KEYS } from "./keys.ts";
 import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openKit, openStep, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
-import { separateKitSale } from "./delivery.ts";
+import { includedShut, NO_OLD_COPY, NOT_ASKED, separateKitSale, TAKEN_BACK } from "./delivery.ts";
 import { downloadEvents, pullKit, shareLines, SHARED_PARAM } from "./pull.ts";
 import { ALLOW_UNREAD_PARAM, privateBinding, requirePrivateBinding, RECEIPT_LOST, reportingChoice, checkNewVerification, countsVerified, engineLines, environmentChange, fits, type Fits, kitMachine, lastVerifyNext, loadWords, homeModelStatus, modelAdvice, modelWarning, newerFailure, otherHomeModel, uncertainFolder, requireRevision, requireVerifyReader, restoredModelRef, verifiedModelRef, type ModelNotice, verifyCommand, verifyKit, type KitDeps, type Verified } from "./run.ts";
 import { verifyWork } from "./uk.ts";
@@ -34,7 +34,7 @@ import { requireModelFiles, requirePrivateFolder } from "./weights.ts";
  * person's own process manager does.
  */
 
-const KIT_STATES = ["locked", "payment_pending", "ready"] as const;
+const KIT_STATES = ["locked", "payment_pending", "ready", "none"] as const;
 const REASONS = ["first", "model_revision", "engine_version", "gpu", "kernels"] as const;
 type Reason = (typeof REASONS)[number] | "unknown";
 
@@ -77,6 +77,10 @@ export function newestKit(v: unknown): NewestKit | null {
 export type UpdateState = "up_to_date" | "available" | "verifying" | "switched" | "switched_back";
 
 export interface Updated extends Partial<ModelNotice> {
+  /** Only after --back, which works from the two folders here alone. */
+  not_asked?: string;
+  /** RightNow took the kit in use back. Then nothing here starts it: serve is empty. */
+  kit_note?: string;
   state: UpdateState;
   run_id: string;
   home: string;
@@ -729,7 +733,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     // the kit already selected, switch no kit. A write that makes a kit other than the one in use current IS a switch,
     // even when no earlier home was read (a home this user may not trust or read, entered through the kit in use).
     if (prior ? prior.current !== next.current : next.current !== basename(cur.dir)) {
-      requireSwitchable(next.current === basename(cur.dir) ? cur : await openKit(homeKit(root, next.current), keys),
+      requireSwitchable(next.current === basename(cur.dir) ? cur : await openKit(homeKit(root, next.current, next.run_id), keys),
         prior ?? { current: basename(cur.dir) });
     }
     const sameRef = (a?: ModelRef, b?: ModelRef) =>
@@ -817,14 +821,14 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
       ? `Nothing was changed. On Linux, confirm kit ${cur.manifest.kit_id} is still current and kit ${o.expectPrevious} is still previous. Use the exact current folder and the previous kit's verified model folder with rightnow update CURRENT_KIT_DIR --back --expect-previous ${o.expectPrevious} --model MODEL_DIR${local} --json.`
       : o.back ? "Nothing was changed. Return to the Linux machine that serves the kit. " + rollbackHint(o.noSend === true)
       : `Nothing was changed. On the Linux machine that serves the kit, run rightnow update KIT_DIR${o.post ? " --post" : local} --json. From this machine, --check only says whether a newer kit exists: ${nextLine(check, true)}`;
-    requireLinux(run, entry.os, "A kit is updated only on the Linux machine that serves it.", guidance);
+    requireLinux(cur.manifest, entry.os, "A kit is updated only on the Linux machine that serves it.", guidance);
   }
 
   if (o.back) {
     if (loc.otherHome) throw new CliError("no_previous_kit", "That kit is not the current home selection.", "refused",
       "Nothing was switched. Check the kit home before choosing what to restore.");
     if (!loc.file?.previous) throw new CliError("no_previous_kit", "There is no kit from before the last update to go back to.", "refused", "Nothing was switched. The kit home has no previous selection to restore.");
-    const prev = await openKit(homeKit(loc.home, loc.file.previous), keys);
+    const prev = await openKit(homeKit(loc.home, loc.file.previous, loc.file.run_id), keys);
     if (prev.manifest.run_id !== run) throw new CliError("kit_home_invalid", "The previous kit belongs to another run.", "refused");
     let selected = loc.file.previous_model_ref;
     const previousMachine = await inspect(prev);
@@ -864,7 +868,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
       run_id: run, current: basename(prev.dir), previous: basename(cur.dir),
       current_model_ref: selected, previous_model_ref: loc.modelRef,
     }, undefined, backBound);
-    return { state: "switched_back", run_id: run, home: loc.home, current: ref(prev), previous: ref(cur), newest: null, verify: null,
+    return { state: "switched_back", run_id: run, home: loc.home, current: ref(prev), previous: ref(cur), newest: null, verify: null, not_asked: NOT_ASKED,
       ...(issue ? { serve: [], fits: issue } : serve(loc.home, prev)) };
   }
 
@@ -988,7 +992,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
   // A named child may be older than the home selection. Compare against the signed
   // selection, never against the date in the listing or the time of the last switch.
   const compareWithSelection = async () => {
-    const active = loc.otherHome ? await openKit(homeKit(loc.home, loc.otherHome.current), keys) : cur;
+    const active = loc.otherHome ? await openKit(homeKit(loc.home, loc.otherHome.current, loc.otherHome.run_id), keys) : cur;
     requireOriginalHome();
     if (active.manifest.run_id !== run || (home && "kit-" + active.manifest.kit_id !== home.current)) {
       throw new CliError("kit_home_invalid", "The selected kit does not match this kit home.", "refused",
@@ -1107,6 +1111,10 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
       "Nothing was switched. Review the current and previous kits. Use --back only if you intend to restore the previous kit.",
       { retry: false });
   }
+  // As for a kit with its own check (kit/step-update.ts): one that was taken back is told as that, and no line starts it.
+  if (newest.kit_id === cur.manifest.kit_id && includedShut(status) === "called_back") {
+    return { state: "up_to_date", run_id: run, home: loc.home, current: ref(cur), previous: before, newest, verify: null, serve: [], kit_note: `${TAKEN_BACK} ${NO_OLD_COPY}` };
+  }
   if (newest.kit_id === cur.manifest.kit_id) {
     // Preserve the previous kit and its selection when a new pass refreshes the current one.
     if (!o.check && (!loc.file || selected !== loc.modelRef)) {
@@ -1144,7 +1152,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     status.kit_state === "ready" && (status.state === "confirmed" || status.state === "verified") &&
     !end.buyer_stopped && !end.run_cancelled && !end.kit_not_taken &&
     authorized && separateKitSale(status) && status.kit_not_taken !== true && status.waiting_on !== "review" &&
-    status.held_at == null && !status.under_review && !status.stop_requested_at;
+    status.held_at == null && !status.under_review;
   if (o.fromOffer && newest.state === "ready" &&
       offerReference(newest, installed?.manifest_sha256, approval) !== o.fromOffer) throw offerChanged(check);
   if (o.check) {
@@ -1343,7 +1351,7 @@ async function updateOnce(dir: string, o: UpdateOptions, io: Io, d: KitDeps, loc
     if (o.verify || warm === "warmed") {
       model = folderOf(o.model, env, next);
       requireRevision(next, model);
-      if (o.verify) requireModelFiles(next, model);
+      if (o.verify) await requireModelFiles(next, model, env);
       // A private kit's folder its selection cannot match: never warmed or verified (the warm starts the engine on it).
       requirePrivateFolder(next, model);
       if (warm === "warmed" && !verifyFirst && o.backgroundWarm) {
@@ -1522,9 +1530,13 @@ function failedSend(step: Next): string {
 }
 
 export function updateText(u: UpdateView, verified: boolean, detach = false, noSend = false, target?: { dir: string; model?: string }): string {
+  if (u.kit_note) return `Run ${u.run_id} lists no newer kit than ${u.current.kit_id}.\n${TAKEN_BACK}\n${NO_OLD_COPY} Nothing was changed.`;
   const local = noSend ? " --no-send" : "";
   const where = UPDATE_ON_LINUX + (noSend ? " Keep --no-send on that machine." : "");
   // A generated command must still name the same pair when it is pasted later.
+  // A locked kit can still be the last one that the run lists. Newest alone would sound as if it could be had.
+  const locked = u.newest?.state === "locked" ? `Kit ${u.current.kit_id} is the one in use, and run ${u.run_id} lists no newer one. It is locked there now, so it cannot be pulled again.` : null;
+  const currentRun = locked ?? `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}.`;
   const back = () => `rightnow update ${q(u.current.dir)} --back --expect-previous ${u.previous!.kit_id}${local}`;
   const fitAdvice = (f: Fits) => {
     const why = unreadable(f) ?? "This kit does not fit this machine.";
@@ -1533,7 +1545,7 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
   if (u.update_blocked) {
     const inspect = inspectCurrent(u, noSend);
     const why = u.update_blocked === "previous_kit" ? `Run ${u.run_id} lists the previous kit.`
-      : u.update_blocked === "already_selected" ? `You checked kit ${u.current.kit_id}. The home already selects the newest kit.`
+      : u.update_blocked === "already_selected" ? `You checked kit ${u.current.kit_id}. ${locked === null ? "The home already selects the newest kit." : "The home already selects the last kit that the run lists. It is locked there now, so it cannot be pulled again."}`
       : u.update_blocked === "older_kit" ? "The checked kit is older than the selected kit."
       : "The signed kit dates could not be compared.";
     return [
@@ -1549,19 +1561,19 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
   }
   if (u.model_status && u.verify_line) {
     if (u.state === "switched_back") return [
-      `Switched back to kit ${u.current.kit_id}. Nothing was started.`,
+      `Switched back to kit ${u.current.kit_id}. Nothing was started.`, NOT_ASKED,
       modelWarning({ model_status: u.model_status, verify_line: u.verify_line }),
       `To take kit ${u.previous!.kit_id} again, use its verified model folder. Add --model if needed.`,
       `  ${back()}`,
     ].join("\n");
     const found = u.state === "available" ? `Run ${u.run_id} lists kit ${u.newest!.kit_id}. ${u.ready_to_take ? "It is ready." : "Access is unconfirmed."}`
-      : `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}.`;
+      : currentRun;
     return [found, modelWarning({ model_status: u.model_status, verify_line: u.verify_line }, u.environmentNotice),
       ...(u.runs_here === false ? [where] : [])].join("\n");
   }
   if (u.fits && (u.state === "switched_back" || u.state === "up_to_date")) {
-    const result = u.state === "switched_back" ? `Switched back to kit ${u.current.kit_id}. Nothing was started.`
-      : `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}.`;
+    const result = u.state === "switched_back" ? `Switched back to kit ${u.current.kit_id}. Nothing was started. ${NOT_ASKED}`
+      : currentRun;
     return `${result} ${fitAdvice(u.fits)}`;
   }
   const serve = u.serve.map(q).join(" ") + (u.serve_env ? `\n  Add --model MODEL_DIR or set ${SERVE_MODEL_ENV} in the process manager. MODEL is used only when both are omitted.` : "");
@@ -1573,10 +1585,9 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
     ...(u.verify?.post_failed ? [noSend ? "  An earlier attempt to send the numbers failed. This update did not retry it." : "  " + failedSend(lastVerifyNext(u.current.dir, serveModel(u), u.verify.sha256))] : []),
   ];
   const restart = "A service that names a kit folder stays on that kit. To use the selected kit, restart with the kit home";
-  const currentRun = `Kit ${u.current.kit_id} is the newest kit of run ${u.run_id}.`;
   const otherRun = "For a kit you own from another run, pull and verify it separately.";
   // --check off Linux: what it found, then where the update runs. No serve line or update line this machine cannot run.
-  if (u.runs_here === false && u.state === "up_to_date") return `${currentRun} ${otherRun}\n  ${where}`;
+  if (u.runs_here === false && u.state === "up_to_date") return `${locked ?? "You have the newest kit of this run."}\n  ${where}`;
   if (u.runs_here === false && u.state === "available") {
     return `Run ${u.run_id} lists a ${u.ready_to_take ? "ready" : "different"} kit: ${u.newest!.kit_id} (${REASON_WORDS[u.newest!.reason]}${gainWords(u.newest!.gain)}).${u.ready_to_take ? "" : ` Access is unconfirmed. Check the original run at ${u.run_page ?? runPage(u.run_id)}`}\n  ${where}`;
   }
@@ -1592,7 +1603,7 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
         }));
         if (u.previous) {
           const preview = commandLine([selfBin(), "--json", ...u.serve.slice(1)]);
-          return `Checked kit ${u.current.kit_id} is the newest. Nothing was switched.\n  Preview this kit without starting it\n  ${preview}\n  To switch the kit home, run ${change}`;
+          return `${locked ?? `Checked kit ${u.current.kit_id} is the newest.`} Nothing was switched.\n  Preview this kit without starting it\n  ${preview}\n  To switch the kit home, run ${change}`;
         }
         return `${currentRun} No new verification ran. This check does not inspect running services.\n  ${otherRun}\n  Serve it with:\n  ${serve}\n  Run \`${change}\` once without --check to set up its kit home.`;
       }
@@ -1656,7 +1667,7 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
           ? `The home still selects kit ${u.current.kit_id}. Verification is running. This check did not inspect running services.`
           : `The new kit ${u.new_kit.kit_id} of run ${u.run_id} is being verified on this machine, in the background. Nothing was switched: kit ${u.current.kit_id} stays in use.`,
         `  ${reportingChoice(u.reportChoice)}${noSend ? " --no-send cannot change that choice." : ""}`,
-        `  Check progress without switching kits with ${nextLine(status)}${u.seconds !== undefined ? ` (it has run ${u.seconds} s${typeof u.limit_s === "number" ? ` of at most ${u.limit_s} s` : ""})` : ""}`,
+        `  Check progress without switching kits with ${nextLine(status)}${u.seconds !== undefined ? ` (it has run ${u.seconds} s)` : ""}`,
         ...(u.finish ? [
           "  After the check, review the result. Only if it passed and you approve this switch, run",
           "  " + nextLine(u.finish),
@@ -1664,7 +1675,7 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
       ].join("\n");
     }
     case "switched_back":
-      return `Switched back to kit ${u.current.kit_id}. ${restart}:\n  ${serve}\n  To take kit ${u.previous!.kit_id} again, use its verified model folder. Add --model if needed.\n  ${back()}`;
+      return `Switched back to kit ${u.current.kit_id}. ${NOT_ASKED}\n  ${restart}:\n  ${serve}\n  To take kit ${u.previous!.kit_id} again, use its verified model folder. Add --model if needed.\n  ${back()}`;
     case "switched":
       return [
         `Updated run ${u.run_id}: kit ${u.previous!.kit_id} -> ${u.current.kit_id} (${REASON_WORDS[u.newest!.reason]}${gainWords(u.newest!.gain)}).`,

@@ -67,7 +67,7 @@ export function renderAgentPrompt(template: string, values: { run: string; model
 
 // A page can also substitute the two fields directly, without the helper above.
 const KEEP_RUN = "Use the same confirmed run ID throughout. If the ID is missing or is a placeholder such as RUN_ID, stop before using any command or link. " + CHOOSE_RUN;
-const KEEP_WORKSPACE = READ_SCOPE + " Confirm the original data.workspace.id and slug before reading a run and after every sign-in. If no workspace was specified, confirm it with me first. Stop on missing details or a mismatch. Never change workspaces to find the run.";
+const KEEP_WORKSPACE = READ_SCOPE + " Confirm the original data.workspace.id before reading a run and after every sign-in. If no workspace was specified, confirm it with me first. Stop on missing details or a mismatch. Never change workspaces to find the run.";
 
 /** The CLI as each prompt's first line names it: its npm package only while npm serves this release. */
 const cliName = (catalog: PromptCatalog): string => `the ${catalog.bin} CLI${catalog.install.npm ? ` (${catalog.packages.npm})` : ""}`;
@@ -87,10 +87,10 @@ function tools(catalog: PromptCatalog) {
   const line = (name: string, ...args: string[]): string => {
     // A fresh shell may have a different sign-in. Bind the read to the workspace the person selected.
     if (name === "run" || name === "logs") {
-      args.splice(1, 0, flag(name, "workspace-id"), "WORKSPACE_ID", flag(name, "workspace"), "SLUG");
+      args.splice(1, 0, flag(name, "workspace-id"), "WORKSPACE_ID");
     } else if (name === "deploy") {
       args.splice(1, 0, flag(name, "expect-kit"), "KIT_ID");
-      if (args.includes("--no-send")) args.push(flag(name, "workspace"), "SLUG", flag(name, "workspace-id"), "WORKSPACE_ID");
+      if (args.includes("--no-send")) args.push(flag(name, "workspace-id"), "WORKSPACE_ID");
     }
     return `\`${[catalog.bin, ...cmd(name).words, ...args, "--json"].join(" ")}\``;
   };
@@ -100,14 +100,17 @@ function tools(catalog: PromptCatalog) {
    */
   const signIn = (): string[] => [
     KEEP_RUN,
-    `1. ${CLI_PATH} ${INSTALL_CONSENT} Only after that yes, use this signed installer: ${catalog.install.binary}. After installation, call ${catalog.bin} by the full path the installer printed, for every command. Install nothing else. ${packageNames(catalog.packages, Boolean(catalog.install.npm))}`,
+    `1. ${CLI_PATH} ${INSTALL_CONSENT} Only after that yes, use this signed installer: ${catalog.install.binary}. After installation, call ${catalog.bin} by the full path the installer printed, for every command. ${onlyThese(catalog)}`,
     `2. Reuse an approved read for this same run ID and workspace without asking again. Otherwise ask once to read this workspace and the state and logs of ${RUN} from RightNow. RightNow receives the CLI version, OS and CPU architecture, plus the run ID for state and log reads. ${SIGN_IN_LABEL} If I decline, stop. With permission, reuse the matching sign-in and run ${line("whoami")}. If data.kit_key is an object, stop. A kit key cannot read a run or its logs. Leave the sign-in unchanged. On every successful whoami, require data.kit_key to be explicitly null. Stop if it is missing or has any other value. Sign in only when it ends with error.code signed_out and human.action sign_in: ${line("login")}. Add ${flag("login", "workspace")} SLUG for the original workspace when known. ${NOT_SIGNED_OUT} ${LOGIN_DISPLAY} Only the owner presses Authorize. ${WAIT_SIGN_IN} Recheck with ${line("whoami")}. Stop if it shows a kit key or fails to confirm data.kit_key is null. ${KEEP_WORKSPACE}`,
   ];
   return { cmd, flag, line, signIn };
 }
 
+/** What is installed besides: nothing, with the genuine packages by name where npm serves this version. */
+const onlyThese = (catalog: PromptCatalog): string => ["Install nothing else.", packageNames(catalog.packages, Boolean(catalog.install.npm))].filter(Boolean).join(" ");
+
 /**
- * How every prompt waits on a sign-in: the wait line the sign-in's own result names (human.wait_command), never one the
+ * How every prompt waits on a sign-in: the line the sign-in's own result names (human.after_they_pressed), never one the
  * prompt builds again, so a code shown after a browser that did not start keeps its flags.
  */
 const WAIT_SIGN_IN = "If data.user_code changes, show me the new human.say word for word. " + LOGIN_SHELL_WAIT;
@@ -181,16 +184,16 @@ export function agentPromptTemplate(catalog: PromptCatalog): string {
     "",
     KEEP_RUN,
     `1. ${CLI_PATH} ${INSTALL_CONSENT} Only after that yes, use this signed installer: ${catalog.install.binary}`,
-    `   After installation, call ${catalog.bin} by the full path the installer printed, for every command. Install nothing else. ${packageNames(catalog.packages, Boolean(catalog.install.npm))}`,
+    `   After installation, call ${catalog.bin} by the full path the installer printed, for every command. ${onlyThese(catalog)}`,
     `2. Reuse approved reads on this machine for the same run ID and workspace without asking again. Ask once for missing permission to check this machine and read the workspace from RightNow. Include the run read only for an ordinary sign-in. Those reads include the CLI version, OS and CPU architecture. Reading the run sends its ID. ${SIGN_IN_LABEL} If I decline, stop. With my yes, check this machine: ${line("doctor")}. If the check in data.checks with id os or gpu has result fail, stop and tell me: the kit runs only on the Linux machine with the GPUs.`,
     `3. Run ${line("whoami")} and show me the workspace it names. ${KIT_KEY_SCOPE} For a confirmed kit key, skip step 4 and go to step 5. Sign in only when it ends with error.code signed_out and human.action sign_in: ${line("login")}. Add ${flag("login", "workspace")} SLUG for the original workspace when known. ${NOT_SIGNED_OUT} ${LOGIN_DISPLAY} I open the page if needed, enter any device code and press Authorize. The page may ask me to confirm it's me first.`,
     `   ${WAIT_SIGN_IN} Recheck with ${line("whoami")}. Apply the same kit key rule to that result. ${KEEP_WORKSPACE}`,
     `4. Run ${line("run", RUN)} and read data.state and data.kit_state. ${RUN_STATUS} If the kit is not ready or the details conflict, stop and show me the current step.`,
     `   If it ends with error.code signed_out and human.action sign_in, go back to step 3. Confirm the original data.workspace.id before reading this same run. Otherwise stop on any access error. If it ends with error.code not_found, show me the workspace of step 3 and ask me whether it is the right one. Never take another run in place of ${RUN} unless I name it.`,
     `5. For ~/rightnow/${RUN}, use this decision. ${KIT_CONSENT} ${SERVICE_CONSENT} Only with permission, run ${line("deploy", RUN, flag("deploy", "no-send"))} to keep the results here. Only with an ordinary sign-in and my approval to send, use ${line("deploy", RUN, flag("deploy", "post"))}. Add ${flag("deploy", "gpu")} KIND for a kit made for multiple GPU types.`,
-    `6. If data.state reads needs_model, add ${flag("deploy", "model")} ${MODEL_DIR}, the local folder with the weights of ${MODEL} (ask me which local folder to inspect, never download weights). ${VERIFY_PAUSE} With a kit key, stop on any access or payment error. Only for an ordinary sign-in apply these recovery steps. For kit_not_bought, show the owner only the checked run page if supplied. For payment_not_cleared, check the run again only when error.data.opens_utc gives an opening time. Otherwise show the status and stop. For no_kit with error.data.kit_lock returned, the kit price went back to the paying balance. Stop. Never pay for me. Never retry deploy from a refusal alone. Recheck step 4 and confirm the same kit and approval first.`,
+    `6. If data.state reads needs_model, add ${flag("deploy", "model")} ${MODEL_DIR}, the local folder with the weights of ${MODEL} (ask me which local folder to inspect, never download weights). ${VERIFY_PAUSE} With a kit key, stop on any access or payment error. Only for an ordinary sign-in apply these recovery steps. For kit_not_bought, an answer of an older run, show the owner only the checked run page if supplied. For payment_not_cleared, check the run again only when error.data.opens_utc gives an opening time. Otherwise show the status and stop. For no_kit with error.data.kit_lock returned, the kit price went back to the paying balance. Stop. Never pay for me. Never retry deploy from a refusal alone. Recheck step 4 and confirm the same kit and approval first.`,
     `7. Exit 8 (error.code kit_os or kit_does_not_fit): this machine cannot serve the kit, so stop and show me error.hint. Exit 8 with error.code needs_free_gpu: fewer GPUs are free here than the kit needs, most often because my own server holds them, and nothing was started. Show me its human block, never stop what serves yourself, and run the deploy line again only once I say it is stopped, never in a loop. Exit 3 with data.state not_verified: the verify did not count here, so ${NOT_VERIFIED} If error.code is gpu_unread and error.hint names the deploy line with ${flag("deploy", "allow-unread-gpus")}, ask me: "Are these GPUs idle, with no engine or server running on them?" Run that line only on my clear yes. If I say no or am not sure, stop: nothing was started. Any other gpu_unread means this machine has no GPU a kit runs on: stop and show me error.hint.`,
-    `8. When it reads ready, keep data.lines private. If data.started is present, a process is running. Confirm the kit and model with me. Do not suggest another start or moving traffic. If data.port is null or there is no start line, stop. Never repeat deploy to find a port. Only if no kit is running and the line and port are known, ask me in a message of its own: "Start the kit beside your server on port N?", with N from data.port. When data.switch is true, the kit needs every GPU here and data.lines names Stop serving first, which is mine to do: ask instead "Start the kit on port N in place of your server, once you have stopped it?". Only my typed yes to that question counts. Then give me only the exact start line in data.lines (Start beside or Start the kit, or as root on a host start_here, the kit's own serve line with no stop record) to run in my own terminal. Never run it yourself, never stop a server, and never move my traffic.`,
+    `8. When it reads ready, keep data.lines private. If data.started is present, a process is running. Confirm the kit and model with me. Do not suggest another start or moving traffic. With data.use or data.words the kit has no server and no port: show me those lines for my own program or my engine's start command, and skip the rest of this step. If data.port is null or there is no start line, stop. Never repeat deploy to find a port. Only if no kit is running and the line and port are known, ask me in a message of its own: "Start the kit beside your server on port N?", with N from data.port. When data.switch is true, the kit needs every GPU here and data.lines names Stop serving first, which is mine to do: ask instead "Start the kit on port N in place of your server, once you have stopped it?". Only my typed yes to that question counts. Then give me only the exact start line in data.lines (Start beside or Start the kit, or as root on a host start_here, the kit's own serve line with no stop record) to run in my own terminal. Never run it yourself, never stop a server, and never move my traffic.`,
     "",
     "Keep the exact verified kit and model folders in the printed lines. Say whether data.posted confirms the report was sent. After verification, check the Roll back line in data.lines or, if verification failed, data.rollback_line. If missing, stop and confirm the current process and selection. Explain what the line does. It can stop the kit only, start stock only, or do both. A preview cannot confirm a free port. Only I can stop a running kit before stock reuses that port. Show a combined line only after separate decisions to stop the kit and start stock.",
     "Keep all other data private and never send prompts, answers, keys, host names or file paths anywhere.",

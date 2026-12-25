@@ -2,6 +2,7 @@ import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readFi
 import { basename, dirname, join, resolve } from "node:path";
 import { CliError } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
+import { nextLine, nextStep, type Next } from "../core/output.ts";
 import { ID } from "./manifest.ts";
 import { MANIFEST_FILE } from "./pull.ts";
 import { homeFileUnsafe, onlyMine, SELF } from "./owner.ts";
@@ -36,11 +37,19 @@ export interface Home {
   switched_utc: string;
 }
 
-const kitFolder = (name: unknown): name is string => typeof name === "string" && name.startsWith("kit-") && ID.test(name.slice(4));
+export const kitFolder = (name: unknown): name is string => typeof name === "string" && name.startsWith("kit-") && ID.test(name.slice(4));
+
+/**
+ * The way out of a home file that does not read. rightnow update writes it again, and it runs only where the kit runs:
+ * off Linux the file goes, and the pull of the run writes a new one.
+ */
+export function brokenHomeHint(path: string, linux = process.platform === "linux"): string {
+  return linux ? `Give the kit folder you serve (kit-<id>) instead: rightnow update with that kit folder writes the file again. Or delete ${path}.`
+    : `Delete ${path}. The kit folders beside it stay as they are. Then rightnow kit pull with the run's ID and this folder as --dir writes the file again.`;
+}
 
 function badHome(why: string, path: string): CliError {
-  return new CliError("kit_home_invalid", `${HOME_FILE} is not readable: ${why}.`, "refused",
-    `Give the kit folder you serve (kit-<id>) instead: rightnow update with that kit folder writes the file again. Or delete ${path}.`);
+  return new CliError("kit_home_invalid", `${HOME_FILE} is not readable: ${why}.`, "refused", brokenHomeHint(path));
 }
 
 // Old homes and a deliberate update without verification have no reference. A malformed one
@@ -78,7 +87,8 @@ export function readHome(home: string, mode: "strict" | "lookup" = "strict"): Ho
   try {
     info = lstatSync(path);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    // A path through a file (ENOTDIR) holds no home file either: the caller says that the path is no folder.
+    if (["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException).code ?? "")) return null;
     throw homeFileUnsafe();
   }
   // An explicitly named child also consults this file. Never use or replace an unsafe sibling.
@@ -98,7 +108,8 @@ export function readHome(home: string, mode: "strict" | "lookup" = "strict"): Ho
 
 function homeOf(h: Omit<Home, "schema" | "switched_utc">): Home {
   if (!kitFolder(h.current) || (h.previous !== null && !kitFolder(h.previous))) {
-    throw new CliError("kit_home_invalid", "A kit home can only name kit folders as `rightnow kit pull` names them (kit-<id>).", "refused", "Get the current kit with `rightnow kit pull RUN_ID --dir KIT_HOME --refresh --no-send`, or rename its folder back to kit-<its kit id>.");
+    throw new CliError("kit_home_invalid", "A kit home can only name kit folders as rightnow kit pull names them: kit- and then the kit's ID.", "refused",
+      "Rename the folder back to that name. Or download the kit again: rightnow kit pull with the run's ID, --refresh and the kit home as --dir.");
   }
   return { schema: SCHEMA, run_id: h.run_id, current: h.current, previous: h.previous, ...modelRefs(h), switched_utc: new Date().toISOString().replace(/\.\d+Z$/, "Z") };
 }
@@ -123,6 +134,9 @@ function written(home: string, body: string): string {
 }
 
 const text = (h: Home) => JSON.stringify(h, null, 2) + "\n";
+
+/** The first home file of a folder that is made elsewhere (kit/pack.ts): the kit's own time stands in it, so it tells nothing of the computer that made it. */
+export const homeText = (run: string, current: string, utc: string): string => text({ ...homeOf({ run_id: run, current, previous: null }), switched_utc: utc });
 
 /** Written next to its final name and renamed: a serve that starts mid-switch reads the old file or the new one. */
 export function writeHome(home: string, h: Omit<Home, "schema" | "switched_utc">): Home {
@@ -165,8 +179,22 @@ export function createHome(home: string, h: Omit<Home, "schema" | "switched_utc"
   }
 }
 
-/** A kit folder named by a home file, refused unless it is a real folder right there (no link, no path). */
-export function homeKit(home: string, name: string): string {
+/** The download of a run's kit into a kit home. A pull reads and checks the kit itself, whatever the home file says. */
+export const pullInto = (home: string, runId: string): Next =>
+  nextStep(["kit", "pull"], { name: "id", value: runId }, { dir: home, refresh: true, "no-send": true });
+
+/** The download that a home file names for a kit folder beside it. Null where no home file that is this user's own names it. */
+export function pullBeside(root: string): Next | null {
+  try {
+    const h = readHome(dirname(root), "lookup"), name = basename(root);
+    return h && (h.current === name || h.previous === name) ? pullInto(dirname(root), h.run_id) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A kit folder named by a home file, refused unless it is a real folder right there (no link, no path). `runId`: the home file's own. */
+export function homeKit(home: string, name: string, runId?: string): string {
   const dir = join(home, name);
   let ok = false;
   try {
@@ -174,8 +202,12 @@ export function homeKit(home: string, name: string): string {
   } catch {
     ok = false;
   }
-  if (!ok) throw new CliError("kit_not_found", `${HOME_FILE} names ${name}, which is not a folder here.`, "not_found",
-    "Give the exact kit folder, or get the current kit with `rightnow kit pull RUN_ID --dir KIT_HOME --refresh --no-send`. It may differ from the missing kit. Check the returned folder before using it.");
+  if (!ok) {
+    const pull = runId === undefined ? null : pullInto(home, runId);
+    throw new CliError("kit_not_found", `${HOME_FILE} names ${name}, which is not a folder here.`, "not_found",
+      `Download the kit of this run again: ${pull ? nextLine(pull, true) : "rightnow kit pull with the run's ID, --refresh and this folder as --dir."}\nIt may be a newer kit than the one that is gone. Then give the folder that the download prints.`,
+      { data: { reason: "kit_gone" }, ...(pull && { next: [pull] }) });
+  }
   return dir;
 }
 
@@ -184,7 +216,7 @@ export function resolveKitDir(dir: string): string {
   const full = resolve(pathArg(dir));
   if (existsSync(join(full, MANIFEST_FILE))) return full;
   const h = readHome(full, "lookup");
-  return h ? homeKit(full, h.current) : full;
+  return h ? homeKit(full, h.current, h.run_id) : full;
 }
 
 /**
@@ -218,5 +250,5 @@ export function locate(dir: string): { home: string; current: string; file: Home
   }
   const file = readHome(full);
   if (!file) throw new CliError("kit_not_found", "That folder holds no kit and no kit home file.", "not_found", "The first time, give the kit folder you serve (kit-<id>). After that, give the folder that holds it.");
-  return { home: full, current: homeKit(full, file.current), file, homeRun: file.run_id, ...(file.current_model_ref && { modelRef: file.current_model_ref }) };
+  return { home: full, current: homeKit(full, file.current, file.run_id), file, homeRun: file.run_id, ...(file.current_model_ref && { modelRef: file.current_model_ref }) };
 }

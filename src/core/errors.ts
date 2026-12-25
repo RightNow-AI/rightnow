@@ -1,3 +1,4 @@
+import { accessSync, constants, statSync } from "node:fs";
 import type { ErrorCode } from "./codes.ts";
 import type { Human, Next } from "./output.ts";
 
@@ -83,6 +84,8 @@ export function usage(message: string, hint?: string): CliError {
 
 /** The console's Optimizations page: every run of the workspace. The prefix of every run's own page. */
 export const OPTIMIZATIONS_PAGE = "https://www.rightnowai.co/dashboard/optimizations";
+/** What can start today and what a run costs at the most, as a short public text for coding agents. */
+export const PRICING_TEXT = "https://www.rightnowai.co/pricing.md";
 
 /** A run's own page in the console: its quote, its payment, its kits and its verifies. */
 export const runPage = (run: string) => `${OPTIMIZATIONS_PAGE}/${run}`;
@@ -151,6 +154,27 @@ export function localWriteReason(error: unknown): "disk_full" | "not_writable" |
   return code === "ENOSPC" || code === "EDQUOT" ? "disk_full" : "not_writable";
 }
 
+/**
+ * Whether `error` is this machine keeping this user from READING a file. An open says neither read nor write in its
+ * refusal, so the file itself is asked: one that is there and that this user may not read. Windows answers that question
+ * with yes for any file that is there, so the refusal keeps its words of a write on Windows.
+ */
+function unreadable(error: unknown): boolean {
+  const { code, syscall, path } = error instanceof Error ? (error as NodeJS.ErrnoException) : {};
+  if ((code !== "EACCES" && code !== "EPERM") || syscall !== "open" || typeof path !== "string") return false;
+  try {
+    if (!statSync(path).isFile()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    accessSync(path, constants.R_OK);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** An unexpected error is reported by its type only: its message may carry a path or a value. */
 export function describeUnexpected(error: unknown): CliError {
   if (error instanceof CliError) return error;
@@ -158,6 +182,10 @@ export function describeUnexpected(error: unknown): CliError {
   if ((error as { code?: unknown } | null)?.code === "EBUSY") {
     return new CliError("file_in_use", "Another program on this machine holds a file rightnow needs open, so it was not read or changed.", "machine",
       "Run the same command again in a few seconds. If it repeats, close the program that holds it (a backup, sync or scan tool), or let it finish.");
+  }
+  if (unreadable(error)) {
+    return new CliError("local_read", "This user cannot read a file that this command needs.", "machine",
+      "The file belongs to another user, or its rights keep you out. Give your user the right to read it, or run rightnow as the user who owns it. Then run the same command again.");
   }
   // A write this machine refused is the person's to fix, never RightNow's: no path goes into the words or the data.
   const reason = localWriteReason(error);
