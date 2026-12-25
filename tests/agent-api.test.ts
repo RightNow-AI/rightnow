@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { AUTHORIZE_ORIGIN } from "../src/auth/browser.ts";
+import { commandHelp, find } from "../src/commands.ts";
 import { toCredentials, type Session } from "../src/auth/session.ts";
 import { store } from "../src/auth/store.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
@@ -14,6 +15,7 @@ import { marks, paintLines } from "../src/core/style.ts";
 import { servesKits } from "../src/core/agent.ts";
 import { skillBody } from "../src/setup/agent.ts";
 import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
+import { personWait } from "./person-wait.ts";
 
 /**
  * What a coding agent reads back from the commands that talk to RightNow: a next step it can run, a sign-in that does
@@ -35,7 +37,7 @@ interface Doc {
   data?: Record<string, unknown>;
   error?: { code: string; message: string; hint: string | null; exit: number; data?: Record<string, unknown> };
   next?: { argv: string[]; tool: string; arguments: Record<string, unknown> }[];
-  human?: { action: string; run?: string; link?: string; say: string; wait_command?: string };
+  human?: { action: string; run?: string; link?: string; say: string; wait_command?: string; after_they_pressed?: { command: string } };
 }
 
 async function cli(extra: Record<string, string>, args: string[], stdin: "ignore" | "pipe" = "pipe") {
@@ -112,8 +114,8 @@ describe("sign-in an agent can finish", () => {
     const r = await run("whoami", "--json");
     expect(r.code).toBe(4);
     expect(r.doc.error?.hint).toContain("rightnow login --json");
-    expect(r.doc.error?.hint).toContain("the latest human.wait_command unchanged");
-    expect(r.doc.error?.hint).toContain("rightnow_login next[0].arguments");
+    expect(r.doc.error?.hint).toContain("the latest human.after_they_pressed unchanged");
+    expect(r.doc.error?.hint).toContain("its arguments for rightnow_login over MCP");
     expect(r.doc.error?.hint).not.toContain("--wait");
   });
 
@@ -139,18 +141,18 @@ describe("sign-in an agent can finish", () => {
     const first = await run("login", "--json");
     expect(first.code).toBe(0);
     expect(first.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", approve_by: "workspace_owner", new_code: true });
-    expect(first.doc.next?.[0]?.argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--json"]);
-    expect(first.doc.next?.[0]?.tool).toBe("rightnow_login");
-    expect(typeof first.doc.next?.[0]?.arguments.wait).toBe("number");
+    expect(personWait(first.doc).argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--json"]);
+    expect(personWait(first.doc).tool).toBe("rightnow_login");
+    expect(typeof personWait(first.doc).arguments.wait).toBe("number");
     const again = await run("login", "--json");
     expect(again.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", new_code: false });
     // The human block's link is the page without the code, and its say sentence names the page, the code and who
     // approves. The terminal's own lines (who else to send it to, the time it ends) are a person's lines only.
-    const human = (first.doc as unknown as { human: { link: string; code: string; say: string; wait_command: string } }).human;
-    expect(first.doc.next?.[0]?.argv.join(" ")).toBe(human.wait_command);
+    const human = (first.doc as unknown as { human: { link: string; code: string; say: string } }).human;
+    expect(first.doc.next).toBeUndefined();
     expect(human.link).not.toContain("code=");
     expect(human.code).toBe("BCDF-GHJK");
-    expect(human.say).toStartWith(`Open ${human.link}, enter the code BCDF-GHJK and press Authorize. Only the workspace owner can authorize this terminal.`);
+    expect(human.say).toStartWith(`Open ${human.link}, enter the code BCDF-GHJK, press Continue, then Authorize. Only the workspace owner can authorize this terminal.`);
     // Nothing about servers and keys here: it means nothing to a person who signs in for the first time.
     expect(human.say).not.toMatch(/RIGHTNOW_TOKEN|server key/);
     expect(first.out).not.toContain("the workspace owner, on this computer");
@@ -181,7 +183,7 @@ describe("sign-in an agent can finish", () => {
     const start = api.seen.length;
     const catalog = await run("catalog", "--json");
     expect(catalog.code).toBe(0);
-    expect(Object.keys(catalog.doc.data!).sort()).toEqual(["gpus", "preferences"]);
+    expect(Object.keys(catalog.doc.data!).sort()).toEqual(["gpus", "money_rule", "preferences", "today"]);
     expect(api.seen.slice(start).map(x => x.method + " " + x.path)).toEqual(["GET /catalog"]);
     // An admin's sign-in says what it may do, and is never sent to a sign-in that orders: no admin's may.
     api.meRole = "admin";
@@ -239,14 +241,15 @@ describe("sign-in an agent can finish", () => {
   test("login --new finishes: the next step it names picks up the new code, never the old session", async () => {
     const fresh = await run("login", "--new", "--json");
     expect(fresh.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK" });
-    const next = fresh.doc.next?.[0];
-    expect(next?.argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--new", "--json"]);
-    expect(next?.arguments).toMatchObject({ new: true });
+    expect(fresh.doc.next).toBeUndefined();
+    const next = personWait(fresh.doc);
+    expect(next.argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--new", "--json"]);
+    expect(next.arguments).toMatchObject({ new: true });
     // A plain login while that code waits picks it up as well: the old session still works, but it is not the answer.
     const plain = await run("login", "--json");
     expect(plain.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", new_code: false });
     api.approve();
-    const done = await run(...next!.argv.slice(1));
+    const done = await run(...next.argv.slice(1));
     expect(done.code).toBe(0);
     expect(done.doc.data).toMatchObject({ state: "signed_in", already: false });
     expect((await run("login", "--json")).doc.data).toMatchObject({ state: "signed_in", already: true });
@@ -330,8 +333,8 @@ describe("sign-in an agent can finish", () => {
     await store.write({ api: gone.url, access_token: "at_" + "a".repeat(30), refresh_token: "rt_" + "b".repeat(30), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_1", name: "W" } }, cfg);
     const r = await cli(cfg, ["logout", "--json"]);
     expect(r.code).toBe(0);
-    // Signed-in terminals live in the console's Settings, Security: never the code approval page.
-    expect(r.doc.data).toMatchObject({ signed_out: true, revoked: false, end_session_url: "https://www.rightnowai.co/dashboard/settings/security#terminals" });
+    // The list of signed-in terminals lives in the console: never the code approval page.
+    expect(r.doc.data).toMatchObject({ signed_out: true, revoked: false, end_session_url: "https://www.rightnowai.co/dashboard/settings/cli#terminals" });
     expect(r.doc.next?.[0]?.tool).toBe("rightnow_login");
   });
 
@@ -345,8 +348,8 @@ describe("sign-in an agent can finish", () => {
     const m = marks();
     expect(r.out.trimEnd().split("\n")).toEqual([
       `${m.going} Signed out on this machine.`,
-      `${m.wait} The sign-out request did not complete. End the session in Settings, Security, Signed-in terminals.`,
-      "  Open   https://www.rightnowai.co/dashboard/settings/security#terminals",
+      `${m.wait} The sign-out request did not complete. End the session in the console, under Signed-in terminals.`,
+      "  Open   https://www.rightnowai.co/dashboard/settings/cli#terminals",
       "  Then   pick this terminal's workspace there and end its session",
     ]);
     expect(r.out).not.toContain("/cli/device");
@@ -452,22 +455,22 @@ describe("runs and kits", () => {
     api.runAnswers.set("run_text01", { state: "measuring" });
     const waiting = await run("run", "run_text01");
     // Nothing measured yet, no trace, no kit: no row says "not yet" or "none", only the run page and its marked line.
-    expect(waiting.out).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/run_text01\n${marks().going} measuring  1x B200, vllm 0.11.0\n`);
+    expect(waiting.out).toBe(`View the run at https://www.rightnowai.co/dashboard/optimizations/run_text01\n${marks().going} running  1x B200, vllm 0.11.0\n`);
     api.runAnswers.set("run_text02", { state: "no_gain", kit_state: "none", terms_version: "2026-12-05.5" });
     const none = await run("run", "run_text02");
     expect(none.code).toBe(0);
     // With no live view to say why, no reason is guessed: never "stock was fastest" for a run nothing was judged in.
-    expect(none.out).toContain("No gain confirmed, so there is no kit. Your payment stays as credit.");
+    expect(none.out).toContain("No faster version found, so there is no kit. Your payment stays as credit.");
     expect(none.out).not.toContain("stock was fastest");
     // No gain ended with an outcome, not a failure: its line wears the neutral mark, never the failed one.
-    expect(none.out).toContain(`${marks().going} no gain confirmed  1x B200, vllm 0.11.0\n  kit                none\n`);
+    expect(none.out).toContain(`${marks().going} no faster version found  1x B200, vllm 0.11.0\n  kit                      none\n`);
     expect(none.out.split("\n").some((l) => l.startsWith(`${marks().failed} `))).toBe(false);
     expect(none.out).not.toContain("measured: not yet");
     api.runAnswers.set("run_text03", { state: "failed", kit_state: "none", result: { end: { result: "failed_ours" } }, terms_version: "2026-12-05.5" });
     const failed = await run("run", "run_text03");
     expect(failed.out).toContain("The run did not finish, so there is no kit. Your payment went back to your balance.");
     expect(failed.out).toContain(`${marks().failed} failed  1x B200, vllm 0.11.0\n`);
-    expect(failed.out).not.toContain("No gain confirmed");
+    expect(failed.out).not.toContain("No faster version found");
     // A run that ended any other way states no credit it cannot see. One the buyer stopped says so in the run host's own
     // last event, and reads stopped under the neutral mark, never failed. A result's end cancelled with no such event is
     // RightNow's own cancel: it stays failed, as an end this CLI does not know does.
@@ -489,9 +492,10 @@ describe("runs and kits", () => {
       expect(other.out, id).not.toContain("credit");
       expect((await run("run", id, "--json")).doc.data?.buyer_stopped, id).toBe(word === "stopped" ? true : undefined);
     }
-    // The JSON keeps its shape: no sentence, no page line.
-    const doc = (await run("run", "run_text02", "--json")).doc;
-    expect(JSON.stringify(doc)).not.toContain("credit");
+    // An agent reads the same sentence in the member that it says word for word, and in no other.
+    const doc = (await run("run", "run_text02", "--json")).doc, { say, ...others } = doc.data as Record<string, unknown>;
+    expect(say).toContain("credit");
+    expect(JSON.stringify(others)).not.toContain("credit");
     expect(doc.data?.state).toBe("no_gain");
   });
 
@@ -642,7 +646,7 @@ describe("runs and kits", () => {
     expect(settings).toMatch(/^v1\.[0-7][0-9a-f]\.[A-Za-z0-9_-]{43}$/);
     expect(r.doc.next).toEqual([{
       tool: "rightnow_run",
-      argv: ["rightnow", "run", "run_clear1", "--wait", "--until", "done", "--workspace-id", "ws_test01", "--run-settings", String(settings), "--json"],
+      argv: ["rightnow", "run", "run_clear1", "--wait", "--until", "done", "--workspace-id", "ws_test01", "--run-settings", String(settings), "--news-exit", "0", "--json"],
       arguments: { id: "run_clear1", wait: true, until: "done", "workspace-id": "ws_test01", "run-settings": settings },
     }]);
   });
@@ -663,7 +667,7 @@ describe("runs and kits", () => {
     const later = await run("kit", "pull", "run_later1", "--dir", join(dir, "later"), "--json");
     expect(later.doc.error?.code).toBe("kit_not_ready");
     // The wait for the run's end comes next, then the same pull: never a loop of instant reads.
-    expect(later.doc.next?.map((n) => n.argv)).toEqual([["rightnow", "run", "run_later1", "--wait", "--until", "done", "--json"]]);
+    expect(later.doc.next?.map((n) => n.argv)).toEqual([["rightnow", "run", "run_later1", "--wait", "--until", "done", "--news-exit", "0", "--json"]]);
     expect(later.doc.error?.hint).toContain("Wait for the run's end: rightnow run run_later1 --wait --until done --json. Then run the same kit pull again.");
     // A delivered kit not in place yet answers kit_not_ready while the run is already done: waiting has an end.
     expect(later.doc.error?.hint).toContain("If the run is already done with its kit ready, run the same kit pull again in a few minutes. To write to RightNow about it: https://www.rightnowai.co/dashboard/support?run=run_later1");
@@ -696,7 +700,7 @@ describe("kit pull makes its folder the kit home", () => {
     expect(readHome(d)).toEqual(home);
   });
 
-  test("a pull with --no-send keeps the check on the exact folder and any update inspection read-only", async () => {
+  test("a pull with --no-send names one next step, the check of the exact folder, and nothing that shares or switches", async () => {
     const id = "run_copylocal";
     api.kits.set(id, makeKit(id, stdFiles()));
     const d = join(dir, "private copy");
@@ -704,13 +708,13 @@ describe("kit pull makes its folder the kit home", () => {
     const r = await pullCommand({ session, id, dir: d, io, keys });
     const data = r.data as PulledHere;
     expect(r.next).toMatchObject([{ tool: "rightnow_kit_check", arguments: { dir: data.kit_dir } }]);
-    expect(r.text).toContain(`rightnow update ${pathWord(data.home!)} --check --no-send`);
-    expect(r.text).not.toMatch(/--post|rightnow update to follow/);
+    expect(r.text).toEndWith(`Next: rightnow kit check ${pathWord(data.kit_dir)}`);
+    expect(r.text!.split("\n")).toHaveLength(3);
+    expect(r.text).not.toMatch(/--post|rightnow update/);
     const before = process.env.CLAUDECODE;
     try {
       process.env.CLAUDECODE = "1";
       const human = await pullCommand({ session, id, dir: d, io: { ...io, entry: "shell" }, keys });
-      expect(human.text).toContain(`rightnow update ${pathWord(data.home!)} --check --no-send --human`);
       expect(human.text).toEndWith(`rightnow kit check ${pathWord(data.kit_dir)} --human`);
       expect(human.next).toEqual(r.next);
       expect(human.next?.[0]?.argv.at(-1)).toBe("--json");
@@ -719,15 +723,16 @@ describe("kit pull makes its folder the kit home", () => {
     }
   });
 
-  test("the pull says the kit folder can be copied to another of the customer's own machines with the same GPU type and engine, and its steps there need no sign-in", async () => {
+  test("the help of kit pull says the kit folder can be copied to another of the customer's own machines with the same GPU type and engine, and its steps there need no sign-in", async () => {
     api.kits.set("run_copy01", makeKit("run_copy01", stdFiles()));
     const d = join(dir, "copy01");
     const io: Io = { out: () => {}, err: () => {}, json: false };
     const r = await pullCommand({ session, id: "run_copy01", dir: d, io, keys });
     const kitDir = (r.data as PulledHere).kit_dir;
-    expect(r.text).toContain(`Another of your own Linux machines with the same GPU type and engine version can use this kit too. Install rightnow there, then copy ${kitDir} whole, with its hidden files and file modes.`);
-    expect(r.text).toContain("kit check, warm, verify and serve need no sign-in there. Sending a result and rightnow update need one.");
-    expect(r.text!).not.toMatch(/[;\u2013\u2014]/);
+    const help = commandHelp(find(["kit", "pull"])!.cmd, 80).replace(/\s+/g, " ");
+    expect(help).toContain("A copy works on your other Linux machines with the same GPU type and engine version. Copy the exact kit folder whole, with its hidden files and file modes.");
+    expect(help).toContain("need no sign-in there.");
+    expect(`${r.text}\n${help}`).not.toMatch(/[;\u2013\u2014]/);
     // What the sentence says, done: no sign-in, no reachable API, and kit check and a verify read still answer.
     const was = { url: process.env.RIGHTNOW_API_URL, token: process.env.RIGHTNOW_TOKEN, cfg: process.env.RIGHTNOW_CONFIG_DIR };
     process.env.RIGHTNOW_API_URL = "http://127.0.0.1:9";
@@ -814,7 +819,7 @@ describe("login --workspace", () => {
       for (const args of [["login", "--workspace", "acme"], ["login"], ["whoami"]]) {
         const hint = await cli(config, args);
         expect(hint.code).toBe(0);
-        expect(hint.out.trim()).toEndWith("Next: rightnow runs --workspace acme --workspace-id ws_test01");
+        expect(hint.out.trim()).toEndWith("Next: rightnow runs --workspace-id ws_test01");
       }
     } finally {
       api.meSlug = undefined;

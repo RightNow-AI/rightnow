@@ -209,7 +209,9 @@ function run() {
   // Windows refuses a file it cannot run at once (spawn throws, no error event): the same message as the event below.
   let child;
   try {
-    child = spawn(bin, process.argv.slice(2), { stdio: "inherit", env: childEnv(process.env) });
+    // windowsHide: started by a program without a console, as many coding agents are, Windows would open a black window
+    // of its own for it. In a terminal nothing changes: the program shares that terminal.
+    child = spawn(bin, process.argv.slice(2), { stdio: "inherit", windowsHide: true, env: childEnv(process.env) });
   } catch (err) {
     return fail("start_failed", `rightnow: could not start ${bin}: ${err && err.message}\n`);
   }

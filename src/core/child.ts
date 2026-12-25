@@ -1,3 +1,4 @@
+import { join } from "node:path";
 /**
  * A program this CLI runs to read this machine (the GPU vendor's tool, an engine's --version, Windows' access list
  * tools), and what it printed.
@@ -25,7 +26,7 @@ export const childEnv = (env: Record<string, string | undefined> = process.env):
  * the program is stopped and its output is no longer read, so a program it left running that still holds that output
  * never keeps the CLI waiting. Never throws: a program that cannot start answers code null.
  */
-export async function runChild(argv: readonly string[], o: { timeoutMs: number; env?: Record<string, string | undefined> }): Promise<ChildOut> {
+export async function runChild(argv: readonly string[], o: { timeoutMs: number; env?: Record<string, string | undefined>; /** Ends it as the time limit does. */ signal?: AbortSignal }): Promise<ChildOut> {
   let p: Bun.Subprocess<"ignore", "pipe", "ignore">;
   try {
     p = Bun.spawn([...argv], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true, env: o.env ?? childEnv() });
@@ -52,8 +53,11 @@ export async function runChild(argv: readonly string[], o: { timeoutMs: number; 
     read.catch(() => {});
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let halt = () => {};
   const late = new Promise<"late">((done) => {
-    timer = setTimeout(() => done("late"), o.timeoutMs);
+    halt = () => done("late");
+    timer = setTimeout(halt, o.signal?.aborted ? 0 : o.timeoutMs);
+    o.signal?.addEventListener("abort", halt, { once: true });
   });
   try {
     if ((await Promise.race([Promise.all([read, p.exited]), late])) === "late") {
@@ -66,5 +70,11 @@ export async function runChild(argv: readonly string[], o: { timeoutMs: number; 
     return { code: null, out: "", timedOut: false };
   } finally {
     clearTimeout(timer);
+    o.signal?.removeEventListener("abort", halt);
   }
+}
+
+/** Windows ends one program and leaves what it started. This ends the whole tree below it, while the program at its top still stands. False: it could not. */
+export async function endTreeOnWindows(pid: number): Promise<boolean> {
+  return (await runChild([join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"), "/PID", String(pid), "/T", "/F"], { timeoutMs: 20_000 })).code === 0;
 }

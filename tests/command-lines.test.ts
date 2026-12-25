@@ -102,8 +102,12 @@ describe("a printed line is written for the shell that reads it", () => {
 });
 
 describe("the MCP entry starts with no shell", () => {
-  test("on Windows npm's rightnow is a .cmd shim no host finds without a shell, so cmd starts it; the installed binary keeps its full path", () => {
-    expect(mcpEntry("C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@rightnowai\\cli-windows-x64\\bin\\rightnow.exe", "win32")).toEqual({
+  test("on Windows the entry names our own program by its path, after npm too: cmd or node in front of it would open a window", () => {
+    const npm = "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\";
+    for (const at of [npm + "@rightnowai\\cli-windows-x64\\bin\\rightnow.exe", npm + "rightnow-cli\\node_modules\\@rightnowai\\cli-windows-x64\\bin\\rightnow.exe"])
+      expect(mcpEntry(at, "win32")).toEqual({ mcpServers: { rightnow: { command: at, args: ["mcp"] } } });
+    // A copy that npx fetched for one call has no path that stays: npm's own command, a .cmd file that no host finds without a shell.
+    expect(mcpEntry("C:\\Users\\u\\AppData\\Local\\npm-cache\\_npx\\0f1e2d3c\\node_modules\\@rightnowai\\cli-windows-x64\\bin\\rightnow.exe", "win32")).toEqual({
       mcpServers: { rightnow: { command: "cmd", args: ["/d", "/c", "rightnow", "mcp"], env: { NoDefaultCurrentDirectoryInExePath: "1" } } },
     });
     expect(mcpEntry(EXE, "win32")).toEqual({ mcpServers: { rightnow: { command: EXE, args: ["mcp"] } } });

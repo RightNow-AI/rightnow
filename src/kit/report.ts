@@ -17,7 +17,12 @@ export const PULL_REPORTS = ["kit_signature_bad", "kit_key_unknown", "kit_manife
 
 /** Every word a report may carry: the pull refusals, and a verify program that crashed under --post. */
 export const REPORT_CODES = [...PULL_REPORTS, "kit_verify_failed"] as const;
-export type ReportCode = (typeof REPORT_CODES)[number];
+/**
+ * The word for a kit that names something later than this CLI. Most often this CLI is only old. Where nothing later exists,
+ * RightNow sealed that kit wrongly, and this alone tells it. Shut until RightNow takes the word: it refuses one it does not know.
+ */
+export const NEWER_REPORT = { open: false, code: "kit_newer_than_cli" as const };
+export type ReportCode = (typeof REPORT_CODES)[number] | typeof NEWER_REPORT.code;
 
 /**
  * The CLI's own codes for a refused kit, each with the closed word its report carries. An archive whose sha256 matched
@@ -55,7 +60,7 @@ export async function reportsSettled(): Promise<void> {
  * that fails sends nothing. true only when RightNow took it (2xx). Never throws.
  */
 export async function sendReport(session: Session | (() => Promise<Session>), runId: string, code: ReportCode, o: { boundMs?: number; signal?: AbortSignal } = {}): Promise<boolean> {
-  if (o.signal?.aborted || !ID.test(runId) || !REPORT_CODES.includes(code)) return false;
+  if (o.signal?.aborted || !ID.test(runId) || !(code === NEWER_REPORT.code ? NEWER_REPORT.open : REPORT_CODES.includes(code))) return false;
   const bound = o.boundMs ?? REPORT_BOUND_MS;
   const deadline = performance.now() + bound;
   const ctl = new AbortController();
@@ -127,11 +132,14 @@ export async function sendReport(session: Session | (() => Promise<Session>), ru
 /**
  * A pull refusal reported, then thrown as it was, with `reported` added to its data. Any other error is returned as it
  * is and nothing is sent, and so is an archive this machine could not write (`local_write`: a full disk, a folder that
- * refuses a file), since the kit RightNow delivered was not at fault. Only `post` (--post) sends.
+ * refuses a file), since the kit RightNow delivered was not at fault. One that is only `newer` than this CLI has a word of
+ * its own. Only `post` (--post) sends.
  */
 export async function reportPullRefusal(e: unknown, session: Session, runId: string, post = false, signal?: AbortSignal): Promise<unknown> {
   if (!(e instanceof CliError) || !Object.hasOwn(REPORTED_AS, e.code) || e.data?.local_write === true) return e;
-  const code = REPORTED_AS[e.code]!;
+  const later = e.data?.newer === true;
+  if (later && !(post && NEWER_REPORT.open)) return e;
+  const code = later ? NEWER_REPORT.code : REPORTED_AS[e.code]!;
   // Without --post the whole report is skipped, including its refresh and retry. Keep the original refusal and exit.
   const reported = post && await sendReport(session, runId, code, { signal });
   const message = post ? e.message : `${e.message} Report code ${code} stayed on this machine.`;

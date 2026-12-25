@@ -1,5 +1,5 @@
-import { chmodSync, closeSync, mkdirSync, openSync, readSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, closeSync, constants, copyFileSync, mkdirSync, openSync, readSync, symlinkSync, writeSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { CliError, localWriteReason, writeLast } from "../core/errors.ts";
 import { RELPATH, type AnyManifest } from "./manifest.ts";
 import type { KitModes } from "./pull.ts";
@@ -105,6 +105,60 @@ export interface Unpacked {
 /** This user's alone (kit/pull.ts kitModes, without --shared): what `unpack` writes when it is given no modes. */
 const PRIVATE: KitModes = { folder: 0o700, file: 0o600, program: 0o700 };
 
+/** One entry of an archive: its name with every header's word on it, and its bytes, which are read before the next one or passed over. */
+interface Member { type: string; name: string; link: string; runs(): boolean; size: number; bytes(chunk: Buffer, each: (part: Buffer) => void): void }
+
+/** The entries of a tar, in their order: ustar, with pax (`x`, `g`) and GNU long names (`L`, `K`). Nothing is judged here but the headers themselves. */
+function* members(fd: number): Generator<Member> {
+  const header = Buffer.alloc(BLOCK);
+  let pos = 0, paxPath: string | null = null, paxLink: string | null = null, paxSize: number | null = null, longName: string | null = null, longLink: string | null = null;
+  const read = (buf: Buffer, len: number) => {
+    const n = readSync(fd, buf, 0, len, pos);
+    if (n !== len) throw bad("it ends early");
+    pos += len;
+  };
+  for (;;) {
+    read(header, BLOCK);
+    if (header.every((b) => b === 0)) return;
+    if (!checksumOk(header)) throw bad("a header checksum is wrong");
+    const type = header[156] === 0 ? "0" : String.fromCharCode(header[156]!);
+    const own = octal(header, 124, 12, "size");
+    if (type === "x" || type === "g" || type === "L" || type === "K") {
+      if (own > CHUNK) throw bad("a header record is too large");
+      const body = Buffer.alloc(own);
+      read(body, own);
+      pos += pad(own) - own;
+      if (type === "x") {
+        const kv = parsePax(body);
+        paxPath = kv.get("path") ?? null;
+        paxLink = kv.get("linkpath") ?? null;
+        const s = kv.get("size");
+        if (s !== undefined && !/^[0-9]{1,15}$/.test(s)) throw bad("a pax size is not a number");
+        paxSize = s === undefined ? null : Number(s);
+      } else if (type === "L") {
+        longName = text(body, 0, body.length);
+      } else if (type === "K") {
+        longLink = text(body, 0, body.length);
+      }
+      continue;
+    }
+    const magic = header.subarray(257, 262).toString("latin1");
+    const ustarName = magic === "ustar" && header[345] !== 0 ? `${text(header, 345, 155)}/${text(header, 0, 100)}` : text(header, 0, 100);
+    const size = paxSize ?? own, name = (paxPath ?? longName ?? ustarName).replace(/^(\.\/)+/, ""), start = pos;
+    let left = size;
+    yield { type, name: type === "5" ? name.replace(/\/+$/, "") : name, link: paxLink ?? longLink ?? text(header, 157, 100), runs: () => (octal(header, 100, 8, "mode") & 0o100) !== 0, size, bytes(chunk, each) {
+      while (left > 0) {
+        const n = Math.min(left, chunk.length);
+        read(chunk, n);
+        each(chunk.subarray(0, n));
+        left -= n;
+      }
+    } };
+    paxPath = paxLink = paxSize = longName = longLink = null;
+    pos = start + pad(size);
+  }
+}
+
 /** `write` is for tests only: one write of a file's bytes, returning those it took (writeAll). */
 export function unpack(archive: string, dest: string, m: Pick<AnyManifest, "files">, modes: KitModes = PRIVATE, write?: (fd: number, part: Uint8Array) => number): Unpacked {
   const want = new Map(m.files.map((f) => [f.path, f]));
@@ -113,60 +167,21 @@ export function unpack(archive: string, dest: string, m: Pick<AnyManifest, "file
   for (const f of m.files) for (let i = f.path.indexOf("/"); i !== -1; i = f.path.indexOf("/", i + 1)) folders.add(f.path.slice(0, i));
   const done = new Set<string>();
   const fd = openSync(archive, "r");
-  const header = Buffer.alloc(BLOCK);
   const chunk = Buffer.alloc(CHUNK);
-  let pos = 0;
-  let paxPath: string | null = null;
-  let paxSize: number | null = null;
-  let longName: string | null = null;
   let bytes = 0;
   /** null until the first member: whether every name sits under the kit's one folder `kit/`. */
   let top: boolean | null = null;
-  const read = (buf: Buffer, len: number) => {
-    const n = readSync(fd, buf, 0, len, pos);
-    if (n !== len) throw bad("it ends early");
-    pos += len;
-  };
   try {
-    for (;;) {
-      read(header, BLOCK);
-      if (header.every((b) => b === 0)) break;
-      if (!checksumOk(header)) throw bad("a header checksum is wrong");
-      const type = header[156] === 0 ? "0" : String.fromCharCode(header[156]!);
-      const own = octal(header, 124, 12, "size");
-      if (type === "x" || type === "g" || type === "L") {
-        if (own > CHUNK) throw bad("a header record is too large");
-        const body = Buffer.alloc(own);
-        read(body, own);
-        pos += pad(own) - own;
-        if (type === "x") {
-          const kv = parsePax(body);
-          paxPath = kv.get("path") ?? null;
-          const s = kv.get("size");
-          if (s !== undefined && !/^[0-9]{1,15}$/.test(s)) throw bad("a pax size is not a number");
-          paxSize = s === undefined ? null : Number(s);
-        } else if (type === "L") {
-          longName = text(body, 0, body.length);
-        }
-        continue;
-      }
-      const magic = header.subarray(257, 262).toString("latin1");
-      const ustarName = magic === "ustar" && header[345] !== 0 ? `${text(header, 345, 155)}/${text(header, 0, 100)}` : text(header, 0, 100);
-      const size = paxSize ?? own;
-      let name = paxPath ?? longName ?? ustarName;
-      paxPath = paxSize = longName = null;
-      name = name.replace(/^(\.\/)+/, "");
-      if (type === "5") name = name.replace(/\/+$/, "");
+    for (const m of members(fd)) {
+      const { type, size } = m;
+      let name = m.name;
       if (top === null && type !== "5") top = name === "kit/manifest.json";
       if (top) {
         if (type === "5" && name === "kit") name = "";
         else if (name.startsWith("kit/")) name = name.slice(4);
         else throw bad("it holds a file outside its kit/ folder");
       }
-      if (type === "5" && (name === "" || name === ".")) {
-        pos += pad(size);
-        continue;
-      }
+      if (type === "5" && (name === "" || name === ".")) continue;
       if (!RELPATH.test(name)) throw bad("it holds a path outside the kit");
       if (type === "5") {
         if (size !== 0) throw bad("a folder entry has a size");
@@ -187,19 +202,14 @@ export function unpack(archive: string, dest: string, m: Pick<AnyManifest, "file
       const out = openSync(target, "wx", 0o600);
       const hash = new Bun.CryptoHasher("sha256");
       try {
-        let left = size;
-        while (left > 0) {
-          const n = Math.min(left, CHUNK);
-          read(chunk, n);
-          hash.update(chunk.subarray(0, n));
+        m.bytes(chunk, (part) => {
+          hash.update(part);
           // The bytes hashed are the bytes written, every one of them, or the machine's own refusal.
-          writeAll(out, chunk.subarray(0, n), write);
-          left -= n;
-        }
+          writeAll(out, part, write);
+        });
       } finally {
         closeSync(out);
       }
-      pos += pad(size) - size;
       if (hash.digest("hex") !== f.sha256) throw bad("a file's sha256 differs from the signed list");
       chmodSync(target, f.executable ? modes.program : modes.file);
       done.add(name);
@@ -223,4 +233,65 @@ export function unpack(archive: string, dest: string, m: Pick<AnyManifest, "file
   }
   if (done.size !== want.size) throw bad("a file of the signed list is missing");
   return { files: done.size, bytes };
+}
+
+/** A name inside of a folder, on every system: no root, no way up, no letter of a drive, nothing that ends a line. */
+const INSIDE = /^(?!\/)[^\x00-\x1f\x7f\\:*?"<>|]{1,400}$/;
+const inside = (name: string): boolean => INSIDE.test(name) && name.split("/").every((p) => p !== "" && p !== "." && p !== ".." && !/[. ]$/.test(p));
+
+/**
+ * Unpack an archive whose own sha256 was just held to a list of ours, into an empty folder: files, folders, and links that
+ * lead to a place inside of it. A device, an absolute path, `..`, a link out of the folder, a name given twice, or more than
+ * `most` bytes stops it. Two names that differ only in small and capital letters are two files, as in every Linux archive of
+ * a Python, and one name on a disk that takes them for the same. Every link is made last, so no file is ever written through
+ * one. It says how much it wrote. `write` is for tests only, as in unpack.
+ */
+export function unpackTree(archive: string, dest: string, most: number, write?: (fd: number, part: Uint8Array) => number): number {
+  try { return tree(archive, dest, most, write); } catch (e) {
+    // This machine's own refusal stays as it is.
+    if (e instanceof CliError || diskError(e)) throw e;
+    throw bad((e as { code?: unknown } | null)?.code === "EEXIST" ? "it holds a name twice" : "a file of it could not be written");
+  }
+}
+function tree(archive: string, dest: string, most: number, write?: (fd: number, part: Uint8Array) => number): number {
+  const fd = openSync(archive, "r"), chunk = Buffer.alloc(CHUNK), done = new Set<string>(), links: { name: string; to: string }[] = [];
+  let bytes = 0;
+  try {
+    for (const m of members(fd)) {
+      if (m.type === "5" && (m.name === "" || m.name === ".")) continue;
+      if (!inside(m.name)) throw bad("it holds a path outside of its folder");
+      const at = join(dest, m.name);
+      if (m.type === "5") { mkdirSync(at, { recursive: true, mode: 0o755 }); continue; }
+      if (done.has(m.name)) throw bad("it holds a name twice");
+      done.add(m.name);
+      // A second name for a file counts from the archive's own top, and a link from the folder that it lies in.
+      if (m.type === "1" || m.type === "2") {
+        const to = m.type === "1" ? m.link.replace(/^(\.\/)+/, "") : posix.normalize(posix.join(posix.dirname(m.name), m.link));
+        if (m.link.startsWith("/") || !inside(to)) throw bad("it holds a link out of its folder");
+        links.push({ name: m.name, to });
+        continue;
+      }
+      if (m.type !== "0") throw bad("it holds something that is no file, no folder and no link");
+      if ((bytes += m.size) > most) throw bad("it is larger than its list says");
+      mkdirSync(dirname(at), { recursive: true, mode: 0o755 });
+      // "wx": never through something that lies there already.
+      const runs = m.runs(), out = openSync(at, "wx", 0o600);
+      try { m.bytes(chunk, (part) => writeAll(out, part, write)); } finally { closeSync(out); }
+      chmodSync(at, runs ? 0o755 : 0o644);
+    }
+  } finally { closeSync(fd); }
+  // A link below another link would be made at that one's end, with a way that was counted from its own name: `d/e/l -> x` and
+  // `d/e/l/y -> z` would lead from x three folders up, out of here.
+  const linked = new Set(links.map((l) => l.name.toLowerCase()));
+  for (const { name } of links) for (let i = name.indexOf("/"); i !== -1; i = name.indexOf("/", i + 1)) if (linked.has(name.slice(0, i).toLowerCase())) throw bad("it holds a link below a link");
+  for (const { name, to } of links) {
+    const at = join(dest, name);
+    mkdirSync(dirname(at), { recursive: true, mode: 0o755 });
+    // A system that lets this user make no link gets the file itself.
+    try { symlinkSync(posix.relative(posix.dirname(name), to), at); } catch (e) {
+      if ((e as { code?: string }).code === "EEXIST") throw bad("it holds a name twice");
+      try { copyFileSync(join(dest, to), at, constants.COPYFILE_EXCL); } catch (x) { if (localWriteReason(x) === "disk_full") throw x; throw bad("it holds a link that leads nowhere"); }
+    }
+  }
+  return bytes;
 }

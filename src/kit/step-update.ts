@@ -3,44 +3,54 @@ import { authed, current } from "../auth/session.ts";
 import { CliError, runPage, usage } from "../core/errors.ts";
 import { commandLine, nextLine, nextStep, selfBin, type Io, type Result } from "../core/output.ts";
 import { marks } from "../core/style.ts";
-import { includedReady } from "./delivery.ts";
+import { includedReady, includedShut, NO_OLD_COPY, NOT_ASKED, TAKEN_BACK } from "./delivery.ts";
 import { homeKit, locate, writeHome } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
 import { kitOpensOnce, openAnyKit, withHomeLock, type StepKit } from "./local.ts";
 import { downloadEvents, pullKit } from "./pull.ts";
-import { checkKit, lastVerifyNext, verifyKit, type KitDeps } from "./run.ts";
-import { answerWords, lastAnswer } from "./step-check.ts";
-import { OTHER_SIZES, useLines } from "./step.ts";
+import { checkKit, lastVerifyNext, systemRuns, verifyKit, type KitDeps } from "./run.ts";
+import { besideNext } from "./beside.ts";
+import { answerWords, lastAnswer, passedHere } from "./step-check.ts";
+import { timeData, timeWords, type CheckTime } from "./step-time.ts";
+import { SOUNDS_ASK, SOUNDS_SAYS } from "./step-sounds.ts";
+import { callWords, everyLength, lengthsData, paperData, type Lengths } from "./step-papers.ts";
+import { OTHER_SIZES, useLines, type UseIn } from "./step.ts";
+import { wordLines, wordNotes, wordsOf, type EngineWords } from "./step-engine.ts";
 import { homeFor, newestKit, offerChanged, REASON_WORDS, type UpdateOptions } from "./update.ts";
 import { readRun } from "./verification-post.ts";
 
 /**
  * `rightnow update` for a step kit (kit/step.ts). Look (--check), then take: the newer kit is pulled beside the one in
- * use, its own check runs on this machine, and only its `verified` lets the home name it. The kit before stays whole for
+ * use, its own check runs on this machine, and only its pass (a first look's or the whole test's) lets the home name it. The kit before stays whole for
  * --back, which asks the same of it. Such a kit changes nothing of the person's server, so there is no engine to match,
  * nothing to warm and no folder to bind: its check holds the model's files itself, and `kit serve` asks for that check
  * again at each start.
  *
  * In a terminal one call does it all. For an agent a call never waits for a check: it answers `needs_check` with the
- * check's own line, and the same call made again (`finish`) switches once that check said verified.
+ * check's own line, and the same call made again (`finish`) switches once that check passed: in a first look or in the whole test.
  */
 
 /** What kit check says of a kit on this machine, as far as this command needs it (kit/run.ts checkStepKit). */
-interface Facts { checked_here: string | null; runs_here: boolean; this_machine: { gpu: string }; model_folder: string | null; verify_s: number; verify_gpus: number }
+interface Facts { checked_here: string | null; whole_needed?: boolean; /** Its model hears: the person's own recordings are part of its check. */ needs_sounds?: boolean; /** Null: only its own check says it. */ runs_here: boolean | null; this_machine: { gpu: string; engine: string }; model_folder: string | null; verify_s: number; verify_most_s?: number | null; /** Why its length has a second end. */ verify_why?: string; /** Null: its one look is beside a server that runs already. */ verify_whole_s: number | null; verify_gpus: number; /** The Python for the person's own program, where it is not theirs (UseIn). */ use_python?: string; use_needs?: string }
 
 const MODEL_ASK = "<model folder>";
 /** What only the older kits' update needs, by its option and its flag. */
 const OLDER = [["fromSelection", "--from-selection"], ["fromOffer", "--from-offer"], ["retryCheck", "--retry-check"], ["finishUpdate", "--finish-update"], ["backgroundWarm", "--background-warm"], ["post", "--post"]] as const;
 
-/** How the person uses a kit that its own check verified here: a server by its start line, a library call by its folder. */
-function useOf(k: StepKit, f: Facts, at: string): { data: { serve: string[]; use?: string[] }; lines: string[] } {
-  if (f.checked_here !== "verified") return { data: { serve: [] }, lines: [] };
+/** How the person uses a kit that its own check verified here: a server by its start line, a library call by its folder, their own engine by the word in front. */
+function useOf(k: StepKit, f: Facts, at: string): { data: { serve: string[]; use?: string[]; use_python?: string; use_needs?: string; lengths?: Lengths; words?: EngineWords; adds?: string[] }; lines: string[] } {
+  if (!passedHere(f.checked_here)) return { data: { serve: [] }, lines: [] };
+  const e = k.step.engine;
+  if (e) {
+    const words = wordsOf(k.dir, e);
+    return { data: { serve: [], words, adds: e.adds }, lines: ["An engine that runs now keeps the kit it was started with. To use this one, start it anew with this kit's word:", ...wordLines(words, e), ...wordNotes(words, e, process.env)] };
+  }
   if (k.step.serve) {
     const serve = [selfBin(), "kit", "serve", at, ...(f.model_folder ? ["--model", f.model_folder] : [])];
     return { data: { serve }, lines: ["A server that runs now keeps the kit it was started with. To use this one, stop it and start in your own terminal:", `  ${commandLine(serve)}`] };
   }
-  const use = useLines(k.dir, f.model_folder ?? MODEL_ASK);
-  return { data: { serve: [], use }, lines: ["Your own code keeps the kit whose folder it names. To use this one:", ...use.map(l => `  ${l}`), OTHER_SIZES] };
+  const where: UseIn = { ...(f.use_python !== undefined && { use_python: f.use_python }), ...(f.use_needs !== undefined && { use_needs: f.use_needs }) }, use = useLines(k.dir, f.model_folder ?? MODEL_ASK, where, k.step.papers.called);
+  return { data: { serve: [], use, ...where, ...lengthsData(k.step.papers) }, lines: ["Your own code keeps the kit whose folder it names. To use this one:", ...use.map(l => `  ${l}`), OTHER_SIZES, ...everyLength(k.step.papers.lengths), ...callWords(paperData(k.step.papers))] };
 }
 
 export const updateStep = (dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promise<Result> => kitOpensOnce(() => update(dir, o, io, d));
@@ -62,7 +72,7 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   const ref = (k: StepKit) => ({ kit_id: k.manifest.kit_id, dir: k.dir });
   const facts = async (k: StepKit): Promise<Facts> => (await checkKit(k.dir, { model: o.model }, d)).data as unknown as Facts;
   const look = nextStep(["update"], { name: "dir", value: cur.dir }, { check: true, model: o.model, "no-send": o.noSend || undefined });
-  const again = (k: StepKit, f: Facts) => f.checked_here === "verified" ? {} : { next: [nextStep(["kit", "check"], { name: "dir", value: k.dir }, { model: f.model_folder ?? undefined })] };
+  const again = (k: StepKit, f: Facts) => passedHere(f.checked_here) ? {} : { next: [nextStep(["kit", "check"], { name: "dir", value: k.dir }, { model: f.model_folder ?? undefined })] };
   const kept = `Nothing was switched: kit ${cur.manifest.kit_id} stays in use.`;
   /** Written only while the home still names what this call read, and `sure` still holds. */
   const select = (next: StepKit, sure?: () => void) => withHomeLock(root, async () => {
@@ -82,13 +92,13 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
     if (why !== null) throw new CliError("no_previous_kit", why, "refused", `Nothing was switched. Look at the kits here: ${nextLine(look)}`);
     const prev = await open(homeKit(root, seen!.previous!), run), f = await facts(prev), use = useOf(prev, f, root);
     // As for a kit sold before: a step back is a switch too, so the kit's own check has to stand here (kit/run.ts unverifiedSwitch).
-    const verify = nextStep(["kit", "verify"], { name: "dir", value: prev.dir }, { model: f.model_folder ?? MODEL_ASK });
-    const unverified = () => new CliError("start_refused", "The kit before is returned to only once its own check said verified on this machine as it is now.", "refused",
+    const verify = nextStep(["kit", "verify"], { name: "dir", value: prev.dir }, { model: f.model_folder ?? MODEL_ASK, whole: f.whole_needed || undefined, sounds: f.needs_sounds ? SOUNDS_ASK : undefined });
+    const unverified = () => new CliError("start_refused", "The kit before is returned to only once its own check passed on this machine as it is now.", "refused",
       `${kept} With the person's yes, check it on a free GPU: ${nextLine(verify)}`, { next: [verify], data: { state: "withheld", ran: false, reason: f.checked_here === "gpu_changed" || f.checked_here === "driver_changed" ? f.checked_here : "not_verified" } });
-    if (f.checked_here !== "verified") throw unverified();
-    await select(prev, () => { if (lastAnswer(prev, env)?.verdict !== "verified") throw unverified(); });
-    return { command: "update", data: { ...base, state: "switched_back", current: ref(prev), previous: ref(cur), newest: null, verify: null, checked_here: f.checked_here, ...use.data },
-      text: [`${marks().done} Back to kit ${prev.manifest.kit_id}. Nothing was started or stopped, and kit ${cur.manifest.kit_id} stays in its folder.`, ...use.lines].join("\n") };
+    if (!passedHere(f.checked_here)) throw unverified();
+    await select(prev, () => { if (!passedHere(lastAnswer(prev, env)?.verdict)) throw unverified(); });
+    return { command: "update", data: { ...base, state: "switched_back", current: ref(prev), previous: ref(cur), newest: null, verify: null, checked_here: f.checked_here, not_asked: NOT_ASKED, ...use.data },
+      text: [`${marks().done} Back to kit ${prev.manifest.kit_id}. Nothing was started or stopped, and kit ${cur.manifest.kit_id} stays in its folder.`, NOT_ASKED, ...use.lines].join("\n") };
   }
 
   const session = await (d.session ?? current)();
@@ -101,8 +111,13 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   if (o.expectKit !== undefined && newest.kit_id !== o.expectKit) throw offerChanged(look);
   const here = await facts(cur);
   if (newest.kit_id === cur.manifest.kit_id) {
+    // The run still lists a kit that is no longer given out. Newest alone would say that all is well with it.
+    const shut = includedShut(status), locked = shut === "locked" || newest.state === "locked";
+    if (shut === "called_back") return { command: "update", data: { ...base, state: "up_to_date", newest, verify: null, checked_here: here.checked_here, serve: [], kit_note: `${TAKEN_BACK} ${NO_OLD_COPY}` },
+      text: `${marks().failed} Kit ${newest.kit_id} is the one in use, and run ${run} lists no newer one.\n${TAKEN_BACK}\n${NO_OLD_COPY} Nothing was changed.` };
     return { command: "update", data: { ...base, state: "up_to_date", newest, verify: null, checked_here: here.checked_here, ...useOf(cur, here, seen ? root : cur.dir).data }, ...again(cur, here),
-      text: `${marks().done} Kit ${newest.kit_id} is the newest kit of run ${run}, and it is the one in use. Nothing was changed.` };
+      text: locked ? `${marks().going} Kit ${newest.kit_id} is the one in use, and run ${run} lists no newer one.\nIt is locked there now, so it cannot be pulled again. Nothing was changed.`
+        : `${marks().done} Kit ${newest.kit_id} is the newest kit of run ${run}, and it is the one in use. Nothing was changed.` };
   }
 
   // Such a kit comes with its run's price. The download asks for access again, so this only says what the listing says.
@@ -110,56 +125,58 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
   const back = seen?.previous === `kit-${newest.kit_id}`, ready = !back && newest.state === "ready" && newest.reason !== "first" && newest.reason !== "unknown" && includedReady(status, newest.kit_id, revision);
   const what = `kit ${newest.kit_id} (${REASON_WORDS[newest.reason]})`;
   if (o.check) {
-    const take = ready && here.runs_here ? nextStep(["update"], { name: "dir", value: cur.dir }, { model: here.model_folder ?? undefined, "expect-kit": newest.kit_id, "no-send": true }) : null;
+    const take = ready && here.runs_here !== false ? nextStep(["update"], { name: "dir", value: cur.dir }, { model: here.model_folder ?? undefined, "expect-kit": newest.kit_id, "no-send": true }) : null;
     const step = take ? "Show the person both kit IDs. Only with their yes to the download, use data.take unchanged." : null;
     return { command: "update", data: { ...base, state: "available", newest, ready_to_take: ready, checked_here: here.checked_here, ...useOf(cur, here, seen ? root : cur.dir).data, ...(back && { update_blocked: "previous_kit" }),
-      ...(!here.runs_here && { runs_here: false }), ...(!ready && !back && { run_page: runPage(run) }), ...(take && { take, next_step: step }) }, ...(!ready && !back && { next: [readRun(run)] }),
+      ...(here.runs_here === false && { runs_here: false }), ...(!ready && !back && { run_page: runPage(run) }), ...(take && { take, next_step: step }) }, ...(!ready && !back && { next: [readRun(run)] }),
       text: [`Run ${run} lists ${what}. In use here: kit ${cur.manifest.kit_id}. Nothing was changed.`,
         ...(back ? ["It is the kit from before the last step back. Only --back returns to it."] : !ready ? [`It is not ready to take. Read the run: ${runPage(run)}`]
-          : take ? ["With your yes, this downloads it beside the one in use, runs its own check on a free GPU, and switches only when that says verified:", `  ${nextLine(take)}`]
+          : take ? ["With your yes, this downloads it beside the one in use, runs its own check on a free GPU, and switches only when that passes:", `  ${nextLine(take)}`]
             : ["This machine does not run the kit. Update it on the one that does."])].join("\n") };
   }
   if (back) throw new CliError("kit_not_newest", "The run lists the previous kit as an update.", "network", `${kept} Only --back returns to the previous kit.`, { retry: false });
   if (!ready) throw new CliError("kit_not_paid", "Access to the listed kit is unconfirmed.", "payment", `Nothing was downloaded or switched. Check the original run with ${nextLine(readRun(run))}`, { data: { run_page: runPage(run) }, next: [readRun(run)] });
   if (loc.otherHome) throw offerChanged(look);
   if (basename(cur.dir) !== `kit-${cur.manifest.kit_id}`) throw new CliError("kit_home_invalid", "The folder of the kit in use no longer has the name it was pulled under.", "refused", `Nothing was changed. Name it kit-${cur.manifest.kit_id} again, then run the same update.`);
-  if (!here.runs_here) throw new CliError("kit_os", "This machine does not run the kit in use.", "machine", "Nothing was downloaded or switched. Run the same update on the machine that does.");
+  // Another GPU is told below, by the GPU that the new kit was made for.
+  if (here.runs_here === false && !await systemRuns(cur, d)) throw new CliError("kit_os", "This machine does not run the kit in use.", "machine", "Nothing was downloaded or switched. Run the same update on the machine that does.");
 
   const pulled = await pullKit({ session, id: run, dir: root, keys, expectKit: newest.kit_id, signal: io.signal, progress: downloadEvents(io), ...(o.shared ? { shared: true } : {}),
     // Both times are signed, in one form to the second. The listing's own is another moment.
     checkUpdate: m => { if (m.created_utc < cur.manifest.created_utc) throw new CliError("kit_not_newest", "The listed kit is older than the kit in use.", "network", kept, { retry: false }); } });
   const next = await open(pulled.kit_dir, run), its = next.manifest.order;
   let f = await facts(next), fresh: Result | null = null;
+  if (f.this_machine.engine === "false") throw new CliError("kit_does_not_fit", `The new kit is for ${its.engine} ${next.step.engine!.versions.join(" or ")}, and this Python has another one.`, "machine", `${kept} The new kit is in ${next.dir}.`);
   if (f.this_machine.gpu === "false") throw new CliError("kit_does_not_fit", `The new kit was made for ${its.gpu_count}x ${its.gpu_name} on ${next.step.systems.map(s => s.os).join(" or ")}, and this machine is another one.`, "machine", `${kept} The new kit is in ${next.dir}.`);
 
   const last = lastVerifyNext(next.dir, f.model_folder ?? undefined);
   const notVerified = (): CliError => {
-    const a = lastAnswer(next, env), words = a && a.verdict !== "verified" ? answerWords(a) : "its GPUs or their driver changed since";
+    const a = lastAnswer(next, env), words = a && !passedHere(a.verdict) ? answerWords(a) : "its GPUs or their driver changed since";
     const step = (fresh?.data as { next_step?: unknown } | undefined)?.next_step;
-    return new CliError("update_not_verified", `The new kit's own check did not say verified on this machine: ${words}.`, "failed", [kept, ...(typeof step === "string" ? [step] : []), `Its result: ${nextLine(last)}`].join("\n"),
+    return new CliError("update_not_verified", `The new kit's own check did not pass on this machine: ${words}.`, "failed", [kept, ...(typeof step === "string" ? [step] : []), `Its result: ${nextLine(last)}`].join("\n"),
       { data: { new_kit: ref(next), checked_here: f.checked_here, reason: a?.word ?? null }, next: [last], retry: false });
   };
-  if (f.checked_here !== "verified") {
-    if (o.verify && !o.detach && !io.json && io.waitCapS === undefined) {
-      fresh = await verifyKit(next.dir, { model: o.model, post: false, last: false, allowUnread: o.allowUnread }, io, d).catch((e: unknown) => {
+  if (!passedHere(f.checked_here)) {
+    if (o.verify && !o.detach && !io.json && io.waitCapS === undefined && f.verify_whole_s !== null && !f.needs_sounds) {
+      fresh = await verifyKit(next.dir, { model: o.model, post: false, last: false, allowUnread: o.allowUnread, whole: f.whole_needed }, io, d).catch((e: unknown) => {
         throw e instanceof CliError ? new CliError(e.code, e.message, e.exit, `${kept} The new kit is in ${next.dir}.${e.hint ? `\n${e.hint}` : ""}`, { data: e.data, human: e.human, next: e.next, retry: e.retry }) : e;
       });
       f = await facts(next);
     } else if (f.checked_here !== "failed" && f.checked_here !== "below_our_measure") {
       // No check that says something about this kit on this machine yet: it is a step of its own, after its own yes.
-      const model = f.model_folder, check = nextStep(["kit", "verify"], { name: "dir", value: next.dir }, { model: model ?? MODEL_ASK });
+      const takes: CheckTime = { s: f.verify_s, most_s: f.verify_most_s }, model = f.model_folder, theirs = f.verify_whole_s === null, check = theirs ? besideNext(next.dir, model) : nextStep(["kit", "verify"], { name: "dir", value: next.dir }, { model: model ?? MODEL_ASK, sounds: f.needs_sounds ? SOUNDS_ASK : undefined });
       const finish = nextStep(["update"], { name: "dir", value: cur.dir }, { model: model ?? undefined, "expect-kit": newest.kit_id, "no-send": o.noSend || undefined });
-      const free = `its GPU${f.verify_gpus === 1 ? "" : "s"} free for about ${Math.max(1, Math.round(f.verify_s / 60))} min, so a server that uses ${f.verify_gpus === 1 ? "it" : "them"} has to be off meanwhile`;
+      const free = theirs ? `the server that you run already to compare it with, which runs on and gets made-up requests for about ${timeWords(takes)}` : `its GPU${f.verify_gpus === 1 ? "" : "s"} free for about ${timeWords(takes)}, so a server that uses ${f.verify_gpus === 1 ? "it" : "them"} has to be off meanwhile`;
       const ask = model === null ? "Ask the person for the folder with this model's files. Then run kit check on data.new_kit.dir with it."
-        : `Ask the person first: the new kit's own check needs ${free}. Only once it said verified, show its result and ask before data.finish, which switches.`;
-      return { command: "update", data: { ...base, state: "needs_check", newest, new_kit: ref(next), verify: null, checked_here: f.checked_here, verify_s: f.verify_s, serve: [], finish, next_step: ask }, next: [check],
-        text: [`${marks().going} Kit ${newest.kit_id} is here, beside the one in use. ${kept}`, `Its own check needs ${free}:`, `  ${nextLine(check)}`, "Once it says verified, this switches:", `  ${nextLine(finish)}`].join("\n") };
+        : `Ask the person first: the new kit's own check needs ${free}. ${f.verify_why ? `${f.verify_why}. ` : ""}${f.needs_sounds ? `${SOUNDS_SAYS} ` : ""}Only once it passed, show its result and ask before data.finish, which switches.`;
+      return { command: "update", data: { ...base, state: "needs_check", newest, new_kit: ref(next), verify: null, checked_here: f.checked_here, ...timeData("verify", takes), serve: [], finish, next_step: ask }, next: [check],
+        text: [`${marks().going} Kit ${newest.kit_id} is here, beside the one in use. ${kept}`, ...(f.verify_why ? [`${f.verify_why}.`] : []), `Its own check needs ${free}:`, `  ${nextLine(check)}`, "Once it passes, this switches:", `  ${nextLine(finish)}`].join("\n") };
     }
   }
-  if (f.checked_here !== "verified") throw notVerified();
-  await select(next, () => { if (lastAnswer(next, env)?.verdict !== "verified") throw notVerified(); });
+  if (!passedHere(f.checked_here)) throw notVerified();
+  await select(next, () => { if (!passedHere(lastAnswer(next, env)?.verdict)) throw notVerified(); });
   const use = useOf(next, f, root), stepBack = nextStep(["update"], { name: "dir", value: next.dir }, { back: true, "expect-previous": cur.manifest.kit_id });
-  return { command: "update", data: { ...base, state: "switched", current: ref(next), previous: ref(cur), newest, verify: { verdict: "verified", posted: false, server: null }, checked_here: f.checked_here, ...use.data },
+  return { command: "update", data: { ...base, state: "switched", current: ref(next), previous: ref(cur), newest, verify: { verdict: f.checked_here, posted: false, server: null }, checked_here: f.checked_here, ...use.data },
     text: [...(fresh ? [fresh.text] : []), `${marks().done} Updated run ${run}: kit ${cur.manifest.kit_id} -> ${what}. Nothing was started or stopped.`,
       // The check's own words end with the same lines for a library call.
       ...(fresh && use.data.use ? ["Your own code keeps the kit whose folder it names, until it names this one."] : use.lines), `One step back, to kit ${cur.manifest.kit_id} in its folder:`, `  ${nextLine(stepBack)}`].join("\n") };

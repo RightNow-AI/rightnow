@@ -211,7 +211,7 @@ describe("the shapes every command shares", () => {
     );
     expect(personHint(usageError("Like this: rightnow login --json. All its flags: rightnow login --help."), "login")).toBe("Try: rightnow login --help");
     expect(personHint(usageError(undefined), "kit pull")).toBe("Try: rightnow kit pull --help");
-    expect(personHint(usageError(undefined, "RIGHTNOW_TOKEN is not a token."), "whoami")).toBe("Unset RIGHTNOW_TOKEN, or set a current one.");
+    expect(personHint(usageError(undefined, "RIGHTNOW_TOKEN is not a token."), "whoami")).toBe("Unset RIGHTNOW_TOKEN, or set a current one.\nA key for a server is made on the run's Kit page: Key for a server.");
     // What RightNow takes, from the error's own data.
     const notTaken = new CliError("not_in_catalog", "RightNow does not take 3x B200 today.", "refused", "Nothing was asked. Show the person what it takes.", { data: { field: "count", offered: [1, 2, 4, 8] } });
     expect(personHint(notTaken, "optimize")).toBe("It takes --count 1, 2, 4 or 8. Nothing was asked.");
@@ -328,10 +328,15 @@ describe("the shapes every command shares", () => {
 const keys = testKeys.keys;
 const linux = process.platform === "linux";
 const io: Io = { out: () => {}, err: () => {}, json: true };
+/** The one step that this computer cannot do itself: the download on the machine with the GPUs. */
+/** Beside it the one step here, for a machine without internet: the kit in one file. */
+const packed = (dir: string) => expect.objectContaining({ tool: "rightnow_kit_pack", arguments: { kit: dir } });
+const away = (id: string) => ({ argv: ["rightnow", "deploy", id, "--expect-kit", "kit_" + id, "--no-send", "--json"], tool: "rightnow_deploy",
+  arguments: { id, "expect-kit": "kit_" + id, "no-send": true }, run_on: "the Linux machine with the GPUs" });
 const terminal: Io = { ...io, json: false };
 /** A Linux machine with one B200 whose use was read: not in use. */
 const B200: Report = { os: "linux", gpu: { vendor: "nvidia", name: "NVIDIA B200", count: 1, memory_gb: 180, driver: "580.65.06", runtime: "13.0" }, engine: { name: "vllm", version: "0.11.0" }, checks: [], gpus: [{ index: 0, memory_used_mib: 0, busy: false }] };
-const MAC: Report = { ...B200, os: "darwin", gpu: null, engine: null };
+const MAC: Report = { ...B200, os: "darwin", gpu: { vendor: "apple", name: "Apple M2 Pro", count: 1, memory_gb: 32, driver: "unknown", runtime: null, shared: true }, gpus: null, free_gpus: null, engine: null };
 let root = "";
 let model = "";
 let api: Fake;
@@ -439,7 +444,10 @@ describe("a machine that is not Linux: refused first, with the way to the machin
     const e = await failure(serverKit("serve", d, { model, io }, { keys }));
     expect(e?.code).toBe("kit_os");
     expect(e?.exit).toBe("machine");
-    expect(e?.hint).toContain("rightnow kit pull run_os01 --dir");
+    // One step, and the machine that it is for in data too.
+    expect(e?.message).toBe("This kit runs only on Linux, on the machine with the GPUs.");
+    expect(e?.hint).toContain("rightnow deploy run_os01 --expect-kit kit_run_os01 --no-send --json");
+    expect(e?.next).toEqual([away("run_os01")]);
     expect((await failure(warmKit(d, { io }, { keys, env: {} })))?.code).toBe("kit_os");
   });
 
@@ -447,8 +455,18 @@ describe("a machine that is not Linux: refused first, with the way to the machin
     const d = await kit("run_os02");
     const r = await checkKit(d, {}, { keys, machine: () => MAC, env: {} });
     expect(r.data).toMatchObject({ fits: { gpu: "false" }, runs_here: false });
-    expect(r.text!.split("\n")).toContain("  this machine   cannot run: a kit runs only on Linux with the GPUs");
-    expect(r.text!.split("\n").at(-1)).toBe("Next: on the Linux machine with the GPUs, rightnow kit check KIT_DIR");
+    // Whole as signed, what it is for, that this computer is not it, and one step: nothing of what the other machine needs.
+    const lines = r.text!.split("\n");
+    expect(lines[0]).toEndWith("all as signed, nothing added");
+    expect(lines).toContain("  made for       1x NVIDIA B200 (sm_100), vllm 0.11.0");
+    expect(lines).toContain("  this machine   cannot run this kit: it is for Linux, with that GPU");
+    const at = lines.indexOf("Next, on the Linux machine with the GPUs:");
+    expect(lines[at + 1]).toBe("  rightnow deploy run_os02 --expect-kit kit_run_os02 --no-send");
+    expect(lines[at + 2]).toBe("  It downloads the kit there and checks it.");
+    expect(r.next).toEqual([away("run_os02"), packed(d)]);
+    expect(lines.slice(-2)).toEqual(["If that machine has no internet, this makes one file to carry there:", expect.stringMatching(/^  \S.* kit pack /)]);
+    for (const other of ["hf download", "free GPU", "KIT_DIR", "a kit runs only", "The verify step"]) expect(r.text).not.toContain(other);
+    expect(r.data).not.toHaveProperty("download_line");
     const here = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpu: null }), env: {} });
     expect(here.data).toMatchObject({ fits: { gpu: "unknown" }, runs_here: true });
     expect(here.text!.split("\n")).toContain("  this machine   no GPU read (check nvidia-smi, amd-smi or rocm-smi)");
@@ -482,8 +500,11 @@ describe("kit check names the model and its local weights, and the unit of the k
     expect(r.data).toMatchObject({ model: { repo: "Qwen/Qwen3-4B", revision: REV }, model_folder: realpathSync(snapshot(REV)), model_from: "hf_cache", model_matches: "true" });
     expect(r.text!.split("\n")).toEqual(expect.arrayContaining(["  model          Qwen/Qwen3-4B", `  revision       ${REV}`]));
     expect(r.text!.split("\n")).toContain(`  weights        ${realpathSync(snapshot(REV))} (the Hugging Face cache)`);
-    // A person reads the kit's rows, never its figures: kit check names no gain and no tok/s (they stay in data.loads).
-    expect(r.text).not.toMatch(/gain|tok\/s|%/);
+    // A person reads what the kit brought at each load, and who measured it. The speeds behind it stay in data.loads.
+    const rows = r.text!.split("\n"), gain = rows.findIndex((l) => l.startsWith("  gain "));
+    expect(rows.slice(gain, gain + 3).map((l) => l.replace(/^  gain/, "").trim())).toEqual([
+      "8.57% faster with one request at a time", "7.5% faster with 32 requests at once", "measured by RightNow on the GPUs it is made for"]);
+    expect(r.text).not.toMatch(/tok\/s/);
     // HF_HOME/hub is read the same way.
     const home = await checkKit(d, {}, { keys, machine: () => B200, env: { HF_HOME: root } });
     expect((home.data as { model_folder: string }).model_folder).toBe(realpathSync(snapshot(REV)));
@@ -774,8 +795,8 @@ describe("each step says what to run next, as a command line and as the MCP tool
     expect(p.next?.[0]?.tool).toBe("rightnow_kit_verify");
     expect(p.next?.[0]?.arguments).toEqual({ dir: dirOf(p), model: "<model folder>" });
     expect(p.text!.split("\n").at(-1)).toBe(`Next: rightnow kit verify ${pathWord(dirOf(p))} --model MODEL_DIR`);
-    // Nothing of a kit runs on a machine that is not Linux: no next step there.
-    expect((await checkKit(plain, {}, { ...deps, machine: () => MAC })).next).toBeUndefined();
+    // Nothing of a kit runs on a machine that is not Linux: its one step names the machine it is for.
+    expect((await checkKit(plain, {}, { ...deps, machine: () => MAC })).next).toEqual([away("run_next02"), packed(plain)]);
   });
 
   test("a different engine build with no installation source offers only a manual recheck", async () => {
@@ -809,9 +830,10 @@ describe("each step says what to run next, as a command line and as the MCP tool
     for (const o of [{ warm: true }, {}]) {
       const r = await checkKit(await kit(o.warm ? "run_next08" : "run_next09", o), { model }, { ...deps, machine: () => H100 });
       expect((r.data as { fits: { gpu: string } }).fits.gpu).toBe("false");
-      expect(r.next).toBeUndefined();
+      expect(r.next?.map((n) => [n.tool, n.run_on])).toEqual([["rightnow_deploy", "a Linux machine with 1x NVIDIA B200"], ["rightnow_kit_pack", undefined]]);
       const lines = r.text!.split("\n");
-      expect(lines.at(-1)).toBe("Next: on a Linux machine with 1x NVIDIA B200, rightnow kit check KIT_DIR");
+      expect(lines).toContain("Next, on a Linux machine with 1x NVIDIA B200:");
+      expect(r.text).not.toContain("KIT_DIR");
       expect(lines.some((l) => /^ {2}serve /.test(l))).toBe(false);
     }
   });
@@ -833,7 +855,7 @@ describe("each step says what to run next, as a command line and as the MCP tool
     const serveRow = "  serve          only after the verify says verified";
     const plain = await checkKit(await kit("run_next05"), {}, deps);
     expect(plain.text!.split("\n").slice(-3)).toEqual([
-      expect.stringMatching(/^ {2}verify {9}needs \d+ free GPUs?( \(\d+ free now\))?, up to \d+ min$/),
+      expect.stringMatching(/^ {2}verify {9}needs \d+ free GPUs?( \(\d+ free now\))?$/),
       serveRow,
       `Next: rightnow kit verify ${pathWord(dirOf(plain))} --model MODEL_DIR`,
     ]);
@@ -987,6 +1009,22 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     expect(refused(() => gpuGuard({ ...m, gpus: null }, 1, {}, again, true))).toBeNull();
     // The flag does not open a GPU read as in use.
     expect(refused(() => gpuGuard(m, 1, {}, again, true))?.code).toBe("gpu_busy");
+  });
+
+  test("a card that a screen holds is the person's to decide, and one that a program computes on is not", async () => {
+    // One card at home: 2.5 GB for the screen. It was refused for ever, with no way on.
+    const card = (used: number, index = 0) => nvGpu("New Chip 9", index, { uuid: `GPU-${index}`, used, mib: 24_463 });
+    const home = await doctor(nvidiaSmi([card(2534)])), e = refused(() => gpuGuard(home, 1, {}, again));
+    expect(e?.code).toBe("gpu_unread");
+    expect(e?.message).toBe("GPU 0 already holds 2.5 GB, and nothing says what holds it. A screen does that, and so does an engine in a container.");
+    expect(e?.hint).toContain("--allow-unread-gpus --json");
+    expect(refused(() => gpuGuard(home, 1, {}, again, true))).toBeNull();
+    // A program that computes on it: the person's word opens nothing.
+    const serves = await doctor(nvidiaSmi([card(20_000)], { apps: "GPU-0, 4242\n" }));
+    for (const allow of [false, true]) expect(refused(() => gpuGuard(serves, 1, {}, again, allow))?.code).toBe("gpu_busy");
+    // Another card is free: the kit is sent there, as before.
+    const two = await doctor(nvidiaSmi([card(2534), card(3, 1)]));
+    expect(refused(() => gpuGuard(two, 1, {}, again))).toMatchObject({ code: "gpu_busy", hint: expect.stringContaining("CUDA_VISIBLE_DEVICES=1") });
   });
 
   test("GPUs chosen by their UUID are matched to the cards read here; a choice that matches none reads as unread", async () => {
@@ -1690,21 +1728,22 @@ describe("a long step says it runs, can be stopped from outside, and a failure c
     expect(data.verify_log).toBe(join(k.dir, ".rightnow-verify.log"));
   });
 
-  test("kit check says the free GPUs verify needs, how many are free now, and its time limit", async () => {
+  test("kit check says the free GPUs verify needs and how many are free now, and no length that the kit does not name", async () => {
     const d = await kit("run_gpus01");
     const k = await openKit(d, keys);
     const machine: Report = { ...B200, gpus: [{ index: 0, memory_used_mib: 0, busy: false }, { index: 1, memory_used_mib: 90_000, busy: true }], free_gpus: [0] };
     const r = await checkKit(d, {}, { keys, machine: () => machine, env: {} });
-    const data = r.data as { verify_gpus: number; free_gpus: number[] | null; verify_limit_s: number };
+    const data = r.data as { verify_gpus: number; free_gpus: number[] | null; verify_s: number | null };
     expect(data.verify_gpus).toBe(k.manifest.order.gpu_count);
     expect(data.free_gpus).toEqual([0]);
-    const minutes = Math.max(1, Math.round(data.verify_limit_s / 60));
+    expect(data.verify_s).toBeNull();
     const need = k.manifest.order.gpu_count;
-    expect(r.text!.split("\n")).toContain(`  verify         needs ${need} free GPU${need === 1 ? "" : "s"} (1 free now), up to ${minutes} min`);
+    expect(r.text!.split("\n")).toContain(`  verify         needs ${need} free GPU${need === 1 ? "" : "s"} (1 free now)`);
+    expect(r.text).not.toMatch(/\d+ min\b|hours/);
     // GPUs whose use was not read: no count is said, and free_gpus is null.
     const unread = await checkKit(d, {}, { keys, machine: () => ({ ...B200, gpus: null }), env: {} });
     expect((unread.data as { free_gpus: unknown }).free_gpus).toBeNull();
-    expect(unread.text!.split("\n")).toContain(`  verify         needs ${need} free GPU${need === 1 ? "" : "s"}, up to ${minutes} min`);
+    expect(unread.text!.split("\n")).toContain(`  verify         needs ${need} free GPU${need === 1 ? "" : "s"}`);
   });
 
   test("kit check says how many GPUs this machine has, so deploy can tell a kit that needs every one of them", async () => {
@@ -1894,8 +1933,9 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
           expect(r.text).toContain("40 GB");
           expect(r.text).toContain("100 GB");
         }
+        // With no fitting GPU the step names the machine it is for. With an unconfirmed one no step is given.
         if (gpu === "true") expect(r.next?.[0]?.tool).toBe("rightnow_kit_verify");
-        else expect(r.next).toBeUndefined();
+        else expect(r.next).toEqual(gpu === "false" ? [{ ...away(run), run_on: `a Linux machine with ${order().gpu_count}x ${order().gpu_name}` }, packed(d)] : undefined);
         if (gpu === "unknown") {
           expect(r.text).toContain("GPU fit unconfirmed");
           expect(r.text).not.toMatch(/this machine\s+fits|its GPU fits|engine could not be read/);
@@ -1997,7 +2037,9 @@ describe("a kit fits a GPU by its type when both types are known, else by its na
     });
     expect(r.gpu).toMatchObject({ name: "NVIDIA B200", count: 2, sm: "sm_100", runtime: "13.0" });
     expect(r.gpus).toEqual([{ index: 0, memory_used_mib: 40000, busy: true }, { index: 1, memory_used_mib: 0, busy: false }]);
-    const smiCalls = asked.filter((a) => a.startsWith("nvidia-smi"));
+    // The one word that an older driver does not know is asked by itself, on Linux alone: it refuses a whole query for it.
+    const mode = (a: string) => a.includes("addressing_mode"), smiCalls = asked.filter((a) => a.startsWith("nvidia-smi") && !mode(a));
+    expect(asked.filter(mode)).toHaveLength(process.platform === "linux" ? 1 : 0);
     expect(smiCalls.filter((a) => a.includes("--query-gpu"))).toHaveLength(1);
     // That read, the header with the CUDA version, and the compute processes: nothing is asked twice.
     expect(smiCalls).toHaveLength(3);
@@ -2215,13 +2257,13 @@ describe("doctor's words say what the kit needs, and no more", () => {
     for (const c of r.checks) expect(["pass", "warn", "fail"]).toContain(c.result);
   });
 
-  test("the engine is read from its own command on PATH (what a kit's serve.sh runs), then from the python3 import", async () => {
+  test("the engine is read from its own command on PATH (what a kit's serve.sh runs), then from the python3 there", async () => {
     const cmd = (argv: string[]) => (argv.join(" ") === "vllm --version" ? { ok: true, out: "INFO 12-04 loading\n0.11.0\n" } : { ok: false, out: "" });
     const viaCommand = await doctor(cmd, () => false);
     expect(viaCommand.engine).toEqual({ name: "vllm", version: "0.11.0" });
     expect(viaCommand.checks.find((c) => c.id === "engine")?.why).toContain("vllm --version");
     // The container read on 2026-12-04: python3 on PATH had no vllm, and the engine's own command did.
-    const py = (argv: string[]) => (argv[0] === "python3" && argv.join(" ").includes("import sglang") ? { ok: true, out: "0.5.2" } : { ok: false, out: "" });
+    const py = (argv: string[]) => (argv[0] === "python3" && argv[4] === "sglang" ? { ok: true, out: "0.5.2" } : { ok: false, out: "" });
     expect((await doctor(py, () => false)).engine).toEqual({ name: "sglang", version: "0.5.2" });
     expect((await doctor(bare, () => false)).checks.find((c) => c.id === "engine")?.state).toBe("unknown");
   });

@@ -857,7 +857,7 @@ describe("RIGHTNOW_TOKEN", () => {
     const r = await cli(env, "runs", "--json");
     expect(r.code).toBe(2);
     const doc = JSON.parse(r.out.trim()) as { error?: { code: string; message: string; hint: string | null } };
-    expect(doc.error).toMatchObject({ code: "usage", message: "RIGHTNOW_TOKEN is not a token.", hint: "Unset RIGHTNOW_TOKEN, or set a current one. Nothing was sent." });
+    expect(doc.error).toMatchObject({ code: "usage", message: "RIGHTNOW_TOKEN is not a token.", hint: "Unset RIGHTNOW_TOKEN, or set a current one. Nothing was sent. A key for a server starts with rnkit_. An owner of the workspace makes one on the run's Kit page: Key for a server." });
     expect(api.seen).toEqual([]);
   });
 });
@@ -1526,7 +1526,7 @@ describe("a sign-in file that does not read, or a keychain this session cannot r
     for (const e of [err, none, cur]) {
       expect(e?.human).toBeUndefined();
       expect(e?.next).toBeUndefined();
-      expect(e?.hint).toContain("Signed-in terminals (https://www.rightnowai.co/dashboard/settings/security#terminals)");
+      expect(e?.hint).toContain("Signed-in terminals (https://www.rightnowai.co/dashboard/settings/cli#terminals)");
       expect(e?.hint).toContain("RIGHTNOW_CONFIG_DIR");
       expect(e?.hint).toContain("owner approval");
       expect(e?.hint).not.toMatch(/end the old session|rightnow login|rightnow logout|--request/);
@@ -1601,7 +1601,7 @@ describe("a sign-in file that does not read, or a keychain this session cannot r
     const out = await cli(env, "logout", "--json");
     expect(out.code).toBe(0);
     const doc = JSON.parse(out.out.trim()) as { data: Record<string, unknown> };
-    expect(doc.data).toMatchObject({ signed_out: true, revoked: false, unreadable: true, end_session_url: "https://www.rightnowai.co/dashboard/settings/security#terminals" });
+    expect(doc.data).toMatchObject({ signed_out: true, revoked: false, unreadable: true, end_session_url: "https://www.rightnowai.co/dashboard/settings/cli#terminals" });
     expect(existsSync(store.credentialsPath(env))).toBe(false);
     // With no file left, a second logout has nothing to do.
     const again = await cli(env, "logout");

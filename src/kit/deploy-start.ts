@@ -7,6 +7,8 @@ import type { ErrorCode } from "../core/codes.ts";
 import { CliError, localWriteReason, runPage, usage } from "../core/errors.ts";
 import { nextLine, nextStep, type Human, type Io, type Next, type Result } from "../core/output.ts";
 import { servesKits } from "../core/agent.ts";
+import { INTERACTIVE, screensAsked } from "../interactive.ts";
+import { editorTerminal, personHere } from "../profiles/profiles.ts";
 import { nowUtc } from "../trace/trace.ts";
 import { dropBytecode, ensurePrivateCaches, gpuGuard, openKit, stepEnv } from "./local.ts";
 import { readGpus } from "../machine/doctor.ts";
@@ -14,6 +16,7 @@ import { answers, kitOnText, logEnd, readLog, type KitOn } from "./on.ts";
 import type { KitOp } from "./uk.ts";
 import { PROGRAM_FILES } from "./uk.ts";
 import { privateFolderBinding } from "./binding.ts";
+import { BACK } from "./way-back.ts";
 
 /**
  * `rightnow deploy RUN --start --yes` and `--stop`: start a verified kit BESIDE the person's running server, and stop
@@ -85,8 +88,8 @@ export interface StartSystem {
    */
   writePrivate(path: string, text: string, over: string): void;
   remove(path: string): void;
-  /** Whether stdin is a terminal: a person typing. Absent reads as yes (a stand-in system that does not say). */
-  stdinTty?(): boolean;
+  /** Whether a person types here themselves (profiles.ts personHere). Absent reads as yes (a stand-in system that does not say). */
+  person?(io: Io): boolean;
   /**
    * Whether a GPU driver's device file is on this machine (Linux: /dev/nvidiactl, /dev/kfd or /dev/dxg). A machine that
    * names itself Linux without one never pulls a kit: deploy refuses before anything is downloaded. Absent reads as yes
@@ -166,7 +169,7 @@ export function openServeLog(path: string): number {
 
 export const REAL_SYSTEM: StartSystem = {
   platform: process.platform,
-  stdinTty: () => process.stdin.isTTY === true,
+  person: io => personHere(io, process.env),
   gpuPresent: () => servesKits(),
   isRoot: () => typeof process.getuid === "function" && process.getuid() === 0,
   portFree: (port) =>
@@ -239,7 +242,7 @@ export const REAL_SYSTEM: StartSystem = {
     const fd = openServeLog(o.log);
     try {
       o.logOpened?.(fd);
-      const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env, detached: true, stdio: ["ignore", fd, fd] });
+      const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env, detached: true, windowsHide: true, stdio: ["ignore", fd, fd] });
       child.unref();
       if (!child.pid) throw new CliError("start_failed", "The kit's engine did not start.", "machine", `Its log: ${o.log}`);
       return child.pid;
@@ -344,7 +347,7 @@ export function needsFreeGpu(e: unknown, o: { id: string; line: string; next?: N
   const n = free.length;
   const message = `The kit needs ${needs} free GPU${needs === 1 ? "" : "s"} here, and ${n === 0 ? "none is" : `only ${n} ${n === 1 ? "is" : "are"}`} free.`;
   const human: Human = {
-    action: "free_gpus", run: o.id, link: `${runPage(o.id)}?tab=kit#run-kit`,
+    action: "free_gpus", run: o.id, link: `${runPage(o.id)}?tab=kit#run-deploy`,
     say: `${message} Stop what serves on this machine's GPUs yourself${o.next ? ". Your agent runs the deploy again once you say it is stopped." : ", then run the same deploy line again."}`,
     wait_command: o.line,
   };
@@ -579,11 +582,12 @@ export async function startKit(o: {
   warm?: () => Promise<void>;
 }, sys: StartSystem = REAL_SYSTEM): Promise<Result> {
   if (o.io.entry !== "shell") throw refuse("start_refused", "Starting a kit is a command in the person's own shell, never a tool call.", o.serveLine);
-  // A person types --start --yes at a terminal. A shell whose stdin is not a terminal (an agent's command tool, a
-  // script) gets the exact line to hand to the person instead: the agent never starts their server itself.
-  if (sys.stdinTty !== undefined && !sys.stdinTty()) {
+  // A person types --start --yes at a terminal of their own. A script, a coding agent and a terminal that an agent opened
+  // get the exact line to hand to the person instead: the agent never starts their server itself.
+  if (sys.person !== undefined && !sys.person(o.io)) {
     const line = o.startLine;
-    throw new CliError("start_refused", "Starting a kit needs the person at a terminal: this shell has none.", "refused", `Nothing was started. Show the person this line to run in their own terminal: ${line}`, { data: { line } });
+    if (screensAsked() && editorTerminal(o.io, process.env)) throw new CliError("start_refused", INTERACTIVE.yes, "refused", line, { data: { line } });
+    throw new CliError("start_refused", "Starting a kit needs the person at a terminal of their own, outside an editor or a coding agent.", "refused", `Nothing was started. Show the person this line to run in their own terminal: ${line}`, { data: { line } });
   }
   if (sys.platform !== "linux") throw refuse("start_refused", "deploy starts a kit on Linux only.", o.serveLine);
   // Root on a host starts nothing. Root inside a container (the stock engine images run so) starts, with the kit folder
@@ -774,6 +778,7 @@ export async function startKit(o: {
   const on: KitOn | null = logCloseFailed && seenOn?.on === true ? { on: null, why: null } : seenOn;
   const rootLine = inContainer ? ["Running as root inside a container."] : [];
   const where = o.inPlace === true ? "" : " beside your server,";
+  const back = o.inPlace === true ? BACK.server : BACK.beside;
   const head = healthy === true
     ? `✓ Started the kit's engine${where} on 127.0.0.1:${port} (pid ${pid}), and it answers. Your server was not touched.`
     : `Started the kit's engine${where} on 127.0.0.1:${port} (pid ${pid}). Your server was not touched.`;
@@ -791,9 +796,9 @@ export async function startKit(o: {
     data: {
       state: "started", run: o.id, kit_dir: o.kitDir, pid, port, process: "started", healthy, health_url: health, log, stop_line: nextLine(stop), root_in_container: inContainer,
       // Whether the kit is on in the engine that answers (on.ts): true, false (stock serves) or null (its log does not say).
-      kit_on: on?.on ?? null, ...(on?.on === false ? { kit_off_why: on.why } : {}), ...(on?.part ? { kit_on_part: true } : {}), ...(o.build ? { engine_build: o.build } : {}),
+      kit_on: on?.on ?? null, ...(on?.on === false ? { kit_off_why: on.why } : {}), ...(on?.part ? { kit_on_part: true } : {}), ...(o.build ? { engine_build: o.build } : {}), way_back: back,
     },
-    text: [...rootLine, head, LOCAL_ONLY, how, `Its log: ${log}`, `To stop only this kit: ${nextLine(stop)}`].join("\n"),
+    text: [...rootLine, head, LOCAL_ONLY, how, `Its log: ${log}`, `To stop only this kit: ${nextLine(stop)}`, back].join("\n"),
   };
 }
 
@@ -857,7 +862,7 @@ export async function stopKit(o: { id: string; kitDir: string; io: Io; instance?
       return { command: "deploy", data: { ...data, record_changed: true }, exit: "refused",
         text: `The original process (pid ${rec.pid}) ended, but the local launch record changed. Check the current process before starting stock.` };
     }
-    return { command: "deploy", data, text };
+    return { command: "deploy", data: { ...data, way_back: BACK.stopped }, text: `${text}\n${BACK.stopped}` };
   };
   if (sys.proc(rec.pid) === null) {
     return finish("already_ended", `The kit's process (pid ${rec.pid}) had already ended. Nothing was stopped.`);

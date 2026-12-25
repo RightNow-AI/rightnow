@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { lstatSync, opendirSync, readFileSync, realpathSync, statSync, type BigIntStats, type Dir } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { clean } from "../auth/session.ts";
+import { hfLine } from "../core/packages.ts";
 import { CliError } from "../core/errors.ts";
+import { hfHelp, hfStart, type HfStart } from "../hf-line.ts";
 import { bindingEntryProblem, bindingName, privateFolderBinding, WALK_DEPTH, WALK_ENTRIES } from "./binding.ts";
 import type { LocalKit } from "./local.ts";
 import { MODEL_LIST, verifyWork, type UkKit } from "./uk.ts";
@@ -53,7 +55,7 @@ export function modelList(doc: unknown, hashes?: Map<string, string>): Listed[] 
  * A file's name as it is handed on, whole: its maker wrote it, so no control character is left in it, nor one that turns the
  * direction of the text around it (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) or ends a line (U+2028, U+2029).
  */
-const shownName = (path: string): string => clean(path, 1024).replace(/[\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, "?");
+const shownName = (path: string): string => clean(path, 1024);
 
 /** What a model folder lacks of the pinned revision: names not there, and names there in another size, as shownName gives them. */
 export interface ModelFiles {
@@ -128,7 +130,7 @@ export function modelFilesShort(kit: Pick<LocalKit, "dir" | "manifest">, folder:
 }
 
 /** The exact line that downloads the revision the kit pins, whole; null when the kit names no model or pins none. */
-export const downloadLine = (model: UkKit["model"]): string | null => (model?.revision ? `hf download ${model.repo} --revision ${model.revision}` : null);
+export const downloadLine = (model: UkKit["model"], hf?: string): string | null => (model?.revision ? hfLine(model.repo, model.revision, hf) : null);
 
 /** How many names a sentence holds, and which names it may hold: one plain word each. error.data holds them all. */
 const SHOWN = 10;
@@ -150,11 +152,12 @@ export function shortWords({ missing, differs }: ModelFiles): string {
 /**
  * The stop before anything starts: which files the folder lacks, and the line that gets the pinned revision whole. `then`
  * is what to run once they are there (the same command, unless the caller says another). `first` is a sentence to read
- * before the files: what else keeps this machine from measuring the kit, that those files would not mend.
+ * before the files: what else keeps this machine from measuring the kit, that those files would not mend. `hf`: how this
+ * computer starts Hugging Face's command.
  */
-export function modelFilesMissing(o: { model: UkKit["model"]; folder: string; files: ModelFiles; then?: string; first?: string; data?: Record<string, unknown> }): CliError {
+export function modelFilesMissing(o: { model: UkKit["model"]; folder: string; files: ModelFiles; hf: HfStart; then?: string; first?: string; data?: Record<string, unknown> }): CliError {
   const { missing, differs } = o.files;
-  const line = downloadLine(o.model);
+  const line = downloadLine(o.model, o.hf.start);
   const get = line === null ? "Give the folder that holds the kit's model revision whole with --model" : `Get that revision whole with ${line} (it prints the folder to give with --model)`;
   const hint = [
     "Nothing was started.",
@@ -162,16 +165,16 @@ export function modelFilesMissing(o: { model: UkKit["model"]; folder: string; fi
     ...(missing.length > 0 ? [`Missing: ${names(missing)}.`] : []),
     ...(differs.length > 0 ? [`In another size: ${names(differs)}.`] : []),
     `${get}, then ${o.then ?? "run the same command again"}.`,
-  ].join(" ");
+  ].join(" ") + (line === null ? "" : hfHelp(o.hf));
   return new CliError("model_files_missing", `The model folder ${shortWords(o.files)}.`, "usage", hint, {
-    data: { ...o.data, model_dir: o.folder, revision: o.model?.revision ?? null, missing, differs, download_line: line },
+    data: { ...o.data, model_dir: o.folder, revision: o.model?.revision ?? null, missing, differs, download_line: line, ...(line !== null && o.hf.help !== null && { download_help: o.hf.help }) },
   });
 }
 
 /** Refuse a model folder that lacks files of the kit's list, before a program of the kit starts on it. `also` as modelFilesMissing reads it. */
-export function requireModelFiles(kit: LocalKit, folder: string, also: { first?: string; data?: Record<string, unknown> } = {}): void {
+export async function requireModelFiles(kit: LocalKit, folder: string, env: Record<string, string | undefined>, also: { first?: string; data?: Record<string, unknown> } = {}): Promise<void> {
   const files = modelFilesShort(kit, folder);
-  if (files !== null) throw modelFilesMissing({ model: kit.uk.model, folder, files, ...also });
+  if (files !== null) throw modelFilesMissing({ model: kit.uk.model, folder, files, hf: await hfStart(env), ...also });
 }
 
 /**

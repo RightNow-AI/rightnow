@@ -147,7 +147,7 @@ describe("rightnow deploy", () => {
       `${m.done} Pulled    the kit`,
       `${m.done} Checked   all as signed`,
       `${m.done} Warmed    once, before traffic`,
-      `${m.going} Verify    started in the background, it can take hours`,
+      `${m.going} Verify    started in the background`,
       "            sends its numbers to the run when it ends",
       ...SENDS_WHAT.map((w) => `            ${w}`),
       `Next: ${nextLine(r.next![0]!)}`,
@@ -174,7 +174,7 @@ describe("rightnow deploy", () => {
       `${m.done} Pulled    kit_run_deploy01, 6 files`,
       `${m.done} Checked   all as signed, fits 1x NVIDIA B200 and vllm 0.11.0`,
       "  Warm      skipped: this kit has no warm step",
-      `${m.going} Verify    started in the background, up to 120 min`,
+      `${m.going} Verify    started in the background`,
       "            sends its numbers to the run when it ends",
       ...SENDS_WHAT.map((w) => `            ${w}`),
       `Next: ${nextLine(r.next![0]!)}`,
@@ -189,7 +189,7 @@ describe("rightnow deploy", () => {
     expect(s.calls).not.toContain("pull");
     expect(textLines(r)).toEqual([
       `${m.done} Checked   all as signed`,
-      `${m.going} Verify    still runs in the background, it can take hours`,
+      `${m.going} Verify    still runs in the background`,
       "            Reporting choice unknown.",
       `Next: ${nextLine(r.next![0]!)}`,
     ]);
@@ -339,7 +339,7 @@ describe("rightnow deploy", () => {
         // What serves is the person's: their step, on their own machine, then this same deploy line, never a stop. The
         // person never typed that line here: their agent runs it again once they say what served is stopped.
         expect(e.human).toEqual({
-          action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-kit`,
+          action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-deploy`,
           say: `${message} Stop what serves on this machine's GPUs yourself. Your agent runs the deploy again once you say it is stopped.`, wait_command: same,
         });
         expect(e.human?.say).not.toContain("run the same deploy line");
@@ -582,8 +582,8 @@ describe("rightnow deploy", () => {
       for (let i = 0; i < 3; i++) {
         const e = (await deploy({ id: RUN, dir, io }, s.steps, { ...LINUX, platform }).catch((x) => x)) as CliError;
         expect([e.code, e.exit]).toEqual(["kit_os", "machine"]);
-        expect(e.message).toBe("A kit runs only on Linux, on the machine with the GPUs.");
-        expect(e.hint).toBe(`Nothing was downloaded. On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run rightnow deploy ${RUN} --no-send --json.`);
+        expect(e.message).toBe("rightnow deploy runs only on Linux, on the machine with the GPUs.");
+        expect(e.hint).toBe(`Nothing was downloaded. On the Linux machine with the GPUs, install the CLI (curl -fsSL https://www.rightnowai.co/cli/install.sh | sh), sign in there (rightnow login --json), then run rightnow deploy ${RUN} --no-send --json. The kit can also go there from this computer. As one file, for a computer without internet: rightnow kit pack ${RUN} --json. Or as a folder: rightnow kit pull ${RUN} --no-send --json. Its answer says whether that folder can be copied there.`);
       }
       expect(s.calls).toEqual([]);
       expect(existsSync(dir)).toBe(false);
@@ -619,6 +619,7 @@ describe("rightnow deploy", () => {
     const e = (await deploy({ id: RUN, dir: kitFolder("f-mac"), io }, s.steps).catch((x) => x)) as CliError;
     expect([e.code, e.exit]).toEqual(["kit_os", "machine"]);
     expect(e.hint).toStartWith("Nothing was started. On the Linux machine with the GPUs,");
+    expect(e.hint).toContain(`for a computer without internet: rightnow kit pack ${RUN} --json.`);
     expect(s.calls).toEqual(["check"]);
   });
 
@@ -629,7 +630,7 @@ describe("rightnow deploy", () => {
     const { emitError } = await import("../src/core/output.ts");
     expect(emitError(person, "deploy", e)).toBe(8);
     const text = lines.join(String.fromCharCode(10));
-    expect(text.split(String.fromCharCode(10))[0]).toBe(`${m.failed} A kit runs only on Linux, on the machine with the GPUs.`);
+    expect(text.split(String.fromCharCode(10))[0]).toBe(`${m.failed} rightnow deploy runs only on Linux, on the machine with the GPUs.`);
     expect(text).toContain(`rightnow deploy ${RUN} --no-send.`);
     expect(text).not.toContain("--json");
   });
@@ -1042,7 +1043,7 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
     const running = steps({ verify: "running", verifyLast: async () => ok({ state: "running", phase: "measuring", seconds: 754, limit_s: 7200 }) });
     const r = await deploy({ id: RUN, dir: kitFolder("u9-running"), io }, running.steps);
     expect(r.data).toMatchObject({ state: "verifying", phase: "measuring", seconds: 754, limit_s: 7200, poll_after_s: 60 });
-    expect(textLines(r)[1]).toBe(`${m.going} Verify    still runs in the background, measuring, 12 min in, up to 120 min`);
+    expect(textLines(r)[1]).toBe(`${m.going} Verify    still runs in the background, measuring, 12 min in`);
     // Just started: checking, at 0 s, with the limit kit check names.
     const started = await deploy({ id: RUN, dir: join(root, "u9-start"), io }, steps({ verify: "none",
       check: async () => ok({ run_id: RUN, fits: { gpu: "true", engine: "true" }, runs_here: true, model_folder: "/models/m", warm: false, verify_limit_s: 3600 }) }).steps);

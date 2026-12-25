@@ -2,12 +2,15 @@
 // these prove that check on RFC 8032's vectors, then run the whole chain over a file:/// mirror with a test-local copy
 // pinned to a test key, and a fake rightnow.exe that Windows PowerShell 5.1 compiles. The key pin itself is checked
 // on every platform: both installers must trust the same release key.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { type AddressInfo, createServer as createLineServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { VERSION } from "../src/core/version.ts";
 
 // Every test here starts Windows PowerShell, and some compile a fake rightnow.exe first: on a busy machine that alone
 // passes bun's 5 second default. Each spawn has its own 120 second limit (run, below), so the test limit matches it.
@@ -25,9 +28,13 @@ const itWin = it.skipIf(powershell === null);
 const run = (exe: string, args: string[], env: Record<string, string> = {}) =>
 	spawnSync(exe, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", ...args], {
 		encoding: "utf8",
+		windowsHide: true,
 		timeout: 120_000,
 		env: { ...process.env, ...env },
 	});
+
+/** What a run said, with one kind of line ending: Write-Host's own differs between a console and a pipe. */
+const screenOf = (out: ReturnType<typeof run>): string => out.stdout.replace(/\r\n/gu, "\n");
 
 const roots: string[] = [];
 const scratch = (): string => {
@@ -125,6 +132,12 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	let fakeExe = "";
 	let pinned = "";
 	const notices = Buffer.from("third party notices fixture\n");
+	// The user's part of the registry, in a file: the value as it is stored, and the kind it was written as.
+	const KEY = [
+		"(New-Object PSObject | Add-Member -PassThru ScriptMethod GetValue { param($n, $d, $o) if ($n -ne 'Path' -or \"$o\" -ne 'DoNotExpandEnvironmentNames') { throw 'another value' }; [IO.File]::ReadAllText($env:RN_TEST_KEY) }",
+		"Add-Member -PassThru ScriptMethod SetValue { param($n, $v, $k) if ($n -ne 'Path' -or \"$k\" -ne 'ExpandString') { throw 'another value' }; [IO.File]::WriteAllText($env:RN_TEST_KEY, $v) }",
+		"Add-Member -PassThru ScriptMethod Dispose { })",
+	].join(" | ");
 
 	const buildExe = (dir: string, line: string) => {
 		const exe = path.join(dir, "fake.exe");
@@ -144,8 +157,16 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		pinned = path.join(dir, "install.ps1");
 		const swapped = shipped
 			.replace(/\$RELEASE_KEY_SPKI = '[^']+'/u, `$RELEASE_KEY_SPKI = '${spki.toString("base64")}'`)
-			.replace(/\$RELEASE_KEY_FINGERPRINT = '[0-9a-f]+'/u, `$RELEASE_KEY_FINGERPRINT = '${fingerprint}'`);
-		expect(swapped).not.toBe(shipped);
+			.replace(/\$RELEASE_KEY_FINGERPRINT = '[0-9a-f]+'/u, `$RELEASE_KEY_FINGERPRINT = '${fingerprint}'`)
+			// The user PATH of the person who runs the tests is never read: a test says what it holds.
+			.replace("[Environment]::GetEnvironmentVariable('Path', 'User')", "$env:RN_TEST_USER_PATH")
+			// Nor is it ever written: a file stands in for the key, and nothing is announced.
+			.replace("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)", () => KEY)
+			.replace("[Environment]::SetEnvironmentVariable('RIGHTNOW_PATH_REFRESH', $null, 'User')", "$null = 'announced'");
+		expect(swapped).toContain(fingerprint);
+		expect(swapped).toContain("$env:RN_TEST_USER_PATH");
+		expect(swapped).toContain(KEY);
+		expect(swapped).not.toMatch(/CurrentUser|SetEnvironmentVariable\([^)]*'User'\)/u);
 		writeFileSync(pinned, swapped);
 	});
 
@@ -177,7 +198,10 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const m = mirror();
 		const out = install(m);
 		expect(out.status).toBe(0);
-		expect(out.stdout).toContain(`Signature verified. SHA256SUMS was signed by release key ${fingerprint}`);
+		expect(screenOf(out)).toContain(`RightNow CLI\n  From ${m.url}\n`);
+		expect(screenOf(out)).toMatch(/^ {2}[+\u2713] Signature verified$/mu);
+		// No version was named, so the version that the program itself answered stands beside its place.
+		expect(screenOf(out)).toContain(` Installed ${floor}   ${path.join(m.install, "rightnow.exe")}\n`);
 		expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
 		// Again over the first: the old binary steps aside and is gone, the notices are replaced, nothing staged is left.
 		const again = install(m);
@@ -280,6 +304,144 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(fromHttps(m, env).status).toBe(0);
 	});
 
+	// 2026-12-24: a full disk, a line cut in the middle and one that stands still each say what happened. The transport
+	// is real: .NET's own client against a server on this machine, which answers for the program as it is told to.
+	const swapped = (m: { install: string }, swaps: [string, string][]): string => {
+		let text = readFileSync(pinned, "utf8");
+		for (const [from, to] of swaps) {
+			if (!text.includes(from)) throw new Error(`install.ps1 no longer holds: ${from}`);
+			text = text.replace(from, () => to);
+		}
+		const file = path.join(path.dirname(m.install), "install-swapped.ps1");
+		writeFileSync(file, text);
+		return file;
+	};
+	const fromServer = async (m: { url: string; install: string }, how: "whole" | "cut" | "still" | "gone", swaps: [string, string][] = []) => {
+		const folder = m.url.replace(/^file:\/\/\//u, "");
+		const server = createServer((request, response) => {
+			const name = path.basename(request.url!);
+			if (name === "rightnow-windows-x64.exe" && how === "gone") {
+				response.writeHead(404).end();
+				return;
+			}
+			const bytes = readFileSync(path.join(folder, name));
+			response.writeHead(200, { "content-length": bytes.length });
+			if (name !== "rightnow-windows-x64.exe" || how === "whole") {
+				response.end(bytes);
+				return;
+			}
+			response.write(bytes.subarray(0, 1024));
+			if (how === "cut") setTimeout(() => response.destroy(), 300);
+		});
+		await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+		try {
+			const script = swapped(m, [["-or $Uri.Scheme -ne 'https'", ""], ...swaps]);
+			const child = spawn(powershell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script,
+				"-BaseUrl", `http://127.0.0.1:${(server.address() as AddressInfo).port}/release`, "-InstallDir", m.install], {
+				env: { ...process.env, RIGHTNOW_VERSION: floor, RIGHTNOW_ALLOW_UNSIGNED: "", RIGHTNOW_ALLOW_OLD: "" }, timeout: 60_000,
+			});
+			let stdout = "";
+			child.stdout.on("data", (part) => { stdout += String(part); });
+			const status = await new Promise<number | null>((done, broken) => { child.on("close", done); child.on("error", broken); });
+			return { status, stdout: stdout.replace(/\r\n/gu, "\n") };
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((done) => server.close(() => done()));
+		}
+	};
+	const withProgram = () => {
+		const m = mirror();
+		mkdirSync(m.install);
+		writeFileSync(path.join(m.install, "rightnow.exe"), "the program that was here before");
+		return m;
+	};
+	const untouched = (m: { install: string }): void => {
+		expect(readdirSync(m.install)).toEqual(["rightnow.exe"]);
+		expect(readFileSync(path.join(m.install, "rightnow.exe"), "utf8")).toBe("the program that was here before");
+	};
+
+	itWin("a line that is cut or stands still broke off, and the program that was there stays", async () => {
+		const m = withProgram();
+		const cut = await fromServer(m, "cut");
+		expect(cut.status).toBe(1);
+		expect(cut.stdout).toContain("rightnow install: The download broke off. Run the line again.\n");
+		expect(cut.stdout).toContain("Nothing has been installed.");
+		untouched(m);
+		// Some streams end quietly where the line was cut: the promised length still tells.
+		const quiet = await fromServer(m, "whole", [["$length = $response.Content.Headers.ContentLength", "$length = $response.Content.Headers.ContentLength + 1"]]);
+		expect(quiet.status).toBe(1);
+		expect(quiet.stdout).toContain("The download broke off. Run the line again.");
+		untouched(m);
+		// The shipped script waits a minute; two seconds here.
+		const still = await fromServer(m, "still", [["[TimeSpan]::FromSeconds(60)", "[TimeSpan]::FromSeconds(2)"]]);
+		expect(still.status).toBe(1);
+		expect(still.stdout).toContain("rightnow install: The download broke off. Run the line again.\n  127.0.0.1 sent nothing for a minute. Nothing has been installed.\n");
+		untouched(m);
+		const gone = await fromServer(m, "gone");
+		expect(gone.status).toBe(1);
+		expect(gone.stdout).toContain("lists rightnow-windows-x64.exe but does not serve it.");
+		untouched(m);
+	}, 120_000);
+
+	itWin("a write that failed says how much is free, how much it takes, and where", async () => {
+		const m = withProgram();
+		const full = "throw (New-Object System.IO.IOException 'There is not enough space on the disk.')";
+		const little: [string, string] = ["[math]::Floor((New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Folder)))).AvailableFreeSpace / 1MB)", "[math]::Floor(30.7)"];
+		const where = `rightnow install: not enough free space in ${m.install}\n  It has 30 MB free and RightNow needs 90 MB there. Nothing has been installed.\n  Free some space, or pick another folder with -InstallDir. Then run the line again.\n`;
+		const onProgram = "if ($MaxBytes -ge $MAX_BINARY) { ";
+		for (const [from, to] of [
+			["$out.Write($buffer, 0, $read)", `${onProgram}${full} } else { $out.Write($buffer, 0, $read) }`],
+			["$out.Flush()", `${onProgram}${full} } else { $out.Flush() }`],
+		] as [string, string][]) {
+			const out = await fromServer(m, "whole", [[from, to], little]);
+			expect(out.status).toBe(1);
+			expect(out.stdout).toContain(where);
+			untouched(m);
+		}
+		const copy = "Copy-Item -LiteralPath $mirror -Destination $Destination -ErrorAction Stop";
+		const fromFile = (swaps: [string, string][]) => screenOf(run(powershell!, ["-File", swapped(m, swaps), "-BaseUrl", m.url, "-InstallDir", m.install], { RIGHTNOW_VERSION: floor }));
+		expect(fromFile([[copy, `${onProgram}${full} } else { ${copy} }`], little])).toContain(where);
+		untouched(m);
+		// Room enough: the system's own reason, and no number that would mislead.
+		const other = fromFile([[copy, `${onProgram}throw 'Your quota is used up.' } else { ${copy} }`], [little[0], "[math]::Floor(5000)"]]);
+		expect(other).toContain(`rightnow install: could not write to ${m.install}\n  Your quota is used up.\n  RightNow needs 90 MB there. Nothing has been installed.\n`);
+		untouched(m);
+		// The first small file lands in the temporary folder, so another install folder would not help.
+		expect(fromFile([[copy, full], [little[0], "[math]::Floor(0.2)"]])).toContain("It has 0 MB free and RightNow needs 1 MB there. Nothing has been installed.\n  Free some space, or point TEMP at another folder.");
+		untouched(m);
+	}, 120_000);
+
+	itWin("an install takes away its own old downloads and nothing else", () => {
+		const m = mirror();
+		mkdirSync(m.install);
+		const old = new Date(Date.now() - 3 * 86_400_000);
+		const file = (name: string, when: Date | null = old): string => {
+			writeFileSync(path.join(m.install, name), "x");
+			if (when) utimesSync(path.join(m.install, name), when, when);
+			return name;
+		};
+		file(".rightnow-windows-x64.exe.download.4242");
+		file(".THIRD-PARTY-NOTICES.txt.download.4242");
+		const kept = [
+			file(".rightnow-windows-x64.exe.download.4243", null),
+			file(".rightnow-windows-x64.exe.download.42a"),
+			file(".rightnow-windows-x64.exe.download."),
+			file("x.rightnow-windows-x64.exe.download.4242"),
+			file(".Rightnow-windows-x64.exe.download.77"),
+			file(".notes.txt.download.4242"),
+		];
+		mkdirSync(path.join(m.install, ".rightnow-windows-x64.exe.download.99"));
+		utimesSync(path.join(m.install, ".rightnow-windows-x64.exe.download.99"), old, old);
+		kept.push(".rightnow-windows-x64.exe.download.99");
+		// Somebody else's files stay, whatever their name.
+		const foreign = run(powershell!, ["-File", swapped(m, [["$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User", "$me = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'"]]), "-BaseUrl", m.url, "-InstallDir", m.install]);
+		expect(foreign.status, foreign.stdout).toBe(0);
+		expect(readdirSync(m.install)).toContain(".rightnow-windows-x64.exe.download.4242");
+		const out = install(m, { RIGHTNOW_VERSION: floor });
+		expect(out.status, out.stdout).toBe(0);
+		expect(readdirSync(m.install).sort()).toEqual([...kept, "THIRD-PARTY-NOTICES.txt", "rightnow.exe"].sort());
+	}, 60_000);
+
 	itWin("only the official source allows a missing signature by explicit opt-in, never a bad one", () => {
 		const missing = mirror({ sign: "none" });
 		expect(fromHttps(missing, {}).status).toBe(1);
@@ -300,7 +462,8 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(readdirSync(m.install)).toEqual([]);
 		const exact = install(m, { RIGHTNOW_VERSION: "987.6.5" }, ["-Version", `v${floor}`]);
 		expect(exact.status).toBe(0);
-		expect(exact.stdout).toContain(`Installed rightnow ${floor} to`);
+		expect(screenOf(exact)).toContain(`RightNow CLI ${floor}\n`);
+		expect(screenOf(exact)).toContain(` Installed   ${path.join(m.install, "rightnow.exe")}\n`);
 	});
 
 	itWin("a mirror refuses malformed version lines and pins even when an older release was allowed", () => {
@@ -341,7 +504,8 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(readdirSync(m.install)).toEqual([]);
 		const pinnedOld = install(m, { RIGHTNOW_ALLOW_OLD: "1", RIGHTNOW_VERSION: "0.1.0" });
 		expect(pinnedOld.status).toBe(0);
-		expect(pinnedOld.stdout).toContain("Installed rightnow 0.1.0 to");
+		expect(screenOf(pinnedOld)).toContain("RightNow CLI 0.1.0\n");
+		expect(screenOf(pinnedOld)).toContain(` Installed   ${path.join(m.install, "rightnow.exe")}\n`);
 	});
 
 	itWin("a mirror leaves a different binary and its notices untouched until the version is pinned", () => {
@@ -375,11 +539,12 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	const OLDER_BAT = '@echo off\r\ncall "C:\\Users\\u\\.rightnow-venv\\Scripts\\activate.bat"\r\npython -m rightnow_cli %*\r\n';
 	const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "Path";
 	const system = [process.env.SystemRoot ?? "C:\\Windows", "System32"].join("\\");
+	const onPath = (m: { install: string }, earlier?: string): Record<string, string> => ({
+		RN_TEST_USER_PATH: m.install,
+		[pathKey]: [...(earlier ? [earlier] : []), m.install, system, `${system}\\WindowsPowerShell\\v1.0`].join(";"),
+	});
 	const installWith = (m: { url: string; install: string }, env: { localAppData: string; earlier?: string }) =>
-		run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], {
-			LOCALAPPDATA: env.localAppData,
-			[pathKey]: [...(env.earlier ? [env.earlier] : []), m.install, system, `${system}\\WindowsPowerShell\\v1.0`].join(";"),
-		});
+		run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { LOCALAPPDATA: env.localAppData, ...onPath(m, env.earlier) });
 
 	itWin("the older program's WindowsApps\\rightnow.bat is set aside beside itself, unchanged", () => {
 		const m = mirror();
@@ -391,7 +556,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(out.status, out.stdout + out.stderr).toBe(0);
 		expect(existsSync(path.join(apps, "rightnow.bat"))).toBe(false);
 		expect(readFileSync(path.join(apps, "rightnow.bat.older"), "utf8")).toBe(OLDER_BAT);
-		expect(out.stdout).toContain("WindowsApps\\rightnow.bat was the launcher of an older program also named rightnow");
+		expect(screenOf(out)).toContain(`An older program also named rightnow (the Python package rightnow-cli 1.x) was set aside, unchanged:\n  ${path.join(apps, "rightnow.bat.older")}\n`);
 		expect(out.stdout).not.toContain("comes first on your PATH");
 	});
 
@@ -421,81 +586,159 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			const out = installWith(m, { localAppData: scratch(), earlier });
 			expect(out.status, out.stdout + out.stderr).toBe(0);
 			expect(out.stdout).toContain(`Another rightnow comes first on your PATH: ${path.join(earlier, "rightnow.bat")}`);
-			expect(out.stdout).toContain(line);
+			expect(out.stdout).toContain(`${line} Put ${m.install} before ${earlier} on your PATH, or use the full path below.`);
 			expect(out.stdout).not.toContain("pip uninstall");
-			if (body === OLDER_BAT) {
-				expect(out.stdout).toContain("Use the full paths below to run the new copy.");
-				expect(out.stdout).toContain(`Put ${m.install} before ${earlier} on your PATH`);
-				expect(out.stdout).toContain(`'${path.join(m.install, "rightnow.exe")}' doctor`);
-			}
+			// The name would run the other one, so the next step is the full path, though the folder is on the PATH.
+			expect(endOf(out)).toBe(`${DONE}\n  Next, type:  & '${path.join(m.install, "rightnow.exe")}'\n`);
 			expect(readFileSync(path.join(earlier, "rightnow.bat"), "utf8")).toBe(body);
 		}
 	});
 
-	itWin("the last lines are full-path commands with doctor before login, and say this build cannot run kit steps", () => {
+	// The one place that holds the whole screen.
+	itWin("a good run on the PATH says what was checked, where rightnow is and what to type next, and an update what it replaced", () => {
 		const m = mirror();
-		const out = install(m);
-		expect(out.status).toBe(0);
 		const exe = path.join(m.install, "rightnow.exe");
-		const lines = out.stdout.split(/\r?\n/u).map((line) => line.trim());
-		const at = (line: string): number => lines.indexOf(line);
-		expect(at(`& '${exe}' doctor`), out.stdout).toBeGreaterThan(-1);
-		expect(at(`& '${exe}' login`)).toBeGreaterThan(at(`& '${exe}' doctor`));
-		expect(at(`"${exe}" doctor`)).toBeGreaterThan(-1);
-		expect(at(`"${exe}" login`)).toBeGreaterThan(at(`"${exe}" doctor`));
-		// Both sign-ins, by role, in each shell: login --request asks for runs from this machine, plain login only pulls
-		// and verifies kits.
-		for (const lead of [`& '${exe}'`, `"${exe}"`]) {
-			expect(at(`${lead} login --request`), lead).toBeGreaterThan(at(`${lead} doctor`));
-			expect(at(`${lead} login`), lead).toBeGreaterThan(at(`${lead} login --request`));
+		const quiet = { LOCALAPPDATA: scratch(), CLAUDE_CONFIG_DIR: scratch(), BUN_OPTIONS: "", BUN_BE_BUN: "", ...onPath(m) };
+		const screen = (mark: string, was: string[] = []): string => [
+			"",
+			`RightNow CLI ${floor}`,
+			"",
+			`  ${mark} Signature verified`,
+			"  Downloading",
+			`  ${mark} Installed   ${exe}`,
+			...was,
+			"",
+			`${mark} RightNow ${floor} is installed. Its signature was checked.`,
+			"",
+			"  Next, type:  rightnow",
+			"",
+		].join("\n");
+		const said = () => {
+			const out = fromHttps(m, quiet);
+			expect(out.status, out.stdout + out.stderr).toBe(0);
+			const text = screenOf(out);
+			return { text, mark: text.includes("\u2713") ? "\u2713" : "+" };
+		};
+		const first = said();
+		expect(first.text).toBe(screen(first.mark));
+		// What stood there is read from the notices beside it, and an older one is an update.
+		for (const [version, words] of [["0.9.1", "Updated from 0.9.1"], ["999.0.0-rc.1", "Replaced 999.0.0-rc.1"]]) {
+			writeFileSync(path.join(m.install, "THIRD-PARTY-NOTICES.txt"), `rightnow ${version}: third-party notices\n\nmore\n`);
+			const again = said();
+			expect(again.text).toBe(screen(again.mark, [`    ${words}`]));
 		}
-		expect(out.stdout).toContain("to ask for runs from this machine");
-		expect(out.stdout).toContain("only pulls and verifies kits");
-		// A person reads these lines: no --json on them, and the MCP entry comes after them.
-		expect(out.stdout).not.toMatch(/ (?:doctor|login) --json\s*$/mu);
-		expect(lines.findIndex((line) => line.startsWith('{"mcpServers"'))).toBeGreaterThan(at(`"${exe}" login`));
-		expect(out.stdout).toContain("This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs.");
-		// The doctor line runs as printed, in PowerShell, and the binary answers.
-		const ran = run(powershell!, ["-Command", lines[at(`& '${exe}' doctor`)]!]);
-		expect(ran.status).toBe(0);
-		expect(ran.stdout).toContain(`rightnow ${floor}`);
 	});
 
-	itWin("it ends with the MCP entry for a coding agent, naming the installed binary by its full path, as JSON that parses", () => {
+	// A PATH without a rightnow of the computer that runs these tests: one there would come first, and the installer says so.
+	const BARE = { [pathKey]: `${system};${system}\\WindowsPowerShell\\v1.0` };
+
+	// From the line with "is installed." on, without its mark.
+	const DONE = `RightNow ${floor} is installed. Its signature was checked.\n`;
+	const endOf = (out: ReturnType<typeof run>): string => {
+		const text = screenOf(out), at = text.indexOf(`RightNow ${floor} is installed.`);
+		expect(at, text + out.stderr).toBeGreaterThan(0);
+		return text.slice(at);
+	};
+	const block = (folder: string): string => `\n  To type only rightnow in every new terminal, this line goes into your user PATH:\n  ${folder}\n  Back again: delete that line.\n`;
+
+	itWin("off the PATH the next step is the full path, quoted for PowerShell, and a script is shown the folder and asked nothing", () => {
 		const m = mirror();
-		m.install += " O’Neil's ‘tools’ ‚v2‛";
+		m.install += " O’Neil's ‘tools’ ‚v2‛ $(1)";
 		// Preserve the actual characters when Windows PowerShell writes to the test's pipe.
 		const out = run(powershell!, [
 			"-Command",
 			"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & $env:TEST_SCRIPT -BaseUrl $env:TEST_MIRROR -InstallDir $env:TEST_FOLDER",
-		], { TEST_SCRIPT: pinned, TEST_MIRROR: m.url, TEST_FOLDER: m.install, CLAUDE_CONFIG_DIR: path.join(m.install, "empty") });
+		], { TEST_SCRIPT: pinned, TEST_MIRROR: m.url, TEST_FOLDER: m.install, CLAUDE_CONFIG_DIR: path.join(m.install, "empty"), ...BARE });
 		expect(out.status, out.stdout + out.stderr).toBe(0);
-		const lines = out.stdout.split(/\r?\n/u);
-		const entry = lines.filter((line) => line.trim().startsWith('{"mcpServers"'));
-		expect(entry.length, out.stdout).toBe(1);
-		const parsed = JSON.parse(entry[0]!.trim());
-		expect(parsed).toEqual({ mcpServers: { rightnow: { command: path.join(m.install, "rightnow.exe"), args: ["mcp"] } } });
-		expect(lines.indexOf(entry[0]!)).toBeGreaterThan(lines.findIndex((line) => line.trim().endsWith("' login")));
-		// Only PowerShell needs doubled apostrophes. The MCP entry and cmd keep the actual filename.
+		// An output encoding of UTF-8 shows the check mark. The place is the file's own name, with nothing doubled.
 		const original = path.join(m.install, "rightnow.exe");
-		const exe = original.replace(/['\u2018-\u201b]/gu, "$&$&");
-		for (const step of ["doctor", "login --request", "login", "setup agent"]) {
-			expect(lines).toContain(`  & '${exe}' ${step}`);
-		}
-		expect(lines).toContain(`Every command: & '${exe}' --help`);
-		expect(lines).toContain(`  "${original}" doctor`);
-		const preview = lines.indexOf(`  & '${exe}' mcp --config --version-only --human`);
-		expect(preview).toBeGreaterThan(lines.findIndex((line) => line.trim().endsWith("' login")));
-		expect(lines.slice(0, preview).join("\n")).toContain("Choose one entry.");
-		const choice = lines.slice(preview, lines.indexOf(entry[0]!)).join("\n");
-		expect(choice).toContain("call rightnow_version");
-		expect(choice).toContain("full MCP tool list");
-		// The install folder is not on this user's PATH (no -AddToPath), and the entry works anyway.
-		expect(out.stdout).toContain(`${m.install} is not on your user PATH: the entry names the full path, so it works anyway.`);
-		// The command the entry names runs.
-		const ran = spawnSync(parsed.mcpServers.rightnow.command, ["--version"], { encoding: "utf8", timeout: 60_000 });
+		expect(screenOf(out)).toContain(`  \u2713 Installed ${floor}   ${original}\n`);
+		const line = `& '${original.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
+		expect(endOf(out)).toBe(`${DONE}${block(m.install)}\n  Next, type:  ${line}\n`);
+		// These stand in `rightnow --help`, `rightnow login --help` and `rightnow mcp --help`.
+		expect(out.stdout).not.toMatch(/mcpServers|--request|RIGHTNOW_TOKEN|kit steps|Git Bash|[0-9a-f]{64}/u);
+		// The line runs as printed, and the installed binary answers.
+		const ran = run(powershell!, ["-Command", "Invoke-Expression $env:TEST_LINE"], { TEST_LINE: line });
+		expect(ran.status, ran.stderr).toBe(0);
 		expect(ran.stdout).toContain(`rightnow ${floor}`);
 	});
+
+	// A person at a terminal: only the look at the terminal is answered for the script, and what the person types comes
+	// through stdin. The marks of whoever runs these tests are taken away.
+	const STORED = "%USERPROFILE%\\tools;C:\\other;";
+	const MARKS = [.../MARKS = \[([^\]]+)\]/u.exec(readFileSync("src/core/agent.ts", "utf8"))![1]!.matchAll(/"([A-Z_]+)"/gu)].map((m) => m[1]!);
+	const LOOK = "if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) { return $false }";
+	const cleaned = (env: Record<string, string>): NodeJS.ProcessEnv => {
+		const all: NodeJS.ProcessEnv = { ...process.env };
+		for (const key of Object.keys(all)) if (MARKS.includes(key.toUpperCase()) || /^(?:CI|GITHUB_ACTIONS|GITLAB_CI|BUILDKITE|TERM_PROGRAM|RIGHTNOW_.*|BUN_OPTIONS|BUN_BE_BUN)$/iu.test(key)) delete all[key];
+		return { ...all, CLAUDE_CONFIG_DIR: path.join(tmpdir(), "rightnow-no-such-folder"), ...env };
+	};
+	const seated = (answer: string, opts: { env?: Record<string, string>; args?: string[]; folder?: string; look?: boolean; flags?: string[] } = {}) => {
+		const m = mirror(), dir = path.dirname(m.install), script = path.join(dir, "seated.ps1"), key = path.join(dir, "key");
+		if (opts.folder) m.install = path.join(dir, opts.folder);
+		const text = readFileSync(pinned, "utf8");
+		expect(text.split(LOOK)).toHaveLength(2);
+		writeFileSync(script, opts.look ? text : text.replace(LOOK, ""));
+		writeFileSync(key, STORED);
+		const out = spawnSync(powershell!, ["-NoProfile", ...(opts.flags ?? []), "-ExecutionPolicy", "Bypass", "-File", script, "-BaseUrl", m.url, "-InstallDir", m.install, ...(opts.args ?? [])], {
+			encoding: "utf8", windowsHide: true, timeout: 120_000, input: answer, env: cleaned({ RN_TEST_KEY: key, RN_TEST_USER_PATH: "C:\\other", ...BARE, ...opts.env }),
+		});
+		expect(out.status, out.stdout + out.stderr).toBe(0);
+		return { end: endOf(out), text: screenOf(out), key: readFileSync(key, "utf8"), folder: m.install, next: `\n  Next, type:  & '${path.join(m.install, "rightnow.exe").replaceAll("'", "''")}'\n` };
+	};
+	const ASK = "Write it? [y/N] ", NEW = "  In a new terminal, rightnow is enough.\n";
+
+	itWin("y puts the folder that is shown into the user PATH, and every other answer writes nothing", () => {
+		for (const [answer, folder] of [["y\r\n", undefined], ["Yes\r\n", "it's a $(1) folder"]] as const) {
+			const s = seated(answer, { folder });
+			expect(s.end).toBe(DONE + block(s.folder) + ASK + s.next + NEW);
+			// Added at the end, once, and what stood there stands there as it was.
+			expect(s.key).toBe(`${STORED}${s.folder}`);
+		}
+		for (const answer of ["\r\n", "n\r\n", "yy\r\n", "y; 1\r\n", ""]) {
+			const s = seated(answer);
+			expect(s.end).toBe(DONE + block(s.folder) + ASK + s.next);
+			expect(s.key).toBe(STORED);
+		}
+	}, 120_000);
+
+	itWin("no console, a coding agent, an editor and CI get no question and nothing written", () => {
+		const quietly: Parameters<typeof seated>[1][] = [{ look: true }, { flags: ["-NonInteractive"] }, { env: { CLAUDECODE: "1" } }, { env: { CI: "true" } }];
+		for (const opts of quietly) {
+			const s = seated("y\r\n", opts);
+			expect(s.end).toBe(DONE + block(s.folder) + s.next);
+			expect(s.key).toBe(STORED);
+		}
+		// Every mark that the CLI reads, whatever it holds.
+		const text = readFileSync(pinned, "utf8").replace(LOOK, "");
+		const person = /^\tfunction Test-PersonHere \{\n[\s\S]*?\n\t\}$/mu.exec(text)![0];
+		const quiet = [...MARKS.map((m) => [m, "x"]), ["TERM_PROGRAM", "vscode"], ["CI", "1"], ["CI", " True "], ["GITHUB_ACTIONS", "true"], ["GITLAB_CI", "true"], ["BUILDKITE", "true"]];
+		const asked = [["CI", "0"], ["CI", "False"], ["CI", " "], ["TERM_PROGRAM", "x"], ["GITHUB_ACTIONS", "false"]];
+		const probe = path.join(scratch(), "probe.ps1");
+		writeFileSync(probe, `${person}\nTest-PersonHere\n${[...quiet, ...asked].map(([k, v]) => `$env:${k} = '${v}'; Test-PersonHere; Remove-Item Env:${k}`).join("\n")}\n`);
+		const out = spawnSync(powershell!, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", probe], { encoding: "utf8", windowsHide: true, timeout: 60_000, env: cleaned({}) });
+		expect(MARKS.length).toBeGreaterThan(10);
+		expect(out.stdout.trim().split(/\r?\n/u), out.stderr).toEqual(["True", ...quiet.map(() => "False"), ...asked.map(() => "True")]);
+	}, 120_000);
+
+	itWin("a user PATH that is right already gets no question, and neither does a folder that a PATH cannot hold", () => {
+		const m = mirror();
+		const there = run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { RN_TEST_USER_PATH: `C:\\other;${m.install}\\`, ...BARE });
+		expect(endOf(there)).toBe(`${DONE}\n  Next, type:  & '${path.join(m.install, "rightnow.exe")}'\n${NEW}`);
+		for (const folder of ["a;b", "a%TEMP%b"]) {
+			const s = seated("y\r\n", { folder });
+			expect(s.end).toBe(DONE + s.next);
+			expect(s.key).toBe(STORED);
+			const asked = seated("", { folder, args: ["-AddToPath"] });
+			expect(asked.text).toContain(`\n${asked.folder} was not added to your user PATH: a folder there cannot have ; or % in its name.\n`);
+			expect(asked.key).toBe(STORED);
+		}
+		// The switch says yes before the question, for a script too.
+		const s = seated("", { args: ["-AddToPath"], env: { CI: "true" } });
+		expect(s.text).toContain(`\nAdded ${s.folder} to your user PATH.\n`);
+		expect(s.end).toBe(DONE + s.next + NEW);
+		expect(s.key).toBe(`${STORED}${s.folder}`);
+	}, 120_000);
 
 	itWin("run through Invoke-Expression it leaves nothing in the window, and a failure ends the command non-zero", () => {
 		const m = mirror();
@@ -507,12 +750,15 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			"$left = Compare-Object $before (Get-Variable).Name | Where-Object SideIndicator -eq '=>' | ForEach-Object InputObject",
 			"Write-Output ('left=' + (($left | Where-Object { $_ -ne 'before' }) -join ','))",
 		].join("; ");
-		const out = run(powershell!, ["-Command", script]);
+		const out = run(powershell!, ["-Command", script], BARE);
 		expect(out.status).toBe(0);
 		expect(out.stdout).toMatch(/left=\r?\n/u);
 		// `powershell -Command` ends with the install, so its PATH dies with it: no claim about this window.
-		expect(out.stdout).toContain(`Installed rightnow ${floor}`);
-		expect(out.stdout).not.toContain("works in this window");
+		expect(out.stdout).toContain(` Installed ${floor}   `);
+		expect(screenOf(out)).toContain(`${DONE}${block(m.install)}\n  Next, type:  & '${path.join(m.install, "rightnow.exe")}'\nleft=`);
+		// A window that stays open finds the name, and only that one.
+		const stays = run(powershell!, ["-NoExit", "-Command", script], BARE);
+		expect(screenOf(stays)).toContain(`${DONE}${block(m.install)}\n  Next, type:  rightnow\n`);
 		const bad = mirror({ tamperSums: true });
 		const failed = run(powershell!, [
 			"-Command",
@@ -567,9 +813,9 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const out = run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { BUN_OPTIONS: "--preload ./absent-preload.ts", BUN_BE_BUN: "1" });
 		const text = out.stdout.replace(/\r\n/gu, "\n");
 		expect(out.status, text + out.stderr).toBe(0);
-		expect(text).toContain(`Installed rightnow ${floor} to `);
-		expect(text).toContain("BUN_OPTIONS and BUN_BE_BUN are set in this window. rightnow is built with Bun, which reads them\nbefore rightnow starts, so the lines below may not run here. Unset them first:\n\n  Remove-Item Env:BUN_OPTIONS, Env:BUN_BE_BUN\n");
-		expect(text.indexOf("Remove-Item Env:BUN_OPTIONS")).toBeLessThan(text.indexOf("Next, check this machine"));
+		expect(text).toContain(` Installed ${floor}   `);
+		expect(text).toContain("BUN_OPTIONS and BUN_BE_BUN are set in this window. rightnow is built with Bun, which reads them first, so it may not start.\nUnset them: Remove-Item Env:BUN_OPTIONS, Env:BUN_BE_BUN\n");
+		expect(text.indexOf("Remove-Item Env:BUN_OPTIONS")).toBeLessThan(text.indexOf("is installed."));
 		expect(text).not.toContain("absent-preload");
 		// Values Bun reads as off are not named.
 		const off = run(powershell!, ["-File", pinned, "-BaseUrl", m.url, "-InstallDir", m.install], { BUN_OPTIONS: "", BUN_BE_BUN: "0" });
@@ -585,15 +831,14 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		});
 		const dupText = dup.stdout.toString() + dup.stderr.toString();
 		expect(dup.exitCode, dupText).toBe(0);
-		expect(dupText).toContain(`Installed rightnow ${floor}`);
+		expect(dupText).toContain(` Installed ${floor}   `);
 		// The window still holds both after the check, so the report still names them.
 		expect(dupText).toContain("Remove-Item Env:BUN_OPTIONS, Env:BUN_BE_BUN");
 	});
 
 	// setup agent puts the skill where Claude Code reads it (CLAUDE_CONFIG_DIR when it is a full path, else
-	// %USERPROFILE%\.claude). The installer names it after doctor and login while no skill is there, or one an older
-	// rightnow wrote; a skill of this version, or a file of the person's own, needs no line.
-	itWin("the line for Claude Code follows doctor and login while no skill, or an older one, is in Claude Code's folder", () => {
+	// %USERPROFILE%\.claude). Where an older rightnow wrote it, the line says from which version to which.
+	itWin("the line for a coding agent names an older RightNow skill in Claude Code's folder, and no other skill", () => {
 		const stamped = (version: string): string => `---\nname: rightnow\n---\n<!-- written by rightnow setup agent ${version} sha256:${"0".repeat(64)} -->\n\n# RightNow\n`;
 		const withSkill = (skill: string | null, moved = false) => {
 			const m = mirror();
@@ -607,19 +852,14 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			expect(out.status, out.stdout + out.stderr).toBe(0);
 			return { text: out.stdout.replace(/\r\n/gu, "\n"), exe: path.join(m.install, "rightnow.exe") };
 		};
-		const fresh = withSkill(null);
-		const line = `Then, for Claude Code, in PowerShell:\n\n  & '${fresh.exe}' setup agent\n`;
-		expect(fresh.text).toContain(line);
-		const note = fresh.text.slice(fresh.text.indexOf(`"${fresh.exe}" login`), fresh.text.indexOf(line));
-		expect(note).toContain("can write the skill");
-		expect(note).toContain("checks your sign-in with RightNow");
-		expect(note).toContain("may open your browser");
-		expect(fresh.text.indexOf(line)).toBeGreaterThan(fresh.text.indexOf(`"${fresh.exe}" login`));
-		expect(fresh.text.indexOf('{"mcpServers"')).toBeGreaterThan(fresh.text.indexOf(line));
 		const older = withSkill(stamped("0.0.9").replace(/\n/gu, "\r\n"), true);
-		expect(older.text).toContain("checks your sign-in with RightNow");
-		expect(older.text).toContain(`The RightNow skill for Claude Code is from rightnow 0.0.9. To bring it to ${floor}, in PowerShell:\n\n  & '${older.exe}' setup agent\n`);
-		for (const skill of [stamped(floor), "---\nname: rightnow\n---\nmine\n"]) expect(withSkill(skill).text).not.toMatch(/setup agent|can write the skill/u);
+		expect(older.text).toContain(`\nThe RightNow skill for Claude Code is from rightnow 0.0.9. To bring it to ${floor}: & '${older.exe}' setup agent\n`);
+		// It stands above the end, which stays one next step.
+		expect(older.text.indexOf("The RightNow skill")).toBeLessThan(older.text.indexOf("is installed."));
+		for (const skill of [null, stamped(floor), "---\nname: rightnow\n---\nmine\n"]) {
+			const other = withSkill(skill);
+			expect(other.text).not.toMatch(/skill for Claude Code|setup agent/u);
+		}
 	});
 
 	itWin("in Constrained Language Mode it says why, installs nothing and leaves nothing in the window", () => {
@@ -691,6 +931,82 @@ describe("a proxy gets no Windows sign-in unless you ask (Windows PowerShell 5.1
 		const asked = run(powershell!, ["-Command", probe], { RIGHTNOW_PROXY_WINDOWS_SIGNIN: "1" });
 		expect(asked.stdout.trim()).toBe("sign-in");
 	});
+});
+
+// 2026-12-24: a refused download printed the whole address that a redirect had named, and the text of `latest` as it came.
+describe("nothing that the network sent is printed", () => {
+	const between = (from: string, to: string): string => {
+		const start = shipped.indexOf(from), end = shipped.indexOf(to, start);
+		if (start < 0 || end < 0) throw new Error(`install.ps1 no longer holds: ${start < 0 ? from : to}`);
+		return shipped.slice(start, end);
+	};
+	const words = between("\t$DOWNLOAD_BASE_DEFAULT = ", "\tfunction Get-Sha256Hex(");
+	// The installer's own transfers, alone. Plain http stands in for https, so that this machine can be the server.
+	const transfers = between("\t# --------------------------------------------------------------- transfers", "\t# ------------------------------------------------------------------ checks");
+	const https = "-or $Uri.Scheme -ne 'https'";
+	const script = (lines: string[]): string => {
+		const file = path.join(scratch(), "part.ps1");
+		writeFileSync(file, ["$ErrorActionPreference = 'Stop'", "Set-StrictMode -Version 2.0", words, "$tempDir = $PSScriptRoot", ...lines].join("\n"));
+		return file;
+	};
+	const ask = async (answer: string): Promise<string> => {
+		expect(transfers).toContain(https);
+		const file = script([transfers.replace(https, "-or $Uri.Scheme -eq 'ftp'"),
+			"try { $got = Save-RnFile $env:TEST_URL (Join-Path $PSScriptRoot 'got') $MAX_SMALL; Write-Host \"saved=$got\" } catch { Write-Host $_.Exception.Message }"]);
+		const server = createLineServer((socket) => {
+			socket.on("error", () => {});
+			socket.once("data", (data) => {
+				const next = String(data).startsWith("GET /LOOK") ? answer : `HTTP/1.1 302 Found\r\nLocation: /LOOK/${path.basename("rightnow.exe")}?LOOK=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`;
+				socket.end(next);
+			});
+		});
+		await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+		try {
+			const child = spawn(anyPowerShell!, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file],
+				{ env: { ...process.env, TEST_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/release/SHA256SUMS` }, timeout: 60_000 });
+			let said = "";
+			child.stdout.on("data", (part) => { said += String(part); });
+			child.stderr.on("data", (part) => { said += String(part); });
+			await new Promise<void>((done, broken) => { child.on("close", () => done()); child.on("error", broken); });
+			return said.replace(/\r\n/gu, "\n");
+		} finally {
+			await new Promise<void>((done) => server.close(() => done()));
+		}
+	};
+
+	itPs("a redirect's address is named by its host alone, and a broken answer by what is wrong with it", async () => {
+		const close = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+		for (const [answer, sentence] of [
+			[`HTTP/1.1 403 LOOK\r\n${close}`, "rightnow install: downloading SHA256SUMS from 127.0.0.1 failed: HTTP 403. Nothing has been installed.\n"],
+			[`HTTP/1.1 302 LOOK\r\n${close}`, "rightnow install: 127.0.0.1 answered a redirect with no address for SHA256SUMS. Nothing has been installed.\n"],
+			[`HTTP/1.1 302 Found\r\nLocation: //LOOK:LOOK/x\r\n${close}`, "rightnow install: 127.0.0.1 answered a redirect with no address for SHA256SUMS. Nothing has been installed.\n"],
+			[`HTTP/1.1 302 Found\r\nLocation: ftp://look.example/LOOK\r\n${close}`, "rightnow install: downloads require an HTTPS URL. Nothing has been installed.\n"],
+			["HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n", "rightnow install: SHA256SUMS from 127.0.0.1 is larger than this installer accepts. Nothing has been installed.\n"],
+			["LOOK at this line\r\n\r\n", "rightnow install: could not reach 127.0.0.1.\n"],
+			["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nLOOK here\r\n", "rightnow install: The download broke off. Run the line again.\n"],
+		] as const) {
+			const said = await ask(answer);
+			expect(said).toContain(sentence);
+			expect(said).not.toMatch(/LOOK|look\.example/u);
+		}
+		expect(await ask("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngood")).toBe("saved=True\n");
+	}, 120_000);
+
+	itPs("a newest release that cannot be read is told without the text that came", () => {
+		const from = between("\t\t$releaseVersion = ''\n", "\t\t# ------------------------------------------------- the signature check");
+		const file = script(["$BaseUrl = ''", "$Version = $env:TEST_PIN", "$allowUnsigned = $false",
+			"function Save-RnFile($Url, $To, $Max) { [System.IO.File]::WriteAllText($To, $env:TEST_LATEST); return $true }",
+			"try {", from, "\tWrite-Host $sourceBase", "} catch { Write-Host $_.Exception.Message }"]);
+		const said = (latest: string, pin = ""): string => screenOf(run(anyPowerShell!, ["-File", file], { TEST_LATEST: latest, TEST_PIN: pin, RIGHTNOW_ALLOW_OLD: "" }));
+		for (const text of ["<html>LOOK at this page</html>", "LOOK", "99999999999999999999.0.0"]) {
+			expect(said(text)).toBe("rightnow install: could not work out the newest release. Nothing has been installed.\n"
+				+ "  Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com.\n"
+				+ "  For other install options, see https://www.rightnowai.co/docs/optimizations/cli\n");
+		}
+		expect(said("987.6.5\n")).toBe("https://releases.rightnowai.co/rightnow-cli/987.6.5\n");
+		// What the person typed is their own word, so it is named.
+		expect(said("", "newest")).toContain(`rightnow install: 'newest' is not a release version.\n  A version looks like ${VERSION}.`);
+	}, 120_000);
 });
 
 describe("the release floor", () => {

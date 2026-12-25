@@ -56,6 +56,8 @@ export interface DevicePending {
    * the code with it. A later wait that reads the code as used starts a new code at once, never a refusal.
    */
   lost?: true;
+  /** What hung on the saved sign-in when this code was asked for (session.ts Stands). Left out: nothing. */
+  stood?: { what: "run" | "offer" | "unread"; run: string | null };
 }
 
 /** A sign-in waiting in the browser (RFC 8252 loopback with PKCE): the page's link, never the verifier. */
@@ -72,9 +74,10 @@ export interface BrowserPending {
   /**
    * A keeper's last word after the wait: what ended it. Cleared once the sign-in finishes or the record is stale.
    * other_workspace and workspace_unverified: the Allow came from another workspace than --workspace names, or RightNow
-   * did not say which one, so that sign-in was ended and never saved.
+   * did not say which one, so that sign-in was ended and never saved. The last three: a run began on this computer
+   * since, or this computer was offered, and the new sign-in would have ended it, so it was never saved either.
    */
-  outcome?: "access_denied" | "expired" | "failed" | "other_workspace" | "workspace_unverified";
+  outcome?: "access_denied" | "expired" | "failed" | "other_workspace" | "workspace_unverified" | "run_stands_here" | "offer_stands_here" | "offer_unread";
   /**
    * The workspace the keeper's pair must be in, by its slug (login --workspace); none: any. A later login watches this
    * page only when it names the same one, else it starts a keeper of its own.
@@ -434,8 +437,9 @@ export function otherParentWriters(path: string): string[] | null {
   for (const a of permissions.aces) {
     if (a.type === "D" || a.flags.match(/../g)?.includes("IO") || trusted.has(a.sid)) continue;
     if (a.type !== "A") return null;
-    // Read, execute, synchronize and read control only. Unknown forms fail closed.
-    const reads = /^0x[0-9a-f]{1,8}$/i.test(a.rights) ? (Number(a.rights) & ~0xa01200a9) === 0 : /^(?:GR|GX|FR|FX|RC)+$/.test(a.rights);
+    // Read, execute, synchronize and read control only. Unknown forms fail closed. CC, SW, WP and LO are, for a folder, the list,
+    // read extended attributes, traverse and read attributes: 0x1, 0x8, 0x20 and 0x80 of the same mask.
+    const reads = /^0x[0-9a-f]{1,8}$/i.test(a.rights) ? (Number(a.rights) & ~0xa01200a9) === 0 : /^(?:GR|GX|FR|FX|RC|CC|SW|WP|LO)+$/.test(a.rights);
     if (!reads) others.add(a.sid);
   }
   return [...others];
@@ -506,7 +510,7 @@ function aliveAs(pid: number, start: unknown): boolean {
  * The sign-in's two records, and a write's temporary file of one: `<record>.<pid>.tmp`. Beside them, only the lock a
  * move of an older CLI's sign-in holds while it runs (SETTLE_LOCK). Nothing else is the CLI's.
  */
-const RECORDS = new Set(["credentials.json", "pending-sign-in.json"]);
+const RECORDS = new Set(["credentials.json", "pending-sign-in.json", "start-page.json", "start-pages.json"]);
 const SETTLE_LOCK = "settle.lock";
 const OWN_FILES = new Set([...RECORDS, SETTLE_LOCK]);
 /**
@@ -546,7 +550,7 @@ const NO_FILE_REFUSAL_MS = 2_000;
 const lockBusy = (): CliError =>
   new CliError("network", "The sign-in's lock file is held, and it was not let go in time.", "network",
     "Nothing was sent or deleted. Another rightnow command on this machine may still be saving the sign-in: run the same command again in a minute.");
-const TMP = /^(?:credentials|pending-sign-in)\.json\.([0-9]+)\.tmp$/;
+const TMP = /^(?:credentials|pending-sign-in|start-page)\.json\.([0-9]+)\.tmp$/;
 
 /**
  * A poll of a device code in flight on this machine (login.ts poll): `poll-<16 hex of the code's hash>.<pid>.<8 hex>.mark`,
@@ -864,6 +868,12 @@ interface Saved extends Omit<Credentials, "access_token" | "refresh_token">, Red
    * id): the next command proves and moves its sign-in again, under a new id (lastOwn: the entry the old id named).
    */
   migrated_from_legacy?: boolean;
+  /**
+   * Names this sign-in through all its refreshes: what its first save was redeemed with. A run on this computer belongs to one
+   * sign-in at RightNow, so it has to know a later one apart. In this record alone, not in the keychain, never printed or sent.
+   * An older CLI that writes this record drops it, and then the sign-in has no name.
+   */
+  sign_in?: string;
   access_token?: string;
   refresh_token?: string;
 }
@@ -964,6 +974,10 @@ function recordPath(env: Env, name: string): string {
 
 const credentialsPath = (env: Env) => recordPath(env, "credentials.json");
 const pendingPath = (env: Env) => recordPath(env, "pending-sign-in.json");
+/** The Start page that this sign-in prepared last and nobody pressed yet (person-order.ts). It goes with the sign-in. */
+const startPath = (env: Env) => recordPath(env, "start-page.json");
+/** The Start pages that this sign-in prepared for a coding agent (open-pages.ts). They go with the sign-in too. */
+const pagesPath = (env: Env) => recordPath(env, "start-pages.json");
 
 /**
  * The saved sign-in with the file it was read from (one read of the file, so its members belong together) and, in the
@@ -1082,6 +1096,19 @@ async function noted(env: Env, vault: Vault | null): Promise<{ api: string; id: 
 }
 
 export const store = {
+  /** A short name of the sign-in that is saved here, the same through all its refreshes. Null: nothing is saved, or an older CLI saved it. */
+  signInName(env: Env = process.env): string | null {
+    const s = readPrivate<Saved>(credentialsPath(env)), name = s?.sign_in ?? s?.redeemed_sha256;
+    return typeof name === "string" && /^[0-9a-f]{64}$/.test(name) ? name.slice(0, 16) : null;
+  },
+  /**
+   * The workspace of the sign-in that is saved here, read from its file alone: no keychain is asked and nothing is sent. It is
+   * what stands in the file. Whether RightNow still takes that sign-in is not known by it. Null: none is saved.
+   */
+  savedWorkspace(env: Env = process.env): { api: string; id: string; name: string } | null {
+    const s = readPrivate<Saved>(credentialsPath(env)), w = s?.workspace;
+    return typeof s?.api === "string" && typeof w?.id === "string" && typeof w.name === "string" ? { api: s.api, id: w.id, name: w.name } : null;
+  },
   credentialsPath,
   pendingPath,
   /** Where the tokens of the current sign-in live: "keychain", "file" or null. */
@@ -1144,9 +1171,10 @@ export const store = {
     const profile = activeProfile();
     if (profile && (from !== undefined || c.workspace.id !== profile.workspaceId)) throw profileUnavailable();
     const redeemed: Redeemed = handle !== undefined ? { redeemed_sha256: handleHash(handle) } : {};
-    const meta = { api: c.api, expires_utc: c.expires_utc, workspace: c.workspace, ...redeemed };
     const path = credentialsPath(env);
     const was = readPrivate<Saved>(path);
+    const kept = handle === undefined && was?.api === c.api && was.workspace?.id === c.workspace.id ? was.sign_in ?? was.redeemed_sha256 : undefined;
+    const meta = { api: c.api, expires_utc: c.expires_utc, workspace: c.workspace, ...redeemed, ...(typeof kept === "string" && { sign_in: kept }) };
     if (vault) {
       // This folder's own entry: the id its record already keeps, else the one folderEntry names when the record is there
       // and does not read (a save cut short): that entry is written over, never left beside a second one. Else a new one.
@@ -1228,6 +1256,7 @@ export const store = {
     const had = existsSync(credentialsPath(env));
     await store.clearCredentials(env, vault, logout);
     removeRecord(pendingPath(env), had ? "The saved sign-in was deleted." : "Nothing was deleted.");
+    for (const page of [startPath(env), pagesPath(env)]) if (existsSync(page)) removeRecord(page, "The saved sign-in was deleted.");
     sweepStale(configDir(env));
   },
   /**
@@ -1626,6 +1655,13 @@ export const store = {
   },
   clearPending(env: Env = process.env): void {
     removeRecord(pendingPath(env));
+  },
+  readPages: (env: Env = process.env): unknown => readPrivate<unknown>(pagesPath(env)),
+  writePages: (pages: readonly object[], env: Env = process.env): void => writePrivate(pagesPath(env), pages, env),
+  readStart: (env: Env = process.env): unknown => readPrivate<unknown>(startPath(env)),
+  writeStart(page: object | null, env: Env = process.env): void {
+    if (page !== null) writePrivate(startPath(env), page, env);
+    else if (existsSync(startPath(env))) removeRecord(startPath(env));
   },
   /**
    * Make the sign-in's folder ready for a save that follows an answer from RightNow (a refresh, a code redeemed), before

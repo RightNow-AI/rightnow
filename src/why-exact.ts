@@ -1,3 +1,5 @@
+import { GATED } from "./signature.ts";
+
 /**
  * The exact reason a run cannot start (RightNow's closed `why_exact`), each with one fact and one step: the same words as
  * the dashboard and the mails (kernel-words.v2, why_exact_1222). The JSON keeps the word. Where it is missing or not known
@@ -7,30 +9,34 @@ const WORDS = {
   gpu_kind_not_offered: { fact: "This run needs another GPU type.", step: "Choose another GPU type." },
   // An engine's own word and three of Hugging Face, each said once RightNow sends it.
   engine_not_offered: { fact: "This run does not take this engine.", step: "Check again without naming an engine. RightNow picks one, and the run's page names it." },
-  model_not_found: { fact: "Hugging Face has no model with this name.", step: "Check the name on its Hugging Face page." },
-  revision_not_found: { fact: "Hugging Face has no such version of this model.", step: "Check the full commit on its Hugging Face page." },
-  hub_unanswered: { fact: "Hugging Face did not answer just now.", step: "Try again." },
+  model_not_found: { fact: "Hugging Face has no model with this name.", step: "Check the name." },
+  revision_not_found: { fact: "Hugging Face has no such revision of this model.", step: "Check the revision." },
+  hub_unanswered: { fact: "Hugging Face did not answer.", step: "Try again in a minute." },
   gpu_count_not_offered: { fact: "This run needs another number of GPUs.", step: "Choose another count." },
   heads_do_not_split: { fact: "This model does not split across this many GPUs.", step: "Choose another count." },
   weights_do_not_fit: { fact: "This model's weights do not fit on these GPUs.", step: "Choose more GPU memory or a smaller model." },
   size_over_limit: { fact: "This model is too large for this setup.", step: "Try a smaller model." },
-  gated_model: { fact: "This model is gated.", step: "Choose an open one." },
-  private_or_missing: { fact: "This model may be missing or restricted.", step: "Check its name and revision. A run reads public models only." },
-  no_root_config: { fact: "This repository has no config.json file at its top level.", step: "Choose the repository with the model's original files." },
+  gated_model: GATED.exact,
+  private_or_missing: { fact: "This model may be missing or restricted.", step: "Check its name and revision." },
+  no_root_config: { fact: "This repository has no config.json file at its top level.", step: "Choose the repository with the whole model if there is one, or another model." },
   kind_not_run: { fact: "A run needs a model that generates its output one token at a time.", step: "Choose another model." },
   custom_code: { fact: "This model needs its own Python code, and a run loads no code from a repository.", step: "Choose another model." },
-  second_model: { fact: "The configuration refers to another model or folder.", step: "Choose a revision with all the model files in one repository." },
-  config_path: { fact: "The configuration points outside the model repository.", step: "Choose a revision that uses only files in this repository." },
+  second_model: { fact: "The configuration refers to another model or folder.", step: "Choose another revision or model." },
+  config_path: { fact: "The configuration points outside the model repository.", step: "Choose another revision or model." },
   listing_paths: { fact: "The file paths did not pass the check.", step: "Choose another revision or model." },
-  weights_pickle_only: { fact: "This model's weights are .bin or .pt files, and a run loads only .safetensors.", step: "Name the repository with the model's .safetensors weights." },
-  weights_gguf_only: { fact: "This model's weights are GGUF files, and a run loads only .safetensors.", step: "Name the repository with the model's original .safetensors weights." },
-  weights_format: { fact: "A run needs .safetensors weights, and we found none here.", step: "Choose a revision or model that has them." },
+  weights_pickle_only: { fact: "We found files such as .bin or .pt here, and a run opens only .safetensors weights.", step: "Choose a copy with .safetensors files if the maker has one, or another model." },
+  weights_gguf_only: { fact: "We found GGUF files here, and a run opens only .safetensors weights.", step: "Choose the model they were made from if you know it, or another model." },
+  weights_format: { fact: "We found no .safetensors weights here that a run can open.", step: "Choose another revision or model." },
   listing_unread: { fact: "We could not verify the file list.", step: "Try again, or check the model and revision on Hugging Face." },
   configs_not_read_now: { fact: "We could not read this model's config files just now.", step: "Try again." },
   config_not_parsed: { fact: "A run needs config files that it can read whole.", step: "Choose another revision or model." },
-  quantized: { fact: "A run needs unquantized weights.", step: "Choose a model that has them." },
+  quantized: { fact: "The weights here are saved in fewer bits (quantized), and a run needs the full ones.", step: "Choose the model they were made from if you know it, or another model." },
   size_unknown: { fact: "We could not read the model size.", step: "Check the files on Hugging Face." },
+  sizes_differ: { fact: "The files of this model say two different sizes, so we cannot tell which GPUs hold it.", step: "Choose another version of the model." },
+  part_elsewhere: { fact: "This model needs a part from another repository, and we cannot read it from here.", step: "Choose a model that has all its parts in one repository." },
   listing_extras: { fact: "This repository includes files the run does not load.", step: "Choose another revision or model." },
+  // A size that the buyer's own code sends. Never a word about another model.
+  request_size_too_large: { fact: "This request size is too large here.", step: "Name a smaller size or larger GPUs." },
   runs_paused: { fact: "We paused new runs on our side.", step: "Nothing was charged. Try again later." },
   dated_template: { fact: "This model writes today's date into every prompt, and a run needs prompts that stay the same from day to day.", step: "Choose another model." },
   no_chat_template: { fact: "Today a run needs a chat template, and we found none here.", step: "Choose a model that has one. Instruct versions usually do." },
@@ -44,7 +50,7 @@ export const exactStep = (w: WhyExact): string => WORDS[w].step;
 /** The fact inside another sentence: its own words, with no full stop. */
 export const clauseOf = (fact: string): string => {
   const f = fact.slice(0, -1);
-  return f[0]!.toLowerCase() + f.slice(1);
+  return f.startsWith("RightNow ") ? f : f[0]!.toLowerCase() + f.slice(1);
 };
 /** Nobody is told to check a revision that they did not name. */
 export const asNamed = (words: string, revision?: string): string => (revision ? words : words.replace(/ and revision\b/g, ""));

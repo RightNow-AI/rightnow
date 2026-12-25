@@ -65,13 +65,14 @@ installer)
   else curl -fsSL "$SITE" | sh -s -- --version "$V" --install-dir "$T/bin"; fi | tee "$T/install.log"
   grep -q "Signature verified" "$T/install.log" || fail "the installer did not verify the signature"
   if [ "$FROM" = packed ]; then
-    grep -qF "Installed rightnow $V to" "$T/install.log" || fail "the installer read another version with BUN_OPTIONS and BUN_BE_BUN set"
+    # It ends here only when the new binary itself answered this version, whatever the two variables say.
+    grep -qxF "RightNow CLI $V" "$T/install.log" || fail "the installer did not name $V"
     grep -qF "BUN_OPTIONS and BUN_BE_BUN are set in this shell" "$T/install.log" || fail "the installer did not name BUN_OPTIONS and BUN_BE_BUN"
   fi
   grep -q "Downloading rightnow-$PLATFORM$EXE" "$T/install.log" || fail "the installer did not pick rightnow-$PLATFORM$EXE"
-  # This commit's installer ends with the MCP entry, naming the binary by its full path (the website's copy may be older).
+  # This commit's installer names the binary by its full path (the website's copy may be older).
   if [ "$FROM" = packed ]; then
-    grep -F '  {"mcpServers":{"rightnow":{"command":"' "$T/install.log" | grep -qF "rightnow$EXE\",\"args\":[\"mcp\"]}}}" || fail "the installer did not print the MCP entry"
+    grep -qE "Installed   /.*/rightnow$EXE\$" "$T/install.log" || fail "the installer did not print the full path of the binary"
   fi
   runs "$T/bin/rightnow$EXE"
   "$T/bin/rightnow$EXE" doctor --json >"$T/doctor.json" 2>&1 || true

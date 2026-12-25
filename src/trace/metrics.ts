@@ -198,7 +198,7 @@ export function synthesizeWindow(w: Window, rand: () => number = Math.random) {
   };
   const present = (k: string) => before.has(k) || after.has(k);
   if (!present(n.finished) && !present(n.prompt + "_count")) {
-    throw new CliError("metrics_unknown", "This page does not look like vLLM's /metrics.", "refused", "Point --url at the engine's own metrics page.");
+    throw notMetrics();
   }
   const done = present(n.finished) ? required(n.finished) : undefined;
   const paired = !done || done.partial;
@@ -284,15 +284,22 @@ function draw(h: Bucket[], mean: number, rand: () => number): number {
   return Math.round(mean);
 }
 
+/** The page answered, and it is no page of vLLM's figures. */
+const notMetrics = (): CliError => new CliError("metrics_unknown", "This page does not look like vLLM's /metrics.", "refused", "Point --url at the engine's own metrics page.");
+/** One of vLLM's own names at the start of a line: a figure, or its HELP or TYPE line, which stands there before the first request. */
+const VLLM_LINE = /^[ \t]*(?:#[ \t]*(?:HELP|TYPE)[ \t]+)?vllm:/m;
+
 /**
  * Two reads of the engine's metrics page, `seconds` apart. Read only; the page is the engine's own. A stop from outside
  * (the MCP client cancelling the call) ends the watch at once, and nothing is written: a shorter window is not the one
- * asked for.
+ * asked for. A first page without any of vLLM's names is refused before the wait: the second read could not mend it.
  */
 export async function readWindow(url: string, seconds: number, onWait?: (s: number) => void, signal?: AbortSignal): Promise<Window> {
   const target = metricsUrl(url);
-  const before = parseProm(await get(target, signal));
+  const page = await get(target, signal);
   requireActiveTrace(signal);
+  if (!VLLM_LINE.test(page)) throw notMetrics();
+  const before = parseProm(page);
   onWait?.(seconds);
   await pause(seconds * 1000, signal);
   const after = parseProm(await get(target, signal));
@@ -338,6 +345,10 @@ async function get(url: string, stop?: AbortSignal): Promise<string> {
     if (!res.ok || signal.aborted) {
       void res.body?.cancel().catch(() => {});
       signal.throwIfAborted();
+      if (res.status === 401 || res.status === 403) {
+        throw new CliError("metrics_unreachable", `The engine's metrics page wants a key (${res.status}).`, "machine",
+          "This command sends no key. Read the page where it needs none, or use trace record or trace import instead.");
+      }
       throw new CliError("metrics_unreachable", `The engine's metrics page answered ${res.status}.`, "machine");
     }
     if (!res.body) return "";

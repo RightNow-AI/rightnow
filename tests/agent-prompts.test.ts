@@ -26,14 +26,14 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
   test("the review calls nothing a gain the run did not measure, and leaves the kit's payment to the person", () => {
     expect(review).toContain("Call nothing a gain unless data.result says it was measured.");
     expect(review).toContain("Never pay for me.");
-    expect(review).toContain("`rightnow logs {run} --workspace-id WORKSPACE_ID --workspace SLUG --json`");
+    expect(review).toContain("`rightnow logs {run} --workspace-id WORKSPACE_ID --json`");
   });
 
   test("the continue reads the run first, shows the pay block as RightNow words it, never pays, never starts or stops serving", () => {
     // The say sentence is RightNow's: a pay block is a run's payment, a kit's, or a Start the credit pays, so no sentence of
     // the prompt's own says what any of them costs or keeps.
     const pays = "show me its say sentence and link word for word";
-    const first = "`rightnow run {run} --workspace-id WORKSPACE_ID --workspace SLUG --json` first";
+    const first = "`rightnow run {run} --workspace-id WORKSPACE_ID --json` first";
     expect(cont.indexOf(first)).toBeGreaterThan(-1);
     expect(cont.indexOf(first)).toBeLessThan(cont.indexOf(pays));
     expect(cont).not.toMatch(/work fee|refund|balance/i);
@@ -59,7 +59,7 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
       }
       if (name === "guide") {
         expect(line).toContain("For needs_model, follow step 9. Add --model MODEL_DIR to the approved line.");
-        expect(line).toContain("Never loop on wait_command.");
+        expect(line).toContain("Never loop on human.after_they_pressed.");
         expect(line).not.toContain("before repeating the approved line");
       }
       expect(line, name).toContain("Exit 8");
@@ -118,7 +118,7 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
     expect(code).toContain("show me the new human.say word for word");
     // The wait is the one the sign-in's own result names: a code shown after a browser that did not start keeps its flags.
     expect(code).toContain("While data.state is pending");
-    expect(code).toContain("run the latest human.wait_command");
+    expect(code).toContain("run the latest human.after_they_pressed unchanged");
     expect(prompt).not.toMatch(/login --wait/);
   });
 
@@ -135,9 +135,8 @@ test("every run and log read in the guide and copied briefs carries the original
   for (const text of [built.agent_guide, START_WAY, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
     const reads = [...text.matchAll(/rightnow (?:run|logs) (?:RUN|ID|\{run\})[^\n`]*?--json/g)];
     expect(reads.length).toBeGreaterThan(0);
-    for (const [line] of reads) expect(line).toContain("--workspace-id WORKSPACE_ID --workspace SLUG");
+    for (const [line] of reads) expect(line).toContain("--workspace-id WORKSPACE_ID");
     expect(text).toContain("data.workspace.id");
-    expect(text).toContain("data.workspace.slug");
     expect(text).toContain("Never use the browser workspace ID");
   }
   expect(built.agent_guide).toContain("data.run_url");
@@ -206,7 +205,7 @@ describe("the npm package the prompts name", () => {
   });
 
   test("once npm serves this release, each prompt names its one plain package", () => {
-    const on = { ...built, package: "rightnow-cli", install: { ...built.install, npm: "npm i -g rightnow-cli" } };
+    const on = { ...built, package: "rightnow-cli", install: { ...built.install, npm: "npm install -g rightnow-cli" } };
     for (const [name, template] of Object.entries(templates)) expect(template(on).split("\n")[0], name).toMatch(/with the rightnow CLI \(rightnow-cli\)\.$/);
   });
 });

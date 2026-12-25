@@ -145,9 +145,11 @@ describe("Claude setup reads the whoami result before offering sign-in", () => {
         const { result, starts } = await setupWith({ workspace: acme, can_request }, mode);
         expect(starts).toEqual([]);
         expect(result.data).toMatchObject({ signed_in: true, can_request, sign_in_reused: true, sign_in_error: null, other_workspace: false });
-        expect(result.text).toContain(can_request ? "Existing. Can request a run." : "Existing. Cannot request a run.");
+        expect(result.text).toContain(can_request ? "Existing. Can request a run." : "Signed in. A person starts each run in the browser.");
+        // Ordinary access is no lack: a person presses Start.
+        expect(result.text).not.toContain("Cannot request");
         expect(result.next).toBeUndefined();
-        if (mode === "terminal") expect(result.text).toContain("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace acme --workspace-id ws_sample");
+        if (mode === "terminal") expect(result.text).toContain("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_sample");
       });
     }
 
@@ -200,6 +202,8 @@ describe("the skill", () => {
     for (const outcome of ["0 kit_ready or verified", "3 no_gain", "1 failed", "9 ended or still", "data.kit_not_taken", "6 payment", "7 timeout", "130 stopped"]) {
       expect(skillBody()).toContain(outcome);
     }
+    // News of a run that goes on ends with 0 as well, so 0 alone is never read as a ready kit.
+    expect(skillBody()).toContain("gpu_started or first_faster (0 too: the run goes on, so say data.say word for word and run next)");
     expect(skillBody()).not.toContain("quote ended");
     expect(skillBody()).toMatch(new RegExp(`<!-- written by rightnow setup agent ${VERSION.replace(/[.]/g, "\\.")} sha256:[0-9a-f]{64} -->`));
     expect(skillBody().startsWith("---\nname: rightnow\n")).toBe(true);
@@ -311,7 +315,7 @@ describe("the command", () => {
     expect(placed).toEqual([]);
   });
 
-  test("on Windows with no terminal on stdin (Git Bash's own window), the person is told where it runs: PowerShell or Windows Terminal", async () => {
+  test("on Windows with no terminal on stdin (Git Bash's own window), the person is told where it runs: Windows Terminal", async () => {
     const refused = async (o: Parameters<typeof fakeSystem>[0]) => {
       const { sys, placed } = fakeSystem({ dirs: [".claude"], stdinTty: false, ...o });
       const e = await setupAgent(parse([]), io(), { sys, me: signedIn }).catch((x) => x);
@@ -321,7 +325,7 @@ describe("the command", () => {
       for (const line of shown.split("\n")) expect([...line].length).toBeLessThanOrEqual(78);
       return shown.replace(/\s*\n\s*/g, " ");
     };
-    expect(await refused({ platform: "win32" })).toBe("Nothing was changed. Git Bash's own window gives rightnow no terminal: run rightnow setup in PowerShell or Windows Terminal.");
+    expect(await refused({ platform: "win32" })).toBe("Nothing was changed. Git Bash's own window gives rightnow no terminal: run rightnow setup in Windows Terminal.");
     // Anywhere else, and in a coding agent's shell on Windows, the code's own sentence.
     for (const o of [{ platform: "linux" }, { platform: "win32", env: { CLAUDECODE: "1" } }]) expect(await refused(o)).toBe("Nothing was changed. Run rightnow setup in your own terminal.");
   });
@@ -354,7 +358,7 @@ describe("the command", () => {
       const { sys, files } = fakeSystem({ platform, dirs: [".claude"], bin: "rightnow" });
       const r = await setupAgent(parse(["--workspace", "sample"]), io(), { sys, me: async () => ({ workspace: "Sample", id: "ws_sample", slug: "sample", can_request: false }) });
       expect(files.get(FILE)).toContain(CLI_PATH);
-      expect(r.text!.split("\n").slice(-2)).toEqual([SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace sample --workspace-id ws_sample"]);
+      expect(r.text!.split("\n").slice(-2)).toEqual([SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_sample"]);
       expect(r.next).toBeUndefined();
     });
 
@@ -363,7 +367,7 @@ describe("the command", () => {
       const r = await setupAgent(parse(["--workspace", "sample"]), io(), { sys, me: async () => ({ workspace: "Sample", id: "ws_sample", slug: "sample", can_request: false }) });
       expect(placed).toEqual([FILE]);
       expect(files.get(FILE)).toBe(skillBody(VERSION, bin));
-      expect(r.text).toContain("Next: " + invocation + " check ORG/NAME --gpu KIND --count N --workspace sample --workspace-id ws_sample");
+      expect(r.text).toContain("Next: " + invocation + " check ORG/NAME --gpu KIND --count N --workspace-id ws_sample");
       expect(r.text).not.toContain("/old/rightnow");
       expect(r.text).not.toContain(SELECT_COPY);
       expect(r.next).toBeUndefined();
@@ -389,7 +393,7 @@ describe("the command", () => {
       "  sign-in      Existing. Can request a run.",
       "  also found   Cursor (rightnow guide prints their prompt)",
       SELECT_COPY,
-      "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace acme --workspace-id ws1",
+      "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws1",
     ]);
     expect(r.data).toMatchObject({ target: "claude", skill: { state: "added" }, signed_in: true });
   });
@@ -409,7 +413,7 @@ describe("the command", () => {
     expect(already.text!.split("\n")).toEqual([`${m.done} RightNow skill already in ${FILE}`, "  workspace   Acme", "  sign-in     Existing. Can request a run.",
       SELECT_COPY, "Resume with the original run ID, workspace ID and slug.", "  rightnow run --help",
       "Confirm the workspace with RightNow. The ID in a browser link can differ.", "  rightnow whoami --json",
-      "Check a new model. This sends its ID and settings to RightNow.", "  rightnow check ORG/NAME --gpu KIND --count N --workspace acme --workspace-id ws1"]);
+      "Check a new model. This sends its ID and settings to RightNow.", "  rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws1"]);
     const updated = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"], files: { [FILE]: OLD } }).sys, me: signedIn });
     expect(updated.text!.split("\n")).toEqual([
       `${m.done} Updated RightNow skill in ${FILE}`,
@@ -417,7 +421,7 @@ describe("the command", () => {
       "  workspace   Acme",
       "  sign-in     Existing. Can request a run.",
       SELECT_COPY,
-      "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace acme --workspace-id ws1",
+      "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws1",
     ]);
   });
 
@@ -534,9 +538,10 @@ describe("the command", () => {
     expect(bare.text!.split("\n")).toEqual([
       `${m.going} Nothing was installed: no Claude Code on this machine`,
       `${m.wait} Paste the prompt from rightnow guide into your coding agent instead`,
-      "Next: rightnow setup agent --target claude",
+      "For Claude Code: rightnow setup agent --target claude",
+      "Next: rightnow guide",
     ]);
-    expect(tag(bare.text!)).toEqual(["plain", "33", "2"]);
+    expect(tag(bare.text!)).toEqual(["plain", "33", "plain", "2"]);
     for (const line of bare.text!.split("\n")) expect([...line].length).toBeLessThanOrEqual(80);
     // The JSON: no target, no skill, the agents found.
     expect(bare.data).toEqual({ target: null, skill: null, signed_in: null, found: ["VS Code"] });
@@ -559,7 +564,7 @@ describe("the command", () => {
         for (const me of [signedIn, async () => null]) {
           const r = await setupAgent(parse(args, new Set(["dry-run", "remove"])), io({ tty: { out: false, err: false } }), { sys: fakeSystem({ ...all, files }).sys, me });
           for (const line of r.text!.split("\n").filter((l) => !l.includes(FILE))) {
-            if (line.includes("rightnow check ORG/NAME")) expect(line).toEndWith("--workspace acme --workspace-id ws1");
+            if (line.includes("rightnow check ORG/NAME")) expect(line).toEndWith("--workspace-id ws1");
             else expect([...line].length).toBeLessThanOrEqual(80);
           }
         }
@@ -604,7 +609,7 @@ describe("the command", () => {
     expect(asked).toBe("acme");
     expect(r.data).toMatchObject({ signed_in: true, workspace: "Acme", other_workspace: false });
     expect(r.data).toMatchObject({ sign_in_reused: false, kit_only: false });
-    expect(r.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace acme --workspace-id workspace_1");
+    expect(r.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id workspace_1");
   });
 
   test("under --json, or in a dry run, it never starts a sign-in; a dry run writes nothing", async () => {
@@ -655,14 +660,14 @@ describe("the command", () => {
       const same = await setupAgent(parse(["--workspace", "acme"]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => ({ workspace: "Acme", id: "workspace_1", slug, can_request: true }) });
       expect(same.text!.split("\n")).toEqual([`${m.done} Installed RightNow skill to ${FILE}`, "  workspace   Acme", "  sign-in     Existing. Can request a run.",
         ...(slug === null ? [`${m.wait} Could not confirm workspace acme. Check rightnow whoami --json.`]
-          : [SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace acme --workspace-id workspace_1"])]);
+          : [SELECT_COPY, "Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id workspace_1"])]);
       expect(same.data).toMatchObject({ other_workspace: false });
       expect(same.next).toBeUndefined();
     }
     // Without --workspace another workspace is no mismatch.
     const unpinned = await setupAgent(parse([]), io(), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: elsewhere });
     expect(unpinned.data).toMatchObject({ other_workspace: false });
-    expect(unpinned.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace other --workspace-id workspace_2");
+    expect(unpinned.text!.split("\n").at(-1)).toBe("Next: rightnow check ORG/NAME --gpu KIND --count N --workspace-id workspace_2");
   });
 
   test("the identity read names another workspace and leaves saved and fixed access untouched", async () => {
@@ -686,7 +691,7 @@ describe("the command", () => {
       process.env.RIGHTNOW_TOKEN = TOKEN;
       const fixed = await setupAgent(parse(["--workspace", "acme"]), json, { sys: fakeSystem({ dirs: [".claude"] }).sys });
       expect(fixed.data).toMatchObject({ signed_in: true, workspace: "Test Workspace", other_workspace: true });
-      expect(fixed.text).toContain("RIGHTNOW_TOKEN. Cannot request a run.");
+      expect(fixed.text).toContain("Signed in with RIGHTNOW_TOKEN. A person starts each run in the browser.");
       expect(fixed.text).toContain(`${m.wait} Signed in to Test Workspace, not acme`);
       expect(fixed.text).toContain("use a separate terminal without RIGHTNOW_TOKEN");
       expect(fixed.next).toBeUndefined();

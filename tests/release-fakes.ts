@@ -3,7 +3,7 @@
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { RELEASE_KIT_KEYS } from "../scripts/release-check.ts";
+import { RELEASE_KIT_KEYS, RELEASE_WORK_KEYS } from "../scripts/release-check.ts";
 import { binaryName, TARGETS } from "../scripts/targets.ts";
 import { SSH_SIG_FILE, sshSign } from "../scripts/ssh-signature.ts";
 
@@ -92,7 +92,7 @@ export const BINARIES: Record<string, Buffer> = {
 
 // Keep the platform headers and append the same key table that the bundled program carries.
 for (const [target, bytes] of Object.entries(BINARIES)) {
-  BINARIES[target] = Buffer.concat([bytes, Buffer.from(JSON.stringify(RELEASE_KIT_KEYS))]);
+  BINARIES[target] = Buffer.concat([bytes, Buffer.from(JSON.stringify({ ...RELEASE_KIT_KEYS, ...RELEASE_WORK_KEYS }))]);
 }
 
 /**

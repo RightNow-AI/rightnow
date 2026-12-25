@@ -436,7 +436,9 @@ describe("kit serve says it", () => {
       expect(errs.filter((l) => l.includes(sentence)), run).toHaveLength(1);
       // Another GPU or engine build never gets here: kit serve refuses it first (the test above).
       expect(errs.some((l) => l.includes(STAYS_OFF)), run).toBe(false);
-      expect(r.data, run).toMatchObject({ ran: true, kit_on: on, kit_off_why: why, step: { exit_code: 0 } });
+      expect(r.data, run).toMatchObject({ ran: true, kit_on: on, kit_off_why: why, step: { exit_code: 0 }, way_back: "Back to the original: start your own server as you did before the kit." });
+      expect(r.text).toEndWith((r.data as { way_back: string }).way_back);
+      expect(errs.filter(l => l === "Back to the original: stop the kit, then start your own server as before."), run).toHaveLength(1);
       // The engine's own log is whole, and nothing of it is in what the CLI says.
       expect(readFileSync(join(d, ".rightnow-serve.log"), "utf8")).toContain(lines.at(-1) ?? "");
       expect(errs.join("\n")).not.toMatch(/op_0001|sm_90/);

@@ -1,56 +1,29 @@
 {
-  "version": "2.6.27",
+  "version": "2.6.29",
   "tools": [
     {
       "name": "rightnow_version",
-      "title": "rightnow version",
       "description": "Print the CLI's version.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {}
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": false
       }
     },
     {
       "name": "rightnow_doctor",
-      "title": "rightnow doctor",
-      "description": "Ask first. Read this machine: GPUs and their use, driver, engine, systemd, disk, user, Linux Python 3. Sends nothing. Read data.checks and data.free_gpus, or with for data.for.verdict and data.for.fix_first.",
+      "description": "Ask first. Read this machine: GPUs and their use, driver, engine, systemd, disk, user, Linux Python 3. Sends nothing. With for, read data.for.verdict and data.for.fix_first.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "for": {
             "type": "string",
-            "description": "Hugging Face model ID. Checks its files in the local cache, disk space, free GPUs and the engine. Nothing goes over the network."
+            "description": "Model ID: is this machine ready for it? Reads the local cache and no network."
           },
           "kit-dir": {
             "type": "string",
@@ -63,105 +36,51 @@
           ]
         }
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_gpu_test",
-      "title": "rightnow gpu-test",
-      "description": "Let this machine's own GPU or accelerator say what it can do: for each GPU language found here, build one tiny kernel, start it on the chip and compare every answer. Sends nothing, installs nothing. First dry-run:true, which only reads the GPU as rightnow_doctor does. Ask the person its data.ask word for word. Only after a yes, call it without dry-run. Tell them data.says as it is: it never promises a gain. While data.left names languages, use next.",
+      "description": "Build one tiny kernel in each GPU language found here, start it on this chip and compare every answer. Sends and installs nothing. First dry-run:true. Ask the person its data.ask word for word. Only after a yes, call it without dry-run. Tell them data.says as it is, never as a gain. While data.left names languages, use next.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dry-run": {
             "type": "boolean",
-            "description": "Returns data.ask, data.gpu_use and every command in data.languages. Starts none of them."
+            "description": "Only reads the GPU. Returns data.ask and every command in data.languages."
           },
           "only": {
             "type": "string",
-            "description": "Some languages, comma separated, by data.languages id."
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
+            "description": "Some data.languages ids, comma separated."
           }
         }
       },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_bench",
-      "title": "rightnow bench",
-      "description": "Ask first. Measure the running engine's speed with synthetic requests. Keeps numbers only. With the default loads it loads the engine for up to 7 minutes. Show data.notes with the numbers. Never use Yours today as stock or for pricing.",
+      "description": "Ask first. Measure the running engine's speed with synthetic requests: with the default loads they load it for up to 7 minutes. Keeps numbers only. Show data.notes with them. Never use Yours today as stock or for pricing.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "url": {
             "type": "string",
-            "description": "OpenAI-compatible completions base URL.",
-            "minLength": 1
+            "description": "OpenAI-compatible base URL."
           },
           "model": {
             "type": "string",
-            "description": "Served name, sent only to that engine.",
-            "minLength": 1
+            "description": "Served name, sent only to that engine."
           },
           "loads": {
             "type": "string",
-            "description": "Requests at once, 1 to 256. Up to 6 loads, comma separated (default 1,8,32)."
+            "description": "Requests at once: up to 6 loads of 1 to 256 (default 1,8,32)."
           },
           "input-tokens": {
             "type": "integer",
@@ -170,12 +89,6 @@
             "maximum": 32768,
             "default": 512
           },
-          "input_tokens": {
-            "type": "integer",
-            "description": "Use this or input-tokens.",
-            "minimum": 16,
-            "maximum": 32768
-          },
           "output-tokens": {
             "type": "integer",
             "description": "Tokens per reply. Fixed only if data.exact_length is true.",
@@ -183,21 +96,15 @@
             "maximum": 8192,
             "default": 256
           },
-          "output_tokens": {
-            "type": "integer",
-            "description": "Use this or output-tokens.",
-            "minimum": 8,
-            "maximum": 8192
-          },
           "requests": {
             "type": "integer",
-            "description": "Count exactly this many requests per load, 1 to 10000. By default each load counts at least 60, or 4 times the load when that is more, for at least 20 seconds. The CLI sends one extra probe first, and before each load requests that only warm the engine.",
+            "description": "Exactly this many counted requests a load, after one extra probe. Default: at least 60 in at least 20 seconds.",
             "minimum": 1,
             "maximum": 10000
           },
           "seconds": {
             "type": "integer",
-            "description": "The most seconds for one load with its warming. Left out, the loads share 140 each. Active requests can finish later.",
+            "description": "The most seconds for one load with its warming. Left out, the loads share 140 each.",
             "minimum": 10,
             "maximum": 3600
           },
@@ -213,113 +120,98 @@
         "required": [
           "url",
           "model"
-        ],
-        "dependentSchemas": {
-          "input_tokens": {
-            "not": {
-              "required": [
-                "input-tokens"
-              ]
-            }
-          },
-          "output_tokens": {
-            "not": {
-              "required": [
-                "output-tokens"
-              ]
-            }
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
+        ]
       },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_detect",
-      "title": "rightnow detect",
-      "description": "Read a running engine: version, model, context window, load, and this machine's GPUs. Reads only, and sends nothing to RightNow. For check, confirm the Hugging Face ID (data.hf_repo) and revision with the person. Never infer them or an unknown engine from data.served_name, which is only for bench.",
+      "description": "Read a running engine: version, model, context window, load, and this machine's GPUs. Reads only, and sends nothing to RightNow. Confirm data.hf_repo and the revision with the person. Never infer them or an unknown engine from data.served_name, which is only for bench.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "url": {
             "type": "string",
-            "description": "Any OpenAI-compatible engine, e.g. http://127.0.0.1:8000.",
-            "minLength": 1
+            "description": "e.g. http://127.0.0.1:8000."
           }
         },
         "required": [
           "url"
         ]
       },
-      "outputSchema": {
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "rightnow_brief",
+      "description": "Write what the server that runs a model today does, as one short form of numbers: its engine, how many requests are open at once, how long they are and, with bench true, how fast it answers. Ask the person first (dry-run true gives the question) and show them the whole form. No prompt, answer, address or name is in it. Nothing is sent: RightNow does not take these numbers today, so they stay in the file.",
+      "inputSchema": {
         "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
         "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
+          "url": {
+            "type": "string",
+            "description": "That server, e.g. http://127.0.0.1:8000. Only its own counts are read."
           },
-          "ok": {
-            "type": "boolean"
+          "say": {
+            "type": "string",
+            "description": "What the person or the project says, in the form's names: \"traffic.open_peak=24; uses=chat,tools\". data.open lists the rest. Never guess."
           },
-          "command": {
-            "type": "string"
+          "bench": {
+            "type": "boolean",
+            "description": "Also measure its speed. This loads the server: it needs the person's yes and most-open."
           },
-          "exit": {
-            "type": "integer"
+          "most-open": {
+            "type": "integer",
+            "description": "The most requests at once that the person allowed.",
+            "minimum": 1,
+            "maximum": 1024
+          },
+          "minutes": {
+            "type": "integer",
+            "description": "The most minutes of bench (default 7).",
+            "minimum": 1,
+            "maximum": 7
+          },
+          "out": {
+            "type": "string",
+            "description": "Default: rightnow-brief.json here. A later run adds to it."
+          },
+          "dry-run": {
+            "type": "boolean",
+            "description": "Gives data.ask, the question for the person. Reads and sends nothing."
+          },
+          "send": {
+            "type": "string",
+            "description": "Not open: RightNow does not take these numbers today, so this only says so and sends nothing."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "With send: the digest of the file that the person read (data.sha256)."
           }
         }
       },
       "annotations": {
-        "readOnlyHint": true,
+        "readOnlyHint": false,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_shape",
-      "title": "rightnow shape",
-      "description": "For a model that may not leave this machine. It first asks whether the model is made from a public one: then that one is enough. Otherwise it writes the sizes and number types of the model's parts to a file, with no name, weight or prompt in it. It reads config.json and the headers of the safetensors files with this machine's Python. Sends nothing.",
+      "description": "For a model that may not leave this machine. First ask whether it is made from a public one (base): a run on that one shows what is possible. Otherwise this writes the sizes and number types of the model's parts to a file, with no name, weight or prompt in it. Sends nothing.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "base": {
             "type": "string",
-            "description": "The public Hugging Face model that this one is made from. Nothing is read then."
+            "description": "The public model that it is made from. Nothing is read then."
           },
           "no-base": {
             "type": "boolean",
@@ -327,51 +219,25 @@
           },
           "model": {
             "type": "string",
-            "description": "The model's own folder, with config.json and its safetensors files. Used with no-base."
+            "description": "The model's own folder. Used with no-base."
           },
           "out": {
             "type": "string",
-            "description": "The new file to write. Default: rightnow-shape.json here."
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
+            "description": "The new file. Default: rightnow-shape.json here."
           }
         }
       },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
-        "idempotentHint": false,
         "openWorldHint": false
       }
     },
     {
       "name": "rightnow_guide",
-      "title": "rightnow guide",
-      "description": "Offline prompt with plan:true. Find N in the step description. Use rightnow_guide {step:N}. If cut off, restart with rightnow_guide {step:N, part:1}. Read all parts in order with the same guide_sha256 before acting. Only check:true reads the website.",
+      "description": "No arguments: the whole way on one page. Find N in the step description. Use rightnow_guide {step:N}. If cut off, restart with rightnow_guide {step:N, part:1}. Read all parts in order with the same guide_sha256 before acting. Only check:true reads the website.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "check": {
             "type": "boolean",
@@ -385,75 +251,45 @@
           },
           "all": {
             "type": "boolean",
-            "description": "With step, the whole step with its rules, for anything the short one does not name."
+            "description": "With step: the whole step with its rules."
           },
           "part": {
             "type": "integer",
-            "description": "1 (the rules) through data.parts, in order. Match data.step and data.part. Stop on cut-off output or a change in data.parts or data.guide_sha256.",
+            "description": "With step, 1 (the rules) through data.parts, in order. Match data.step and data.part. Stop on cut-off output or a change in data.parts or data.guide_sha256.",
             "minimum": 1
           },
           "mcp": {
             "type": "boolean",
-            "description": "How the tools work together, whole. Use alone."
+            "description": "How the tools work together: the list of its parts. With part, that one."
+          },
+          "own": {
+            "type": "boolean",
+            "description": "A run on your own computer: the whole way, from the first look to the kit. Use alone."
           },
           "plan": {
             "type": "boolean",
             "description": "Planning prompt in data.prompt. Permits nothing. Use alone."
-          }
-        },
-        "dependentRequired": {
-          "part": [
-            "step"
-          ]
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
           }
         }
       },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_trace_import",
-      "title": "rightnow trace import",
       "description": "Make a trace from your own request log. Prompts in the log are never read further or copied.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "file": {
             "type": "string",
-            "description": "JSONL with one request a line, or CSV with a header.",
-            "minLength": 1
+            "description": "JSONL with one request a line, or CSV with a header."
           },
           "out": {
-            "type": "string",
-            "description": "Where to write the trace.",
-            "minLength": 1
+            "type": "string"
           },
           "format": {
             "type": "string",
@@ -491,60 +327,31 @@
           "out"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_trace_metrics",
-      "title": "rightnow trace metrics",
-      "description": "Read the vLLM /metrics page twice to generate a synthetic trace. data.metrics says how.",
+      "description": "Read the vLLM /metrics page twice to generate a synthetic trace.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "url": {
             "type": "string",
-            "description": "e.g. http://127.0.0.1:8000/metrics.",
-            "minLength": 1
+            "description": "e.g. http://127.0.0.1:8000/metrics."
           },
           "seconds": {
             "type": "number",
-            "description": "How long to watch. While data.state is watching, repeat the original arguments even without next, until data.file. Each call waits up to 50 s. It stops, writing nothing, if this server stops first.",
+            "description": "How long to watch. While data.state is watching, repeat the same call until data.file. It stops, writing nothing, if this server stops first.",
             "minimum": 30,
             "maximum": 86400,
             "default": 600
           },
           "out": {
-            "type": "string",
-            "description": "Where to write the trace.",
-            "minLength": 1
+            "type": "string"
           },
           "force": {
             "type": "boolean",
@@ -556,48 +363,21 @@
           "out"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_trace_record",
-      "title": "rightnow trace record",
       "description": "Record a local trace. Ask first: name the upstream, listener, duration and output file. Real requests and headers go to that upstream. The file keeps counts, arrival times and stream flags, never prompts or answers. Only the person redirects their client.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "upstream": {
             "type": "string",
-            "description": "The engine to record, e.g. http://127.0.0.1:8000.",
-            "minLength": 1
+            "description": "The engine to record, e.g. http://127.0.0.1:8000."
           },
           "listen": {
             "type": "string",
@@ -605,15 +385,13 @@
           },
           "seconds": {
             "type": "number",
-            "description": "How long to accept requests, plus up to 10 s for replies. While data.state is recording, repeat the original arguments even without next, until data.file. Each call waits up to 50 s. When this server stops, the listener closes. No usable counts means no file.",
+            "description": "How long to accept requests, plus up to 10 s for replies. While data.state is recording, repeat the same call until data.file. When this server stops, the listener closes.",
             "minimum": 10,
             "maximum": 86400,
             "default": 3600
           },
           "out": {
-            "type": "string",
-            "description": "Where to write the trace.",
-            "minLength": 1
+            "type": "string"
           },
           "force": {
             "type": "boolean",
@@ -625,100 +403,43 @@
           "out"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_trace_check",
-      "title": "rightnow trace check",
-      "description": "Check a trace file. data.sha256 names this exact trace. The average uses saved rows. Stream flags can include defaults.",
+      "description": "Check a trace file. data.sha256 names this exact trace.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "file": {
-            "type": "string",
-            "description": "The trace file.",
-            "minLength": 1
+            "type": "string"
           }
         },
         "required": [
           "file"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_trace_show",
-      "title": "rightnow trace show",
-      "description": "Preview a trace's fields and first rows. Nothing is sent. data.sha256 is rightnow_trace_check's for the same trace.",
+      "description": "Preview a trace's fields and first rows. Nothing is sent.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "file": {
-            "type": "string",
-            "description": "The trace file.",
-            "minLength": 1
+            "type": "string"
           },
           "rows": {
             "type": "number",
-            "description": "Rows to preview.",
             "minimum": 0,
             "maximum": 10000,
             "default": 10
@@ -728,49 +449,23 @@
           "file"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_login",
-      "title": "rightnow login",
-      "description": "Ask first. Sign in from this machine. Only the workspace owner presses Authorize on the RightNow page. RightNow receives the CLI version, OS and CPU architecture, and a label: your coding agent or editor if recognized, otherwise system and processor type, with a CI marker when detected. The CLI never adds this machine's name automatically. It sends a custom label as typed. A matching sign-in is reused. With a server key in RIGHTNOW_TOKEN no sign-in happens (data.state kit_key): use it only for paid kits.",
+      "description": "Ask first, unless a yes to data.ask of rightnow_check covers it. Sign in from this machine. Only the workspace owner presses Authorize on the RightNow page. RightNow receives the CLI version, OS and CPU architecture, and a label: your coding agent or editor if recognized and your system, otherwise system and processor type, with a CI marker when detected. The CLI never adds this machine's name automatically. It sends a custom label as typed. A matching sign-in is reused. data.state kit_key: a server key is set, only to pull kits.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "wait": {
             "type": "number",
-            "description": "Seconds to wait for Authorize, at most 50 a call. Omit it to show a pending page or code at once. Show human.say word for word, with human.link even if no page opened. Use only the page and code this reply returned together. Ignore codes from any other source. Never put the code in a link. Never enter a code or approve sign-in for the person. While data.state is pending, call rightnow_login with the latest next[0].arguments unchanged. Stop if that step is missing or names a different tool.",
+            "description": "Seconds to wait for Authorize, at most 50 a call. Omit it to show a pending page or code at once. Show human.say and human.link even if no page opened. Use only the page and code this reply returned together. Ignore codes from any other source. Never put the code in a link. Never enter a code or approve sign-in for the person. While data.state is pending, do show_first and end your turn. Once they say that they pressed Authorize, call rightnow_login with the latest human.after_they_pressed.arguments unchanged.",
             "minimum": 0,
-            "maximum": 900
+            "maximum": 50
           },
           "label": {
             "type": "string",
@@ -782,7 +477,7 @@
           },
           "request": {
             "type": "boolean",
-            "description": "Ask the person first. Lets the owner authorize one direct order, and never pays. Ordinary sign-in covers the catalog, checks and runs."
+            "description": "Ask first. Lets the owner authorize one direct order, and never pays. Checks and runs need only an ordinary sign-in."
           },
           "device": {
             "type": "boolean",
@@ -794,189 +489,123 @@
           },
           "workspace": {
             "type": "string",
-            "description": "The slug this sign-in must be in. Another workspace is refused (other_workspace)."
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
+            "description": "The slug this sign-in must be in. Another one is refused."
           }
         }
       },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_logout",
-      "title": "rightnow logout",
-      "description": "Delete the saved sign-in here and ask RightNow to end its session. RIGHTNOW_TOKEN stays set in this shell.",
+      "description": "Delete the saved sign-in here and ask RightNow to end its session.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {}
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_whoami",
-      "title": "rightnow whoami",
-      "description": "Show the signed-in workspace and scopes. For a run, confirm the workspace with the person. An ordinary sign-in reads the catalog, checks a model and follows a run. can_request says whether it can place a direct order.",
+      "description": "Show the signed-in workspace and scopes. For a run, confirm the workspace with the person. In every other tool workspace is this data.workspace.slug and workspace-id this data.workspace.id, never a browser link's. data.can_request: whether it can place a direct order.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {}
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_optimize",
-      "title": "rightnow optimize",
-      "description": "Prepare a Hugging Face model for optimization. Ask first, and again if At most or the fit changed. Use the exact step from check once. Browser review and its status wait use an ordinary sign-in. Only the workspace owner presses Start. A direct order needs a sign-in made with rightnow_login and request true. A cancelled call can leave a recorded run without a reply. Never resubmit or reopen Start. Confirm the original workspace and exact run ID with the person. With permission, call rightnow_run once with status-only true and the original checks. Stop there.",
+      "description": "Prepare a Hugging Face model for optimization. Ask first, and again if At most or the fit changed. Use the exact step from check once. An argument without a text here is as in rightnow_check. Only the workspace owner presses Start. A cancelled call can leave a recorded run without a reply. Never resubmit or reopen Start. Confirm the original workspace and exact run ID with the person. With permission, call rightnow_run once with status-only true and the original checks. Stop there.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "model": {
-            "type": "string",
-            "description": "As in rightnow_check.",
-            "minLength": 1
+            "type": "string"
           },
           "revision": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
           },
           "gpu": {
-            "type": "string",
-            "description": "As in rightnow_check.",
-            "minLength": 1
+            "type": "string"
           },
           "count": {
             "type": "integer",
-            "description": "As in rightnow_check.",
             "minimum": 1,
             "maximum": 64
           },
           "target-ms": {
             "type": "number",
-            "description": "As in rightnow_check.",
             "minimum": 0.1,
             "maximum": 1000
           },
           "at-load": {
             "type": "integer",
-            "description": "As in rightnow_check.",
             "minimum": 1,
             "maximum": 256
           },
           "yours-today": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
           },
           "today-gpu": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
           },
           "today-engine": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
           },
           "today-engine-version": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
+          },
+          "focus": {
+            "type": "string"
+          },
+          "sizes": {
+            "type": "string"
+          },
+          "answers": {
+            "type": "string"
+          },
+          "usual-load": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1024
           },
           "preference": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
           },
           "engine": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
           },
           "engine-version": {
-            "type": "string",
-            "description": "As in rightnow_check."
+            "type": "string"
           },
           "workspace": {
+            "type": "string"
+          },
+          "own": {
+            "type": "boolean",
+            "description": "Keep it from the checked command. It names a run on their own company's GPUs."
+          },
+          "personal": {
+            "type": "boolean",
+            "description": "Keep it from the checked command. It names a run on their own computer."
+          },
+          "between": {
             "type": "string",
-            "description": "As in rightnow_check."
+            "description": "Keep it from the checked command. The hours in which their computer may be used, by its own clock."
           },
           "workspace-id": {
             "type": "string",
@@ -998,19 +627,23 @@
             "type": "boolean",
             "description": "Keep true when check returned it for a browser review. No order is submitted."
           },
+          "prepared": {
+            "type": "string",
+            "description": "From the checked command, unchanged."
+          },
           "start-attempt": {
             "type": "string",
             "description": "From the generated status wait only. Keep it private."
           },
           "wait": {
             "type": "boolean",
-            "description": "The generated wait only, once, after showing the Start page, with its exact arguments. Adding wait yourself can submit a new request. It reads status for at most 50 s. Only for data.start_state pending, use the returned read once. Follow only the returned rightnow_run step for a confirmed ID. An open run alone cannot identify this Start. Without that ID, ask once if you may list the runs, then read rightnow_runs. Exactly one run for this model and these GPUs made after the Start page was shown: tell the person its exact run ID and read it, unless they object. Ask for the ID only with a no, or when none or more than one fits."
+            "description": "The generated wait only, once, after showing the Start page, with its exact arguments. Adding wait yourself can submit a new request. It reads status for at most 50 s. Follow only the returned rightnow_run step and its exact run ID. An open run alone cannot identify this Start. Without an ID, read rightnow_guide {mcp:true, part:2}."
           },
           "timeout": {
             "type": "number",
-            "description": "With wait, at most 50 s. Leave it out of a generated Start wait, which then returns no further wait. Never submit again to recover a run.",
+            "description": "With wait, at most 50 s. Leave it out of a generated Start wait. Never submit again to recover a run.",
             "minimum": 1,
-            "maximum": 3600
+            "maximum": 50
           }
         },
         "required": [
@@ -1018,29 +651,6 @@
           "gpu"
         ],
         "dependentRequired": {
-          "target-ms": [
-            "at-load"
-          ],
-          "at-load": [
-            "target-ms"
-          ],
-          "engine-version": [
-            "engine"
-          ],
-          "yours-today": [
-            "today-engine",
-            "today-engine-version"
-          ],
-          "today-gpu": [
-            "yours-today"
-          ],
-          "today-engine": [
-            "yours-today"
-          ],
-          "today-engine-version": [
-            "yours-today",
-            "today-engine"
-          ],
           "workspace-id": [
             "check-sha256"
           ],
@@ -1056,122 +666,43 @@
             "check-sha256",
             "workspace-id"
           ],
+          "prepared": [
+            "start-only"
+          ],
           "timeout": [
             "wait"
           ]
-        },
-        "if": {
-          "required": [
-            "count"
-          ]
-        },
-        "then": {
-          "properties": {
-            "gpu": {
-              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*){0,3}$"
-            }
-          }
-        },
-        "else": {
-          "properties": {
-            "gpu": {
-              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*){0,3}$|^here$"
-            }
-          }
-        },
-        "dependentSchemas": {
-          "check-sha256": {
-            "properties": {
-              "gpu": {
-                "not": {
-                  "const": "here"
-                }
-              }
-            }
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
         }
       },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_catalog",
-      "title": "rightnow catalog",
-      "description": "List GPU types, counts, preferences and load limits by output option. An ordinary sign-in is enough. Creates no order.",
+      "description": "What can be ordered today: GPU types, counts, preferences, goals and load limits. Read it first for that question. It answers without a sign-in, or names the public page that does. Creates no order.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
         "properties": {}
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_check",
-      "title": "rightnow check",
-      "description": "Set dry-run to true for a local preview. Otherwise sends the model ID and settings to RightNow to check fit on each GPU type. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. Needs an ordinary sign-in. A key for a server cannot check a model.",
+      "description": "Set dry-run to true for a local preview. Otherwise sends the model ID and settings to RightNow to check fit on each GPU type. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. A key for a server cannot check a model.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "model": {
             "type": "string",
-            "description": "Hugging Face model, org/name.",
-            "minLength": 1
+            "description": "Hugging Face model, org/name."
           },
           "revision": {
             "type": "string",
@@ -1179,18 +710,17 @@
           },
           "gpu": {
             "type": "string",
-            "description": "1 to 4 types as rightnow_catalog names them, comma separated: count once, or kind:N for each. here reads this machine's GPUs: only with permission, never in a preview or a reviewed call.",
-            "minLength": 1
+            "description": "1 to 4 types as rightnow_catalog names them, comma separated, with count or each as kind:N. here reads this machine's GPUs and sends their type and number, for an unlisted one also maker, name, memory, free memory and free disk: only with permission, never in a preview or a reviewed call."
           },
           "count": {
             "type": "integer",
-            "description": "For bare types. Omit for kind:N. Optional for here.",
+            "description": "For types without :N. Optional for here.",
             "minimum": 1,
             "maximum": 64
           },
           "target-ms": {
             "type": "number",
-            "description": "ms per output token after the first. Leave out, with at-load, if the person has no figure. A stop rule, never a promise.",
+            "description": "ms per token after the first, only if the person has a figure. A model that writes no text takes none. A stop rule, never a promise.",
             "minimum": 0.1,
             "maximum": 1000
           },
@@ -1202,11 +732,11 @@
           },
           "yours-today": {
             "type": "string",
-            "description": "Approved rightnow_bench file, sent as Yours today. Never stock or a basis for a price."
+            "description": "Approved rightnow_bench file, sent as Yours today, with today-engine and today-engine-version. Never stock or a basis for a price."
           },
           "today-gpu": {
             "type": "string",
-            "description": "GPUs yours-today ran on, kind:count (default the first gpu)."
+            "description": "The GPUs it ran on, kind:count (default the first gpu)."
           },
           "today-engine": {
             "type": "string",
@@ -1216,257 +746,148 @@
             "type": "string",
             "description": "rightnow_detect data.engine_version."
           },
+          "focus": {
+            "type": "string",
+            "description": "Up to five goals of the catalog, the most important first, as whole_answer,at_once:32. An aim, never a promise."
+          },
+          "sizes": {
+            "type": "string",
+            "description": "Only if the catalog takes them: the sizes of the requests that their own code sends, each with its share in percent, as length:512@80, or rows:8 for how many go in one call. No space after a comma."
+          },
+          "answers": {
+            "type": "string",
+            "description": "Only if a check offers it: identical, as_accurate or written, how strictly answers are held to the original's. The Start page can change it."
+          },
+          "usual-load": {
+            "type": "integer",
+            "description": "Without a target: their usual requests at once. For a model that writes no text, on GPUs that RightNow rents: how many they send in one call.",
+            "minimum": 1,
+            "maximum": 1024
+          },
           "preference": {
             "type": "string",
             "description": "From rightnow_catalog (default speed_per_user)."
           },
           "engine": {
             "type": "string",
-            "description": "Only if named by the person. Otherwise RightNow picks."
+            "description": "Leave it out: Start takes no engine of the person's choice today."
           },
           "engine-version": {
             "type": "string",
-            "description": "That engine's version."
+            "description": "Leave it out, as engine."
           },
           "workspace": {
             "type": "string",
-            "description": "Original data.workspace.slug from rightnow_whoami. Another workspace is refused (other_workspace), and nothing is sent."
+            "description": "Another workspace is refused (other_workspace), and nothing is sent."
+          },
+          "own": {
+            "type": "boolean",
+            "description": "A run on the GPUs of their own company, such as their server, in place of GPUs that RightNow rents. The total, the question and the Start page are then the ones for their GPUs. Only if the person says so."
+          },
+          "between": {
+            "type": "string",
+            "description": "With own true or personal true: the hours in which their computer may be used, by its own clock, as 20:00-06:00. Only if the person named them. It is not sent with the check. It stands in the Start page's link and in the line that lends the computer."
           },
           "workspace-id": {
-            "type": "string",
-            "description": "Original data.workspace.id from rightnow_whoami, never the browser's."
+            "type": "string"
           },
           "personal": {
             "type": "boolean",
-            "description": "Only if the person says it is their own computer, for their own use."
+            "description": "A run for their own use on their own computer's GPU. A machine that they rent counts as theirs. Only if the person says so."
           },
           "body-sha256": {
             "type": "string",
             "description": "data.body_sha256 of the preview the person said yes to."
           },
+          "wait": {
+            "type": "boolean",
+            "description": "Only after data.signature, as human.after_they_pressed names it, each time the person says that they are done."
+          },
+          "timeout": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 50
+          },
           "dry-run": {
             "type": "boolean",
-            "description": "Preview the check in data.body locally. No file, GPU, sign-in or service is read. Name the GPU type and count, without yours-today. Checks no workspace, fit or cost. Ask before sharing.",
+            "description": "Preview data.body locally, without yours-today. No file, GPU, sign-in or service is read. Checks no fit or cost. Ask before sharing.",
             "const": true
           }
         },
         "required": [
           "model",
           "gpu"
-        ],
-        "dependentRequired": {
-          "target-ms": [
-            "at-load"
-          ],
-          "at-load": [
-            "target-ms"
-          ],
-          "engine-version": [
-            "engine"
-          ],
-          "yours-today": [
-            "today-engine",
-            "today-engine-version"
-          ],
-          "today-gpu": [
-            "yours-today"
-          ],
-          "today-engine": [
-            "yours-today"
-          ],
-          "today-engine-version": [
-            "yours-today",
-            "today-engine"
-          ]
-        },
-        "if": {
-          "required": [
-            "count"
-          ]
-        },
-        "then": {
-          "properties": {
-            "gpu": {
-              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}\\s*){0,3}$"
-            }
-          }
-        },
-        "else": {
-          "properties": {
-            "gpu": {
-              "pattern": "^\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*(?:,\\s*[A-Za-z0-9][A-Za-z0-9_-]{0,31}:0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])\\s*){0,3}$|^here$"
-            }
-          }
-        },
-        "dependentSchemas": {
-          "dry-run": {
-            "properties": {
-              "gpu": {
-                "not": {
-                  "pattern": "(?:^|,)\\s*[hH][eE][rR][eE]\\s*(?:[,:]|$)"
-                }
-              }
-            }
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
+        ]
       },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_withdraw",
-      "title": "rightnow withdraw",
-      "description": "Give the person the run page (end_needs_person), where only they can withdraw an unpaid run. This sends nothing and needs no sign-in. The link does not check the workspace: ask them to check it and the run ID first. Withdrawal cannot be undone.",
+      "description": "Give the person the run page (end_needs_person), where only they can withdraw an unpaid run. This sends nothing and needs no sign-in. Signed in, it reads the run first. Ask them to check the workspace and the run ID first. Withdrawal cannot be undone.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "id": {
-            "type": "string",
-            "description": "The run's id (rightnow_runs, data.items[].id).",
-            "minLength": 1
+            "type": "string"
           },
           "workspace": {
-            "type": "string",
-            "description": "For the status check only."
+            "type": "string"
           },
           "workspace-id": {
-            "type": "string",
-            "description": "For the status check only."
+            "type": "string"
           }
         },
         "required": [
           "id"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
+        "openWorldHint": true
       }
     },
     {
       "name": "rightnow_stop",
-      "title": "rightnow stop",
-      "description": "Give the person the run page (end_needs_person), where only they can stop a run, if they want it stopped. Read rightnow_run first: a run that is over has nothing to stop. This sends nothing and stops nothing. The link does not check the workspace.",
+      "description": "Give the person the run page (end_needs_person), where only they can stop a run. This sends nothing and stops nothing. Signed in, it reads the run first. Ask them to check the workspace there.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "id": {
-            "type": "string",
-            "description": "The run's id (rightnow_runs, data.items[].id).",
-            "minLength": 1
+            "type": "string"
           },
           "workspace": {
-            "type": "string",
-            "description": "For the status check only."
+            "type": "string"
           },
           "workspace-id": {
-            "type": "string",
-            "description": "For the status check only."
+            "type": "string"
           }
         },
         "required": [
           "id"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
+        "openWorldHint": true
       }
     },
     {
       "name": "rightnow_runs",
-      "title": "rightnow runs",
       "description": "Ask first. List one page of optimization runs and whether each kit is ready. Confirm the exact run ID with the person before following it. Never pick a run by list position.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "workspace": {
-            "type": "string",
-            "description": "Original data.workspace.slug from rightnow_whoami."
+            "type": "string"
           },
           "workspace-id": {
-            "type": "string",
-            "description": "Original data.workspace.id from rightnow_whoami, never the browser link's."
+            "type": "string"
           },
           "limit": {
             "type": "integer",
@@ -1488,7 +909,15 @@
               "failed",
               "stopped",
               "cancelled",
-              "ended"
+              "ended",
+              "queued",
+              "running",
+              "needs you",
+              "stopping",
+              "on hold",
+              "paused",
+              "withdrawn",
+              "declined"
             ]
           },
           "after": {
@@ -1497,56 +926,26 @@
           }
         }
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_run",
-      "title": "rightnow run",
-      "description": "Read one run's GPUs, state, measurements, kit and page. Read data.changed with wait, data.outcome with until done. For a ready kit, use next for rightnow_kit_pull or rightnow_deploy on Linux GPUs. A local profile stays here: for the kit use a separate session without a profile, and ask before rightnow_whoami there. Stop unless the original workspace slug and API ID match.",
+      "description": "Read one run's GPUs, state, measurements, kit and page. Read data.changed with wait, data.outcome with until done. For a ready kit, use next for rightnow_kit_pull or rightnow_deploy on Linux GPUs. Stop unless the original workspace slug and API ID match.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "id": {
-            "type": "string",
-            "description": "The run id.",
-            "minLength": 1
+            "type": "string"
           },
           "workspace": {
-            "type": "string",
-            "description": "Original data.workspace.slug from rightnow_whoami."
+            "type": "string"
           },
           "workspace-id": {
-            "type": "string",
-            "description": "Original data.workspace.id from rightnow_whoami, never the browser link's."
+            "type": "string"
           },
           "status-only": {
             "type": "boolean",
@@ -1554,7 +953,7 @@
           },
           "revision": {
             "type": "string",
-            "description": "Expected 40-character commit. A missing or different one stops the read."
+            "description": "Expected 40-character commit. Another one stops the read."
           },
           "run-model-sha256": {
             "type": "string",
@@ -1562,11 +961,11 @@
           },
           "run-page-sha256": {
             "type": "string",
-            "description": "From the original run command. A changed or missing page stops the read."
+            "description": "From the original run command."
           },
           "run-settings": {
             "type": "string",
-            "description": "From the original run command. A mismatch stops the read."
+            "description": "From the original run command."
           },
           "wait": {
             "type": "boolean",
@@ -1574,17 +973,27 @@
           },
           "timeout": {
             "type": "number",
-            "description": "By default, one call waits at most 50 s. Give less for a client with a shorter deadline. More, to at most 600 s, only for a known longer one. Progress updates do not extend the deadline.",
+            "description": "By default, one call waits at most 50 s. More, to at most 600 s, only for a client that is known to wait so long.",
             "minimum": 1,
-            "maximum": 86400
+            "maximum": 600
           },
           "question-shown": {
             "type": "string",
             "description": "With wait: the question that was shown already, as next has it."
           },
+          "told": {
+            "type": "string",
+            "description": "With wait and until done: what the person has heard of the run already, as next has it.",
+            "enum": [
+              "press",
+              "gpu_started",
+              "first_faster",
+              "machine"
+            ]
+          },
           "until": {
             "type": "string",
-            "description": "done waits through progress until completion, a human step, payment clearing or timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still (show the run page). On question, show human, then run next. On data.review_required true only an approved settlement read may go on: next names rightnow_run for the same run and workspace, data.settled false, either data.step.code settling or data.kit_not_taken true, and a timeout or no outcome. Keep its arguments unchanged. Never retry Start or a status-only read. Never ask for a second payment while one clears. Resume payment and timeout waits only while data.settled is false.",
+            "description": "done waits for the end, a step of the person, a payment that clears or the timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still, and once data.settled is true. On question, do show_first and end your turn. On gpu_started or first_faster say data.say word for word and call next. Never ask for a second payment while one clears. With data.review_required true, stop and read rightnow_guide {mcp:true, part:4}.",
             "enum": [
               "done"
             ]
@@ -1605,53 +1014,24 @@
           ]
         }
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_pull",
-      "title": "rightnow kit pull",
-      "description": "Ask first. Download a paid kit, check its signature and every file, and unpack it. Installs nothing. A checked copy can be reused: data.local_only true means current access and updates were not checked. Sends no error code unless post is true.",
+      "description": "Ask first. Download a run's kit, check its signature and every file, and unpack it. Installs nothing. data.local_only true: a checked copy was reused, without asking RightNow. Sends no error code unless post is true.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "id": {
-            "type": "string",
-            "description": "The run id.",
-            "minLength": 1
+            "type": "string"
           },
           "dir": {
             "type": "string",
-            "description": "Absolute kit home on the GPU machine. Later kits go beside it. Keep data.kit_dir for this exact copy.",
-            "minLength": 1
+            "description": "Absolute kit home on the GPU machine. Keep data.kit_dir for this exact copy."
           },
           "gpu": {
             "type": "string",
@@ -1659,31 +1039,28 @@
           },
           "expect-kit": {
             "type": "string",
-            "description": "Kit ID selected on the run. If it changed, stop and review the run again."
+            "description": "Kit ID selected on the run. If it changed, stop and review the run."
           },
           "refresh": {
             "type": "boolean",
-            "description": "Ask RightNow for the current kit even with a checked copy. Not with a local profile."
+            "description": "Ask for the current kit even with a checked copy."
           },
           "post": {
             "type": "boolean",
-            "description": "Only with a separate yes: tell RightNow the error code of a refused kit. Not with no-send, workspace or workspace-id."
+            "description": "Only with a separate yes: tell RightNow the error code of a refused kit."
           },
           "no-send": {
-            "type": "boolean",
-            "description": "The default. Changes nothing."
+            "type": "boolean"
           },
           "workspace": {
-            "type": "string",
-            "description": "Original data.workspace.slug from rightnow_whoami."
+            "type": "string"
           },
           "workspace-id": {
-            "type": "string",
-            "description": "Original data.workspace.id from rightnow_whoami, never the browser link's."
+            "type": "string"
           },
           "shared": {
             "type": "boolean",
-            "description": "Ask first. Lets other users on this machine read the kit."
+            "description": "Ask first. Lets other users here read the kit."
           }
         },
         "required": [
@@ -1691,66 +1068,36 @@
           "dir"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_logs",
-      "title": "rightnow logs",
-      "description": "Read log events with their steps. Filters run after tail or limit and can hide failures (data.filtered_failures). Keep them across reads. For status and page use rightnow_run.",
+      "description": "Read log events with their steps. Filters run after tail or limit and can hide failures (data.filtered_failures). For status use rightnow_run.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "id": {
-            "type": "string",
-            "description": "The run id (rightnow_runs, data.items[].id).",
-            "minLength": 1
+            "type": "string"
           },
           "workspace": {
-            "type": "string",
-            "description": "Original data.workspace.slug from rightnow_whoami."
+            "type": "string"
           },
           "workspace-id": {
-            "type": "string",
-            "description": "Original data.workspace.id from rightnow_whoami, never the browser link's."
+            "type": "string"
           },
           "poll-after": {
             "type": "number",
-            "description": "If the host cannot wait: the previous data.poll_after_s, for one delayed read with the same arguments. Never shorten a pause or wait twice.",
+            "description": "If the host cannot wait: the previous data.poll_after_s, for one delayed read.",
             "minimum": 1,
             "maximum": 30
           },
           "stage": {
             "type": "string",
-            "description": "Failures, skips and unknown stages always stay.",
+            "description": "Failures and skips always stay.",
             "enum": [
               "queued",
               "preparing",
@@ -1772,7 +1119,7 @@
           },
           "since": {
             "type": "string",
-            "description": "From this UTC time, e.g. 2026-01-01T12:00:00Z. data.missing_time counts events without one."
+            "description": "From this UTC time: 2026-01-01T12:00:00Z."
           },
           "until": {
             "type": "string",
@@ -1780,11 +1127,11 @@
           },
           "search": {
             "type": "string",
-            "description": "In stage, step, status, source, code, class or action. Up to 64 ASCII letters, digits, spaces or underscores."
+            "description": "Up to 64 ASCII letters, digits, spaces or underscores."
           },
           "tail": {
             "type": "integer",
-            "description": "Last N events (the first read defaults to 100). data.left_out counts earlier ones.",
+            "description": "Last N events (the first read defaults to 100).",
             "minimum": 1,
             "maximum": 1000
           },
@@ -1796,7 +1143,7 @@
           },
           "after": {
             "type": "string",
-            "description": "data.next unchanged, after data.poll_after_s seconds. Reads up to 1000 events in order. Stop on null."
+            "description": "data.next unchanged, after data.poll_after_s seconds. Stop on null."
           }
         },
         "required": [
@@ -1808,48 +1155,21 @@
           ]
         }
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_status",
-      "title": "rightnow kit status",
       "description": "Ask before reading local kits and model metadata. saved_check is historical. No service or GPU probe, download or switch.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "Kit home. For progress or warm-id, the exact data.kit_dir.",
-            "minLength": 1
+            "description": "Kit home, or a kit folder in it. For progress or warm-id, the exact data.kit_dir."
           },
           "progress": {
             "type": "boolean",
@@ -1865,7 +1185,7 @@
           },
           "poll-after": {
             "type": "number",
-            "description": "Seconds before reading process or progress.",
+            "description": "Seconds before one read. Only with progress or process.",
             "minimum": 1,
             "maximum": 30
           },
@@ -1875,151 +1195,54 @@
             "minLength": 1
           }
         },
-        "if": {
-          "required": [
-            "progress"
-          ],
-          "properties": {
-            "progress": {
-              "const": true
-            }
-          }
-        },
-        "then": {
-          "properties": {
-            "history": {
-              "const": false
-            },
-            "process": {
-              "const": false
-            }
-          }
-        },
-        "else": {
-          "dependentSchemas": {
-            "poll-after": {
-              "required": [
-                "process"
-              ],
-              "properties": {
-                "process": {
-                  "const": true
-                },
-                "history": {
-                  "const": false
-                }
-              }
-            }
-          }
-        },
         "required": [
           "dir"
-        ],
-        "dependentSchemas": {
-          "warm-id": {
-            "maxProperties": 2
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
+        ]
       },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_check",
-      "title": "rightnow kit check",
-      "description": "Check a pulled kit's signature, every file's size and sha256, and whether it fits this machine. Runs nothing. A fit describes compatibility only. model_matches compares only a folder name. rightnow_kit_verify checks the weights and speed.",
+      "description": "Check a pulled kit's signature and every file, and whether it fits this machine. Runs nothing. A fit describes compatibility only. rightnow_kit_verify checks the weights and speed.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
-            "minLength": 1
+            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection."
           },
           "model": {
             "type": "string",
-            "description": "Weights folder to name-check (default RIGHTNOW_MODEL_DIR, then MODEL, then the Hugging Face cache). For a private kit, exactly the files your order selected. Never sent."
+            "description": "Weights folder, compared by name only. For a private kit, exactly the files your order selected. Never sent."
           }
         },
         "required": [
           "dir"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_manifest",
-      "title": "rightnow kit manifest",
-      "description": "Print a Kubernetes Deployment and Service. Applies nothing. Untested on GPUs. The image needs python3 and a numeric non-root user. Optimized pods also need the signed CLI and space in /tmp, and verify on their GPUs before serving on every restart. No automatic rollback on a stall. Keep kit and model volumes unchanged to restore a revision.",
+      "description": "Print a Kubernetes Deployment and Service. Applies nothing. Untested on GPUs. The image needs python3 and a numeric non-root user, and for an optimized kit the signed CLI and space in /tmp. Such pods verify on their GPUs at every restart before they serve. No automatic rollback on a stall.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
-            "minLength": 1
+            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection."
           },
           "image": {
             "type": "string",
-            "description": "Engine image, registry/repo@sha256:DIGEST. Mirror first for an offline cluster.",
-            "minLength": 1
+            "description": "Engine image, registry/repo@sha256:DIGEST."
           },
           "name": {
             "type": "string",
@@ -2031,22 +1254,21 @@
           },
           "replicas": {
             "type": "integer",
-            "description": "Number of pods.",
             "minimum": 1,
             "maximum": 64,
             "default": 1
           },
           "kit-claim": {
             "type": "string",
-            "description": "Read-only, immutable PersistentVolumeClaim (default rightnow-kit) with the hidden manifest and signature. No reports, links or extra files."
+            "description": "Read-only claim with the whole pulled kit and nothing else (default rightnow-kit)."
           },
           "model-claim": {
             "type": "string",
-            "description": "PersistentVolumeClaim with the weights (default rightnow-model), mounted read only."
+            "description": "Read-only claim with the weights (default rightnow-model)."
           },
           "cli": {
             "type": "string",
-            "description": "Absolute signed CLI path in the image (default /usr/local/bin/rightnow)."
+            "description": "The signed CLI in the image (default /usr/local/bin/rightnow)."
           }
         },
         "required": [
@@ -2054,56 +1276,29 @@
           "image"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_warm",
-      "title": "rightnow kit warm",
       "description": "Ask first. Run the kit's warm step on this GPU once, before traffic. A private kit warms only after its own verify passed on the model folder.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
-            "minLength": 1
+            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection."
           },
           "model": {
             "type": "string",
-            "description": "Local weights folder (default RIGHTNOW_MODEL_DIR, then MODEL). Never sent."
+            "description": "Local weights folder. Never sent."
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle, with no engine or server running. If unsure, stop."
+            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle. If unsure, stop."
           },
           "session-warm": {
             "type": "boolean",
@@ -2113,125 +1308,68 @@
         },
         "required": [
           "dir"
-        ],
-        "dependentSchemas": {
-          "session-warm": {
-            "required": [
-              "model"
-            ]
-          }
-        }
-      },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
+        ]
       },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_serve",
-      "title": "rightnow kit serve",
-      "description": "Preview serving this kit. Runs nothing here. Stop on data.verify_needed or an unconfirmed model. Offer the line only when the latest rightnow_kit_verify lists rightnow_kit_serve in next. Only after explicit approval of these exact kit and model folders, show data.line unchanged for the person's process manager. Never run it yourself. Never substitute data.engine_line. It skips the kit checks. data.health_url is the health endpoint.",
+      "description": "Preview serving this kit. Runs nothing here. Stop on data.verify_needed or an unconfirmed model. Offer the line only when the latest rightnow_kit_verify lists rightnow_kit_serve in next. Only after explicit approval of these exact kit and model folders, show data.line unchanged for the person's process manager. Never run it yourself. Never substitute data.engine_line. It skips the kit checks.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
-            "minLength": 1
+            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection."
           },
           "model": {
             "type": "string",
-            "description": "Local weights folder (default RIGHTNOW_MODEL_DIR, then MODEL). Never sent."
+            "description": "Local weights folder. Never sent."
+          },
+          "second": {
+            "type": "string",
+            "description": "Only for a kit that names a second model (rightnow_kit_check says so): its folder."
           }
         },
         "required": [
           "dir"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_verify",
-      "title": "rightnow kit verify",
-      "description": "Ask first. Start the kit's own check in the background on this Linux machine. Then call it with {dir, model, last:true} until data.state is not running. Sends nothing unless post is true. Only data.posted true confirms receipt. Treat copy_unconfirmed as history only: never offer Send or Serve for it. Never resend automatically. Only post_recovery set to review_required permits one separately approved retry, with retry-report. Before each approved send or retry, repeat rightnow_whoami on that machine. Require data.kit_key null and the original data.workspace.id and data.workspace.slug, or stop.",
+      "description": "Ask first. Start the kit's own check in the background on this Linux machine. Then call it with {dir, model, last:true} until data.state is not running. Sends nothing unless post is true. Only data.posted true confirms receipt. On copy_unconfirmed never offer Send or Serve. Never resend automatically: only post_recovery review_required permits one separately approved retry, with retry-report. Before each approved send or retry, repeat rightnow_whoami on that machine. Require data.kit_key null and the original workspace, or stop.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection. For an update, data.new_kit.dir from rightnow_update.",
-            "minLength": 1
+            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection. For an update, data.new_kit.dir."
           },
           "model": {
             "type": "string",
-            "description": "Local weights folder (default RIGHTNOW_MODEL_DIR, then MODEL). Never sent."
+            "description": "Local weights folder. Never sent."
           },
           "post": {
             "type": "boolean",
-            "description": "Send the numbers (numbers, counts and closed words only) to the run. data.post is this choice, unknown if data.post_unrecorded is true."
+            "description": "Only with a separate yes: send the numbers (numbers, counts and closed words only) to the run."
           },
           "last": {
             "type": "boolean",
-            "description": "Read the running check or the saved result. Measures nothing. Include model to check the saved result against the approved folder. If missing, confirm the original machine, system account, cache and kit copy. A new check needs separate approval and idle GPUs."
+            "description": "Read the running check or the saved result, with model. Measures nothing. A new check needs separate approval and idle GPUs."
           },
           "report-sha256": {
             "type": "string",
-            "description": "The exact data.sha256 the person reviewed. A changed report needs a new review. For recovery, keep the original workspace, run, key and identical bytes."
+            "description": "The exact data.sha256 the person reviewed. A changed report needs a new review."
           },
           "retry-report": {
             "type": "boolean",
@@ -2239,23 +1377,54 @@
           },
           "workspace": {
             "type": "string",
-            "description": "For an approved saved report only: the original slug."
+            "description": "For an approved saved report only."
           },
           "workspace-id": {
             "type": "string",
-            "description": "For an approved saved report only: the original data.workspace.id."
+            "description": "For an approved saved report only."
           },
           "no-send": {
-            "type": "boolean",
-            "description": "Send nothing. Not with post, report-sha256 or retry-report."
+            "type": "boolean"
           },
-          "detach": {
+          "whole": {
             "type": "boolean",
-            "description": "Leave it out. A verify always starts in the background here."
+            "description": "The whole test, not the first look. It takes longer. Only its result can be sent."
+          },
+          "second": {
+            "type": "string",
+            "description": "Only for a kit that names a second model (rightnow_kit_check says so): its folder."
+          },
+          "sounds": {
+            "type": "string",
+            "description": "Only for a kit whose model hears (rightnow_kit_check says so): a folder with one folder a language, such as en, of 16-bit WAV files of two seconds or more. They never leave this machine or enter a report."
+          },
+          "requests": {
+            "type": "string",
+            "description": "The kit beside the original on the person's own examples: a folder of pictures, texts or what else it reads. Ask the person for it. Only for a kit whose rightnow_kit_check gives takes_requests, which says the files it takes. Never open, copy or send them."
+          },
+          "table": {
+            "type": "string",
+            "description": "With requests: a new .csv file for a table, a line for each example by its number."
+          },
+          "table-names": {
+            "type": "boolean",
+            "description": "With table, only if the person asks: the examples' names too."
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle, with no engine or server running. If unsure, stop."
+            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle. If unsure, stop."
+          },
+          "beside": {
+            "type": "string",
+            "description": "A first look beside the server that already runs here, as http://127.0.0.1:8000. It gets made-up requests. The first call only gives data.ask, the question for the person. No figure of this look is sent."
+          },
+          "key-from": {
+            "type": "string",
+            "description": "With beside: the name of the variable that holds that server's key, never the key."
+          },
+          "agreed": {
+            "type": "string",
+            "description": "With beside, only after the person said yes to data.ask: the code that call gave as agreed."
           }
         },
         "required": [
@@ -2283,100 +1452,84 @@
           ]
         }
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_kit_rollback",
-      "title": "rightnow kit rollback",
-      "description": "Preview starting the stock engine. Runs nothing here. This does not restore a previous kit or stop a running service. Confirm the port is free and ask separately first. Only after explicit approval of these exact kit and model folders, show data.line unchanged for the person's process manager. Never run it yourself. Never substitute data.engine_line. It skips the kit checks. data.health_url is the health endpoint.",
+      "description": "Preview starting the stock engine. Runs nothing here. This restores no previous kit and stops no service. Confirm the port is free and ask separately first. Only after explicit approval of these exact kit and model folders, show data.line unchanged for the person's process manager. Never run it yourself. Never substitute data.engine_line. It skips the kit checks.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection.",
-            "minLength": 1
+            "description": "data.kit_dir from rightnow_kit_pull. A kit home follows the current selection."
           },
           "model": {
             "type": "string",
-            "description": "Local weights folder (default RIGHTNOW_MODEL_DIR, then MODEL). Never sent."
+            "description": "Local weights folder. Never sent."
           }
         },
         "required": [
           "dir"
         ]
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
-        "idempotentHint": true,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "rightnow_kit_pack",
+      "description": "Ask first. Put a kit into one file for a computer without internet: the kit as signed, the RightNow CLI for that computer with its signature checked, and a page. data.unpack_line unpacks and checks it there. Show data.bring: what else that computer needs. No sign-in, key or computer name goes in.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "kit": {
+            "type": "string",
+            "description": "Run id (downloads the kit first), or data.kit_dir from rightnow_kit_pull."
+          },
+          "out": {
+            "type": "string",
+            "description": "Absolute path of the file to write (default: beside the kit's folder). Never replaces one."
+          },
+          "arch": {
+            "type": "string",
+            "description": "Processor of that computer, where the kit does not name it (default x64).",
+            "enum": [
+              "x64",
+              "arm64"
+            ]
+          },
+          "workspace": {
+            "type": "string"
+          },
+          "workspace-id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kit"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_deploy",
-      "title": "rightnow deploy",
-      "description": "Pull, check, warm and verify a paid kit on this Linux machine. Get approval for the download and GPU use first. Sends no measurement and no error report unless post is true, which needs its own yes. While data.state is verifying, wait data.poll_after_s seconds and use the returned next arguments unchanged. Stop on kit_os, kit_does_not_fit, needs_free_gpu or data.state not_verified. Only the person frees GPUs. This tool never starts or stops a service or moves traffic.",
+      "description": "Pull and check the kit of a run on this Linux machine. A kit with its own test is not tested here: next names that line. One of the older form is warmed and verified. Get approval for the download and GPU use first. Sends no measurement and no error report unless post is true, which needs its own yes. While data.state is verifying, wait data.poll_after_s seconds and use the returned next arguments unchanged. Stop on an error or data.state not_verified. Only the person frees GPUs. This tool never starts or stops a service or moves traffic.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "id": {
-            "type": "string",
-            "description": "The run id.",
-            "minLength": 1
+            "type": "string"
           },
           "dir": {
             "type": "string",
@@ -2384,11 +1537,11 @@
           },
           "model": {
             "type": "string",
-            "description": "Local weights folder (default: the one rightnow_kit_check finds). Never downloaded."
+            "description": "Local weights folder (default: the one found here). Never downloaded."
           },
           "expect-kit": {
             "type": "string",
-            "description": "Kit ID selected on the run. If it changed, stop and review the run again."
+            "description": "Kit ID selected on the run. If it changed, stop and review the run."
           },
           "resume-kit": {
             "type": "string",
@@ -2396,7 +1549,7 @@
           },
           "background-warm": {
             "type": "boolean",
-            "description": "Ask first. A public kit warms up and verifies in one background process, even after disconnect. First call only."
+            "description": "Ask first. A public kit warms up and verifies in the background, even after disconnect. First call only."
           },
           "gpu": {
             "type": "string",
@@ -2404,30 +1557,26 @@
           },
           "on": {
             "type": "string",
-            "description": "This machine. Can be left out.",
             "enum": [
               "here"
             ]
           },
           "post": {
             "type": "boolean",
-            "description": "Only with a separate yes: send the new verification's measurements, or an error code on a failure, to the run. Not with no-send, workspace, workspace-id or resume-kit."
+            "description": "Only with a separate yes: send the new verification's measurements, or an error code on a failure, to the run."
           },
           "no-send": {
-            "type": "boolean",
-            "description": "The default. Changes nothing. A running verification keeps its choice."
+            "type": "boolean"
           },
           "workspace": {
-            "type": "string",
-            "description": "Original data.workspace.slug from rightnow_whoami."
+            "type": "string"
           },
           "workspace-id": {
-            "type": "string",
-            "description": "Original data.workspace.id from rightnow_whoami, never the browser link's."
+            "type": "string"
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle, with no engine or server running. If unsure, stop."
+            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle. If unsure, stop."
           }
         },
         "required": [
@@ -2440,60 +1589,33 @@
           ]
         }
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     },
     {
       "name": "rightnow_update",
-      "title": "rightnow update",
-      "description": "Start with check:true and show both kit IDs. Sends no number and no error code unless post is true, which needs its own yes. For data.prior_check, follow next to read the original check. Only after failure or interruption and fresh GPU approval, use data.retry_check.arguments unchanged. Only with download and GPU approval, use data.take.arguments unchanged: the new kit goes beside the current one. While verifying, poll rightnow_kit_verify {dir:data.new_kit.dir, model, last:true}. Never count no-verify as a pass. Only after a pass and a separate yes to switch, use the original data.finish.arguments unchanged.",
+      "description": "Start with check:true and show both kit IDs. Sends no number and no error code unless post is true, which needs its own yes. Only with download and GPU approval, use data.take.arguments unchanged. While verifying, poll rightnow_kit_verify {dir:data.new_kit.dir, model, last:true}. Only after failure or interruption and fresh GPU approval, use data.retry_check.arguments unchanged. Never count no-verify as a pass. Only after a pass and a separate yes to switch, use the original data.finish.arguments unchanged.",
       "inputSchema": {
         "type": "object",
-        "additionalProperties": false,
         "properties": {
           "dir": {
             "type": "string",
-            "description": "Current kit folder (kit-<id>) or its home. The exact folder for a change.",
-            "minLength": 1
+            "description": "Current kit folder (kit-<id>) or its home. The exact folder for a change."
           },
           "model": {
             "type": "string",
-            "description": "Local weights folder (default RIGHTNOW_MODEL_DIR, then MODEL). Never sent."
+            "description": "Local weights folder. Never sent."
           },
           "check": {
             "type": "boolean",
-            "description": "Look for updates. No download, verification or change. Stop on data.update_blocked."
+            "description": "Look for updates, change nothing. Stop on data.update_blocked."
           },
           "back": {
             "type": "boolean",
-            "description": "Ask first. Restore the previous selection, with its verified model. Running services stay unchanged. Check the GPU before Serve. With an unknown GPU, only the exact checked optimized selection. Private kits need their own pass on that folder."
+            "description": "Ask first. Restore the previous selection, with its verified model. Running services stay unchanged."
           },
           "expect-previous": {
             "type": "string",
@@ -2513,7 +1635,7 @@
           },
           "retry-check": {
             "type": "boolean",
-            "description": "From data.retry_check, after the person reviewed the failed or interrupted result."
+            "description": "From data.retry_check, after the person reviewed that result."
           },
           "finish-update": {
             "type": "string",
@@ -2521,19 +1643,14 @@
           },
           "no-verify": {
             "type": "boolean",
-            "description": "Skip only the fresh check. An optimized kit must already have passed its own verification on the same unchanged model folder. The warm step can still run."
+            "description": "Skip only the fresh check. An optimized kit must already have passed its own verification on the same unchanged model folder."
           },
           "no-send": {
-            "type": "boolean",
-            "description": "The default. Changes nothing. Prior sends can finish."
+            "type": "boolean"
           },
           "post": {
             "type": "boolean",
             "description": "Only with a separate yes: send the new kit's numbers, or an error code on a failure, to the run."
-          },
-          "detach": {
-            "type": "boolean",
-            "description": "Leave it out. Verification always runs in the background here."
           },
           "background-warm": {
             "type": "boolean",
@@ -2541,11 +1658,11 @@
           },
           "allow_unread_gpus": {
             "type": "boolean",
-            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle, with no engine or server running. If unsure, stop."
+            "description": "Only after gpu_unread, on a clear yes that these GPUs are idle. If unsure, stop."
           },
           "shared": {
             "type": "boolean",
-            "description": "Ask first. Lets other users on this machine read the kit."
+            "description": "Ask first. Lets other users here read the kit."
           }
         },
         "required": [
@@ -2570,33 +1687,9 @@
           ]
         }
       },
-      "outputSchema": {
-        "type": "object",
-        "required": [
-          "schema",
-          "ok",
-          "command",
-          "exit"
-        ],
-        "properties": {
-          "schema": {
-            "const": "rightnow-cli-result.v1"
-          },
-          "ok": {
-            "type": "boolean"
-          },
-          "command": {
-            "type": "string"
-          },
-          "exit": {
-            "type": "integer"
-          }
-        }
-      },
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
-        "idempotentHint": false,
         "openWorldHint": true
       }
     }

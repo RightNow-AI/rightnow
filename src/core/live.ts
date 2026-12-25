@@ -12,17 +12,23 @@ import { colourOn, marks, paintLines } from "./style.ts";
  * It is drawn only where a person watches: stderr is a terminal, --json is off, TERM is not dumb, and the CLI is not in
  * a coding agent's shell or sandbox, whose terminal would keep every frame. Colour is not its gate: NO_COLOR keeps the
  * motion and drops the dim.
+ *
+ * A window has one bottom row. Where two halves of one command each have such a line (a run that is followed while a piece of
+ * it works on this very computer), the newest one that says something is drawn and the others wait. Whoever prints a line that
+ * stays and has no moving line of its own prints it through beside(), and a question has the row for itself (still()).
  */
 
 /** Where the line is drawn: stderr itself by default, with no newline added, its width, and whether it is a terminal. */
 export interface LiveTerminal {
   write(s: string): void;
   columns(): number | undefined;
+  /** How many lines it shows, for what is taller than one (pick.ts). */
+  rows?(): number | undefined;
   tty(): boolean;
 }
 
 // A terminal measures cells. Never leave half a grapheme on a narrow screen.
-function clipFrame(line: string, columns: number): string {
+export function clipFrame(line: string, columns: number): string {
   if (Bun.stringWidth(line) <= columns) return line;
   let fit = "";
   let room = columns;
@@ -34,7 +40,7 @@ function clipFrame(line: string, columns: number): string {
   return fit;
 }
 
-const STDERR: LiveTerminal = {
+export const STDERR: LiveTerminal = {
   write: (s) => {
     try {
       process.stderr.write(s);
@@ -43,6 +49,7 @@ const STDERR: LiveTerminal = {
     }
   },
   columns: () => process.stderr.columns,
+  rows: () => process.stderr.rows,
   tty: () => process.stderr.isTTY === true,
 };
 
@@ -81,8 +88,11 @@ export function motionOn(io: Io, env: Record<string, string | undefined> = proce
 export interface LiveLine {
   /** Whether the line is drawn at all. When false every call does nothing. */
   readonly on: boolean;
-  /** What the line says, asked again at each frame: `frame` is the spinner's character for that frame. null: no line. */
-  set(text: ((frame: string) => string) | null): void;
+  /**
+   * What the line says, asked again at each frame: `frame` is the spinner's character for that frame. null: no line. `end`
+   * stands behind it and is never cut, whatever the width is: what Ctrl-C does now has to be read whole. "" says nothing.
+   */
+  set(text: ((frame: string) => string) | null, end?: () => string): void;
   /** Erase the line, so a line that stays can be printed where it was. draw() puts it back below that line. */
   clear(): void;
   /** Draw the line now. */
@@ -92,6 +102,57 @@ export interface LiveLine {
 }
 
 const OFF: LiveLine = { on: false, set() {}, clear() {}, draw() {}, stop() {} };
+
+/** Every line that is not stopped, the newest last, with the terminal that it is drawn on. */
+const lines: { term: LiveTerminal; says(): boolean; clear(): void; draw(): void }[] = [];
+const top = (term: LiveTerminal) => lines.findLast(l => l.term === term && l.says());
+/** The questions that are open on a terminal, and what was to be printed there meanwhile. */
+const questions = new Map<LiveTerminal, { open: number; waits: (() => void)[] }>();
+
+/** A line that stays, from whoever has no moving line of its own: what moves is erased first and stands below it again. While a question is open it waits for the answer. */
+export function beside(print: () => void, term: LiveTerminal = STDERR): void {
+  const asked = questions.get(term);
+  if (asked) return void asked.waits.push(print);
+  const up = top(term);
+  up?.clear();
+  print();
+  up?.draw();
+}
+/** The same at once, also while a question is open: for what cannot wait for its answer. */
+export function atOnce(print: () => void, term: LiveTerminal = STDERR): void {
+  const up = top(term);
+  up?.clear();
+  print();
+  up?.draw();
+}
+
+/** While `does` goes on nothing moves on that terminal and no other line is printed into it: a question stands there. */
+export async function still<T>(does: () => Promise<T>, term: LiveTerminal = STDERR): Promise<T> {
+  const asked = questions.get(term) ?? { open: 0, waits: [] };
+  questions.set(term, asked);
+  asked.open++;
+  top(term)?.clear();
+  try {
+    return await does();
+  } finally {
+    if (--asked.open === 0) {
+      questions.delete(term);
+      for (const print of asked.waits) print();
+      top(term)?.draw();
+    }
+  }
+}
+
+/** The time at the end of a line, with the two spaces or more that part it from what it is the time of. */
+const CLOCK = / {2,}\S(?:\S| (?! )){0,13}$/;
+/** `end` whole, then the time, and as much of the rest as the width leaves. A terminal too narrow for more shows the end alone. */
+function fitted(line: string, end: string, columns: number | undefined): string {
+  if (end === "") return columns === undefined ? line : clipFrame(line, columns);
+  const behind = `   ${end}`;
+  if (columns === undefined) return line + behind;
+  const room = columns - Bun.stringWidth(behind), time = CLOCK.exec(line)?.[0] ?? "", name = room - Bun.stringWidth(time);
+  return room < 8 ? clipFrame(end, columns) : Bun.stringWidth(line) <= room || name < 8 ? clipFrame(line, room) + behind : clipFrame(line.slice(0, line.length - time.length), name) + time + behind;
+}
 
 /**
  * The live line for `io`, ticking every FRAME_MS. A line that names the person's step (it starts with the person's
@@ -107,6 +168,7 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
   const colour = colourOn(true, env);
   const paint = (s: string): string => (!colour ? s : s.trimStart().startsWith(`${m.wait} `) ? paintLines(s, true, m) : `\u001b[2m${s}\u001b[0m`);
   let text: ((frame: string) => string) | null = null;
+  let end: (() => string) | undefined;
   let frame = 0;
   let drawn = false;
   let prior = "";
@@ -118,29 +180,38 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
     prior = "";
   };
   const draw = (): void => {
-    if (stopped || text === null) return;
-    const plain = text(frames[frame % frames.length]!).replace(/[\r\n]+/g, " ");
+    if (stopped || text === null || questions.has(term) || top(term) !== me) return;
+    const oneLine = (x: string): string => x.replace(/[\r\n]+/g, " ");
     const width = term.columns();
     if (width !== undefined && width < 2) return clear();
-    const fit = width === undefined ? plain : clipFrame(plain, width - 1);
+    const fit = fitted(oneLine(text(frames[frame % frames.length]!)), oneLine(end?.() ?? ""), width === undefined ? undefined : width - 1);
     if (drawn && prior === fit) return;
     prior = fit;
     term.write(`${ERASE}${paint(fit)}`);
     drawn = true;
   };
+  const me = { term, says: () => text !== null, clear, draw };
+  lines.push(me);
   const stopTicker = (o.ticker ?? realTicker)(() => {
     frame++;
-    draw();
+    // A line that cannot be drawn is no fault of what goes on behind it.
+    try { draw(); } catch { /* the next one may */ }
   }, FRAME_MS);
   // A process that ends while the line is up (an exit from anywhere) leaves no half line behind its last output.
   const atExit = (): void => clear();
   process.once("exit", atExit);
   return {
     on: true,
-    set(t) {
+    set(t, e) {
       text = t;
-      if (t === null) clear();
-      else draw();
+      end = e;
+      if (t === null) {
+        clear();
+        top(term)?.draw();
+        return;
+      }
+      if (top(term) === me) for (const other of lines) if (other !== me && other.term === term) other.clear();
+      draw();
     },
     clear,
     draw,
@@ -150,6 +221,19 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
       stopped = true;
       stopTicker();
       process.off("exit", atExit);
+      lines.splice(lines.indexOf(me), 1);
+      top(term)?.draw();
     },
   };
 }
+
+/** What Ctrl-C does at each moment of a window that lends this computer or follows a paid run (core/press.ts). The line that moves shows it whole at any width. */
+export const CTRL_C = {
+  ready: "Ctrl-C stops, nothing is ordered",
+  offered: "Ctrl-C takes this computer back, not the page",
+  /** A paid run stands here, and the person has not yet said that it goes on: a press ends this start and nothing of the run. */
+  waits: "Ctrl-C stops here, the paid run waits",
+  run: "Ctrl-C twice ends this paid run for good",
+  /** A sign-in by itself, with no order behind it. */
+  login: "Ctrl-C stops",
+} as const;

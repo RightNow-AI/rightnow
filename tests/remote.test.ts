@@ -10,6 +10,7 @@ import { defaultLabel, inCi, poll, start } from "../src/auth/login.ts";
 import { store, type Vault } from "../src/auth/store.ts";
 import { handle } from "../src/mcp.ts";
 import { fakeApi, makeKit, stdFiles, type Fake } from "./fake-api.ts";
+import { expectPreview } from "./over-mcp.ts";
 
 /** Every network command, run as the binary would run, against the local fake API. Nothing leaves this machine. */
 
@@ -106,8 +107,8 @@ describe("sign-in", () => {
       const first = JSON.parse(initial.out);
       expect(first.error).toMatchObject({ code: "workspace_confirmation_required", retry_safe: false, exit: 4,
         data: { workspace: { id: "ws_test01", slug: "studio" }, model_sent: false } });
-      expect(first.next).toBeUndefined();
-      expect(initial.out + initial.err).not.toContain(model);
+      expectPreview(first.next, { model, gpu: "sample", count: 2, "workspace-id": "ws_test01" });
+      expect(JSON.stringify({ ...first, next: undefined }) + initial.err).not.toContain(model);
       expect(local.seen.map(c => c.path)).toEqual(["/me"]);
       // Separate invocation after the person confirms the workspace.
       const agreed = first.error.data.workspace;
@@ -116,7 +117,7 @@ describe("sign-in", () => {
       expect(local.seen.map(c => c.path)).toEqual(["/me", "/me", "/check", "/catalog"]);
       expect(local.checks).toHaveLength(1);
       expect(local.checks[0]).toMatchObject({ hf_repo: model, gpu_kind: "sample", gpu_count: 2 });
-      expect(JSON.parse(second.out).next[0].arguments).toMatchObject({ model, workspace: agreed.slug, "workspace-id": agreed.id });
+      expect(JSON.parse(second.out).next[0].arguments).toMatchObject({ model, "workspace-id": agreed.id });
       expect(local.orders).toHaveLength(0);
     } finally {
       local.stop();
@@ -266,13 +267,13 @@ describe("runs and traces", () => {
       api.runAnswers.set(id, { order: { gpu_vendor: "nvidia", gpu_name: "NVIDIA B200", gpu_count: 1, engine: null, engine_version: null } });
       const picked = await run("run", id);
       expect(picked.code).toBe(0);
-      expect(picked.out.split("\n").find((l) => l.startsWith(`${marks().going} measuring`))).toMatch(/ 1x B200$/);
+      expect(picked.out.split("\n").find((l) => l.startsWith(`${marks().going} running`))).toMatch(/ 1x B200$/);
       expect(picked.out).not.toContain("?");
       // No order members at all: the state alone.
       api.runAnswers.set(id, { order: {} });
       const bare = await run("run", id);
       expect(bare.code).toBe(0);
-      expect(bare.out.split("\n")).toContain(`${marks().going} measuring`);
+      expect(bare.out.split("\n")).toContain(`${marks().going} running`);
       expect(bare.out).not.toContain("?");
     } finally {
       api.runAnswers.delete(id);
@@ -336,7 +337,7 @@ describe("the security rules", () => {
       ["win32", String.raw`C:\npm\node_modules\rightnow-cli\node_modules\@rightnowai\cli-windows-x64\bin\rightnow.exe`, "rightnow-cli"],
       ["linux", "/usr/lib/node_modules/@rightnowai/cli/node_modules/@rightnowai/cli-linux-x64/bin/rightnow", "@rightnowai/cli"],
     ] as const) {
-      const command = `npm i -g ${pkg}@latest`;
+      const command = `npm install -g ${pkg}@latest`;
       expect(installExample(platform, {}, path).line).toBe(command);
       expect(upgradeGuide(platform, {}, path)).toEndWith("For a global npm install, run this.\n" + command);
       expect(upgradeAdvice(path)).toContain("the original npm package");
@@ -369,7 +370,7 @@ describe("the security rules", () => {
     const path = "/cache/_npx/123/node_modules/@rightnowai/cli-linux-x64/bin/rightnow";
     const help = upgradeGuide("linux", {}, path);
     expect(help).toStartWith("For a project or npx, use the original package in that context.\n");
-    expect(help).toEndWith("For a global npm install, run this.\nnpm i -g @rightnowai/cli@latest");
+    expect(help).toEndWith("For a global npm install, run this.\nnpm install -g @rightnowai/cli@latest");
     expect(upgradeAdvice(path)).not.toContain(" -g ");
     expect(upgradeAdvice(path)).not.toContain("@rightnowai");
   });
@@ -457,8 +458,8 @@ describe("the security rules", () => {
       expect(other.message + other.hint, JSON.stringify(over)).not.toMatch(/went back|returned/);
     }
     expect(none.message + none.hint).not.toContain("IGNORE");
-    // A fault that may be ours names the step first (run it again, then update), and the support page only last.
-    expect(toError(500, null).hint).toBe("Run the same command again in a minute. Still failing? " + upgradeAdvice());
+    // A fault that may be ours names the step first (run it again) and no update, and never the support page.
+    expect(toError(500, null).hint).toBe("Run the same command again in a few minutes. The fault is on RightNow's side, not on this machine.");
     expect(toError(500, null).hint).not.toContain("tell us");
     // Only a clearing lock or a valid opening time with no known lock gives a reason to wait.
     const lockPath = "/optimizations/run_x12345/kit";
@@ -704,7 +705,7 @@ describe("logout", () => {
     const r = await run("logout", "--json");
     expect(r.code).toBe(0);
     expect(JSON.parse(r.out).data).toEqual({ signed_out: true, revoked: null, revocation_requested: true,
-      end_session_url: "https://www.rightnowai.co/dashboard/settings/security#terminals" });
+      end_session_url: "https://www.rightnowai.co/dashboard/settings/cli#terminals" });
     expect(api.revoked.slice(before)).toEqual([saved.access_token, saved.refresh_token]);
     expect(r.out).not.toContain(saved.access_token);
     expect(r.out).not.toContain(saved.refresh_token);
@@ -761,7 +762,7 @@ describe("words a person reads (2.1.0)", () => {
       { ...base, id: "run_failed01", state: "failed", kit_state: "none", created_utc: "2026-12-04T10:00:00Z" },
     ] as never).split("\n");
     expect(lines[1]!.startsWith(`${m.going} run_nogain01 `)).toBe(true);
-    expect(lines[1]).toContain("no gain");
+    expect(lines[1]).toContain("no faster version found");
     expect(lines[2]!.startsWith(`${m.failed} run_failed01 `)).toBe(true);
     // In a terminal only the failed row is red: no gain stays plain.
     const painted = paintLines(lines.join("\n"), true, m).split("\n");
@@ -773,7 +774,7 @@ describe("words a person reads (2.1.0)", () => {
     const m = marks();
     const ell = m.done === "+" ? "..." : "…";
     const base = { engine: "vllm", engine_version: "0.11.0", waiting_on: "none", step: null } as const;
-    // Real run ids are UUIDs: with them every whole row is 136 characters.
+    // Real run ids are UUIDs: with them every whole row is 144 characters.
     const items = [
       { ...base, id: "9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d", model: "mistralai/Mistral-Small-3.2-24B-Instruct-2506", gpu_name: "NVIDIA B200", gpu_count: 1, state: "confirmed", kit_state: "ready", created_utc: "2026-12-05T10:00:00Z" },
       { ...base, id: "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b", model: "Qwen/Qwen3-8B", gpu_name: "NVIDIA H200", gpu_count: 2, state: "waiting", waiting_on: "review", kit_state: "locked", created_utc: "2026-12-04T09:30:00Z" },
@@ -782,11 +783,11 @@ describe("words a person reads (2.1.0)", () => {
     ];
     // No width (a pipe, a file, --json, MCP): every row whole, exactly as before.
     const whole = [
-      "  Run                                   Model                                          GPU      State            Kit       Created (UTC)",
-      `${m.done} 9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d  mistralai/Mistral-Small-3.2-24B-Instruct-2506  1x B200  confirmed        ready     12-05 10:00`,
-      `${m.going} 1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b  Qwen/Qwen3-8B                                  2x H200  waiting: review  -         12-04 09:30`,
-      `${m.going} 0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f  meta-llama/Llama-3.1-8B-Instruct               8x B200  confirmed        clearing  12-03 08:00`,
-      `${m.going} 5a4b3c2d-1e0f-4a1b-9c8d-7e6f5a4b3c2d  -                                              -        no gain          none      -`,
+      "  Run                                   Model                                          GPU      State                    Kit       Created (UTC)",
+      `${m.done} 9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d  mistralai/Mistral-Small-3.2-24B-Instruct-2506  1x B200  confirmed                ready     12-05 10:00`,
+      `${m.going} 1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b  Qwen/Qwen3-8B                                  2x H200  waiting: review          -         12-04 09:30`,
+      `${m.going} 0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f  meta-llama/Llama-3.1-8B-Instruct               8x B200  confirmed                clearing  12-03 08:00`,
+      `${m.going} 5a4b3c2d-1e0f-4a1b-9c8d-7e6f5a4b3c2d  -                                              -        no faster version found  none      -`,
     ].join("\n");
     expect(runsTable(items as never)).toBe(whole);
     expect(runsTable(items as never, 200)).toBe(whole);
@@ -800,13 +801,13 @@ describe("words a person reads (2.1.0)", () => {
     }
     // First Created goes, and every model stays whole.
     const t132 = runsTable(items as never, 132);
-    expect(t132.split("\n")[0]).toBe("  Run                                   Model                                          GPU      State            Kit");
+    expect(t132.split("\n")[0]).toBe("  Run                                   Model                                          GPU      State                    Kit");
     expect(t132).toContain("mistralai/Mistral-Small-3.2-24B-Instruct-2506");
     // Then the model is cut in the middle: its org/ part and its tail stay.
-    const t100 = runsTable(items as never, 100);
-    expect(t100).not.toContain("Created");
-    expect(t100).toMatch(new RegExp(`mistralai/[^ ]*${ell.replace(/\./g, "\\.")}[^ ]*-2506  1x B200`));
-    expect(t100).toContain("Qwen/Qwen3-8B");
+    const t112 = runsTable(items as never, 112);
+    expect(t112).not.toContain("Created");
+    expect(t112).toMatch(new RegExp(`mistralai/[^ ]*${ell.replace(/\./g, "\\.")}[^ ]*-2506  1x B200`));
+    expect(t112).toContain("Qwen/Qwen3-8B");
     // Then each run is a card of two lines: the mark, the whole id and the state, then the rest four spaces in.
     expect(runsTable(items as never, 80).split("\n")).toEqual([
       `${m.done} 9a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d  confirmed  kit ready`,
@@ -815,7 +816,7 @@ describe("words a person reads (2.1.0)", () => {
       "    Qwen/Qwen3-8B  2x H200  12-04 09:30 UTC",
       `${m.going} 0f6c1d2e-3b4a-4c5d-8e9f-0a1b2c3d4e5f  confirmed  kit clearing`,
       "    meta-llama/Llama-3.1-8B-Instruct  8x B200  12-03 08:00 UTC",
-      `${m.going} 5a4b3c2d-1e0f-4a1b-9c8d-7e6f5a4b3c2d  no gain  kit none`,
+      `${m.going} 5a4b3c2d-1e0f-4a1b-9c8d-7e6f5a4b3c2d  no faster version found  kit none`,
     ]);
     // At 60 a card's model is cut in the middle too, and a kit that does not fit beside the state moves down.
     const t60 = runsTable(items as never, 60).split("\n");

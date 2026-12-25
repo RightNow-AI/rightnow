@@ -8,6 +8,7 @@ import { humanLoginLine, nextLine, type Next } from "../core/output.ts";
 import { marks } from "../core/style.ts";
 import { configDir, keychainUnread, osVault, SAVE_HELD_MS, store, type Credentials, type Vault } from "./store.ts";
 import { forgetRunReferences } from "../profiles/run-record.ts";
+import { standsHere } from "../own/road.ts";
 
 /**
  * A signed-in session: the saved tokens, bound to the API address they came from. A token is sent only to that
@@ -44,7 +45,8 @@ export const isKitKey = (s: Pick<Session, "fixed" | "creds">): boolean => s.fixe
 /** The same, read before any session is made: a long step that would end in a send a kit key may not make. */
 export const kitKeySet = (env: Env): boolean => KIT_KEY.test(env.RIGHTNOW_TOKEN ?? "");
 const KIT_KEY_OPENS = /^\/(?:me|optimizations\/[^/]+\/kit)$/;
-const ASK_AN_OWNER = "Ask an owner of the workspace for a new one, and set it in your deploy system's secret store.";
+const WHERE_MADE = "An owner of the workspace makes one on the run's Kit page: Key for a server.";
+const ASK_AN_OWNER = "Ask an owner of the workspace for a new one: it is made on the run's Kit page: Key for a server. Set it in your deploy system's secret store.";
 
 /** What the CLI says itself, with nothing sent: RightNow would only refuse it, and count the refusal. */
 export const kitKeyOnly = (): CliError =>
@@ -53,9 +55,12 @@ export const kitKeyOnly = (): CliError =>
 /** The hint after a sign-in that failed on the server's side: start again, and update rightnow if it repeats. */
 export const SIGN_IN_AGAIN = writeLast(`${SIGN_IN_HINT} If it repeats, update rightnow with its installer.`);
 
-/** Server-chosen text shown in a terminal never carries control characters (no escape sequences). */
+/**
+ * Text that somebody else chose never carries a sign into a terminal that nobody sees: no control character (no escape
+ * sequence), none that turns the direction of the writing, and none that has no width, so a name reads as what it is.
+ */
 export function clean(s: string, max = 120): string {
-  return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?").slice(0, max);
+  return s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "?").slice(0, max);
 }
 
 export function toCredentials(base: string, body: unknown, now = Date.now()): Credentials {
@@ -88,8 +93,8 @@ export async function current(env: Env = process.env, vault: Vault | null = osVa
   const t = env.RIGHTNOW_TOKEN;
   if (t !== undefined && t !== "") {
     // A key cut short by a copy is said here: RightNow would only answer that it knows no such key.
-    if (t.startsWith("rnkit_") && !KIT_KEY.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN starts like a key for a server and is not a whole one.", "usage", "Set the whole key, or unset RIGHTNOW_TOKEN. Nothing was sent.");
-    if (!TOKEN.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN is not a token.", "usage", "Unset RIGHTNOW_TOKEN, or set a current one. Nothing was sent.");
+    if (t.startsWith("rnkit_") && !KIT_KEY.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN starts like a key for a server and is not a whole one.", "usage", `Set the whole key, or unset RIGHTNOW_TOKEN. Nothing was sent. A key is shown once, when it is made. ${WHERE_MADE}`);
+    if (!TOKEN.test(t)) throw new CliError("usage", "RIGHTNOW_TOKEN is not a token.", "usage", `Unset RIGHTNOW_TOKEN, or set a current one. Nothing was sent. A key for a server starts with rnkit_. ${WHERE_MADE}`);
     return { base, env, fixed: true, creds: { api: base, access_token: t, refresh_token: "", expires_utc: "9999-12-31T00:00:00Z", workspace: { id: "", name: "" } } };
   }
   await settleLegacy(env, vault);
@@ -399,7 +404,7 @@ async function clearAfter(env: Env, vault: Vault | null, requested: boolean): Pr
     await store.clear(env, vault, true);
   } catch (e) {
     if (!(e instanceof CliError)) throw e;
-    const hint = `${e.hint ?? ""} Check Settings, Security, Signed-in terminals (${END_SESSION_URL}).`.trim();
+    const hint = `${e.hint ?? ""} In the console, check Signed-in terminals (${END_SESSION_URL}).`.trim();
     throw new CliError(e.code, e.message, e.exit, hint, { data: { ...e.data, ...revokeResult(requested) } });
   }
 }
@@ -440,6 +445,14 @@ export type Refusal = "other_workspace" | "workspace_unverified";
 
 /** A check of a pair the server just issued, run before it is saved: null lets it in. */
 export type Admit = (creds: Credentials) => Promise<Refusal | null>;
+
+/** What on this computer hangs on the sign-in that is saved here: a paid run by its number, the offer of a rightnow connect at work, or an offer that cannot be read. */
+export interface Stands { what: "run" | "offer" | "unread"; run: string | null }
+const STANDS_REASON = { run: "run_stands_here", offer: "offer_stands_here", unread: "offer_unread" } as const;
+export type StandsReason = (typeof STANDS_REASON)[Stands["what"]];
+export const standsReason = (s: Stands): StandsReason => STANDS_REASON[s.what];
+/** Whether the same stood here when this sign-in began, so that whoever began it was told or could end nothing by it. */
+const sameStands = (a: Stands, b: Stands | null): boolean => b !== null && a.what === b.what && a.run === b.run;
 
 /** A refused workspace ends this attempt. A new authorization is a separate decision. */
 export function refusedPair(why: Refusal): CliError {
@@ -513,8 +526,10 @@ export const replacedSignIn = (): CliError =>
  * one replaced (`old`, null when none) is handed back, for the caller to revoke once it may wait on RightNow. A lock
  * that does not come in time, a pending record that cannot be read (another program holds it open), or a save that
  * fails, revokes the pair too (saveIssued), and the error goes on.
+ * `stood` is what hung on the saved sign-in when this one began. Anything else that hangs on it now, a run above all,
+ * began since and would be lost: the pair is revoked, the saved sign-in stays, and `stands` says why.
  */
-export async function saveIfOurs(base: string, creds: Credentials, env: Env, handle: string, ours: () => boolean, clear: () => void): Promise<{ saved: true; old: Credentials | null } | { saved: false }> {
+export async function saveIfOurs(base: string, creds: Credentials, env: Env, handle: string, ours: () => boolean, clear: () => void, stood: Stands | null): Promise<{ saved: true; old: Credentials | null } | { saved: false; stands?: StandsReason }> {
   let unlock: () => void;
   try {
     unlock = await store.lockSettle(env, { strict: true });
@@ -525,9 +540,10 @@ export async function saveIfOurs(base: string, creds: Credentials, env: Env, han
   try {
     // A pending record another program holds open past a read's wait (file_in_use) cannot be looked at: nothing is
     // saved, so the pair, held nowhere, is revoked before that error goes on.
-    let mine: boolean;
+    let mine: boolean, stands: Stands | null;
     try {
       mine = ours();
+      stands = mine ? await standsHere(env) : null;
     } catch (e) {
       await revoke(base, creds.refresh_token);
       throw e;
@@ -535,6 +551,10 @@ export async function saveIfOurs(base: string, creds: Credentials, env: Env, han
     if (!mine) {
       await revoke(base, creds.refresh_token);
       return { saved: false };
+    }
+    if (stands !== null && !sameStands(stands, stood)) {
+      await revoke(base, creds.refresh_token);
+      return { saved: false, stands: standsReason(stands) };
     }
     // A record that no longer reads may have left its keychain tokens behind (store.orphan): they are the sign-in this
     // one replaces, ended on RightNow like any other.
@@ -910,9 +930,9 @@ async function rotate(base: string, env: Env, vault: Vault | null, used: string,
   // Nothing is deleted: a refusal may be another process's refresh still on its way, and a sign-in that did end is
   // replaced by the next sign-in here.
   if (unauthorized) {
-    const review = "If you did not sign out, end this session in Settings, Security, Signed-in terminals.";
+    const review = "If you did not sign out, end this session in the console, under Signed-in terminals.";
     const human = signIn();
-    throw new CliError("signed_out", "Signed out. If unexpected, check Settings, Security, Signed-in terminals.", "auth",
+    throw new CliError("signed_out", "Signed out. If unexpected, check Signed-in terminals in the console.", "auth",
       `${review} ${END_SESSION_URL} ${SIGN_IN_HINT}`, { human: { ...human, say: `${review} ${human.say}` }, data: { end_session_url: END_SESSION_URL } });
   }
   throw new CliError("signed_out", "The sign-in has ended.", "auth", SIGN_IN_HINT, { human: signIn() });

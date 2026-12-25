@@ -122,7 +122,7 @@ function responseUsage(contentType: string, stream: number, at: number) {
 }
 
 /** One reader for every reply. Pull on demand and count only at EOF. */
-function forwardedBody(src: ReadableStream<Uint8Array>, counts: ReturnType<typeof responseUsage> | null, finish: (usage: Usage | null) => void): ReadableStream<Uint8Array> {
+function forwardedBody(src: ReadableStream<Uint8Array>, counts: ReturnType<typeof responseUsage> | null, finish: (usage: Usage | null) => void, broken: () => void): ReadableStream<Uint8Array> {
   const reader = src.getReader();
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -137,6 +137,7 @@ function forwardedBody(src: ReadableStream<Uint8Array>, counts: ReturnType<typeo
         controller.enqueue(next.value);
       } catch {
         finish(null);
+        broken();
         controller.error(new Error("The upstream response ended early."));
       }
     },
@@ -219,6 +220,8 @@ export interface Recorded {
   stream_defaulted?: number;
   cache_defaulted?: number;
   skipped: number;
+  /** Subset of skipped that the engine answered with an error status, and the last such status. */
+  refused?: { requests: number; status: number };
   /** Subset of skipped still awaiting a complete answer at the end of the grace period. */
   timed_out: number;
   /** Requests counted after the trace held maxRows, the most one trace takes: passed through, never kept. */
@@ -231,21 +234,36 @@ export interface Recorded {
  * chat or completions path) have usage counted as the answer passes through. Port 0 picks a free port.
  * It keeps at most maxRows rows (MAX_ROWS, the most one trace takes), the first requests to finish counting: past that
  * every request still passes through, onFull is called once, and the rest are only counted (left_out), so the window
- * ends with a trace that is whole.
+ * ends with a trace that is whole. onBroken is called once, when the engine first breaks an answer off or sends one that
+ * nobody can pass on.
  */
-export function startRecorder(o: { upstream: string; host: string; port: number; maxRows?: number; onFull?: () => void; finishMs?: number }): { port: number; stop(): Promise<Recorded> } {
+export function startRecorder(o: { upstream: string; host: string; port: number; maxRows?: number; onFull?: () => void; onBroken?: () => void; finishMs?: number }): { port: number; stop(): Promise<Recorded> } {
   const base = upstreamBase(o.upstream);
   const maxRows = o.maxRows ?? MAX_ROWS;
   const entries: Row[] = [];
   const pending = new Set<() => void>();
   let closing: Promise<Recorded> | undefined;
   let skipped = 0;
+  let refused: Recorded["refused"];
   let leftOut = 0;
   let streamDefaulted = 0;
   let cacheDefaulted = 0;
+  let broke = false;
+  const broken = () => {
+    if (broke) return;
+    broke = true;
+    o.onBroken?.();
+  };
 
   const server = Bun.serve({
     port: o.port,
+    // Without these two Bun prints this program's own code here and sends the client a page of it, a page that also names
+    // folders of this computer. The client gets one closed word, and an answer that had begun just ends, as the engine's did.
+    development: false,
+    error() {
+      broken();
+      return new Response('{"error":{"code":"upstream_invalid"}}', { status: 502, headers: { "content-type": "application/json" } });
+    },
     idleTimeout: IDLE_SECONDS,
     hostname: o.host === "[::1]" ? "::1" : o.host,
     async fetch(req, server) {
@@ -301,6 +319,7 @@ export function startRecorder(o: { upstream: string; host: string; port: number;
         return new Response('{"error":{"code":"upstream_unreachable"}}', { status: 502, headers: { "content-type": "application/json" } });
       }
       const init = { status: up.status, headers: toClient(up.headers) };
+      if (recording && up.status >= 400) refused = { requests: (refused?.requests ?? 0) + 1, status: up.status };
       if (!up.ok || up.body === null) skip();
       if (up.body === null) return new Response(null, init);
       const counts = recording && up.ok ? responseUsage(up.headers.get("content-type") ?? "", stream ?? 0, at) : null;
@@ -310,6 +329,9 @@ export function startRecorder(o: { upstream: string; host: string; port: number;
         // Bun keeps the override on an idle keep-alive socket after EOF.
         if (!req.signal.aborted) server.timeout(req, IDLE_SECONDS);
         finish(row);
+      }, () => {
+        // A client that went away ends the read as well, and that is no fault of the engine.
+        if (!req.signal.aborted) broken();
       }), init);
     },
   });
@@ -328,6 +350,7 @@ export function startRecorder(o: { upstream: string; host: string; port: number;
     if (!complete) void server.stop(true);
     const rows = entries.sort((a, b) => a[0] - b[0]);
     return { rows, recorded: rows.length, skipped, timed_out: timedOut, left_out: leftOut,
+      ...(refused ? { refused } : {}),
       ...(streamDefaulted ? { stream_defaulted: streamDefaulted } : {}),
       ...(cacheDefaulted ? { cache_defaulted: cacheDefaulted } : {}) };
   }
@@ -408,9 +431,11 @@ export const RECORD_COMMAND: Command = {
       event(io, { event: "record_full", rows: MAX_ROWS });
       if (!io.json) io.err(`The trace holds ${fmt(MAX_ROWS)} requests, the most one trace takes. Requests still pass through, but no more are kept. Ctrl-C ends the window and allows up to ${FINISH_SECONDS} s for replies.`);
     };
+    // Said once, to a person alone: the client saw the same break, and data.skipped counts the request.
+    const onBroken = (): void => { if (!io.json) io.err("The engine broke an answer off, or sent one that cannot be passed on. That request is not in the trace. Recording goes on."); };
     let rec: ReturnType<typeof startRecorder>;
     try {
-      rec = startRecorder({ upstream, host, port, onFull });
+      rec = startRecorder({ upstream, host, port, onFull, onBroken });
     } catch (e) {
       const code = (e as { code?: unknown } | null)?.code;
       if (code !== "EADDRINUSE" && code !== "EACCES") throw e;
@@ -430,11 +455,13 @@ export const RECORD_COMMAND: Command = {
       counts = await rec.stop();
     }
     if (counts.rows.length === 0) {
+      // Where only some were refused, the engine works: what the others lacked is the thing to mend.
+      const refused = counts.refused && counts.refused.requests >= counts.skipped ? counts.refused : undefined;
       throw new CliError(
         "trace_empty",
-        "No completed request had usable token counts.",
+        refused ? `The engine answered ${refused.requests} of ${counts.skipped} requests with an error, the last one with ${refused.status}.` : "No completed request had usable token counts.",
         "refused",
-        counts.timed_out ? "Some replies were still open after 10 seconds. Allow more time before ending the recording."
+        refused ? "Make one request work against the engine itself first. Then record again." : counts.timed_out ? "Some replies were still open after 10 seconds. Allow more time before ending the recording."
           : "Point the client at the listen address, and ask for usage in streamed answers (stream_options.include_usage).",
         { data: { skipped: counts.skipped, timed_out: counts.timed_out } },
       );

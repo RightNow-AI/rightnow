@@ -2,14 +2,15 @@ import { call, isLoopback, requestClosed } from "../api/client.ts";
 import { CliError, writeLast } from "../core/errors.ts";
 import { barePage, OFF_SITE_STEP, SITE_ORIGIN } from "../core/human.ts";
 import { humanLoginLine, nextLine, nextStep, type Next } from "../core/output.ts";
-import { CLIENT_ID, endedSignIn, holdStops, issue, refusedPair, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, SIGN_IN_AGAIN, toCredentials, type Admit, type Env } from "./session.ts";
+import { CLIENT_ID, endedSignIn, holdStops, issue, refusedPair, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, SIGN_IN_AGAIN, toCredentials, type Admit, type Env, type Stands } from "./session.ts";
 import { store, type Credentials, type DevicePending, type Pending } from "./store.ts";
+import { standsHere, standsRefused } from "../own/road.ts";
 
 /**
  * Sign-in from a machine with no browser: the OAuth 2.0 Device Authorization Grant (RFC 8628). The CLI shows a short
  * code and a RightNow page; the person approves it in a signed-in browser anywhere. The code waits in a private file,
  * so a coding agent can show it, return, and call `login` again to finish. The approval page names the terminal by the
- * person's --label, else by defaultLabel: closed facts only, never the host name, the user name or a path.
+ * person's --label, else by agentLabel or defaultLabel: closed facts only, never the host name, the user name or a path.
  */
 
 export const LABEL = /^[A-Za-z0-9 ._-]{1,64}$/;
@@ -30,6 +31,14 @@ export function defaultLabel(platform: string = process.platform, arch: string =
   const cpu = arch === "x64" || arch === "arm64" ? arch : "other";
   return `rightnow ${OS_WORD[platform] ?? "other"} ${cpu}${inCi(env) ? " ci" : ""}`;
 }
+
+const SYSTEM: Record<string, string> = { linux: "Linux", darwin: "macOS", win32: "Windows" };
+/**
+ * The same page's name for a terminal that a coding agent works in: the agent and the kind of computer, such as "Claude
+ * Code on Linux". The agent's name alone was no machine that a person knows, and one person can have it on three.
+ */
+export const agentLabel = (host: string, platform: string = process.platform, env: Env = process.env): string =>
+  `${host} on ${SYSTEM[platform] ?? "another system"}${inCi(env) ? " in CI" : ""}`;
 const USER_CODE = /^[A-Z0-9]{4,8}(-[A-Z0-9]{4,8})?$/;
 const DEVICE_CODE = /^[\x21-\x7e]{8,512}$/;
 
@@ -74,6 +83,12 @@ export interface Started {
   fresh: boolean;
 }
 
+/** What stood here when a saved code was asked for. Anything else in its place says that nothing did, and then a run that stands now counts as new. */
+const stoodOf = (v: unknown): Stands | null => {
+  const s = v as Stands | null | undefined;
+  return s && typeof s === "object" && ["run", "offer", "unread"].includes(s.what) && (s.run === null || typeof s.run === "string") ? { what: s.what, run: s.run } : null;
+};
+
 /**
  * A saved code, checked again as a fresh answer is checked: the file may come from an older CLI (2.0.0 took any
  * rightnowai.co host) or from anyone who can write the config folder. Null when any member fails. A browser record is
@@ -101,6 +116,7 @@ function recheck(prior: Pending, base: string): DevicePending | null {
       ...(prior.why === "device_flag" || prior.why === "no_browser" || prior.why === "fallback" ? { why: prior.why } : {}),
       ...(typeof prior.workspace === "string" ? { workspace: prior.workspace } : {}),
       ...(prior.lost === true ? { lost: true as const } : {}),
+      ...(stoodOf(prior.stood) !== null ? { stood: stoodOf(prior.stood)! } : {}),
     };
   } catch {
     return null;
@@ -134,21 +150,25 @@ export function pendingHere(base: string, env: Env, now = Date.now(), scope: Sig
  * login with another pin, or none, starts its own code instead of waiting on this one. Every record is written under
  * the config folder's lock (store.putPending), so it never lands during another sign-in's save and is never cleared by
  * it; a rewrite of the code's own record lands only while the record still names that code.
+ * `stood`: what hangs on the saved sign-in, as the login command read it before it asked its person about just that. A
+ * code picked up again then takes that answer on. Left out: a new code reads it now, and one picked up keeps its own.
  */
 export async function start(base: string, env: Env, label: string | undefined, now = Date.now(), scope: SignInScope = PLAIN_SCOPE, why?: "device_flag" | "no_browser" | "fallback",
-  workspace: string | null = null): Promise<Started> {
+  workspace: string | null = null, stood?: Stands | null): Promise<Started> {
   const prior = pendingHere(base, env, now, scope, workspace);
   const kept = prior === null ? undefined : why === "device_flag" ? (prior.why ?? why) : (why ?? prior.why);
   if (prior) {
-    const pending: DevicePending = { ...prior, ...(kept !== undefined ? { why: kept } : {}) };
+    const { stood: before, ...rest } = prior, stands = stood === undefined ? before ?? null : stood;
+    const pending: DevicePending = { ...rest, ...(kept !== undefined ? { why: kept } : {}), ...(stands !== null ? { stood: stands } : {}) };
     // The record says why too, so the next wait on this code reads the same (a code an older CLI saved as no_browser,
     // shown now because the browser could not start, is a fallback from here on). Only while the record still names
     // this code: a sign-out or a newer sign-in since is never undone by it. A lock that does not come in time leaves the
     // record as it was.
-    if (kept !== prior.why) await store.putPending(pending, env, () => namesCode(env, prior.device_code)).catch(() => false);
+    if (kept !== prior.why || JSON.stringify(stands) !== JSON.stringify(before ?? null)) await store.putPending(pending, env, () => namesCode(env, prior.device_code)).catch(() => false);
     return { pending, fresh: false };
   }
   if (label !== undefined && !LABEL.test(label)) throw new CliError("usage", "--label takes letters, numbers, spaces, dots, dashes and underscores, at most 64.", "usage");
+  const stands = stood === undefined ? await standsHere(env) : stood;
   const r = await call<Record<string, unknown>>(base, {
     method: "POST",
     path: "/device/code",
@@ -178,6 +198,7 @@ export async function start(base: string, env: Env, label: string | undefined, n
     scope,
     ...(why !== undefined ? { why } : {}),
     ...(workspace !== null ? { workspace } : {}),
+    ...(stands !== null ? { stood: stands } : {}),
   };
   // Two logins at once on one machine each asked for a code. The one whose record lands first is the code the owner
   // is shown; the other, under the same lock, finds it there and waits on that code instead of writing its own over
@@ -376,7 +397,12 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
         await dropOurs();
         throw refusedPair(refused);
       }
-      const saved = await saveIfOurs(base, creds, env, pending.device_code, ours, () => store.clearPending(env));
+      const saved = await saveIfOurs(base, creds, env, pending.device_code, ours, () => store.clearPending(env), pending.stood ?? null);
+      if (!saved.saved && saved.stands) {
+        // The code is spent, so its record goes.
+        await dropOurs();
+        throw standsRefused(saved.stands, request);
+      }
       if (!saved.saved) throw replacedSignIn();
       await revokeReplaced(base, saved.old, creds);
       store.noteIssued(creds);

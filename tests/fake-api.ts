@@ -1,4 +1,6 @@
-import { generateKeyPairSync, sign, createHash } from "node:crypto";
+import { generateKeyPairSync, sign, createHash, type KeyObject } from "node:crypto";
+import { RAW_KIT_KEYS } from "../src/kit/keys.ts";
+import { signedLines } from "../src/kit/signed.ts";
 
 /**
  * A local stand-in for the API in contracts/cli-api.md, on 127.0.0.1 with a free port. It records what reached it, so
@@ -41,6 +43,8 @@ export interface Fake {
   /** Members of GET /optimizations/{id} that replace the fake's own (state, kit_state, result). */
   runAnswers: Map<string, Record<string, unknown>>;
   /** The workspace slug /me answers, or undefined for a server that does not say (today's). */
+  /** The workspace's ID, when it is another than ws_test01. */
+  meId?: string | undefined;
   meSlug: string | undefined;
   /** GET /me's `role`, when RightNow says whose rights the sign-in has (default: not said). */
   meRole?: unknown;
@@ -321,7 +325,7 @@ export function fakeApi(): Fake {
           f.tokens.delete(token);
           return json(401, { error: { code: "token_expired", message: "Expired." } });
         }
-        return json(200, { workspace: { id: "ws_test01", name: "Test Workspace", ...(f.meSlug !== undefined ? { slug: f.meSlug } : {}) }, scope: f.meScope, expires_utc: "2026-12-04T00:00:00Z", ...(f.meRole !== undefined ? { role: f.meRole } : {}) });
+        return json(200, { workspace: { id: f.meId ?? "ws_test01", name: "Test Workspace", ...(f.meSlug !== undefined ? { slug: f.meSlug } : {}) }, scope: f.meScope, expires_utc: "2026-12-04T00:00:00Z", ...(f.meRole !== undefined ? { role: f.meRole } : {}) });
       }
       if (path === "/catalog" && req.method === "GET") {
         f.catalogReads++;
@@ -494,6 +498,12 @@ export const testKeys = (() => {
   return { keys: { "rn-kit-test": raw.toString("base64") }, privateKey };
 })();
 
+/** A kit's list signed as the key of that id signs: today's key and the practice shop's the list itself, every other key its five lines. */
+export function signKit(manifest: string, keyId = "rn-kit-test", key: KeyObject = testKeys.privateKey): string {
+  const list = Buffer.from(manifest, "utf8");
+  return sign(null, keyId === "street" || RAW_KIT_KEYS.includes(keyId) ? list : signedLines("kit-manifest", keyId, list), key).toString("base64");
+}
+
 export const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
 
 export const sampleOp = { id: "op_a", entry: "kernel_entry_a" } as const;
@@ -565,6 +575,6 @@ export function makeKit(runId: string, files: KitFile[], opts: { entries?: Buffe
     archive: { format: "tar", sha256: opts.archiveSha ?? sha(archive), bytes: archive.length },
     files: files.map((x) => ({ path: x.path, sha256: sha(x.data), bytes: x.data.length, executable: x.executable === true })),
   });
-  const signature = sign(null, Buffer.from(manifest, "utf8"), testKeys.privateKey).toString("base64");
-  return { manifest, signature, key_id: opts.keyId ?? "rn-kit-test", archive };
+  const key_id = opts.keyId ?? "rn-kit-test";
+  return { manifest, signature: signKit(manifest, key_id), key_id, archive };
 }

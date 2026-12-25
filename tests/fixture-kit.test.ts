@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { toCredentials, type Session } from "../src/auth/session.ts";
+import { RAW_KIT_KEYS } from "../src/kit/keys.ts";
 import { openKit } from "../src/kit/local.ts";
 import type { Manifest } from "../src/kit/manifest.ts";
 import { pullKit } from "../src/kit/pull.ts";
@@ -54,11 +55,12 @@ test.skipIf(!FIXTURE)("the kit writer's signed fixture: pull, open and check wit
   const answer = JSON.parse(read("kit-answer.json").toString("utf8")) as { manifest: string; signature: string; key_id: string };
   const key = JSON.parse(read("test-key.json").toString("utf8")) as { key_id: string; public_key: string };
   expect(key.key_id).toBe(answer.key_id);
-  const keys = { [key.key_id]: key.public_key };
+  // The writer signs the list itself, as today's key does, and its key's name is outside that signature: so it is read under that key's name.
+  const key_id = RAW_KIT_KEYS[0]!, keys = { [key_id]: key.public_key };
   const signed = JSON.parse(answer.manifest) as Manifest;
   const run = signed.run_id;
   // The fake API answers the writer's own signed list and archive, the archive from its own loopback address.
-  api.kits.set(run, { manifest: answer.manifest, signature: answer.signature, key_id: answer.key_id, archive: read("customer-kit.tar") });
+  api.kits.set(run, { manifest: answer.manifest, signature: answer.signature, key_id, archive: read("customer-kit.tar") });
 
   // A machine that matches the kit's own order, so check reads what fits and what does not from the kit alone.
   const o = signed.order;

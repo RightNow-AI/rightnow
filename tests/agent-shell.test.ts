@@ -14,7 +14,7 @@ import { agentShell } from "../src/core/agent.ts";
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
 const { line, shell } = installExample();
-const versionText = `rightnow ${VERSION}\nFor Python, upgrade rightnow-cli with the same tool and environment.\nFor a standalone copy, run this${shell ? " in PowerShell" : ""}.\n${line}\n`;
+const versionText = `rightnow ${VERSION}\nFor Python, upgrade rightnow-cli with the same tool and environment.\nFor a standalone copy, run this${shell ? ` in ${shell}` : ""}.\n${line}\n`;
 
 /** One CLI run with this environment, cleared of nothing (setup-env already cleared the parent's shell). */
 function run(args: string[], env: Record<string, string | undefined> = {}) {

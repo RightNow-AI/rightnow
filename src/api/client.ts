@@ -7,11 +7,17 @@ import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
 import { nextLine, nextStep } from "../core/output.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../core/packages.ts";
 import { TARGETS } from "../core/platform-targets.ts";
+import { RETRY_MOST_S } from "../core/clock.ts";
+import { answeredPause, timed } from "../core/slow.ts";
+import { usd } from "../core/money.ts";
 import { VERSION } from "../core/version.ts";
 import { ID } from "../kit/manifest.ts";
 import { separateKitSale } from "../kit/delivery.ts";
-import { exactFact, exactStep, whyExact } from "../why-exact.ts";
-import { gpuCountNotRun, NOT_YET, NOT_YET_REPOSITORY, notYetWords, oneJobClosed, outputAdvice } from "../one-job.ts";
+import { PAY_PLACE, payFirst, payHow, payStep, readPayWays, type PayWays } from "../pay-ways.ts";
+import { GATED, licenceSay, readLicence, readSignature, SIGNATURE_WORDS } from "../signature.ts";
+import { asNamed, exactFact, exactStep, whyExact } from "../why-exact.ts";
+import { isFileCause } from "../packed-copy.ts";
+import { countedStep, countedWords, gpuCountNotRun, NOT_YET, NOT_YET_REPOSITORY, notYetWords, oneJobClosed, outputAdvice, readCounted } from "../one-job.ts";
 
 /**
  * The one host the CLI talks to (contracts/cli-api.md). HTTPS always; plain HTTP only to this machine's loopback, for
@@ -66,6 +72,8 @@ export interface Call {
    * grows past maxBytes.
    */
   large?: { idleMs: number; maxBytes: number };
+  /** With `large`: the answer's own bytes as its body, not read as JSON. What names it is the sha256 of exactly these (own/wire.ts). A refusal is read as ever. */
+  raw?: true;
   /** Statuses returned to the caller instead of thrown (the device-token poll reads its 400s). */
   pass?: readonly number[];
   /**
@@ -176,7 +184,7 @@ export const proxyStep = (e: unknown): ProxyStep | null => (typeof e === "object
  */
 function proxyRefused(asksSignIn: boolean): CliError {
   const data = { data: { cause: "proxy" } };
-  const kitHost = "Kit downloads use storage.googleapis.com over HTTPS on port 443.";
+  const kitHost = "Kit downloads use kits.rightnowai.co and storage.googleapis.com over HTTPS on port 443.";
   const step = (asksSignIn
     ? "This network's proxy wants its user and password. Put them in HTTPS_PROXY (http://user:password@proxy:port), or ask your IT team to let https://www.rightnowai.co through it."
     : "This network's proxy or firewall refused the request. Ask your IT team to let https://www.rightnowai.co through it, or use another network.") + " " + kitHost;
@@ -298,13 +306,12 @@ function npmPackage(execPath: string): string | null {
   return parts.some((p, i) => p === NPM_PLAIN_PACKAGE && parts[i - 1] === "node_modules") ? NPM_PLAIN_PACKAGE : NPM_PACKAGE;
 }
 
-/** One unwrapped line for the person's shell. Git Bash on Windows takes the shell installer. */
+/** One unwrapped line for the person's shell, and the shell's name on Windows, where two of them take different lines. */
 export function installExample(platform: string = process.platform, env: Record<string, string | undefined> = process.env, execPath: string = process.execPath): { line: string; shell?: string; npm?: true } {
   const pkg = npmPackage(execPath);
-  if (pkg) return { line: `npm i -g ${pkg}@latest`, npm: true };
-  return platform === "win32" && !env.MSYSTEM
-    ? { line: "irm https://www.rightnowai.co/cli/install.ps1 | iex", shell: "PowerShell" }
-    : { line: "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh" };
+  if (pkg) return { line: `npm install -g ${pkg}@latest`, npm: true };
+  if (platform === "win32" && !env.MSYSTEM) return { line: "irm https://www.rightnowai.co/cli/install.ps1 | iex", shell: "PowerShell" };
+  return { line: "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh", ...(platform === "win32" ? { shell: "Git Bash" } : {}) };
 }
 
 /** A Python wheel carries the same executable as a standalone installation. Never infer its tool from a path. */
@@ -352,8 +359,13 @@ const updateThenAgain = (id?: string | null): string =>
 /** The step after an answer that did not arrive whole, or a fault of the server's own: no message to RightNow mends it. */
 const againInAMinute = (): string => `Run the same command again in a minute. Still failing? ${upgradeAdvice()}`;
 
+/** The step after an answer that is a page and no JSON: RightNow sends none there, so something on the way answered, and an update mends nothing. */
+const PAGE_IN_FRONT = "A page came back, so something on the way answered in RightNow's place. It is often the sign-in page of this network, as in a hotel. Open any web page in a browser and sign in to the network there, or use another network. Then run the same command again.";
+
 /** Why a runtime was taken back, when the kit must not run on it. */
 const RUNTIME_WHY = ["security_hole", "wrong_build"] as const;
+/** The kit itself was called back, by RightNow's own closed words for why. The answer's code is the one that every CLI stops on. */
+const CALLED_BACK: Readonly<Record<string, string>> = { wrong_answers: "it can give wrong answers", harmful_runtime: "what it runs in can do harm", unsafe_start: "it is not safe to start" };
 
 /** The refusals a 409 or 422 may carry, each in the CLI's own words. Any other code reads as `refused`. */
 const REFUSALS = {
@@ -396,7 +408,7 @@ const KIT_LOCK_MESSAGES = {
  */
 export function accountHeld(): CliError {
   return new CliError("account_held", "This account is on hold, so nothing can run or download.", "refused",
-    "Nothing was done. Stop and tell the person: the account owner sees why in the console's Billing page. Signing in again or retrying will not help.");
+    "Nothing was done. Stop and tell the person: the account owner sees why in the console. Signing in again or retrying will not help.");
 }
 
 /**
@@ -406,7 +418,7 @@ export function accountHeld(): CliError {
  */
 export function kitAccessEnded(): CliError {
   return new CliError("kit_access_ended", "This sign-in still works, but it can no longer download this workspace's kits.", "refused",
-    "Nothing was downloaded. Stop and tell the person to ask the workspace owner to check their access in Settings, Members. Signing in again or pulling again will not help.");
+    "Nothing was downloaded. Stop and tell the person to ask the workspace owner to check their access in the console. Signing in again or pulling again will not help.");
 }
 
 /**
@@ -454,8 +466,7 @@ function modelNotRun(why: unknown): string | null {
   if (why !== "engine_card" && why !== "gated_model" && why !== "private_model") {
     return "The cause was not confirmed. Review the original settings before checking a change.";
   }
-  // No "yet": whether such models open is not decided, so no word hints at a date or a plan.
-  if (why === "gated_model") return "A run needs a public model, and this one is gated on Hugging Face. Check a public model with rightnow check.";
+  if (why === "gated_model") return GATED.refused;
   if (why === "private_model") return "Model not found or private. Check the model ID and revision.";
   return null;
 }
@@ -465,7 +476,7 @@ function refusalAdvice(word: string | null, agent = false): string | null {
   if (word === "first_token") return agent
     ? "If --preference first_token was used, ask before changing the goal to speed per user by checking without --preference."
     : "If you used --preference first_token, check without --preference only if speed per user is your goal.";
-  if (word === "quantized" || word === "gated") {
+  if (word !== null && Object.hasOwn(NOT_YET_REPOSITORY, word) && (word === "gated" || isFileCause(word))) {
     return `${agent ? "Ask before checking" : "Next: check"} ${NOT_YET_REPOSITORY[word]}.`;
   }
   return outputAdvice(word, agent);
@@ -547,8 +558,8 @@ function keyReused(act: "verify" | "withdraw", id: string | null): CliError {
   const page = id ? runPage(id) : OPTIMIZATIONS_PAGE;
   return Object.assign(
     new CliError("idempotency_key_reused", "RightNow already holds a different request sent with this key, so it did not take this withdraw.", "refused",
-      `Nothing changed. Read the run first: rightnow run ${run} --json. If it still waits to start, the person withdraws it on its page: ${page}`),
-    { person: `Nothing changed. See where it stands first: rightnow run ${run}\nIf it still waits to start, withdraw it on its page: ${page}` },
+      `Nothing changed. Read the run first: rightnow run ${run} --json. If it is not paid yet, the person withdraws it on its page: ${page}`),
+    { person: `Nothing changed. See where it stands first: rightnow run ${run}\nIf it is not paid yet, withdraw it on its page: ${page}` },
   );
 }
 
@@ -563,37 +574,84 @@ export function utcTime(v: unknown): string | null {
   return new Date(t).toISOString().startsWith(v.slice(0, -1)) ? v : null;
 }
 
-export const START_STOPS = ["shop_full", "shop_closed", "payer_only", "payment_disputed", "setup_stopped", "model_stopped", "faults_today"] as const;
-export type StartStop = { start_stop: (typeof START_STOPS)[number]; retry_at?: string };
+/**
+ * What stops a Start. A stop that ends at a time RightNow may name says from when, in its own words, and the others name
+ * none. One more word of RightNow is one row here and one in ERRORS (core/codes.ts), and every place that shows a stop has it.
+ */
+const STOPS = {
+  shop_full: when => `Try again from ${when}.`,
+  engine_full_today: when => `The same setup starts from ${when}, or earlier when a run ends and leaves room.`,
+  shop_closed: null, payer_only: null, payment_disputed: null,
+  setup_stopped: when => `They can start again from ${when}, or choose other GPUs.`,
+  model_stopped: when => `It can start again from ${when}.`,
+  faults_today: when => `You can start again from ${when}.`,
+  limit_reached: when => `You can start again from ${when}.`,
+  gated_in_development: null, runs_going: null,
+  waits_for_our_look: when => `You can start the next one there from ${when}.`,
+} as const satisfies Partial<Record<ErrorCode, ((when: string) => string) | null>>;
+export type StopWord = keyof typeof STOPS;
+export const START_STOPS = Object.keys(STOPS) as StopWord[];
+/** Why the next run on their own GPUs waits, by RightNow's own word. Neither: the sentence of the stop itself. `your_machine` counts, and without a count it is not read. */
+export type LookWhy = { start_stop_why?: "our_side" } | { start_stop_why: "your_machine"; start_stop_runs: number };
+export type StartStop = { start_stop: StopWord; retry_at?: string; start_stop_why?: "our_side" | "your_machine"; start_stop_runs?: number } & Partial<PayWays>;
+/** A check says it as start_stop_why and start_stop_runs, the refusal of a Start as why and runs. */
+function lookWhy(word: StopWord, said: Record<string, unknown> | null | undefined): LookWhy {
+  const why = word === "waits_for_our_look" ? said?.start_stop_why ?? said?.why : undefined, runs = said?.start_stop_runs ?? said?.runs;
+  return why === "our_side" ? { start_stop_why: why } : why === "your_machine" && Number.isInteger(runs) && (runs as number) >= 1 && (runs as number) <= 10_000 ? { start_stop_why: why, start_stop_runs: runs as number } : {};
+}
+const whyOf = (c: Pick<StartStop, "start_stop_why" | "start_stop_runs">): Pick<StartStop, "start_stop_why" | "start_stop_runs"> =>
+  ({ ...(c.start_stop_why && { start_stop_why: c.start_stop_why }), ...(c.start_stop_runs !== undefined && { start_stop_runs: c.start_stop_runs }) });
+/** The stop alone, out of an answer that says more. */
+export const stopOf = (c: { start_stop?: StartStop["start_stop"] } & Omit<StartStop, "start_stop">): StartStop | null => c.start_stop === undefined ? null
+  : { start_stop: c.start_stop, ...(c.retry_at !== undefined && { retry_at: c.retry_at }), ...whyOf(c), ...(c.pass_by && c.pay_cents !== undefined && { pass_by: c.pass_by, pay_cents: c.pay_cents }) };
+/** What a payment opens at once, where RightNow names how. */
+export const waysOf = (stop: StartStop | null | undefined): PayWays | null => (stop?.pass_by && stop.pay_cents !== undefined ? { pass_by: stop.pass_by, pay_cents: stop.pay_cents } : null);
 
-/** A capacity limit or service pause may name a time for a new check. Never a transport retry. */
-export function startStop(code: unknown, at: unknown): StartStop | undefined {
+/** A capacity limit or service pause may name a time for a new check, or what a payment opens. Both only for the one stop that says so (pay-ways.ts), and never a transport retry. */
+export function startStop(code: unknown, said: Record<string, unknown> | null | undefined): StartStop | undefined {
   const reason = START_STOPS.find(value => value === code);
   if (!reason) return;
-  const timed = reason === "shop_full" || reason === "setup_stopped" || reason === "model_stopped" || reason === "faults_today";
-  const time = timed && typeof at === "string" && at.length === 20 ? utcTime(at) : null;
-  return { start_stop: reason, ...(time && { retry_at: time }) };
+  const at = said?.retry_at, ways = readPayWays(reason, said);
+  const time = STOPS[reason] && typeof at === "string" && at.length === 20 ? utcTime(at) : null;
+  return { start_stop: reason, ...(time && { retry_at: time }), ...lookWhy(reason, said), ...ways };
 }
+
+/** A limit of a day ends within one. Whatever ends later is none, however RightNow calls it. An hour for a clock that is off. */
+const laterThanADay = (t: string): boolean => Date.parse(t) - Date.now() > 25 * 60 * 60 * 1000;
+
+/** When it ends by itself. A pause of days ends on a day: its second is no help to anybody, and the day is the one of RightNow's clock, UTC. */
+const endsItself = (stop: StartStop): string => {
+  const t = stop.retry_at, from = STOPS[stop.start_stop];
+  if (!t || !from) return ERRORS[stop.start_stop].say;
+  return from(stop.start_stop === "limit_reached" || laterThanADay(t) ? t.slice(0, 10) : `${t.slice(0, 10)} ${t.slice(11, 19)} UTC`);
+};
+
+/** What opens a Start beside the payment, for the one stop that opens by itself as well. */
+export const withoutPaying = (stop: StartStop): string => stop.start_stop !== "limit_reached" ? ""
+  : stop.retry_at ? `Or start it without a payment from ${stop.retry_at.slice(0, 10)}.` : "Or start it without a payment when one of your running runs ends.";
+/** How a payment opens it, a sentence each. */
+export const payStop = (stop: StartStop, ways: PayWays): string[] => [...payHow(ways), withoutPaying(stop)].filter(Boolean);
 
 export function startStopHint(stop: StartStop): string {
-  const t = stop.retry_at;
-  if (!t) return ERRORS[stop.start_stop].say;
-  const when = `${t.slice(0, 10)} ${t.slice(11, 19)} UTC`;
-  if (stop.start_stop === "setup_stopped") return `They can start again from ${when}, or choose other GPUs.`;
-  if (stop.start_stop === "model_stopped") return `It can start again from ${when}.`;
-  if (stop.start_stop === "faults_today") return `You can start again from ${when}.`;
-  return `Check again no earlier than ${when}. Do not submit again.`;
+  const ways = waysOf(stop);
+  return ways ? payStop(stop, ways).join(" ") : endsItself(stop);
 }
 
-/** Why no run starts now. The daily limit names its cause only beside the time it ends: without one, it is another limit. */
-export const startStopMeaning = (stop: StartStop): string => stop.start_stop === "faults_today" && stop.retry_at
-  ? "You have reached today's limit for new runs, because several runs gave their whole payment back. Nothing was charged for this attempt."
-  : ERRORS[stop.start_stop].meaning;
+/** Why no run starts now. The daily limit names its cause only beside the time it ends: without one, it is another limit. A full day is one only beside the time of the next. */
+export function startStopMeaning(stop: StartStop): string {
+  const { start_stop: word, retry_at: t } = stop, ways = waysOf(stop);
+  if (ways) return word === "limit_reached" ? `${ERRORS[word].meaning} A new payment of ${usd(ways.pay_cents)} opens this run now.` : payFirst(ways);
+  if (word === "faults_today" && t) return `${laterThanADay(t) ? "New runs are paused for you because of how your earlier runs ended."
+    : "You have reached today's limit for new runs, because several runs gave their whole payment back."} Nothing was charged for this attempt.`;
+  if (stop.start_stop_why === "our_side") return "Your last runs ended early on our side, and we look at them first. Nothing was charged for this attempt.";
+  if (stop.start_stop_why === "your_machine") { const n = stop.start_stop_runs!; return `${n === 1 ? "1 run" : `${n.toLocaleString("en-US")} runs`} on your own GPUs in the last 30 days ended on your machine before our first version reached it, and nothing was charged for ${n === 1 ? "it" : "them"}.`; }
+  return ERRORS[word === "engine_full_today" && !t ? "shop_full" : word].meaning;
+}
 
 export function startStopError(stop: StartStop): CliError {
-  const code = stop.start_stop;
-  return Object.assign(new CliError(code, startStopMeaning(stop), ERRORS[code].exit, ERRORS[code].next,
-    { retry: false, ...(stop.retry_at && { data: { retry_at: stop.retry_at } }) }), { person: startStopHint(stop) });
+  const code = stop.start_stop, ways = waysOf(stop);
+  return Object.assign(new CliError(code, startStopMeaning(stop), ERRORS[code].exit, ways ? payStep("error.data") : ERRORS[code].next,
+    { retry: false, ...((ways || stop.retry_at || stop.start_stop_why) && { data: { ...ways, ...(stop.retry_at && { retry_at: stop.retry_at }), ...whyOf(stop) } }) }), { person: ways ? `${payStop(stop, ways).join("\n")}\n${PAY_PLACE}` : startStopHint(stop) });
 }
 
 /**
@@ -637,6 +695,32 @@ function catalogDenied(code: "insufficient_scope" | "forbidden"): CliError {
 }
 
 /**
+ * RightNow's one answer for facts that no GPU has: a memory, a number of them or a name outside what a run can take. A later
+ * server names it by a code (`machine_unread`) with its limits as numbers. An older one says one sentence, which is told by its
+ * whole form. Either way only the limits come from the answer, so nothing else a server writes gets through.
+ */
+const GPU_UNREAD = /^This GPU could not be read\. Send its maker, its name \(letters, digits, spaces, dots, dashes, plus signs and underscores, up to (\d{1,4})\), how many there are \(1 to (\d{1,6})\) and the memory of one in GB \(1 to (\d{1,7})\)\.$/;
+function unreadGpu(e: unknown, request: unknown, coded: boolean): CliError | null {
+  const said = (e as { message?: unknown } | null | undefined)?.message, d = closedData((e as { data?: unknown } | null | undefined)?.data) ?? {};
+  if (!coded && (typeof said !== "string" || !said.startsWith("This GPU could not be read"))) return null;
+  const limit = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 9_999_999;
+  const given = [d.name_length_max, d.count_max, d.memory_gb_max];
+  const limits = coded && given.every(limit) ? given as number[] : typeof said === "string" ? GPU_UNREAD.exec(said)?.slice(1).map(Number) ?? null : null;
+  const [name, most, memory] = limits ?? [];
+  const words = limits === null ? "This GPU could not be read. Send its maker, its name, how many there are and the memory of one in GB."
+    : `This GPU could not be read. Send its maker, its name (letters, digits, spaces, dots, dashes, plus signs and underscores, up to ${name}), how many there are (1 to ${most}) and the memory of one in GB (1 to ${memory}).`;
+  // What this computer sent, in numbers alone: which of them is outside is then plain. Its name is the driver's text.
+  const sent = closedData((request as { machine?: unknown } | null | undefined)?.machine), { count, memory_gb } = sent ?? {};
+  const read = typeof count !== "number" ? "" : `This computer says: ${count} GPU${count === 1 ? "" : "s"}${typeof memory_gb === "number" ? `, ${memory_gb} GB each` : ", and no memory"}. `;
+  return Object.assign(new CliError("order_invalid", words, "refused",
+    "Nothing was ordered. error.data.machine holds the numbers that --gpu here read. Tell the person which one is outside. They can name the GPU type and the count in its place: --gpu KIND --count N. rightnow catalog --json lists the types. Never guess one.",
+    { data: { gpu_unread: true, ...(typeof count === "number" && { machine: { count, memory_gb: typeof memory_gb === "number" ? memory_gb : null } }) } }),
+  { person: `${read}Nothing was ordered.\nName the GPU and the count yourself: --gpu KIND --count N\nrightnow catalog lists them.` });
+}
+/** That answer names what to send, so no wider word may take its place. */
+export const gpuUnread = (e: CliError): boolean => e.data?.gpu_unread === true;
+
+/**
  * Errors the API answers with, as the CLI's own closed codes (core/codes.ts) and its own fixed sentences. No sentence
  * or word the server wrote is ever printed or handed to an agent over MCP (the security rule: no free text that
  * could steer an agent), so a code outside the CLI's list reads as `refused`. A code on the CLI's list is read by its
@@ -654,6 +738,10 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   const kept = closedData((e as { data?: unknown } | undefined)?.data);
   const withData = kept ? { data: kept } : {};
   if (status === 401) return new CliError(raw === "token_expired" ? "token_expired" : "signed_out", "You are not signed in, or the sign-in ended.", "auth", SIGN_IN_HINT, { human: signIn() });
+  // The law of a place, never the person's fault. Another network is no way around it, so no hint names one.
+  if (status === 451 && raw === "region_not_served") {
+    return new CliError("region_not_served", ERRORS.region_not_served.meaning, "refused", ERRORS.region_not_served.next, { retry: false });
+  }
   // The workspace hold can outlast a card dispute. These two requests are
   // refused before a charge. The separate 402 below concerns a kit payment.
   if (status >= 400 && status < 500 && raw === "payment_disputed" && method === "POST" && (path === "/check" || path === "/optimizations")) {
@@ -666,6 +754,10 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       given?.kit_lock === "returned" && given.compiled_kit_included === true && Object.keys(given).length === 2) {
     return new CliError("no_kit", "The per-GPU part of the run's price went back to the balance that paid. This kit may no longer be used.", "refused",
       "There is no kit to download. Do not pay again.", { data: { kit_lock: "returned", compiled_kit_included: true }, retry: false });
+  }
+  // Whoever ordered it withdrew by letter: then its kit goes to nobody, whatever the run found. The sentence is the run page's own.
+  if (status === 409 && raw === "no_kit" && method === "GET" && id && KIT_LINK.test(path) && given?.kit_lock === "person_withdrew") {
+    return new CliError("no_kit", "You withdrew from this order.", "refused", "There is no kit to download, and nothing to pay. The run's page says what came back.", { data: { kit_lock: "person_withdrew" }, retry: false });
   }
   // A refusal is not an offer. An old payment link beside an included
   // delivery cannot create a second charge or a command to retry it.
@@ -731,6 +823,9 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   }
   // A version RightNow no longer answers reads so on every route, the order routes and withdraw included: the fix is an
   // update, never the console.
+  // A kit can also be of a release that nobody has yet: then no update helps, and RightNow says so (2.6.29).
+  if (raw === "cli_outdated" && (e as { data?: { kit_opens?: unknown } } | undefined)?.data?.kit_opens === "next_release")
+    return new CliError("cli_outdated", "This opens with a release of rightnow that is not out yet.", "refused", "No update helps today. Run this command again once a newer release is out.", { data: { kit_opens: "next_release" }, retry: false });
   if (raw === "cli_outdated") return new CliError("cli_outdated", "RightNow no longer answers this version of the CLI.", "refused", `${upgradeAdvice()} Then run this command again.`);
   // An account on hold, under any 4xx it comes with (403 today): never forbidden's advice to sign in again.
   if (status >= 400 && status < 500 && raw === "account_held") return accountHeld();
@@ -761,13 +856,19 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       { next: [nextStep(["login"], null, { request: true })] });
   }
   if (status === 409 && raw === "gpu_count_not_run" && typeof e === "object" && method === "POST" && path === "/check") {
-    return gpuCountNotRun((e as { data?: { counts?: unknown } }).data?.counts, request);
+    const data = (e as { data?: { counts?: unknown; instead?: unknown } }).data;
+    return gpuCountNotRun(data?.counts, request, data?.instead);
+  }
+  // A fact about the card. Its own words stand alone: no sign-in, no other spelling and no later hour changes it.
+  if (status === 409 && raw === "card_not_built" && method === "POST") return new CliError("card_not_built", ERRORS.card_not_built.meaning, ERRORS.card_not_built.exit, ERRORS.card_not_built.next);
+  if (status === 422 && raw === "target_not_taken" && method === "POST" && (path === "/check" || path === "/optimizations")) {
+    return new CliError("target_not_taken", ERRORS.target_not_taken.meaning, "refused", ERRORS.target_not_taken.next);
   }
   if (status === 409 && raw === "revision_conflict" && method === "POST" && (path === "/check" || path === "/optimizations")) {
     return new CliError("revision_conflict", ERRORS.revision_conflict.meaning, "refused", ERRORS.revision_conflict.say);
   }
   if (status === 409 && method === "POST" && path === "/optimizations") {
-    const stop = startStop(raw, (e as { data?: { retry_at?: unknown } } | undefined)?.data?.retry_at);
+    const stop = startStop(raw, (e as { data?: Record<string, unknown> } | undefined)?.data);
     if (stop) return startStopError(stop);
   }
   // The order ask while RightNow's Start is open (2.6.17): nothing is stored, and the run starts on the workspace's one
@@ -806,7 +907,16 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     // The kit's runtime image was taken back after the sale. RightNow heard of this pull by itself, and nothing else opens it.
     if (code === "runtime_withdrawn") {
       const reason = (e as { data?: { why?: unknown } } | undefined)?.data?.why, known = RUNTIME_WHY.find(w => w === reason);
+      if (typeof reason === "string" && Object.hasOwn(CALLED_BACK, reason)) return new CliError(code, `RightNow called this kit back: ${CALLED_BACK[reason]}.`, "refused",
+        "Nothing was downloaded. Do not pull again, do not start a copy of this kit that is on a machine already, and tell the person to stop one that runs.",
+        { data: { why: reason }, retry: false });
       return new CliError(code, ERRORS.runtime_withdrawn.meaning, "refused", ERRORS.runtime_withdrawn.next, { ...(known && { data: { why: known } }), retry: false });
+    }
+    // A name that is sold with several memories was counted with the least of them, so a no by the weights says with how much.
+    const counted = why === "weights_do_not_fit" || exact === "weights_do_not_fit" || notYet === "over_size" ? readCounted((e as { data?: { counted_with?: unknown } } | undefined)?.data?.counted_with) : null;
+    if (counted) {
+      return Object.assign(new CliError(code, REFUSALS[code], "refused", `Nothing was ordered. ${countedStep("error.data.counted_with")}`,
+        { data: { ...kept, ...(notYet !== null && { not_yet: notYet }), ...(exact && { why_exact: exact }), counted_with: counted } }), { person: countedWords(counted) });
     }
     const data = typeof why === "string" && (ASK_REFUSALS as readonly string[]).includes(why)
       ? { data: { ...kept, why } }
@@ -822,14 +932,15 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     }
     // A kit not ready yet: the wait for the run's end comes next, then the same pull (its hint), never instant reads.
     const wait = code === "kit_not_ready" && id ? { next: [runUntilDone(id)] } : {};
-    const refused = new CliError(code, REFUSALS[code], "refused", exact ? notYetHint(notYet, exact) : refusalHint(code, id, code === "not_yet" ? notYet ?? undefined : why), { ...data, ...wait });
+    const revision = (request as { hf_revision?: unknown } | undefined)?.hf_revision, named = (words: string) => asNamed(words, typeof revision === "string" ? revision : undefined);
+    const refused = new CliError(code, REFUSALS[code], "refused", named(exact ? notYetHint(notYet, exact) : refusalHint(code, id, code === "not_yet" ? notYet ?? undefined : why)), { ...data, ...wait });
     const model = code === "engine_cannot_run" ? modelNotRun(why) : null;
     // A person reads the reason in the CLI's own words, when RightNow named a word the CLI knows.
     const person = code === "engine_cannot_run" && why === "engine_card"
       ? "This run needs another GPU type or engine. Choose another GPU type. rightnow catalog lists them."
       : exact ? `${exactFact(exact)} ${exactStep(exact)}`
       : model ?? (notYet !== null ? [`Why: ${notYetWords(notYet)}.`, refusalAdvice(notYet)].filter(Boolean).join(" ") : null);
-    return person ? Object.assign(refused, { person }) : refused;
+    return person ? Object.assign(refused, { person: named(person) }) : refused;
   }
   // A private or gated model needs the account's Hugging Face connection (both order endpoints, 422): the owner connects
   // it in the console, where the provider's own page asks for consent. No token ever passes through the CLI.
@@ -856,13 +967,21 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       `${handoff}${guidance}\nNever ask for or accept a Hugging Face token. Ask before checking again.`,
       { retry: false, ...(scope || page ? { data } : {}) }), { person });
   }
+  // The model's owner wants a signature first, or its licence limits the use: both are the person's alone.
+  if (method === "POST" && (path === "/check" || path === "/optimizations") && status >= 400 && status < 500 && (raw === "signature_needed" || raw === "licence_needed")) {
+    const asked = (request as { hf_repo?: unknown } | undefined)?.hf_repo, model = typeof asked === "string" ? asked : "", said = (e as { data?: Record<string, unknown> } | undefined)?.data;
+    const signature = raw === "signature_needed" ? readSignature(said, model) : null, licence = raw === "licence_needed" ? readLicence(said?.licence, model) : null;
+    const { meaning, next, say } = ERRORS[raw];
+    return Object.assign(new CliError(raw, meaning, "refused", next, { retry: false, ...((signature || licence) && { data: { ...(signature && { signature }), ...(licence && { licence }) } }) }),
+      { person: signature ? `${SIGNATURE_WORDS.accept}: ${signature.page}` : licence ? licenceSay(licence) : say });
+  }
   // Both order endpoints use 422 for a model that Hugging Face did not give. Without RightNow's exact word the cause is
   // not known: a revision is named only where one was asked for.
   if (method === "POST" && (path === "/check" || path === "/optimizations") && status === 422 && raw === "model_unreadable") {
     const pinned = typeof (request as { hf_revision?: unknown } | undefined)?.hf_revision === "string";
     const exact = whyExact((e as { data?: { why_exact?: unknown } } | undefined)?.data?.why_exact);
     const fact = exact ? exactFact(exact) : `Hugging Face gave no model for this name${pinned ? " and revision" : ""}.`;
-    const step = exact ? exactStep(exact) : pinned ? "Check both on its Hugging Face page. The answer does not say which of the two is wrong." : "Check the name on its Hugging Face page. A run reads public models only.";
+    const step = exact ? exactStep(exact) : pinned ? "Check both on its Hugging Face page. The answer does not say which of the two is wrong." : `Check the name on its Hugging Face page. ${GATED.reads}`;
     return Object.assign(new CliError("model_unreadable", fact, "refused",
       `Nothing was asked or charged. Show the person this: ${step} Do not submit again or change the ${pinned ? "revision" : "model"} automatically.`,
       exact ? { data: { why_exact: exact } } : {}), { person: step });
@@ -870,6 +989,8 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   // The order routes: a 400 is an order RightNow does not take, and a 410 this account's order gate (not Optimizations as a whole).
   const ordering = (path === "/optimizations" && method === "POST") || path === "/catalog" || (path === "/check" && method === "POST");
   if (ordering && status === 400 && raw === "one_job_not_open") return oneJobClosed();
+  const noGpu = status === 400 && (raw === "invalid_request" || raw === "machine_unread") && method === "POST" && (path === "/check" || path === "/look") ? unreadGpu(e, request, raw === "machine_unread") : null;
+  if (noGpu) return noGpu;
   if (ordering && status === 400) {
     // The service did not say whether the model, hardware or another setting was refused.
     return new CliError("order_invalid", "RightNow could not accept the request. The response did not identify which setting to change.", "refused",
@@ -889,7 +1010,7 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   // is RightNow busy, and call() reads it as stop_busy; one that names none is the stop not open here. On any other
   // route the same answer is RightNow being busy (server), never a word about stopping.
   if (status === 503 && raw === "not_available_yet" && stopRoute(path, method)) {
-    return new CliError("stop_not_open", "Stopping a run from the CLI is not open yet.", "refused",
+    return new CliError("stop_not_open", "RightNow takes no stop from the CLI.", "refused",
       `Nothing was sent. Stop it on the run's page: ${id ? runPage(id) : OPTIMIZATIONS_PAGE}`);
   }
   if (status === 403 && path === "/catalog") return catalogDenied("forbidden");
@@ -904,7 +1025,7 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   // Any other 4xx that names a code is a refusal this CLI does not name, and the same call gets the same answer again. A
   // 408 (the server's own time ran out) and a 4xx with no code the CLI can read stay a server answer.
   if (status >= 400 && status < 500 && status !== 408 && raw !== "") return new CliError("refused", "RightNow refused it.", "refused", updateThenAgain(id), withData);
-  return new CliError("server", `RightNow answered ${status}.`, "network", againInAMinute());
+  return new CliError("server", `RightNow answered ${status}.`, "network", status >= 500 ? "Run the same command again in a few minutes. The fault is on RightNow's side, not on this machine." : againInAMinute());
 }
 
 
@@ -922,9 +1043,8 @@ export function unreadable4xx(e: unknown): boolean {
   return m !== null && m[1] !== "408";
 }
 
-/** A kit's link is counted over a day, and nothing sleeps on that wait: the whole of it is said. */
+/** A run's kit: its link is counted over a day. */
 const KIT_LINK = /^\/optimizations\/[^/]+\/kit$/;
-const DAY_S = 86_400;
 
 /** The most a command waits on Retry-After by itself, over all its tries. Past it, the wait is the agent's to make. */
 const MAX_WAIT_S = 15;
@@ -960,10 +1080,10 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /**
- * The wait Retry-After asks for, in whole seconds and at most `most` (an hour: a watch sleeps on it): a number of
- * seconds, or an HTTP date (RFC 9110 allows both). Anything else, a wait of 0 and a date already past name no wait.
+ * The wait Retry-After asks for, in whole seconds and at most `most` (a day, and the whole of it is said: a watch looks
+ * again sooner by itself): a number of seconds, or an HTTP date (RFC 9110 allows both). Anything else, a wait of 0 and a date already past name no wait.
  */
-export function retryAfterS(raw: string | null, most = 3600): number | null {
+export function retryAfterS(raw: string | null, most = RETRY_MOST_S): number | null {
   if (raw === null) return null;
   const v = raw.trim();
   if (/^[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$/.test(v)) {
@@ -1047,7 +1167,7 @@ class Stalled extends Error {}
  * ends (`headersIn`) and `limit`, the controller that stops the request, is set off only when nothing comes for
  * `idleMs`. A body past `maxBytes` is refused before it is held whole.
  */
-async function bodyWhileComing(res: Response, large: { idleMs: number; maxBytes: number }, limit: AbortController, headersIn: () => void): Promise<string> {
+async function bodyWhileComing(res: Response, large: { idleMs: number; maxBytes: number }, limit: AbortController, headersIn: () => void): Promise<Uint8Array> {
   headersIn();
   let stalled = false;
   const idle = () =>
@@ -1077,8 +1197,7 @@ async function bodyWhileComing(res: Response, large: { idleMs: number; maxBytes:
   } finally {
     clearTimeout(timer);
   }
-  // As Response.text() reads it: UTF-8, with a byte order mark left out.
-  return new TextDecoder().decode(Buffer.concat(parts));
+  return Buffer.concat(parts);
 }
 
 /**
@@ -1098,13 +1217,16 @@ function lostAnswer(c: Call, cause: NetCause, waitedMs: number): CliError {
 /** A 503 that named no wait, once its tries are spent: RightNow is busy, and no number of seconds is made up for it. */
 const busy = () => new CliError("server", "RightNow is busy.", "network", "Nothing was done. Wait a minute, then run the same command again.");
 
+/** A wait as a person reads it, wherever one is named. */
+export const waitWords = (s: number): string => s > 7200 ? `about ${Math.ceil(s / 3600)} hours` : s > 120 ? `about ${Math.ceil(s / 60)} minutes` : `${s} s`;
+
 /**
  * A 429 or 503 the call does not wait out by itself: nothing was done, and the wait RightNow asked for (`s`, already
  * parsed and bounded) goes to the agent as error.data.retry_after_s, beside the closed data the answer carried.
  */
 function askedToWait(status: 429 | 503, s: number, data?: Record<string, unknown>): CliError {
   const words = status === 429 ? "Too many requests. RightNow asked this machine to wait." : "RightNow is busy and asked this machine to wait.";
-  return new CliError(status === 429 ? "rate_limited" : "server", words, "network", `Nothing was done. Wait ${s > 7200 ? `about ${Math.ceil(s / 3600)} hours` : s > 120 ? `about ${Math.ceil(s / 60)} minutes` : `${s} s`}, then run the same command again.`, { data: { ...data, retry_after_s: s } });
+  return new CliError(status === 429 ? "rate_limited" : "server", words, "network", `Nothing was done. Wait ${waitWords(s)}, then run the same command again.`, { data: { ...data, retry_after_s: s } });
 }
 
 /** A body read as JSON, or null when it is not JSON or did not arrive. */
@@ -1125,22 +1247,31 @@ async function jsonOf(res: Response): Promise<unknown> {
  * bounds: those with no token (a refresh, a code poll) never meet it, since a refresh cut halfway could lose the pair
  * RightNow just rotated, and those with one say so (Call.signInStep).
  */
-const callDeadline = new AsyncLocalStorage<number>();
+const callDeadline = new AsyncLocalStorage<{ end: number; stop?: AbortSignal }>();
 
 /** The shortest try a read is given inside a deadline, even one already reached: a read never goes out with no time. */
 const MIN_TRY_MS = 5_000;
 
-/** Run `work` as one MCP call that must answer by `end` (Date.now() ms): every request it makes meets that deadline. */
-export function byDeadline<T>(end: number, work: () => Promise<T>): Promise<T> {
-  return callDeadline.run(end, work);
+/**
+ * Run `work` as one MCP call that must answer by `end` (Date.now() ms): every request it makes meets that deadline.
+ * `stop`, given for a call that only reads, ends its reads at once, one with no signal of its own too. The sign-in's own
+ * steps carry no token or say so, and are never cut.
+ */
+export function byDeadline<T>(end: number, work: () => Promise<T>, stop?: AbortSignal): Promise<T> {
+  return callDeadline.run({ end, stop }, work);
 }
 
-export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, started = Date.now()): Promise<Answer<T>> {
-  if (c.signal?.aborted) throw unreachable();
+export function call<T>(base: string, c: Call): Promise<Answer<T>> {
+  return timed(() => send<T>(base, c));
+}
+
+async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = Date.now()): Promise<Answer<T>> {
   // Inside an MCP call (byDeadline): a read gets the time left, and a try again comes only while one still fits. A
   // request whose caller hands it a stop (a wait's read) keeps its tries: that caller ends it in time and names the step
-  // after it.
-  const end = c.token !== undefined && c.signInStep !== true ? callDeadline.getStore() : undefined;
+  // after it. A read whose caller hands it none ends with the call's own stop.
+  const bound = c.token !== undefined && c.signInStep !== true ? callDeadline.getStore() : undefined, end = bound?.end;
+  const signal = c.signal ?? (c.method === "GET" ? bound?.stop : undefined);
+  if (signal?.aborted) throw unreachable();
   if (end !== undefined && c.method === "GET") c = { ...c, timeoutMs: Math.min(c.timeoutMs ?? 30_000, Math.max(MIN_TRY_MS, end - Date.now())) };
   const room = (pauseMs: number): boolean => end === undefined || c.signal !== undefined || end - Date.now() - pauseMs >= MIN_TRY_MS;
   const mark = (e: CliError, reach: Reach): CliError => (REACH.set(e, { reach, path: c.path }), e);
@@ -1164,8 +1295,8 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   const waited = () => Date.now() - started;
   // A try again of a GET, after its own spread pause.
   const again = async (): Promise<Answer<T>> => {
-    await pause(spreadMs(2 ** attempt, false), c.signal);
-    return call(base, c, attempt + 1, slept + 2 ** attempt, started);
+    await pause(spreadMs(2 ** attempt, false), signal);
+    return send(base, c, attempt + 1, slept + 2 ** attempt, started);
   };
   // An answer that did not reach this machine whole: a GET is read again, 1 s then 2 s later; one that got no answer in
   // time only once; one stopped by a certificate check or a redirect never, as the same call meets the same wall, and
@@ -1176,7 +1307,7 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   // large answer that stopped arriving).
   const notReached = async (cause: NetCause, begun: boolean, last?: CliError): Promise<Answer<T>> => {
     clearTimeout(deadline);
-    if (c.signal?.aborted) throw unreachable();
+    if (signal?.aborted) throw unreachable();
     const tries = cause === "tls" || cause === "redirect" ? 0 : cause === "timeout" ? 1 : 2;
     if (c.method === "GET" && c.retry !== false && attempt < tries && room(1500 * 2 ** attempt)) return again();
     if (c.method !== "GET" && (begun || cause === "timeout" || cause === "reset")) {
@@ -1193,19 +1324,19 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     // verbose false on every request rightnow sends: BUN_CONFIG_VERBOSE_FETCH in the person's shell would otherwise print
     // it whole on stderr (with curl, the bearer token and a body's refresh token or device code), where an agent's
     // transcript keeps it, and --json stderr would stop being JSON lines.
-    res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: c.signal ? AbortSignal.any([timeout, c.signal]) : timeout, verbose: false });
+    res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: signal ? AbortSignal.any([timeout, signal]) : timeout, verbose: false });
   } catch (e) {
     return notReached(causeOf(e, timeout), false);
   }
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.
-  const asked = retryAfterS(res.headers.get("Retry-After"), KIT_LINK.test(c.path) ? DAY_S : undefined);
+  const asked = retryAfterS(res.headers.get("Retry-After"));
   const s = asked ?? 2 ** attempt;
   // Respect the complete server pause. A suspended laptop can wake well after
   // that pause, so check the caller's window again before reusing the key.
-  const retrySignal = c.retryWindow?.signal ?? c.signal;
+  const retrySignal = c.retryWindow?.signal ?? signal;
   if (res.status === 429 || res.status === 503) c.retryWindow?.response?.(res.status);
   const fits = (ms: number) => !c.retryWindow?.signal?.aborted && (c.retryWindow?.left?.() ?? Infinity) > ms;
-  const canWait = c.retry !== false && attempt < 3 && slept + s <= MAX_WAIT_S && !c.signal?.aborted && room(1500 * s) && fits(1500 * s);
+  const canWait = c.retry !== false && attempt < 3 && slept + s <= MAX_WAIT_S && !signal?.aborted && room(1500 * s) && fits(1500 * s);
   if (res.status === 503 && (change || (c.method === "POST" && c.path === "/optimizations"))) {
     // The site's own 503 can arrive after a write was accepted. A later refusal or
     // cancellation cannot say what happened to that first attempt. Keep its identity.
@@ -1213,15 +1344,15 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     let wait = asked;
     if (canWait && headers["Idempotency-Key"]) {
       try {
-        await pause(spreadMs(s, asked !== null), retrySignal);
-        if (fits(0)) return await call<T>(base, c, attempt + 1, slept + s, started);
+        await answeredPause(pause(spreadMs(s, asked !== null), retrySignal));
+        if (fits(0)) return await send<T>(base, c, attempt + 1, slept + s, started);
       } catch (e) {
         // This explicit answer means the service takes no terminal orders. The
         // original Start handler still validates the page and checks the request.
         if (!change && e instanceof CliError && e.code === "start_open" && answeredNo(e, c.path)) throw e;
         if (mayHaveReached(e, c.path) && (!change || (e instanceof CliError && e.code === "answer_lost"))) throw e;
         if (e instanceof CliError && typeof e.data?.retry_after_s === "number") wait = e.data.retry_after_s;
-        else if (!c.signal?.aborted) wait = null;
+        else if (!signal?.aborted) wait = null;
       }
     }
     if (change) throw mark(uncertainChange(c.path, wait), "maybe");
@@ -1238,8 +1369,8 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     }
     if (canWait) {
       await res.body?.cancel().catch(() => {});
-      await pause(spreadMs(s, asked !== null), retrySignal);
-      if (fits(0)) return call(base, c, attempt + 1, slept + s, started);
+      await answeredPause(pause(spreadMs(s, asked !== null), retrySignal));
+      if (fits(0)) return send(base, c, attempt + 1, slept + s, started);
     }
     if (res.status === 429 || res.status === 503) {
       // A keyed POST was sent again on any 503. The last one, when RightNow did not write it, came from something on the
@@ -1265,10 +1396,13 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   // body may take as long as it keeps coming, and one that stops coming says so in words of its own.
   let text: string;
   try {
-    text = limit && c.large ? await bodyWhileComing(res, c.large, limit, () => clearTimeout(deadline)) : await res.text();
+    const bytes = limit && c.large ? await bodyWhileComing(res, c.large, limit, () => clearTimeout(deadline)) : null;
+    if (bytes && c.raw && res.ok) return { status: res.status, body: bytes as T, headers: res.headers };
+    // As Response.text() reads it: UTF-8, with a byte order mark left out.
+    text = bytes ? new TextDecoder().decode(bytes) : await res.text();
   } catch (e) {
     if (e instanceof CliError) throw e;
-    if (e instanceof Stalled && !c.signal?.aborted) return notReached("timeout", true, stalledAnswer(c.large?.idleMs ?? 30_000));
+    if (e instanceof Stalled && !signal?.aborted) return notReached("timeout", true, stalledAnswer(c.large?.idleMs ?? 30_000));
     return notReached(causeOf(e, timeout), true);
   } finally {
     clearTimeout(deadline);
@@ -1287,7 +1421,7 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
     // made), did not come whole: it is read again, as a body cut off, and past that it is not complete. A body that is not
     // JSON at all ends below at once, as before.
     if (c.method === "GET" && json && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
-      if (c.retry !== false && attempt < 2 && !c.signal?.aborted && room(1500 * 2 ** attempt)) return again();
+      if (c.retry !== false && attempt < 2 && !signal?.aborted && room(1500 * 2 ** attempt)) return again();
       throw new CliError("server", "RightNow's answer was not complete.", "network", againInAMinute());
     }
     // A 2xx alone is not a verification receipt. Leave future verdict words to the
@@ -1297,7 +1431,7 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
       if (typeof verdict !== "string" || !verdict.trim()) throw mark(uncertainChange(c.path, asked), "maybe");
     }
     // A change answered with a success that is not JSON may have been done: its caller says so.
-    if (!json) throw mark(new CliError("server", "RightNow's answer was not JSON.", "network", againInAMinute()), c.method === "GET" ? "answered" : "maybe");
+    if (!json) throw mark(new CliError("server", "RightNow's answer was not JSON.", "network", /^\s*</.test(text) ? PAGE_IN_FRONT : againInAMinute()), c.method === "GET" ? "answered" : "maybe");
     checkRunIdentity(c, parsed);
     return { status: res.status, body: parsed as T, headers: res.headers };
   }
@@ -1312,7 +1446,7 @@ export async function call<T>(base: string, c: Call, attempt = 0, slept = 0, sta
   const reach: Reach = c.method !== "GET" && res.status >= 500 && !(res.status === 503 && rightNowsError(parsed)) ? "maybe" : "answered";
   // A kit's route that refuses this sign-in while GET /me still answers it: the sign-in works, and only the kits are
   // closed to it. A sign-out the same /me shows (its own 401) stays signed_out, and a refresh still runs on token_expired.
-  if (res.status === 401 && e.code === "signed_out" && c.token !== undefined && kitRoute(c) && !c.signal?.aborted && (await stillSignedIn(base, c.token))) throw mark(kitAccessEnded(), reach);
+  if (res.status === 401 && e.code === "signed_out" && c.token !== undefined && kitRoute(c) && !signal?.aborted && (await stillSignedIn(base, c.token))) throw mark(kitAccessEnded(), reach);
   // Only a call that is never retried (retry:false, the stop) gets here on a 429 or 503: it still hands on the wait
   // Retry-After asked for, as a retried call does once it stops. A stop's 503 that names a wait is RightNow busy
   // (stop_busy), and one that names none stays stop_not_open.

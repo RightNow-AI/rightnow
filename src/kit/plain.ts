@@ -1,5 +1,5 @@
 import { createHash, randomInt } from "node:crypto";
-import { chmodSync, chownSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CliError } from "../core/errors.ts";
@@ -7,7 +7,7 @@ import { markGone, processMark, type StepKit } from "./local.ts";
 import { foldersAboveSafe, SELF } from "./owner.ts";
 import PLAIN from "./plain.py" with { type: "text" };
 import { stepMark } from "./started.ts";
-import { checkEnv } from "./step-check.ts";
+import { checkEnv, takeAnswer } from "./step-check.ts";
 
 /**
  * A kit's programs never run as root unless the person says so. Many containers know no other user, so none has to exist:
@@ -124,7 +124,7 @@ export class Plain {
   }
 
   /** Null where this shell is not root. Otherwise the user that the kit's programs run as, or why there is none. */
-  static async of(kit: StepKit, model: string, python: string | null, env: Env): Promise<Plain | null> {
+  static async of(kit: StepKit, model: string, python: string | null, env: Env, more: readonly string[] = [], own: readonly string[] = [], what: "sounds" | "requests" = "sounds"): Promise<Plain | null> {
     if (process.platform === "win32" || process.getuid?.() !== 0) return null;
     sweepPlaces();
     const id = freeNumber(), card = cardFiles();
@@ -135,12 +135,12 @@ export class Plain {
       // Only while nothing else of this process can run: an MCP server takes other calls beside this one.
       const place = mkdtempSync(join(openPlace(), PLACE)), umask = process.umask(0o022);
       try { me = new Plain(place, python, id, card.groups, kit); } catch (e) { rmSync(place, { recursive: true, force: true }); throw e; } finally { process.umask(umask); }
-      const child = Bun.spawn(me.words([]), { cwd: me.home, env: me.env(checkEnv(env, stepMark())), stdin: new Blob([JSON.stringify({ model: kit.step.model.files.map(f => join(model, f.path)), card: card.files })]), stdout: "pipe", stderr: "ignore" });
+      const child = Bun.spawn(me.words([]), { cwd: me.home, env: me.env(checkEnv(env, stepMark())), stdin: new Blob([JSON.stringify({ model: [...kit.step.model.files.map(f => join(model, f.path)), ...more], card: card.files, sounds: own })]), stdout: "pipe", stderr: "ignore", windowsHide: true });
       const [text, code] = [await new Response(child.stdout).text(), await child.exited];
       let said: Record<string, unknown> = {};
       try { said = JSON.parse(text) as Record<string, unknown>; } catch { /* it became nobody */ }
-      const no = code !== 0 ? "user" : (["python", "model", "card"] as const).find(k => said[k] !== true);
-      if (no) throw stays(no, model);
+      const no = code !== 0 ? "user" : (["python", "model", "card", "sounds"] as const).find(k => said[k] !== true);
+      if (no) throw stays(no === "sounds" ? what : no, model);
       return me;
     } catch (e) {
       me?.end();
@@ -160,15 +160,7 @@ export class Plain {
   }
 
   /** One file that the program wrote into its home: a file, no link to another place, and no more than an answer holds. */
-  take(name: string): string {
-    const fd = openSync(join(this.home, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const s = fstatSync(fd);
-      if (!s.isFile() || s.size > ANSWER_MAX) throw new Error("not an answer");
-      const b = Buffer.alloc(s.size);
-      return b.toString("utf8", 0, readSync(fd, b, 0, s.size, 0));
-    } finally { closeSync(fd); }
-  }
+  take(name: string, most = ANSWER_MAX): string { return takeAnswer(join(this.home, name), most); }
 
   /** A file beside the kit's copy that this user may read. */
   put(name: string, text: string): string {
@@ -190,6 +182,9 @@ const WHY = {
   python: ["That user cannot use the Python that was found here", `Activate an environment that every user can read, outside /root, ${AS_ROOT}.`],
   model: ["That user cannot read the model's files", `Move the model to a folder that every user can read, outside /root, and pass it with --model, ${AS_ROOT}.`],
   card: ["That user cannot open the GPU", `Give the GPU's device files a group of their own, ${AS_ROOT}.`],
+  // Recordings of people are not to be opened to every user of a machine, so no other place is proposed for them.
+  sounds: ["That user cannot read the recordings", `Start it from the shell of a user who can, ${AS_ROOT}.`],
+  requests: ["That user cannot read your examples", `Start it from the shell of a user who can, ${AS_ROOT}.`],
 } as const;
 const stays = (what: keyof typeof WHY, model?: string): CliError => new CliError("start_refused", `This shell is root, and a kit runs as an ordinary user. ${WHY[what][0]}, so nothing was started.`, "refused", WHY[what][1],
   { data: { as_root_needed_for: what, ...(what === "model" && model !== undefined && { model_dir: model }) }, retry: false });

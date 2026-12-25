@@ -1,20 +1,24 @@
 import { existsSync, realpathSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { upgradeAdvice } from "../api/client.ts";
 import type { Command } from "../commands.ts";
 import { bool, num, only } from "../core/args.ts";
 import { monoOf, realClock } from "../core/clock.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { pathArg, positional } from "../core/files.ts";
+import { nextLine, nextStep, type Next } from "../core/output.ts";
 import { rows } from "../core/style.ts";
 import { readingFigure, readVerifySnapshot } from "../verify/report.ts";
 import { observeDeploy, selectionOf, type DeployObservation, type DeployReader } from "./deploy-start.ts";
-import { kitHistory } from "./history.ts";
+import { kitHistory, modelOfKit, type Opened, type ShownModel } from "./history.ts";
 import { homeKit, readHome, type ModelRef } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
-import { detachedAlive, hasVerifyOut, kitOpensOnce, liveDetached, openKit, partialVerifyCache, peekKit, PRINT_V, processStart, readVerifyModel, selectedWorker, snapshotRevision, verifyClaimed, verifyOrigin, type LocalKit } from "./local.ts";
+import { detachedAlive, hasVerifyOut, kitOpensOnce, liveDetached, openAnyKit, partialVerifyCache, peekAnyKit, PRINT_V, processStart, readVerifyModel, selectedWorker, snapshotRevision, verifyClaimed, verifyOrigin, type LocalKit, type StepKit } from "./local.ts";
 import { MANIFEST_FILE } from "./pull.ts";
 import { homeModelStatus, loadList, modelMatches, uncertainFolder } from "./run.ts";
-import { shownSelection } from "./uk.ts";
+import { answerFigures, answerWords, lastAnswer } from "./step-check.ts";
+import { askedWords, gradeWords, judgedOf, measuredWords, rivalWords, setWords } from "./step.ts";
+import { verifyWork } from "./uk.ts";
 
 type Saved = { verdict: "verified"; started_utc: string; measured_loads?: number[] } | { verdict: "unknown" } | null;
 const sharedPath = (path: string) => process.platform === "win32" && /^[\\/]{2}/.test(path);
@@ -52,26 +56,79 @@ function savedCheck(kit: LocalKit, ref?: ModelRef, remember?: (pair: string) => 
   }
 }
 
-function slot(kit: LocalKit, ref?: ModelRef, remember?: (pair: string) => void) {
-  // A private kit names no revision: its selection, and only there (a public kit's slot keeps its keys).
-  const own = kit.uk.private_model;
-  return { kit_id: kit.manifest.kit_id, model_revision: kit.uk.model?.revision ?? null, ...(own ? { model: shownSelection(own) } : {}), saved_check: savedCheck(kit, ref, remember) };
+/**
+ * What a step kit's own check said on this machine the last time (kit/step-check.ts), or null where none is kept. Which GPU
+ * and driver are here now is not read, so that it still stands is not said: `kit check` compares them.
+ */
+function savedStep(kit: StepKit) {
+  const unknown = { verdict: "unknown" } as const, id = kit.manifest.kit_id;
+  try {
+    if (verifyClaimed(id) || liveDetached(id)) return unknown;
+    const a = existsSync(verifyWork(id)) ? lastAnswer(kit, process.env) : null;
+    return a && { verdict: a.verdict, reason: a.word, quick: a.quick, started_utc: new Date(a.file.started_epoch * 1000).toISOString().replace(".000Z", "Z"),
+      ...answerFigures(a), load: kit.step.judged.load, asked: a.asked, outside: a.outside, says: answerWords(a) };
+  } catch {
+    return unknown;
+  }
 }
 
-/** The model row: a private kit's selection, else the revision the kit pins. */
-function modelRow(value: { model_revision: string | null; model?: ReturnType<typeof shownSelection> }): [string, string] {
-  return value.model ? ["Model", `your own files, selection ${value.model.alias} (${value.model.files_sha256_prefix})`] : ["Revision", value.model_revision ?? "unknown"];
+function soldSlot(kit: LocalKit, ref?: ModelRef, remember?: (pair: string) => void) {
+  return { kit_id: kit.manifest.kit_id, ...modelOfKit({ kit }), saved_check: savedCheck(kit, ref, remember) };
+}
+/** What a step kit says of itself, by the names that `kit check` gives it. Every file was compared with its signed list. */
+function stepSlot(kit: StepKit) {
+  const s = kit.step;
+  return { kit_id: kit.manifest.kit_id, kit_kind: "step" as const, ...modelOfKit({ step: kit }), kind: s.kind, files: kit.files, bytes: kit.bytes,
+    order: kit.manifest.order, answers: s.answers.grade, ...(s.answers.sets !== undefined && { answer_rows: s.answers.sets }), judged: judgedOf(s.judged, s.kind), saved_check: savedStep(kit) };
+}
+type Slot = { sold: ReturnType<typeof soldSlot>; kit?: undefined } | { sold?: undefined; kit: StepKit; step: ReturnType<typeof stepSlot> };
+const slot = (o: Opened, ref?: ModelRef, remember?: (pair: string) => void): Slot => o.step ? { kit: o.step, step: stepSlot(o.step) } : { sold: soldSlot(o.kit, ref, remember) };
+
+/** The model's rows: a private kit's selection, the model that a step kit names, else the revision the kit pins. */
+function modelRows(value: { model_revision: string | null; model?: ShownModel }): [string, string][] {
+  const m = value.model;
+  return !m ? [["Revision", value.model_revision ?? "unknown"]] : "alias" in m ? [["Model", `your own files, selection ${m.alias} (${m.files_sha256_prefix})`]]
+    : m.own ? [["Model", `your own, which this kit calls ${m.repo}`]] : [["Model", m.repo], ["Revision", m.revision ?? "unknown"]];
 }
 
-function describe(name: string, value: ReturnType<typeof slot> | null, created?: string | null) {
-  if (!value) return rows([[name, "none"]]);
+/** Rows whose words go on in the next line before they pass 80 columns. A name or an address is never cut. */
+function folded(pairs: readonly (readonly [string, string | null])[]): string[] {
+  const kept = pairs.filter((p): p is [string, string] => p[1] !== null), room = 75 - Math.max(...kept.map(([k]) => k.length));
+  return rows(kept.flatMap(([key, value]) => {
+    const lines = [""];
+    for (const word of value.split(" ")) {
+      const last = lines.at(-1)!;
+      if (last !== "" && last.length + 1 + word.length > room) lines.push(word); else lines[lines.length - 1] = last === "" ? word : `${last} ${word}`;
+    }
+    return lines.map((l, i): [string, string] => [i === 0 ? key : "", l]);
+  }));
+}
+
+function describeStep(name: string, { kit, step: value }: Extract<Slot, { kit: StepKit }>, created?: string | null) {
+  const s = kit.step, o = value.order, saved = value.saved_check;
+  return folded([[name, value.kit_id], ["Created", created === undefined ? null : created ?? "unknown"],
+    ["Kit", s.kind === "server" ? "a faster server for this model" : "a faster way to compute this model"],
+    ["Files", `${kit.files.toLocaleString("en-US")}, all as RightNow signed them, nothing added`],
+    ...modelRows(value), ["Made for", `${o.gpu_count}x ${o.gpu_name} (${s.chip.target}), ${o.engine} ${o.engine_version}`],
+    ...measuredWords(s.judged).map((l, at): [string, string] => [at === 0 ? "Gain" : "", l]), ["", askedWords(s.judged)],
+    ...rivalWords(s.judged).map((l): [string, string] => ["", l]),
+    ["", s.judged.measured === "theirs" ? "by our judge, from the numbers of a machine of yours" : "by our judge, on our machine"],
+    ["Answers", gradeWords(s.answers.grade)], ["", setWords(s.answers)],
+    ["Check here", saved === null ? "none found" : saved.verdict === "unknown" ? "unconfirmed" : saved.says],
+    ["", saved === null ? "Only a check here says what it is on this machine" : saved.verdict === "unknown" ? null : `${saved.quick ? "a first look" : "the whole test"}, started ${saved.started_utc}`]]);
+}
+
+function describe(name: string, given: Slot | null, created?: string | null) {
+  if (!given) return rows([[name, "none"]]);
+  if (given.kit) return describeStep(name, given, created);
+  const value = given.sold;
   const saved = value.saved_check;
-  return rows([[name, value.kit_id], ["Created", created === undefined ? null : created ?? "unknown"], modelRow(value),
+  return rows([[name, value.kit_id], ["Created", created === undefined ? null : created ?? "unknown"], ...modelRows(value),
     ["Saved check", !saved ? "none found" : saved.verdict === "verified" ? "verified, started " + saved.started_utc : "unconfirmed"],
     ["Saved timings", saved?.verdict === "verified" ? loadList(saved.measured_loads ?? []) ?? "load unknown" : null]]);
 }
 
-function describeHistory(history: Awaited<ReturnType<typeof kitHistory>>, current: ReturnType<typeof slot>, previous: ReturnType<typeof slot> | null) {
+function describeHistory(history: Awaited<ReturnType<typeof kitHistory>>, current: Slot, previous: Slot | null) {
   const lines = ["Selection saved " + (history.selection_saved_utc ?? "at an unknown time"),
     "Local copies by creation time. Each listed kit matched its signed files."];
   for (const entry of history.entries) {
@@ -79,21 +136,25 @@ function describeHistory(history: Awaited<ReturnType<typeof kitHistory>>, curren
     if (entry.selection === "current") lines.push(...describe("Current", current, entry.created_utc));
     else if (entry.selection === "previous") lines.push(...describe("Previous", previous, entry.created_utc));
     else lines.push(...rows([["Other copy", entry.kit_id], ["Created", entry.created_utc ?? "unknown"],
-      modelRow(entry), ["Saved check", "not read for other copies"]]));
+      ...modelRows(entry), ["Saved check", "not read for other copies"]]));
   }
   if (history.partial) lines.push("Partial list. Some folders could not be confirmed or the scan reached its limit.");
   lines.push("Creation times do not show when a kit ran.");
   return lines;
 }
 
-function describeProcess(observation: DeployObservation) {
+/** `alone`: a kit folder that no kit home names, so there is one folder and no home. */
+function describeProcess(observation: DeployObservation, alone = false) {
   const line = observation.state === "unsupported" ? "Checking a deploy process requires Linux."
-    : observation.state === "not_recorded" ? "No deploy record found in the home or either selected folder."
+    : observation.state === "not_recorded" ? alone ? "No deploy record found for this folder." : "No deploy record found in the home or either selected folder."
     : observation.state === "unconfirmed" ? "Could not confirm a single deploy process."
     : observation.folders ? `A local process matches the deploy record for the ${observation.folders} kit and model folders.`
     : "A local process matches the deploy record. Its kit and model folders are unconfirmed.";
   return [line, "This check does not identify what serves traffic. Confirm the service before any switch."];
 }
+
+/** `kit deploy` alone keeps such a record, and it does not start a step kit. */
+const STEP_PROCESS = "This kind of kit is started without a deploy record, so none can match it.";
 
 // The worker can belong to a second copy of this kit. A launch record by
 // itself cannot bind the process to this folder and its signed manifest.
@@ -117,16 +178,39 @@ function checkProgress(kit: LocalKit) {
   }
 }
 
+/** The same for a step kit's check. Its record names the kit folder and the very process, and it keeps no other. */
+function stepProgress(kit: StepKit): ReturnType<typeof checkProgress> {
+  if (process.platform !== "linux") return { state: "unsupported" };
+  try {
+    const id = kit.manifest.kit_id, worker = liveDetached(id), now = Date.now();
+    if (verifyClaimed(id) || !worker?.start || worker.kit_dir !== kit.dir || !Number.isSafeInteger(worker.started_ms) || worker.started_ms <= 0 || worker.started_ms > now) return { state: "unconfirmed" };
+    return { state: "matched", elapsed_s: Math.floor((now - worker.started_ms) / 1000) };
+  } catch {
+    return { state: "unconfirmed" };
+  }
+}
+
+/** Beside the kits of a home: this read asks RightNow nothing, so whether a newer kit is there is another command's to say. */
+const NEWER = "This read asked RightNow nothing. Whether a newer kit of this run is there:";
+const newerNext = (home: string): Next => nextStep(["update"], { name: "dir", value: home }, { check: true });
+
+/** The home that names this kit folder as its kit in use or the one before it, or null: a copy that no home names. */
+function homeOfKit(kit: string): string | null {
+  const home = dirname(kit), h = readHome(home, "lookup"), name = basename(kit);
+  return h !== null && (h.current === name || h.previous === name) ? home : null;
+}
+const LONE = "No kit home names this kit folder, so it has no kit before it.";
+
 export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Command {
   return {
     words: ["kit", "status"],
     summary: "Ask before reading current and previous kits and model metadata. saved_check is historical. Null means absent, unknown means unconfirmed. No service or hardware probe, sign-in, download or switch.",
     params: [
-      { name: "dir", type: "string", required: true, positional: true, description: "The kit home. With progress, use the exact kit_dir from the download instead." },
+      { name: "dir", type: "string", required: true, positional: true, description: "The kit home, or a kit folder in it. With progress, use the exact kit_dir from the download." },
       { name: "progress", type: "boolean", description: "Ask separately. Check the Linux verification process for this exact kit. Omit history and process. This cannot confirm results, sharing or permission to retry." },
       { name: "history", type: "boolean", description: "With permission, list signed copies by creation time. Check history.partial for omissions. Other copies lack confirmed selection history." },
       { name: "process", type: "boolean", description: "Ask separately to compare Linux deploy records and process identity with both saved checks. Cannot confirm service, traffic or loaded files." },
-      { name: "poll-after", type: "number", numeric: { minimum: 1, maximum: 30 }, description: "Seconds to wait before one local status read. Use progress or process without history. Keep the same folder." },
+      { name: "poll-after", type: "number", generated: true, numeric: { minimum: 1, maximum: 30 }, description: "Seconds to wait before one local status read. Use progress or process without history. Keep the same folder." },
     ],
     booleans: ["history", "process", "progress"],
     // The CLI makes no requests. A user-supplied folder can be a mounted share.
@@ -146,7 +230,7 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
       }
       const dir = positional(p, 2, progress ? "kit folder" : "kit home");
       if (!dir.trim()) throw usage(progress ? "Name the exact kit folder." : "Name the kit home.");
-      const root = resolve(pathArg(dir));
+      let root = resolve(pathArg(dir));
       if (sharedPath(root)) throw usage(progress ? "Use a local kit folder." : "Use a local kit home.");
       const now = monoOf(realClock);
       const deadline = io.waitCapS === undefined ? Infinity : now() + io.waitCapS * 1000;
@@ -166,6 +250,7 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
           checkTime();
         }
       };
+      let which = "current" as "current" | "previous" | "given";
       try {
         checkTime();
         if (progress) {
@@ -173,19 +258,19 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
           // home selection or fall back to an adjacent kit for this read.
           if (!existsSync(join(root, MANIFEST_FILE)) || realpathSync(root) !== root) throw new CliError("kit_not_found", "Use the exact kit folder.", "not_found");
           // Bind the signed identity before waiting. Hash the full kit only once, at read time.
-          const before = pause === undefined ? undefined : await peekKit(root, keys);
+          const before = pause === undefined ? undefined : await peekAnyKit(root, keys);
           if (pause !== undefined) {
             await wait(pause);
             if (before?.dir !== root || realpathSync(root) !== root || !existsSync(join(root, MANIFEST_FILE))) {
               throw new CliError("kit_changed", "The kit folder changed.", "refused");
             }
           }
-          const kit = await openKit(root, keys);
+          const found = await openAnyKit(root, keys), kit = found.step ?? found.kit;
           if (kit.dir !== root || realpathSync(root) !== root || (before && kit.manifest_sha256 !== before.manifest_sha256)) {
             throw new CliError("kit_changed", "The kit folder changed.", "refused");
           }
           checkTime();
-          const check = checkProgress(kit);
+          const check = found.step ? stepProgress(found.step) : checkProgress(found.kit);
           checkTime();
           const line = check.state === "matched" ? "A running process matches this kit's verification record. Elapsed time " + check.elapsed_s + " s."
             : check.state === "unsupported" ? "Checking a background verification process requires Linux."
@@ -197,19 +282,41 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
               "For the result, use kit verify --last with the original kit and model folders."].join("\n"),
           };
         }
+        const exact = existsSync(join(root, MANIFEST_FILE)) ? realpathSync(root) : null, named = exact && homeOfKit(exact);
+        if (exact && named === null) {
+          which = "given";
+          if (sharedPath(exact)) throw new CliError("kit_home_invalid", "Use a local kit folder.", "refused");
+          // One copy by itself, as an unpacked one lies there: what stands here of it, and no word about a kit in use.
+          if (withHistory) throw usage("--history lists the kits of a kit home, and no kit home names this folder.", "Leave --history out, or give the kit home.");
+          const before = pause === undefined ? null : await peekAnyKit(exact, keys);
+          if (pause !== undefined) await wait(pause);
+          const opened = await openAnyKit(exact, keys), kit = opened.step ?? opened.kit;
+          if (before && kit.manifest_sha256 !== before.manifest_sha256) throw new CliError("kit_changed", "The kit folder changed.", "refused");
+          const one = slot(opened);
+          checkTime();
+          const observation = withProcess ? observeDeploy(kit.manifest.run_id, [exact], new Map(), reader) : null;
+          return {
+            command: "kit status", data: { run_id: kit.manifest.run_id, in_home: false, current: null, previous: null, kit: one.kit ? one.step : one.sold, service_checked: false, fresh_verification: false,
+              ...(observation && { deploy_process: observation }) },
+            text: [`Kit folder of run ${kit.manifest.run_id}`, LONE, ...describe("This kit", one), ...(observation ? ["", ...describeProcess(observation, true), ...(one.kit ? [STEP_PROCESS] : [])] : []),
+              "No new verification ran. Running services and hardware were not checked."].join("\n"),
+          };
+        }
+        if (named) root = named;
         const home = readHome(root);
         if (!home) throw new CliError("kit_not_found", "No kit home found.", "not_found");
         const canonical = realpathSync(root);
         const invalid = () => new CliError("kit_home_invalid", "The kit selection changed or does not match the signed kits.", "refused");
         if (home.current === home.previous || sharedPath(canonical)) throw invalid();
-        const checkSelection = (name: string, kit: Pick<LocalKit, "dir" | "manifest">) => {
+        const checkSelection = (name: string, kit: { dir: string; manifest: { run_id: string; kit_id: string } }) => {
           if (kit.dir !== join(canonical, name) || kit.manifest.run_id !== home.run_id || name !== "kit-" + kit.manifest.kit_id) throw invalid();
         };
         const original = new Map<string, string>();
         if (pause !== undefined) {
           for (const name of [home.current, home.previous]) {
             if (name === null) continue;
-            const kit = await peekKit(homeKit(canonical, name), keys);
+            which = name === home.current ? "current" : "previous";
+            const kit = await peekAnyKit(homeKit(canonical, name), keys);
             checkSelection(name, kit);
             original.set(name, kit.manifest_sha256);
             checkTime();
@@ -218,11 +325,12 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
           if (realpathSync(root) !== canonical || JSON.stringify(readHome(root)) !== JSON.stringify(home)) throw invalid();
         }
         const open = async (name: string) => {
-          const kit = await openKit(homeKit(canonical, name), keys);
+          which = name === home.current ? "current" : "previous";
+          const found = await openAnyKit(homeKit(canonical, name), keys), kit = found.step ?? found.kit;
           checkSelection(name, kit);
           if (pause !== undefined && original.get(name) !== kit.manifest_sha256) throw invalid();
           checkTime();
-          return kit;
+          return { ...found, dir: kit.dir, sha: kit.manifest_sha256 };
         };
         const { selected, prior, history } = await kitOpensOnce(async () => {
           const selected = await open(home.current);
@@ -231,8 +339,8 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
           if (history) {
             // Inspecting other versions takes time. Recheck the selected files
             // before using their saved reports. Unchanged bytes stay cached.
-            if (prior && home.previous && (await open(home.previous)).manifest_sha256 !== prior.manifest_sha256) throw invalid();
-            if ((await open(home.current)).manifest_sha256 !== selected.manifest_sha256) throw invalid();
+            if (prior && home.previous && (await open(home.previous)).sha !== prior.sha) throw invalid();
+            if ((await open(home.current)).sha !== selected.sha) throw invalid();
           }
           return { selected, prior, history };
         });
@@ -243,13 +351,16 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
         const observation = withProcess ? observeDeploy(home.run_id, [canonical, selected.dir, ...(prior ? [prior.dir] : [])], pairs, reader) : null;
         if (realpathSync(root) !== canonical || JSON.stringify(readHome(root)) !== JSON.stringify(home)) throw invalid();
         checkTime();
+        const steps = !!current.kit || !!previous?.kit, newer = newerNext(root), shown = (s: Slot | null) => s && (s.kit ? s.step : s.sold);
         return {
-          command: "kit status", data: { run_id: home.run_id, current, previous, service_checked: false, fresh_verification: false,
+          command: "kit status", data: { run_id: home.run_id, current: shown(current), previous: shown(previous), service_checked: false, fresh_verification: false,
             ...(history && { history }), ...(observation && { deploy_process: observation }) },
           text: ["Local kit selection for run " + home.run_id,
             ...(history ? describeHistory(history, current, previous) : [...describe("Current", current), "", ...describe("Previous", previous)]),
-            ...(observation ? ["", ...describeProcess(observation)] : []),
-            "No new verification ran. Running services and hardware were not checked."].join("\n"),
+            ...(observation ? ["", ...describeProcess(observation), ...(steps ? [STEP_PROCESS] : [])] : []),
+            "No new verification ran. Running services and hardware were not checked.",
+            ...(steps ? [NEWER, `  ${nextLine(newer)}`] : [])].join("\n"),
+          ...(steps && { next: [newer] }),
         };
       } catch (error) {
         // Existing repair hints can include absolute paths or download commands.
@@ -257,11 +368,24 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
         if (e?.code === "call_cancelled") throw e;
         if (progress) throw new CliError(e?.code ?? "kit_home_invalid", "Could not confirm this kit folder.", e?.exit ?? "refused",
           "Use the exact signed kit folder from the download. Nothing was changed or sent.");
-        const message = e?.code === "kit_not_found" ? "The kit home or a selected kit is missing."
-          : e?.code === "kit_changed" ? "A selected kit no longer matches its signed files."
-          : "Could not confirm the local kit selection.";
-        throw new CliError(e?.code ?? "kit_home_invalid", message, e?.exit ?? "refused",
-          "Check the kit home and its signed kit folders. Nothing was changed or sent.");
+        if (e?.data?.reason === "own_cache") throw new CliError(e.code, e.message, e.exit,
+          "Move them out of the kit folder: rightnow kit check with that folder gives the line. Nothing was changed or sent.");
+        // Which of the two kits it is, and the command that says the rest. No path and no download line stands here.
+        const inUse = which !== "previous", kit = which === "given" ? "This kit" : inUse ? "The kit in use" : "The kit before it, kept for a way back,";
+        if (e?.code === "kit_not_found" && e.data?.reason === "kit_gone") throw new CliError("kit_not_found", `${kit} is gone from this kit home.`, e.exit,
+          inUse ? "rightnow kit check with this same folder gives the line that downloads it again. Nothing was changed or sent."
+            : "The kit in use is another folder. rightnow kit check with this same folder reads that one. Nothing was changed or sent.");
+        if (e?.code === "kit_changed" || e?.code === "kit_signature_bad" || (e?.code === "kit_not_found" && e.data?.reason === "no_signed_list")) throw new CliError(e.code,
+          `${kit} is not as RightNow signed it.`, e.exit,
+          `Do not start it. rightnow kit check with ${inUse ? "this same folder" : "that kit's own folder"} names what differs and the way to a whole kit. Nothing was changed or sent.`);
+        if (e?.data?.newer === true && e.data.cli_version) throw new CliError(e.code, e.message.replace("This kit", kit), e.exit, `${upgradeAdvice()} Then run this again. Nothing was changed or sent.`, { data: e.data });
+        if (e?.data?.newer === true) throw new CliError(e.code, `${kit} says something that this version of rightnow does not know yet.`, e.exit,
+          "Update rightnow with its installer, then run this again. Nothing was changed or sent.", { data: { newer: true } });
+        if (e?.code === "kit_not_found") throw new CliError("kit_not_found", "There is no kit home here.", e.exit,
+          "A kit home is the folder that was given as --dir when the kit was downloaded. Nothing was changed or sent. Your runs and their kits: rightnow runs",
+          { next: [nextStep(["runs"], null)] });
+        throw new CliError(e?.code ?? "kit_home_invalid", "Could not confirm the local kit selection.", e?.exit ?? "refused",
+          "If an update or a download is at work there, run this again after it. rightnow kit check with this same folder checks the kit in use. Nothing was changed or sent.");
       }
     },
   };

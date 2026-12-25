@@ -9,8 +9,10 @@ import { parse } from "../src/core/args.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
 import { BEFORE_START, nextStep, type Io, type Next, type Result } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
+import { answered } from "./over-mcp.ts";
 import { firstRead, OUTCOME_EXIT, outcomeOf, readRun, RUN_POLL_MS, waitForRun, watchRun, type WaitClock, type Waited } from "../src/remote.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
+import { personWait } from "./person-wait.ts";
 
 /**
  * The wait loop as an agent meets it: funds in the balance are the owner's press, read as a payment is, a run RightNow
@@ -147,19 +149,20 @@ describe("only a recognized owner step can prompt the person", () => {
     const link = PAGE_WS + id;
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "quote", step: step("add_funds", "owner"), run_url: link });
     const read = await cli(["run", id, "--json"]);
-    const settings = waitSettings(read.doc.next[0]);
+    const settings = waitSettings(personWait(read.doc));
     expect(read.doc.human).toEqual({ action: "pay", run: id, link,
       say: `${BEFORE_START} Only the workspace owner can add funds to the balance, in the console. The run's price then shows on its page, ${link}, and your agent follows it from there.`,
-      wait_command: `rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
-    expect(read.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([read.doc.human.wait_command]);
+      after_they_pressed: { command: `rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --news-exit 0 --json`,
+        tool: "rightnow_run", arguments: { id, wait: true, until: "done", "run-page-sha256": pageHash(id), "run-settings": settings } } });
+    expect(read.doc.next).toBeUndefined();
     const w = await cli(["run", id, "--wait", "--until", "done", "--timeout", "2", "--json"]);
     // The wait that begins on the owner's press keeps waiting for them: it ends at its time with exit 6, never 7, with
-    // the block, which names the same wait as next, with the --timeout this wait was given.
+    // the block, which names the same wait, with the --timeout this wait was given.
     expect(w.code).toBe(EXIT.payment);
     expect(w.doc.data.outcome).toBe("payment");
-    expect(waitSettings(w.doc.next.at(-1))).toBe(settings);
-    expect(w.doc.human).toMatchObject({ action: "pay", run: id, link, wait_command: `rightnow run ${id} --wait --until done --timeout 2 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
-    expect(w.doc.next.at(-1).argv.join(" ")).toBe(w.doc.human.wait_command);
+    expect(waitSettings(personWait(w.doc))).toBe(settings);
+    expect(w.doc.human).toMatchObject({ action: "pay", run: id, link, after_they_pressed: { command: `rightnow run ${id} --wait --until done --timeout 2 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --news-exit 0 --json` } });
+    expect(w.doc.next).toBeUndefined();
     // A run page that names no workspace: the CLI's own address for the run.
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "quote", step: step("add_funds", "owner") });
     expect((await cli(["run", id, "--json"])).doc.human.link).toBe(`https://www.rightnowai.co/dashboard/optimizations/${id}`);
@@ -240,7 +243,7 @@ describe("only a recognized owner step can prompt the person", () => {
       expect(o.code).toBe(7);
       expect(o.doc.human).toBeUndefined();
       expect(o.doc.data).toMatchObject({ id, review_required: true });
-      expect(o.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([["rightnow", "run", id, "--status-only", "--workspace", "studio", "--workspace-id", "ws_test01", "--run-page-sha256", pageHash(id), "--json"]]);
+      expect(o.doc.next.map((n: { argv: string[] }) => n.argv)).toEqual([["rightnow", "run", id, "--status-only", "--workspace-id", "ws_test01", "--run-page-sha256", pageHash(id), "--json"]]);
       // An earlier payment step does not establish that payment is still due.
       api.orderAnswer = { status: 201, body: { id, state: "requested", unquoted: "engine_by_hand", gain_state: null, waiting_on: "payment", run_minutes: null, step: step("sign_contract", "owner"), run_url: PAGE_WS + id } };
       const pays = await cli(["optimize", "Qwen/Qwen3-14B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"], { RIGHTNOW_API_URL: f.url });
@@ -261,10 +264,10 @@ describe("only a recognized owner step can prompt the person", () => {
     try {
       const o = await cli(["optimize", "Qwen/Qwen3-4B", "--gpu", "b200", "--count", "1", "--workspace", "studio", "--json"]);
       expect(o.code).toBe(0);
-      const settings = waitSettings(o.doc.next[0]);
-      expect(o.doc.human).toMatchObject({ action: "pay", run: id, wait_command: `rightnow run ${id} --wait --until done --workspace studio --workspace-id ws_test01 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
+      const settings = waitSettings(personWait(o.doc));
+      expect(o.doc.human).toMatchObject({ action: "pay", run: id, after_they_pressed: { command: `rightnow run ${id} --wait --until done --workspace-id ws_test01 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --news-exit 0 --json` } });
       expect(o.doc.human.say).toContain("add funds to the balance");
-      expect(o.doc.next.map((n: { argv: string[] }) => n.argv.join(" "))).toEqual([o.doc.human.wait_command]);
+      expect(o.doc.next).toBeUndefined();
     } finally {
       api.orderAnswer = null;
       api.runAnswers.delete(id);
@@ -297,7 +300,7 @@ describe("one read with an unfamiliar state or step", () => {
       expect(json.doc.next).toBeUndefined();
       expect(json.out).not.toMatch(/future_state|future_step/);
       const tool = await callTool(find(["run"])!.cmd, { id });
-      expect(tool).toMatchObject({ structuredContent: json.doc });
+      expect(tool).toMatchObject(answered(json.doc));
     } finally {
       current.mockRestore();
       api.runAnswers.delete(id);
@@ -340,7 +343,7 @@ describe("a run RightNow says nothing moves any more, in a state this CLI does n
       expect(t.code).toBe(EXIT.ended);
       expect(t.out).toContain("This CLI cannot read the run state or next step. Check the run page.");
       expect(t.out).toContain("rightnow version --human on the same copy");
-      expect(t.out).not.toMatch(/with its installer|npm i -g|install\.(sh|ps1)/);
+      expect(t.out).not.toMatch(/with its installer|npm i(?:nstall)? -g|install\.(sh|ps1)/);
       expect(t.out).not.toContain("Next:");
       expect(t.out).not.toContain("time limit");
       // Over MCP an agent that calls again while data.settled is false stops here.
@@ -389,30 +392,30 @@ describe("a run RightNow says nothing moves any more, in a state this CLI does n
 });
 
 describe("a short wait keeps its --timeout", () => {
-  test("next, the person's Next line and the pay block's wait_command all name the same short wait", async () => {
+  test("next, the person's Next line and the pay block's own line all name the same short wait", async () => {
     const going = await cli(["run", "run_short01", "--wait", "--until", "done", "--timeout", "1", "--json"]);
     expect(going.doc.data.outcome).toBe("timeout");
     const goingSettings = waitSettings(going.doc.next.at(-1));
-    expect(going.doc.next.at(-1).argv).toEqual(["rightnow", "run", "run_short01", "--wait", "--until", "done", "--timeout", "1", "--run-settings", goingSettings, "--json"]);
+    expect(going.doc.next.at(-1).argv).toEqual(["rightnow", "run", "run_short01", "--wait", "--until", "done", "--timeout", "1", "--run-settings", goingSettings, "--news-exit", "0", "--json"]);
     expect((await cli(["run", "run_short01", "--wait", "--until", "done", "--timeout", "1"])).out).toContain(`Next: rightnow run run_short01 --wait --until done --timeout 1 --run-settings ${goingSettings}\n`);
     const id = "run_short02";
     const link = PAGE_WS + id;
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("pay_run", "owner"), pay_url: link });
     const pays = await cli(["run", id, "--wait", "--until", "done", "--timeout", "2", "--json"]);
     expect(pays.code).toBe(EXIT.payment);
-    const settings = waitSettings(pays.doc.next.at(-1));
+    const settings = waitSettings(personWait(pays.doc));
     expect(settings).not.toBe(goingSettings);
-    expect(pays.doc.human).toMatchObject({ action: "pay", run: id, link, wait_command: `rightnow run ${id} --wait --until done --timeout 2 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json` });
-    expect(pays.doc.next.at(-1).argv.join(" ")).toBe(pays.doc.human.wait_command);
+    expect(pays.doc.human).toMatchObject({ action: "pay", run: id, link, after_they_pressed: { command: `rightnow run ${id} --wait --until done --timeout 2 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --news-exit 0 --json` } });
+    expect(pays.doc.next).toBeUndefined();
     // A wait for one move that stops on the person's step names the wait for the end, with the same time.
     const plain = await cli(["run", id, "--wait", "--timeout", "1", "--json"]);
-    expect(waitSettings(plain.doc.next.at(-1))).toBe(settings);
-    expect(plain.doc.human.wait_command).toBe(`rightnow run ${id} --wait --until done --timeout 1 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json`);
+    expect(waitSettings(personWait(plain.doc))).toBe(settings);
+    expect(plain.doc.human.after_they_pressed.command).toBe(`rightnow run ${id} --wait --until done --timeout 1 --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --news-exit 0 --json`);
     // No --timeout given: the one wait line, as before.
-    expect((await cli(["run", id, "--json"])).doc.human.wait_command).toBe(`rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --json`);
+    expect((await cli(["run", id, "--json"])).doc.human.after_they_pressed.command).toBe(`rightnow run ${id} --wait --until done --run-page-sha256 ${pageHash(id)} --run-settings ${settings} --news-exit 0 --json`);
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("start_run", "owner"), pay_url: link });
     const start = await cli(["run", id]);
-    expect(start.out).toContain(`Your step: press Start on the run page. Your credit covers this run.\n  Open: ${link}\n`);
+    expect(start.out).toContain(`Your step: press Start on the run page. Your balance covers this run.\n  Open: ${link}\n`);
     expect(start.out).not.toContain("Your step: pay");
     api.runAnswers.delete(id);
   }, 60_000);
@@ -454,7 +457,7 @@ describe("the first read of a wait is waited out as a later read is", () => {
     }
   });
 
-  test("a person's terminal is never blank while the first read does not reach RightNow; a pipe and --json say nothing", async () => {
+  test("a person's terminal is never blank while the first read does not reach RightNow, --json tells it once and a pipe says nothing", async () => {
     const id = "run_lost001";
     // A server that closes every connection at once: RightNow is not reached.
     const closed = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: (s) => void s.end(), data: () => {} } });
@@ -479,7 +482,8 @@ describe("the first read of a wait is waited out as a later read is", () => {
       expect(person.lines).toHaveLength(2);
       expect(person.outs).toEqual([]);
       expect(pipe.lines).toEqual([]);
-      expect(json.lines).toEqual([]);
+      // A program that waits hears it once too: silence there reads as a hang.
+      expect(json.lines.map((x) => JSON.parse(x))).toEqual([{ event: "reconnecting", attempt: 1, say: "RightNow could not be read just now. Trying again." }]);
     } finally {
       delete process.env.RIGHTNOW_API_URL;
       delete process.env.RIGHTNOW_TOKEN;
@@ -635,7 +639,7 @@ describe("a quote that ended before it was paid", () => {
       api.meSlug = "example";
       const fresh = await cli(["login", "--new", "--request", "--workspace", api.meSlug, "--json"], cfg);
       expect(fresh.doc.data).toMatchObject({ state: "pending", new_code: true });
-      const wait = fresh.doc.next[0].argv;
+      const wait = personWait(fresh.doc).argv;
       expect(wait).toContain("--request");
       expect(wait).toContain("--wait");
       expect(wait.slice(wait.indexOf("--workspace"), wait.indexOf("--workspace") + 2)).toEqual(["--workspace", api.meSlug]);

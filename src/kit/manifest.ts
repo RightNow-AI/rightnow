@@ -57,6 +57,19 @@ function bad(field: string): CliError {
   return new CliError("kit_manifest_invalid", `The kit's signed list is not valid (${field}).`, "refused", writeLast(MANIFEST_STEP));
 }
 
+/**
+ * A signed kit with a member or a word that this CLI has never heard of, or in a later version of its form. Its signature
+ * holds by now, so most likely nothing is wrong with it and a later RightNow made it. It is refused all the same, and never
+ * reported as invalid.
+ */
+export const WORD_FORM = /^[a-z][a-z0-9_]{0,63}$/;
+export const newer = (what: string): CliError => new CliError("kit_manifest_invalid", `This kit says something that this version of rightnow does not know yet (${what}).`, "refused", writeLast(MANIFEST_STEP), { data: { newer: true } });
+/** Whether `v` is the same form's name as `known` ("a-form.v2") with a higher number behind it. */
+export const laterForm = (v: unknown, known: string): boolean => {
+  const at = known.lastIndexOf(".v") + 2, number = typeof v === "string" && v.startsWith(known.slice(0, at)) ? v.slice(at) : "";
+  return /^[1-9]\d{0,3}$/.test(number) && Number(number) > Number(known.slice(at));
+};
+
 function obj(v: unknown, field: string, keys: readonly string[], required: readonly string[]): Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) throw bad(field);
   const o = v as Record<string, unknown>;
@@ -121,8 +134,9 @@ export function readList(text: string): AnyManifest {
   return m;
 }
 
-/** A signed list of either kind. */
+/** A signed list of either kind. Whoever reads one has held its signature before, so a later form of it is RightNow's own. */
 export function checkList(v: unknown): AnyManifest {
+  if (laterForm((v as { schema?: unknown } | null)?.schema, LIST_V2)) throw newer("schema");
   const m = obj(v, "manifest", ["schema", "run_id", "kit_id", "created_utc", "purchase_id", "engine_image", "engine_wheels", "order", "archive", "files"], ["schema", "run_id", "kit_id", "created_utc", "order", "archive", "files"]);
   const second = m.schema === LIST_V2;
   if (!second && m.schema !== "rightnow-kit-manifest.v1") throw bad("schema");

@@ -2,12 +2,15 @@ import { statfsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { usage } from "../core/errors.ts";
-import { fmt } from "../core/output.ts";
+import { hfLine } from "../core/packages.ts";
+import { HF_ELSEWHERE, type HfStart } from "../hf-line.ts";
+import { fitHint, fmt } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
-import { freeBytes, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
-import { DISK_GUIDE, DISK_RULE_GB, type Check, type Report } from "./doctor.ts";
+import { freeBytes, hfConfig, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
+import { MAC_TODAY } from "../own/able.ts";
+import { DISK_GUIDE, DISK_RULE_GB, onMacChip, type Check, type Report } from "./doctor.ts";
 
 /**
  * `rightnow doctor --for <org/name>`: is this machine ready to run a kit of that model, read here alone. No network:
@@ -23,7 +26,7 @@ export const VERDICTS = ["ready", "fix_first"] as const;
 export type ReadyVerdict = (typeof VERDICTS)[number];
 
 /** What to fix first, in the order it is fixed: each one only once the ones before it hold. */
-export const FIXES = ["not_linux", "no_gpu", "weights_missing", "weights_incomplete", "no_python", "no_engine", "disk_low", "no_free_gpu"] as const;
+export const FIXES = ["not_linux", "no_gpu", "weights_missing", "weights_incomplete", "no_python", "no_engine", "no_runtime", "disk_low", "no_free_gpu"] as const;
 export type Fix = (typeof FIXES)[number];
 
 export interface ReadyFor {
@@ -33,6 +36,9 @@ export interface ReadyFor {
   fix_first: Fix | null;
   /** That thing as one plain sentence for a person, null when ready. */
   say: string | null;
+  /** Where the model's weights are what to fix: the line that gets them here, and what helps where hf is not here yet. */
+  download_line?: string;
+  download_help?: string;
   weights: {
     found: boolean;
     /** Which cache folder holds it, by the variable that names it ("default": ~/.cache/huggingface/hub). */
@@ -50,6 +56,24 @@ export interface ReadyFor {
     kit_free_gb?: number | null; kit_free_bytes?: number | null };
   gpus: { name: string | null; count: number; free: number | null };
   engine: { name: string; version: string } | null;
+  /** Only where engine is null: the engine whose command is on PATH and did not say its version in time. */
+  engine_unread?: string;
+  /**
+   * What calls such a model: "engine", a serving engine, where its config.json says that it writes text. Every other one can
+   * be served by an engine or called by the person's own Python, and a kit for that needs no engine: "not_known".
+   */
+  called_by: "engine" | "not_known";
+  /** Only where that is not known: the library in the python3 on PATH that the model's config.json was written with, or null. */
+  library?: { name: string; version: string } | null;
+  /** Only where both are possible and this machine has the library alone: both ways, in plain words. */
+  ways?: string;
+}
+
+/** The end of a class name in config.json by which every library says that a model writes text. No name of a model or a family counts. */
+const WRITES_TEXT = /(?:ForCausalLM|LMHeadModel)$/;
+export function calledBy(config: Record<string, unknown> | null): ReadyFor["called_by"] {
+  const names = config?.architectures;
+  return Array.isArray(names) && names.length > 0 && names.every(n => typeof n === "string" && WRITES_TEXT.test(n)) ? "engine" : "not_known";
 }
 
 export interface ReadyDeps {
@@ -58,6 +82,10 @@ export interface ReadyDeps {
   statfs?: StatFs;
   home?: string;
   kitDir?: string;
+  /** The library that the model's config.json names, as the python3 on PATH has it. */
+  library?: { name: string; version: string } | null;
+  /** How this computer starts Hugging Face's command. */
+  hf?: HfStart;
 }
 
 /** Only inspect a folder the person named. Do not walk its contents or return its name. */
@@ -79,20 +107,22 @@ function freeGb(bytes: number | null): number | null {
   return value < 0.1 ? value : Math.floor(value * 10) / 10;
 }
 
-function sayFor(fix: Fix, id: string): string {
+function sayFor(fix: Fix, id: string, hf: HfStart): string {
   switch (fix) {
     case "not_linux":
       return "Run this on the Linux machine with the GPUs. A kit runs only there.";
     case "no_gpu":
       return "No NVIDIA or AMD GPU was read here. Check that nvidia-smi, amd-smi or rocm-smi runs on this machine.";
     case "weights_missing":
-      return `The weights of ${id} are not in the Hugging Face cache on this machine. Download them here first, for example with: hf download ${id}`;
+      return `The weights of ${id} are not in the Hugging Face cache on this machine. Download them here first, for example with: ${hfLine(id, null, hf.start)}`;
     case "weights_incomplete":
       return `The weights of ${id} in the Hugging Face cache are not complete. Run the same download again to finish them.`;
     case "no_python":
       return "Kit warm and verify need Python 3. Check that python3 --version runs in the kit environment.";
     case "no_engine":
       return "No vllm or sglang runs from PATH here. Install the engine and version the run's order names.";
+    case "no_runtime":
+      return `Nothing that calls ${id} was found here. If vllm or sglang serves it for you, install the engine and version the run's order names. If your own Python calls it, activate the environment that does: a kit for that needs no serving engine.`;
     case "disk_low":
       return "A checked disk reports no free space. Check the drives for your kit and model.";
     case "no_free_gpu":
@@ -118,21 +148,27 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   if (!w.found || (!w.config && w.safetensors === 0)) fixes.push("weights_missing");
   else if (!w.config || w.safetensors === 0 || w.missing_shards > 0 || w.dangling > 0 || w.incomplete) fixes.push("weights_incomplete");
   if (r.os === "linux" && !r.checks.some(c => c.id === "python3" && c.state === "true")) fixes.push("no_python");
-  if (!r.engine) fixes.push("no_engine");
+  const called_by = calledBy(hfConfig(id, env)), library = called_by === "engine" ? undefined : d.library ?? null;
+  // A command that is there and did not say its version in time is no missing engine.
+  const slow = r.checks.find(c => c.id === "engine" && c.state === "unknown" && typeof c.value === "string")?.value as string | undefined;
+  if (!r.engine && !slow && !library) fixes.push(called_by === "engine" ? "no_engine" : "no_runtime");
   // A guide cannot establish an archive's size. Pull checks the remaining download and unpack bytes.
   if (disks.includes(0)) fixes.push("disk_low");
   if (r.gpu && Array.isArray(r.free_gpus) && r.free_gpus.length === 0) fixes.push("no_free_gpu");
-  const fix = fixes[0] ?? null;
+  const fix = fixes[0] ?? null, hf = d.hf ?? HF_ELSEWHERE, gets = fix === "weights_missing" || fix === "weights_incomplete";
   return {
     model: id,
     verdict: fix ? "fix_first" : "ready",
     fix_first: fix,
-    say: fix ? sayFor(fix, id) : null,
+    say: fix ? sayFor(fix, id, hf) : null,
+    ...(gets && { download_line: hfLine(id, null, hf.start), ...(hf.help !== null && { download_help: hf.help }) }),
     weights: { found: w.found, cache: w.from, revision: w.revision, config: w.config, safetensors: w.safetensors, missing_shards: w.missing_shards, dangling: w.dangling, incomplete: w.incomplete, gb: gb(w.bytes) ?? 0 },
     disk: { rule_gb: DISK_RULE_GB, cache_free_gb: freeGb(cache), home_free_gb: freeGb(home), ok: diskOk,
       ...(kit !== undefined && { kit_free_gb: freeGb(kit), kit_free_bytes: kit }) },
     gpus: { name: r.gpu?.name ?? null, count: r.gpu?.count ?? 0, free: Array.isArray(r.free_gpus) ? r.free_gpus.length : null },
     engine: r.engine ? { name: r.engine.name, version: r.engine.version } : null,
+    called_by, ...(slow !== undefined && { engine_unread: slow }), ...(library !== undefined && { library }),
+    ...(library && !r.engine && { ways: `The python3 here has ${library.name}, so your own code can call the model, and a kit for that needs no serving engine. If vllm or sglang serves it for you, install the engine and version the run's order names first.` }),
   };
 }
 
@@ -154,20 +190,22 @@ const gbText = (v: number): string => {
  * Each thing to fix as the --for line names it (the end of "Not ready for <id>: ..."), and the one step that fixes it
  * as its Next line. data.for.say keeps the whole sentence: these are a person's short form of it.
  */
-function fixWords(fix: Fix, id: string): { why: string; next: string } {
+function fixWords(fix: Fix, id: string, line = hfLine(id)): { why: string; next: string } {
   switch (fix) {
     case "not_linux":
       return { why: "a kit runs on Linux only", next: `run rightnow doctor --for ${id} on the Linux machine with the GPUs` };
     case "no_gpu":
       return { why: "no NVIDIA or AMD GPU was read", next: "check that nvidia-smi, amd-smi or rocm-smi runs on this machine" };
     case "weights_missing":
-      return { why: "its weights are not on this machine", next: `hf download ${id}` };
+      return { why: "its weights are not on this machine", next: line };
     case "weights_incomplete":
-      return { why: "its weights here are not complete", next: `hf download ${id}` };
+      return { why: "its weights here are not complete", next: line };
     case "no_python":
       return { why: "Python 3 could not be confirmed", next: "check that python3 --version runs in the kit environment" };
     case "no_engine":
       return { why: "no vllm or sglang runs from PATH", next: "install the engine and version the run's order names" };
+    case "no_runtime":
+      return { why: "nothing that calls it was found", next: "install the engine that serves it for you, or activate the Python that calls it" };
     case "disk_low":
       return { why: "a checked disk reports no free space", next: "check free space on the drives for your kit and model" };
     case "no_free_gpu":
@@ -198,7 +236,7 @@ export function readyText(f: ReadyFor): string {
         : `cache ${cache === null ? "not read" : `${gbText(cache)} GB free`}, home folder ${home === null ? "not read" : `${gbText(home)} GB free`} (${DISK_RULE_GB} GB guide)`;
   const kit = f.disk.kit_free_gb;
   const kitSpace = kit == null ? "not read" : `${gbText(kit)} GB free`;
-  const fix = f.fix_first === null ? null : fixWords(f.fix_first, f.model);
+  const fix = f.fix_first === null ? null : fixWords(f.fix_first, f.model, f.download_line);
   return [
     fix === null ? `${m.done} Ready for ${f.model}` : `${m.wait} Not ready for ${f.model}: ${fix.why}.`,
     ...rows([
@@ -206,11 +244,36 @@ export function readyText(f: ReadyFor): string {
       ["disk", disk],
       ...(kit === undefined ? [] : [["kit disk", kitSpace] as [string, string]]),
       ["GPUs", f.gpus.name ? `${f.gpus.count}x ${f.gpus.name}${f.gpus.free === null ? "" : `, ${f.gpus.free} free`}` : "none read"],
-      ["engine", f.engine ? `${f.engine.name} ${f.engine.version}` : "none found"],
+      ["engine", f.engine ? `${f.engine.name} ${f.engine.version}` : f.engine_unread ? `${f.engine_unread}, version not read` : "none found"],
+      ...(f.library ? [["python", `${f.library.name} ${f.library.version}`] as [string, string]] : []),
     ]),
     ...(f.disk.ok === true && kit === undefined ? [] : ["Kit space is unconfirmed. Pull checks space for download and unpacking."]),
+    ...(f.ways ? [f.ways] : []),
     ...(fix === null ? [] : [`Next: ${fix.next}`]),
+    ...(f.download_help ? [f.download_help] : []),
   ].join("\n");
+}
+
+/** What a person reads of this machine's GPUs behind their name, or that none was read. `rightnow doctor` and `rightnow` alone (home.ts) say the same. */
+/** `row`: for one row of the first screen, where a long name of a card stands before it. */
+export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus">, row = false): string {
+  if (!r.gpu) return r.os === "darwin" ? "no Apple chip read" : "no NVIDIA or AMD GPU read";
+  // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
+  const all = r.gpus ?? [];
+  const busy = all.filter((g) => g.busy).map((g) => g.index);
+  const use = !r.gpus
+    ? "use not read"
+    : busy.length === 0
+      ? "none in use"
+      : busy.length === all.length && all.length > 1
+        ? `all ${all.length} in use`
+        : busy.length > 2
+          ? `${busy.length} of ${all.length} in use`
+          : row && all.length === 1 ? "in use" : `GPU ${busy.join(", ")} in use`;
+  const memory = r.gpu.shared ? `${r.gpu.memory_gb} GB shared with the computer` : `${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`;
+  // macOS has no word for what uses its chip, so nothing is missing where none is said.
+  if (onMacChip(r)) return r.gpu.memory_gb ? memory : "memory not read";
+  return [memory, ...(r.gpu.sm && !row ? [r.gpu.sm] : []), use].join(", ");
 }
 
 /** The note beside a doctor check: what a person needs from it, in a few words. The whole reason stays in data.checks[].why. */
@@ -218,25 +281,11 @@ function checkNote(c: Check, r: Report): string {
   switch (c.id) {
     case "os":
       return c.state === "true" ? "" : "a kit runs on Linux, ordering works here";
-    case "gpu": {
-      if (!r.gpu) return "no NVIDIA or AMD GPU read";
-      // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
-      const all = r.gpus ?? [];
-      const busy = all.filter((g) => g.busy).map((g) => g.index);
-      const use = !r.gpus
-        ? "use not read"
-        : busy.length === 0
-          ? "none in use"
-          : busy.length === all.length && all.length > 1
-            ? `all ${all.length} in use`
-            : busy.length > 2
-              ? `${busy.length} of ${all.length} in use`
-              : `GPU ${busy.join(", ")} in use`;
-      return [`${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`, ...(r.gpu.sm ? [r.gpu.sm] : []), use].join(", ");
-    }
+    case "gpu":
+      return gpuNote(r);
     case "engine":
-      if (c.state !== "true") return "no vllm or sglang on PATH";
-      return c.why.startsWith("Read from the python3") ? "from python3, its command is not on PATH" : "";
+      if (c.state !== "true") return c.value === null ? "no vllm or sglang on PATH" : "its version did not come in time";
+      return c.why.startsWith("Read from the python3") ? "from the python3 on PATH" : "";
     case "python3":
       return c.state === "true" ? "" : c.state === "false" ? "kit warm and verify need Python 3 on PATH" : "check python3 --version";
     case "systemd":
@@ -287,6 +336,8 @@ function checkValue(c: Check, r: Report, room: number): string {
 /** A doctor row's widest line. */
 const DOCTOR_LINE = 80;
 
+/** One sentence a line, and one that is longer than a line goes on in the next. */
+const inLines = (says: string): string[] => says.split(/(?<=\.) /).flatMap(line => fitHint(line, 80).split("\n"));
 /**
  * `rightnow doctor` as a person reads it: one row a check, its mark first (done for pass, the person's step for warn,
  * failed for fail), the value and a short note in their own columns, then the count. Every row stays within 80
@@ -296,7 +347,10 @@ const DOCTOR_LINE = 80;
 export function doctorText(r: Report): string {
   const m = marks();
   const mark = { pass: m.done, warn: m.wait, fail: m.failed } as const;
-  const keys = r.checks.map((c) => `${mark[c.result]} ${c.id}`);
+  // A Mac is no failed machine to its person, who checks and orders there. The data keeps fail, which an agent reads before a kit's step.
+  const mac = onMacChip(r);
+  const grades = r.checks.map((c) => (mac && c.id === "os" && c.result === "fail" ? "warn" : c.result));
+  const keys = r.checks.map((c, i) => `${mark[grades[i]!]} ${c.id}`);
   // rows() writes two spaces, the key column and three spaces before each value.
   const lead = 2 + Math.max(0, ...keys.map((k) => k.length)) + 3;
   const values = r.checks.map((c) => checkValue(c, r, DOCTOR_LINE - lead));
@@ -311,12 +365,12 @@ export function doctorText(r: Report): string {
     if (inline(value, note, width)) pairs.push([keys[i]!, `${value.padEnd(width)}  ${note}`.trimEnd()]);
     else pairs.push([keys[i]!, value], ["", note]);
   });
-  const count = (g: Check["result"]) => r.checks.filter((c) => c.result === g).length;
+  const count = (g: Check["result"]) => grades.filter((x) => x === g).length;
   const guide = r.checks.some(c => c.id === "disk") ? [DISK_GUIDE] : [];
   const endpoint = r.checks.some(c => (c.id === "engine" || c.id === "gpu") && c.state !== "true") ? [
     "These kit checks do not block a benchmark on a running endpoint.",
     "With permission, inspect it with rightnow detect --url URL.",
   ] : [];
-  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...guide, ...endpoint,
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(r.own_run ? inLines(r.own_run.says) : mac ? [MAC_TODAY] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
     `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

@@ -4,7 +4,7 @@ import { CliError } from "../src/core/errors.ts";
 import { ERRORS } from "../src/core/codes.ts";
 import { commandLine, resultBody } from "../src/core/output.ts";
 import { DETECT_COMMAND, runDetect, type DetectData } from "../src/detect/detect.ts";
-import { callTool, toolList } from "../src/mcp.ts";
+import { callTool, toolBody, toolList } from "../src/mcp.ts";
 import { dataSchemas } from "../scripts/result-schema.ts";
 import type { AgentEvent, Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
@@ -169,13 +169,12 @@ describe("rightnow detect", () => {
     try {
       const e = await catchDetect(["detect", "--url", `http://127.0.0.1:${f.serve.port}`], fakeReport);
       expect(e.code).toBe("detect_failed");
-      expect(e.message).toBe("No answer from the engine at that address.");
+      expect(e.message).toBe("Something answers at that address, but not in the OpenAI format (404).");
       // Nothing refused anything: the engine on this machine did not answer, so it ends as the machine's (exit 8), as
       // trace metrics' metrics_unreachable does.
       expect(e.exit).toBe("machine");
       expect(ERRORS.detect_failed.exit).toBe("machine");
-      // An engine that wants a key answers every page with 401: the hint names the flag that sends one.
-      expect(e.hint).toContain("--api-key-env");
+      expect(e.hint).toContain("before /v1");
       // No page past the three is asked of an engine that answers none.
       expect(f.seen.map((s) => s.path).sort()).toEqual(["/metrics", "/v1/models", "/version"]);
       // The refused call never echoes the value it refused: the address as given (this fake's real port) appears
@@ -196,7 +195,7 @@ describe("rightnow detect", () => {
     try {
       const r = await runDetectCmd(["detect", "--url", `http://127.0.0.1:${f.serve.port}`], fakeReport);
       const name = (r.data as DetectData).served_name!;
-      expect(name.startsWith("org/one[2J")).toBe(true);
+      expect(name.startsWith("org/one?[2J?a")).toBe(true);
       expect(/[\u0000-\u001f\u007f-\u009f]/u.test(name)).toBe(false);
       expect(name.length).toBe(200);
     } finally {
@@ -293,11 +292,11 @@ describe("rightnow detect", () => {
   });
 
   test("a page that answers with an unreadable body is dropped, not an error", async () => {
-    const f = fakeEngine({ "/metrics": { body: "not json at all" } });
+    const f = fakeEngine({ "/v1/models": { body: JSON.stringify({ data: [] }) }, "/metrics": { body: "not json at all" } });
     try {
       const r = await runDetectCmd(["detect", "--url", `http://127.0.0.1:${f.serve.port}`], fakeReport);
       const d = r.data as DetectData;
-      // /metrics answered, so not detect_failed, but its parse yields nothing.
+      // The list of models answered, so not detect_failed, and the other page yields nothing.
       expect(d.engine).toBe("unknown");
       expect(d.running).toBe(null);
       // A value that was not read is left out, and with no model listed there is no measure to name next.
@@ -485,7 +484,7 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
         expect(r.text).toContain("rightnow bench --url ENGINE_URL --model");
         expect(r.text).not.toContain(url);
         const fromTool = await callTool(localDetect, { url });
-        expect(fromTool).toHaveProperty("structuredContent", resultBody({ command: "detect", data: r.data }));
+        expect(fromTool).toHaveProperty("structuredContent", toolBody(resultBody({ command: "detect", data: r.data })));
         const pages = ["/v1/models", "/version", "/metrics", "/model_info", "/get_model_info"];
         expect(f.seen.map(s => s.path).sort()).toEqual([...pages, ...pages].sort());
       } finally {
@@ -547,7 +546,7 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
   });
 
   test("over MCP, a detect that reads nothing names the key's flag as a shell line, never as a tool argument", async () => {
-    const f = fakeEngine({});
+    const f = fakeEngine({ "/v1/models": { status: 401 }, "/version": { status: 401 }, "/metrics": { status: 401 } });
     try {
       const r = (await callTool(localDetect, { url: `http://127.0.0.1:${f.serve.port}` })) as { isError: boolean; structuredContent: { error: { code: string; hint: string } } };
       expect(r.isError).toBe(true);
@@ -590,5 +589,44 @@ describe("rightnow detect: the Hugging Face id the engine was started with", () 
       delete process.env.DETECT_TEST_KEY2;
       f.stop();
     }
+  });
+});
+
+describe("why nothing could be read", () => {
+  const said = async (route: { status?: number; body?: string }, flags: string[] = []) => {
+    const f = fakeEngine({ "/v1/models": route, "/version": route, "/metrics": route });
+    try { return await catchDetect(["detect", "--url", `http://127.0.0.1:${f.serve.port}`, ...flags], fakeReport); } finally { f.serve.stop(true); }
+  };
+
+  test("an engine that wants a key says so, and one that did not take the key says that", async () => {
+    expect(await said({ status: 401 })).toMatchObject({ code: "detect_failed", exit: "machine", message: "The engine wants a key (401).", hint: "If the engine asks for a key, pass --api-key-env with the name of the variable that holds it." });
+    process.env.DETECT_KEY_HERE = "made-up";
+    try { expect(await said({ status: 403 }, ["--api-key-env", "DETECT_KEY_HERE"])).toMatchObject({ message: "The engine did not take the key (403)." }); } finally { delete process.env.DETECT_KEY_HERE; }
+  });
+
+  test("an engine that still loads its model is told apart from an address that holds none", async () => {
+    const e = await said({ status: 503 });
+    expect(e).toMatchObject({ code: "detect_failed", exit: "machine", message: "Something answers at that address, but with an error of its own (503)." });
+    expect(e.hint).toContain("still loads its model");
+    expect(e.hint).not.toContain("--url");
+  });
+
+  test("an address that leads elsewhere answers, and neither the request nor the key goes there", async () => {
+    const other = fakeEngine({}), first = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: req => new Response(null, { status: 308, headers: { location: `http://127.0.0.1:${other.serve.port}${new URL(req.url).pathname}` } }) });
+    process.env.DETECT_KEY_HERE = "made-up";
+    try {
+      expect(await catchDetect(["detect", "--url", `http://127.0.0.1:${first.port}`, "--api-key-env", "DETECT_KEY_HERE"], fakeReport)).toMatchObject({ message: "Something answers at that address, but not in the OpenAI format (308)." });
+      expect(other.seen).toEqual([]);
+    } finally { delete process.env.DETECT_KEY_HERE; first.stop(true); other.stop(); }
+  });
+
+  test("a website is no engine", async () => {
+    expect(await said({ body: "<!doctype html><html><body><p>Hello</p></body></html>" })).toMatchObject({ code: "detect_failed", exit: "machine", message: "Something answers at that address, but not in the OpenAI format (200)." });
+  });
+
+  test("where nothing answers, that is what it says", async () => {
+    const gone = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("") }), port = gone.port;
+    gone.stop(true);
+    expect(await catchDetect(["detect", "--url", `http://127.0.0.1:${port}`], fakeReport)).toMatchObject({ message: "No answer from the engine at that address." });
   });
 });

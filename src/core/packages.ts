@@ -11,6 +11,22 @@ export const NPM_PACKAGE = "@rightnowai/cli";
  * one launcher checks every start. It is published last, once npm serves NPM_PACKAGE at that version.
  */
 export const NPM_PLAIN_PACKAGE = "rightnow-cli";
+/** How a person gets the program with npm: one spelling, in every guide, page and README. */
+export const NPM_GET = `npm install -g ${NPM_PLAIN_PACKAGE}`;
+/**
+ * How the computer that somebody lends gets it. A fresh server has no Node, npm or pip, so the installer's own line: it asks
+ * for no root. It puts the program into ~/.local/bin, which such a server has on no PATH, so the first call names it whole.
+ */
+export const LENT_GET = "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh", LENT_AT = "~/.local/bin/rightnow";
+/** The line that gets a model onto the computer where it is typed: one spelling, at the exact commit where one is fixed. */
+export const hfLine = (repo: string, revision?: string | null, hf = "hf"): string => `${hf} download ${repo}${revision ? ` --revision ${revision}` : ""}`;
+/**
+ * The same for the computer that somebody lends, typed there once rightnow connect runs. A fresh server has no `hf` and no pip. It
+ * has the Python that rightnow connect laid, with Hugging Face's own command in it, else the person's own. The website prints this
+ * very line. -I: a file of the same name in the current folder is not started in its place.
+ */
+export const hfThere = (repo: string, revision?: string | null): string =>
+  hfLine(repo, revision, '"$(ls ~/.rightnow/python/*/python/bin/python3 2>/dev/null | tail -n 1 | grep . || echo python3)" -I -m huggingface_hub.cli.hf');
 /**
  * The first version of ours npm serves under NPM_PLAIN_PACKAGE, or null while it serves none. The install lines (the agent
  * guide, the catalog, docs/commands.md, the agent prompt) name npm from the version after it: it is set once
@@ -21,7 +37,7 @@ export const NPM_PLAIN_PACKAGE = "rightnow-cli";
 export const NPM_LIVE_FROM: string | null = "2.6.16";
 
 /** Release versions have three numeric parts. Compare them in order so 2.10 follows 2.9. */
-function atLeast(version: string, liveFrom: string): boolean {
+export function atLeast(version: string, liveFrom: string): boolean {
   if (![version, liveFrom].every((v) => /^\d+\.\d+\.\d+$/.test(v))) return false;
   const a = version.split(".").map(Number);
   const b = liveFrom.split(".").map(Number);
@@ -44,9 +60,9 @@ export function pypiChannel(version: string, liveFrom: string | null = PYPI_LIVE
   return PYPI_PACKAGE !== null && liveFrom !== null && atLeast(liveFrom, PYPI_FIRST_VERSION) && atLeast(version, liveFrom);
 }
 
-/** Name the genuine packages without adding any install commands to an agent's instructions. */
+/** Name the genuine packages without adding any install commands to an agent's instructions. Empty where npm does not serve this version: the install lines beside it are then the only ones, and nothing is said of a package. */
 export function packageNames(packages: { npm: string; npm_scoped: string; pypi: string | null }, npmLive: boolean): string {
-  if (!npmLive) return packages.pypi ? `No npm package carries this release. Its only PyPI package is ${packages.pypi}.` : "No npm or PyPI package carries this release.";
+  if (!npmLive) return "";
   const npm = `${packages.npm} on npm (the same as ${packages.npm_scoped})`;
   return packages.pypi ? `The CLI's only packages are ${npm} and ${packages.pypi} on PyPI.` : `The CLI's only package is ${npm}.`;
 }
@@ -59,7 +75,7 @@ export const SOURCE_URL = "https://github.com/RightNow-AI/rightnow";
  * price, gain, model or card name.
  */
 export const DESCRIPTION =
-  "The rightnow command: optimization as a service for any AI model on any chip, with kernels optimized for your hardware. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs.";
+  "The rightnow command: optimization as a service for any AI model on any chip, down to the GPU kernel. Our engine generates kernels for your model, every version is measured beside the stock engine, and the compiled kit is yours to keep, for ever.";
 
 /** The listings' keywords, the same on npm and PyPI: plain words of what the CLI is for, never a model or a card. */
 export const KEYWORDS = ["rightnow", "optimization", "model-optimization", "hugging-face", "gpu", "gpu-kernels", "llm", "cli", "mcp", "coding-agent"] as const;

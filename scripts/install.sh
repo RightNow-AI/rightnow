@@ -25,16 +25,17 @@
 # A remote BusyBox wget download always requires a verified signature, because
 # its redirects cannot be restricted to HTTPS.
 #
-# The installer never edits a shell profile: if the install directory is not on
-# PATH it prints the line to add and the file to add it to, and leaves that
-# decision to you.
+# The installer edits a shell profile only after your y. If the install directory
+# is not on PATH it prints the line that adds it and where that line goes. At a
+# terminal it then asks, and writes that very line at the end of that file. Enter
+# is a no. A script, CI and a coding agent are not asked, and nothing is written.
 #
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.27 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.29 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.27" or "v2.6.27".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.29" or "v2.6.29".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -113,7 +114,11 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.27"
+MIN_RELEASE="2.6.29"
+# The free space an install takes, in MB, for the one sentence that says a disk
+# is full. The release names no sizes, so this is a constant: the largest build
+# of 2.6.29 is 85 MB and most are 80, plus a little room to grow.
+NEEDED_MB=90
 BINARY_NAME="rightnow"
 NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 
@@ -122,6 +127,8 @@ NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 SUPPORTED_TARGETS="linux-x64 linux-x64-musl linux-arm64 linux-arm64-musl darwin-x64 darwin-arm64 windows-x64"
 
 tmp_dir=""
+# What the server answered last where that was no file, such as 403 (download).
+server_answer=""
 # Empty until the signature check was readied (prepare_signature_check).
 signature_checker=""
 download_headers=""
@@ -141,6 +148,48 @@ openssl_bin="openssl"
 
 say() {
 	printf '%s\n' "$*"
+}
+
+# Colour, and lines that go when their work is done, only on a terminal that
+# can: a file or a pipe gets plain whole lines. This file stays ASCII, so the
+# check mark is written by its bytes, and only where the locale is UTF-8.
+live=no
+green=""
+dim=""
+plain=""
+if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
+	live=yes
+	if [ -z "${NO_COLOR:-}" ]; then
+		green="$(printf '\033[32m')"
+		dim="$(printf '\033[2m')"
+		plain="$(printf '\033[0m')"
+	fi
+fi
+mark="+"
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+*[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) mark="$(printf '\342\234\223')" ;;
+esac
+# How many lines stand on the screen only while the program downloads.
+waiting=0
+# The end says that the signature was checked only where this start checked it.
+signature_checked=no
+
+say_dim() {
+	say "${dim}$*${plain}"
+}
+
+# Takes away what stood only for the download.
+settle() {
+	while [ "$live" = yes ] && [ "$waiting" -gt 0 ]; do
+		printf '\033[1A\r\033[2K'
+		waiting=$((waiting - 1))
+	done
+	waiting=0
+}
+
+say_done() {
+	settle
+	say "  ${green}${mark}${plain} $*"
 }
 
 # First argument is the failure. Every argument after it is an indented line of
@@ -215,7 +264,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.27" or "v2.6.27". Default: newest.
+  --version VALUE       Release to install, "2.6.29" or "v2.6.29". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, such as linux-x64. Default: detected.
@@ -243,8 +292,8 @@ matching checksum. To replace a different binary from a mirror, choose the
 exact release with --version or RIGHTNOW_VERSION. A clean install or an
 identical reinstall needs no pin.
 
-The release signature is checked with openssl (OpenSSL 1.1.1 or newer; on
-macOS, brew install openssl@3). Where it cannot be checked the install stops.
+The release signature is checked with openssl (OpenSSL 3.0 or newer), or with
+ssh-keygen (OpenSSH 8.2 or newer). Where neither can, the install stops.
 RIGHTNOW_ALLOW_UNSIGNED=1 applies only to the default release source.
 With no pinned release key this installer installs nothing.
 USAGE
@@ -265,7 +314,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.27."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.29."
 		version_req="$2"
 		shift
 		;;
@@ -314,6 +363,7 @@ fi
 
 # ------------------------------------------------------- what machine is this
 
+needs_libstdcxx=no
 if [ -n "$forced_target" ]; then
 	target="$forced_target"
 	target_supported=no
@@ -324,7 +374,6 @@ if [ -n "$forced_target" ]; then
 		die "unknown target: $target" \
 			"Builds that exist: $SUPPORTED_TARGETS"
 	fi
-	detected_as="forced with --target"
 else
 	uname_s="$(uname -s 2>/dev/null || echo unknown)"
 	uname_m="$(uname -m 2>/dev/null || echo unknown)"
@@ -402,18 +451,11 @@ else
 	# here must not stop an install that would have worked.
 	if [ "$target_libc" = "-musl" ]; then
 		if ! ls /usr/lib/libstdc++.so.* >/dev/null 2>&1; then
-			say ""
-			say "Note: this looks like a musl system without libstdc++, which the"
-			say "binary needs in order to start. If it fails with \"Error relocating\""
-			say "then install it and run rightnow again:"
-			say ""
-			say "  apk add --no-cache libstdc++"
-			say ""
+			needs_libstdcxx=yes
 		fi
 	fi
 
 	target="${target_os}-${target_arch}${target_libc}"
-	detected_as="$uname_s $uname_m"
 fi
 
 # Windows runs a program by its .exe name: the release file and the installed
@@ -423,6 +465,30 @@ case "$target" in windows-*) exe_suffix=".exe" ;; esac
 artifact="${BINARY_NAME}-${target}${exe_suffix}"
 
 # ---------------------------------------------------------------- the tools
+
+# The one line that installs a package here, from the package manager this
+# machine has. Nothing when none of them is known.
+package_line() {
+	as_root="sudo "
+	if [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then as_root=""; fi
+	if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+		printf 'brew install %s' "$1"
+	elif have dnf; then
+		printf '%sdnf install %s' "$as_root" "$1"
+	elif have microdnf; then
+		printf '%smicrodnf install %s' "$as_root" "$1"
+	elif have yum; then
+		printf '%syum install %s' "$as_root" "$1"
+	elif have apt-get; then
+		printf '%sapt-get install %s' "$as_root" "$1"
+	elif have apk; then
+		printf '%sapk add %s' "$as_root" "$1"
+	elif have zypper; then
+		printf '%szypper install %s' "$as_root" "$1"
+	elif have pacman; then
+		printf '%spacman -S %s' "$as_root" "$1"
+	fi
+}
 
 # Everything that could refuse is checked before a single byte is transferred.
 # Discovering there is no way to verify a checksum after pulling down a hundred
@@ -442,7 +508,10 @@ fi
 if [ -z "$download_tool" ]; then
 	case "$base_url" in
 	file:///*) download_tool=local ;;
-	*) die "curl is required unless GNU or BusyBox wget is available." ;;
+	*)
+		curl_line="$(package_line curl)"
+		if [ -n "$curl_line" ]; then curl_line="Install it with: ${curl_line}"; else curl_line="Install it with the package manager of this system."; fi
+		die "curl is required. Nothing has been installed." "$curl_line" "Then run the line again." ;;
 	esac
 fi
 
@@ -554,6 +623,7 @@ wget_https() {
 	wget_url="$1"
 	wget_destination="$2"
 	wget_redirects=0
+	wget_code=""
 	download_headers=$(mktemp "${TMPDIR:-/tmp}/rightnow-headers.XXXXXX") || return 1
 	while :; do
 		require_https_url "$wget_url"
@@ -564,7 +634,7 @@ wget_https() {
 			wget --no-config --server-response --max-redirect=0 --https-only \
 				--timeout=60 --tries=1 --output-document="$wget_destination" "$wget_url" 2>"$download_headers" || wget_status=$?
 		fi
-		wget_code=$(awk '/^  HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { code=$2 } END { print code }' "$download_headers")
+		wget_code=$(awk '/^  HTTP\/[0-9.]+ [0-9][0-9][0-9]/ { code=substr($2, 1, 3) } END { print code }' "$download_headers")
 		case "$wget_code" in
 		301 | 302 | 303 | 307 | 308)
 			[ "$wget_redirects" -lt 5 ] || break
@@ -593,19 +663,80 @@ wget_https() {
 		*) break ;;
 		esac
 	done
+	# GNU wget ends with 3 when it cannot write. BusyBox has one number for
+	# every failure and names this one on a line of its own (a header of the
+	# server starts with two spaces, so it can never pass for that line).
+	if [ "$wget_status" -ne 0 ] && [ "$download_tool" = wget-busybox ] &&
+		grep -Eqi '^wget: .*(short write|write error|no space left|quota)' "$download_headers"; then
+		wget_status=3
+	fi
 	rm -f "$download_headers"; download_headers=""
+	wget_broke=no
+	if [ "$wget_code" = 200 ] && [ -s "$wget_destination" ]; then wget_broke=yes; fi
 	if [ "$wget_destination" != /dev/null ]; then rm -f "$wget_destination"; fi
 	case "$wget_code" in 404 | 410) return 22 ;; esac
+	if [ "$wget_status" -eq 3 ]; then return 23; fi
+	if [ "$wget_broke" = yes ]; then return 18; fi
+	if [ "$wget_code" != 200 ]; then server_answer="$wget_code"; fi
 	return 1
 }
 
+# The free space, in whole MB, of the disk that folder $1 lies on. Nothing where
+# df is missing or answers in another shape. The column before the percentage,
+# because the name of a disk may hold spaces.
+free_mb() {
+	LC_ALL=C df -Pk "$1" 2>/dev/null |
+		awk 'NR > 1 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { if ($(i - 1) ~ /^[0-9]+$/) printf "%d", $(i - 1) / 1024; exit } }' || true
+}
+
+# Whether the server has no file at $1: 404 or 410. curl keeps the number to
+# itself with --fail and its output is the file, so one small request without a
+# body asks again, only after a refusal. Leaves any other number in server_answer.
+file_is_missing() {
+	case "$1" in file:///*) return 0 ;; esac
+	case "$download_tool" in wget | wget-busybox) return 0 ;; esac
+	server_answer="$(curl --disable --silent --head --location \
+		--proto '=https' --proto-redir '=https' --max-redirs 5 \
+		--connect-timeout 20 --max-time 20 --output /dev/null --write-out '%{http_code}' "$1" 2>/dev/null)" || true
+	case "$server_answer" in
+	404 | 410) return 0 ;;
+	[45][0-9][0-9]) ;;
+	*) server_answer="" ;;
+	esac
+	return 1
+}
+
+# Ends the install with the reason a transfer gave, where a person can act on it:
+# $1 what download returned, $2 the folder it wrote into, $3 the MB needed there,
+# $4 what to do beside freeing space. Returns for every other status.
+die_for_transfer() {
+	case "$1" in
+	18) die "The download broke off. Run the line again." "Nothing has been installed." "$OTHER_WAY_HINT" ;;
+	23)
+		space="$(free_mb "$2")"
+		if [ -n "$space" ] && [ "$space" -lt "$3" ]; then
+			die "not enough free space in $2" \
+				"It has ${space} MB free and RightNow needs $3 MB there. Nothing has been installed." \
+				"Free some space, or $4. Then run the line again."
+		fi
+		die "could not write to $2" \
+			"RightNow needs $3 MB there. A full disk or a limit on your account stops it. Nothing has been installed." \
+			"Free some space, or $4. Then run the line again." ;;
+	esac
+}
+
+# Returns 0, or why there is no file: 22 the server refused or has none, 23 it
+# could not be written, 18 the line broke off or stood still after its first
+# bytes, anything else no answer. A half file never stays.
 download() {
+	server_answer=""
 	case "$1" in
 	file:///*)
 		[ -n "$base_url" ] && [ "${1%/*}" = "${base_url%/}" ] && local_mirror_path "$1" || die "Downloads require HTTPS or an explicit local file mirror."
 		[ -e "$local_path" ] || return 22
 		if cp "$local_path" "$2" 2>/dev/null; then return 0; fi
 		rm -f "$2"
+		if [ -f "$local_path" ] && [ -r "$local_path" ]; then return 23; fi
 		return 1 ;;
 	esac
 	require_https_url "$1"
@@ -613,8 +744,13 @@ download() {
 	# The binary (progress) has no total time cap: on a slow link it may take
 	# longer than any fixed limit, and --speed-limit already ends a stalled
 	# transfer. The small files keep a cap.
+	# curl draws its bar only where a person watches, never into a log.
 	if [ "$3" = progress ]; then
-		download_display=--progress-bar
+		download_display=--silent
+		if [ "$live" = yes ] && [ -t 2 ]; then
+			download_display=--progress-bar
+			waiting=$((waiting + 1))
+		fi
 		download_cap=0
 	else
 		download_display=--silent
@@ -624,17 +760,41 @@ download() {
 	# add output files. Restrict both the initial URL and every redirect.
 	# The shell opens the output file, not curl: a curl installed as a snap
 	# cannot write under /tmp or a hidden directory in HOME.
-	if curl --disable --fail --show-error --location \
+	# What curl says goes into curl_said. Where it draws its bar it writes to the
+	# screen by itself, so there it is told to keep its error line.
+	curl_errors=1 curl_tells=--show-error
+	if [ "$download_display" != --silent ]; then curl_errors=4 curl_tells=--no-show-error; fi
+	if { curl_said="$(curl --disable --fail "$curl_tells" --location \
 		--proto '=https' --proto-redir '=https' --max-redirs 5 \
 		--connect-timeout 20 --max-time "$download_cap" --speed-limit 1024 --speed-time 60 \
 		--max-filesize 536870912 \
-		"$download_display" "$1" >"$2"; then
-		return 0
+		"$download_display" "$1" 2>&"$curl_errors" >"$2")"; } 4>&2; then
+		# A small file waits in curl's buffer until its end, and a curl whose
+		# last write finds a full disk can still say 0. An empty file on a full
+		# disk is that, never what the server sent.
+		if [ -s "$2" ] || [ "$(free_mb "${2%/*}")" != 0 ]; then return 0; fi
+		download_status=23
 	else
 		download_status=$?
-		rm -f "$2"
-		return "$download_status"
+		# curl puts words of the server into some of its lines: the text of a
+		# refusal, the name in a certificate, a redirect's protocol, an encoding,
+		# a chunk's size, a header of HTTP/2. Those stay out. They can hold a
+		# line break, so nothing after such a line is told.
+		if [ -n "$curl_said" ]; then
+			printf '%s\n' "$curl_said" | LC_ALL=C sed -e 's/\(returned error: [0-9][0-9][0-9]\).*/\1/' \
+				-e "s/ subject name ['(].*/ is for another name/" \
+				-e 's/Protocol ".*" /The protocol asked for is /' \
+				-e 's/\(Transfer-Encoding\) (.*/\1 is not what was asked for/' \
+				-e 's/\(chunk size\): .*/\1/' -e 's/, name: \[.*//' -e 't cut' -e b -e ':cut' -e q | LC_ALL=C tr -cd '\012\040-\176' >&2
+		fi
+		# 22 is a refusal, 23 a write that failed, 63 a file over the limit.
+		case "$download_status" in
+		22 | 23 | 63) ;;
+		*) if [ -s "$2" ]; then download_status=18; fi ;;
+		esac
 	fi
+	rm -f "$2"
+	return "$download_status"
 }
 
 # Resolve the newest release from the download base. The address
@@ -840,6 +1000,7 @@ ssh_keygen_can_verify() {
 # openssl, and anything that is neither shape is reported as malformed. If the
 # release job ever adopts a third encoding, this function is the one place
 # that has to learn about it.
+# Returns 23, like download, where only the writing failed.
 normalize_signature() {
 	sig_bytes="$(wc -c <"$1" 2>/dev/null | tr -d '\000-\040')"
 	case "$sig_bytes" in
@@ -847,7 +1008,7 @@ normalize_signature() {
 	esac
 
 	if [ "$sig_bytes" -eq 64 ]; then
-		cat "$1" >"$2" || return 1
+		cat "$1" >"$2" || return 23
 		return 0
 	fi
 
@@ -856,11 +1017,13 @@ normalize_signature() {
 	# first, so a wrapped file, a single line file and a CRLF file all decode
 	# identically. Raw signature bytes are never fed through this path, so
 	# stripping them cannot corrupt a signature that was already raw.
-	tr -d '\000-\040' <"$1" >"${2}.b64" 2>/dev/null || return 1
-	"$openssl_bin" base64 -d -A -in "${2}.b64" -out "$2" >/dev/null 2>&1 || return 1
+	tr -d '\000-\040' <"$1" >"${2}.b64" 2>/dev/null || return 23
+	sig_bytes="$("$openssl_bin" base64 -d -A -in "${2}.b64" 2>/dev/null | wc -c | tr -d '\000-\040')" || return 1
+	[ "$sig_bytes" = 64 ] || return 1
+	"$openssl_bin" base64 -d -A -in "${2}.b64" -out "$2" >/dev/null 2>&1 || return 23
 
 	sig_bytes="$(wc -c <"$2" 2>/dev/null | tr -d '\000-\040')"
-	[ "$sig_bytes" = 64 ] || return 1
+	[ "$sig_bytes" = 64 ] || return 23
 	return 0
 }
 
@@ -886,31 +1049,23 @@ signature_skip_allowed() {
 }
 
 say_signature_skipped() {
+	settle
 	say "Note: $1 and RIGHTNOW_ALLOW_UNSIGNED=1 is set, so the release signature was NOT checked. The sha256 checksum still runs."
 }
 
 # The one line that installs OpenSSL here, from the package manager this machine
 # has. Nothing when none of them is known, and then the message lists them all.
-openssl_install_line() {
+# An OpenSSL before 3.0 cannot check a signature like ours, and it is the newest
+# one that such a system has. On Ubuntu 20.04 and Debian 11 its OpenSSH can, so
+# there the line names that. On RHEL 8 and Debian 10 that is too old as well.
+ssh_install_line() {
 	as_root="sudo "
 	if [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then as_root=""; fi
-	if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
-		printf 'brew install openssl@3'
-	elif have dnf; then
-		printf '%sdnf install openssl' "$as_root"
-	elif have microdnf; then
-		printf '%smicrodnf install openssl' "$as_root"
-	elif have yum; then
-		printf '%syum install openssl' "$as_root"
-	elif have apt-get; then
-		printf '%sapt-get install openssl' "$as_root"
-	elif have apk; then
-		printf '%sapk add openssl' "$as_root"
-	elif have zypper; then
-		printf '%szypper install openssl' "$as_root"
-	elif have pacman; then
-		printf '%spacman -S openssl' "$as_root"
-	fi
+	if have apt-get; then printf '%sapt-get install openssh-client' "$as_root"; fi
+}
+
+openssl_install_line() {
+	if [ "$(uname -s 2>/dev/null)" = Darwin ]; then package_line openssl@3; else package_line openssl; fi
 }
 
 # Readies the signature check BEFORE anything is downloaded: the pinned key in a
@@ -938,11 +1093,11 @@ prepare_signature_check() {
 
 	release_key_path="${tmp_dir}/rightnow-release-key.pem"
 	if ! write_release_key "$release_key_path"; then
-		refuse_unverified_download
 		if ! signature_skip_allowed; then
 			die "The release key could not be written to a temporary file in ${tmp_dir}, so the signature cannot be checked. Nothing has been installed." \
 				"Free some disk space, or point TMPDIR at a writable directory, then run this again."
 		fi
+		refuse_unverified_download
 		signature_skip_note="the pinned public key could not be written to a temporary file"
 		return 0
 	fi
@@ -953,6 +1108,8 @@ prepare_signature_check() {
 			signature_checker=ssh
 			return 0
 		fi
+		# Both prove themselves on small files, which a full disk does not take.
+		if [ "$(free_mb "$tmp_dir")" = 0 ]; then die_for_transfer 23 "${tmp_dir%/*}" 1 "point TMPDIR at another folder"; fi
 		refuse_unverified_download
 		if [ -z "$openssl_seen" ]; then
 			openssl_state="openssl is not installed"
@@ -963,19 +1120,38 @@ prepare_signature_check() {
 		# slim images with no openssl. Going on would leave only a checksum
 		# from the same host as the binary.
 		if ! signature_skip_allowed; then
-			openssl_line="$(openssl_install_line)"
-			if [ -n "$openssl_line" ]; then
+			install_what="OpenSSL 3.0 or newer"
+			install_line="$(openssl_install_line)"
+			case "$([ -z "$openssl_seen" ] || "$openssl_seen" version 2>/dev/null)" in
+				OpenSSL\ 1.*)
+					ssh_line="$(ssh_install_line)"
+					if have ssh-keygen || [ -z "$ssh_line" ]; then
+						# Neither can, and this system has nothing newer.
+						die "The release signature cannot be checked here: ${openssl_state}, and no ssh-keygen here can. Nothing has been installed." \
+							"This system is too old for the installer. With Node.js 18 or newer, or with" \
+							"Python and pip, install it that way:" \
+							"" \
+							"  npm install -g rightnow-cli" \
+							"  pip install rightnow-cli" \
+							"" \
+							"$OTHER_WAY_HINT"
+					fi
+					install_what="OpenSSH 8.2 or newer"
+					install_line="$ssh_line"
+					;;
+			esac
+			if [ -n "$install_line" ]; then
 				die "The release signature cannot be checked here: ${openssl_state}. Nothing has been installed." \
-					"Install OpenSSL 1.1.1 or newer, then run this again:" \
+					"Install ${install_what}, then run this again:" \
 					"" \
-					"  ${openssl_line}" \
+					"  ${install_line}" \
 					"" \
 					"Every download is checked against the RightNow release key first." \
 					"$OTHER_WAY_HINT"
 			fi
 			die "The release signature cannot be checked here: ${openssl_state}. Nothing has been installed." \
 				"Every download is checked against the RightNow release key before anything" \
-				"is installed, and that check needs OpenSSL 1.1.1 or newer. Install it, then" \
+				"is installed, and that check needs OpenSSL 3.0 or newer. Install it, then" \
 				"run this again:" \
 				"" \
 				"  macOS:           brew install openssl@3" \
@@ -990,7 +1166,6 @@ prepare_signature_check() {
 }
 
 die_bad_signature() {
-	refuse_unverified_download
 	die "SIGNATURE VERIFICATION FAILED on SHA256SUMS. Nothing has been installed." \
 		"SHA256SUMS was not signed by the RightNow release key" \
 		"${RELEASE_KEY_FINGERPRINT}" \
@@ -1013,9 +1188,9 @@ verify_release_signature() {
 		:
 	else
 		signature_download_status=$?
-		refuse_unverified_download
+		die_for_transfer "$signature_download_status" "${tmp_dir%/*}" 1 "point TMPDIR at another folder"
 		if [ "$signature_download_status" -ne 22 ]; then
-			die "The release signature download did not complete."
+			die "The release signature download did not complete." "Nothing has been installed. Run the line again."
 		fi
 		# On a real release this is fatal. An attacker who can serve a swapped
 		# binary can also delete the signature that would expose it, so
@@ -1039,6 +1214,7 @@ verify_release_signature() {
 				"" \
 				"Do not run these bytes. Report it to security@rightnowai.co."
 		fi
+		refuse_unverified_download
 		say_signature_skipped "${signature_name} could not be downloaded"
 		return 0
 	fi
@@ -1050,18 +1226,17 @@ verify_release_signature() {
 		return 0
 	fi
 
-	say "Verifying signature"
-
 	# ssh-keygen fails here only after its own round trip held, like openssl below.
 	if [ "$signature_checker" = ssh ]; then
 		ssh_signature_holds "$sums_file" "$sig_file" "$release_signers_path" || die_bad_signature
-		say "Signature verified. SHA256SUMS was signed by release key ${RELEASE_KEY_FINGERPRINT}"
+		say_done "Signature verified"
+		signature_checked=yes
 		return 0
 	fi
 
 	sig_raw="${tmp_dir}/SHA256SUMS.sig.raw"
-	if ! normalize_signature "$sig_file" "$sig_raw"; then
-		refuse_unverified_download
+	if normalize_signature "$sig_file" "$sig_raw"; then :; else
+		die_for_transfer "$?" "${tmp_dir%/*}" 1 "point TMPDIR at another folder"
 		die "SHA256SUMS.sig is not an Ed25519 signature. Nothing has been installed." \
 			"It is neither 64 raw bytes nor the base64 form of them." \
 			"A signature file that is not a signature is not a formatting quirk," \
@@ -1076,7 +1251,8 @@ verify_release_signature() {
 		die_bad_signature
 	fi
 
-	say "Signature verified. SHA256SUMS was signed by release key ${RELEASE_KEY_FINGERPRINT}"
+	say_done "Signature verified"
+	signature_checked=yes
 }
 
 # ------------------------------------------------------------- where from ---
@@ -1084,7 +1260,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.27"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.29"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1093,6 +1269,7 @@ if [ -n "$base_url" ]; then
 	esac
 	source_base="${base_url%/}"
 	source_label="$source_base"
+	named_version="$version_pin"
 	# The mirror supplies no trusted version metadata. Verify the staged
 	# binary's own version after its signature and checksums pass.
 	source_is_release=no
@@ -1108,7 +1285,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.27" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.29" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -1122,8 +1299,11 @@ else
 		source_base="$DOWNLOAD_BASE_DEFAULT"
 		source_is_release=yes
 		prepare_signature_check
-		say "Looking up the newest release."
-		release_tag="$(resolve_latest_tag || true)"
+		if release_tag="$(resolve_latest_tag)"; then :; else
+			latest_failed=$?
+			release_tag=""
+			die_for_transfer "$latest_failed" "${TMPDIR:-/tmp}" 1 "point TMPDIR at another folder"
+		fi
 		if [ -z "$release_tag" ]; then
 			die "could not work out the newest release. Nothing has been installed." \
 				"Check the network, then run this again. $BLOCKED_HINT" "$OTHER_WAY_HINT"
@@ -1137,13 +1317,14 @@ else
 	release_version="${release_tag#v}"
 	source_base="${DOWNLOAD_BASE_DEFAULT}/${release_version}"
 	source_label="RightNow CLI ${release_version}"
+	named_version="$release_version"
 	source_is_release=yes
 fi
 
-# ------------------------------------------------------------------ the plan
+# ------------------------------------------------------------- the first line
 
-# Make a relative --install-dir absolute before anything is announced, so the
-# plan names the same place the closing line does. This touches nothing on
+# Make a relative --install-dir absolute before anything is announced, so a
+# refusal names the same place the closing lines do. This touches nothing on
 # disk: the directory does not have to exist yet to be named properly.
 # A quoted or `--install-dir=~/bin` reaches here with its tilde unexpanded.
 case "$install_dir" in
@@ -1156,18 +1337,14 @@ case "$install_dir" in
 esac
 
 destination="${install_dir}/${BINARY_NAME}${exe_suffix}"
-action="Installing"
-if [ -e "$destination" ]; then
-	action="Upgrading"
-fi
 
 say ""
-say "${action} the rightnow CLI."
-printf '  %-14s %s\n' "machine" "$detected_as"
-printf '  %-14s %s\n' "build" "$artifact"
-printf '  %-14s %s\n' "source" "$source_label"
-printf '  %-14s %s\n' "install to" "$destination"
-printf '  %-14s %s\n' "checked with" "$sha_tool"
+say "RightNow CLI${named_version:+ ${named_version}}"
+if [ "$source_is_release" = no ]; then say_dim "  From ${source_label}"; fi
+if [ "$needs_libstdcxx" = yes ]; then
+	say "  This looks like a musl system without libstdc++, which rightnow needs to start."
+	say "  If it does not start, run: apk add --no-cache libstdc++"
+fi
 say ""
 
 # ---------------------------------------------------------------- do it -----
@@ -1195,26 +1372,61 @@ fi
 # before the lookup where the newest release was asked for. Makes tmp_dir.
 prepare_signature_check
 
+# An install that was killed outright (kill -9, a machine that went down) leaves
+# its staging folder behind, with up to 90 MB in it. Takes away only a folder this
+# script made: the exact name that mktemp gives below, a real folder and no link,
+# of this user, older than a day. A download still running is never that old: at
+# the lowest speed that download lets pass it takes less than a day. +1 is more
+# than one day on a Mac and two days elsewhere, +0 on a Mac would take a folder
+# made a minute ago. A folder that holds anything an install does not write stays
+# as it is, and nothing is ever removed as a tree. Nothing here stops an install.
+remove_left_overs() {
+	for left_over in "${install_dir}/.${BINARY_NAME}.download."??????; do
+		case "${left_over#"${install_dir}/.${BINARY_NAME}.download."}" in *[!0-9A-Za-z]*) continue ;; esac
+		[ ! -L "$left_over" ] && [ -d "$left_over" ] || continue
+		[ -n "$(find "$left_over" -prune -type d -user "$(id -u)" -mtime +1 -print 2>/dev/null || true)" ] || continue
+		[ -z "$(find "$left_over" ! -path "$left_over" ! -name "$BINARY_NAME" ! -name "${BINARY_NAME}.exe" ! -name "$NOTICES_NAME" -print 2>&1 || echo unknown)" ] || continue
+		rm -f "${left_over:?}/${BINARY_NAME:?}" "${left_over:?}/${BINARY_NAME:?}.exe" "${left_over:?}/${NOTICES_NAME:?}" 2>/dev/null || true
+		rmdir "${left_over:?}" 2>/dev/null || true
+	done
+}
+
 # The binary is staged inside the install directory, not in the temp
 # directory. That keeps the final step a rename on one filesystem, which is
 # atomic: nobody ever sees a half-written rightnow, and an upgrade cannot
 # leave the old one destroyed and the new one incomplete.
+remove_left_overs
 staged_dir="$(mktemp -d "${install_dir}/.${BINARY_NAME}.download.XXXXXX")" ||
-	die "could not create a staging folder in ${install_dir}."
+	{
+		if [ "$(free_mb "$install_dir")" = 0 ]; then die_for_transfer 23 "$install_dir" "$NEEDED_MB" "pick another folder with --install-dir"; fi
+		die "could not create a staging folder in ${install_dir}."
+	}
 staged_path="${staged_dir}/${BINARY_NAME}${exe_suffix}"
 ( set -C; : >"$staged_path" ) || die "could not create ${staged_path}."
 
-say "Downloading ${artifact}"
-download "${source_base}/${artifact}" "$staged_path" progress || die \
-	"could not download ${artifact}" \
-	"from ${source_base}/${artifact}" \
-	"If that file is missing, this release has no build for ${target}." \
-	"$BLOCKED_HINT" "$OTHER_WAY_HINT"
+# The one line of the download. It names the build, so a log says which one this machine got.
+say_dim "  Downloading ${artifact}"
+waiting=1
+if download "${source_base}/${artifact}" "$staged_path" progress; then :; else
+	transfer=$?
+	die_for_transfer "$transfer" "$install_dir" "$NEEDED_MB" "pick another folder with --install-dir"
+	if [ "$transfer" -eq 22 ] && file_is_missing "${source_base}/${artifact}"; then
+		if [ -n "$version_req" ]; then other_version="Check the version, or leave it out for the newest one. "; else other_version=""; fi
+		die "this release has no build for ${target}." \
+			"There is no file at ${source_base}/${artifact}" \
+			"${other_version}Nothing has been installed." "$OTHER_WAY_HINT"
+	fi
+	die "could not download ${artifact}" \
+		"from ${source_base}/${artifact}" \
+		"${server_answer:+The server answered ${server_answer}. }Nothing has been installed." \
+		"$BLOCKED_HINT" "$OTHER_WAY_HINT"
+fi
 
-say "Downloading SHA256SUMS"
-download "${source_base}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" quiet || die \
-	"could not download SHA256SUMS from ${source_base}/SHA256SUMS" \
-	"Without it the binary cannot be verified, so nothing has been installed."
+if download "${source_base}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" quiet; then :; else
+	die_for_transfer "$?" "${tmp_dir%/*}" 1 "point TMPDIR at another folder"
+	die "could not download SHA256SUMS from ${source_base}/SHA256SUMS" \
+		"Without it the binary cannot be verified, so nothing has been installed."
+fi
 
 # Authenticate the manifest before reading a single hash out of it. Nothing
 # below this line is trustworthy on its own: SHA256SUMS arrives from the same
@@ -1247,7 +1459,6 @@ case "$expected_sha" in
 	;;
 esac
 
-say "Verifying checksum"
 # Both sides are folded to lowercase before they are compared, because some
 # tools emit uppercase hex. Only the hex letters are folded: a locale-wide
 # A-Z fold is a wider promise than a hash needs.
@@ -1279,10 +1490,11 @@ if [ -n "$notices_expected_sha" ]; then
 	esac
 	staged_notices_path="${staged_dir}/${NOTICES_NAME}"
 	( set -C; : >"$staged_notices_path" ) || die "could not create ${staged_notices_path}."
-	say "Downloading ${NOTICES_NAME}"
-	download "${source_base}/${NOTICES_NAME}" "$staged_notices_path" quiet || die \
-		"could not download ${NOTICES_NAME} listed in SHA256SUMS." \
-		"Nothing has been installed. This release is incomplete."
+	if download "${source_base}/${NOTICES_NAME}" "$staged_notices_path" quiet; then :; else
+		die_for_transfer "$?" "$install_dir" 1 "pick another folder with --install-dir"
+		die "could not download ${NOTICES_NAME} listed in SHA256SUMS." \
+			"Nothing has been installed. This release is incomplete."
+	fi
 	notices_actual_sha="$(sha256_of "$staged_notices_path" | tr 'ABCDEF' 'abcdef')"
 	notices_expected_sha="$(printf '%s' "$notices_expected_sha" | tr 'ABCDEF' 'abcdef')"
 	if [ "$notices_actual_sha" != "$notices_expected_sha" ]; then
@@ -1374,6 +1586,13 @@ else
 	fi
 fi
 
+# The version that stands here now, from the first line of the notices beside
+# it. An existing program is never run to learn it.
+replaced=""
+if [ -f "$destination" ] && [ -f "${install_dir}/${NOTICES_NAME}" ]; then
+	replaced="$(LC_ALL=C sed -n '1s/^rightnow \([0-9]\{1,6\}\.[0-9]\{1,6\}\.[0-9]\{1,6\}\(-[0-9A-Za-z.]\{1,20\}\)\{0,1\}\): third-party notices$/\1/p' "${install_dir}/${NOTICES_NAME}" 2>/dev/null || true)"
+fi
+
 if [ -n "$staged_notices_path" ]; then
 	notices_destination="${install_dir}/${NOTICES_NAME}"
 	if [ -e "$notices_destination" ] || [ -L "$notices_destination" ]; then
@@ -1422,43 +1641,56 @@ if ! mv -f "$staged_path" "$destination"; then
 fi
 staged_path=""
 notices_replaced=no
+still_running=""
 if [ -n "$previous_path" ] && ! rm -f "$previous_path" 2>/dev/null; then
-	say "The previous ${BINARY_NAME}${exe_suffix} is still running. It stays at ${previous_path}. Delete it once it stops."
+	still_running="The previous ${BINARY_NAME}${exe_suffix} is still running. It stays at ${previous_path}. Delete it once it stops."
 fi
 
 # ------------------------------------------------------------------- report
 
-say ""
-say "Installed ${installed_version} to ${destination}"
+# A good run says what was checked, where the program is and what to type next.
+# Every other line below is said only where it applies.
+new_version="${installed_version#rightnow }"
+# A mirror with no version named says its version only now.
+if [ -n "$named_version" ]; then
+	say_done "Installed   ${destination}"
+else
+	say_done "Installed ${new_version}   ${destination}"
+fi
+if [ -n "$replaced" ] && [ "$replaced" != "$new_version" ] && [ -z "$older_kept" ]; then
+	if version_below "$new_version" "$replaced"; then
+		say_dim "    Replaced ${replaced}"
+	else
+		say_dim "    Updated from ${replaced}"
+	fi
+fi
+if [ -n "$still_running" ]; then
+	say ""
+	say "$still_running"
+fi
 if [ -n "$older_kept" ]; then
 	say ""
-	say "${destination} was the launcher of an older program also named rightnow"
-	say "(the Python package rightnow-cli 1.x). It is kept, unchanged, at:"
+	say "An older program also named rightnow (the Python package rightnow-cli 1.x) was set aside, unchanged:"
 	say "  ${older_kept}"
 fi
 
 # Another rightnow earlier on PATH would run in place of this one when a person
 # types the name. It is never touched; the warning says which one and why.
+other_first=no
 first_on_path="$(command -v "${BINARY_NAME}${exe_suffix}" 2>/dev/null || command -v "$BINARY_NAME" 2>/dev/null || true)"
 if [ -n "$first_on_path" ] && [ -e "$first_on_path" ]; then
 	first_dir="$(cd -P "$(dirname "$first_on_path")" 2>/dev/null && pwd)"
 	install_dir_real="$(cd -P "$install_dir" 2>/dev/null && pwd)"
 	if [ -n "$first_dir" ] && [ "$first_dir" != "$install_dir_real" ]; then
+		other_first=yes
+		other_is="Typing ${BINARY_NAME} runs that one, not this one."
+		if is_older_rightnow "$first_on_path"; then other_is="It is an older, unrelated program (the Python package rightnow-cli 1.x)."; fi
 		say ""
 		say "Another ${BINARY_NAME} comes first on your PATH: ${first_on_path}"
-		if is_older_rightnow "$first_on_path"; then
-			say "It is an older, unrelated program (the Python package rightnow-cli 1.x)."
-			say "Use the full path below to run the new copy."
-			say "Put ${install_dir} before $(dirname "$first_on_path") on your PATH to make it the default."
-		else
-			say "Typing ${BINARY_NAME} runs that one, not this one. Put ${install_dir} before"
-			say "$(dirname "$first_on_path") on your PATH, or use the full path below."
-		fi
+		say "${other_is} Put ${install_dir} before $(dirname "$first_on_path") on your PATH, or use the full path below."
 	fi
 fi
 
-# The next lines are exact commands with the full path, doctor first: they run
-# before PATH is set and in a new shell, so a person or an agent can paste them.
 shell_name="$(basename "${SHELL:-sh}")"
 quoted_install_dir="$(printf '%s' "$install_dir" | sed "s/'/'\\\\''/g")"
 quoted_destination="$(printf '%s' "$destination" | sed "s/'/'\\\\''/g")"
@@ -1477,41 +1709,16 @@ powershell_path() {
 on_path=yes
 case ":${PATH:-}:" in
 *":${install_dir}:"*) ;;
-*)
-	on_path=no
-	profile_hint="${HOME:-~}/.profile"
-	path_line="export PATH='${quoted_install_dir}':\"\$PATH\""
-	case "$shell_name" in
-	zsh) profile_hint="${HOME:-~}/.zshrc" ;;
-	bash)
-		profile_hint="${HOME:-~}/.bashrc"
-		if [ "${target%%-*}" = darwin ]; then
-			profile_hint="${HOME:-~}/.bash_profile"
-		fi
-		;;
-	fish)
-		profile_hint="${HOME:-~}/.config/fish/config.fish"
-		path_line="fish_add_path '${quoted_install_dir}'"
-		;;
-	esac
-	say ""
-	say "${install_dir} is not on your PATH, so the name ${BINARY_NAME} will not"
-	say "resolve yet. Add this line to ${profile_hint} and open a new terminal:"
-	say ""
-	say "  ${path_line}"
-	if [ -n "$exe_suffix" ]; then
-		windows_dir="$(cygpath -w "$install_dir" 2>/dev/null || printf '%s' "$install_dir")"
-		quoted_windows_dir="$(powershell_path "$windows_dir")"
-		say ""
-		say "To add the folder to your Windows user PATH, run this line in PowerShell."
-		say "Then open a new terminal."
-		say ""
-		say "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';${quoted_windows_dir}', 'User')"
-	fi
-	say ""
-	say "This installer does not edit your shell files. The full path works without that line."
-	;;
+*) on_path=no ;;
 esac
+if [ "$on_path" = no ] && [ -n "$exe_suffix" ]; then
+	# The Windows user PATH reaches Git Bash, cmd and PowerShell alike.
+	windows_dir="$(cygpath -w "$install_dir" 2>/dev/null || printf '%s' "$install_dir")"
+	quoted_windows_dir="$(powershell_path "$windows_dir")"
+	say ""
+	say "${install_dir} is not on your PATH. Run this line in PowerShell, then open a new terminal:"
+	say "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';${quoted_windows_dir}', 'User')"
+fi
 
 # Bun reads these before rightnow starts, and this shell still has them: the
 # check above ran without them, the lines below would not. Named, never their
@@ -1531,35 +1738,42 @@ if [ -n "$bun_set" ]; then
 	bun_unset="unset ${bun_set}"
 	if [ "$shell_name" = fish ]; then bun_unset="set -e ${bun_set}"; fi
 	say ""
-	say "${bun_is} set in this shell. rightnow is built with Bun, which reads ${bun_it}"
-	say "before rightnow starts, so the lines below may not run here. Unset ${bun_it} first:"
-	say ""
-	say "  ${bun_unset}"
+	say "${bun_is} set in this shell. rightnow is built with Bun, which reads ${bun_it} first, so it may not start."
+	say "Unset ${bun_it}: ${bun_unset}"
 fi
 
-say ""
-say "Next, check this machine:"
-say ""
-say "  '${quoted_destination}' doctor"
-say ""
-# Two sign-ins, by role: the machine that asks for runs signs in with
-# --request (its owner authorizes it once), and a machine that only pulls and
-# verifies kits signs in with plain login.
-say "Then sign in to ask for runs from this machine:"
-say ""
-say "  '${quoted_destination}' login --request"
-say ""
-say "Or, on a machine that only pulls and verifies kits:"
-say ""
-say "  '${quoted_destination}' login"
-say ""
-say "No workspace owner to authorize that machine? An owner makes a key for a server."
-say "Set it as RIGHTNOW_TOKEN from your secret store, and no sign-in is needed."
-say ""
+# The folder under the home, where its name means nothing to any shell. The home
+# itself is then never spelled out: $HOME and ~ stand for it, whatever it holds.
+home="${HOME:-}"
+home="${home%/}"
+case "$home" in
+/?*) ;;
+*) home="" ;;
+esac
+under_home=""
+if [ -n "$home" ]; then
+	case "$install_dir" in
+	"$home"/*) under_home="${install_dir#"$home"/}" ;;
+	esac
+	case "$under_home" in
+	*[!A-Za-z0-9/._-]*) under_home="" ;;
+	esac
+fi
+
+# The name where typing it runs this copy, else the full path, in quotes where
+# a shell needs them.
+run="'${quoted_destination}'"
+case "$destination" in
+*[!A-Za-z0-9/._-]*) ;;
+*) run="$destination" ;;
+esac
+if [ -n "$under_home" ]; then run="~/${under_home}/${BINARY_NAME}${exe_suffix}"; fi
+if [ "$on_path" = yes ] && [ "$other_first" = no ]; then run="$BINARY_NAME"; fi
+
 # Claude Code reads the skill setup agent writes, in CLAUDE_CONFIG_DIR when it
-# is a full path, else in ~/.claude. With none there, or one an older rightnow
-# wrote (its stamp line names the version), the line that writes it comes next.
-# A link or a file of the person's own is left to setup agent, which keeps it.
+# is a full path, else in ~/.claude. Where an older rightnow wrote it (its stamp
+# line names the version), the line says so. A link or a file of the person's
+# own is left to setup agent, which keeps it.
 claude_dir="${HOME:-}/.claude"
 case "${CLAUDE_CONFIG_DIR:-}" in
 /* | [A-Za-z]:[\\/]*) claude_dir="$CLAUDE_CONFIG_DIR" ;;
@@ -1567,62 +1781,173 @@ esac
 skill_dir="${claude_dir}/skills/rightnow"
 skill_file="${skill_dir}/SKILL.md"
 skill_say=""
-if [ -L "$skill_dir" ] || [ -L "$skill_file" ]; then
-	:
-elif [ ! -e "$skill_file" ]; then
-	skill_say="Then, for Claude Code"
-elif [ -f "$skill_file" ]; then
+if [ ! -L "$skill_dir" ] && [ ! -L "$skill_file" ] && [ -f "$skill_file" ]; then
 	skill_from="$(sed -n 's/^<!-- written by rightnow setup agent \([0-9]\{1,6\}\.[0-9]\{1,6\}\.[0-9]\{1,6\}\)[ -].*-->.*$/\1/p' "$skill_file" 2>/dev/null | head -n 1)"
 	this_version="$(printf '%s\n' "$installed_version" | sed -n 's/^rightnow \([0-9]\{1,6\}\.[0-9]\{1,6\}\.[0-9]\{1,6\}\).*$/\1/p' | head -n 1)"
 	if [ -n "$skill_from" ] && [ -n "$this_version" ] && version_below "$skill_from" "$this_version"; then
 		skill_say="The RightNow skill for Claude Code is from rightnow ${skill_from}. To bring it to ${this_version}"
 	fi
 fi
-if [ -n "$skill_say" ]; then
-	say "Optional Claude Code setup can write the skill on this machine."
-	say "It checks your sign-in with RightNow and may open your browser."
-	say ""
-	if [ -n "$exe_suffix" ]; then
-		# Git Bash's own window gives a Windows program no terminal, and setup
-		# agent writes only from one: the line is PowerShell's.
-		skill_path="$(cygpath -w "$destination" 2>/dev/null || printf '%s' "$destination")"
-		say "${skill_say}, in PowerShell:"
-		say ""
-		say "  & '$(powershell_path "$skill_path")' setup agent"
-	else
-		say "${skill_say}:"
-		say ""
-		say "  '${quoted_destination}' setup agent"
-	fi
-	say ""
-fi
-# The MCP entry names the binary by its absolute path, as the agent's host reads
-# it: a Windows path on Windows (cygpath -w, else the path as it is), then
-# escaped for JSON.
-mcp_path="$destination"
+agent_run="$run"
+agent_where=""
 if [ -n "$exe_suffix" ]; then
-	mcp_path="$(cygpath -w "$destination" 2>/dev/null || printf '%s' "$destination")"
+	# Git Bash's own window gives a Windows program no terminal, and setup agent
+	# writes only from one: the line is PowerShell's.
+	agent_run="& '$(powershell_path "$(cygpath -w "$destination" 2>/dev/null || printf '%s' "$destination")")'"
+	agent_where=", in PowerShell"
 fi
-mcp_path="$(printf '%s' "$mcp_path" | sed 's/\\/\\\\/g; s/"/\\"/g')"
-say "Optional MCP setup for your coding agent. Choose one entry."
-say "For a connection check, print a version-only entry."
-say ""
-say "  '${quoted_destination}' mcp --config --version-only --human"
-say ""
-say "Review the entry before adding it. Ask your agent to call rightnow_version."
-say ""
-say "To use the full MCP tool list, review this entry instead."
-say ""
-say "  {\"mcpServers\":{\"rightnow\":{\"command\":\"${mcp_path}\",\"args\":[\"mcp\"]}}}"
-if [ "$on_path" = no ]; then
-	say "${install_dir} is not on your PATH: the entry names the full path, so it works anyway."
-fi
-say ""
-say "Every command: '${quoted_destination}' --help"
-case "$target" in
-windows-* | darwin-*)
+if [ -n "$skill_say" ]; then
 	say ""
-	say "This build cannot run kit steps (warm, serve, verify, rollback): install rightnow on the Linux machine with the GPUs."
+	say "${skill_say}${agent_where}: ${agent_run} setup agent"
+fi
+
+# ---------------------------------------------------------------- the end ---
+
+# Whether a person sits here who can answer: a terminal, and no mark of a coding
+# agent, an editor or CI. The marks are those of src/core/agent.ts. Whether one
+# is set is all that is asked, never what it holds.
+person_here() {
+	[ "$live" = yes ] && [ -t 2 ] || return 1
+	if [ ! -t 0 ]; then
+		# Behind `curl ... | sh` the script itself comes through stdin, so the
+		# terminal is asked by its own name. A file that is run with another
+		# stdin is a script's call.
+		case "${0##*/}" in
+		sh | bash | dash | ash | ksh | zsh) ;;
+		*) return 1 ;;
+		esac
+		(: </dev/tty) 2>/dev/null || return 1
+	fi
+	[ -z "${AI_AGENT+x}${CLAUDECODE+x}${CLINE_ACTIVE+x}${CODEX_SANDBOX+x}${CODEX_SANDBOX_NETWORK_DISABLED+x}${CODEX_THREAD_ID+x}${CURSOR_AGENT+x}${CURSOR_TRACE_ID+x}${GEMINI_CLI+x}${GOOSE_TERMINAL+x}${OPENCODE+x}${VSCODE_PID+x}" ] || return 1
+	[ "${TERM_PROGRAM:-}" != vscode ] || return 1
+	case "${CI:-}" in
+	"" | 0 | [Ff][Aa][Ll][Ss][Ee]) ;;
+	*) return 1 ;;
+	esac
+	case " ${GITHUB_ACTIONS:-} ${GITLAB_CI:-} ${BUILDKITE:-} " in
+	*" true "*) return 1 ;;
+	esac
+}
+
+# Only y and yes are a yes. Enter, the end of the input and any other word are a
+# no. The answer is compared and never used for anything else.
+ask_to_write() {
+	printf 'Write it? [y/N] '
+	answer=""
+	if [ -t 0 ]; then
+		IFS= read -r answer || { answer=""; say ""; }
+	else
+		IFS= read -r answer </dev/tty || { answer=""; say ""; }
+	fi
+	case "$answer" in
+	[Yy] | [Yy][Ee][Ss]) return 0 ;;
+	esac
+	return 1
+}
+
+# A file that this user owns, and no link: a link leads to a file that somebody
+# keeps elsewhere, and under sudo the home can be another user's. A file that is
+# not there yet is made only in a home that this user owns.
+profile_is_ours() {
+	[ ! -L "$1" ] || return 1
+	if [ -e "$1" ]; then
+		[ -f "$1" ] && [ -r "$1" ] && [ -w "$1" ] || return 1
+		[ -n "$(find "$1" -prune -type f -user "$(id -u)" -print 2>/dev/null || true)" ]
+	else
+		[ -d "$home" ] && [ -w "$home" ] || return 1
+		[ -n "$(find "$home/." -prune -type d -user "$(id -u)" -print 2>/dev/null || true)" ]
+	fi
+}
+
+# The line at the end of the file, on a line of its own. It is true only when it
+# can be read there afterwards.
+write_path_line() {
+	profile_is_ours "$1" || return 1
+	before=""
+	if [ -s "$1" ] && [ -n "$(tail -c 1 "$1" 2>/dev/null)" ]; then before="$new_line"; fi
+	{ printf '%s%s\n' "$before" "$path_line" >>"$1"; } 2>/dev/null || return 1
+	grep -qxF -e "$path_line" "$1" 2>/dev/null
+}
+
+new_line="
+"
+signature_say=""
+if [ "$signature_checked" = yes ]; then signature_say=" Its signature was checked."; fi
+say ""
+say "${green}${mark}${plain} RightNow ${new_version} is installed.${signature_say}"
+
+# A name with a colon cannot stand on a PATH, and one with a control character
+# cannot be shown as it is: such a folder gets no line, only its full path.
+path_line=""
+case "$install_dir" in
+*:*) ;;
+*)
+	if [ "$(printf '%s.' "$install_dir" | LC_ALL=C tr -d '\001-\037\177')" = "${install_dir}." ]; then
+		path_line="export PATH='${quoted_install_dir}':\"\$PATH\""
+	fi
 	;;
 esac
+
+name_in_new=no
+if [ "$on_path" = no ] && [ -z "$exe_suffix" ] && [ -n "$path_line" ]; then
+	# The file each shell reads when a terminal opens, and the line for it. Only
+	# where both are sure is the file written: bash, and zsh in its usual place.
+	quoted_line="$path_line"
+	if [ -n "$under_home" ]; then path_line="export PATH=\"\$HOME/${under_home}:\$PATH\""; fi
+	profile_hint="~/.profile"
+	profile_file=""
+	back_again="  Back again: delete that line."
+	case "$shell_name" in
+	bash)
+		profile_name=".bashrc"
+		if [ "${target%%-*}" = darwin ]; then
+			# On a Mac bash reads only the first of these. A new one in front of
+			# the person's own would switch that one off.
+			profile_name=".bash_profile"
+			for each_name in .bash_profile .bash_login .profile; do
+				if [ -e "${home}/${each_name}" ] || [ -L "${home}/${each_name}" ]; then
+					profile_name="$each_name"
+					break
+				fi
+			done
+		fi
+		profile_hint="~/${profile_name}"
+		profile_file="${home}/${profile_name}"
+		;;
+	zsh)
+		profile_hint="~/.zshrc"
+		profile_file="${home}/.zshrc"
+		if [ -n "${ZDOTDIR:-}" ] && [ "${ZDOTDIR%/}" != "$home" ]; then
+			profile_hint="\$ZDOTDIR/.zshrc"
+			profile_file=""
+		fi
+		;;
+	fish)
+		# fish keeps the folder on its own, so deleting the line is no way back.
+		# Between its single quotes a backslash and a quote each take a backslash.
+		profile_hint="~/.config/fish/config.fish"
+		path_line="fish_add_path '$(printf '%s' "$install_dir" | sed -e 's/[\\'"'"']/\\&/g')'"
+		back_again=""
+		;;
+	esac
+	if [ -z "$home" ]; then profile_file=""; fi
+	if [ -n "$profile_file" ] && [ -f "$profile_file" ] && grep -qxF -e "$path_line" -e "$quoted_line" "$profile_file" 2>/dev/null; then
+		name_in_new=yes
+	else
+		say ""
+		say "  To type only ${BINARY_NAME} in every new terminal, this line goes into ${profile_hint}:"
+		say "  ${path_line}"
+		if [ -n "$back_again" ]; then say "$back_again"; fi
+		if [ -n "$profile_file" ] && person_here && profile_is_ours "$profile_file" && ask_to_write; then
+			if write_path_line "$profile_file"; then
+				name_in_new=yes
+			else
+				say "  It could not be written into ${profile_hint}."
+			fi
+		fi
+	fi
+fi
+
 say ""
+say "  Next, type:  ${run}"
+if [ "$name_in_new" = yes ]; then say "  In a new terminal, ${BINARY_NAME} is enough."; fi

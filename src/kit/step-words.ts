@@ -13,6 +13,8 @@ export interface ServeFiles {
   files: ReadonlyMap<string, boolean>;
   /** The kit's runtime, by name. */
   runtime: string;
+  /** Whether the kit names a second model, which {second} stands for. */
+  second?: boolean;
 }
 /**
  * A word that may not stand there, a file the kit does not hold or may not execute, a loader that no word names, or a
@@ -44,7 +46,7 @@ const ANY_PYTHON = /(?:^|[/\\])(?:python|pypy)[0-9.]*[a-z]?(?:\.exe)?$/iu;
 const PYTHON_FLAG = /^-[bBdEIOPqRsSuv]+$/u;
 const LOADER = /^(?!built\/)[^{}]+\.py$/u;
 /** A mark with the path behind it, up to what ends a value inside a word. */
-const MARKED = /\{(folder|weights)\}([^,:"'\s()[\]{}]*)|\{port\}/gu;
+const MARKED = /\{(folder|weights|second)\}([^,:"'\s()[\]{}]*)|\{port\}/gu;
 const PLAIN_PATH = /^\/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)*(?:[A-Za-z0-9_][A-Za-z0-9_.-]*)?$/u;
 /** What a file of the weights folder may be named for: to be read. Any other ending, and none, could be run. */
 const WEIGHTS_DATA = /\.(?:json|jinja|txt|model|safetensors|gguf)$/u;
@@ -71,7 +73,7 @@ const letsCodeRun = (text: string): boolean => lettersOf(text).includes("trustre
 const FOLDER = "{folder}/";
 
 const NUMBER = /^-?[0-9]{1,15}(?:\.[0-9]{1,9})?$/u;
-const PLACE = /^\{(?:weights|folder)\}(?:\/|$)/u;
+const PLACE = /^\{(?:weights|folder|second)\}(?:\/|$)/u;
 /** A flag, the members it goes down to (--some-config.mode) and what is joined to it. */
 const FLAG = /^(--?[A-Za-z][A-Za-z0-9_-]*)((?:\.[A-Za-z][A-Za-z0-9_]*)*)(?:=([^]*))?$/u;
 const many = (line: ServerLine): boolean => "many" in line && line.many === true;
@@ -144,6 +146,8 @@ export function serveWordsProblem(words: readonly string[], kit: ServeFiles, ser
   }
   if (named !== null && !kit.files.has(named)) return "file";
   for (const mark of ["{port}", "{weights}"]) if (!words.some(w => w.includes(mark))) return "word";
+  // A second model is filled in only where the kit names one.
+  if (!kit.second && words.some(w => w.includes("{second}"))) return "word";
   for (const [at, text] of words.entries()) {
     if (at > 0 && ANY_PYTHON.test(text)) return "word";
     if (SHELL.test(text) || ASSIGNS.test(text) || elsewhere(text) || letsCodeRun(text)) return "word";
@@ -154,7 +158,7 @@ export function serveWordsProblem(words: readonly string[], kit: ServeFiles, ser
     for (const { 1: mark, 2: path = "" } of text.matchAll(MARKED)) {
       if (mark === undefined || path === "" || path === "/") continue;
       if (!PLAIN_PATH.test(path)) return "word";
-      if (mark === "weights") {
+      if (mark === "weights" || mark === "second") {
         if (!WEIGHTS_DATA.test(path)) return "word";
         continue;
       }

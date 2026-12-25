@@ -1,5 +1,5 @@
 import type { Json } from "../mcp.ts";
-import { GUIDE_TOPICS, guideStep, PLAN_PROMPT, READ_SCOPE, SAVED_COPY } from "./text.ts";
+import { GUIDE_TOPICS, guideStep, MCP_GUIDE, PLAN_PROMPT, READ_SCOPE, SAVED_COPY } from "./text.ts";
 
 // These are choices a person makes in the host. Reading one never selects a
 // profile, loads a project, follows a link or invokes a RightNow tool.
@@ -51,8 +51,11 @@ const resources = GUIDE_TOPICS.map(([n, topic]) => ({
 const invalid = () => ({ error: { code: -32602, message: "Invalid guide request." } });
 const object = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 
-/** Only bundled, exact names are readable. No URI resolution or text substitution. */
-export function guideRequest(method: string, params?: Record<string, unknown>): { result: Json } | { error: Json } | undefined {
+/**
+ * Only bundled, exact names are readable. No URI resolution. `said` turns each command line of a step into its tool
+ * call (src/mcp.ts).
+ */
+export function guideRequest(method: string, params?: Record<string, unknown>, said: (text: string) => string = (t) => t): { result: Json } | { error: Json } | undefined {
   switch (method) {
     case "resources/list":
     case "resources/templates/list":
@@ -66,9 +69,9 @@ export function guideRequest(method: string, params?: Record<string, unknown>): 
       const uri = params?.uri;
       if (typeof uri !== "string") return invalid();
       const step = GUIDE_TOPICS.find(([n]) => stepUri(n) === uri);
-      const text = step && guideStep(Number(step[0]));
+      const text = step && guideStep(Number(step[0]), MCP_GUIDE);
       if (!text) return { error: { code: -32002, message: "Guide step not found." } };
-      return { result: { contents: [{ uri, mimeType, text }] } };
+      return { result: { contents: [{ uri, mimeType, text: said(text) }] } };
     }
     case "prompts/get": {
       const prompt = prompts.find(p => p.name === params?.name);

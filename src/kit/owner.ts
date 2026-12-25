@@ -1,6 +1,7 @@
 import { lstatSync, type Stats } from "node:fs";
 import { dirname } from "node:path";
 import { CliError } from "../core/errors.ts";
+import { hasAccessList, othersInGroup } from "./own-group.ts";
 
 /**
  * Who may change what the CLI runs or reads. On Linux and macOS a kit folder, the files and folders in it, a kit home's
@@ -23,25 +24,38 @@ export interface Owner {
   /** This process's effective group id: a folder its group can write is still this user's when that group is the user's own private group (privateGroup). */
   gid: number | null;
   lstat: (path: string) => Entry;
+  /** Is another account in this group, and does the folder have an access list (own-group.ts)? Left out: this machine cannot say. */
+  othersInGroup?: (gid: number) => boolean | null;
+  hasAccessList?: (path: string) => boolean | null;
 }
 
 const posix = process.platform !== "win32";
 
+const uid = posix && typeof process.geteuid === "function" ? process.geteuid() : null;
+
 /** This process. `Owner` is a parameter for tests only, where a real chown is not possible. */
 export const SELF: Owner = {
-  uid: posix && typeof process.geteuid === "function" ? process.geteuid() : null,
+  uid,
   gid: posix && typeof process.getegid === "function" ? process.getegid() : null,
   lstat: (path) => lstatSync(path),
+  othersInGroup: (gid) => (uid === null ? null : othersInGroup(gid, uid)),
+  hasAccessList,
 };
 
 /**
- * Is `gid` a group no other account is in, as far as the CLI can prove without the system's user database? Only when it
- * is this user's own primary group numbered as the user is: the private group useradd gives each user where that is the
- * default. A primary group other users share (a `users` group, or a directory's `domain users`) is numbered otherwise,
- * so it never counts, even though it is this user's own.
+ * Can only this user write the folder at `path` through its group `gid`? The group has to be this user's own primary
+ * group. A known other member, or an access list on the folder, always says no. Then the group counts when the machine
+ * says for sure that it has no other member and the folder no list, or, where it cannot say, when the group is numbered
+ * as the user is: the private group useradd gives each user where that is the default. Many machines give a new user a
+ * private group with another number (a second user of a cloud image is 1001 with the group 1002), so the number alone
+ * never refuses. A group other users share (a `users` group, or a directory's `domain users`) never counts.
  */
-export function privateGroup(gid: number, owner: Owner): boolean {
-  return owner.gid !== null && gid === owner.gid && owner.gid === owner.uid;
+export function privateGroup(path: string, gid: number, owner: Owner): boolean {
+  if (owner.gid === null || gid !== owner.gid) return false;
+  const others = owner.othersInGroup?.(gid) ?? null;
+  const list = owner.hasAccessList?.(path) ?? null;
+  if (others === true || list === true) return false;
+  return owner.gid === owner.uid || (others === false && list === false);
 }
 
 /**
@@ -63,7 +77,7 @@ export function foldersAboveSafe(from: string, owner: Owner): boolean {
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
     if (st.uid !== owner.uid && st.uid !== 0) return false;
     const sticky = (st.mode & 0o1000) !== 0;
-    if (!sticky && ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !privateGroup(st.gid, owner)))) return false;
+    if (!sticky && ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !privateGroup(d, st.gid, owner)))) return false;
     if (dirname(d) === d) return true;
   }
 }
@@ -94,10 +108,12 @@ export function workUnsafe(work: string): CliError {
   );
 }
 
-export function kitFolderUnsafe(): CliError {
+/** `what` is the one thing in the kit folder that is not this user's alone, by its name. Without it, it is the folder itself. */
+export function kitFolderUnsafe(what?: string): CliError {
   return new CliError(
     "kit_folder_unsafe",
-    "The kit folder, or a file or folder in it, belongs to another user or other users can change it, so nothing was run.",
+    what ? `In the kit folder, ${what} belongs to another user or other users can change it, so nothing was run.`
+      : "The kit folder belongs to another user or other users can change it, so nothing was run.",
     "refused",
     "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send` into a folder only you can write to.",
   );

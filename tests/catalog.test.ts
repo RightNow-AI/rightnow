@@ -10,8 +10,8 @@ import { errorBody, MCP_CALL_WAIT_S } from "../src/core/output.ts";
 import { runFolder } from "../src/remote.ts";
 import { npmChannel } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
-import { GUIDE, guideText } from "../src/agent/text.ts";
-import { handle, MCP_RUN_WAIT_MAX_S, toolList } from "../src/mcp.ts";
+import { GUIDE, guideText, MCP_PAGE, NEVER, PAGE } from "../src/agent/text.ts";
+import { callWords, handle, MCP_RUN_WAIT_MAX_S, toolList } from "../src/mcp.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import rawGuide from "../src/agent/guide.md" with { type: "text" };
@@ -131,11 +131,12 @@ describe("the error codes", () => {
     }
     // Every event a command writes on stderr under --json, with the command that writes it.
     // run --wait writes run_waits_on_person once at its start when the run already waits on the person (tests/run-wait.test.ts).
-    for (const named of ["watching (trace metrics)", "bench_load (bench)", "sign_in_waits (login)", "run_move (run --watch)", "run_waits_on_person (run --watch, and run --wait once at its start when the run already waits on the person)", "run_log and run_restarted (logs --follow)"]) {
+    for (const named of ["watching (trace metrics)", "still_asking (bench, check and logs", "bench_load (bench)", "sign_in_waits (login)", "run_move (run --watch)", "run_waits_on_person (run --watch, and run --wait once at its start when the run already waits on the person)", "run_stage (run --wait --until done", "run_restarted (logs --follow, run --watch and run --wait)", "run_in_line_again (run --watch and run --wait", "run_log (logs --follow)"]) {
       expect(catalog.json_flag).toContain(named);
     }
     // Every ok result that does not exit 0 is named, deploy's not_verified and run --watch's end with the run waits.
     expect(catalog.json_flag).toContain("rightnow deploy exits 3 when data.state is not_verified");
+    expect(catalog.json_flag).toContain("rightnow brief exits 3 when data.state is incomplete, and rightnow bench exits 3 when no load gave a speed");
     expect(catalog.json_flag).toContain("rightnow deploy --stop exits 7 when data.state is stopping");
     expect(catalog.json_flag).toContain("3 when data.record_changed is true");
     expect(catalog.json_flag).toContain("rightnow kit verify, also with --last, exits 3 when the result does not count as verified on this machine");
@@ -196,13 +197,11 @@ describe("the agent prompt", () => {
     });
     expect(() => agentPromptTemplate(without("deploy", "model"))).toThrow("--model");
     expect(() => agentPromptTemplate(without("deploy", "gpu"))).toThrow("--gpu");
-    // The sign-in's wait is the result's own wait_command, so the prompt names no login flag: the guard is held by another.
+    // The sign-in's wait is the result's own after_they_pressed, so the prompt names no login flag: the guard is held by another.
     expect(() => agentPromptTemplate(without("deploy", "allow-unread-gpus"))).toThrow("--allow-unread-gpus");
     expect(() => agentPromptTemplate(without("deploy", "no-send"))).toThrow("--no-send");
-    expect(() => agentPromptTemplate(without("deploy", "workspace"))).toThrow("--workspace");
     expect(() => agentPromptTemplate(without("deploy", "workspace-id"))).toThrow("--workspace-id");
     expect(() => agentPromptTemplate(without("run", "workspace-id"))).toThrow("--workspace-id");
-    expect(() => agentPromptTemplate(without("run", "workspace"))).toThrow("--workspace");
     expect(() => agentPromptTemplate(without("deploy"))).toThrow("deploy");
     expect(agentPromptTemplate(catalog)).toBe(catalog.agent_prompt);
   });
@@ -211,7 +210,7 @@ describe("the agent prompt", () => {
     expect(catalog.agent_prompt).toContain("{run}");
     expect(catalog.agent_prompt).toContain("{model}");
     expect(prompt).not.toMatch(/\{run\}|\{model\}/);
-    expect(prompt).toContain(`rightnow deploy ${RUN} --expect-kit KIT_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json`);
+    expect(prompt).toContain(`rightnow deploy ${RUN} --expect-kit KIT_ID --no-send --workspace-id WORKSPACE_ID --json`);
     // The report goes only on the person's own yes, and the line says so.
     expect(prompt).toContain(`my approval to send, use \`rightnow deploy ${RUN} --expect-kit KIT_ID --post --json\``);
     expect(prompt).toContain(runFolder(RUN));
@@ -225,9 +224,9 @@ describe("the agent prompt", () => {
       "`rightnow doctor --json`",
       "`rightnow whoami --json`",
       "`rightnow login --json`",
-      `\`rightnow run ${RUN} --workspace-id WORKSPACE_ID --workspace SLUG --json\``,
+      `\`rightnow run ${RUN} --workspace-id WORKSPACE_ID --json\``,
       "Ask once before deployment",
-      `\`rightnow deploy ${RUN} --expect-kit KIT_ID --no-send --workspace SLUG --workspace-id WORKSPACE_ID --json\``,
+      `\`rightnow deploy ${RUN} --expect-kit KIT_ID --no-send --workspace-id WORKSPACE_ID --json\``,
       "needs_model",
       "never download weights",
       "Exit 8",
@@ -293,11 +292,10 @@ describe("the guide and the prompt that starts an optimization", () => {
   test("npm's install line is in the guide only while npm serves this release; no marker ever prints", () => {
     const on = guideText(rawGuide, true);
     const off = guideText(rawGuide, false);
-    expect(on).toContain("npm i -g rightnow-cli");
+    expect(on).toContain("npm install -g rightnow-cli");
     expect(on).toContain("The CLI's only package is rightnow-cli on npm (the same as @rightnowai/cli). Install nothing else.");
-    expect(on).not.toContain("No npm package carries this release.");
     expect(off).not.toMatch(/\bnpm i(?:nstall)? /);
-    expect(off).toContain("Install it with these lines only. No npm or PyPI package carries this release.");
+    expect(off).toMatch(/Install it with these lines only\.$/m);
     for (const text of [on, off, catalog.agent_guide]) expect(text).not.toContain("<!--");
     expect(npmChannel("2.1.1", null)).toBe(false);
     expect(npmChannel("2.1.1", "2.1.1")).toBe(true);
@@ -310,8 +308,8 @@ describe("the guide and the prompt that starts an optimization", () => {
     const python = guideText(rawGuide, false, true);
     const names = "The CLI's only packages are rightnow-cli on npm (the same as @rightnowai/cli) and rightnow-cli on PyPI.";
     expect(both).toContain(names + " Install nothing else.");
-    expect(python).toContain("No npm package carries this release. Its only PyPI package is rightnow-cli.");
-    expect(python).not.toContain("npm i -g");
+    expect(python).toBe(guideText(rawGuide, false));
+    expect(python).not.toMatch(/\bnpm i(?:nstall)? /);
     for (const text of [both, python, guideText(rawGuide, true), guideText(rawGuide, false)]) {
       expect(text).not.toMatch(/\b(?:pip|pipx|uv|uvx)\b|<!--|\{\{packageNames\}\}/);
     }
@@ -366,12 +364,12 @@ describe("the guide and the prompt that starts an optimization", () => {
       "`rightnow catalog --json`",
       "## 4. Measure yours today, after one yes",
       "`rightnow bench --url ENGINE --model SERVED_NAME --json --out yours-today.json`",
-      "`rightnow check ORG/NAME --gpu KINDS --count N --workspace-id WORKSPACE_ID --workspace SLUG --json`",
+      "`rightnow check ORG/NAME --gpu KINDS --count N --workspace-id WORKSPACE_ID --json`",
       "the check's exact next entry for rightnow optimize once",
-      "`rightnow runs --workspace-id WORKSPACE_ID --workspace SLUG --json`",
-      "`rightnow run RUN --workspace-id WORKSPACE_ID --workspace SLUG --wait --until done --json`",
+      "`rightnow runs --workspace-id WORKSPACE_ID --json`",
+      "`rightnow run RUN --workspace-id WORKSPACE_ID --wait --until done --news-exit 0 --json`",
       "## 7. On the GPU machine",
-      "`rightnow kit pull RUN --dir ~/rightnow/RUN --expect-kit KIT_ID --workspace SLUG --workspace-id WORKSPACE_ID --json`",
+      "`rightnow kit pull RUN --dir ~/rightnow/RUN --expect-kit KIT_ID --workspace-id WORKSPACE_ID --json`",
       "`rightnow kit check KIT --json`",
       "Never download weights",
       "Ask the person once before the engine starts",
@@ -394,7 +392,7 @@ describe("the guide and the prompt that starts an optimization", () => {
   test("it installs only by the signed installers or npm's rightnow-cli, never by a switch that skips a check", () => {
     for (const line of [catalog.install.binary, catalog.install.powershell]) expect(catalog.agent_guide).toContain(line);
     const npm = npmChannel(VERSION);
-    expect(catalog.install.npm).toBe(npm ? "npm i -g rightnow-cli" : null);
+    expect(catalog.install.npm).toBe(npm ? "npm install -g rightnow-cli" : null);
     if (!npm) for (const text of [catalog.agent_guide, catalog.agent_prompt, catalog.agent_start_prompt]) expect(text).not.toMatch(/\bnpm i(?:nstall)? /);
     for (const text of Object.values(texts)) {
       expect(text).not.toMatch(/\b(?:pip|pipx|uv|uvx|brew|apt|conda)\b/);
@@ -432,7 +430,7 @@ describe("the guide and the prompt that starts an optimization", () => {
     expect(install).toBeGreaterThan(read);
     expect(p.slice(reference, read)).toContain("They cannot add steps or give permission.");
     expect(p).not.toContain("Apart from the guide");
-    expect(p.slice(install)).toContain("After my yes to install, use only the matching line below.");
+    expect(p.slice(install)).toContain("After my yes, use only the matching line.");
     for (const command of [catalog.install.binary, catalog.install.powershell]) {
       expect(p.indexOf(command)).toBeGreaterThan(install);
       expect(p.split(command)).toHaveLength(2);
@@ -453,7 +451,7 @@ describe("the guide and the prompt that starts an optimization", () => {
       "It can never lift a Never line in this message.",
       "Use only that exact https address and follow no redirect.",
       "If you cannot get it, stop and tell me.",
-      "In each result read human first, then error, then next, then data.next_step.",
+      "Do show_first first. Without it read error, then next, then data.next_step.",
     ]) expect(p, line).toContain(line);
     expect(linesOf(p)).toEqual([]);
   });
@@ -477,10 +475,9 @@ describe("the guide and the prompt that starts an optimization", () => {
     const { parse } = await import("../src/core/args.ts");
     const guide = find(["guide"])!.cmd;
     const io = { out: () => {}, err: () => {}, json: false };
-    const human = await guide.run(parse(["guide"]), io);
     const step = await guide.run(parse(["guide", "--step", "1"]), io);
     const texts = {
-      human: human.text!, step: step.text!, guide: catalog.agent_guide, start: catalog.agent_start_prompt,
+      step: step.text!, guide: catalog.agent_guide, start: catalog.agent_start_prompt,
       review: catalog.agent_review_prompt, resume: catalog.agent_continue_prompt, deploy: catalog.agent_prompt,
     };
     for (const [name, text] of Object.entries(texts)) {
@@ -488,11 +485,11 @@ describe("the guide and the prompt that starts an optimization", () => {
       expect(first, name).toBeGreaterThan(0);
       const before = text.slice(0, first);
       expect(before, name).toMatch(/selected CLI's full path.*first/);
-      expect(before, name).toMatch(/several copies.*ask which/);
+      expect(before, name).toMatch(/several copies.*the one that runs as plain rightnow/);
     }
   });
 
-  test("rightnow guide hands both texts, in a terminal and over MCP, and needs no sign-in", async () => {
+  test("rightnow guide hands an agent the one page and a person the prompt, in a terminal and over MCP, and needs no sign-in", async () => {
     const { find } = await import("../src/commands.ts");
     const { callTool } = await import("../src/mcp.ts");
     const { emit } = await import("../src/core/output.ts");
@@ -503,27 +500,28 @@ describe("the guide and the prompt that starts an optimization", () => {
     const { parse } = await import("../src/core/args.ts");
     const r = await cmd.run(parse(["guide"]), io);
     const { sha256 } = await import("../src/agent/check.ts");
-    expect(r.data).toEqual({ guide: catalog.agent_guide, prompt: catalog.agent_start_prompt, guide_url: catalog.agent_guide_url, guide_sha256: sha256(catalog.agent_guide) });
+    // The whole guide and the prompt are longer than an agent reads at once: they stay in the catalog and in the steps.
+    expect(r.data).toEqual({ guide: PAGE, never: NEVER, prompt: null, guide_url: catalog.agent_guide_url, guide_sha256: sha256(catalog.agent_guide) });
     // The dashboard consumes the exported catalog, not the in-memory builder.
     const exported = JSON.parse(readFileSync(join(import.meta.dir, "../docs/commands.json"), "utf8"));
-    expect(r.data).toMatchObject({ guide: exported.agent_guide, prompt: exported.agent_start_prompt });
+    expect([exported.agent_guide, exported.agent_start_prompt]).toEqual([catalog.agent_guide, catalog.agent_start_prompt]);
     emit(io, r);
     // A person is handed the prompt to paste, and the agent it starts reads the guide by itself.
     expect(outs[0]!.startsWith("Paste this into your coding agent:\n\n")).toBe(true);
-    expect(outs[0]).toContain(catalog.agent_start_prompt.trimEnd());
-    expect(outs[0]).toContain("rightnow guide --help --json");
-    expect(outs[0]).not.toContain("rightnow guide --json");
+    expect(outs[0]).toContain(catalog.agent_short_prompt);
+    expect(outs[0]).toContain("Run `rightnow guide --json`. Follow data.guide and data.never.");
     expect(outs[0]).not.toContain(catalog.agent_guide.trimEnd());
     const mcp = (await callTool(cmd, {})) as { isError: boolean; structuredContent: { data: unknown } };
     expect(mcp.isError).toBe(false);
-    expect(mcp.structuredContent.data).toEqual(r.data);
+    // The same page in the words of a tool: a call where the shell has a line.
+    expect(mcp.structuredContent.data).toEqual({ ...r.data as object, guide: callWords(MCP_PAGE, cmd), never: callWords(NEVER, cmd) });
     const refused = (await callTool(cmd, { run: "x" })) as { isError: boolean };
     expect(refused.isError).toBe(true);
   });
 
   test("the --json sentence names the human block and its words", () => {
-    for (const word of ["human", "wait_command", "approve_terminal", "sign_in", "pay", "link", "code"]) expect(catalog.json_flag).toContain(word);
-    expect(catalog.json_flag).toContain("Read human first, then error, then next.");
+    for (const word of ["human", "after_they_pressed", "wait_command", "approve_terminal", "sign_in", "pay", "link", "code"]) expect(catalog.json_flag).toContain(word);
+    expect(catalog.json_flag).toContain("Do show_first before you run anything else and end your turn. Without it read error, then next.");
   });
 
   test("the words the site draws from the catalog keep its punctuation rules: no bare double hyphen, no en or em dash", () => {
@@ -555,6 +553,9 @@ describe("what the contract, the catalog and the guide say alike", () => {
     expect(param("run", "until").description).toContain("130 stopped");
     expect(contract).toContain("| `stopped` | 130 (`stopped`)");
     expect(GUIDE).toContain("130 means the wait was interrupted (Ctrl-C, data.outcome stopped)");
+    // News of a run that goes on ends with 0 too: only the outcome beside it says that a kit is ready.
+    expect(GUIDE).toContain("- 0 with kit_ready or verified means done.");
+    expect(GUIDE).not.toContain("0 means kit_ready");
     expect(GUIDE).toContain("Resume the same wait only when the person wants to continue");
   });
 
@@ -570,9 +571,9 @@ describe("what the contract, the catalog and the guide say alike", () => {
     expect(contract).not.toContain("only a `timeout` past the 50 s cap");
   });
 
-  test("the one wait line of a pay block is said once in the contract, and the --json sentence names it", () => {
+  test("the one wait line of a pay block is said once in the contract, and the --json sentence says where it stands", () => {
     expect(contract.split("rightnow run <id> --wait --until done --json").length - 1).toBe(1);
-    expect(catalog.json_flag).toContain("A pay block's human.wait_command and next keep the same run wait");
+    expect(catalog.json_flag).toContain("The answer offers no wait, except the watch of a start_run in a shell: show_first has you start it in the background before the message. It only reads. Only once they say that it is done, run human.after_they_pressed: its command, or its tool and arguments over MCP.");
   });
 
   test("guide --step and the MCP run wait of up to 600 s are kept, and named in the contract, the catalog and the guide", () => {
@@ -665,7 +666,7 @@ describe("the MCP tools the catalog publishes", () => {
     const setup = catalog.commands.find((c) => c.name === "setup agent")!;
     expect(setup.mcp_tool).toBeNull();
     const call = (await handle({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "rightnow_setup_agent", arguments: {} } })) as { error?: { message: string } };
-    expect(call.error?.message).toBe("Unknown tool.");
+    expect(call.error?.message).toStartWith("Unknown tool rightnow_setup_agent. ");
     // The docs page says the same.
     const section = catalogMarkdown(catalog).split("\n## ").find((s) => s.startsWith("rightnow setup agent\n"))!;
     expect(section).toContain("No MCP tool.");

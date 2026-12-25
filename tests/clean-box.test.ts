@@ -120,7 +120,7 @@ test("a clean Linux box from doctor to kit check: each step names the next one t
   expect(pulled.code).toBe(0);
   // Follow the exact kit from this pull, even if the home changes before the check.
   const kitDir = String(pulled.doc.data!.kit_dir);
-  expect(pulled.text).toContain(`Use ${kitDir} to keep working with this kit.`);
+  expect(pulled.text).toContain(`already here and checked: ${kitDir}\n`);
   expect(pulled.doc.next?.[0]?.argv.slice(0, 4)).toEqual(["rightnow", "kit", "check", kitDir]);
   expect(readdirSync(dir).sort()).toEqual([`kit-kit_${RUN}`, "rightnow-kit.json"]);
   for (const n of pulled.doc.next ?? []) expect(runnable(n.argv), n.argv.join(" ")).toBe(true);
@@ -132,7 +132,7 @@ test("a clean Linux box from doctor to kit check: each step names the next one t
   const rows = checked.text.replace(/\s+/g, " ");
   // The build the kit runs on, said before anything is installed, and that this machine's engine was not read.
   expect(rows).toContain("made for 1x NVIDIA B200 (sm_100), vllm 0.11.0");
-  expect(rows).toContain("engine build only vllm 0.11.0: on any other build, stock serves");
+  expect(rows).toContain("engine build only vllm 0.11.0");
   expect(rows).toContain("its GPU fits, its engine could not be read");
   // No weights here: the exact line that gets the pinned revision, and that it prints the folder to give with --model.
   expect(rows).toContain(`not found here. This kit needs ${MODEL} at revision ${REVISION}.`);

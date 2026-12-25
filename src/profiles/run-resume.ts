@@ -6,6 +6,7 @@ import { usage } from "../core/errors.ts";
 import { helpExample, type Io, type Result } from "../core/output.ts";
 import { expectedWorkspace, pinOf, readCommand, readFlags, readWorkspaceId, type RunScope } from "../core/read-workspace.ts";
 import { readRunOnly, runOnlyEntry } from "../core/run-only.ts";
+import { heldToNpm } from "../core/npm-program.ts";
 import { activeProfile } from "./context.ts";
 import { checkResumeName, loadRunReference, saveRunReference, unavailable } from "./run-record.ts";
 import { personalTerminal } from "./profiles.ts";
@@ -52,7 +53,7 @@ function prepare(p: Parsed, io: Io, env: Env): Parsed {
   if (save !== undefined) {
     only(p, ["save-resume", ...bindings]);
     checkResumeName(save);
-    if (!pinOf(p) || !expectedWorkspace(p)) throw usage("Keep the original --workspace and --workspace-id to save this run.");
+    if (!pinOf(p) || !expectedWorkspace(p)) throw usage("Keep the original --workspace-id and add --workspace SLUG to save this run. rightnow whoami shows it.");
   }
   return p;
 }
@@ -79,6 +80,7 @@ export function resumableRead(action: Command["run"]): Command["run"] {
       // A sign-out, expiry or replacement during the read invalidates the name.
       const now = loadRunReference(name, apiBase(process.env), process.env);
       if (now.id !== id || bindings.some(key => now.scope[key] !== prepared.flags.get(key))) throw unavailable();
+      await heldToNpm();
       const entry = runOnlyEntry(selection);
       target.err("Keep this entry private. It includes the run and workspace IDs, slug and checks. Use the same sign-in and profile. No settings were written.");
       return { command: "run", data: entry, text: JSON.stringify(entry) };

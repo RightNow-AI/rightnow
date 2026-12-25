@@ -1,18 +1,21 @@
 import { createHash, type Hash } from "node:crypto";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { open as openAsync } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { answeredNo, causeOf, isLoopback, USER_AGENT } from "../api/client.ts";
+import { answeredNo, causeOf, isLoopback, retryAfterS, upgradeAdvice, USER_AGENT } from "../api/client.ts";
 import { sleep } from "../core/clock.ts";
 import { CliError, forRun, localWriteReason, usage, writeLast } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
 import { event, shellQuote, type Io } from "../core/output.ts";
 import { colourOn, marks, paintLines } from "../core/style.ts";
+import { VERSION } from "../core/version.ts";
 import { authed, isKitKey, type Session } from "../auth/session.ts";
 import { ownerOnlyFolder } from "../auth/store.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
-import { ID, MANIFEST_STEP, readList, type AnyManifest, type Manifest } from "./manifest.ts";
+import { ID, isStepList, MANIFEST_STEP, readList, type AnyManifest, type Manifest } from "./manifest.ts";
+import { closeKit, openKitFolders, whileOpen } from "./readonly.ts";
 import { foldersAboveSafe, onlyMine, pullFolderUnsafe, SELF, type Owner } from "./owner.ts";
+import { PULL_LINK_HOST, PullLink } from "./pull-link.ts";
 import { reportPullRefusal } from "./report.ts";
 import { diskError, unpack, writeAll, type Unpacked } from "./tar.ts";
 import { readOwn } from "./step.ts";
@@ -21,9 +24,11 @@ import { checkWindowsPullLocation, prepareWindowsPullFolder } from "./windows-fo
 /**
  * `rightnow kit pull`: fetch a paid kit's signed list, check the signature against a pinned key BEFORE anything is
  * downloaded, download the archive (resuming a broken download with Range), check its sha256, unpack it safely into a
- * fresh folder, then move the folder into place in one rename. The archive host gets no token: its URL is signed, and
- * the CLI checks the HTTPS host against ARCHIVE_HOSTS. This checks the host, not a specific storage bucket.
- * The signed list and the archive digest identify the expected contents.
+ * fresh folder, then move the folder into place in one rename. The archive's `url` gets no token: it is signed, and the
+ * CLI checks its HTTPS host against ARCHIVE_HOSTS. This checks the host, not a specific storage bucket. An answer that
+ * carries a `pull_link` names the same archive under RightNow's own name: that one address gets the link's short-lived
+ * token (pull-link.ts), and no other request ever does. The signed list and the archive digest identify the expected
+ * contents, whichever address brought them.
  */
 
 export const MANIFEST_FILE = ".rightnow-manifest.json";
@@ -209,7 +214,10 @@ export interface PullOptions {
   floorBytes?: number;
   /** Tests only: the free bytes on the disk that holds a folder, null when the machine does not say (statfs). */
   freeBytes?: (folder: string) => number | null;
-  /** Tests only: how long the kit answer's headers may take, and its body may go with nothing more coming (30 s). */
+  /**
+   * Tests only: how long the kit answer's headers may take, and its body may go with nothing more coming (30 s), and how
+   * long one address of the archive may be silent while there is another (20 s).
+   */
   answerMs?: number;
   /** Tests only: the base of the wait between tries of a download (500 ms, doubled each try, at most 8 s). */
   backoffMs?: number;
@@ -375,7 +383,7 @@ export const kitModes = (shared = false): KitModes => (shared ? { folder: 0o755,
  * outlives a storage move. Both stay for at least one release, so kits already delivered and older CLIs keep pulling.
  * The kit's files are checked against its signed list whichever host serves them.
  */
-export const ARCHIVE_HOSTS: readonly string[] = ["storage.googleapis.com", "kits.rightnowai.co"];
+export const ARCHIVE_HOSTS: readonly string[] = ["storage.googleapis.com", PULL_LINK_HOST];
 
 /**
  * The kit archive's address: HTTPS on RightNow's kit storage host, or, for a self-test against an API on this machine,
@@ -418,10 +426,10 @@ export async function sha256File(path: string): Promise<string> {
 
 const pullStopped = () => new CliError("kit_pull_stopped", "The kit download was stopped before it finished.", "failed", "Run the same command again. It resumes where it stopped.");
 
-/** The archive downloaded whole to `partial`, and its sha256. */
-async function download(url: URL, partial: string, total: number, o: PullOptions): Promise<string> {
+/** The archive downloaded whole to `partial`, from the places an answer names, and its sha256. */
+async function download(places: Places, again: () => Promise<Places>, partial: string, total: number, o: PullOptions): Promise<string> {
   try {
-    return await downloadTo(url, partial, total, o);
+    return await fromPlaces(places, again, partial, total, o);
   } finally {
     // A progress line still drawn on a terminal gets its newline before anything else is printed (an error included).
     o.progress?.end?.();
@@ -558,8 +566,40 @@ const FLOOR_BYTES = 64 * 1024;
 /** The most tries of one download, each resuming where the one before stopped. */
 const TRIES = 5;
 
+/** How long an address may take to answer at all while the kit has another one that may. */
+const CONTACT_MS = 20_000;
+
+/** Where one answer says the archive is: the signed address, and RightNow's own with its token when the answer has one. */
+interface Places {
+  url: URL;
+  link: PullLink | null;
+}
+
+/** One of an answer's two addresses, and what the download learned of it. */
+interface Place {
+  /** Set for the pull link's address alone: its token goes with each request there (PullLink.headerFor). */
+  link?: PullLink;
+  /** One try, not TRIES, while the host has never answered: there is another address to ask. */
+  once?: boolean;
+  /** How long a try may wait for an answer at all, when that is less than the idle window. */
+  contactMs?: number | undefined;
+  /** The host itself answered at least once, and not something on the way to it. */
+  answered?: boolean;
+  /**
+   * How the last download from here ended: `over` (the link is over, the kit is not), `proxy` (a proxy refused it),
+   * `unreached` (no connection at all), `none` (this address does not have the kit). Unset: it was cut off or busy.
+   */
+  end?: "over" | "proxy" | "unreached" | "none" | undefined;
+}
+
 /** A web page that answered for the archive: a web filter's, a proxy's, a network's sign-in page. A kit archive never is one. */
 const isPage = (res: Response): boolean => /^\s*(text\/html|application\/xhtml\+xml)\b/i.test(res.headers.get("Content-Type") ?? "");
+
+/** An answer in RightNow's own form. Only its type is read: nothing of a refusal's body is. */
+const isJson = (res: Response): boolean => /^\s*application\/json\b/i.test(res.headers.get("Content-Type") ?? "");
+
+/** The archive's address is over, and the kit is not. */
+const linkOver = () => new CliError("kit_url_expired", "The kit's download link expired.", "network", "Run the same kit pull again. It asks for a new link and resumes where it stopped.");
 
 /** What is kept for the next pull, as a hint's first sentence. */
 const keptWords = (have: number): string => (have > 0 ? "What was downloaded is kept." : "Nothing was downloaded.");
@@ -657,9 +697,11 @@ async function prefixHash(path: string, bytes: number): Promise<Hash> {
  * came (Accept-Encoding identity, never inflated by the runtime). A busy answer (a 5xx, a 429) is tried again whatever
  * its body. Any other answer that is not the archive (a web page, a compressed body, a 200 of a size other than the
  * signed one) is never written, and what was kept stays. A stored archive of another size (a 206's total, a 416) is
- * refused as not the signed one.
+ * refused as not the signed one. `at` is there only for an answer with two addresses (fromPlaces).
  */
-async function downloadTo(url: URL, partial: string, total: number, o: PullOptions): Promise<string> {
+export async function downloadTo(url: URL, partial: string, total: number, o: Omit<PullOptions, "session" | "dir">, at?: Place): Promise<string> {
+  const link = at?.link;
+  if (at) at.end = undefined;
   const owner = o.owner ?? SELF;
   let have = partialSize(partial, owner);
   if (have > total) {
@@ -681,8 +723,11 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
   let busyPages = 0;
   // false once a resume was answered with the whole archive from its start: the host, or a proxy in front of it, does not resume.
   let resumes = true;
-  for (let attempt = 0; have < total && attempt < TRIES; attempt++) {
-    if (attempt > 0) await sleep(Math.min(8000, (o.backoffMs ?? 500) * 2 ** attempt), o.signal);
+  // The wait a busy pull link asked for, in place of the download's own.
+  let asked: number | null = null;
+  for (let attempt = 0; have < total && attempt < (at?.once && !at.answered ? 1 : TRIES); attempt++) {
+    if (attempt > 0) await sleep(asked ?? Math.min(8000, (o.backoffMs ?? 500) * 2 ** attempt), o.signal);
+    asked = null;
     if (o.signal?.aborted) throw pullStopped();
     // A resume's sha256 goes on from the bytes kept, read once before the try, so its time never counts against the try.
     if (have > 0 && (hash === null || hashed !== have)) {
@@ -713,27 +758,38 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
     try {
       // Every try asks from the bytes kept, byte 0 too: a storage host's 206 says the size it holds (Content-Range) at
       // the first answer, so a 200 is never needed to tell a short stored archive from an answer that is not the kit.
-      const headers: Record<string, string> = { "User-Agent": USER_AGENT, "Accept-Encoding": "identity", Range: `bytes=${have}-` };
+      const headers: Record<string, string> = { "User-Agent": USER_AGENT, "Accept-Encoding": "identity", Range: `bytes=${have}-`, ...link?.headerFor(url) };
       let res: Response;
       tries++;
+      const contact = at?.contactMs === undefined ? undefined : setTimeout(() => {
+        stalled = true;
+        ctl.abort();
+      }, at.contactMs);
       try {
         // decompress:false: the bytes as they came, never a small answer the runtime unpacks into gigabytes. The signed link
-        // never reaches Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
+        // and the pull link's token never reach Bun's request log (verbose false, as every request rightnow sends:
+        // api/client.ts), and a redirect is never followed, so neither is ever sent to another address.
         const init: RequestInit & { decompress: boolean; verbose: boolean } = { headers, redirect: "error", decompress: false, signal: o.signal ? AbortSignal.any([ctl.signal, o.signal]) : ctl.signal, verbose: false };
         res = await fetch(url, init);
       } catch (e) {
         if (o.signal?.aborted) throw pullStopped();
         // A redirect or a certificate that cannot be checked meets the next try the same way: said at once, in its own words.
         const cause = stalled ? "timeout" : causeOf(e);
-        if (cause === "redirect" || cause === "tls") throw turnedAway(cause, host, have);
+        if (cause === "redirect" || cause === "tls") {
+          if (at) at.end = "none";
+          throw turnedAway(cause, host, have);
+        }
         unreached++;
         stallSaid();
         continue;
+      } finally {
+        clearTimeout(contact);
       }
       const drop = () => res.body?.cancel().catch(() => {});
       const refusal = !res.ok && proxyRefusal(res, url, have);
       if (refusal) {
         await drop();
+        if (at) at.end = "proxy";
         throw refusal;
       }
       // Where this answer's bytes go: after the bytes kept, or from the start for the whole archive (a 200).
@@ -742,28 +798,40 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
       // page too, and passes. Only an answer that is not busy is read for what it is.
       if (res.status >= 500 || res.status === 429) {
         if (isPage(res)) busyPages++;
+        if (at && (link || !isPage(res))) at.answered = true;
         await drop();
+        const s = link ? retryAfterS(res.headers.get("Retry-After")) : null;
+        // A wait that the link would not outlast brings nothing: the other address is asked now.
+        if (link && s !== null && s * 1000 >= link.leftMs()) break;
+        asked = s === null ? null : s * 1000;
         continue;
       }
+      // A 403 page is a proxy's refusal. Any other page only says that this address does not have the kit.
       if (isPage(res)) {
         await drop();
+        if (at) at.end = res.status === 403 ? "proxy" : "none";
         throw notTheKit(host, have);
       }
+      if (at) at.answered = true;
       const encoding = res.headers.get("Content-Encoding");
       if (encoding !== null && !/^\s*identity\s*$/i.test(encoding)) {
         await drop();
+        if (at) at.end = "none";
         throw new CliError("kit_download_bad", "The kit's download came compressed, and a kit download never is, so nothing of it was written.", "network",
           `${keptWords(have)} Run the same kit pull again. If it repeats, a proxy on this network changes downloads: allow https://${host} through it unchanged.`, { data: { host } });
       }
       // An expired V4 signed link answers 400 on Cloud Storage (403 and 410 elsewhere).
-      if (res.status === 400 || res.status === 403 || res.status === 410) {
+      // A pull link that is over answers 401, 403 or 410 in RightNow's own form, which is JSON.
+      if (link ? [401, 403, 410].includes(res.status) && isJson(res) : res.status === 400 || res.status === 403 || res.status === 410) {
         await drop();
-        throw new CliError("kit_url_expired", "The kit's download link expired.", "network", "Run the same kit pull again. It asks for a new link and resumes where it stopped.");
+        if (at) at.end = "over";
+        throw linkOver();
       }
       if (res.status === 206) {
         const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec((res.headers.get("Content-Range") ?? "").trim());
         if (range === null || Number(range[1]) !== have) {
           await drop();
+          if (at) at.end = "none";
           throw new CliError("kit_download_bad", "The download resumed at the wrong place.", "network", `${keptWords(have)} Run the same kit pull again.`);
         }
         // The archive the host holds has another size than the signed one: never the kit, whatever more comes.
@@ -777,6 +845,7 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
         const length = res.headers.get("Content-Length");
         if (length !== null && Number(length) !== total) {
           await drop();
+          if (at) at.end = "none";
           throw notTheKit(host, have);
         }
         // The whole archive from its start: a resume asked for was not taken.
@@ -788,6 +857,7 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
         throw shorter(o.id);
       } else {
         await drop();
+        if (at) at.end = "none";
         throw new CliError("kit_download_bad", `The kit's download answered ${res.status}.`, "network",
           writeLast(`${keptWords(have)} Run the same kit pull again: it asks RightNow for a new download link.`, o.id));
       }
@@ -842,6 +912,7 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
     }
   }
   if (have === total) return hash !== null && hashed === total ? hash.digest("hex") : sha256File(partial);
+  if (at && tries > 0 && unreached === tries) at.end = "unreached";
   // Not one try reached the download host and nothing is here to resume: the host is named, so a firewall or a
   // proxy that lets RightNow through but not the kit's host can be told apart from a dropped download.
   if (have === 0 && tries > 0 && unreached === tries) {
@@ -855,6 +926,69 @@ async function downloadTo(url: URL, partial: string, total: number, o: PullOptio
       "Run the same kit pull again. It downloads the kit from the start.", { data: { resume: false } });
   }
   throw new CliError("kit_download_incomplete", "The kit download did not finish.", "network", "Run the same command again. It resumes where it stopped.");
+}
+
+/**
+ * The most times one command asks RightNow where the kit is: the pull itself, and once more. An order has as many pulls
+ * in an hour as it has GPUs, plus two, so a command never takes all of them, however often its line is cut.
+ */
+const ASKS = 2;
+
+/** Ends at the pull link that leave its archive to be asked for at the signed address. Any other is the pull's own end. */
+const GO_ON: readonly string[] = ["kit_url_expired", "kit_download_bad", "kit_download_incomplete", "network"];
+
+/**
+ * The archive from the places one answer names, and its sha256. With no pull link: the signed address, as ever. With
+ * one, that comes first, then the signed address of the SAME answer from the bytes kept, which costs no pull of the
+ * order's hour. A proxy's own refusal is said at once, as at any address. RightNow is asked for a new answer (`again`)
+ * only when the signed address is over too, or cannot be reached while the link is over: never on a timer, never while
+ * the signed address answers, and never while the link itself may still go on.
+ */
+async function fromPlaces(first: Places, again: () => Promise<Places>, partial: string, total: number, o: PullOptions): Promise<string> {
+  let places = first;
+  const contactMs = o.answerMs ?? CONTACT_MS;
+  for (let asks = 1; ; asks++) {
+    const { url, link } = places;
+    if (link === null) return downloadTo(url, partial, total, o);
+    const door: Place = { link, once: true, contactMs };
+    let said: unknown;
+    const viaLink = async (): Promise<string | null> => {
+      try {
+        return await downloadTo(new URL(link.href), partial, total, o, door);
+      } catch (e) {
+        // A proxy that shuts RightNow's own name can still let the other one through, as it did before this name was there.
+        if (!(e instanceof CliError) || (door.end !== "proxy" && !GO_ON.includes(e.code))) throw e;
+        said = e;
+        return null;
+      }
+    };
+    const whole = await viaLink();
+    if (whole !== null) return whole;
+    // A network that answers for the one name and is silent for the other is one that opens RightNow's names alone. A
+    // network slow for both waits here as long as ever.
+    const store: Place = { contactMs: door.answered ? contactMs : undefined };
+    try {
+      return await downloadTo(url, partial, total, o, store);
+    } catch (e) {
+      const unreached = !store.answered && e instanceof CliError && (e.code === "network" || e.code === "kit_download_incomplete");
+      // Shut out at both: the name to let through is RightNow's own.
+      if (door.end === "proxy" && store.end === "proxy") throw said;
+      if (store.end !== "over" && !unreached) throw e;
+      if (unreached) {
+        // Cut off, busy or not reached, and not over: the same link goes on, at no new pull.
+        if (door.end === undefined || door.end === "unreached") {
+          door.once = false;
+          door.contactMs = undefined;
+          const rest = await viaLink();
+          if (rest !== null) return rest;
+        }
+        // A new answer would name the same two hosts, so it helps only a link that is over.
+        if (door.end !== "over") throw door.end === "none" ? e : said;
+      }
+      if (asks >= ASKS) throw linkOver();
+    }
+    places = await again();
+  }
 }
 
 /**
@@ -1009,6 +1143,23 @@ const KIT_ANSWER_MAX = kitAnswerMax(MANIFEST_MAX);
 
 const notFolder = () => usage("--dir names a file, not a folder.", "Give --dir the path of a folder, or of a new folder to make. No part of it may be a file.");
 
+/** The folders on the way to `dir` that are not there yet, the deepest first. */
+export function foldersToMake(dir: string): string[] {
+  const missing: string[] = [];
+  for (let at = resolve(pathArg(dir)); !existsSync(at) && dirname(at) !== at; at = dirname(at)) missing.push(at);
+  return missing;
+}
+/** A pull that brought nothing leaves no folder of its own behind. rmdir takes an empty folder and nothing else. */
+export function dropEmpty(folders: readonly string[]): void {
+  for (const folder of folders) {
+    try {
+      rmdirSync(folder);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return;
+    }
+  }
+}
+
 function preparePullFolder(dir: string, shared: boolean | undefined, owner: Owner): void {
   try {
     // Recheck after any wait for the signed list, before writing into a newly synced folder.
@@ -1070,23 +1221,25 @@ export async function reuseOrPull(
   }
 }
 
-async function pullChecked(o: PullOptions): Promise<Pulled> {
+/** RightNow asked for the run's kit: its signed list and where its archive is. Each ask is one pull of the order's hour. */
+async function askForKit(o: PullOptions): Promise<KitAnswer & { link: PullLink | null }> {
   const answerMs = o.answerMs ?? 30_000;
-  if (o.signal?.aborted) throw pullStopped();
-  if (process.platform === "win32" && !o.existingOnly) checkWindowsPullLocation(resolve(pathArg(o.dir)));
   const path = `/optimizations/${o.id}/kit`;
-  const r = await authed<Partial<KitAnswer>>(o.session, {
+  const r = await authed<Partial<KitAnswer & { pull_link: unknown }>>(o.session, {
     method: "GET", path, signal: o.signal, timeoutMs: answerMs,
     large: { idleMs: answerMs, maxBytes: KIT_ANSWER_MAX },
   }).catch((e: unknown) => {
     // A read cancelled in flight returns a network error with no transport cause.
     if (o.signal?.aborted && e instanceof CliError && e.code === "network" && !e.data) throw pullStopped();
+    // The kit is newer than this copy of the CLI, which is what is too old: nothing is wrong with the kit.
+    if (e instanceof CliError && e.code === "cli_outdated" && e.data?.kit_opens === "next_release" && answeredNo(e, path)) throw new CliError(e.code, "This kit opens with a release of rightnow that is not out yet.", e.exit, `Nothing was downloaded, and no update helps today. The kit stays yours. Run this command again once a release after ${VERSION} is out.`, { data: e.data, retry: false });
+    if (e instanceof CliError && e.code === "cli_outdated" && answeredNo(e, path)) throw new CliError(e.code, `This rightnow (${VERSION}) is too old for this kit.`, e.exit, `Nothing was downloaded. ${upgradeAdvice()} Then run this command again.`, { data: e.data });
     // Only the kit read, never a sign-in refresh. Keep the original error's wait, retry policy and route.
     if (!o.existingOnly && !o.checkUpdate && e instanceof CliError && e.code === "rate_limited" && answeredNo(e, path)) {
       e.message = [
         "Too many kit download requests. Your kit and access are unchanged.",
-        "For a fleet, ask before sharing the kit.",
-        "Pull once into a private image or a protected shared volume.",
+        "A kit folder that rightnow kit check finds whole needs no new download.",
+        "For many machines, pull once into a private image or a protected shared volume.",
         "Verify a local copy on each node. Reuse it for restarts.",
       ].join("\n");
     }
@@ -1096,12 +1249,19 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
   if (typeof a.manifest !== "string" || typeof a.signature !== "string" || typeof a.key_id !== "string" || typeof a.url !== "string" || a.manifest.length > MANIFEST_MAX) {
     throw new CliError("server", "The server's kit answer was not complete.", "network");
   }
+  return { manifest: a.manifest, signature: a.signature, key_id: a.key_id, url: a.url, link: PullLink.read(a.pull_link) };
+}
+
+async function pullChecked(o: PullOptions): Promise<Pulled> {
+  if (o.signal?.aborted) throw pullStopped();
+  if (process.platform === "win32" && !o.existingOnly) checkWindowsPullLocation(resolve(pathArg(o.dir)));
+  const answer = await askForKit(o);
   // The signed bytes are the manifest string as UTF-8, exactly as the server sent it.
   let m: AnyManifest;
   try {
-    verifyManifest(Buffer.from(a.manifest, "utf8"), a.signature, a.key_id, o.keys ?? KIT_KEYS);
+    verifyManifest(Buffer.from(answer.manifest, "utf8"), answer.signature, answer.key_id, o.keys ?? KIT_KEYS);
     try {
-      m = readList(a.manifest);
+      m = readList(answer.manifest);
     } catch (e) {
       if (e instanceof CliError) throw e;
       throw new CliError("kit_manifest_invalid", "The kit's signed list is not JSON.", "refused", writeLast(MANIFEST_STEP));
@@ -1112,7 +1272,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
   }
   if (m.run_id !== o.id) throw new CliError("kit_manifest_invalid", "The signed kit belongs to another run.", "refused", writeLast("Nothing was downloaded. Pull the kit again later.", o.id));
   if (o.expectKit !== undefined && m.kit_id !== o.expectKit) throw kitSelectionChanged(o.expectKit, m.kit_id, "run");
-  o.checkUpdate?.(m, createHash("sha256").update(a.manifest, "utf8").digest("hex"));
+  o.checkUpdate?.(m, createHash("sha256").update(answer.manifest, "utf8").digest("hex"));
   if (o.signal?.aborted) throw pullStopped();
   // A kit for another GPU type than --gpu asked for is never installed in its place: checked on the signed list, before
   // anything downloads or a folder is made.
@@ -1121,7 +1281,6 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
       `This kit needs ${m.order.gpu_count}x ${m.order.gpu_name} on Linux. Review the original --gpu and --dir before trying again.${o.post && !isKitKey(o.session) ? "" : " Keep --no-send."}`,
       { data: { run: o.id, gpu: o.gpu, kit_gpu: m.order.gpu_name, kit_gpu_count: m.order.gpu_count } });
   }
-  const answer: KitAnswer = { manifest: a.manifest, signature: a.signature, key_id: a.key_id, url: a.url };
 
   const dir = resolve(pathArg(o.dir));
   // A --dir that names a file, or a path through one: nothing is made, locked or downloaded.
@@ -1205,14 +1364,16 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
       // none there: the pull's own
     }
     const tmp = `${sigPath}.${process.pid}.tmp`;
-    rmSync(tmp, { force: true });
-    writeFileSync(tmp, signatureText(answer), { mode, flag: "wx" });
-    try {
-      renameSync(tmp, sigPath);
-    } catch (e) {
+    whileOpen(final, statSync(final).mode & 0o777, () => {
       rmSync(tmp, { force: true });
-      throw e;
-    }
+      writeFileSync(tmp, signatureText(answer), { mode, flag: "wx" });
+      try {
+        renameSync(tmp, sigPath);
+      } catch (e) {
+        rmSync(tmp, { force: true });
+        throw e;
+      }
+    });
   };
   // Best effort on an answer of already: a folder this user cannot write keeps the signature it has, which opens.
   const tidy = async (): Promise<void> => {
@@ -1296,9 +1457,17 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
       if (kept === 0) await drop();
       throw e;
     }
+    const placesOf = (a: Pick<Awaited<ReturnType<typeof askForKit>>, "url" | "link">): Places => ({ url: archiveUrl(a.url, o.session.base, m.run_id), link: a.link });
+    // A later answer gives its addresses and nothing else, and only while it still names this very signed list: a run
+    // whose kit changed meanwhile is pulled anew.
+    const again = async (): Promise<Places> => {
+      const later = await askForKit(o);
+      if (later.manifest !== answer.manifest) throw linkOver();
+      return placesOf(later);
+    };
     let sha: string;
     try {
-      sha = await download(archiveUrl(answer.url, o.session.base, m.run_id), partial, m.archive.bytes, o);
+      sha = await download(placesOf(answer), again, partial, m.archive.bytes, o);
     } catch (e) {
       // Something other than this pull's download at its name is left as it is.
       if (e instanceof CliError && e.code === "kit_folder_unsafe") throw e;
@@ -1330,6 +1499,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
       // unpacked): only then is it moved aside, and it is put back when the new one cannot take its name.
       if (mend) {
         const aside = asideName(final);
+        if (isStepList(m)) openKitFolders(final, o.shared);
         await whileHeld(() => renameSync(final, aside), heldMs, () => kitInUse("A program on this machine is using the kit folder, so the kit that changed could not be moved aside.", IN_USE_HINT));
         moved = aside;
       }
@@ -1347,6 +1517,7 @@ async function pullChecked(o: PullOptions): Promise<Pulled> {
         }
         throw e;
       }
+      if (isStepList(m)) closeKit(final, o.shared);
     } catch (e) {
       // The first refusal is what the person reads: clearing up never replaces it.
       await removeSoft(tmp, heldMs);

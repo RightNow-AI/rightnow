@@ -39,12 +39,14 @@ export async function waitForOutput(pending: Promise<Delivery>, signal?: AbortSi
   }
 }
 
+/** Said on stderr where an answer did not get out whole: an exit code alone names no reason. */
+export const NOT_WRITTEN = "The answer could not be written whole. The disk may be full, or nothing reads it.";
 const STOP_GRACE_MS = 1_000;
 
 /** Allow a slow reader to drain a large report. A late interrupt can shorten
  * the deadline, never restart it or replace the document already in flight. */
 export async function afterDocument(code: number, pending: Promise<Delivery>,
-  limitMs = code === EXIT.stopped ? STOP_GRACE_MS : 30_000, interrupt?: AbortSignal, keepDelivered = false): Promise<number> {
+  limitMs = code === EXIT.stopped ? STOP_GRACE_MS : 30_000, interrupt?: AbortSignal, keepDelivered = false, say: (line: string) => void = line => void process.stderr.write(`${line}\n`)): Promise<number> {
   const timeout = Promise.withResolvers<Delivery>();
   const expire = () => timeout.resolve("failed");
   const timer = setTimeout(expire, limitMs);
@@ -57,6 +59,7 @@ export async function afterDocument(code: number, pending: Promise<Delivery>,
     // A delivered kit selection or verification is conclusive. An interrupted pipe
     // that never received it must not let a chained command continue.
     if (interrupt?.aborted && !(keepDelivered && status === "written")) return EXIT.stopped;
+    if (status === "failed") say(NOT_WRITTEN);
     // A reader closing early never turns a refusal or interruption into success.
     return status === "failed" && code === EXIT.ok ? EXIT.failed : code;
   } finally {

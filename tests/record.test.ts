@@ -117,6 +117,41 @@ describe("trace record", () => {
     expect(dump).not.toContain("SECRET");
   }, 15000);
 
+  test("a recording in which the engine refused every request says so, with the status", async () => {
+    let n = 0;
+    const up = tracked(Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: n++ ? 503 : 404 }) }));
+    const port = freePort(), where = temporaryFolder(), out = join(where, "none.json"), stop = new AbortController();
+    const result = RECORD_COMMAND.run(run(["trace", "record", "--upstream", `http://127.0.0.1:${up.port}`, "--listen", `127.0.0.1:${port}`, "--seconds", "10", "--out", out]), { ...io, signal: stop.signal });
+    try {
+      for (let i = 0; i < 2; i++) await (await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", body: body("stream") })).arrayBuffer();
+      stop.abort();
+      await expect(result).rejects.toMatchObject({ code: "trace_empty", exit: "refused", message: "The engine answered 2 of 2 requests with an error, the last one with 503.", hint: "Make one request work against the engine itself first. Then record again." });
+      expect(existsSync(out)).toBe(false);
+    } finally {
+      stop.abort();
+      await result.catch(() => {});
+      rmSync(where, { recursive: true, force: true });
+    }
+  });
+
+  test("where only some were refused, it names what the others lacked", async () => {
+    let n = 0;
+    const up = tracked(Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => n++ ? Response.json({ id: "x", choices: [] }) : new Response("no", { status: 503 }) }));
+    const port = freePort(), where = temporaryFolder(), stop = new AbortController();
+    const result = RECORD_COMMAND.run(run(["trace", "record", "--upstream", `http://127.0.0.1:${up.port}`, "--listen", `127.0.0.1:${port}`, "--seconds", "10", "--out", join(where, "none.json")]), { ...io, signal: stop.signal });
+    try {
+      for (let i = 0; i < 3; i++) await (await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", body: body("stream") })).arrayBuffer();
+      stop.abort();
+      const e = await result.then(() => undefined, (x: CliError) => x);
+      expect(e).toMatchObject({ code: "trace_empty", message: "No completed request had usable token counts." });
+      expect(e!.hint).toContain("stream_options.include_usage");
+    } finally {
+      stop.abort();
+      await result.catch(() => {});
+      rmSync(where, { recursive: true, force: true });
+    }
+  });
+
   test("record distinguishes supplied request flags from defaults only on kept rows", async () => {
     const up = tracked(fakeUpstream()), port = freePort(), where = temporaryFolder(), out = join(where, "flags.json");
     const stop = new AbortController();
@@ -292,6 +327,42 @@ describe("trace record: what an engine may send back", () => {
     const r = await rec.stop();
     expect(r.rows.map((x) => [x[1], x[3], x[4]])).toEqual([[11, 600, 1]]);
   });
+});
+
+/** An engine by hand: it breaks a stream off in the middle (cut), sends a status that no answer can carry (odd), or holds a stream open. */
+function brokenEngine() {
+  return Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(s, d) {
+    const asked = d.toString();
+    if (asked.includes("/odd")) { s.end("HTTP/1.1 999 Odd\r\nContent-Length: 2\r\n\r\nok"); return; }
+    s.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+    if (!asked.includes("/hold")) setTimeout(() => s.terminate(), 20);
+  } } });
+}
+
+describe("trace record: an engine that breaks an answer off", () => {
+  test("nobody sees this program's own code: nothing is printed here, the client gets one closed word or a cut answer, and it is told once", async () => {
+    // A program of its own, because Bun writes past process.stderr.
+    const code = `
+      import { startRecorder } from ${JSON.stringify(join(import.meta.dir, "../src/trace/record.ts").replaceAll("\\", "/"))};
+      let told = 0;
+      const rec = startRecorder({ upstream: process.argv[1], host: "127.0.0.1", port: 0, onBroken: () => told++ }), at = "http://127.0.0.1:" + rec.port;
+      const left = new AbortController(), held = await fetch(at + "/hold", { signal: left.signal });
+      await held.body.getReader().read();
+      left.abort();
+      await Bun.sleep(100);
+      const own = told, odd = await fetch(at + "/odd"), said = [odd.status, await odd.text()], cut = [];
+      for (let i = 0; i < 2; i++) cut.push(await fetch(at + "/v1/chat/completions", { method: "POST", body: "{}" }).then(r => r.text()).then(() => "whole", () => "cut"));
+      const kept = await rec.stop();
+      console.log(JSON.stringify({ own, said, cut, told, skipped: kept.skipped, recorded: kept.recorded }));
+      process.exit(0);`;
+    const engine = brokenEngine();
+    try {
+      const run = Bun.spawn([process.execPath, "--no-env-file", "-e", code, `http://127.0.0.1:${engine.port}`], { stdout: "pipe", stderr: "pipe", windowsHide: true });
+      const [out, err] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+      // A client that leaves is no break of the engine's (own), and more breaks than one are told once.
+      expect([out.trim(), err]).toEqual([JSON.stringify({ own: 0, said: [502, '{"error":{"code":"upstream_invalid"}}'], cut: ["cut", "cut"], told: 1, skipped: 2, recorded: 0 }), ""]);
+    } finally { engine.stop(true); }
+  }, 30_000);
 });
 
 /** A loopback port free now. */

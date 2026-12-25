@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi";
 import { randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 
@@ -40,6 +41,91 @@ const marked = (pid: number, mark: string, user: number | null): boolean => {
     return false; // another user's process, or gone
   }
 };
+
+/** The users whose rights a process has (real, effective, saved, of its files), as the system says to anybody. Null where it is gone. */
+export function rightsOf(pid: number): number[] | null {
+  try {
+    const ids = /^Uid:\s+(.+)$/m.exec(readFileSync(`/proc/${pid}/status`, "latin1"))?.[1]?.trim().split(/\s+/).map(Number) ?? [];
+    return ids.length > 0 && ids.every(Number.isInteger) ? ids : null;
+  } catch {
+    return null;
+  }
+}
+
+/** When a running process started, as the system counts it, or null where it is gone or over: the same number with another start is another program. */
+export function startOf(pid: number): string | null {
+  try {
+    const f = readFileSync(`/proc/${pid}/stat`, "utf8"), v = f.slice(f.lastIndexOf(")") + 2).split(" ");
+    return v[0] === "Z" || v[0] === "X" ? null : v[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Linux lets a program ask that what its own programs leave behind, when a parent of theirs ends, comes to it and to no program
+ * above it (PR_SET_CHILD_SUBREAPER). While a kit's server runs, this CLI asks for that: then whatever the server leaves under
+ * another parent has this CLI as its parent, and a program that the person or their coding agent starts meanwhile, beside this
+ * CLI, never does. Counted, as two servers of one process may run at once. False where the system does not allow it.
+ */
+const SUBREAPER = 36;
+const libcOf = () => {
+  for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"]) {
+    try { return dlopen(name, { prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 } }); } catch { /* the next one */ }
+  }
+  return null;
+};
+let libc: ReturnType<typeof libcOf> | undefined, adopting = 0;
+const subreaper = (on: boolean): boolean => {
+  if (process.platform !== "linux") return false;
+  try {
+    if (libc === undefined) libc = libcOf();
+    return libc !== null && libc.symbols.prctl(SUBREAPER, on ? 1 : 0, 0, 0, 0) === 0;
+  } catch {
+    return false;
+  }
+};
+/** Take in what the programs of this CLI leave from now on, until `unadopt`. False where the system refused it: nothing is taken in then. */
+export function adopt(): boolean {
+  if (adopting === 0 && !subreaper(true)) return false;
+  adopting++;
+  return true;
+}
+export function unadopt(): void {
+  if (adopting > 0 && --adopting === 0) subreaper(false);
+}
+
+/**
+ * The processes that these may have started and left, whatever they carry, as the kit's check looks for them: neither the
+ * mark nor a parent or a session of ours is needed. Each started when the first of these already ran, has one of their users'
+ * rights (any, where one of them has root's, who may become anybody), and comes, up its parents through processes as new,
+ * from these themselves or from where the system put it when its parent ended. Where this CLI takes in what its programs leave
+ * (`adopt`, then `adopted`), that is this CLI alone: a program that comes from anywhere else, as one that the person or their
+ * coding agent started beside this CLI, is not the server's. Where the system refused that, it is any place that takes in what
+ * a parent leaves (its first process, one whose parent is not here, one that this CLI came from), and one that came from there
+ * can still be the person's own, started in the same moments. Not one that came from a program that ran before them and is
+ * none of those: what another program starts is its own. Only what anybody may read is read (/proc/PID/stat and status), also
+ * of a process that hides. They are asked, and never ended.
+ */
+export function strays(pids: readonly number[], adopted = false): number[] {
+  let all: Map<number, Row>;
+  try { all = rows(); } catch { return []; }
+  const ours = new Set(pids), starts = pids.flatMap(pid => (all.has(pid) ? [Number(all.get(pid)!.start)] : []));
+  if (starts.length === 0) return [];
+  const since = Math.min(...starts), users = pids.map(rightsOf).filter((u): u is number[] => u !== null), anybody = users.length === 0 || users.some(u => u.includes(0));
+  const up = new Set<number>();
+  if (!adopted) for (let one = all.get(process.pid)?.parent; one !== undefined && all.has(one) && !up.has(one); one = all.get(one)!.parent) up.add(one);
+  const out: number[] = [];
+  for (const [pid, r] of all) {
+    if (ours.has(pid) || pid === process.pid || r.over || Number(r.start) < since) continue;
+    const them = anybody ? null : rightsOf(pid);
+    if (them !== null && !users.some(u => u.some(id => them.includes(id)))) continue;
+    let one = pid;
+    for (const seen = new Set<number>(); all.has(one) && Number(all.get(one)!.start) >= since && !ours.has(one) && !seen.has(one); one = all.get(one)!.parent) seen.add(one);
+    if (ours.has(one) || (adopted ? one === process.pid : !all.has(one) || one === 1 || up.has(one))) out.push(pid);
+  }
+  return out;
+}
 
 export class StepProcesses {
   private readonly ours = new Map<number, string>();

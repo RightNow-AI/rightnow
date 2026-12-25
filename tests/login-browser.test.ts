@@ -10,6 +10,7 @@ import { AUTHORIZE_ORIGIN, AUTH_CODE, browserHere, browserLines, makePkce, opene
 import { store, type BrowserPending } from "../src/auth/store.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
+import { personWait } from "./person-wait.ts";
 
 /**
  * The browser sign-in (contracts: Sign-in in a browser): the PKCE pair, the pushed request, the loopback listener and
@@ -563,8 +564,8 @@ describe("the whole flow, through the binary", () => {
     expect(r.doc.data.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
     expect(r.doc.data.user_code).toBe(null);
     expect(r.doc.human.action).toBe("approve_terminal");
-    expect(r.doc.human.say).toContain("A RightNow page opened in your browser");
-    expect(r.doc.next[0].arguments.wait).toBe(MCP_CALL_WAIT_S);
+    expect(r.doc.human.say).toContain("A RightNow page opened in your default browser");
+    expect(personWait(r.doc).arguments.wait).toBe(MCP_CALL_WAIT_S);
     expect(r.ms).toBeLessThan(8_000);
     // The keeper's record stands, with the child's pid (never ours).
     const rec = store.readPending({ RIGHTNOW_CONFIG_DIR: config }) as BrowserPending;
@@ -679,12 +680,12 @@ describe("the whole flow, through the binary", () => {
     const network = spyOn(os, "networkInterfaces").mockImplementation(desktopInterfaces);
     try {
       const started = Date.now();
-      const first = (await callTool(find(["login"])!.cmd, { wait: 900 }, { waitCapS: 50 })) as any;
+      const first = (await callTool(find(["login"])!.cmd, { wait: 50 }, { waitCapS: 50 })) as any;
       expect(Date.now() - started).toBeLessThan(15_000);
       expect(first.isError).toBe(false);
       expect(first.structuredContent.data.method).toBe("browser");
       expect(first.structuredContent.data.state).toBe("pending");
-      expect(first.structuredContent.next[0].arguments.wait).toBe(MCP_CALL_WAIT_S);
+      expect(personWait(first.structuredContent).arguments.wait).toBe(MCP_CALL_WAIT_S);
       const rec = store.readPending({ RIGHTNOW_CONFIG_DIR: config }) as BrowserPending;
       expect(rec.method).toBe("browser");
       // The page is approved; the second call (the one next named) reads it signed in. The browser follows the

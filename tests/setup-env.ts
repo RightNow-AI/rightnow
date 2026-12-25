@@ -18,6 +18,7 @@ delete process.env.TERM_PROGRAM;
 delete process.env.CURSOR_TRACE_ID;
 delete process.env.CODEX_SANDBOX;
 delete process.env.CODEX_SANDBOX_NETWORK_DISABLED;
+for (const name of ["CLINE_ACTIVE", "CODEX_THREAD_ID", "CURSOR_AGENT", "GEMINI_CLI", "GOOSE_TERMINAL", "OPENCODE", "VSCODE_PID"]) delete process.env[name];
 // setup agent puts the skill under CLAUDE_CONFIG_DIR when it is set: a spawned setup never reads the person's own folder.
 delete process.env.CLAUDE_CONFIG_DIR;
 // No test ever talks to RightNow's own API, and so none can reach a real sign-in page or a real browser:

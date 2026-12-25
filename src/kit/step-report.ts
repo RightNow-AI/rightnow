@@ -8,7 +8,7 @@ import { checkedWorkspaceId } from "../core/read-workspace.ts";
 import { VERSION } from "../core/version.ts";
 import type { Report } from "../machine/doctor.ts";
 import type { StepKit } from "./local.ts";
-import { answerFile, type StepAnswer, type StepVerdict } from "./step-check.ts";
+import { answerFile, BESIDE_ON, CHECK_ON as ON, UNBUILT, type StepAnswer, type StepVerdict } from "./step-check.ts";
 
 /**
  * The result of a step kit's check as RightNow gets it, after the person saw this very body and said yes to it
@@ -17,7 +17,7 @@ import { answerFile, type StepAnswer, type StepVerdict } from "./step-check.ts";
  * RightNow judges.
  */
 export const REPORT_SCHEMA = "rightnow-step-verify.v1";
-const ON = "step-check-on.json", SENT = "step-check-sent.json";
+const SENT = "step-check-sent.json";
 
 export interface StepMachine { maker: string | null; name: string | null; count: number | null; memory_gb: number | null; driver: string | null }
 const plain = (v: string | null | undefined): string | null => (v ?? "").replace(/[^A-Za-z0-9 ._+()-]/g, " ").replace(/ +/g, " ").trim().slice(0, 64) || null;
@@ -27,32 +27,40 @@ export function machineOfReport(m: Report): StepMachine {
   const g = m.gpu;
   return { maker: plain(g?.vendor), name: g?.name === "unknown" ? null : plain(g?.name), count: whole(g?.count, 1024), memory_gb: whole(g?.memory_gb, 1e6), driver: g?.driver === "unknown" ? null : plain(g?.driver) };
 }
-/** Written before the check starts, so that a result read later still says where it was measured. */
-export function keepMachine(work: string, m: StepMachine, asRoot = false): void {
-  for (const f of [ON, SENT]) rmSync(join(work, f), { force: true });
-  writeFileSync(join(work, ON), JSON.stringify({ ...m, ...(asRoot && { as_root: true }) }), { mode: 0o600 });
+/** What was kept at the start of the last check here. */
+const keptOn = (work: string, on = ON): Record<string, unknown> => { try { return JSON.parse(readFileSync(join(work, on), "utf8")) as Record<string, unknown> ?? {}; } catch { return {}; } };
+/**
+ * Written before the check starts, so that a result read later still says where it was measured, and by which version of
+ * this CLI: a report that was sent stays that report after an update. `beside`: a look beside a whole test that stands.
+ */
+export function keepMachine(work: string, m: StepMachine, asRoot = false, beside = false, inOurs = false): void {
+  if (!beside) for (const f of [ON, SENT]) rmSync(join(work, f), { force: true });
+  writeFileSync(join(work, ON), JSON.stringify(beside ? { ...keptOn(work), look_as_root: asRoot, look_in_ours: inOurs } : { ...m, cli: VERSION, ...(asRoot && { as_root: true }), ...(inOurs && { in_ours: true }) }), { mode: 0o600 });
 }
-/** Whether the person had the last check here run as root. It stays on this machine: the report has no member for it. */
-export const ranAsRoot = (work: string): boolean => { try { return (JSON.parse(readFileSync(join(work, ON), "utf8")) as { as_root?: unknown }).as_root === true; } catch { return false; } };
+/** The same for a look beside the person's own server: where it was measured, and beside which port. */
+export const keepBeside = (work: string, m: StepMachine, port: number, asRoot = false): void => writeFileSync(join(work, BESIDE_ON), JSON.stringify({ ...m, port, started_ms: Date.now(), ...(asRoot && { as_root: true }) }), { mode: 0o600 });
+export const machineAsRoot = (work: string, on: string): boolean => keptOn(work, on).as_root === true;
+/** Whether the person had this check run as root. It stays on this machine: the report has no member for it. */
+export const ranAsRoot = (work: string, look: boolean): boolean => { const v = keptOn(work); return (look && typeof v.look_as_root === "boolean" ? v.look_as_root : v.as_root) === true; };
+
+/** Whether it ran in the Python that rightnow connect made here, which a person can take away since. It stays on this machine too. */
+export const ranInOurs = (work: string, look: boolean): boolean => { const v = keptOn(work); return (look && typeof v.look_in_ours === "boolean" ? v.look_in_ours : v.in_ours) === true; };
 
 export interface StepReport { body: Record<string, unknown>; sha256: string }
 /** The GPUs the last check here ran on, as they were kept at its start. */
-export function machineAt(work: string): StepMachine {
-  try {
-    const v = JSON.parse(readFileSync(join(work, ON), "utf8")) as Record<string, unknown>;
-    const text = (x: unknown) => plain(typeof x === "string" ? x : null);
-    return { maker: text(v.maker), name: text(v.name), count: whole(v.count, 1024), memory_gb: whole(v.memory_gb, 1e6), driver: text(v.driver) };
-  } catch {
-    return { maker: null, name: null, count: null, memory_gb: null, driver: null };
-  }
+export function machineAt(work: string, on = ON): StepMachine {
+  const v = keptOn(work, on), text = (x: unknown) => plain(typeof x === "string" ? x : null);
+  return { maker: text(v.maker), name: text(v.name), count: whole(v.count, 1024), memory_gb: whole(v.memory_gb, 1e6), driver: text(v.driver) };
 }
+/** The version that measured, or this one for a check from before it was kept. */
+const measuredBy = (work: string): string => { const v = keptOn(work).cli; return typeof v === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v) ? v : VERSION; };
 
-/** The body, or null for a result that says nothing to RightNow: a word this CLI does not know, or a check that was cut short. */
+/** The body, or null for a result that says nothing to RightNow: a word this CLI does not know, a check that was cut short, or a machine on which it could not be built. */
 export function reportOf(kit: StepKit, a: StepAnswer, work: string): StepReport | null {
-  if (a.word === "unknown" || a.quick) return null;
+  if (a.word === "unknown" || a.quick || UNBUILT.includes(a.word)) return null;
   const on = machineAt(work);
   const own = kit.manifest.files.find(f => f.path === "manifest.json")!.sha256;
-  const body = { schema: REPORT_SCHEMA, run_id: kit.manifest.run_id, kit: { sha256: kit.manifest.archive.sha256, manifest_sha256: kit.manifest_sha256, kit_manifest_sha256: own }, machine: on, check: answerFile(a), cli_version: VERSION };
+  const body = { schema: REPORT_SCHEMA, run_id: kit.manifest.run_id, kit: { sha256: kit.manifest.archive.sha256, manifest_sha256: kit.manifest_sha256, kit_manifest_sha256: own }, machine: on, check: answerFile(a), cli_version: measuredBy(work) };
   return { body, sha256: createHash("sha256").update(JSON.stringify(body)).digest("hex") };
 }
 
@@ -68,12 +76,12 @@ export function sentVerdict(work: string, r: StepReport | null): StepVerdict | n
   }
 }
 
-/** Only the exact report that the person reviewed is ever sent, and only by a command of its own. */
-export function checkSend(o: { last?: boolean; post?: boolean; reportSha256?: string; retryReport?: boolean; reportWorkspace?: unknown }): void {
+/** Only the exact report that the person reviewed is ever sent, and only by a command of its own. `whole`: a whole test's report is kept here, which `--last` alone need not show. */
+export function checkSend(o: { last?: boolean; post?: boolean; reportSha256?: string; retryReport?: boolean; reportWorkspace?: unknown }, whole = false): void {
   if (o.retryReport) throw usage("This kind of kit needs no --retry-report: the same report sent twice counts once.", "Nothing was sent. Leave it out.");
   if (!o.post && o.reportSha256 === undefined && !o.reportWorkspace) return;
   if (!o.last || !o.post || !/^[a-f0-9]{64}$/.test(o.reportSha256 ?? "")) {
-    throw usage("Review this result first. It is sent only with --last, --post and --report-sha256 from data.sha256.", "Nothing was sent. Read it with --last --json, show the person data.body, and send it only with their yes to that exact report.");
+    throw usage("Review this result first. It is sent only with --last, --post and --report-sha256 from data.sha256.", `Nothing was sent. Read it with --last ${whole ? "--whole " : ""}--json, show the person data.body, and send it only with their yes to that exact report.`);
   }
 }
 

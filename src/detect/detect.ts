@@ -7,6 +7,7 @@ import { parseProm } from "../trace/metrics.ts";
 import { upstreamBase } from "../trace/record.ts";
 import { readGpus, type Gpu } from "../machine/doctor.ts";
 import { isModelId } from "../machine/hf.ts";
+import { clean } from "../auth/session.ts";
 import type { Command } from "../commands.ts";
 
 /**
@@ -23,11 +24,13 @@ import type { Command } from "../commands.ts";
 
 const TIMEOUT_MS = 5_000;
 
+export const ENGINE_KEY = "If the engine asks for a key, pass --api-key-env with the name of the variable that holds it.";
+
 /** A version as an engine prints it: numbers and dots with an optional short tag, never a sentence from outside. */
 const VERSION_RE = /^[0-9]+\.[0-9]+(\.[0-9]+)?[a-z0-9.+-]*$/i;
 
-/** A page this large is not a metrics or model page, it is something else: the read is dropped. */
-const MAX_PAGE = 50_000_000;
+/** A page of more bytes is not a metrics or model page, it is something else: the read ends there and is dropped. */
+const MAX_PAGE = 8_000_000;
 
 export type DetectEngine = "vllm" | "sglang" | "tgi" | "unknown";
 
@@ -50,21 +53,51 @@ export interface DetectData {
   gpu: { name: string | null; count: number | null };
 }
 
+/**
+ * Why nothing of an engine could be read there. `heard` holds the statuses its pages answered with: none means that
+ * nothing answered at all, and what answers is told apart from that, for the engine's address is then right or nearly so.
+ */
+export function noEngine(heard: ReadonlySet<number>, key: { given: boolean; how: string }): CliError {
+  const denied = [401, 403].find(s => heard.has(s)), broken = [...heard].find(s => s >= 500), status = [...heard][0];
+  if (denied !== undefined) {
+    return new CliError("detect_failed", key.given ? `The engine did not take the key (${denied}).` : `The engine wants a key (${denied}).`, "machine",
+      key.given ? "Check that the variable --api-key-env names holds this engine's key." : key.how);
+  }
+  if (broken !== undefined) {
+    return new CliError("detect_failed", `Something answers at that address, but with an error of its own (${broken}).`, "machine",
+      "An engine that still loads its model answers like this. Wait until it has, then run the command again. If it stays, read the engine's own output.");
+  }
+  if (status !== undefined) {
+    return new CliError("detect_failed", `Something answers at that address, but not in the OpenAI format (${status}).`, "machine",
+      "Check --url: the engine's own address and port, like http://127.0.0.1:8000, with any path that stands before /v1.");
+  }
+  return new CliError("detect_failed", "No answer from the engine at that address.", "machine", `Check --url (the engine's address, like http://127.0.0.1:8000) and that the engine runs.${key.given ? "" : ` ${key.how}`}`);
+}
+
 /** One GET of the engine, 5 s cap. A miss (no answer, a bad status, a body too large) is null, never an error. */
-async function getPage(url: string, apiKey: string | undefined): Promise<string | null> {
+export async function getPage(url: string, apiKey: string | undefined, stop?: AbortSignal, heard?: Set<number>): Promise<string | null> {
   try {
     const headers: Record<string, string> = {};
     if (apiKey !== undefined) headers.authorization = `Bearer ${apiKey}`;
+    // A redirect is heard and never followed: the key goes to the address the person gave and nowhere else.
     // The key never reaches Bun's request log (verbose false, as every request rightnow sends: api/client.ts).
-    const res = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS), verbose: false });
+    const res = await fetch(url, { method: "GET", headers, redirect: "manual", signal: AbortSignal.any([AbortSignal.timeout(TIMEOUT_MS), ...(stop ? [stop] : [])]), verbose: false });
+    heard?.add(res.status);
     if (!res.ok) {
       try {
         await res.body?.cancel();
       } catch {}
       return null;
     }
-    const text = await res.text();
-    return text.length > MAX_PAGE ? null : text;
+    // Counted as they arrive, and unpacked: a page without an end is never held whole. Leaving the loop ends the read.
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    for await (const part of res.body ?? []) {
+      size += part.byteLength;
+      if (size > MAX_PAGE) return null;
+      parts.push(part);
+    }
+    return new TextDecoder().decode(Buffer.concat(parts));
   } catch {
     return null;
   }
@@ -82,9 +115,13 @@ interface Card {
   owned_by: unknown;
 }
 
-/** The model list: the first entry's id is the name the engine serves the model under, with its context window when given. */
-async function readModels(base: string, apiKey: string | undefined): Promise<{ served_name: string | null; max_model_len: number | null; card: Card | null } | null> {
-  const text = await getPage(`${base}/v1/models`, apiKey);
+/**
+ * The model list: the first entry's id is the name the engine serves the model under, with its context window when given.
+ * `served_name` is that name as it may be read, at most 200 characters with no sign that nobody sees. `name` is the same
+ * one byte for byte, for a request to that engine alone: never printed, never handed on.
+ */
+export async function readModels(base: string, apiKey: string | undefined, stop?: AbortSignal, heard?: Set<number>): Promise<{ served_name: string | null; name: string | null; max_model_len: number | null; card: Card | null } | null> {
+  const text = await getPage(`${base}/v1/models`, apiKey, stop, heard);
   if (text === null) return null;
   let j: unknown;
   try {
@@ -93,15 +130,13 @@ async function readModels(base: string, apiKey: string | undefined): Promise<{ s
     return null;
   }
   const obj = asObject(j);
-  if (obj === null || !Array.isArray(obj.data) || obj.data.length === 0) return null;
+  // An empty list is an answer too: an engine with no model loaded yet.
+  if (obj === null || !Array.isArray(obj.data)) return null;
   const first = asObject(obj.data[0]);
-  if (first === null) return { served_name: null, max_model_len: null, card: null };
-  // The engine's own label reaches a terminal: no control character (an escape sequence could redraw the screen), at
-  // most 200 characters.
-  const label = typeof first.id === "string" ? first.id.replace(/[\u0000-\u001f\u007f-\u009f]/gu, "").slice(0, 200) : "";
-  const id = label !== "" ? label : null;
+  if (first === null) return { served_name: null, name: null, max_model_len: null, card: null };
+  const name = typeof first.id === "string" && first.id !== "" ? first.id : null;
   const len = typeof first.max_model_len === "number" && Number.isFinite(first.max_model_len) ? first.max_model_len : null;
-  return { served_name: id, max_model_len: len, card: { id: first.id, root: first.root, parent: first.parent, owned_by: first.owned_by } };
+  return { served_name: name === null ? null : clean(name, 200), name, max_model_len: len, card: { id: first.id, root: first.root, parent: first.parent, owned_by: first.owned_by } };
 }
 
 /** The longest Hugging Face id kept, as the catalog and the order keep one. */
@@ -159,8 +194,8 @@ async function hfRepoOf(metricsEngine: DetectEngine, card: Card | null, base: st
 }
 
 /** The version page. Kept only in the closed shape above, so it can never carry a sentence from outside. */
-async function readVersion(base: string, apiKey: string | undefined): Promise<string | null> {
-  const text = await getPage(`${base}/version`, apiKey);
+export async function readVersion(base: string, apiKey: string | undefined, stop?: AbortSignal, page = "/version", heard?: Set<number>): Promise<string | null> {
+  const text = await getPage(base + page, apiKey, stop, heard);
   if (text === null) return null;
   let j: unknown;
   try {
@@ -184,10 +219,12 @@ export interface MetricsRead {
  * The metrics page: which engine this is, by its own counter names, and the two live numbers worth keeping. parseProm
  * has already summed every counter over its labels.
  */
-async function readMetrics(base: string, apiKey: string | undefined): Promise<MetricsRead | null> {
-  const text = await getPage(`${base}/metrics`, apiKey);
+async function readMetrics(base: string, apiKey: string | undefined, heard: Set<number>): Promise<MetricsRead | null> {
+  const text = await getPage(`${base}/metrics`, apiKey, undefined, heard);
   if (text === null) return null;
   const s = parseProm(text);
+  // A page without one number on it, such as a website's, is no metrics page.
+  if (s.size === 0) return null;
   const has = (prefix: string): boolean => {
     for (const k of s.keys()) if (k.startsWith(prefix)) return true;
     return false;
@@ -231,9 +268,9 @@ function gpuText(g: { name: string | null; count: number | null }): string {
 /**
  * What a person reads: one line that says what serves which model and that nothing left this machine, the values in
  * one column, and the measure to run next. The engine's address is never printed: the line names it loopback, private
- * or public, and the next line leaves it as ENGINE_URL.
+ * or public, and the next line leaves it as ENGINE_URL. `asked`: the name as shown is the one a request asks by.
  */
-function detectText(d: DetectData): string {
+function detectText(d: DetectData, asked: boolean): string {
   const kind = d.engine !== "unknown" ? d.engine : d.served_name === null ? "The engine" : "An unidentified engine";
   const engine = `${kind}${d.engine_version === null ? "" : ` ${d.engine_version}`}`;
   const what = d.served_name === null ? `${engine} answers, with no model listed` : `${engine} serves ${d.served_name}`;
@@ -247,10 +284,12 @@ function detectText(d: DetectData): string {
       ["GPU", gpuText(d.gpu)],
     ]),
     ...(d.served_name && d.hf_repo === null ? [
-      "Use the served name for bench only.",
+      ...(asked ? ["Use the served name for bench only."] : []),
       "Confirm the Hugging Face ID and revision before a model check.",
     ] : []),
-    ...(d.served_name === null ? [] : [`Next: ${nextLine(nextStep(["bench"], null, {
+    // A name that cannot be shown whole is no name to copy: the engine would answer that it has no such model.
+    ...(d.served_name !== null && !asked ? ["The engine's name for its model cannot be shown as it is.", "Give bench the name that the engine was started with."] : []),
+    ...(d.served_name === null || !asked ? [] : [`Next: ${nextLine(nextStep(["bench"], null, {
       url: "ENGINE_URL", model: d.served_name,
     }))}`]),
   ].join("\n");
@@ -268,21 +307,19 @@ export async function runDetect(p: Parsed, io: Io, doctorFn: GpuRead = readGpus)
   const { keyEnv, apiKey } = engineKey(p);
   if (!io.json) io.err(`${marks().going} Reading the engine`);
   // The three pages start together, and the GPUs are read while they run.
-  const modelsP = readModels(base, apiKey);
-  const versionP = readVersion(base, apiKey);
-  const metricsP = readMetrics(base, apiKey);
+  const heard = new Set<number>();
+  const modelsP = readModels(base, apiKey, undefined, heard);
+  const versionP = readVersion(base, apiKey, undefined, undefined, heard);
+  const metricsP = readMetrics(base, apiKey, heard);
   const gpuP = readGpu(doctorFn);
   const [models, engineVersion, metrics, gpu] = await Promise.all([modelsP, versionP, metricsP, gpuP]);
   if (models === null && engineVersion === null && metrics === null) {
     // Nothing refused anything: this machine's engine did not answer, so it ends as the machine's (exit 8). An engine that
     // wants a key answers every page with 401, so the flag that sends one is named when none was given: over MCP as the
     // shell line it is, since no tool call takes it.
-    const key = keyEnv !== undefined
-      ? ""
-      : io.entry === "mcp"
-        ? " If the engine asks for a key, it is read in a shell: rightnow detect --url URL --api-key-env NAME, with NAME the variable that holds it."
-        : " If the engine asks for a key, pass --api-key-env with the name of the variable that holds it.";
-    throw new CliError("detect_failed", "No answer from the engine at that address.", "machine", `Check --url (the engine's address, like http://127.0.0.1:8000) and that the engine runs.${key}`);
+    throw noEngine(heard, { given: keyEnv !== undefined, how: io.entry === "mcp"
+      ? "If the engine asks for a key, it is read in a shell: rightnow detect --url URL --api-key-env NAME, with NAME the variable that holds it."
+      : ENGINE_KEY });
   }
   const engine = metrics === null ? "unknown" : metrics.engine;
   const data: DetectData = {
@@ -297,7 +334,7 @@ export async function runDetect(p: Parsed, io: Io, doctorFn: GpuRead = readGpus)
     kv_cache_used: metrics?.kv_cache_used ?? null,
     gpu,
   };
-  const text = detectText(data);
+  const text = detectText(data, models?.name === data.served_name);
   return { command: "detect", data, text };
 }
 

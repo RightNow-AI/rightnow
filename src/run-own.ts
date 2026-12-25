@@ -1,0 +1,200 @@
+import { supportPage } from "./core/errors.ts";
+import { diskShort, diskShortSay, type DiskShort } from "./disk.ts";
+import { utcWords } from "./one-job.ts";
+import { ownLine } from "./own/road.ts";
+import { AGENT_ENDS, SAME, type EndWords } from "./run-agent.ts";
+import { FAILED_END_REASONS, LIVE_NO_GAIN_WHY } from "./run-live.ts";
+import { OWN_NO_RESULT, OWN_NO_RESULT_SAID } from "./run-look.ts";
+
+/**
+ * A run on the customer's own machine: `runs_on` "theirs" and the member `own_run` of an order, in the names that the
+ * console reads. Its machine can be awaited, rest or be away, and then no work goes on, whatever the order's own state says.
+ * Closed words and times alone, with the run page's sentences. A run on RightNow's GPUs has none of it.
+ */
+export const OWN_RUN_STATES = ["waiting", "working", "idle", "checking", "resting", "away", "ended"] as const;
+/** Why the work on that machine is over. Of these, runner_withdrawn and no_twin are ours. stopped and finished are said by the order's own end. */
+export const OWN_RUN_ENDS = ["stopped_on_machine", "machine_away", "machine_lost", "restarted", "time_over", "rested_out", "check_too_long", "work_refused", "wrong_model",
+  "model_never_came", "machine_paused", "machine_slept", "machine_taken", "machine_busy", "machine_unfit", "line_too_slow", ...OWN_NO_RESULT, "runner_withdrawn", "no_twin", "stopped", "finished", "gain_too_large", "ended_unexplained"] as const;
+export interface OwnRun {
+  /** "unknown": a word of a newer RightNow. Nothing is said for it. */
+  state: (typeof OWN_RUN_STATES)[number] | "unknown";
+  /** When its machine was last heard, and by when it has to come back while it is away. */
+  last_heard_utc?: string;
+  returns_by_utc?: string;
+  /** Beside away: that machine let go of the run because the model was not there. The same run goes on if the model comes within its hour. */
+  away_why?: "model_never_came";
+  /** While it rests: until then, or until somebody there says so. And by when it has to go on. */
+  rests_until_utc?: string;
+  rest_ends_utc?: string;
+  /** The release of our program that its machine has to come with before the run goes on. */
+  take_runner?: string;
+  /** While it is awaited or rests: when it may work, by its own clock. */
+  hours?: { from: string; to: string; weekend: "same" | "all" };
+  /** Once it is over: why, where RightNow says it. "unknown": RightNow says why in a word that this version cannot read. */
+  end_why?: (typeof OWN_RUN_ENDS)[number] | "unknown";
+  /** Beside machine_unfit: it was the disk of that machine, and nothing else of it. */
+  disk?: DiskShort & { word: "small_disk" };
+}
+
+const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?Z$/, RUNNER = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/, CLOCK = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const time = (v: unknown): string | null => (typeof v === "string" && TIME.test(v) && !Number.isNaN(Date.parse(v)) ? v : null);
+const isRow = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+/** One word, as RightNow writes its closed ones, that is not on the list of this version. */
+const laterWord = (v: unknown, known: readonly string[]): boolean => typeof v === "string" && /^[a-z][a-z0-9_]{1,39}$/.test(v) && !known.includes(v);
+/** Where a run's end is named beside its machine's own word: each place with the words that this version knows there. */
+function laterEnd(b: Record<string, unknown>): boolean {
+  const said = [[b.agent_end, AGENT_ENDS], [b.own_end_why, OWN_NO_RESULT], [b.end_reason, END_REASONS], [isRow(b.live) ? b.live.no_gain_why : null, END_REASONS]] as const;
+  return said.some(([word, known]) => laterWord(word, known)) && !said.some(([word, known]) => (known as readonly unknown[]).includes(word));
+}
+const END_REASONS: readonly string[] = [...LIVE_NO_GAIN_WHY, ...FAILED_END_REASONS];
+const clock = (v: unknown): v is string => typeof v === "string" && CLOCK.test(v);
+
+/** `orderState`: the order's own. Once that is over so is the work on its machine, whatever the machine last said. `held`: RightNow holds the order back, and then nothing names how it ended. */
+export function readOwnRun(b: Record<string, unknown>, orderState: string, held = false): OwnRun | null {
+  const row = b.own_run;
+  if (b.runs_on !== "theirs" || !isRow(row)) return null;
+  const said = OWN_RUN_STATES.find(x => x === row.state) ?? "unknown";
+  if (said === "ended" || !["waiting", "measuring", "provisional", "unknown"].includes(orderState)) {
+    if (said !== "ended" || held) return { state: "ended" };
+    const why = row.end_why == null ? undefined : OWN_RUN_ENDS.find(x => x === row.end_why) ?? "unknown";
+    const small = isRow(row.disk) && row.disk.word === "small_disk" ? diskShort(row.disk) : null;
+    // The machine finished its part, and the reason stands beside it, only in words that came after this version.
+    const later = (why === undefined || why === "finished" || why === "stopped") && laterEnd(b);
+    return { state: "ended", ...(later ? { end_why: "unknown" as const } : why !== undefined && { end_why: why }), ...(!later && why === "machine_unfit" && small && { disk: { word: "small_disk" as const, ...small } }) };
+  }
+  const times = said === "away" ? ["last_heard_utc", "returns_by_utc"] as const : said === "resting" ? ["rests_until_utc", "rest_ends_utc"] as const : [];
+  const hours = said === "waiting" || said === "resting" ? row.hours : null;
+  return { state: said, ...Object.fromEntries(times.flatMap(key => (time(row[key]) === null ? [] : [[key, row[key]]]))),
+    ...(said === "away" && row.away_why === "model_never_came" && { away_why: "model_never_came" as const }),
+    ...(said === "resting" && typeof row.take_runner === "string" && RUNNER.test(row.take_runner) && { take_runner: row.take_runner }),
+    ...(isRow(hours) && clock(hours.from) && clock(hours.to) && (hours.weekend === "same" || hours.weekend === "all") && { hours: { from: hours.from, to: hours.to, weekend: hours.weekend } }) };
+}
+
+const STATE_WORDS: Partial<Record<OwnRun["state"], string>> = { waiting: "waiting for your machine", resting: "resting", away: "machine away" };
+/** Every word that stands there, for a list that is asked for one of them. */
+export const OWN_STATE_WORDS: readonly string[] = Object.values(STATE_WORDS);
+/** What stands in place of the order's own state while no work goes on, else null. */
+export const ownStateWord = (own: OwnRun | undefined): string | null => (own ? STATE_WORDS[own.state] ?? null : null);
+/** What a wait and a watch count as a move of the machine: work and the pauses between two tests are one, and so is every time it was heard. */
+export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null ? null : [own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : [])].join(" "));
+
+/**
+ * How the run goes on, in the run page's sentences, and the one command that helps now, for the person at that machine, who
+ * may sit at another one than the reader. `stopping`: somebody asked for a Stop. A release without that command names the
+ * page instead, which shows it.
+ */
+export function ownRunSay(own: OwnRun | undefined, stopping: boolean): string[] {
+  const line = ownLine(), open = line !== null;
+  const command = (word = ""): string => (open ? `On that machine: ${line}${word}` : "The run's page shows the command for that machine.");
+  const back = (at: string | undefined): string[] => (at === undefined ? [] : [`If it does not come back by ${utcWords(at)}, the run ends.`]);
+  const hours = own?.hours ? [`It works from ${own.hours.from} to ${own.hours.to}${own.hours.weekend === "all" ? " and all weekend" : ""}, by its own clock.`] : [];
+  if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.", "Keep its window open: it says what is missing.", ...hours];
+  if (own?.state === "away") return stopping
+    ? ["We tell your machine to stop as soon as it answers. Press Ctrl-C twice in its window to stop it now.", ...back(own.returns_by_utc), command(" --stop")]
+    // Its network is well: what helps is the model, and then the same command.
+    : own.away_why !== undefined ? ["The model was not ready on your machine, so it let go of the run.", "Get the model there, then run the command there again. The same run goes on.", ...(own.returns_by_utc === undefined ? ["It ends if that takes longer than an hour."] : back(own.returns_by_utc)), command()]
+    : [own.last_heard_utc === undefined ? "Your machine does not answer." : `Your machine has not answered since ${utcWords(own.last_heard_utc)}.`,
+      `Open its window${open ? ", or run this there" : ""}. The run goes on where it stopped.`, ...back(own.returns_by_utc), command()];
+  if (own?.state !== "resting") return [];
+  if (stopping) return ["The run is being stopped. Your machine does not have to come back for it."];
+  if (own.take_runner !== undefined) return [`The run waits for a newer program on your machine: run the command there again. It takes version ${own.take_runner}.`, ...hours, ...back(own.rest_ends_utc), command()];
+  // Until a time it goes on by itself. Else its hours, or somebody there, say when.
+  return own.rests_until_utc !== undefined ? [`Your machine rests until ${utcWords(own.rests_until_utc)}. The run goes on then, and resting costs nothing.`, ...hours, ...back(own.rest_ends_utc)]
+    : ["Your machine rests, and resting costs nothing. The run goes on once it is on, in its hours, and its GPU is free.", ...hours, ...back(own.rest_ends_utc),
+      ...(open ? ["If somebody paused it there, this lets it go on:", `  ${line} --go`] : ["If somebody paused it there, the run's page shows how it goes on."])];
+}
+
+/**
+ * A finished kit has its last start on the person's own machine, which has to be there until `by`, in the reader's own time
+ * or in UTC. What that machine needs now comes with it. Until when it may be away or rest is left out: this hour stands
+ * before those, and the last sentence says what happens after it, in the words of the guide of a run there.
+ */
+export function ownLastSay(own: OwnRun | undefined, by: string): string[] {
+  const line = ownLine(), needs = ownRunSay(own && { ...own, returns_by_utc: undefined, rest_ends_utc: undefined }, false);
+  const command = line === null ? "The run's page shows the command for that machine." : `On that machine: ${line}`;
+  return ["The kit is made. Its last start happens on your own computer.", ...needs.filter(x => x !== command), command,
+    `It has to run there for that start, until ${by} at the latest.`,
+    "The run is paid for what it used, also if that start does not pass or that computer is no longer there for it. Then there is no kit."];
+}
+
+/** An end's own sentence and what can come next, null where the sentence says that itself. */
+type End = Pick<EndWords, "line" | "next">;
+const same = (line: string): End => ({ line, next: SAME });
+/** Every word of that list, in the run page's sentences. A null is said by the order's own end. */
+const ENDS: Readonly<Record<(typeof OWN_RUN_ENDS)[number], End | null>> = {
+  stopped_on_machine: same("The run was ended on your machine by hand."),
+  machine_away: same("The run ended: nothing was heard from your machine for an hour."),
+  machine_lost: same("The run ended: your machine could not finish its tests."),
+  restarted: same("The run ended: during a test your machine was started anew, or its GPU no longer answered after it."),
+  time_over: same("The run ended: the time your machine was lent for left no room for its next test. Lend it for longer next time."),
+  rested_out: same("The run ended while your machine rested: its days of rest were used up, or its sign-in was over."),
+  check_too_long: same("The run ended: checking the model's files on your machine took too long."),
+  work_refused: same("The run ended: your machine refused a test."),
+  wrong_model: { line: "The run ended: the model's files on your machine are not whole, or not the ones of this run.", next: "Get the model's files there again. Then start the run again." },
+  model_never_came: { line: "The run ended: the model was not ready on your machine in time.", next: "Get its files there first, and see that its disk has room. Then start the run again." },
+  machine_paused: same("The run ended: too many tests were broken off, because your machine was paused or its hours were over. Longer hours help."),
+  machine_slept: same("The run ended: too many tests were broken off, because your machine slept. Switch its sleep off while a run works there."),
+  machine_taken: same("The run ended: too many tests were broken off, because another program came to its GPU. Lend a GPU that nothing else uses."),
+  machine_busy: same("The run ended: another program used your machine's GPU again and again. Lend a GPU that nothing else uses."),
+  machine_unfit: { line: "The run ended: the original model did not start on your machine this time. Start the run again. If it ends the same way, try another model or another machine.", next: null },
+  line_too_slow: same("The run ended: your line was too slow for our test files. A cable or a faster line helps."),
+  ...OWN_NO_RESULT_SAID,
+  // A press before that program is back is refused.
+  runner_withdrawn: { line: "We ended the run: we took back the program that measures on your machine, and no later one was ready. The fault is ours.",
+    next: "You can start the same run again once our program is back." },
+  no_twin: same("We ended the run: no GPU of ours like yours was to be had, and each version starts on one of ours first. The fault is ours."),
+  gain_too_large: { line: "The gain measured on your machine is too large to be believed, so there is no kit.", next: "To go further, start a run with another model or other GPUs." },
+  // No next step: that computer may have to wait before its next Start, so none is promised.
+  ended_unexplained: { line: "The run ended without a result, and our records don't show why. It costs what it used.", next: null },
+  stopped: null, finished: null,
+};
+/** RightNow named a reason that came after this version. Never silence, and never a guess at it. */
+const unnamed = (run: string): End => ({ line: `This run ended for a reason that this version cannot name. Update rightnow, or write to us: ${supportPage(run)}`, next: null });
+
+/** The two that were our own doing: a program we took back, and a GPU like theirs that we did not get. */
+const OURS: readonly OwnRun["end_why"][] = ["runner_withdrawn", "no_twin"];
+/** Why a run that its machine ended is over, or null. An order that failed on our side blames no machine: only our own two are a reason then, or a word that this version cannot read. */
+export function ownEnd(own: OwnRun | undefined, orderState: string, run: string): End | null {
+  if (own?.end_why === undefined || (orderState !== "no_gain" && orderState !== "failed")) return null;
+  if (own.end_why === "unknown") return unnamed(run);
+  if (orderState === "no_gain" && own.disk) return { line: `The run ended: ${diskShortSay(own.disk).replace(/^T/, "t")}. Give it more next time.`, next: null };
+  return orderState === "no_gain" || OURS.includes(own.end_why) ? ENDS[own.end_why] : null;
+}
+/**
+ * The model was the reason why nothing began on that machine: it never came, was not the run's, or its look did not end.
+ * Its person had the machine there the whole time, so "your machine did not start it" would be untrue. Null: any other end.
+ */
+export const ownNeverBegan = (own: OwnRun | undefined): End | null => (own?.end_why === "model_never_came" || own?.end_why === "wrong_model" || own?.end_why === "check_too_long" ? ENDS[own.end_why] : null);
+/**
+ * The last word where nothing says why a run on the customer's own machine brought no gain: whoever paid for a part of it
+ * can ask. `pressed`: a person stopped it, which is the reason. "stopped" of the machine alone names nobody who stopped it.
+ */
+export function ownEndUnsaid(own: OwnRun | undefined, run: string, pressed: boolean): End {
+  if (pressed) return { line: "This run was stopped.", next: null };
+  return { line: `${own?.end_why === "stopped" ? "This run was stopped before its end, and RightNow named no reason." : "RightNow named no reason for this end."} To ask for it, write to us: ${supportPage(run)}`, next: null };
+}
+
+/** The sentences about our own rented machines, turned into true ones. Every line of such a run goes through it, so none is forgotten. */
+const HERE: readonly (readonly [string, string])[] = [
+  ["A machine is starting and loading the model.", "Your machine is loading the model."],
+  ["A new machine is starting. The work so far is kept.", "Your machine begins again. The work so far is kept."],
+  ["again on the new machine", "again on your machine"],
+  ["on a fresh machine", "on your machine"],
+  ["on a machine of its own", "on your machine"],
+  // Nothing is charged there for GPU work that began, only from our first version on their machine on (core/money.ts AT_MOST_MEANS_THEIRS).
+  ["If you stop after its GPU work starts, most of the amount is charged.", "Once our first version is on your machine, a Stop charges most of the amount."],
+];
+export const onOwnMachine = (text: string): string => HERE.reduce((said, [ours, theirs]) => said.replaceAll(ours, theirs), text);
+
+/**
+ * Where a finished kit was started last before RightNow gave it out, which the purchase terms promise that a result says. Only
+ * one place has a word, and both members come or neither. Absent is not known: it never means a machine of RightNow's.
+ */
+export interface LastLook { last_look: "own_machine"; last_look_at: string }
+export function readLastLook(kit: Record<string, unknown>): LastLook | null {
+  const at = typeof kit.last_look_at === "string" ? /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?Z$/.exec(kit.last_look_at)?.[1] : undefined;
+  return kit.last_look === "own_machine" && at !== undefined && !Number.isNaN(Date.parse(`${at}Z`)) && new Date(`${at}Z`).toISOString().startsWith(at) ? { last_look: "own_machine", last_look_at: `${at}Z` } : null;
+}
+/** The three facts of such a kit, in the words that the window at that computer has too (own/look.ts), and when it was. */
+export const lastLookSay = (l: LastLook): string =>
+  `Measured on your computer. We started the finished kit there once more, in an empty folder, on ${l.last_look_at.slice(0, 10)} at ${l.last_look_at.slice(11, 16)} UTC. We did not start it on a second machine.`;

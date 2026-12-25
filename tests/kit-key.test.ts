@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { current } from "../src/auth/session.ts";
+import { servesKits } from "../src/core/agent.ts";
 import { parse } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import type { Result } from "../src/core/output.ts";
@@ -84,6 +85,10 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
     me = { workspace: { id: "ws_1", name: "Acme" }, scope: "kit", expires_utc: "2027-03-01T00:00:00Z", kit_key: { name: "eu deploy", run: RUN } };
     const one = await cli(["whoami", "--json"]);
     expect(one.doc.data).toMatchObject({ kit_key: { name: "eu deploy", run: RUN }, role: null, can_request: false, expires_utc: "2027-03-01T00:00:00Z" });
+    // The step of the text, in data too: a server without a browser is where a script reads it.
+    const step = [{ argv: ["rightnow", "kit", "pull", RUN, "--no-send", "--json"], tool: "rightnow_kit_pull", arguments: { id: RUN, "no-send": true } }];
+    expect(one.doc.next).toEqual(step);
+    expect((await cli(["login", "--json"])).doc.next).toEqual(step);
     const text = (await cli(["whoami"])).text;
     for (const part of ["a key for a server of Acme: eu deploy", `the kit of run ${RUN}`, "2027-03-01T00:00:00Z", `rightnow kit pull ${RUN}`]) expect(text).toContain(part);
     expect(text).not.toContain("can order");
@@ -247,8 +252,8 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
     const dest = join(dir, "waiting");
     const words = [
       "Too many kit download requests. Your kit and access are unchanged.",
-      "For a fleet, ask before sharing the kit.",
-      "Pull once into a private image or a protected shared volume.",
+      "A kit folder that rightnow kit check finds whole needs no new download.",
+      "For many machines, pull once into a private image or a protected shared volume.",
       "Verify a local copy on each node. Reuse it for restarts.",
     ];
     try {
@@ -316,6 +321,7 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
     const cut = await cli(["kit", "pull", RUN, "--json"], KEY.slice(0, -3));
     expect([cut.doc.error.code, cut.code, reached]).toEqual(["usage", 2, []]);
     expect(cut.doc.error.message).toBe("RIGHTNOW_TOKEN starts like a key for a server and is not a whole one.");
+    expect(cut.doc.error.hint).toContain("on the run's Kit page: Key for a server.");
     expect(cut.text).not.toContain("rnkit_k");
     expect(maskSecrets(`the server said: ${KEY} is unknown`)).toBe("the server said: *** is unknown");
   });
@@ -404,7 +410,9 @@ describe("kit-key pull and deploy", () => {
       expect(reply).toMatchObject({ isError: false, structuredContent: {
         data: { kit_id: "replacement2", already: false, run_id: RUN, kit_dir: second.kit_dir,
           home: first.home, home_current: basename(first.kit_dir) },
-        next: [{ tool: "rightnow_kit_check", arguments: { dir: second.kit_dir } }],
+        next: [servesKits() ? { tool: "rightnow_kit_check", arguments: { dir: second.kit_dir } }
+          : { tool: "rightnow_deploy", arguments: { id: RUN, "expect-kit": "replacement2" } },
+          ...(servesKits() ? [] : [{ tool: "rightnow_kit_pack", arguments: { kit: second.kit_dir } }])],
       } });
       expect(repeated.text).toContain(second.kit_dir);
       expect(repeated.text).toContain("still selects " + basename(first.kit_dir));
@@ -459,7 +467,7 @@ describe("kit-key pull and deploy", () => {
     reached.length = 0;
     await runKey(async () => {
       const errors = [
-        await Promise.resolve().then(() => requireLinux(RUN, "win32")).catch((e: unknown) => e),
+        await Promise.resolve().then(() => requireLinux({ run_id: RUN, kit_id: "11111111-2222-4333-8444-555555555555", files: [] }, "win32")).catch((e: unknown) => e),
         await deploy({ id: RUN, gpu, io }, s.steps, { ...sys, platform: "win32" }).catch((e: unknown) => e),
       ];
       for (const e of errors) {

@@ -1,13 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { COMMANDS } from "../src/commands.ts";
 import { parse } from "../src/core/args.ts";
 import { retrySafe } from "../src/core/codes.ts";
 import type { CliError } from "../src/core/errors.ts";
-import { regularFile, writeOutFile } from "../src/core/files.ts";
+import { outFile, regularFile, sameFile, writeOutFile } from "../src/core/files.ts";
 import type { Io, Result } from "../src/core/output.ts";
 
 /**
@@ -189,6 +189,42 @@ describe("--out is checked before any work", () => {
     expect([e.code, e.data]).toEqual(["out_unusable", { reason: "is_folder" }]);
   });
 
+  test("--out that is the log itself, by any name, is refused with --force too, and the log stays as it was", async () => {
+    const own = join(dir, "own.jsonl"), out = join(dir, "own-link.jsonl"), second = join(dir, "own-second.jsonl");
+    writeFileSync(own, LOG);
+    linkSync(own, second);
+    const names: [string, string][] = [[own, own], [own, join(dir, ".", "x", "..", "own.jsonl")], [own, second], [second, own]];
+    if (process.platform !== "win32") {
+      symlinkSync(own, out);
+      names.push([own, out], [out, own]);
+    }
+    for (const [log, at] of names) for (const more of [[], ["--force"]]) {
+      const e = await refusal("trace", "import", log, "--out", at, ...more);
+      expect([e.code, e.exit, e.data, e.message, e.hint]).toEqual(["exists", "refused", { reason: "same_file" },
+        "--out names the log file itself, so nothing was written.", "Give --out the name of a new file."]);
+      expect(readFileSync(own, "utf8")).toBe(LOG);
+    }
+    expect(hidden(dir)).toEqual([]);
+    // Another file is replaced with --force, as before.
+    const other = join(dir, "own-trace.json");
+    writeFileSync(other, "old");
+    expect((await refusal("trace", "import", own, "--out", other)).data?.reason).not.toBe("same_file");
+    expect((await command("trace", "import", own, "--out", other, "--force")).exit ?? "ok").toBe("ok");
+    expect(JSON.parse(readFileSync(other, "utf8")).schema).toBe("rightnow-trace.v1");
+  });
+
+  test("two names are one file by the system's number, and by the real path where it has none", () => {
+    const a = join(dir, "same-a"), b = join(dir, "same-b"), c = join(dir, "same-c");
+    writeFileSync(a, "a");
+    writeFileSync(b, "a");
+    linkSync(a, c);
+    const none = () => ({ dev: 0n, ino: 0n });
+    expect([sameFile(a, c), sameFile(a, b), sameFile(a, a), sameFile(a, join(dir, "same-none"))]).toEqual([true, false, true, false]);
+    // A network folder can give every file the number 0: two files are still two, and one is one.
+    expect([sameFile(a, a, none), sameFile(a, b, none)]).toEqual([true, false]);
+    expect(sameFile(a, b, (p) => ({ dev: p === a ? 1n : 2n, ino: 7n }))).toBe(false);
+  });
+
   test("a name the system cannot use is bad_name, never a fault inside the CLI", async () => {
     writeFileSync(join(dir, "log3.jsonl"), LOG);
     const e = await refusal("trace", "import", join(dir, "log3.jsonl"), "--out", join(dir, `${"n".repeat(300)}.json`));
@@ -204,6 +240,19 @@ describe("--out is checked before any work", () => {
       expect([e.code, e.data], name).toEqual(["out_unusable", { reason: "bad_name" }]);
       expect(readdirSync(folder), name).toEqual(["log.jsonl"]);
     }
+  });
+
+  test("a device's name with any ending is refused for Windows before anything is made, and is a file's name elsewhere", async () => {
+    const folder = mkdtempSync(join(dir, "devices-"));
+    for (const name of ["NUL", "nul.json", "CON", "con.txt", "PRN.json", "aux", "COM1", "com1.json", "LPT1.a.b", "lpt9", "nul .json", "nul:x"]) {
+      let e: CliError | undefined;
+      try { outFile(join(folder, name), "win32"); } catch (x) { e = x as CliError; }
+      expect([e?.code, e?.exit, e?.message, e?.data], name).toEqual(["out_unusable", "usage", "Windows keeps that name for a device, so --out cannot be a file there.", { reason: "bad_name" }]);
+      expect(readdirSync(folder), name).toEqual([]);
+    }
+    expect(() => outFile("NUL", "win32")).toThrow("Windows keeps that name for a device");
+    for (const name of ["null.json", "console.json", "com.json", "com10.json", "my-nul.json", "a.con"]) expect(outFile(join(folder, name), "win32"), name).toBe(join(folder, name));
+    if (process.platform !== "win32") expect(outFile(join(folder, "nul.json"))).toBe(join(folder, "nul.json"));
   });
 
   test("an import writes its trace and leaves nothing hidden behind", async () => {
@@ -303,4 +352,44 @@ describe("trace import of a large log", () => {
     expect(existsSync(out)).toBe(false);
     expect(hidden(dir)).toEqual([]);
   }, 60000);
+});
+
+describe("a file that cannot be read says why", () => {
+  const LINE = JSON.stringify({ created_at: "2026-01-01T00:00:00Z", usage: { prompt_tokens: 5, completion_tokens: 7 } });
+  const refused = async (...argv: string[]): Promise<CliError> => {
+    try { await command(...argv); } catch (e) { return e as CliError; }
+    throw new Error("not refused");
+  };
+
+  test("UTF-16, with and without its first two bytes, for a log and for a trace", async () => {
+    const log = join(dir, "wide.jsonl"), out = join(dir, "wide.json");
+    for (const text of ["\ufeff" + LINE, LINE]) for (const swap of [false, true]) {
+      const bytes = Buffer.from(text, "utf16le");
+      writeFileSync(log, swap ? bytes.swap16() : bytes);
+      expect(await refused("trace", "import", log, "--out", out)).toMatchObject({ code: "trace_invalid", exit: "refused", message: "The log file is UTF-16, so nothing was read.", hint: "Save it as UTF-8, then run the command again." });
+      expect(await refused("trace", "check", log)).toMatchObject({ message: "The trace file is UTF-16, so nothing was read." });
+    }
+    expect(existsSync(out)).toBe(false);
+  });
+
+  // The administrator of a Linux machine may read every file, so it has nothing to refuse there.
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a file this user may not read is no full disk and no broken file", async () => {
+    const log = join(dir, "shut.jsonl");
+    writeFileSync(log, LINE + "\n");
+    chmodSync(log, 0o000);
+    try {
+      for (const [noun, argv] of [["log", ["trace", "import", log, "--out", join(dir, "shut.json")]], ["trace", ["trace", "check", log]]] as const) {
+        const e = await refused(...argv);
+        expect(e).toMatchObject({ code: "not_readable", exit: "machine", message: `This user may not read that ${noun} file.` });
+        expect(e.message + e.hint).not.toContain("shut");
+      }
+    } finally { chmodSync(log, 0o600); }
+  });
+
+  test.skipIf(process.platform === "win32")("a link that leads back to itself, and a name with a zero byte", async () => {
+    const ring = join(dir, "ring.jsonl");
+    symlinkSync(ring, ring);
+    expect(await refused("trace", "import", ring, "--out", join(dir, "ring.json"))).toMatchObject({ code: "not_a_file", exit: "usage", message: "That log file is a link that leads back to itself." });
+    expect(await refused("trace", "import", "a\0b", "--out", join(dir, "ring.json"))).toMatchObject({ code: "usage", message: "A path cannot hold a zero byte." });
+  });
 });

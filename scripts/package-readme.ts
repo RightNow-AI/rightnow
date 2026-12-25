@@ -6,11 +6,11 @@
  *   bun run scripts/package-readme.ts [--version <x.y.z>] [--pypi]
  *
  * It opens with the one product in the words RightNow's site says it (no price, gain, model or card name), and the CLI's
- * docs page. The install lines come in the order of the docs: the signed installer first, then uv and pipx for a Python
- * environment or a GPU container, then npm. Only the installer path is called signature-checked: pip checks no
+ * docs page. The install lines come in the order of the docs: the signed installer first, npm for Windows and wherever Node is there,
+ * the PowerShell line for a Windows without it, then uv and pipx for a Python environment or a GPU container. Only the installer path is called signature-checked: pip checks no
  * signature at install, so the PyPI lines say what a wheel carries and how to check its attestation.
  */
-import { DOCS_URL, NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DOCS_URL, NPM_GET, NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, versionArg } from "./targets.ts";
 
 export type ReadmeOptions = { version: string; /** PyPI is one of this release's channels. */ pypi: boolean };
@@ -32,7 +32,7 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
     "# rightnow",
     "",
     "The RightNow CLI. Optimization as a service for any AI model on any chip, with kernels optimized for your hardware.",
-    "Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs. The check says the most a run can cost and how its kit is paid for.",
+    "Our engine generates kernels for your model. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs. The check says the most a run can cost, with its kit inside.",
     "",
     "From a terminal or a coding agent: check a model, ask for the run, follow it, then pull, verify and serve the kit",
     "on your own GPUs. The command is `rightnow`.",
@@ -52,19 +52,19 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
     `curl -fsSL ${INSTALL_URL} | sh`,
     "```",
     "",
-    "**Windows PowerShell 5.1 or PowerShell 7 on Windows**",
+    "**Windows, and a global install with npm anywhere (Node 18 or newer)**",
+    "",
+    "```sh",
+    NPM_GET,
+    "```",
+    "",
+    "**Windows without Node, in PowerShell 5.1 or PowerShell 7**",
     "",
     "```powershell",
     `irm ${INSTALL_PS1_URL} | iex`,
     "```",
     "",
     ...(py ? [...pythonInstallLines(`uv tool install ${py}`, `pipx install ${py}`), ""] : []),
-    "**Global install with npm (Node 18 or newer)**",
-    "",
-    "```sh",
-    `npm i -g ${NPM_PLAIN_PACKAGE}`,
-    "```",
-    "",
     "**Or try the help once with npx**",
     "",
     "npx can download the package. It does not add a permanent `rightnow` command.",

@@ -1,7 +1,9 @@
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import { pathForPython } from "./mac-tools.ts";
 import { cliChecks, CLI_CHECK_IDS } from "./cli-checks.ts";
 import { homedir } from "node:os";
 import { runChild } from "../core/child.ts";
+import { closedToday, MAC_TODAY, systemHere, type Closed } from "../own/able.ts";
 
 /**
  * `rightnow doctor`: what this machine is, read locally with the vendor's own tools. Nothing is sent anywhere. Every
@@ -39,6 +41,10 @@ export function gradeOf(c: Omit<Check, "result">, gpusRead: boolean, busy: numbe
   return "pass";
 }
 
+/** Every word that the driver has for it. Another one, or none, is not known. */
+export const ADDRESSING_MODES = ["ATS", "HMM", "None"] as const;
+export type AddressingMode = (typeof ADDRESSING_MODES)[number];
+
 export interface Gpu {
   /** Its maker, in lower case. */
   vendor: string;
@@ -52,6 +58,16 @@ export interface Gpu {
    * or a driver that does not answer compute_cap), and then a kit's fit is read by the GPU's name.
    */
   sm?: string | null;
+  /**
+   * Whether the chip reads this computer's own memory by itself, as its driver writes it. Not there: not known, and whoever
+   * reads this later counts that like a yes. It stays on this machine: nothing that is sent carries it.
+   */
+  addressing_mode?: AddressingMode;
+  /**
+   * true when the chip has no memory of its own: memory_gb is then the computer's, which the system and every other program
+   * need a part of. By what the driver says and never by a name. Not there: not known, or a memory of its own. It stays on this machine.
+   */
+  shared?: true;
   /** true when the GPUs differ in name, compute capability or capacity. Never infer all cards from the first. */
   mixed?: boolean;
 }
@@ -72,14 +88,24 @@ const UUIDS = new WeakMap<GpuUse, string>();
 
 /** The UUID read with this GPU's use; null when none was (AMD, or a GpuUse not made by readGpus). */
 export const gpuUuid = (g: GpuUse): string | null => UUIDS.get(g) ?? null;
+/** Busy by its memory alone: no program that computes was named on it. A screen looks like that, and so does an engine in another container. In no report. */
+const HELD = new WeakSet<GpuUse>();
+export const heldOnly = (g: GpuUse): boolean => HELD.has(g);
+const held = (g: GpuUse, active: boolean): GpuUse => { if (g.busy && !active) HELD.add(g); return g; };
 
 export interface Report {
   os: string;
   gpu: Gpu | null;
   engine: { name: "vllm" | "sglang"; version: string } | null;
   checks: Check[];
+  /** Only where a run on the person's own GPUs cannot happen on this computer, and this release knows it: the word and the sentences of rightnow connect. */
+  own_run?: { open: false; reason: Closed["reason"] | "no_compiler"; says: string };
+  /** Only where a run on the person's own GPUs is open, and their framework is not what it says or their Python has no headers: the word and the sentences of rightnow connect. */
+  own_python?: { reason: "own_build" | "no_headers"; says: string };
   /** Each GPU's use. null when it was not read: then warm and verify refuse (gpu_unread) unless --allow-unread-gpus. */
   gpus?: GpuUse[] | null;
+  /** Only for a chip that shares the computer's memory: what every program together can still have of it, as the system says it. Not there: no such chip, or not read. */
+  available_mib?: number;
   /** The indexes of the GPUs that are not busy, or null when not read. */
   free_gpus?: number[] | null;
 }
@@ -111,6 +137,7 @@ export async function runLocal(argv: string[], timeoutMs: number): Promise<RunOu
       if (typeof v === "string") env[k] = v;
     }
   }
+  if (argv[0] === "python3") env.PATH = pathForPython(env.PATH!, process.env);
   const p = await runChild(argv, { timeoutMs, env });
   return { ok: p.code === 0, out: p.out, timedOut: p.timedOut };
 }
@@ -133,7 +160,15 @@ export function smOf(cap: string | undefined): string | null {
 /** The fields of a GPU nvidia-smi is asked for, in one query: what it is, then its use. compute_cap goes last. */
 const NV_FIELDS = "name,memory.total,driver_version,index,uuid,memory.used";
 
-type Card = Pick<Gpu, "name" | "memory_gb" | "sm"> & { index: number };
+type Card = Pick<Gpu, "name" | "memory_gb" | "sm" | "shared"> & { index: number };
+/** A driver's own word that the chip has no such number, never a number that could not be read. */
+const none = (v: string | undefined): boolean => /^\[?(?:N\/A|Not Supported)\]?$/i.test(v ?? "");
+
+/** This computer's memory as Linux says it: all of it in GiB, 0 where it says nothing, and what is available of it in MiB, null where it does not say that. */
+async function computerMemory(run: Run): Promise<{ whole: number; available: number | null }> {
+  const said = await ask(run, ["cat", "/proc/meminfo"], 5_000), kb = (name: string) => (said.ok ? new RegExp(`^${name}:\\s+(\\d{1,15}) kB\\s*$`, "m").exec(said.out)?.[1] : undefined), available = kb("MemAvailable");
+  return { whole: capacity(kb("MemTotal"), 1024 ** 2), available: available === undefined ? null : Math.floor(Number(available) / 1024) };
+}
 // Local matching only. The aggregate report never includes a list of device identities.
 const inventory = new WeakMap<Gpu, readonly Card[]>();
 
@@ -149,7 +184,7 @@ function summarize(common: Pick<Gpu, "vendor" | "driver" | "runtime">, cards: re
   const same = oneType && oneCapacity && cards.every(c => c.name === first.name);
   const gpu: Gpu = {
     vendor: common.vendor, driver: common.driver, runtime: common.runtime,
-    name: first.name, count: cards.length, memory_gb: oneCapacity ? first.memory_gb : 0,
+    name: first.name, count: cards.length, memory_gb: oneCapacity ? first.memory_gb : 0, ...(cards.length === 1 && first.shared && { shared: true as const }),
     ...(common.vendor === "nvidia" ? { sm: oneType ? first.sm ?? null : null } : {}),
     ...(same ? {} : { mixed: true }),
   };
@@ -163,12 +198,15 @@ export function inventoryIncludes(gpu: Gpu, indexes: readonly number[]): boolean
   return cards && indexes.every(i => cards.some(c => c.index === i));
 }
 
+/** The numbers of all GPUs here, the lowest first. Undefined: this system does not number them. */
+export const gpuNumbers = (gpu: Gpu): number[] | undefined => inventory.get(gpu)?.map(c => c.index).sort((a, b) => a - b);
+
 /** Return a single observation for the devices actually selected, without another device query. */
 export function selectedGpu(gpu: Gpu, indexes: readonly number[]): Gpu | null {
   const cards = inventory.get(gpu);
   if (!cards || !indexes.length || new Set(indexes).size !== indexes.length) return null;
   const selected = cards.filter(c => indexes.includes(c.index));
-  return selected.length === indexes.length ? summarize(gpu, selected) : null;
+  return selected.length === indexes.length ? { ...summarize(gpu, selected), ...(gpu.addressing_mode && { addressing_mode: gpu.addressing_mode }) } : null;
 }
 
 /**
@@ -179,10 +217,10 @@ export function selectedGpu(gpu: Gpu, indexes: readonly number[]): Gpu | null {
  * every GPU has the same one. Conflicting device identities cannot establish a GPU count. The use is null when
  * a line's index, uuid or memory used does not read, as it was when they were asked apart.
  */
-async function readNvidiaAll(run: Run): Promise<{ gpu: Gpu; gpus: GpuUse[] | null } | null> {
+async function readNvidiaAll(run: Run, platform: string): Promise<{ gpu: Gpu; gpus: GpuUse[] | null; available_mib?: number } | null> {
   const query = (fields: string) => ask(run, ["nvidia-smi", `--query-gpu=${fields}`, "--format=csv,noheader,nounits"], 20_000);
   const head = ask(run, ["nvidia-smi"], 20_000);
-  const apps = ask(run, ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader"], 20_000);
+  const apps = ask(run, ["nvidia-smi", `--query-compute-apps=gpu_uuid,pid${platform === "win32" ? ",used_memory" : ""}`, "--format=csv,noheader"], 20_000);
   let q = await query(`${NV_FIELDS},compute_cap`);
   if (!q.ok && q.timedOut !== true) q = await query(NV_FIELDS);
   if (!q.ok) return null;
@@ -190,6 +228,8 @@ async function readNvidiaAll(run: Run): Promise<{ gpu: Gpu; gpus: GpuUse[] | nul
   if (lines.length === 0) return null;
   const indexes = new Set<number>(), ids = new Set<string>();
   const cards: Card[] = [];
+  // Several chips on one memory would each be said to have all of it, so only a single one is read so.
+  const { whole, available } = lines.length === 1 && none(lines[0]![1]) ? await computerMemory(run) : { whole: 0, available: null };
   for (const [name, mem, , rawIndex, id, , cap] of lines) {
     const index = rawIndex && /^\d+$/.test(rawIndex) ? Number(rawIndex) : NaN;
     if (Number.isSafeInteger(index)) {
@@ -200,30 +240,53 @@ async function readNvidiaAll(run: Run): Promise<{ gpu: Gpu; gpus: GpuUse[] | nul
       if (ids.has(id.toLowerCase())) return null;
       ids.add(id.toLowerCase());
     }
-    cards.push({ index, name: clean(name ?? ""), memory_gb: capacity(mem, 1024), sm: smOf(cap) });
+    cards.push({ index, name: clean(name ?? ""), memory_gb: whole || capacity(mem, 1024), sm: smOf(cap), ...(whole > 0 && { shared: true as const }) });
   }
   const cuda = /CUDA Version:\s*([0-9.]+)/.exec((await head).out)?.[1] ?? null;
   const gpu = summarize({ vendor: "nvidia", driver: version(lines[0]![2]) ?? "unknown", runtime: version(cuda ?? undefined) }, cards);
+  // The driver counts no used memory on such a chip, but it knows what each program holds.
+  if (whole && none(lines[0]![5])) {
+    const held = await ask(run, ["nvidia-smi", "--query-compute-apps=used_memory", "--format=csv,noheader,nounits"], 20_000), each = held.ok ? rows(held.out).map(Number) : [NaN];
+    lines[0]![5] = each.every(n => Number.isFinite(n) && n >= 0) ? String(each.reduce((a, b) => a + b, 0)) : "";
+  }
+  const left = whole > 0 && available !== null ? { available_mib: available } : {};
   const seen: { index: number; uuid: string; mib: number }[] = [];
   for (const l of lines) {
     const index = Number(l[3]);
     const mib = Number(l[5]);
-    if (!Number.isSafeInteger(index) || !l[3] || index < 0 || !l[4] || !l[5] || !Number.isFinite(mib) || mib < 0) return { gpu, gpus: null };
+    if (!Number.isSafeInteger(index) || !l[3] || index < 0 || !l[4] || !l[5] || !Number.isFinite(mib) || mib < 0) return { gpu, gpus: null, ...left };
     seen.push({ index, uuid: l[4], mib });
   }
   const a = await apps;
-  const used = new Set(a.ok ? rows(a.out).map((l) => l.split(",")[0]!.trim()) : []);
-  const gpus = seen.map((g) => {
-    const use: GpuUse = { index: g.index, memory_used_mib: Math.round(g.mib), busy: used.has(g.uuid) || g.mib > BUSY_MIB };
+  return { gpu, gpus: used(seen, a.ok ? rows(a.out).map(l => l.split(",").map(s => s.trim())) : [], platform), ...left };
+}
+
+/** Each GPU's use, by its own memory and by the programs that compute, one row each: the GPU's UUID, the process, and on Windows its memory. */
+function used(seen: readonly { index: number; uuid: string; mib: number }[], apps: readonly string[][], platform: string): GpuUse[] {
+  // Under Windows the driver names every program that draws, the desktop too, and says no memory of any. Such a row is no sign
+  // that something computes: the card's own memory is, and what a person says of it.
+  const on = new Set(apps.filter(a => platform !== "win32" || !none(a[2])).map(a => a[0]!));
+  return seen.map((g) => {
+    const use: GpuUse = { index: g.index, memory_used_mib: Math.round(g.mib), busy: on.has(g.uuid) || g.mib > BUSY_MIB };
     UUIDS.set(use, g.uuid);
+    held(use, on.has(g.uuid));
     return use;
   });
-  return { gpu, gpus };
+}
+
+/**
+ * How the chips reach this computer's own memory, by the driver's own word: on Linux alone, since it says it nowhere else, and
+ * only where each GPU says the same one. Asked by itself: a driver that does not know a field refuses the whole question.
+ */
+export async function readAddressing(run: Run, platform: string): Promise<AddressingMode | undefined> {
+  if (platform !== "linux") return undefined;
+  const q = await ask(run, ["nvidia-smi", "--query-gpu=addressing_mode", "--format=csv,noheader"], 20_000), said = q.ok ? rows(q.out) : [];
+  return said.every(w => w === said[0]) ? ADDRESSING_MODES.find(w => w === said[0]) : undefined;
 }
 
 /** This machine's NVIDIA GPUs, as readNvidiaAll reads them. null when nvidia-smi gave nothing. */
 export async function readNvidia(run: Run): Promise<Gpu | null> {
-  return (await readNvidiaAll(run))?.gpu ?? null;
+  return (await readNvidiaAll(run, process.platform))?.gpu ?? null;
 }
 
 type AmdRow = Record<string, unknown>;
@@ -286,7 +349,7 @@ function amdUsage(devices: Map<number, AmdRow>, reply: RunOut, apps: RunOut): Gp
     if (!total || amdMiB(memory.total_vram) !== total || used === null || used > total) return null;
     // A whole MiB at the cutoff may have lost a fraction above it. Never report that card as idle.
     if (!active && used === BUSY_MIB) return null;
-    usage.push({ index, memory_used_mib: used, busy: active || used > BUSY_MIB });
+    usage.push(held({ index, memory_used_mib: used, busy: active || used > BUSY_MIB }, active));
   }
   return usage.sort((a, b) => a.index - b.index);
 }
@@ -358,10 +421,10 @@ const rows = (out: string) => out.split(/\r?\n/).map((l) => l.trim()).filter(Boo
  * and the UUID is kept beside its GpuUse for the kit's GPU guard (gpuUuid), in memory only: neither reaches the report.
  * gpu null when no GPU was read, gpus null when their use was not.
  */
-export async function readGpus(run: Run = runLocal, platform: string = process.platform): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null }> {
+export async function readGpus(run: Run = runLocal, platform: string = process.platform): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number }> {
   // A Mac's own GPU shares the machine's memory. macOS does not say what uses it.
   if (platform === "darwin") return { gpu: await readApple(run), gpus: null };
-  const nvidia = await readNvidiaAll(run);
+  const nvidia = await readNvidiaAll(run, platform);
   if (nvidia) return nvidia;
   const amd = await readAmdSmi(run, true);
   if (amd) return amd;
@@ -378,6 +441,52 @@ export interface Beside { free_mib: number | null; count: number; programs: stri
 function programName(path: string): string | null {
   const own = /^[A-Za-z]:\\/.test(path) ? path : path.trim().split(" ")[0]!;
   return /^(?:\[|N\/A$|$)/.test(own) ? null : own.split(/[\\/]/).at(-1)!.replace(/[^A-Za-z0-9._+-]/g, "_").slice(0, 40) || null;
+}
+
+/** An address on the bus as both makers' tools write it: domain, bus, device, function. */
+const BUS = /^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/;
+/** Where each of these GPUs sits on the bus, in the order asked for, or null when the tool does not name every one of them by an address of its own. Asked only where a person chose some GPUs of many. */
+export async function busAddresses(gpu: Gpu | null, indexes: readonly number[], run: Run = runLocal): Promise<string[] | null> {
+  const at = new Map<number, string>(), add = (index: number, said: unknown): void => {
+    const id = typeof said === "string" ? said.toLowerCase() : "";
+    if (BUS.test(id)) at.set(index, id);
+  };
+  if (gpu?.vendor === "nvidia") {
+    const cards = await ask(run, ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"], 20_000);
+    for (const l of cards.ok ? rows(cards.out) : []) {
+      const [index = "", id] = l.split(",").map(s => s.trim());
+      if (/^\d+$/.test(index)) add(Number(index), id);
+    }
+  } else if (gpu?.vendor === "amd") {
+    for (const [index, row] of amdRows(await ask(run, ["amd-smi", "static", "--bus", "--json"], 20_000)) ?? []) add(index, amdObject(row.bus).bdf);
+  }
+  const found = indexes.flatMap(i => at.get(i) ?? []);
+  return found.length === indexes.length && new Set(at.values()).size === at.size ? found : null;
+}
+
+/**
+ * The use of some NVIDIA GPUs, each named to the tool by its address, so that it opens no other: whose computer it is may work on
+ * those. In the order asked for. Null where the answer is not whole or not of exactly these: one more, one less, another address,
+ * or a program on a GPU that nobody asked about.
+ */
+export async function nvidiaUseAt(at: { numbers: readonly number[]; cards: readonly string[] }, run: Run = runLocal, platform: string = process.platform): Promise<GpuUse[] | null> {
+  // The address in the letters that the tool itself writes.
+  const only = ["nvidia-smi", "-i", at.cards.join(",").toUpperCase()];
+  const [cards, apps] = await Promise.all([
+    ask(run, [...only, "--query-gpu=pci.bus_id,uuid,memory.used", "--format=csv,noheader,nounits"], 20_000),
+    ask(run, [...only, `--query-compute-apps=gpu_uuid,pid${platform === "win32" ? ",used_memory" : ""}`, "--format=csv,noheader"], 20_000),
+  ]);
+  const seen = new Map<string, { uuid: string; mib: number }>(), lines = cards.ok ? rows(cards.out) : [];
+  for (const l of lines) {
+    const [bus = "", uuid = "", held = ""] = l.split(",").map(s => s.trim()), mib = held === "" ? NaN : Number(held);
+    if (!uuid || !Number.isFinite(mib) || mib < 0) return null;
+    seen.set(bus.toLowerCase(), { uuid, mib });
+  }
+  const each = at.cards.flatMap(c => seen.get(c) ?? []), ids = new Set(each.map(c => c.uuid));
+  if (each.length !== at.cards.length || lines.length !== each.length || ids.size !== each.length) return null;
+  const on = apps.ok ? rows(apps.out).map(l => l.split(",").map(s => s.trim())) : [];
+  if (on.some(([uuid]) => !ids.has(uuid!))) return null;
+  return used(each.map((c, n) => ({ index: at.numbers[n]!, ...c })), on, platform);
 }
 
 /**
@@ -411,17 +520,20 @@ export async function readBeside(gpu: Gpu | null, run: Run = runLocal): Promise<
   return all;
 }
 
+/** A Mac's own chip as macOS names it: its maker's word first, on one line, and no longer than a GPU's name. An Intel Mac has another maker's word there. */
+const APPLE_CHIP = /^Apple [A-Za-z0-9][A-Za-z0-9 ._()+-]{0,57}$/;
+
+/** The GPU is a part of that chip and has no memory of its own, so two facts of the machine say all of it. No screen and no program is read. */
 async function readApple(run: Run): Promise<Gpu | null> {
-  const [shown, memory] = await Promise.all([ask(run, ["/usr/sbin/system_profiler", "SPDisplaysDataType", "-json"], 20_000), ask(run, ["/usr/sbin/sysctl", "-n", "hw.memsize"], 5_000)]);
-  if (!shown.ok) return null;
-  let list: unknown;
-  try { list = (JSON.parse(shown.out) as { SPDisplaysDataType?: unknown }).SPDisplaysDataType; } catch { return null; }
-  const own = (Array.isArray(list) ? list as Record<string, unknown>[] : []).find(g => /apple/i.test(String(g?.sppci_vendor ?? g?.spdisplays_vendor ?? "")));
-  const name = typeof own?.sppci_model === "string" ? own.sppci_model.replace(/[^A-Za-z0-9 ._+-]/g, " ").replace(/ +/g, " ").trim().slice(0, 64) : "";
-  if (!name) return null;
-  const gb = memory.ok ? Math.round(Number(memory.out.trim()) / 1024 ** 3) : 0;
-  return { vendor: "apple", name, count: 1, memory_gb: Number.isFinite(gb) && gb > 0 ? gb : 0, driver: "unknown", runtime: null };
+  const fact = async (key: string): Promise<string> => { const said = await ask(run, ["/usr/sbin/sysctl", "-n", key], 5_000); return said.ok ? said.out.trim() : ""; };
+  const [name, bytes] = await Promise.all([fact("machdep.cpu.brand_string"), fact("hw.memsize")]);
+  if (!APPLE_CHIP.test(name)) return null;
+  const memory_gb = /^[0-9]{1,15}$/.test(bytes) ? capacity(bytes, 1024 ** 3) : 0;
+  return summarize({ vendor: "apple", driver: "unknown", runtime: null }, [{ index: 0, name, memory_gb, ...(memory_gb > 0 && { shared: true as const }) }]);
 }
+
+/** A Mac whose own chip was read. */
+export const onMacChip = (r: Pick<Report, "os" | "gpu">): boolean => r.os === "darwin" && r.gpu !== null;
 
 /** rocm-smi's VRAM in use per card: its process list does not say which GPU a process is on, so memory decides. */
 async function readAmdUse(run: Run): Promise<GpuUse[] | null> {
@@ -441,13 +553,13 @@ async function readAmdUse(run: Run): Promise<GpuUse[] | null> {
     const raw = v?.["VRAM Total Used Memory (B)"];
     const mib = Number(raw) / 1024 ** 2;
     if (raw == null || String(raw).trim() === "" || !Number.isFinite(mib) || mib < 0) return null;
-    gpus.push({ index: Number(index), memory_used_mib: Math.round(mib), busy: mib > BUSY_MIB });
+    gpus.push(held({ index: Number(index), memory_used_mib: Math.round(mib), busy: mib > BUSY_MIB }, false));
   }
   return gpus.length ? gpus.sort((a, b) => a.index - b.index) : null;
 }
 
-/** Where the engine's version was read: its own command on PATH (what a kit's serve.sh runs), or the python3 import. */
-export type EngineFrom = "command" | "python";
+/** Where the engine's version was read: the package that its own command on PATH loads, that command started, or the python3 on PATH. */
+export type EngineFrom = "package" | "command" | "python";
 type EngineName = NonNullable<Report["engine"]>["name"];
 
 /** The last version-shaped word an engine's own command printed (it may print log lines before it). */
@@ -457,25 +569,71 @@ function lastVersion(out: string): string | null {
   return version(word);
 }
 
+/** What the installer of a package wrote about it (d), in the Python that runs this. Nothing of the package is imported. */
+// -I leaves out the user's own folder, and a package can be installed there. An environment does not look there.
+const PAPERS = "import site,sys;from importlib import metadata as m;p=list(sys.path)+([site.getusersitepackages()] if sys.prefix==sys.base_prefix else []);d=next(iter(m.distributions(name=sys.argv[1],path=p)),None);";
+const PACKAGE_VERSION = PAPERS + "sys.stdout.write(d and d.version or '')";
+
+/** The Python in a start script's head: its first line, or the second where the path is too long or has a space (then the first is sh's). */
+const PYTHON_LINES = [/^#!\s*(\/[^\s"']*\/python[0-9.]*)[ \t]*\r?\n/, /^#!\s*\/usr\/bin\/env (python[0-9.]*)[ \t]*\r?\n/, /^#!\s*\/bin\/sh\r?\n'''exec' ["']?(\/[^"'$`\\\r\n]*\/python[0-9.]*)["']? "\$0" "\$@"\r?\n/];
 /**
- * The engine on this machine: first its own command on PATH (`vllm --version`, `sglang --version`), which is what a
- * kit's serve.sh starts, then the python3 on PATH importing it. Either may be the one a kit runs, so both are read.
+ * The Python that a command on PATH starts, read from its file and never run: only a start script as an installer writes it,
+ * which names its Python and loads the package of that name. Null: another kind of program, which says its version only when it is started.
  */
-export async function readEngineFrom(run: Run, preferred?: EngineName): Promise<{ engine: NonNullable<Report["engine"]>; from: EngineFrom } | null> {
+export function pythonOf(name: string, path = process.env.PATH ?? "/usr/bin:/bin"): string | null {
+  const file = Bun.which(name, { PATH: path });
+  if (file === null) return null;
+  let head: string;
+  try {
+    const fd = openSync(file, "r");
+    try { const b = Buffer.alloc(4096); head = b.toString("latin1", 0, readSync(fd, b, 0, b.length, 0)); } finally { closeSync(fd); }
+  } catch { return null; }
+  return new RegExp(`^(?:from|import) ${name}\\b`, "m").test(head) ? PYTHON_LINES.map(l => l.exec(head)?.[1]).find(p => p !== undefined) ?? null : null;
+}
+
+/** The engines whose commands are looked for. */
+const ENGINES = ["vllm", "sglang"] as const;
+/** The Pythons that the commands of these engines start, as pythonOf reads them. */
+export const enginePythons = (path?: string): string[] => ENGINES.map(name => pythonOf(name, path)).filter(p => p !== null);
+
+/** An engine that says its version only when it is started loads all of itself for it. A kit's own engine decides whether the kit is served, so that one gets longer. */
+const ENGINE_START_MS = 20_000, KIT_ENGINE_START_MS = 60_000;
+
+/**
+ * The engine on this machine: first its own command on PATH, which is what a kit's serve.sh starts, then the python3 on
+ * PATH. Either may be the one a kit runs, so both are read. An engine takes many seconds to start, so its version comes
+ * from what its installer wrote, in the Python that its command starts: the same words as `--version` prints. The engine
+ * itself is started only where that says nothing. `late`: the commands that did not answer in time.
+ */
+export async function readEngineFrom(run: Run, preferred?: EngineName, late: EngineName[] = [], starts: (name: string) => string | null = run === runLocal ? pythonOf : () => null): Promise<{ engine: NonNullable<Report["engine"]>; from: EngineFrom } | null> {
   // A kit can reorder existing probes only. Never turn a manifest value into a command or an import.
   // Keep PATH ahead of Python. A different build on PATH must remain visible to the exact version check.
-  const names = (["vllm", "sglang"] as const).toSorted((a, b) => Number(b === preferred) - Number(a === preferred));
+  const names = ENGINES.toSorted((a, b) => Number(b === preferred) - Number(a === preferred));
+  const bound = preferred === undefined ? ENGINE_START_MS : KIT_ENGINE_START_MS;
+  const said = async (argv: string[]): Promise<{ v: string | null; late: boolean }> => { const q = await ask(run, argv, bound); return { v: q.ok ? lastVersion(q.out) : null, late: q.timedOut === true }; };
   for (const name of names) {
-    const q = await ask(run, [name, "--version"], 60_000);
-    const v = q.ok ? lastVersion(q.out) : null;
-    if (v) return { engine: { name, version: v }, from: "command" };
+    const python = starts(name), read = python === null ? null : (await said([python, "-I", "-c", PACKAGE_VERSION, name])).v;
+    if (read) return { engine: { name, version: read }, from: "package" };
+    const started = await said([name, "--version"]);
+    if (started.v) return { engine: { name, version: started.v }, from: "command" };
+    if (started.late) late.push(name);
   }
-  for (const name of names) {
-    const q = await ask(run, ["python3", "-I", "-c", `import ${name},sys;sys.stdout.write(${name}.__version__)`], 60_000);
-    const v = version(q.out.trim());
-    if (q.ok && v) return { engine: { name, version: v }, from: "python" };
+  // A command that is there and did not answer may be another build than the python3 has: that one says nothing about it.
+  for (const name of names.filter(n => !late.includes(n))) {
+    const { v } = await said(["python3", "-I", "-c", PAPERS + "sys.stdout.write(d and d.version or __import__(sys.argv[1]).__version__)", name]);
+    if (v) return { engine: { name, version: v }, from: "python" };
   }
   return null;
+}
+
+/** Libraries that a person's own Python calls a model with, each by the member that it writes into the model's config.json. Data: another one is one more line. */
+const LIBRARIES = [["transformers_version", "transformers"], ["_diffusers_version", "diffusers"]] as const;
+/** Which of them wrote this config, or null: it does not say. */
+export const libraryOf = (config: Record<string, unknown> | null): string | null => LIBRARIES.find(([key]) => typeof config?.[key] === "string")?.[1] ?? null;
+/** The version of such a library in the python3 on PATH, by what its installer wrote. Nothing of it is imported. Null: that Python has none. */
+export async function readLibrary(name: string, run: Run = runLocal): Promise<string | null> {
+  const q = await ask(run, ["python3", "-I", "-c", PACKAGE_VERSION, name], 20_000);
+  return q.ok ? version(q.out) : null;
 }
 
 /** systemd runs this machine (sd_booted): installed alone, as in most containers, it runs nothing. */
@@ -495,30 +653,37 @@ function pythonCheck(reply: RunOut): Omit<Check, "result"> {
 
 /**
  * The whole report. Its reads stand alone (the GPUs, the engine, systemd, the disk, Python), so they run at the same time: it
- * takes as long as the slowest one, `vllm --version` on a GPU box, not their sum.
+ * takes as long as the slowest one, not their sum.
  */
 export async function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning, preferred?: EngineName,
   platform = process.platform): Promise<Report> {
   const checks: Omit<Check, "result">[] = [];
-  const linux = platform === "linux";
-  const [{ gpu, gpus }, found, sd, df, python] = await Promise.all([
+  const linux = platform === "linux", late: EngineName[] = [];
+  const [{ gpu, gpus, available_mib }, addressing, found, sd, df, python] = await Promise.all([
     readGpus(run, platform),
-    readEngineFrom(run, preferred),
+    readAddressing(run, platform),
+    readEngineFrom(run, preferred, late),
     ask(run, ["systemctl", "--version"], 5_000),
     ask(run, ["df", "-Pk", homedir()], 5_000),
     // A named engine means a kit is inspecting its own runtime. Keep restarts and rollback unchanged.
     linux && preferred === undefined ? ask(run, ["python3", "--version"], 5_000) : null,
   ]);
+  if (gpu?.vendor === "nvidia" && addressing) gpu.addressing_mode = addressing;
   checks.push({ id: "os", state: linux ? "true" : "false", value: platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
   const busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
+  const closed = closedToday(systemHere(platform), gpu?.vendor), said = closed ? closed.says.join(" ") : "", also = closed && closed.reason !== "root_user" ? ` ${said}` : "";
   const use = !gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use.";
-  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: "No GPU was read. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi. This kit check does not block a benchmark on a running endpoint." }
-    : gpu.mixed ? { id: "gpu", state: "true", value: `${gpu.count} GPUs`, why: `GPU types or memory differ. Check the GPUs selected for the kit.${use}` }
-    : { id: "gpu", state: "true", value: `${gpu.count} x ${gpu.name}`, why: `${gpu.memory_gb ? `${gpu.memory_gb} GB each` : "Memory unread"}, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}` });
+  const memory = gpu?.memory_gb ? `${gpu.memory_gb} GB ${gpu.shared ? "shared with the computer" : "each"}` : "Memory unread";
+  checks.push(!gpu ? { id: "gpu", state: "false", value: null, why: `${platform === "darwin" ? "No Apple chip was read on this Mac. Checks and orders work from it." : "No GPU was read. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi."} This kit check does not block a benchmark on a running endpoint.` }
+    : onMacChip({ os: platform, gpu }) ? { id: "gpu", state: "true", value: `${gpu.count}x ${gpu.name}`, why: `${memory}. ${said || MAC_TODAY}` }
+    : gpu.mixed ? { id: "gpu", state: "true", value: `${gpu.count} GPUs`, why: `GPU types or memory differ. Check the GPUs selected for the kit.${use}${also}` }
+    : { id: "gpu", state: "true", value: `${gpu.count}x ${gpu.name}`, why: `${memory}, driver ${gpu.driver}${gpu.runtime ? `, ${gpu.vendor === "nvidia" ? "CUDA" : "ROCm"} ${gpu.runtime}` : ""}${gpu.sm ? `, type ${gpu.sm}` : ""}.${use}${also}` });
   const engine = found?.engine ?? null;
   checks.push(
     found
-      ? { id: "engine", state: "true", value: `${found.engine.name} ${found.engine.version}`, why: found.from === "command" ? `Read from \`${found.engine.name} --version\` on PATH, the command a kit's serve.sh runs.` : "Read from the python3 on PATH. Its own command is not on PATH." }
+      ? { id: "engine", state: "true", value: `${found.engine.name} ${found.engine.version}`, why: found.from === "package" ? `Read from the package that the ${found.engine.name} command on PATH loads, the command a kit's serve.sh runs. It was not started.`
+        : found.from === "command" ? `Read from \`${found.engine.name} --version\` on PATH, the command a kit's serve.sh runs.` : "Read from the python3 on PATH. No command of its own on PATH says a version." }
+      : late.length ? { id: "engine", state: "unknown", value: late[0]!, why: `The ${late[0]} command is on PATH but did not say its version in time. Install nothing for this. Run ${late[0]} --version to see it.` }
       : { id: "engine", state: "unknown", value: null, why: "Neither vllm nor sglang runs from PATH or imports with the python3 on PATH. A kit names the engine it needs. With permission, use detect to inspect a running endpoint." },
   );
   if (python) checks.push(pythonCheck(python));
@@ -540,7 +705,7 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
   // Then rightnow itself: the skill a coding agent reads, and what Bun reads before rightnow starts. Only when either has something to say.
   checks.push(...cliChecks());
   const graded = checks.map((c) => ({ ...c, result: gradeOf(c, gpus !== null, busy.length) }));
-  return { os: platform, gpu, engine, checks: graded, gpus, free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null };
+  return { os: platform, gpu, engine, checks: graded, ...(closed && { own_run: { open: false as const, reason: closed.reason, says: said } }), gpus, ...(available_mib !== undefined && { available_mib }), free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null };
 }
 
 function clean(s: string): string {

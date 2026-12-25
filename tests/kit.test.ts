@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { current, toCredentials, type Session } from "../src/auth/session.ts";
 import { ownerOnlyFolder, ownerOnlyProfilePath, store } from "../src/auth/store.ts";
-import { createHome, locate, readHome, writeHome } from "../src/kit/home.ts";
-import { KIT_KEYS, verifyManifest } from "../src/kit/keys.ts";
+import { brokenHomeHint, createHome, locate, readHome, writeHome } from "../src/kit/home.ts";
+import { KIT_KEYS, RAW_KIT_KEYS, verifyManifest } from "../src/kit/keys.ts";
 import { openKit } from "../src/kit/local.ts";
 import type { Owner } from "../src/kit/owner.ts";
 import { archiveUrl, asideName, downloadEvents, pullKit, MANIFEST_FILE, shareLines, gpuNamed } from "../src/kit/pull.ts";
@@ -18,10 +18,10 @@ import { emitError, type Io } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
 import { marks } from "../src/core/style.ts";
 import { checkManifest, type Manifest } from "../src/kit/manifest.ts";
-import { reportPullRefusal, reportsSettled, sendReport } from "../src/kit/report.ts";
+import { NEWER_REPORT, reportPullRefusal, reportsSettled, sendReport } from "../src/kit/report.ts";
 import { unpack } from "../src/kit/tar.ts";
 import { CliError, EXIT } from "../src/core/errors.ts";
-import { fakeApi, makeKit, paxEntry, stdFiles, tarEntry, tarOf, testKeys, type Fake, type KitFixture } from "./fake-api.ts";
+import { fakeApi, makeKit, paxEntry, signKit, stdFiles, tarEntry, tarOf, testKeys, type Fake, type KitFixture } from "./fake-api.ts";
 
 /** kit pull in process, with a test key passed as a parameter (there is no other way to add one). */
 
@@ -418,10 +418,23 @@ describe("kit pull", () => {
   });
 
   test("the pinned keys are Ed25519 keys, and a pinned id signed by another key is refused", async () => {
-    expect(Object.keys(KIT_KEYS).sort()).toEqual(["kit-2026-12-a"]);
+    expect(Object.keys(KIT_KEYS).sort()).toEqual(["kit-2026-12-a", "kit-2027-01-a"]);
     for (const b64 of Object.values(KIT_KEYS)) expect(Buffer.from(b64, "base64").length).toBe(32);
     const k = makeKit("run_pin001", stdFiles(), { keyId: "kit-2026-12-a" });
     expect(() => verifyManifest(Buffer.from(k.manifest, "utf8"), k.signature, k.key_id)).toThrow("does not verify");
+  });
+
+  test("a kit of today's key, which signs the list itself, is pulled and opened, and no other key may sign that way", async () => {
+    expect(RAW_KIT_KEYS).toEqual(["kit-2026-12-a"]);
+    const today = { "kit-2026-12-a": keys["rn-kit-test"] }, k = makeKit("run_raw001", stdFiles(), { keyId: "kit-2026-12-a" });
+    api.kits.set("run_raw001", k);
+    const pulled = await pullKit({ session, id: "run_raw001", dir: out("raw1"), keys: today });
+    expect((await openKit(pulled.kit_dir, today)).manifest.run_id).toBe("run_raw001");
+    // The same signature under the name of a later key, with the same key behind that name.
+    api.kits.set("run_raw001", { ...k, key_id: "rn-kit-test" });
+    const hits = api.archiveHits;
+    expect(await refused("run_raw001", "raw2")).toBe("kit_signature_bad");
+    expect(api.archiveHits).toBe(hits);
   });
 
   test("an unknown key id is refused", async () => {
@@ -730,6 +743,40 @@ describe("kit pull", () => {
       expect((await pullKit({ session, id: "run_dir002", dir: at, keys })).files).toBe(5);
     } finally {
       chmodSync(at, 0o700);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("a pull refused for its folder hands on the same pull into a folder of this account alone", async () => {
+    api.kits.set("run_dir003", makeKit("run_dir003", stdFiles()));
+    const at = out("dir-shared"), home = out("dir-home"), was = process.env.HOME;
+    mkdirSync(at, { recursive: true });
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const cmd = kitPullCommand({ keys, session: async () => session });
+    const pull = (...more: string[]) => cmd.run(parse(["kit", "pull", "run_dir003", ...more], new Set(cmd.booleans ?? [])), { out: () => {}, err: () => {}, json: true } as Io)
+      .then(() => { throw new Error("pulled"); }, (e) => e as CliError & { person?: string });
+    const hits = api.archiveHits;
+    try {
+      process.env.HOME = home;
+      chmodSync(at, 0o777);
+      const e = await pull("--dir", at, "--no-send", "--gpu", "b200");
+      expect(e.code).toBe("kit_folder_unsafe");
+      expect(e.next?.map((n) => [n.tool, n.arguments])).toEqual([["rightnow_kit_pull", { id: "run_dir003", dir: "~/rightnow/run_dir003", gpu: "b200", "no-send": true }]]);
+      expect(e.person).toStartWith("Nothing was downloaded. Other users may be able to change this folder.\nPull it into one that only you can change:\n");
+      expect(e.person).toContain("kit pull run_dir003");
+      expect(e.person).toMatch(/--dir \S*rightnow\/run_dir003/);
+      expect(e.person).not.toContain(at);
+      // Where others can change the home too, that line would only fail again: the sentence alone stays.
+      chmodSync(home, 0o777);
+      const none = await pull("--dir", at);
+      expect([none.code, none.next, none.person]).toEqual(["kit_folder_unsafe", undefined, undefined]);
+      expect(api.archiveHits).toBe(hits);
+      expect(readdirSync(at)).toEqual([]);
+      expect(existsSync(join(home, "rightnow"))).toBe(false);
+    } finally {
+      if (was === undefined) delete process.env.HOME;
+      else process.env.HOME = was;
+      chmodSync(at, 0o700);
+      chmodSync(home, 0o700);
     }
   });
 
@@ -1374,7 +1421,18 @@ describe("a refused kit is told to RightNow only with --post", () => {
     // Any other write or read this machine refused keeps the kit's code, marked local_write, and is not reported either.
     const local = new CliError("kit_archive_invalid", "The kit archive is not valid: a file could not be written.", "refused", undefined, { data: { local_write: true } });
     expect(await reportPullRefusal(local, session, "run_rep014", true)).toBe(local);
+    // A kit that only names something later than this CLI is no broken kit, so RightNow is not told that it is one.
+    const later = new CliError("kit_manifest_invalid", "This kit says something that this version of rightnow does not know yet (manifest).", "refused", undefined, { data: { newer: true } });
+    expect(await reportPullRefusal(later, session, "run_rep014", true)).toBe(later);
     expect(api.reports.length).toBe(before);
+    // Once the server has a word that is true for it, that word goes, and only by the person's own --post.
+    try {
+      Object.assign(NEWER_REPORT, { open: true });
+      expect(await reportPullRefusal(later, session, "run_rep017", false)).toBe(later);
+      expect(api.reports.length).toBe(before);
+      await reportPullRefusal(later, session, "run_rep017", true);
+      expect(reportsOf("run_rep017").map((r) => r.body)).toEqual(['{"code":"kit_newer_than_cli"}']);
+    } finally { Object.assign(NEWER_REPORT, { open: false }); }
     // The same code for a fault of the archive itself is reported.
     const own = await reportPullRefusal(new CliError("kit_archive_invalid", "The kit archive is not valid: it ends early.", "refused"), session, "run_rep014", true);
     expect((own as CliError).data).toEqual({ reported: true });
@@ -1449,7 +1507,7 @@ describe("a kit in place under its own name that a pull mends (its list changed,
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     return { id: "rn-kit-b", raw: publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("base64"), privateKey };
   })();
-  const signedNext = (k: KitFixture): KitFixture => ({ ...k, key_id: next.id, signature: sign(null, Buffer.from(k.manifest, "utf8"), next.privateKey).toString("base64") });
+  const signedNext = (k: KitFixture): KitFixture => ({ ...k, key_id: next.id, signature: signKit(k.manifest, next.id, next.privateKey) });
   const onlyNext = { [next.id]: next.raw };
   const both = { ...keys, ...onlyNext };
   const listIn = (kitDir: string) => join(kitDir, MANIFEST_FILE);
@@ -1514,7 +1572,7 @@ describe("a kit in place under its own name that a pull mends (its list changed,
     const cmd = kitPullCommand({ keys, session: async () => session });
     const tool = await callTool(cmd, { id, dir, refresh: true, "no-send": true });
     expect(tool).toMatchObject({ isError: true, structuredContent: { error: {
-      code: "exists", exit: 3, retry_safe: false, hint: expect.stringContaining("--dir"),
+      code: "exists", exit: 3, retry_safe: false, hint: expect.stringMatching(/\bdir\b/),
     } } });
     expect(tool).not.toHaveProperty("structuredContent.next");
     const output: string[] = [];
@@ -1720,8 +1778,13 @@ describe("a kit home file that does not read", () => {
       return null;
     })();
     expect(e?.code).toBe("kit_home_invalid");
-    expect(e?.hint).toContain("rightnow update with that kit folder writes the file again");
-    expect(e?.hint).toContain(`Or delete ${join(home, "rightnow-kit.json")}.`);
+    const file = join(home, "rightnow-kit.json");
+    expect(e?.hint).toBe(brokenHomeHint(file));
+    expect(brokenHomeHint(file, true)).toContain("rightnow update with that kit folder writes the file again");
+    expect(brokenHomeHint(file, true)).toContain(`Or delete ${file}.`);
+    // Where rightnow update cannot run, the way back is the download.
+    expect(brokenHomeHint(file, false)).toStartWith(`Delete ${file}.`);
+    expect(brokenHomeHint(file, false)).not.toContain("rightnow update");
     // update writes a whole one in its place.
     writeHome(home, { run_id: "run_hbad01", current: "kit-kit_run_hbad01", previous: null });
     expect(readHome(home)?.current).toBe("kit-kit_run_hbad01");

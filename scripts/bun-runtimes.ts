@@ -33,26 +33,26 @@ export function runtimeTable(text: string = readFileSync(join(import.meta.dir, "
 }
 
 /** The one program in a Bun archive: its only entry named bun or bun.exe, read from the zip's central directory. */
-export function programOf(zip: Uint8Array): Buffer {
+export function programOf(zip: Uint8Array, of = "Bun", named = /(^|\/)bun(\.exe)?$/): Buffer {
   const b = Buffer.from(zip.buffer, zip.byteOffset, zip.byteLength);
   let end = b.length - 22;
   while (end >= 0 && b.readUInt32LE(end) !== 0x06054b50) end--;
-  if (end < 0) throw new Error("the Bun archive is no zip file");
+  if (end < 0) throw new Error(`the ${of} archive is no zip file`);
   const found: Buffer[] = [];
   for (let at = b.readUInt32LE(end + 16), n = b.readUInt16LE(end + 10); n > 0; n--) {
-    if (b.readUInt32LE(at) !== 0x02014b50) throw new Error("the Bun archive's list does not read");
+    if (b.readUInt32LE(at) !== 0x02014b50) throw new Error(`the ${of} archive's list does not read`);
     const [method, packed, size] = [b.readUInt16LE(at + 10), b.readUInt32LE(at + 20), b.readUInt32LE(at + 24)];
     const [name, extra, comment, local] = [b.readUInt16LE(at + 28), b.readUInt16LE(at + 30), b.readUInt16LE(at + 32), b.readUInt32LE(at + 42)];
-    if (/(^|\/)bun(\.exe)?$/.test(b.toString("utf8", at + 46, at + 46 + name))) {
+    if (named.test(b.toString("utf8", at + 46, at + 46 + name))) {
       const start = local + 30 + b.readUInt16LE(local + 26) + b.readUInt16LE(local + 28);
       const bytes = b.subarray(start, start + packed);
       const program = method === 0 ? Buffer.from(bytes) : method === 8 ? inflateRawSync(bytes, { maxOutputLength: 512 * 1024 * 1024 }) : null;
-      if (!program || program.length !== size) throw new Error("the Bun archive's program does not unpack");
+      if (!program || program.length !== size) throw new Error(`the ${of} archive's program does not unpack`);
       found.push(program);
     }
     at += 46 + name + extra + comment;
   }
-  if (found.length !== 1) throw new Error(`the Bun archive holds ${found.length} programs, not one`);
+  if (found.length !== 1) throw new Error(`the ${of} archive holds ${found.length} programs, not one`);
   return found[0]!;
 }
 

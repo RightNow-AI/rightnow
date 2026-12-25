@@ -355,7 +355,7 @@ describe("a pending record that cannot be looked at when a code or a page is ans
     const creds = await issued();
     const revokedBefore = api.revoked.length;
     const held = inUse();
-    const e = await refused(saveIfOurs(api.url, creds, env, "dc_look_before", () => { throw held; }, () => {}));
+    const e = await refused(saveIfOurs(api.url, creds, env, "dc_look_before", () => { throw held; }, () => {}, null));
     expect(e).toBe(held);
     expect(api.revoked.slice(revokedBefore)).toEqual([creds.refresh_token]);
     expect(await store.read(env)).toBeNull();
@@ -372,7 +372,7 @@ describe("a pending record that cannot be looked at when a code or a page is ans
       const creds = await issued();
       const revokedBefore = api.revoked.length;
       let looks = 0;
-      const r = await saveIfOurs(api.url, creds, env, `dc_${name.replace("-", "_")}`, () => look(++looks), clear);
+      const r = await saveIfOurs(api.url, creds, env, `dc_${name.replace("-", "_")}`, () => look(++looks), clear, null);
       expect(r).toEqual({ saved: true, old: before });
       expect((await store.read(env))?.refresh_token).toBe(creds.refresh_token);
       expect(api.revoked.slice(revokedBefore)).toEqual([]);

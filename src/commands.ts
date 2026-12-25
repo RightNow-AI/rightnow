@@ -5,30 +5,40 @@ import { DEPLOY_COMMAND, deployModeHint } from "./kit/deploy.ts";
 import { DEFAULT_API, installExample, upgradeGuide } from "./api/client.ts";
 import { asked, bool, num, only, req, STATUS_SELECTION_HINT, str, type Parsed } from "./core/args.ts";
 import { CliError, usage } from "./core/errors.ts";
-import { CLAUDE_PLAN_PREVIEW, event, fitHint, fmt, helpExample, table, terminalWidth, type Io, type McpMode, type Result } from "./core/output.ts";
+import { hfStart } from "./hf-line.ts";
+import { CLAUDE_PLAN_PREVIEW, event, fitHint, fmt, helpExample, ownLine, personsScreen, table, terminalWidth, type Io, type McpMode, type Result } from "./core/output.ts";
 import { npmChannel, pypiChannel } from "./core/packages.ts";
 import { TARGETS } from "./core/platform-targets.ts";
 import { VERSION } from "./core/version.ts";
-import { GUIDE, GUIDE_STEPS, GUIDE_TOPICS, GUIDE_URL, guideParts, guideStep, LOGIN_DETAILS, NEVER, pathStep, PLAN_PROMPT, START_PROMPT } from "./agent/text.ts";
+import { GUIDE, GUIDE_STEPS, GUIDE_TOPICS, GUIDE_URL, guideParts, guideStep, LOGIN_DETAILS, MCP_GUIDE, MCP_PAGE, NEVER, PAGE, pathStep, PLAN_PROMPT, SHORT_PROMPT } from "./agent/text.ts";
 import { checkGuide, GUIDE_SHA256 } from "./agent/check.ts";
-import { DISK_GUIDE, doctor } from "./machine/doctor.ts";
-import { isModelId } from "./machine/hf.ts";
+import { DISK_GUIDE, doctor, libraryOf, readLibrary } from "./machine/doctor.ts";
+import { hfConfig, isModelId, modelOfLink } from "./machine/hf.ts";
 import { GPU_TEST_COMMAND } from "./machine/gpu-test.ts";
-import { doctorText, kitDestination, readyFor, readyText } from "./machine/ready.ts";
+import { calledBy, doctorText, kitDestination, readyFor, readyText } from "./machine/ready.ts";
 import { importFile } from "./trace/import.ts";
 import { readWindow, synthesizeWindow } from "./trace/metrics.ts";
 import { showTraceEndpoint } from "./trace/endpoint.ts";
 import { freshOut, pathArg, positional, readTraceFile, regularFile, serializeTrace, traceNext, traceNextText, writeOutFile } from "./core/files.ts";
-import { previewParams, REMOTE_COMMANDS } from "./remote.ts";
+import { besideLink, linkSays, previewParams, REMOTE_COMMANDS, typedOrder } from "./remote.ts";
+import { followsPress, watchPress } from "./watch-press.ts";
 import { TARGET_MS_MAX } from "./one-job.ts";
 import { RECORD_COMMAND } from "./trace/record.ts";
 import { BENCH_COMMAND, BENCH_REQUESTS, BENCH_SECONDS } from "./bench/bench.ts";
 import { DETECT_COMMAND } from "./detect/detect.ts";
 import { SHAPE_COMMAND } from "./shape/shape.ts";
+import { noteBench } from "./brief/asked.ts";
+import { briefCommand, SENDING_OPEN } from "./brief/command.ts";
+import { ownCommand, ownCompilerToday, ownPart, ownPythonToday } from "./own/road.ts";
+import { ownLend } from "./lend-here.ts";
+import { checkHere, endedHere, forPerson, inProcess, keepOnDisk, orderHere } from "./person-order.ts";
+import { readServer } from "./brief/server.ts";
+import { measureServer } from "./brief/speed.ts";
 import { LOGS_COMMAND } from "./logs/logs.ts";
 import { CLAUDE_PLAN_HINT, SETUP_AGENT_COMMAND, SETUP_TARGET_HINT } from "./setup/agent.ts";
 import { KIT_COMMANDS, VERIFY_CACHE_HELP } from "./kit/run.ts";
 import { POD_CLI } from "./kit/kube.ts";
+import { kitPackCommand } from "./kit/pack.ts";
 import { kitStatusCommand } from "./kit/status.ts";
 import { rollbackHint, SKIP_VERIFY_HELP, UPDATE_COMMAND } from "./kit/update.ts";
 import { COLUMNS, requireActiveTrace, summarize, traceFields, traceSha256, type Summary, type Trace } from "./trace/trace.ts";
@@ -53,6 +63,10 @@ export interface Param {
   tool?: string;
   /** false: a terminal flag only, never an MCP tool argument (kit serve --run: a tool call that never returns would hang the agent). */
   mcp?: false;
+  /** Only a line that RightNow wrote carries it. The help on a person's own screen leaves it out, and --help --json has it. */
+  generated?: true;
+  /** Still read, so that no printed line breaks, and offered nowhere: no run takes it today. The help and the shell's completion leave it out, and `--help --json` says what it does. */
+  unoffered?: true;
 }
 
 export interface Command {
@@ -105,7 +119,7 @@ const upgradeHelp = [
   ...(npmChannel(VERSION) ? ["For npm, keep the original package or alias, manager and location."] : []),
   ...(npmExample ? ["Use the global example only if you installed that exact name globally."] : [
     ...(pypiChannel(VERSION) ? ["If you used pip, pipx or uv, keep using that tool."] : []),
-    "For a custom standalone folder, repeat " + (installerShell ? "-InstallDir" : "--install-dir") + " with the original installer.",
+    "For a custom standalone folder, repeat " + (installerShell === "PowerShell" ? "-InstallDir" : "--install-dir") + " with the original installer.",
     "Use the installer example only if its settings match your installation.",
   ]),
   upgrade,
@@ -191,6 +205,10 @@ function metricsText(m: ReturnType<typeof synthesizeWindow>["metrics"], io: Io):
 
 const MODEL_CHECK_STEPS = "Model check in steps 2 and 4. Measuring is optional and needs separate permission.";
 
+/** The command for a computer that a person lends, where this release has it. */
+const OWN = ownCommand();
+/** The guide's part for a run on a person's own computer. Its flag is there exactly when the part is. */
+const OWN_PART = ownPart();
 export const COMMANDS: Command[] = [
   {
     words: ["version"],
@@ -210,7 +228,7 @@ export const COMMANDS: Command[] = [
   },
   {
     words: ["doctor"],
-    summary: "Read this machine: GPU, driver, which GPUs are in use (free_gpus), engine, systemd, disk, user. On Linux, check that python3 runs for kit warm and verify. Sends nothing. Each check in data.checks reads pass, warn or fail in result: fail stops a kit on this machine, warn is worth a look. Two more checks come only when they have something to say: agent_skill, the RightNow skill in Claude Code's folder (a warning if the CLI version or generated instructions differ), and bun_env, the variables Bun reads before rightnow starts (named, never their value). With --for ORG/NAME, it also says whether this machine is ready for that model: data.for.verdict is ready or fix_first, and data.for.fix_first names the one thing to fix first. The no_python result means Python 3 could not be confirmed.",
+    summary: "Read this machine: GPU, driver, which GPUs are in use (free_gpus), engine, systemd, disk, user. On Linux, check that python3 runs for kit warm and verify. Sends nothing. Each check in data.checks reads pass, warn or fail in result: fail stops a kit on this machine, warn is worth a look. Two more checks come only when they have something to say: agent_skill, the RightNow skill in Claude Code's folder (a warning if the CLI version or generated instructions differ), and bun_env, the variables Bun reads before rightnow starts (named, never their value). With --for ORG/NAME, it also says whether this machine is ready for that model: data.for.verdict is ready or fix_first, and data.for.fix_first names the one thing to fix first. The no_python result means Python 3 could not be confirmed. The no_runtime result means that the model may need no serving engine: ask the person whether vllm or sglang serves it or their own Python calls it, and install nothing before.",
     params: [
       {
         name: "for",
@@ -220,9 +238,9 @@ export const COMMANDS: Command[] = [
       { name: "kit-dir", type: "string", description: "With --for, read free space on the kit drive. Ask first. Use an existing absolute local folder." },
     ],
     readOnly: true,
-    async run(p) {
+    async run(p, io) {
       only(p, ["for", "kit-dir"]);
-      const model = str(p, "for");
+      const named = str(p, "for"), model = named === undefined ? undefined : modelOfLink(named)?.model ?? named;
       // The id names a folder in the cache, so it is checked strictly first, and never echoed when it is refused.
       if (model !== undefined && !isModelId(model)) {
         const line = "rightnow doctor --for ORG/NAME";
@@ -234,20 +252,29 @@ export const COMMANDS: Command[] = [
       const dir = str(p, "kit-dir");
       if (dir !== undefined && !model) throw usage("Use --kit-dir with --for ORG/NAME.");
       const kitDir = dir === undefined ? undefined : kitDestination(dir);
-      const r = await doctor();
+      // Only a computer that can lend its GPU is asked for its framework: that reads some files whole.
+      const machine = await doctor(), lends = machine.gpu && !machine.own_run ? { maker: machine.gpu.vendor ?? null } : null;
+      const [compiler, own_python] = lends ? await Promise.all([ownCompilerToday(process.env, lends.maker), ownPythonToday(process.env, io.json ? undefined : line => io.err(line), lends)]) : [null, null];
+      const r = { ...machine, ...(compiler && { own_run: { open: false as const, ...compiler } }), ...(own_python && { own_python }) };
       const head = doctorText(r);
       if (model === undefined) return { command: "doctor", data: r, text: head };
-      const ready = readyFor(model, r, { kitDir });
+      // Only where this machine has no engine and the model may need none: what the person's own Python calls it with.
+      const config = r.engine ? null : hfConfig(model, process.env), name = calledBy(config) === "engine" ? null : libraryOf(config), version = name && await readLibrary(name);
+      const deps = { kitDir, library: name && version ? { name, version } : null }, first = readyFor(model, r, deps);
+      // Only where the weights are what is missing: how this computer can get them.
+      const ready = first.download_line === undefined ? first : readyFor(model, r, { ...deps, hf: await hfStart(process.env) });
       return { command: "doctor", data: { ...r, for: ready }, text: `${head}\n\n${readyText(ready)}` };
     },
   },
   GPU_TEST_COMMAND,
-  BENCH_COMMAND,
+  // A later brief has to know what the server had counted before this asked it anything.
+  { ...BENCH_COMMAND, run: (p, io) => BENCH_COMMAND.run(p, io, noteBench) },
   DETECT_COMMAND,
+  briefCommand({ read: readServer, speed: measureServer }),
   SHAPE_COMMAND,
   {
     words: ["guide"],
-    summary: "Offline prompt with --plan. Read --step N. Add --all for its whole text, --part 1 if cut off. Only --check reads the website.",
+    summary: "The whole way on one page, offline. Read --step N only for what is not on it. Add --all for its whole text, --part 1 if cut off. --plan is a planning prompt. Only --check reads the website.",
     params: [
       {
         name: "check",
@@ -263,47 +290,60 @@ export const COMMANDS: Command[] = [
       {
         name: "all",
         type: "boolean",
-        description: "With --step, the whole step with the rules, for anything the short one does not name.",
+        description: "With --step, the whole step with the rules, for anything the short one does not name. Without --step, the one page.",
       },
       {
         name: "part",
         type: "number",
         numeric: { integer: true, minimum: 1 }, // The selected step determines its last part.
-        description: "With --step, read 1 (the rules) through data.parts in order. Match data.step and data.part to each call. Stop on missing or cut-off output, a mismatch, or any change in data.parts or data.guide_sha256. Join data.fragment unchanged. Never act on a partial step.",
+        description: "With --mcp, the part to read. With --step, read 1 (the rules) through data.parts in order. Match data.step and data.part to each call. Stop on missing or cut-off output, a mismatch, or any change in data.parts or data.guide_sha256. Join data.fragment unchanged. Never act on a partial step.",
       },
       {
         name: "mcp",
         type: "boolean",
-        description: "How the MCP tools work together, whole. Use alone.",
+        description: "How the MCP tools work together: the list of its parts. With --part N, that part alone.",
       },
+      ...(OWN_PART === null ? [] : [{ name: "own", type: "boolean" as const, description: "A run on your own computer: the whole way, from the first look to the kit. Use alone." }]),
       {
         name: "plan",
         type: "boolean",
         description: "Return a short planning prompt in data.prompt. No project reads or service calls. Use alone. The prompt grants no permission to act.",
       },
     ],
-    booleans: ["check", "plan", "all", "mcp"],
+    booleans: ["check", "plan", "all", "mcp", ...(OWN_PART === null ? [] : ["own"])],
     readOnly: true,
     async run(p, io) {
-      only(p, ["check", "step", "part", "plan", "all", "mcp"]);
+      only(p, ["check", "step", "part", "plan", "all", "mcp", ...(OWN_PART === null ? [] : ["own"])]);
+      if (OWN_PART !== null && bool(p, "own")) {
+        if (["check", "step", "part", "plan", "all", "mcp"].some(f => p.flags.has(f))) throw usage("Use --own alone.");
+        return { command: "guide", data: { scope: "own", guide: OWN_PART, prompt: null }, text: OWN_PART.trimEnd() };
+      }
       if (bool(p, "mcp")) {
-        if (["check", "step", "part", "plan", "all"].some(f => p.flags.has(f))) throw usage("Use --mcp alone.");
-        const { INSTRUCTIONS } = await import("./mcp.ts");
-        return { command: "guide", data: { scope: "mcp", guide: INSTRUCTIONS, prompt: null }, text: INSTRUCTIONS };
+        if (["check", "step", "plan", "all"].some(f => p.flags.has(f))) throw usage("Use --mcp alone or with --part.");
+        const { INSTRUCTIONS, MCP_PARTS } = await import("./mcp.ts");
+        const parts = MCP_PARTS.length, part = num(p, "part", 1, parts);
+        if (part !== undefined && !Number.isInteger(part)) throw usage("--part takes a whole part number.");
+        const title = (n: number) => `${n}. ${MCP_PARTS[n - 1]!.title}`;
+        if (part !== undefined) {
+          const guide = `## ${title(part)}\n\n${MCP_PARTS[part - 1]!.text}\n`;
+          return { command: "guide", data: { scope: "mcp", guide, prompt: null, part, parts }, text: guide.trimEnd() };
+        }
+        const guide = `How the tools work together, in ${parts} parts. Read the one that covers your next step, to its end, before you take that step: \`rightnow guide --mcp --part N\`.\n\n${MCP_PARTS.map((_, i) => title(i + 1)).join("\n")}\n`;
+        return { command: "guide", data: { scope: "mcp", guide, prompt: null, parts }, text: INSTRUCTIONS };
       }
       if (bool(p, "plan")) {
         if (bool(p, "check") || p.flags.has("step") || p.flags.has("part")) throw usage("Use --plan without --check, --step or --part.");
         return { command: "guide", data: { scope: "local_plan", prompt: PLAN_PROMPT }, text: PLAN_PROMPT };
       }
       const step = num(p, "step", 1, GUIDE_STEPS);
-      if (bool(p, "all") && step === undefined) throw usage("Use --all with --step.");
       const split = p.flags.has("part");
-      if (split && (step === undefined || bool(p, "check"))) throw usage("Use --part with --step and without --check.");
+      if (split && (step === undefined || bool(p, "check"))) throw usage("Use --part with --step or --mcp, and without --check.");
       if (step !== undefined) {
         if (!Number.isInteger(step)) throw usage(`--step takes a whole step number, 1 to ${GUIDE_STEPS}.`);
         if (bool(p, "check")) throw usage("--step and --check do not go together.");
-        // A part is always a part of the whole step.
-        const whole = split || bool(p, "all") ? guideStep(step)! : pathStep(step)!;
+        // A part is always a part of the whole step. Over MCP a step speaks of tools and arguments.
+        const tools = io.entry === "mcp";
+        const whole = split || bool(p, "all") ? guideStep(step, tools ? MCP_GUIDE : GUIDE)! : pathStep(step, tools)!;
         if (split) {
           const pieces = guideParts(whole);
           const index = num(p, "part", 1, pieces.length)!;
@@ -324,9 +364,10 @@ export const COMMANDS: Command[] = [
         const c = await checkGuide(process.env, io.signal);
         return { command: "guide", data: c, text: `The guide at ${c.guide_url} is this release's guide (sha256 ${c.release_sha256}).` };
       }
-      // The starter points to one local step. An explicit JSON read still gets the complete guide.
-      const text = `Paste this into your coding agent:\n\n${START_PROMPT.trimEnd()}\n\nFor the topic list, run rightnow guide --help --human.`;
-      return { command: "guide", data: { guide: GUIDE, prompt: START_PROMPT, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256 }, text };
+      // An agent gets the whole way on one page, with the Never lines beside it. A person gets the prompt to paste.
+      if (bool(p, "all") && !io.json) return { command: "guide", data: { guide: PAGE }, text: PAGE.trimEnd() };
+      const text = `Paste this into your coding agent:\n\n${SHORT_PROMPT}\n\nFor the topic list, run rightnow guide --help --human.`;
+      return { command: "guide", data: { guide: io.entry === "mcp" ? MCP_PAGE : PAGE, never: NEVER, prompt: null, guide_url: GUIDE_URL, guide_sha256: GUIDE_SHA256 }, text };
     },
   },
   {
@@ -354,7 +395,7 @@ export const COMMANDS: Command[] = [
       if (counts !== "engine" && counts !== "estimated") throw usage("--counts must be engine or estimated.");
       const engine = (str(p, "engine") ?? "unknown") as Trace["engine"];
       if (!["vllm", "sglang", "other", "unknown"].includes(engine)) throw usage("--engine must be vllm, sglang, other or unknown.");
-      const out = freshOut(pathArg(req(p, "out", "where to write the trace")), bool(p, "force"));
+      const out = freshOut(pathArg(req(p, "out", "where to write the trace")), bool(p, "force"), { file, noun: "log file" });
       const { trace, skipped, streamDefaulted, cacheDefaulted } = await importFile(file, { format, counts, engine }, io.signal);
       requireActiveTrace(io.signal);
       const where = writeOutFile(out, serializeTrace(trace), { force: bool(p, "force") });
@@ -447,13 +488,19 @@ export const COMMANDS: Command[] = [
       return { command: "trace show", data: { fields, columns: COLUMNS, rows, total_rows: total, sha256 }, text };
     },
   },
-  ...REMOTE_COMMANDS.map(withProfileOption),
+  ...REMOTE_COMMANDS.map(withProfileOption).map(c => c.words.join(" ") === "optimize"
+    ? { ...c, run: (p: Parsed, io: Io) => forPerson(p, io, {}) ? orderHere(p, io, { run: inProcess(find), keep: keepOnDisk(), typed: q => { typedOrder(q); const says = linkSays(q); if (says) io.err(says); }, ...(OWN && { lend: ownLend(OWN) }) })
+      : followsPress(p) ? watchPress(p, io, { start: c.run, run: inProcess(find) }) : c.run(p, io) }
+    : c.words.join(" ") === "check" ? { ...c, run: async (p: Parsed, io: Io) => { return forPerson(p, io, {}) ? besideLink(await checkHere(p, io, { run: inProcess(find), check: c.run }), p) : c.run(p, io); } }
+    : c.words.join(" ") === "run" ? { ...c, run: async (p: Parsed, io: Io) => { const r = await c.run(p, io); return forPerson(p, io, {}) ? endedHere(r) : r; } } : c),
   withProfileOption(LOGS_COMMAND),
   ...PROFILE_COMMANDS,
   kitStatusCommand(),
   ...KIT_COMMANDS,
+  kitPackCommand(),
   DEPLOY_COMMAND,
   UPDATE_COMMAND,
+  ...(OWN ? [OWN.connectCommand] : []),
   SETUP_AGENT_COMMAND,
   {
     words: ["completion"],
@@ -480,7 +527,7 @@ export function find(words: readonly string[]): { cmd: Command; used: number } |
 }
 
 /** Keep both selectors before the model, even when a small screen wraps the example. */
-const CHECK_EXAMPLE = "rightnow check --workspace-id ID --workspace SLUG ORG/NAME --gpu KIND --count N";
+const CHECK_EXAMPLE = "rightnow check --workspace-id ID ORG/NAME --gpu KIND --count N";
 /** What a person types first. Their own terminal shows the workspace and asks. Any other shell gets the full line to run. */
 const FIRST_CHECK = "rightnow check ORG/NAME --gpu KIND --count N";
 const LOCAL_CHECK = "rightnow check --dry-run ORG/NAME --gpu KIND --count N";
@@ -493,6 +540,7 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   "gpu-test": "rightnow gpu-test --dry-run --json",
   bench: "rightnow bench --url http://127.0.0.1:8000 --model SERVED_MODEL",
   detect: "rightnow detect --url http://127.0.0.1:8000 --json",
+  brief: "rightnow brief --url http://127.0.0.1:8000 --dry-run --json",
   shape: "rightnow shape --json",
   guide: "rightnow guide --step 1 --json",
   "trace import": "rightnow trace import requests.jsonl --out trace.json",
@@ -512,10 +560,11 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   optimize: CHECK_EXAMPLE + " --json",
   withdraw: "rightnow withdraw RUN_ID",
   stop: "rightnow stop RUN_ID",
-  runs: "rightnow runs --workspace-id ID --workspace SLUG --json",
-  run: "rightnow run --workspace-id ID --workspace SLUG RUN_ID --wait --until done --json",
-  logs: "rightnow logs --workspace-id ID --workspace SLUG RUN_ID --follow --json",
+  runs: "rightnow runs --workspace-id ID --json",
+  run: "rightnow run --workspace-id ID RUN_ID --wait --until done --json",
+  logs: "rightnow logs --workspace-id ID RUN_ID --follow --json",
   "kit pull": "rightnow kit pull --dir KIT_HOME RUN_ID --json",
+  "kit pack": "rightnow kit pack KIT_DIR",
   "kit status": "rightnow kit status KIT_HOME --json",
   "kit check": "rightnow kit check KIT_DIR --json",
   "kit warm": "rightnow kit warm --model MODEL_DIR KIT_DIR --json",
@@ -529,7 +578,7 @@ const EXAMPLES: Readonly<Record<string, string>> = {
 };
 
 export function exampleOf(cmd: Command): string | null {
-  return EXAMPLES[cmd.words.join(" ")] ?? null;
+  return EXAMPLES[cmd.words.join(" ")] ?? (cmd === OWN?.connectCommand ? OWN.CONNECT_HELP.example : null);
 }
 
 // Only use fixed templates, never a value from the caller. A returned command
@@ -589,7 +638,7 @@ export function selectedHelp(cmd: Command, head: readonly string[], parsed?: Par
         return original("Keep the original run ID, workspace and all checks in the returned command." +
           (statusOnly ? " Keep --status-only for one read." : ""));
       }
-      if (statusOnly) return { example: "rightnow run --workspace-id ID --workspace SLUG RUN_ID --status-only",
+      if (statusOnly) return { example: "rightnow run --workspace-id ID RUN_ID --status-only",
         note: "Read the state once without links or actions. Keep the original workspace and run ID." };
       break;
     }
@@ -658,10 +707,17 @@ export function selectedHelp(cmd: Command, head: readonly string[], parsed?: Par
 
 /**
  * A usage error with no hint of its own (a missing or extra argument) names this command's own line, never the generic
- * "rightnow <command> --help": `Like this: rightnow run --workspace-id ID --workspace SLUG RUN_ID --wait --until done --json. All its flags: rightnow run --help.`
+ * "rightnow <command> --help": `Like this: rightnow run --workspace-id ID RUN_ID --wait --until done --json. All its flags: rightnow run --help.`
  */
-export function withUsage(e: CliError, cmd: Command, selection?: Selection): CliError {
+export function withUsage(e: CliError, cmd: Command, selection?: Selection, typed?: Parsed): CliError {
   if (e.code !== "usage") return e;
+  // A person reads the line of the very command they typed, with the model or the run they gave already in it.
+  const page = personsScreen() ? PERSON_HELP[cmd.words.join(" ")]?.own : undefined;
+  if (page && !e.hint && (e as CliError & { person?: string }).person === undefined) {
+    const given = typed?.words[cmd.words.length];
+    return Object.assign(e, { person: ["Like this:", ownLine(...page.example(given && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(given) ? given : undefined)),
+      "All its options:", ownLine(...cmd.words, "--help")].join("\n") });
+  }
   if (selection && (!e.hint || e.hint.startsWith("Flags of this command: "))) {
     if (!selection.example) return usage(e.message, selection.note);
     if (cmd.words[0] === "run") return usage(e.message, STATUS_SELECTION_HINT);
@@ -684,7 +740,8 @@ export function withUsage(e: CliError, cmd: Command, selection?: Selection): Cli
   if (e.hint) return e;
   const words = `rightnow ${cmd.words.join(" ")}`;
   // A command that ends a run (stop, withdraw) shows no line to run: only the person ends a run.
-  const example = cmd.ends === true ? null : exampleOf(cmd);
+  // Whoever types a check without its parts has no workspace ID to fill in yet. The preview needs none, and comes first.
+  const example = cmd.ends === true ? null : cmd.words[0] === "check" ? FIRST_CHECK + " --dry-run --json" : exampleOf(cmd);
   const hint = `${example ? `Like this: ${example}. ` : ""}All its flags: ${words} --help.`;
   return new CliError(e.code, e.message, e.exit, hint, { next: e.next, data: e.data, human: e.human });
 }
@@ -753,10 +810,10 @@ export function mcpHelpSubject(mode: McpMode): HelpSubject {
  */
 export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [string, string])[] }[] = [
   { title: "Commands", items: [
-    ["check", "Check a model: At most, and any reason it cannot start."],
-    ["optimize", "Ask RightNow to optimize a Hugging Face model."],
-    ["catalog", "The GPU types and counts a run can be asked on."],
-    ["deploy", "Take a paid kit to ready to serve on this machine."],
+    ["check", "Check a model: can it start, and its At most figure."],
+    ["optimize", "Get kernels generated for a Hugging Face model."],
+    ["catalog", "What can be ordered today: GPUs, how many, loads, goals."],
+    ["deploy", "Take a run's kit to ready to serve on this machine."],
   ] },
   { title: "Runs", items: [
     ["runs", "List your runs."],
@@ -764,6 +821,7 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
     ["logs", "Show what a run is doing. --follow streams it."],
     ["withdraw", "Withdraw a run that has not started."],
     ["stop", "Print the run page, where a run is stopped."],
+    ...(OWN ? [["connect", OWN.CONNECT_HELP.line] as const] : []),
   ] },
   { title: "Kits", items: [
     ["kit", "Pull, check, warm, verify, serve or roll back a kit."],
@@ -773,6 +831,7 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
     ["doctor", "Read this machine: GPUs, driver, engine."],
     ["gpu-test", "Try tiny new kernels on this machine's own chip."],
     ["detect", "Read what serves your model today."],
+    ["brief", "Write down in numbers what your server does today."],
     ["shape", "Describe a secret model by its sizes alone."],
     ["bench", "Measure the speed your engine serves today."],
     ["trace", "Make and check a trace of your traffic."],
@@ -783,7 +842,7 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
   { title: "Configuration", items: [
     ["login", "Sign in with a browser or a device code."],
     ["whoami", "Show the workspace this machine is signed in to."],
-    ["logout", "Sign out of this machine."],
+    ["logout", "Sign out here and ask RightNow to end the sign-in."],
     ["profile", "Keep separate workspace sign-ins on this machine."],
     ["guide", "Print the prompt to paste into a coding agent."],
     ["completion", "Print a shell completion script."],
@@ -799,6 +858,16 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
  * list (kit: pull, check, warm, verify, serve, rollback). A sentence about a payment, a price or a measure is the
  * command's own, word for word. --help --json, the MCP tools and the catalog keep the full summary and descriptions.
  */
+interface OwnPage {
+  /** What it does, one short line each. */
+  says: readonly string[];
+  /** What follows "Usage: rightnow". */
+  usage: string;
+  /** The line a person types, with what they gave already in the place of the stand-in. */
+  example(given?: string): readonly string[];
+  /** The options a person chooses, the common ones first. Any other one of the command follows in the last group. */
+  groups: readonly (readonly [string, Readonly<Record<string, readonly [string, string]>>])[];
+}
 interface PersonHelp {
   line?: string;
   more?: string;
@@ -808,6 +877,8 @@ interface PersonHelp {
   example?: string;
   /** The Usage line, when the one built from the params leaves out a flag a person must give (check's --count). */
   usage?: string;
+  /** The whole page as a person reads it at their own terminal. A pipe, an agent's shell and --json keep the page above. */
+  own?: OwnPage;
 }
 
 const WORKSPACE_FLAG = ["SLUG", "The workspace this must run in, by its slug."] as const;
@@ -821,20 +892,19 @@ const DOWNLOAD_FLAGS = {
 // MODEL here is the environment variable, never the MODEL a command takes (a Hugging Face model id).
 const MODEL_DIR_FLAG = ["DIR", "Model folder. If omitted, use RIGHTNOW_MODEL_DIR\n(else the MODEL environment variable)."] as const;
 // The flag skips the check that keeps a kit off GPUs that serve, so its one caveat stays, word for word.
-const UNREAD_GPUS_FLAG = ["", "Start even when this machine's GPU use could not be read.\nPass it only when no engine serves on these GPUs."] as const;
+const UNREAD_GPUS_FLAG = ["", "Start even when this machine's GPU use could not be read,\nor when a screen is on the GPU.\nPass it only when no engine serves on these GPUs."] as const;
 const ORDER_FLAGS = {
   revision: ["COMMIT", "Use the full Hugging Face commit you chose.\nGive 40 lowercase hexadecimal characters."],
-  gpu: ["KIND", "GPU type, such as b200, or here for this machine's.\nUp to four, comma separated."],
+  gpu: ["KIND", "GPU type, such as b200, or here for this machine's.\n--gpu here reads this machine's GPU type and count.\nFor an unlisted GPU a check also sends maker, name, memory,\nfree memory and free disk.\nUp to four types, comma separated."],
   count: ["N", "How many GPUs of that type.\nNeeded unless each --gpu entry has its own,\nsuch as --gpu b200:1,h200:2."],
-  "target-ms": ["MS", `The target, with --at-load: the ms a token a user should see (0.1 to ${TARGET_MS_MAX}).\nAn input and a stop rule, never a promise.`],
+  "target-ms": ["MS", `The target, with --at-load: the ms per token a user should see (0.1 to ${TARGET_MS_MAX}).\nAn input and a stop rule, never a promise.`],
   "at-load": ["N", "With --target-ms: requests at once.\nrightnow catalog shows how many can be ordered today."],
+  "usual-load": ["N", "Without a target: how many requests at once\nyour server usually has. For the Start page alone.\nA model that writes no text: how many in one call,\non GPUs that RightNow rents."],
   "yours-today": ["FILE", "A file rightnow bench wrote, sent as Yours today.\nNever called stock and never used for a price."],
   "today-gpu": ["KIND:N", "The GPUs of --yours-today (default: first --gpu)."],
   "today-engine": ["NAME", "The engine of --yours-today, as rightnow detect reads it."],
   "today-engine-version": ["V", "That engine's version, as rightnow detect reads it."],
   preference: ["WORD", "one that rightnow catalog lists, such as speed_per_user."],
-  engine: ["NAME", "The kit's engine, such as vllm. Else RightNow picks."],
-  "engine-version": ["VERSION", "That engine's version, only with --engine."],
   workspace: WORKSPACE_FLAG,
 } as const;
 const AS_ROOT_FLAG = ["", "In a root shell, run the kit's own programs as root.\nWithout it they run as an ordinary user."] as const;
@@ -846,8 +916,38 @@ const KIT_START_HELP = "The example only previews the command.\n" +
   "For a service, use the returned RightNow command. It checks the kit at each restart.\n" +
   "To start it, use your own Linux terminal outside the coding agent.\n" +
   "In that terminal, replace --json with --run. Ctrl-C stops it.";
+const KIT_ASK_HELP = "Behind the double dash a kit's own server takes --port N.\n" +
+  "One that takes texts or chats also takes these there:\n" +
+  "--best-word answers with the likeliest word unless a request says else.\n" +
+  "--name NAME is one more name for the model in a request.\n" +
+  "--page https://a.site lets a web page at that address ask it.";
+
+const ONE_WORKSPACE = ["SLUG", "Only in this workspace, by its slug."] as const;
+/** What a person can ask of a run, for check and optimize alike. */
+const OWN_ORDER = {
+  "target-ms": ["MS", "A target, with --at-load: the milliseconds per token that one user sees. It is an aim, no promise."],
+  "at-load": ["N", "How many requests at once the target is for."],
+  "usual-load": ["N", "Without a target: how many requests at once your server usually has. A model that writes no text, on GPUs that RightNow rents: how many you send in one call. For the Start page alone."],
+  focus: ["GOALS", "What the run aims for, the most important first, such as whole_answer,at_once:32."],
+  sizes: ["SIZES", "The sizes your code sends, such as length:2048 for a text or rows:8-high:480-wide:640 for pictures. rows is how many go in one call, high and wide are a picture's pixels before the model's own image processor. Several need their share in percent, such as length:512@80."],
+  answers: ["RULE", "How close the answers stay to the original's: identical, as_accurate or written."],
+  preference: ["WORD", "What to make faster first. rightnow catalog lists the words."],
+} as const;
+const OWN_ORDER_MORE = [
+  ["Your numbers today:", {
+    "yours-today": ["FILE", "The file that rightnow bench wrote: how fast your own server is today."],
+    "today-gpu": ["KIND:N", "The GPUs it was measured on."],
+    "today-engine": ["NAME", "The engine it was measured on."],
+    "today-engine-version": ["V", "That engine's version."],
+  }],
+  ["More:", {
+    revision: ["COMMIT", "One exact commit of the model on Hugging Face, all 40 characters."],
+    workspace: ONE_WORKSPACE,
+  }],
+] as const;
 
 const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
+  ...(OWN ? { connect: OWN.CONNECT_HELP } : {}),
   completion: {
     more: "Choose bash, zsh, fish or powershell. No files or settings change.\nUse --human to print the script in a pipe or a coding agent's shell. Review it before loading it.",
   },
@@ -867,7 +967,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     },
   },
   bench: {
-    more: "It loads your engine. Never called stock and never used for a price.\nCtrl C stops measuring without replacing a saved result. Requests already sent may still finish.",
+    more: "It measures only a server that answers texts over an OpenAI-style\ncompletions address, no embeddings, speech or picture server.\nIt loads your engine. Never called stock and never used for a price.\nCtrl C stops measuring without replacing a saved result. Requests already sent may still finish.",
     flags: {
       url: ["URL", "The engine to measure, such as http://127.0.0.1:8000."],
       model: ["NAME", "The name the engine serves the model under."],
@@ -884,6 +984,25 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   detect: {
     more: "Reads only, sends nothing.",
     flags: { url: ["URL", "The engine to read, such as http://127.0.0.1:8000."], "api-key-env": ["NAME", "The environment variable that holds the engine's key."] },
+  },
+  brief: {
+    more: "Reads your server's own counts and writes one short file of numbers for you to read.\n" +
+      "No prompt, answer, address or name is in it. " + (SENDING_OPEN ? "Nothing is sent without --send." : "RightNow does not take these numbers today, so nothing is sent."),
+    example: "rightnow brief --url http://127.0.0.1:8000",
+    flags: {
+      url: ["URL", "The server that runs your model today, such as http://127.0.0.1:8000."],
+      say: ["FACTS", "What you know yourself, such as traffic.open_peak=3."],
+      bench: ["", "Also measure how fast it answers. It loads your server. Needs --most-open."],
+      "most-open": ["N", "With --bench: the most requests at once."],
+      minutes: ["N", "With --bench: the most minutes, 1 to 7."],
+      "api-key-env": ["NAME", "The environment variable that holds the server's key."],
+      out: ["FILE", "The file to write. Default: rightnow-brief.json.\nWhat stands in it stays, and each later run adds to it."],
+      "dry-run": ["", "Print what it would ask you and what it opens. Reads nothing."],
+      send: ["FILE", SENDING_OPEN ? "Send this file to RightNow, as you read it. Needs --sha256." : "Not open. It only says so and sends nothing."],
+      sha256: ["SHA256", "With --send: the digest printed with the file."],
+      ...(SENDING_OPEN ? { workspace: ["SLUG", "The workspace that the numbers are for."] as [string, string],
+        "workspace-id": ["ID", "Its ID. Without it nobody is asked about sending.\nBoth stand in rightnow whoami --json."] as [string, string] } : {}),
+    },
   },
   shape: {
     more: "For a model that may not leave this machine. Sends nothing. Without a flag it asks the first question.",
@@ -947,7 +1066,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     flags: { rows: ["N", "Show the first N rows (default 10). Use 0 for just the fields and column names."] },
   },
   login: {
-    more: "The workspace owner presses Authorize. Without a browser, use the code.\n" + LOGIN_DETAILS,
+    more: "The workspace owner presses Authorize. Without a browser, they enter\nthe code on the page, press Continue, then Authorize.\n" + LOGIN_DETAILS,
     flags: {
       wait: ["SECONDS", "Wait 0 to 900 s for the owner to press Authorize.\nA device code defaults to 600 s with terminal input,\n0 s for JSON or without terminal input.\nA new browser page allows 60 to 600 s."],
       label: ["NAME", "New sign-ins send this label.\nOnly the device code page shows it (--device)."],
@@ -971,6 +1090,12 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   "profile show": { line: "Read a saved workspace in your own terminal.", more: "This does not check access. Run rightnow whoami with the profile selected to confirm it." },
   logout: {},
   whoami: {
+    own: {
+      says: ["Show who is signed in here, and in which workspace."],
+      usage: "whoami",
+      example: () => ["whoami"],
+      groups: [],
+    },
     more: "This checks with RightNow. Use JSON for the workspace ID and slug. Confirm both before you resume a run.\n" +
       "can_request shows permission to order directly. An ordinary sign-in is enough for the catalog and checks.\n" +
       "If you use RIGHTNOW_CONFIG_DIR, use one folder per workspace and the same full path in each shell.\n" +
@@ -978,6 +1103,22 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     flags: { json: ["", "One JSON document on stdout. Run rightnow whoami --json"] },
   },
   optimize: {
+    own: {
+      says: ["Get kernels generated for your Hugging Face model and GPU.",
+        "It shows what the run costs at most and opens its Start page.",
+        "Only you can start it there. Nothing is charged before that."],
+      usage: "optimize MODEL --gpu KIND [OPTIONS]",
+      example: (model = "ORG/NAME") => ["optimize", model, "--gpu", "KIND"],
+      groups: [["What you want:", {
+        gpu: ["KIND", "The GPU type, such as b200, or here for this machine's. rightnow catalog lists them."],
+        count: ["N", "How many GPUs of that type. One if you leave it out."],
+        own: ["", "For a company: the run is on its own GPUs, not on GPUs that RightNow rents."],
+        personal: ["", "For your own use, on your own computer's GPU. A machine that you rent counts as yours."],
+        ...OWN_ORDER,
+      }], ["With --gpu here:", {
+        "no-lend": ["", "Only show the Start page. Without it this computer is lent to the run in this window, once you said yes."],
+      }], ...OWN_ORDER_MORE],
+    },
     more: "Confirm your workspace with rightnow whoami in JSON format. Replace ID and SLUG with its ID and slug.\nRun rightnow check to see At most. It sends your model ID and settings to RightNow. It creates no order.\nIf Next shows an optimize command for the run you want, use it once with every flag.\nThe CLI never pays or starts a run. Open the link once. Only the workspace owner pays or presses Start on that page.",
     arg: "MODEL",
     flags: { ...ORDER_FLAGS,
@@ -985,23 +1126,45 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "check-sha256": ["SHA256", "Keep this command's value. The Start wait has its own."],
       "start-sha256": ["SHA256", "Check the original Start address."],
       "start-only": ["", "Prepare the review page from check. Only the owner can press Start."],
+      prepared: ["SHOWN", "Keep it as check printed it. The Start page\nshows what that check answered."],
       "start-attempt": ["ATTEMPT", "Use only with the original status wait."],
       "payment-shown": ["", "Use only when the status wait returned it."],
+      until: ["done", "Keep it only on the wait that carries it.\nIt waits for Start, then follows the run."],
+      "news-exit": ["0", "Keep it only on the wait that carries it."],
       wait: ["", "Run the status command shown with Start once.\nOnly a pending check can offer another read.\nAdding --wait yourself can submit a request."] },
     usage: "Usage: rightnow optimize [OPTIONS] MODEL --gpu KIND --count N",
   },
   check: {
+    own: {
+      says: ["See whether a model can run on a GPU type and what a run costs at most.",
+        "It sends the model's name and your settings to RightNow. It orders nothing."],
+      usage: "check MODEL --gpu KIND [OPTIONS]",
+      example: (model = "ORG/NAME") => ["check", model, "--gpu", "KIND"],
+      groups: [["What you want:", {
+        gpu: ["KIND", "The GPU type, such as b200, or here for this machine's. Up to four, such as b200:1,h200:2."],
+        count: ["N", "How many GPUs of that type. One if you leave it out."],
+        ...OWN_ORDER,
+        personal: ["", "For your own use, on your own computer. A machine that you rent counts as yours. The answer says whether such a run can start."],
+        "dry-run": ["", "Only show what would be sent. Nothing leaves this machine."],
+      }], ...OWN_ORDER_MORE, ["If the model's owner wants your signature first:", {
+        wait: ["", "Look again until you signed, then show the check."],
+        timeout: ["SECONDS", "How long --wait looks again. Default 600, at most 3600."],
+      }]],
+    },
     more: "Add --dry-run to see the proposed check locally. Nothing is sent.\nOtherwise it sends your model ID and settings to RightNow to check fit and show At most. It creates no order. Use an ordinary sign-in. A key for a server cannot check a model.\nUse the workspace ID and slug from whoami to stay in the same workspace.",
     arg: "MODEL",
     flags: {
       "dry-run": ["", "Preview typed settings only. No sign-in, file or GPU lookup.\nName the GPU type and count. Leave out --yours-today.\nEach preview starts fresh. Edit your full --dry-run command.\nWorkspace, fit and cost stay unchecked."],
-      personal: ["", "For your own computer and your own use.\nThe answer says whether such a run can start."],
+      personal: ["", "A run on your own computer's GPU, for your own use.\nA machine that you rent counts as yours.\nThe check says whether it can start there."],
       "body-sha256": ["SHA256", "For a coding agent: send only the check\nwhose preview was answered with a yes."],
+      why: ["WORDS", "Why this GPU and this target, for the Start page alone,\nas gpu:WORD,target:WORD or one of the two.\nFor gpu: named_by_person, least_that_fits.\nFor target: named_by_person, from_their_measurement."],
+      wait: ["", "For a model whose owner wants your signature first:\nlook again until you signed, then show the check."],
+      timeout: ["SECONDS", "How long --wait looks again.\nDefault 600, at most 3600."],
       ...ORDER_FLAGS, "workspace-id": READ_WORKSPACE_ID,
     },
     usage: "Usage: rightnow check [OPTIONS] MODEL --gpu KIND --count N",
   },
-  catalog: { more: "Use an ordinary sign-in. Reading the catalog creates no order." },
+  catalog: { more: "Read it first. It sends no model name and creates no order.\nWithout a sign-in it reads RightNow's public list, with the goals of a run.\nWhere RightNow gives none, it names the public page with what can start today." },
   withdraw: {
     more: "Before payment, withdraw on the run page or confirm in your own terminal. Withdrawal cannot be undone.\nFor terminal withdrawal, sign in with\nrightnow login --request\nAgents, pipes and --json only return the run page. Check the workspace and run ID there.",
     arg: "RUN_ID",
@@ -1009,12 +1172,23 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "workspace-id": ["ID", "Check the original ID before a terminal withdrawal.\nFor a page link, only the status check uses this ID.\n" + WORKSPACE_ID_SOURCE] },
   },
   stop: {
-    more: "A run is stopped on its run page only. This sends nothing. Check the workspace, run ID and any charge on the page before deciding.",
+    more: "If our records show that our side failed,\nyour payment comes back by itself.\nYou don't need to press Stop for that.\nA run is stopped on its run page only. This sends nothing. Check the workspace, run ID and any charge on the page before deciding.",
     arg: "RUN_ID",
     flags: { workspace: ["SLUG", "Keep this workspace for the status check. The link does not check it."],
       "workspace-id": ["ID", "Keep the original ID for the status check only.\n" + WORKSPACE_ID_SOURCE] },
   },
   runs: {
+    own: {
+      says: ["Show your runs, the newest first."],
+      usage: "runs [OPTIONS]",
+      example: () => ["runs", "--state", "running"],
+      groups: [["Options:", {
+        state: ["STATE", "Only runs in this state, as the table names it, such as running."],
+        limit: ["N", "How many runs to show at most."],
+        after: ["CURSOR", "Older runs. The list prints the whole line for it."],
+        workspace: ONE_WORKSPACE,
+      }]],
+    },
     more: "Read one page at a time. Confirm the workspace and exact run ID before following a run.",
     flags: {
       workspace: WORKSPACE_FLAG, "workspace-id": READ_WORKSPACE_ID,
@@ -1022,14 +1196,32 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     },
   },
   run: {
+    own: {
+      says: ["Show one run: its state, its result and its kit.", "rightnow runs lists your runs."],
+      usage: "run RUN_ID [OPTIONS]",
+      example: (id = "RUN_ID") => ["run", id, "--watch"],
+      groups: [["Common:", {
+        watch: ["", "Follow the run until it ends. Ctrl-C stops following, and the run goes on."],
+        open: ["", "Open the run's page in your browser."],
+      }], ["In a script:", {
+        wait: ["", "Wait until something changes, then show the run."],
+        until: ["done", "With --wait: wait until the run ends or needs you."],
+        timeout: ["SECONDS", "How long --wait waits. Default 10 minutes, or 24 hours with --until done."],
+      }], ["More:", {
+        workspace: ONE_WORKSPACE,
+        "save-resume": ["NAME", "Keep this run under a name for 30 days."],
+        resume: ["NAME", "Show the run that you kept under this name."],
+        "agent-config": ["", "With --resume: print an entry that lets your coding agent read this one run."],
+      }]],
+    },
     line: "Show one run: its state, result, kit and page.",
     more: "To resume, use the same run ID, workspace slug and workspace ID.",
     arg: "RUN_ID",
     flags: {
-      watch: ["", "Follow the run and its kit.\nSee the result before deciding whether to buy.\nUse separately from --wait, --until and --timeout.\nCtrl-C stops local updates."],
+      watch: ["", "Follow the run and its kit.\nThe kit is in the run's price.\nUse separately from --wait, --until and --timeout.\nCtrl-C stops local updates."],
       wait: ["", "Wait until the run moves, then print it."],
       until: ["done", "With --wait, follow the run to the end.\nReturns early for a new Start or payment step\nor when the time limit is reached."],
-      timeout: ["SECONDS", "Default wait is 10 minutes for one change\nor 6 hours with --until done."],
+      timeout: ["SECONDS", "Default wait is 10 minutes for one change\nor 24 hours with --until done."],
       "status-only": ["", "Review the state without links or actions.\nUse without --watch, --wait, --until,\n--timeout or --open."],
       open: ["", "Open the run's page in this computer's browser."],
       workspace: WORKSPACE_FLAG,
@@ -1042,10 +1234,27 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "run-page-sha256": ["SHA256", "Keep this value from the original run command.\nA changed or missing run page stops this read."],
       "run-settings": ["VALUE", "Keep this value when you resume. It checks the settings already seen on this run."],
       "question-shown": ["ID", "With --wait, keep this value from the line that named it. That question was shown already."],
+      told: ["WORD", "With --wait --until done, keep this value from the line that named it. That news was told already."],
+      "news-exit": ["0", "With --wait --until done, end with 0 at news of a run that goes on."],
     },
-    example: "rightnow run --workspace-id ID --workspace SLUG RUN_ID --watch",
+    example: "rightnow run --workspace-id ID RUN_ID --watch",
   },
   logs: {
+    own: {
+      says: ["Show what a run is doing: its stages, its steps and how long is left.", "It only reads."],
+      usage: "logs RUN_ID [OPTIONS]",
+      example: (id = "RUN_ID") => ["logs", id, "--follow"],
+      groups: [["Common:", {
+        follow: ["", "Keep reading as the run goes on. Ctrl-C stops reading, and the run goes on."],
+        tail: ["N", "Only the last N events. Default 100."],
+        search: ["TEXT", "Only events with this text."],
+        source: ["SOURCE", "box for the run, host for its setup and delivery."],
+      }], ["More:", {
+        limit: ["N", "One page of 1 to 200 events, from the first event on."],
+        after: ["CURSOR", "The page after that one."],
+        workspace: ONE_WORKSPACE,
+      }]],
+    },
     line: "Show what a run is doing: its stages, steps and how long is left.",
     more: "Reads only. To resume, use the same run ID, workspace slug and workspace ID.\nSource and search filters can hide failures.",
     arg: "RUN_ID",
@@ -1060,14 +1269,19 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       workspace: WORKSPACE_FLAG,
       "workspace-id": READ_WORKSPACE_ID,
     },
-    example: "rightnow logs --workspace-id ID --workspace SLUG RUN_ID --follow --after=CURSOR",
+    example: "rightnow logs --workspace-id ID RUN_ID --follow --after=CURSOR",
   },
   "kit pull": {
     line: "Download a kit and check its signature and every file.",
     more: "Installs nothing. " + KIT_FOLDER_HELP + "\n" +
       "A single checked copy for this run can be reused without asking RightNow. Workspace checks and keys for servers always ask.\n" +
+      "RightNow limits the downloads of a run's kit in an hour. A folder that kit check finds whole needs no new one.\n" +
+      "A copy works on your other Linux machines with the same GPU type and engine version. Copy the exact kit folder whole, with its hidden files and file modes. It must belong to the user who runs rightnow there, and no other user may write to it. kit check, warm, verify and serve need no sign-in there.\n" +
+      "For a machine without internet, rightnow kit pack KIT_DIR makes one file of it.\n" +
+      "On Linux, rightnow update KIT_HOME --check --no-send reads whether the run has a newer kit. It switches nothing.\n" +
       "If the kit fails a check, the error code stays here unless you use --post.\n" +
-      "Allow outbound HTTPS on port 443 to www.rightnowai.co for access and storage.googleapis.com for the kit. Keep the download link private.",
+      "A kit that your own Python uses is put in folders closed for writing, so that nothing lands in it by accident. To remove one on Linux or macOS: chmod -R u+w FOLDER, then delete the folder.\n" +
+      "Allow outbound HTTPS on port 443 to www.rightnowai.co for access, and to kits.rightnowai.co and storage.googleapis.com for the kit. Keep the download link private.",
     arg: "RUN_ID",
     flags: { dir: ["DIR", "Kit home. Defaults to the current folder. Use a separate folder for each run."], gpu: ["KIND", "The GPU type whose kit to pull (default: the run's best fit)."],
       refresh: ["", "Ask RightNow for the current kit and check access even with a checked local copy."], ...DOWNLOAD_FLAGS,
@@ -1077,12 +1291,13 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     line: "Show the current and previous kits in a local kit home.",
     more: "Reads signed files and saved model metadata. No new verification runs. This does not check running services or hardware.\n" +
       "With permission, use --process on Linux to compare a local deploy record with the current and previous kit and model folders. A matching process cannot confirm which version serves traffic.\n" +
+      "A kit folder in that home is read as the home. One that no home names is read by itself.\n" +
       "To check a background verification on Linux, use the exact downloaded folder instead of the home.\nrightnow kit status KIT_DIR --progress",
     flags: {
       progress: ["", "Check the verification process with permission.\nUse the exact kit folder without --history or\n--process. This does not confirm a result."],
       "poll-after": ["SEC", "Wait 1 to 30 seconds before one status read.\nUse --progress or --process without --history.\nCtrl-C cancels only the status read."],
     },
-    arg: "KIT_HOME",
+    arg: "KIT_HOME or KIT_DIR",
   },
   "kit check": {
     line: "Check a pulled kit, and whether it fits this machine.",
@@ -1092,8 +1307,10 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   },
   "kit warm": { line: "Run the kit's warm step once, before traffic.", arg: "KIT_DIR", flags: { model: MODEL_DIR_FLAG, "allow-unread-gpus": UNREAD_GPUS_FLAG } },
   "kit verify": {
-    line: "Run the kit's verify: the engine without the kit, then with it.",
-    more: "Use idle GPUs for a new check. The example reads status or a saved result. Results stay local unless you use --post.\n" +
+    line: "Test on your own GPUs that the kit is faster and its answers hold.",
+    more: "To start one: rightnow kit verify --model MODEL_DIR KIT_DIR\n" +
+      "It runs your engine without the kit, then with it. A first look takes some minutes. --whole takes longer and is certain.\n" +
+      "Use idle GPUs for a new check. The example reads status or a saved result. Results stay local unless you use --post.\n" +
       "Saved results stay on the original machine under the same system account. Signing in to a workspace does not restore them.\n" +
       VERIFY_CACHE_HELP,
     arg: "KIT_DIR",
@@ -1101,6 +1318,12 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       model: MODEL_DIR_FLAG,
       "no-send": ["", "Keep this check local. Cannot be used with --post, --report-sha256 or --retry-report."],
       post: ["", "Send the numbers to the run."],
+      whole: ["", "The whole test, which also says how much faster for certain. Without it a kit gets a first look of a few minutes. An older kit has one test, the whole one."],
+      second: ["DIR", "Only for a kit that names a second model, as kit check says: the folder where you downloaded it. Give it once."],
+      beside: ["URL", "A first look beside your own server of the same model that runs on this machine already, such as http://127.0.0.1:8000. It runs on and gets made-up requests. You are asked first."],
+      "key-from": ["NAME", "With --beside, where your server asks for a key: the name of the variable that holds it, never the key."],
+      yes: ["", "With --beside, start without the question. Only for you, at your own terminal."],
+      agreed: ["CODE", "With --beside, only for a coding agent after your yes: the code that its first call gave. It counts once, within 24 hours."],
       last: ["", "Read progress or a saved result without measuring again. Use the same kit folder and --model. A running check keeps its reporting choice."],
       "report-sha256": ["SHA256", "With --last --post, send only the report you reviewed. Copy its SHA256 from the saved check."],
       "retry-report": ["", "Retry one unconfirmed send after reviewing the same report. Requires --last, --post, --model and --report-sha256."],
@@ -1111,10 +1334,12 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "as-root": AS_ROOT_FLAG,
     },
   },
-  "kit serve": { line: "Run the engine with the kit, in the foreground.", more: KIT_START_HELP, arg: "KIT_DIR [-- ENGINE_ARGS]...", flags: { ...KIT_RUN_FLAGS, "as-root": AS_ROOT_FLAG } },
+  "kit serve": { line: "Run the engine with the kit, in the foreground.", more: `${KIT_START_HELP}\n${KIT_ASK_HELP}`, arg: "KIT_DIR [-- ENGINE_ARGS]...", flags: { ...KIT_RUN_FLAGS, "as-root": AS_ROOT_FLAG, second: ["DIR", "Only for a kit that names a second model. Give it once, here or to kit verify."],
+    agreed: ["CODE", "Only in the line that a start gives you for a service,\nafter your yes to a start without the kit's check."] } },
   "kit rollback": {
-    line: "Run the stock engine in the foreground without the kit.",
-    more: "Stop the existing server before reusing its port.\n" +
+    line: "Go back from the kit to your own engine.",
+    more: "A kit with its own test starts nothing here: it prints the steps\nback to your own server or your own code.\nA kit of the older form runs the stock engine in the foreground.\n" +
+      "Stop the existing server before reusing its port.\n" +
       "To select the previous kit, see rightnow update --back --help.\n" + KIT_START_HELP,
     arg: "KIT_DIR [-- ENGINE_ARGS]...", flags: KIT_RUN_FLAGS,
   },
@@ -1124,7 +1349,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "Both stock and optimized pods run as a non-root user. Set a numeric user ID in the image with read access to both volumes and write access to /tmp.\n" +
       "An optimized kit also needs a signed rightnow CLI that supports kit verify --no-send. The 2.6.19 release lacks this flag.\n" +
       "For optimized pods, use a writable, root-owned /tmp with the sticky bit set and space for a private kit copy and caches. Let the pod create /tmp/rightnow.\n" +
-      "At every start, an optimized pod verifies a fresh copy locally on its GPUs before serving. If verification fails, that pod serves nothing. No stock fallback. Fix the volume or image before restarting.\n" +
+      "At every start, an optimized pod verifies a fresh copy locally on its GPUs before serving. If verification fails, that pod serves nothing, not even stock. (On one machine, kit serve --run serves stock after an engine upgrade.) Fix the volume or image before restarting.\n" +
       "The Service does not limit who can connect. Use a NetworkPolicy to restrict access to trusted clients.\n" +
       "Keep the kit and model volumes read-only. Keep credentials out of the manifest.\n" +
       "A stalled rollout does not roll back automatically. Record the current revision and keep its kit and model volumes unchanged.\n" +
@@ -1139,6 +1364,20 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       "kit-claim": ["CLAIM", "The volume claim with the kit folder (default rightnow-kit)."],
       "model-claim": ["CLAIM", "The volume claim with the weights (default rightnow-model)."],
     },
+  },
+  "kit pack": {
+    line: "Put a kit into one file for a computer without internet.",
+    more: "In the file: the kit as RightNow signed it, the rightnow program for that computer, and a page.\n" +
+      "The page has the one line that unpacks and checks the kit there, and lists what else to bring.\n" +
+      "The kit keeps its run permissions, also when you pack it on Windows.\n" +
+      "No sign-in, no key and no computer name goes in.\n" +
+      "The program comes from releases.rightnowai.co over HTTPS, and its signature is checked. Without that way out the kit is packed alone, and the answer says how to bring the program.",
+    arg: "RUN_ID or KIT_DIR",
+    flags: { out: ["FILE", "The file to write. Default: rightnow-kit-ID.tar here.\nA file that is there is never replaced."],
+      arch: ["ARCH", "x64 or arm64, where the kit does not say it. Default: x64."],
+      // This command has no --post, so its workspace checks name none.
+      workspace: ["SLUG", "Check the slug before downloading."],
+      "workspace-id": ["ID", "Check the original API workspace before downloading.\n" + READ_WORKSPACE_ID[1]] },
   },
   deploy: {
     more: KIT_FOLDER_HELP + "\n" +
@@ -1235,20 +1474,22 @@ export function groupInOrder(word: string): Command[] {
  * begin with version told it nothing. The person's yes comes before anything is sent, and Start stays the person's.
  */
 const START_HERE = [
-  { do: "Ask first. This sends nothing and needs no sign-in. Show the person data.ask word for word and wait for a yes.",
+  { do: "Read what can be ordered today. No sign-in.", run: "rightnow catalog --json" },
+  { do: "Ask. This sends nothing and needs no sign-in. Show the person data.ask word for word, ask in the same message what matters most to them, and wait for one yes to both.",
     run: "rightnow check ORG/NAME --gpu KIND --count N --dry-run --json" },
-  { do: "After the yes, check whether it fits and what it can cost at most. SHA is data.body_sha256 of the first answer. If the answer asks for a sign-in, run rightnow login --json, the person approves it, and then run the same check again. To order you always need one.",
+  { do: "After the yes, check whether it fits and what it can cost at most. SHA is data.body_sha256 of the first answer. If the answer asks for a sign-in, run rightnow login --json, the person approves it, and then run the same check again: it shows the workspace, and its next is the line to run after their yes. To order you always need one.",
     run: "rightnow check ORG/NAME --gpu KIND --count N --body-sha256 SHA --json" },
-  { do: "Run the line that this check gives in next, exactly as it is, after its own question to the person. It prepares a page. Only the person presses Start and pays there.",
-    run: "next[0].argv of the check" },
+  { do: "Run the rightnow optimize line that this check gives in next, exactly as it is, after its own question to the person. It prepares a page. Only the person presses Start and pays there. A kit line before it gets a kit that they already have.",
+    run: "the argv in next of the check that starts with rightnow optimize" },
 ] as const;
 const BEGIN = {
   start_here: START_HERE,
-  guide: "Each step in full, one at a time: rightnow guide --step 1 --json",
+  ...(OWN ? { on_their_own_gpus: OWN.OWN_START } : {}),
+  guide: "The whole way on one page: rightnow guide --json",
   for_people: "For text that a person reads, add --human.",
 } as const;
 
-/** `rightnow` alone, for an agent: the three steps, then what there is, one line each. The text is the same help as ever. */
+/** `rightnow` alone, for an agent: the first steps, then what there is, one line each. The text is the same help as ever. */
 export const firstAnswer = (): Result => ({ command: "help", text: helpText(), data: { ...BEGIN,
   commands: Object.fromEntries(HELP_GROUPS.map(g => [g.title, Object.fromEntries(g.items)])),
   details: "All commands with their options: rightnow --help --json. One command: rightnow COMMAND --help --json", version: VERSION } });
@@ -1372,14 +1613,15 @@ export function helpText(columns = helpWidth(), terminal = process.stdout.isTTY 
   return [
     ...wrap("Usage: rightnow [OPTIONS] COMMAND [ARGS]...", columns),
     "",
-    ...wrap("RightNow optimizes your model's kernels. Serve the kit on your own GPUs.", columns - 2).map((l) => `  ${l}`),
+    ...wrap("RightNow generates kernels for your model and your GPU. Yours to keep.", columns - 2).map((l) => `  ${l}`),
     ...wrap(SAME_CLI, columns - 2).map((l) => `  ${l}`),
+    ...labelled("  Today:   ", show("rightnow catalog"), columns),
+    ...wrap("What can be ordered: GPU types, how many, requests at once, goals.", columns - notes.length).map(l => notes + l),
     ...labelled("  Sign in: ", show("rightnow login"), columns),
     ...labelled("  Check:   ", example, columns),
     ...[
       "Sends your model ID and settings to RightNow. Creates no order.",
       'Shows "At most" and any reason the run cannot start.',
-      "rightnow catalog lists each KIND and N.",
       "On the GPU machine, --gpu here reads its KIND and N.",
       "Have a speed to reach? Add --target-ms MS --at-load LOAD.",
     ].flatMap((line) => wrap(line, columns - notes.length).map((l) => notes + l)),
@@ -1445,6 +1687,28 @@ export function groupHelp(word: string, columns = helpWidth()): string {
   ].join("\n");
 }
 
+/** The page of one command for a person at their own terminal: what it does, the line to type, then what they can choose. */
+function ownPage(cmd: HelpSubject, own: OwnPage, columns: number): string {
+  const named = own.groups.flatMap(([, flags]) => Object.keys(flags));
+  // An agent keeps a generated flag from the line it was given. A person types one too where the page names it.
+  const shown = cmd.params.filter((f) => !f.positional && (!f.generated || named.includes(f.name)) && !f.unoffered);
+  const key = (name: string, value: string) => `--${name}${value ? ` ${value}` : ""}`;
+  const groups = own.groups.map(([title, flags]) => ({ title, rows: Object.entries(flags).filter(([name]) => shown.some((f) => f.name === name)).map(([name, [value, text]]) => [key(name, value), text] as const) }))
+    .filter((g) => g.rows.length);
+  const rest = shown.filter((f) => !named.includes(f.name)).map((f) => [key(f.name, f.type === "boolean" ? "" : f.type === "number" ? "N" : f.name.toUpperCase().replace(/-/g, "_")), f.description.split(/(?<=\.) (?=[A-Z])/)[0]!] as const);
+  if (!groups.length) groups.push({ title: "Options:", rows: [] });
+  groups.at(-1)!.rows.push(...rest, HELP_ROW);
+  const width = Math.max(...groups.flatMap((g) => g.rows.map(([k]) => k.length)));
+  return [...wrap(`Usage: rightnow ${own.usage}`, columns), "",
+    ...own.says.flatMap((line) => wrap(line, columns - 2).map((l) => `  ${l}`)), "",
+    "Example:", exampleLine(ownLine(...own.example()), columns), "",
+    ...groups.flatMap((g, i) => [...(i ? [""] : []), g.title, ...keyRows(g.rows, columns, width)]),
+    ...(cmd.params.some((f) => f.generated) ? ["", ...agentOptions(cmd, columns)] : [])].join("\n");
+}
+/** Where the rest stands that no person types. */
+const agentOptions = (cmd: HelpSubject, columns: number): string[] =>
+  [...wrap("Every option, for a script or a coding agent:", columns), exampleLine(ownLine(...cmd.words, "--help", "--json"), columns)];
+
 /**
  * `rightnow run --help`: Usage with the argument and the flags it needs, the command's line, then one
  * column of options, each line wrapped under its own column within 80, and the example a person types. The agent's
@@ -1453,6 +1717,8 @@ export function groupHelp(word: string, columns = helpWidth()): string {
 export function commandHelp(cmd: HelpSubject, columns = helpWidth(), options: { mcpMode?: McpMode; selection?: Selection } = {}): string {
   const { selection } = options;
   const mode = cmd.words[0] === "mcp" && options.mcpMode !== "full" ? options.mcpMode : undefined;
+  const mine = personsScreen() && !selection && !mode, page = mine ? PERSON_HELP[cmd.words.join(" ")]?.own : undefined;
+  if (page) return ownPage(cmd, page, columns);
   const restricted = mode && mcpHelpSubject(mode);
   const params = selection?.params ?? restricted?.params ?? (cmd.words[0] === "mcp"
     ? cmd.params.filter(f => !RUN_ONLY_PARAMS.some(p => p.name === f.name)) : cmd.params);
@@ -1460,7 +1726,7 @@ export function commandHelp(cmd: HelpSubject, columns = helpWidth(), options: { 
   const own = (selection?.params && cmd.words[0] === "setup" ? undefined : person.flags) ?? {};
   const order = Object.keys(own);
   const rank = (f: Param) => (order.includes(f.name) ? order.indexOf(f.name) : order.length);
-  const flags = params.filter((x) => !x.positional).sort((a, b) => rank(a) - rank(b));
+  const flags = params.filter((x) => !x.positional && !x.unoffered && !(mine && x.generated)).sort((a, b) => rank(a) - rank(b));
   const pos = params.find((x) => x.positional);
   const value = (f: Param) => own[f.name]?.[0] ?? (f.type === "boolean" ? "" : f.enum?.length === 1 ? f.enum[0]! : f.type === "number" ? "N" : f.name.toUpperCase().replace(/-/g, "_"));
   const key = (f: Param) => `--${f.name}${value(f) ? ` ${value(f)}` : ""}`;
@@ -1522,11 +1788,12 @@ export function commandHelp(cmd: HelpSubject, columns = helpWidth(), options: { 
       "", "Read the first step offline", exampleLine(helpExample("rightnow guide --step 1", terminal), columns),
     ] : []),
     ...(cmd.words[0] === "run" && !selection ? ["", ...wrap("Wait up to 60 seconds for one change", columns),
-      exampleLine(helpExample("rightnow run --workspace-id ID --workspace SLUG RUN_ID --wait --timeout 60", terminal), columns)] : []),
+      exampleLine(helpExample("rightnow run --workspace-id ID RUN_ID --wait --timeout 60", terminal), columns)] : []),
     ...(cmd.words[0] === "completion" && !selection ? ["", "PowerShell:",
       exampleLine(helpExample("rightnow completion powershell --human", terminal), columns),
       ...wrap(powerShellNote, columns)] : []),
     ...(selection?.shell === "powershell" ? ["", ...wrap(powerShellNote, columns)] : []),
     ...(example ? ["", "Example:", exampleLine(example, columns)] : []),
+    ...(mine && params.some((x) => x.generated) ? ["", ...agentOptions(cmd, columns)] : []),
   ].join("\n");
 }

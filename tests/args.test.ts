@@ -172,7 +172,7 @@ describe("the global flags, help, --version and mcp", () => {
     expect(unscoped.doc?.error?.code).toBe("workspace_confirmation_required");
     // A person reads the whole command they typed, with the workspace named, never two loose flags.
     const person = await cli([...args.slice(0, -1), "--human"], { ...signedIn, CI: "false" });
-    expect(person.err + person.out).toMatch(/\n +rightnow check org\/model-7B --gpu b200 --count 1 --workspace \S+ --workspace-id \S+/);
+    expect(person.err + person.out).toMatch(/\n +rightnow check org\/model-7B --gpu b200 --count 1 --workspace-id \S+/);
     expect(api.checks).toEqual([]);
     const r = await cli([...args, ...workspace], signedIn);
     expect(r.doc?.command).toBe("check");
@@ -246,9 +246,9 @@ describe("a comma list PowerShell hands on as one word", () => {
   test("pairs with their own counts read back, and a device name is never two GPU types", () => {
     const pair = [{ gpu_kind: "b200", gpu_count: 1 }, { gpu_kind: "h200", gpu_count: 2 }];
     for (const value of ["b200:1,h200:2", "b200:1 h200:2", " b200:1  h200:2 ", "b200:1, h200:2"]) expect(candidatesOf(value, undefined), value).toEqual(pair);
-    for (const value of ["NVIDIA B200", "h100 sxm", "b200 h200"]) {
-      expect(() => candidatesOf(value, 1), value).toThrow(expect.objectContaining({ code: "usage", hint: expect.stringContaining("rightnow catalog") }));
-    }
+    expect(() => candidatesOf("b200 h200", 1)).toThrow(expect.objectContaining({ code: "usage", hint: expect.stringContaining("rightnow catalog") }));
+    // One card in several words is one card, in the shape of this machine's own.
+    for (const [value, gpu_kind] of [["NVIDIA B200", "b200"], ["h100 sxm", "h100-sxm"]] as const) expect(candidatesOf(value, 1), value).toEqual([{ gpu_kind, gpu_count: 1 }]);
     expect(() => candidatesOf("b200:1,,h200:2", undefined)).toThrow("Empty GPU choice.");
   });
 });

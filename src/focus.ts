@@ -1,0 +1,139 @@
+import { CliError } from "./core/errors.ts";
+import { ERRORS } from "./core/codes.ts";
+
+/**
+ * What the buyer wants a run to work on: up to five goals, the most important first, each with one number or none. A closed
+ * form on purpose. The person says it in words to their own coding agent, which turns the words into goals. No sentence of
+ * theirs goes to RightNow, so this CLI has no place for one. Which goals a run can aim for is RightNow's to say
+ * (`focus_offered` in GET /catalog): a goal opens there without a release of this CLI, and nothing is offered that a run
+ * could not measure.
+ */
+export interface Goal { goal: string; value: number | null }
+export interface GoalOffer { goal: string; says: string; unit: string | null; least: number | null; most: number | null }
+const CODE = /^[a-z][a-z_]{2,23}$/, MOST_GOALS = 5, MOST_NEW = 4;
+const num = (v: number): string => v.toLocaleString("en-US", { maximumFractionDigits: 3 });
+
+/** The words of a goal, the same as on the Start page: without a number, with one, and its unit. A goal that this CLI does not know yet is named by its code. */
+const WORDS: Readonly<Record<string, { none: string | null; with: (n: string, one: boolean) => string; unit: string }>> = {
+  whole_answer: { none: "answers finish sooner", with: n => `each answer is done within ${n} ms`, unit: "ms" },
+  first_word: { none: "the first word comes sooner", with: n => `the first word comes within ${n} ms`, unit: "ms" },
+  words_after: { none: "the words after it come faster", with: n => `at most ${n} ms for each word piece after the first`, unit: "ms a word piece" },
+  at_once: { none: null, with: (n, one) => `${n} ${one ? "request" : "requests"} at the same time`, unit: "requests" },
+  all_together: { none: "more requests a second", with: (n, one) => `${n} ${one ? "request" : "requests"} a second, all together`, unit: "requests a second" },
+  cost: { none: "each request costs less", with: n => `each request costs ${n}% less on these GPUs`, unit: "percent less" },
+  longest_text: { none: "texts as long as today", with: n => `texts of up to ${n} word pieces`, unit: "word pieces" },
+  less_memory: { none: "it needs less GPU memory", with: n => `at most ${n} GB of GPU memory`, unit: "GB" },
+  ready_sooner: { none: "the server is ready sooner after a start", with: n => `the server is ready within ${n} s of a start`, unit: "seconds" },
+};
+/** The goals that this version has words for. RightNow may take others: its catalog says which stand today. */
+export const GOALS: readonly string[] = Object.keys(WORDS);
+const plain = (goal: string): string => goal.replaceAll("_", " ");
+export function goalWords(g: Goal): string {
+  const w = Object.hasOwn(WORDS, g.goal) ? WORDS[g.goal]! : null;
+  return g.value === null ? w?.none ?? plain(g.goal) : w?.with(num(g.value), g.value === 1) ?? `${plain(g.goal)} ${num(g.value)}`;
+}
+
+/**
+ * What became of each goal, from the first minute of the run on: RightNow works it out in one place, so no page, mail or
+ * command comes to another figure. `start` is the original at its BEST settings, never as somebody runs it today. A goal
+ * without a number is never `reached`, it is better or it is not.
+ */
+export interface Reached extends Goal { start: number | null; ours: number | null; word: (typeof REACHED)[number] }
+const REACHED = ["reached", "nearer", "not_nearer", "not_measured"] as const;
+const figureOf = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= 1e12 ? v : null);
+export function readReached(v: unknown): Reached[] | null {
+  if (!Array.isArray(v)) return null;
+  const all: Reached[] = [];
+  for (const r of v.slice(0, MOST_GOALS)) {
+    const { goal, value, start, ours, word } = (typeof r === "object" && r !== null ? r : {}) as Record<string, unknown>;
+    if (typeof goal !== "string" || !CODE.test(goal) || all.some(a => a.goal === goal) || !(REACHED as readonly unknown[]).includes(word)) continue;
+    all.push({ goal, value: bound(value), start: figureOf(start), ours: figureOf(ours), word: word as Reached["word"] });
+  }
+  return all.length ? all : null;
+}
+/** A figure of a goal with its unit. One without a word of ours is its plain number. */
+function figure(goal: string, v: number): string {
+  if (goal === "cost") return `${num(Math.abs(v))}% ${v < 0 ? "more" : "less"} for each request`;
+  const unit = Object.hasOwn(WORDS, goal) ? WORDS[goal]!.unit : null;
+  return unit === null ? num(v) : `${num(v)} ${unit === "seconds" ? "s" : unit}`;
+}
+const cameOf = (g: Reached, ended: boolean): string => g.word === "reached" ? "reached" : g.word === "not_measured" ? (ended ? "not measured" : "not measured yet")
+  : g.value === null ? (g.word === "nearer" ? "better" : "no better") : g.word === "nearer" ? "nearer, not reached" : "not nearer";
+/** Under the result, in the buyer's order. The number of requests at once is what all is measured with, and no result of its own. */
+export const reachedRows = (all: readonly Reached[], ended: boolean): [string, string | null][] => all.flatMap((g, i): [string, string | null][] => [
+  [all.length > 1 ? `goal ${i + 1}` : "goal", g.goal === "at_once" && g.word !== "not_measured" ? goalWords(g) : `${goalWords(g)}: ${cameOf(g, ended)}`],
+  ...(g.goal !== "at_once" && g.ours !== null ? [["", `${figure(g.goal, g.ours)}${g.goal !== "cost" && g.start !== null ? `, the original at its best settings ${figure(g.goal, g.start)}` : ""}`] as [string, string]] : []),
+]);
+
+const notTaken = (which: string, message: string, offered?: readonly GoalOffer[], hint: string = ERRORS.focus_not_taken.next): CliError => new CliError("focus_not_taken", message, ERRORS.focus_not_taken.exit, hint,
+  { data: { which, ...(offered && { focus_offered: offered }) }, retry: false });
+/** `whole_answer,at_once:32`, the same writing as in the Start link. Anything else is refused before a request. */
+export function parseFocus(text: string | undefined): Goal[] | null {
+  if (text === undefined) return null;
+  const goals = text.split(",").map(item => {
+    const m = /^\s*([a-z][a-z_]{2,23})(?::(\d{1,9}(?:\.\d{1,3})?))?\s*$/.exec(item);
+    if (!m) throw new CliError("usage", "--focus takes goals with a number or none, the most important first: whole_answer,at_once:32.", "usage", "rightnow catalog --json shows the goals in data.focus_offered. It takes no sentence: turn the person's words into goals, and tell them what has no goal.");
+    return { goal: m[1]!, value: m[2] === undefined ? null : Number(m[2]) };
+  });
+  if (goals.length > MOST_GOALS) throw notTaken("too_many", `A run takes at most ${MOST_GOALS} goals.`);
+  if (new Set(goals.map(g => g.goal)).size !== goals.length) throw notTaken("twice", "Each goal stands once.");
+  return goals;
+}
+export const focusText = (goals: readonly Goal[]): string => goals.map(g => g.goal + (g.value === null ? "" : `:${g.value}`)).join(",");
+
+const bound = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+/** What RightNow's catalog says a run can aim for. Undefined: it says nothing of it, as every server before this one. */
+export function readFocusOffer(v: unknown): GoalOffer[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const all: GoalOffer[] = [];
+  for (const r of v.slice(0, 32)) {
+    if (typeof r !== "object" || r === null) continue;
+    const { goal, least, most } = r as Record<string, unknown>;
+    if (typeof goal !== "string" || !CODE.test(goal) || all.some(o => o.goal === goal)) continue;
+    const w = Object.hasOwn(WORDS, goal) ? WORDS[goal]! : null;
+    // A goal newer than this CLI is shown by its own letters: a few of them, never a page of a server's words.
+    if (!w && all.filter(o => o.unit === null).length >= MOST_NEW) continue;
+    all.push({ goal, says: w?.none ?? (w ? "more requests at the same time" : plain(goal)), unit: w?.unit ?? null, least: bound(least), most: bound(most) });
+  }
+  return all;
+}
+
+/** What a goal needs by its own meaning, whatever RightNow offers. */
+export function holdShape(goals: readonly Goal[], offered?: readonly GoalOffer[]): void {
+  for (const g of goals) {
+    if (g.value === null && Object.hasOwn(WORDS, g.goal) && WORDS[g.goal]!.none === null) throw notTaken("out_of_bounds", `${g.goal} needs a number, as ${g.goal}:32.`, offered);
+    // So many requests a second say nothing without how many are open.
+    if (g.goal === "all_together" && !goals.some(x => x.goal === "at_once")) throw notTaken("not_measured_here", "all_together goes with at_once, as at_once:32,all_together.", offered);
+  }
+}
+
+/** Holds the goals to what is offered, before anything is sent. RightNow holds them again. */
+export function holdFocus(goals: readonly Goal[], offered: readonly GoalOffer[] | undefined): void {
+  if (!offered?.length) throw notTaken("not_measured_here", "RightNow takes no goals of your own for a run today.", undefined, "Nothing was asked or charged. Run the same check without --focus: each answer is then made faster, as always.");
+  for (const g of goals) {
+    const o = offered.find(x => x.goal === g.goal);
+    if (!o) throw notTaken("unknown_goal", `A run cannot aim for ${g.goal} today.`, offered);
+    if (g.value !== null && (g.value < (o.least ?? 0) || g.value > (o.most ?? Infinity))) {
+      throw notTaken("out_of_bounds", `${g.goal} takes ${o.most === null ? `${num(o.least ?? 0)} or more` : `${num(o.least ?? 0)} to ${num(o.most)}`}${o.unit ? ` ${o.unit}` : ""}.`, offered);
+    }
+  }
+  holdShape(goals, offered);
+}
+
+/** No run takes an engine that somebody chose, with or without a sign-in, so nobody is sent to a sign-in to hear it. */
+export const NO_OWN_ENGINE = "Start takes no engine of your choice today. RightNow picks it, and the run's page names it.";
+/** Beside every goal that a run takes, wherever one is said. */
+export const NOT_A_PROMISE = "A goal, not a promise.";
+/** Said word for word before anybody opens the Start page. Pressing Start confirms it. */
+export const focusSay = (goals: readonly Goal[]): string =>
+  `This is what we will aim for: ${goals.length === 1 ? goalWords(goals[0]!) : goals.map((g, i) => `${i + 1}. ${goalWords(g)}`).join(", ")}. ${NOT_A_PROMISE} How exact the answers are stays as you chose.`;
+export const FOCUS_ASK = "What matters most to you here? Say it in your own words.";
+/** The same question beside the first one, in one message: whoever answers this alone has said yes to nothing. */
+export const FOCUS_BESIDE = `${FOCUS_ASK} I also need your yes or no to the first question.`;
+/** For a coding agent, beside the goals in the catalog. */
+export const FOCUS_STEP = `Ask the person, unless they have said it already: ${FOCUS_ASK} Turn the answer into the goals in data.focus_offered, the most important first, and add them to rightnow check as --focus GOAL:NUMBER,GOAL. ` +
+  "Never send their words. Say plainly which wish has no goal here. If they don't know, leave --focus out.";
+/** How many requests at once the goals name. That is what the run is measured at, as it is for a target. A goal without a number says nothing of it. */
+export const focusLoad = (goals: readonly Goal[] | null | undefined): number | null => goals?.find(g => g.goal === "at_once")?.value ?? null;
+/** Before the reference behind the #, like the rule for the answers. */
+export const withFocus = (link: string, goals: readonly Goal[] | null): string => (goals ? `${link}${link.includes("?") ? "&" : "?"}focus=${focusText(goals)}` : link);

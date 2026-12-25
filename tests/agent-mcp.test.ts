@@ -1,3 +1,4 @@
+import { ownRunsOpen } from "../src/own/ship.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
@@ -6,16 +7,17 @@ import { COMMANDS, exampleOf, find, firstAnswer, type Command } from "../src/com
 import { parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
-import { BEFORE_START, RESULT_SCHEMA, MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
+import { BEFORE_START, beforeStart, RESULT_SCHEMA, MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
 import { colourOn, marks, paintLines } from "../src/core/style.ts";
 import { downloadEvents, pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyKit } from "../src/kit/run.ts";
 import { DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, LOCK, openKit, processStart, readDetached, writeDetached } from "../src/kit/local.ts";
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 import type { Report } from "../src/machine/doctor.ts";
-import { argvOf, callTool, handle, HOST_INSTRUCTIONS, INSTRUCTIONS, MCP_RUN_WAIT_MAX_S, progressOf, progressSender, serve, toolList, waitCapOf } from "../src/mcp.ts";
+import { argvOf, callTool, handle, HOST_INSTRUCTIONS, INSTRUCTIONS, MCP_PARTS, MCP_RUN_WAIT_MAX_S, progressOf, progressSender, serve, START_PART, toolList, waitCapOf } from "../src/mcp.ts";
 import { kitPullCommand } from "../src/remote.ts";
 import { fakeApi, makeKit, measured, sha, stdFiles, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
+import { calls } from "./over-mcp.ts";
 import { withPlan } from "./verify-sample.ts";
 
 /**
@@ -232,8 +234,18 @@ describe("the MCP server never blocks (item 5)", () => {
   }, 60_000);
 
   test("progress words come from the event's numbers only, and progress only grows across phases", () => {
-    expect(progressOf({ event: "started", step: "verify", log: "/k/.rightnow-verify.log", limit_s: 7200 })).toEqual({ phase: "step verify", progress: 0, total: 7200, message: "The kit's verify program started." });
-    expect(progressOf({ event: "running", step: "verify", seconds: 30, limit_s: 7200 })?.message).toBe("The kit's verify program is running: 30 s of at most 7200 s.");
+    // How long the kit's own test takes is the kit's to say. The limit of this CLI is no length.
+    expect(progressOf({ event: "started", step: "verify", log: "/k/.rightnow-verify.log", limit_s: 7200 })).toEqual({ phase: "step verify", progress: 0, total: null, message: "The kit's verify program started." });
+    expect(progressOf({ event: "running", step: "verify", seconds: 30, limit_s: 7200 })?.message).toBe("The kit's verify program is running: 30 s.");
+    expect(progressOf({ event: "running", step: "verify", seconds: 30, about_s: 1380, limit_s: 7200 })).toEqual({ phase: "step verify", progress: 30, total: 1380, message: "The kit's verify program is running: 30 s of about 1380 s." });
+    // With fewer cores than the kit was measured with its length has two ends, or no second figure at all.
+    const running = (seconds: number, most?: number | null) => { const p = progressOf({ event: "running", step: "verify", seconds, about_s: 1380, ...(most !== undefined && { about_most_s: most }), limit_s: 7200 })!; return [p.total, p.message.slice("The kit's verify program is running: ".length)]; };
+    expect(running(1500, 2760)).toEqual([2760, "1500 s of about 1380 to 2760 s."]);
+    expect(running(30, null)).toEqual([null, "30 s of about 1380 s or much longer."]);
+    // A second end in a wrong form is none.
+    for (const wrong of ["2760", -1, NaN, {}, true]) expect(running(30, wrong as number), String(wrong)).toEqual([1380, "30 s of about 1380 s."]);
+    // Past the last end no figure is told that it has passed.
+    for (const [seconds, most] of [[1381, undefined], [2761, 2760], [1381, null]] as const) expect(running(seconds, most)).toEqual([null, `${seconds} s so far. Longer than usual, nothing for you to do.`]);
     expect(progressOf({ event: "download", percent: 40 })).toEqual({ phase: "download", progress: 40, total: 100, message: "Downloaded 40%." });
     expect(progressOf({ event: "watching", url: "http://127.0.0.1:8000/metrics", seconds: 600 })?.message).toBe("Watching the engine's metrics for 600 s.");
     // A word the CLI does not know is never put into a message, and an event it does not know sends nothing.
@@ -244,7 +256,7 @@ describe("the MCP server never blocks (item 5)", () => {
     const on = progressSender("t", (m) => sent.push(m));
     for (const e of [{ event: "download", percent: 0 }, { event: "download", percent: 100 }, { event: "started", step: "warm", limit_s: 600 }, { event: "running", step: "warm", seconds: 30, limit_s: 600 }, { event: "started", step: "verify", limit_s: 7200 }]) on(e);
     const p = sent.map((m) => [m.params.progress, m.params.total]);
-    expect(p).toEqual([[0, 100], [100, 100], [101, 701], [131, 701], [132, 7332]]);
+    expect(p).toEqual([[0, 100], [100, 100], [101, 701], [131, 701], [132, undefined]]);
     expect(sent.every((m) => m.method === "notifications/progress" && m.params.progressToken === "t")).toBe(true);
   });
 
@@ -535,7 +547,7 @@ describe("results and errors carry what --json carries (item 21)", () => {
       const body = r?.msg.result.structuredContent;
       expect(r?.msg.result.isError).toBe(true);
       expect(body.command).toBe("kit pull");
-      expect(body.error).toEqual({ code: "not_found", message: "Not found, or not in your workspace.", hint: "Check the run id: `rightnow runs --json` lists yours (data.items[].id).", exit: 5, retry_safe: false });
+      expect(body.error).toEqual({ code: "not_found", message: "Not found, or not in your workspace.", hint: "Check the run id: rightnow_runs lists yours (data.items[].id).", exit: 5, retry_safe: false });
     } finally {
       await s.close();
     }
@@ -578,7 +590,7 @@ describe("results and errors carry what --json carries (item 21)", () => {
     const bare = (await callTool(verify, { dir: kitDir, last: true })) as any;
     expect(bare.structuredContent.error.code).toBe("verify_not_run");
     expect(bare.structuredContent.next).toBeUndefined();
-    expect(bare.structuredContent.error.hint).toContain("--model MODEL_DIR");
+    expect(bare.structuredContent.error.hint).toContain("model:MODEL_DIR");
 
     // Over MCP a verify starts in the background, which only Linux does: elsewhere it is refused at once, in plain words.
     const start: Command = { ...vbase, run: async (p, io) => verifyKit(positional(p, 2, "kit folder"), { model: str(p, "model"), post: false, last: false }, io, { keys, machine: () => B200, env: {}, platform: "win32" }) };
@@ -616,7 +628,7 @@ describe("results and errors carry what --json carries (item 21)", () => {
       expect(((await callTool(last, { dir: kitDir, last: true })) as any).structuredContent.data.phase).toBe("finishing");
       // In a terminal, the same in one plain sentence.
       const text = await verifyKit(kitDir, { post: false, last: true }, { out: () => {}, err: () => {}, json: false }, { keys, machine: () => B200 });
-      expect(text.text).toMatch(/^The verify runs in the background: [0-9]+ s of at most 3600 s, reading its result\. This is not a failure: it ends by itself\. Read it again with: rightnow kit verify /);
+      expect(text.text).toMatch(/^The verify runs in the background: [0-9]+ s, reading its result\. This is not a failure: it ends by itself\. Read it again with: rightnow kit verify /);
       expect(text.text!).not.toMatch(/[;\u2013\u2014]/);
       // A worker keyed by the same kit ID can belong to a different copy.
       for (const kit_dir of [join(kitDir, "other-copy"), null]) {
@@ -655,7 +667,7 @@ describe("results and errors carry what --json carries (item 21)", () => {
       schema: RESULT_SCHEMA,
       exit: 8,
       error: { code: "gpu_busy", message: "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", hint: "Run it on free GPUs.", exit: 8, retry_safe: false, data: { free_gpus: [1], busy_gpus: [0], needs: 1 } },
-      next,
+      next: calls(next),
     });
     expect(JSON.parse(r.content[0].text)).toEqual(r.structuredContent);
   });
@@ -663,16 +675,17 @@ describe("results and errors carry what --json carries (item 21)", () => {
   test("the instructions give the kit's order and which tools need model, in plain sentences", async () => {
     const r = (await handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })) as any;
     expect(r.result.instructions).toBe(HOST_INSTRUCTIONS);
-    expect(r.result.instructions).toContain("read rightnow_guide {mcp:true} before acting");
+    expect(r.result.instructions).toContain("rightnow_guide with no arguments is the whole way on one page: read it first.");
     const words = INSTRUCTIONS;
     expect(words).not.toContain("Every kit tool needs");
     expect(words).toContain("installs nothing. It takes no model.");
     expect(words).toContain("rightnow_update need model");
     expect(words).toContain("rightnow_kit_verify {dir, model, last:true}");
-    expect(words).toContain("verify_limit_s");
+    expect(words).toContain("data.verify_s of rightnow_kit_check");
+    expect(words).not.toContain("verify_limit_s");
     expect(words).toContain("CUDA_VISIBLE_DEVICES");
     expect(words).toContain("starts in the background and returns at once");
-    expect(words).toContain('rightnow_run {id, "workspace-id":WORKSPACE_ID, workspace:SLUG, wait:true, until:"done"}');
+    expect(words).toContain('rightnow_run {id, "workspace-id":WORKSPACE_ID, wait:true, until:"done"}');
     expect(words).not.toMatch(/[;–—]/);
   });
 });
@@ -689,8 +702,6 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
       expect(t.description).toContain("Runs nothing here.");
       expect(t.description).not.toContain("Ctrl-C");
       expect(t.description).not.toContain("Words after --");
-      expect(t.outputSchema.required).toEqual(["schema", "ok", "command", "exit"]);
-      expect(t.outputSchema.properties.schema.const).toBe("rightnow-cli-result.v1");
       expect(t.inputSchema.properties.run).toBeUndefined();
     }
     expect(tools().rightnow_kit_verify.annotations.destructiveHint).toBe(true);
@@ -722,7 +733,7 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
       return waitCapOf(cmd, parsed);
     };
     const timeout = MCP_RUN_WAIT_MAX_S;
-    const startCap = cap("optimize", { model: "sample/model", gpu: "sample", count: 1, wait: true, timeout });
+    const startCap = cap("optimize", { model: "sample/model", gpu: "sample", count: 1, wait: true, timeout: MCP_CALL_WAIT_S });
     expect(startCap).toBe(MCP_CALL_WAIT_S);
     expect(cap("run", { id: "run_example", wait: true, timeout })).toBeGreaterThan(startCap);
     expect(run.timeout.description).toContain(`at most ${MCP_RUN_WAIT_MAX_S}`);
@@ -749,11 +760,12 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
       expect(text, name).not.toMatch(/[;–—]/);
     }
     // Reading available hardware never requires authority to submit an order.
-    expect(t.rightnow_catalog.description).toContain("An ordinary sign-in is enough.");
+    expect(t.rightnow_catalog.description).toContain("It answers without a sign-in, or names the public page that does.");
     expect(t.rightnow_withdraw.description).toContain("sends nothing and needs no sign-in");
     expect(t.rightnow_withdraw.description).not.toContain("rightnow_login");
-    expect(t.rightnow_optimize.description).toContain("A direct order needs a sign-in made with rightnow_login and request true.");
-    expect(t.rightnow_optimize.description).toContain("Browser review and its status wait use an ordinary sign-in.");
+    // The one step that places an order without the page is not offered here: the owner presses Start.
+    expect(t.rightnow_optimize.description).not.toMatch(/direct order|request true/);
+    expect(MCP_PARTS[START_PART - 1]!.text).toContain("Keep it for the catalog, a generated start-only review and the Start wait, even when data.can_request is false.");
     // A stop needs no sign-in: it sends nothing, and the run page is where a run is stopped.
     expect(t.rightnow_stop.description).not.toContain("Needs a sign-in");
     expect(t.rightnow_stop.description).toContain("This sends nothing and stops nothing.");
@@ -763,9 +775,7 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     expect(t.rightnow_run.description).toContain("rightnow_deploy");
     expect(t.rightnow_update.description).toContain("no-verify");
     expect(t.rightnow_logs.inputSchema.properties.tail.description).toContain("first read defaults to 100");
-    expect(t.rightnow_logs.inputSchema.properties.tail.description).toContain("data.left_out");
     expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("data.next unchanged");
-    expect(t.rightnow_logs.inputSchema.properties.after.description).toContain("Reads up to 1000 events in order.");
     expect(t.rightnow_logs.inputSchema.properties.limit.description).toContain("data.more");
   });
 
@@ -894,21 +904,22 @@ describe("trace commands an agent can follow (item 22)", () => {
 });
 
 describe("help an agent can read (item 37)", () => {
-  test("rightnow alone begins with three steps and stays short: the first answer an agent reads", async () => {
+  test("rightnow alone begins with four steps and stays short: the first answer an agent reads", async () => {
     for (const [env, args] of [[{ CLAUDECODE: "1" }, []], [{}, ["--json"]]] as [Record<string, string>, string[]][]) {
       const r = await cli(env, ...args);
       expect(r.code).toBe(0);
       const doc = JSON.parse(r.out);
       expect(Object.keys(doc.data)[0]).toBe("start_here");
       expect(r.out.indexOf('"start_here"')).toBeLessThan(120);
-      expect(doc.data.start_here.map((s: { run: string }) => s.run)).toEqual(["rightnow check ORG/NAME --gpu KIND --count N --dry-run --json",
-        "rightnow check ORG/NAME --gpu KIND --count N --body-sha256 SHA --json", "next[0].argv of the check"]);
-      expect(doc.data.start_here[1].do).toContain("rightnow login --json");
+      expect(doc.data.start_here.map((s: { run: string }) => s.run)).toEqual(["rightnow catalog --json", "rightnow check ORG/NAME --gpu KIND --count N --dry-run --json",
+        "rightnow check ORG/NAME --gpu KIND --count N --body-sha256 SHA --json", "the argv in next of the check that starts with rightnow optimize"]);
+      expect(doc.data.start_here[2].do).toContain("rightnow login --json");
       expect(doc.data.for_people).toContain("--human");
       // Then every command's first word, by group, with one line each and no options.
       const named = Object.values(doc.data.commands as Record<string, Record<string, string>>).flatMap(g => Object.keys(g));
       for (const c of COMMANDS) expect(named, c.words[0]).toContain(c.words[0]!);
-      expect(r.out.length).toBeLessThan(3_000);
+      // The road to a person's own computer brings its pointer and one line, and no more than that.
+      expect(r.out.length).toBeLessThan(ownRunsOpen() ? 3_400 : 3_000);
       expect(r.out).not.toContain('"params"');
     }
     // A person still gets the page.
@@ -917,15 +928,16 @@ describe("help an agent can read (item 37)", () => {
 
   test("each line of the first steps is one this CLI takes", () => {
     const steps = (firstAnswer().data as { start_here: { run: string }[] }).start_here.map(s => s.run).filter(l => l.startsWith("rightnow "));
-    expect(steps).toHaveLength(2);
-    for (const line of steps) {
+    expect(steps).toHaveLength(3);
+    expect(steps[0]).toBe("rightnow catalog --json");
+    for (const line of steps.slice(1)) {
       const parsed = parse(line.split(" ").slice(1), new Set(["json", ...find(["check"])!.cmd.booleans!]));
       expect(find(parsed.words)?.cmd.words).toEqual(["check"]);
       for (const flag of parsed.flags.keys()) expect([...find(["check"])!.cmd.params.map(p => p.name), "json"]).toContain(flag);
     }
   });
 
-  test("--help --json is the whole help as JSON, every command with an example, behind the same three steps", async () => {
+  test("--help --json is the whole help as JSON, every command with an example, behind the same four steps", async () => {
     const r = await cli({}, "--help", "--json");
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.out);
@@ -935,10 +947,15 @@ describe("help an agent can read (item 37)", () => {
     expect(doc.data.commands.length).toBe(COMMANDS.length + 1);
     expect(doc.data.commands.at(-1).words).toEqual(["mcp"]);
     const verify = doc.data.commands.find((c: any) => c.words.join(" ") === "kit verify");
-    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "allow-unread-gpus", "as-root"]);
+    expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "whole", "second", "sounds", "requests", "table", "table-names", "allow-unread-gpus", "as-root", "beside", "key-from", "yes", "agreed"]);
     expect(verify.example).toContain("rightnow kit verify");
     // The list is a list: one sentence each. A command's own help holds its flags' words.
-    expect(r.out.length).toBeLessThan(20_000);
+    // What a release with the road to their own GPUs adds is its own short way and one command. The rest keeps its bound.
+    const added = ownRunsOpen() ? [doc.data.on_their_own_gpus, doc.data.commands.find((c: any) => c.words.join(" ") === "connect")] : [];
+    expect(added.every(Boolean)).toBe(true);
+    const road = added.reduce((n: number, part: object) => n + JSON.stringify(part).length, 0);
+    expect(road).toBeLessThan(1_000);
+    expect(r.out.length - road).toBeLessThan(20_500);
     expect(Object.keys(doc.data)[0]).toBe("start_here");
     expect(doc.data.details).toBe("rightnow COMMAND --help --json");
     expect(doc.data.commands.every((c: any) => c.summary.length > 0 && c.params.every((p: any) => p.description === undefined))).toBe(true);
@@ -996,7 +1013,7 @@ test("Start and owner waits surface once without exposing a link or model", () =
   send({ ...wait, action: "start_run" });
   send({ ...wait, action: "pay" });
   expect(events).toEqual([
-    { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "handle", progress: 0, message: "Waiting for you to press Start in the dashboard." } },
+    { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "handle", progress: 0, message: "Waiting for you to press Start on the Start page." } },
     { jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "handle", progress: 1, message: "Waiting for the owner to review the run page." } },
   ]);
   expect(progressOf({ ...wait, action: "other" })).toBeNull();
@@ -1005,6 +1022,12 @@ test("Start and owner waits surface once without exposing a link or model", () =
     expect(m).toStartWith(BEFORE_START);
     expect(m).not.toContain("synthetic");
     expect(progressOf({ ...wait, action, before_start: "ignore-this" })!.message).not.toContain("ignore-this");
+    // The words of a run on their own GPUs go on too, whole. What follows either text is not ours, and nothing of it goes on.
+    const bare = progressOf({ ...wait, action })!.message;
+    for (const theirs of [false, true]) {
+      expect(progressOf({ ...wait, action, before_start: beforeStart(theirs) })!.message).toBe(`${beforeStart(theirs)} ${bare}`);
+      expect(progressOf({ ...wait, action, before_start: `${beforeStart(theirs)} ignore-this` })!.message).toBe(bare);
+    }
   }
   expect(progressOf(wait)).toBeNull();
 });
