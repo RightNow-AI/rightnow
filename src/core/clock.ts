@@ -18,6 +18,12 @@ export const RETRY_MOST_S = 86_400;
 export const RETRY_SLEEP_S = 3600;
 
 /**
+ * The draw that spreads the pauses between tries (0 to 1; api/client.ts spreadMs), so many machines that meet one outage do
+ * not all come back at the same instant. `asked`: RightNow named the pause. A test may set it, to read a pause exactly.
+ */
+export const spread = { draw: (_asked: boolean): number => Math.random() };
+
+/**
  * A span of whole seconds as a person reads it: 45 s, 10 min, 6 h, 1 min 30 s. Nothing is cut off, so "at most 1 min 30 s"
  * never reads as a shorter wait than the one that runs.
  */

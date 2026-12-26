@@ -1,3 +1,4 @@
+import { withSide } from "./core/whose-side.ts";
 import { CHECK_ACCESS, CHECK_CONSENT, forReader, GUIDE_TOPICS, KIT_CONSENT, LOGIN_DISPLAY, MCP_WAIT, MEASURE_CONSENT, OPEN_RUN, READ_CONSENT, RUN_CONSENT, RUN_STATUS, SAVED_COPY, SERVICE_CONSENT, START_ID, START_REVIEW, WAIT_IN_ALL } from "./agent/text.ts";
 import { GUIDE_CAPABILITIES, guideRequest } from "./agent/mcp-guide.ts";
 import { byDeadline } from "./api/client.ts";
@@ -10,16 +11,17 @@ import { CliError, describeUnexpected, usage } from "./core/errors.ts";
 import { ERRORS, isErrorCode } from "./core/codes.ts";
 import type { RunOnly } from "./core/run-only.ts";
 import { forOrder, lostStart } from "./core/human.ts";
-import { beforeStartOf, errorBody, NEWS_TOLD, resultBody, showFirstOverMcp, STILL_WAITING, type AfterPress, type AgentEvent, type Io, type Next } from "./core/output.ts";
+import { beforeStartOf, errorBody, NEWS_TOLD, nextLine, resultBody, showFirstOverMcp, STILL_WAITING, type AfterPress, type AgentEvent, type Io, type Next } from "./core/output.ts";
 import { NOT_ANSWERED, saysWhenSlow } from "./core/slow.ts";
 import { VERSION } from "./core/version.ts";
 import { checkPreview, COMPARISON_FLAGS, previewGoalHint, previewParams, selectedRunStatus } from "./remote.ts";
+import { ONE_MODEL } from "./models/road.ts";
 import { MCP_CALL_WAIT_S, MCP_RUN_WAIT_MAX_S } from "./core/waits.ts";
 import { stagePhrase } from "./run-live.ts";
 import { workSays, workStep } from "./run-agent.ts";
 import { readStepTime, stepSays, type StepTime } from "./run-usual.ts";
 import { CATALOG_LISTS } from "./known-words.ts";
-import { toolCalls, type ToolForm } from "./mcp-words.ts";
+import { shellLines, toolCalls, type ToolForm } from "./mcp-words.ts";
 import { stopBackground, windowCall, type WindowState } from "./trace/background.ts";
 import { WarmSession } from "./kit/warm-session.ts";
 import { longerThanTold, PAST, timeWords, type CheckTime } from "./kit/step-time.ts";
@@ -158,7 +160,7 @@ const PAGE_SCOPE = { id: "", workspace: "", "workspace-id": "" };
 const EXPECT_KIT = "Kit ID selected on the run. If it changed, stop and review the run.";
 const COMPARISON = {
   model: "Hugging Face model, org/name.",
-  gpu: "1 to 4 types as rightnow_catalog names them, comma separated, with count or each as kind:N. here reads this machine's GPUs and sends their type and number, for an unlisted one also maker, name, memory, free memory and free disk: only with permission, never in a preview or a reviewed call.",
+  gpu: "1 to 4 types as rightnow_catalog names them, comma separated, with count or each as kind:N. here reads this machine's GPUs and sends their type and number, for an unlisted one also maker, name, type, memory, free memory and free disk: only with permission. Alone with dry-run it sends nothing.",
   count: "For types without :N. Optional for here.",
   revision: "Only if chosen: the full 40 lowercase hex commit.",
   preference: "From rightnow_catalog (default speed_per_user).",
@@ -215,10 +217,11 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   },
   rightnow_doctor: {
     dependentRequired: { "kit-dir": ["for"] },
-    description: "Ask first. Read this machine: GPUs and their use, driver, engine, systemd, disk, user, Linux Python 3. Sends nothing. With for, read data.for.verdict and data.for.fix_first.",
+    description: "Ask first. Read this machine: GPUs and their use, driver, engine, disk, user, Python 3. Sends nothing. With for, read data.for.",
     params: {
       for: "Model ID: is this machine ready for it? Reads the local cache and no network.",
       "kit-dir": "Ask first. Existing absolute folder whose drive to read.",
+      network: "Alone: RightNow addresses this network blocks.",
     },
   },
   rightnow_gpu_test: {
@@ -311,11 +314,11 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   // The folder the host started the server in is no place to put a kit by chance: the call names one.
   rightnow_kit_pull: {
     required: ["dir"],
-    description: "Ask first. Download a run's kit, check its signature and every file, and unpack it. Installs nothing. data.local_only true: a checked copy was reused, without asking RightNow. Sends no error code unless post is true.",
+    description: "Ask first. Download a run's kit on any computer, check signature and files, unpack it. Installs and starts nothing. data.after_check: lines for their program. data.local_only true: a checked copy was reused, without asking RightNow. Sends no error code unless post is true.",
     params: {
       ...SHARE_KIT, ...SCOPE,
       id: "",
-      dir: "Absolute kit home on the GPU machine. Keep data.kit_dir for this exact copy.",
+      dir: "Absolute kit home. Keep data.kit_dir.",
       gpu: "GPU type whose kit to pull (default the run's best fit).",
       "expect-kit": EXPECT_KIT,
       refresh: "Ask for the current kit even with a checked copy.",
@@ -327,7 +330,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   // set in callTool from code: no other argument lifts it.
   rightnow_run: {
     dependentRequired: { timeout: ["wait"], until: ["wait"], "run-model-sha256": ["revision"] },
-    description: "Read one run's GPUs, state, measurements, kit and page. Read data.changed with wait, data.outcome with until done. For a ready kit, use next for rightnow_kit_pull or rightnow_deploy on Linux GPUs. Stop unless the original workspace slug and API ID match.",
+    description: "Read one run's GPUs, state, measurements, kit and page. Read data.changed with wait, data.outcome with until done. Ready kit: do data.next_step (rightnow_deploy, rightnow_kit_pull). Stop unless the original workspace slug and API ID match.",
     params: {
       ...SCOPE,
       id: "",
@@ -370,7 +373,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "table-names": "With table, only if the person asks: the examples' names too.",
       beside: "A first look beside the server that already runs here, as http://127.0.0.1:8000. It gets made-up requests. The first call only gives data.ask, the question for the person. No figure of this look is sent.",
       "key-from": "With beside: the name of the variable that holds that server's key, never the key.",
-      agreed: "With beside, only after the person said yes to data.ask: the code that call gave as agreed.",
+      agreed: "data.agreed, only after the person said yes to data.ask.",
     },
   },
   // Over MCP the update's verify always starts in the background, and its switches are the tool's arguments.
@@ -439,7 +442,8 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   rightnow_optimize: {
     // A reviewed request carries both values. A direct request can omit both.
     dependentRequired: {
-      "workspace-id": ["check-sha256"],
+      // The digest of a list of models stands in that one's place.
+      ...(ONE_MODEL ? { "workspace-id": ["check-sha256"] } : {}),
       "check-sha256": ["workspace-id"],
       "start-sha256": ["check-sha256"],
       "start-attempt": ["wait", "start-sha256", "check-sha256", "workspace-id"],
@@ -573,6 +577,12 @@ const RESULTS = [
   "For rightnow_run and rightnow_logs, use rightnow_whoami data.workspace.id for WORKSPACE_ID and data.workspace.slug for SLUG. Keep both on every wait and continuation. The browser link has a separate workspace ID. Use generated arguments over examples. Keep revision, run-model-sha256, run-page-sha256 and run-settings when supplied on every rightnow_run call, even on another machine. Never add them to rightnow_logs or kit tools. Keep status-only true when supplied, read once without waiting and stop. A review read never authorizes another step. Confirm the same model and any expected data.hf_revision before acting. If the check fails, stop and keep the last confirmed cursor.",
 ].join(" ");
 
+/** Sentences about a wait inside one connection, which a shell line cannot make: they go to a host that lists its tools. */
+const SESSION_WARM = [
+  "For standalone rightnow_kit_warm, ask before setting session-warm:true with the exact absolute kit and model folders. Use only data.poll on this same connection after data.poll_after_s. Match the original warm_id and folders. This warms once and stops on disconnect. Never restart to read status. ",
+  "Without that option, standalone warm runs inside the call. ",
+] as const;
+
 // The rest is read on demand (rightnow_guide {mcp:true}). In the opening it cost every session its place, and a host that
 // shows only the first part of a server's instructions never showed it at all.
 interface GuidePart { title: string; text: string }
@@ -600,14 +610,14 @@ const REFERENCE = [
   `A trace is optional. It is a local summary of the traffic. It stays on this machine, and no run reads it. Make one only with the person's yes: rightnow_trace_import from a log they name, or rightnow_trace_metrics, which reads the engine's /metrics twice to generate synthetic rows. When a file is ready, check data.fields for source, arrivals and counts. For estimated log counts set counts to estimated. A stored zero can mean that the cache count was unknown. rightnow_trace_record needs their client pointed at it, which only the person does. A window that may fill a ${MCP_CALL_WAIT_S} s call, including up to 10 s for outstanding recorded replies, returns at once with data.state watching or recording. Call the same tool with the same arguments again while it reads so, until data.file names the trace. Review the summary with rightnow_trace_check and a sample with rightnow_trace_show. Both give the same data.sha256 for the same trace. The average uses the saved rows, and stream flags can be defaults. A trace holds numbers and a few fixed words (timings, token counts, the kind of serving engine), never a prompt or an output. rightnow_runs lists the runs.`,
   ), part("The kit, step by step",
   "For separate kit steps, apply the same choice to download, GPU use and sharing. Use rightnow_kit_pull {id, dir, expect-kit:KIT_ID, workspace-id:WORKSPACE_ID} for a checked download. Use the workspace ID from the original sign-in. Stop on a mismatch. Keep the exact data.kit_dir for every step, never its parent or a wildcard. After the pull, call rightnow_kit_check. If data.verify_blocked is present, stop. For cli_outdated, keep the kit and any saved result. Ask before updating the CLI, then check the same folder with a compatible version. If data.fits.engine is the string 'false', stop before warming, verifying or serving. Show data.order.engine and data.order.engine_version. Never guess an installation source. Check the same folders again with the matching build. Follow next for rightnow_kit_warm only when kit_check says warm is true, then rightnow_kit_verify and show the person the numbers. With data.private_model, call rightnow_kit_verify first: its next names rightnow_kit_warm once it passed, then rightnow_kit_serve. rightnow_kit_pull downloads a finished kit and checks it, and installs nothing. It takes no model. For a cluster without internet, mirror the image of rightnow_kit_manifest first. In rightnow_kit_check, model names the folder. The string data.model_matches compares its name with the revision. A matching GPU and engine do not confirm the weights, answers or speed. rightnow_kit_warm, rightnow_kit_verify, rightnow_kit_serve, rightnow_kit_rollback and rightnow_update need model: the absolute folder with the weights. Without it they take RIGHTNOW_MODEL_DIR, then MODEL, and rightnow_kit_check looks in the Hugging Face cache too.",
-  "rightnow_kit_warm and rightnow_kit_verify run the kit's own programs on this machine's GPU: require kit approval for both steps. A warm step can take minutes. Ask before warming and verifying a public kit in the background after disconnect. Only with approval set background-warm:true on the initial rightnow_deploy or a rightnow_update check. Follow the returned read-only poll. Never repeat deploy or update to check progress. For standalone rightnow_kit_warm, ask before setting session-warm:true with the exact absolute kit and model folders. Use only data.poll on this same connection after data.poll_after_s. Match the original warm_id and folders. This warms once and stops on disconnect. Never restart to read status. A finished warm-up describes that attempt only. It grants no permission to verify or serve. Without that option, standalone warm runs inside the call. A private kit warms only after its own verify passed. If your host cancels a foreground warm, it stops and the same call starts it over. If your host drops the call without a cancel, the warm runs on here, and the same call is refused (call_running) until it ends. Before starting a long warm, choose one approved route. A fresh shell command can start work again. Preserve the exact folders and any GPU selection. Use --post on deploy and update only when reporting was approved. If a call was interrupted, check the original work before doing anything else. rightnow_kit_verify starts the engine twice. How long it takes is data.verify_s of rightnow_kit_check, up to data.verify_most_s where that stands (null there: or much longer). Where verify_s is null the kit names no length, so say none. Over MCP it starts in the background and returns at once. Then call rightnow_kit_verify {dir, model, last:true} every minute or so: data.state is running while it runs, with data.seconds and data.phase. Once it ends, the same call returns the numbers, or the error that ended it. If last:true finds no saved result, confirm the original machine, system account, cache and kit copy. For status in a shell use rightnow kit verify KIT_DIR --model MODEL_DIR --last --json. Only a new check uses --detach.",
+  "rightnow_kit_warm and rightnow_kit_verify run the kit's own programs on this machine's GPU: require kit approval for both steps. A warm step can take minutes. Ask before warming and verifying a public kit in the background after disconnect. Only with approval set background-warm:true on the initial rightnow_deploy or a rightnow_update check. Follow the returned read-only poll. Never repeat deploy or update to check progress. " + SESSION_WARM[0] + "A finished warm-up describes that attempt only. It grants no permission to verify or serve. " + SESSION_WARM[1] + "A private kit warms only after its own verify passed. If your host cancels a foreground warm, it stops and the same call starts it over. If your host drops the call without a cancel, the warm runs on here, and the same call is refused (call_running) until it ends. Before starting a long warm, choose one approved route. A fresh shell command can start work again. Preserve the exact folders and any GPU selection. Use --post on deploy and update only when reporting was approved. If a call was interrupted, check the original work before doing anything else. rightnow_kit_verify starts the engine twice. How long it takes is data.verify_s of rightnow_kit_check, up to data.verify_most_s where that stands (null there: or much longer). Where verify_s is null the kit names no length, so say none. Over MCP it starts in the background and returns at once. Then call rightnow_kit_verify {dir, model, last:true} every minute or so: data.state is running while it runs, with data.seconds and data.phase. Once it ends, the same call returns the numbers, or the error that ended it. If last:true finds no saved result, confirm the original machine, system account, cache and kit copy. For status in a shell use rightnow kit verify KIT_DIR --model MODEL_DIR --last --json. Only a new check uses --detach.",
   "A rightnow_kit_verify call sends nothing unless post is true. Include model on every last:true call. For a running check, data.post_unrecorded true means the reporting choice is unknown. Otherwise data.post true means reporting was requested for this kit ID. False means no request was recorded. Neither confirms receipt or authorizes a resend. Once the check ends, last:true reads a saved result. It takes no new measurements. Stop on copy_unconfirmed or verify_not_run. With a kit key, skip Send and report recovery. Otherwise offer a first Send only if next names the same kit, model and report with post true. Show the person data.body first. Never resend automatically on post_unconfirmed. A run read cannot confirm a report. After any retry_after_s wait, review the saved check again. Only if post_recovery is review_required and the person approves one retry, add \"retry-report\":true to the approved Send. Keep the workspace, run, folders and digest. The CLI requires the original key and identical bytes. A conflict stops recovery. Only with explicit permission to send this report to this run use rightnow_kit_verify {dir, model, workspace:SLUG, \"workspace-id\":WORKSPACE_ID, last:true, post:true, \"report-sha256\":data.sha256}. Never substitute a new digest. Use the same verified kit folder and model directory every time.",
   "rightnow_kit_serve and rightnow_kit_rollback run nothing here: they return data.line for the person's own process manager. An optimized kit serves only after its own verify passed on that model folder: until then data.verify_needed says why, and the person's start of the line refuses (start_refused). Give only data.line: an optimized kit has no engine line, and after the double dash its engine takes only a host and a port. Offer the serve line only when the latest rightnow_kit_verify result lists rightnow_kit_serve in next. Otherwise show the person why it did not pass (data.priced.missing, data.verdict, data.program.verdict, data.serve_withheld). Keep the exact verified kit folder. Serve and rollback stay on that kit after an update. With a kit key, skip every rightnow_update call, including checks and rollback. Otherwise ask separately before rightnow_update takes the run's newest kit. While verifying, check status with rightnow_kit_verify {dir:data.new_kit.dir, model, last:true}. Use the approved model folder. Continuing the update can switch kits.",
   "A tool call cannot choose the GPUs (it cannot set CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES), so one warm or verify runs on them at a time here. On gpu_busy, follow its hint: run the line it gives in a shell, or wait for the step it names to end, or give it to the person. On gpu_unread, ask the person: \"Are these GPUs idle, with no engine or server running on them?\" Only on their clear yes, call the same tool again with allow_unread_gpus true. If they say no or are not sure, stop: nothing was started.",
   ), part("Update and go back",
-  "A rightnow_update check is a read. Include the approved dir and model. Show the current and offered kit IDs. Use data.take.arguments unchanged only after approval to download and verify on idle GPUs. If data.prior_check exists, read it with next. A new verification requires data.retry_check and separate approval. Stop if missing or refused. Ask separately before switching. A kit is switched to, forward or back, only after its own verify passed on that model folder: start_refused otherwise, and nothing switches. Ask separately before reporting. Use post:true (--post in a shell) only when approved. Without it an update sends nothing. A running verification keeps its original choice.",
-  "Keep data.finish from the original update separate from progress. For rightnow_kit_verify, post_unrecorded means the reporting choice is unknown. Show the completed result. Only after it passes on the intended machine and the person approves switching, call rightnow_update with data.finish.arguments unchanged. Stop if missing or refused. Never substitute a new update.",
-  "Only with an ordinary sign-in, begin an update rollback by inspecting the kit home with rightnow_update and check:true. When a child folder was inspected, data.home_selection describes the actual home. Ask before restoring the reviewed pair. Use its current.dir as dir, back:true, its previous.kit_id as expect-previous and the previous kit's verified model folder. Stop if either selection is missing or changes. Never repeat an unguarded swap. No running process changes. Check the GPU before Serve: with an unknown GPU only the exact checked optimized selection comes back, and a private kit needs its own pass on that folder. no-verify skips only the fresh check: the warm step can still run.",
+  "A rightnow_update check is a read. Include the approved dir and model. Show the current and offered kit IDs. Use data.take unchanged only after approval to download and verify on idle GPUs. If data.prior_check exists, read it with next. A new verification requires data.retry_check and separate approval. Stop if missing or refused. Ask separately before switching. A kit is switched to, forward or back, only after its own verify passed on that model folder: start_refused otherwise, and nothing switches. Ask separately before reporting. Use post:true (in a shell the flag of that name) only when approved. Without it an update sends nothing. A running verification keeps its original choice.",
+  "Keep data.finish from the original update separate from progress. For rightnow_kit_verify, post_unrecorded means the reporting choice is unknown. Show the completed result. Only after it passes on the intended machine and the person approves switching, use data.finish unchanged. Stop if missing or refused. Never substitute a new update.",
+  "Only with an ordinary sign-in, begin an update rollback by inspecting the kit home with rightnow_update {check:true}. When a child folder was inspected, data.home_selection describes the actual home. Ask before restoring the reviewed pair. Use its current.dir as dir, back:true, its previous.kit_id as expect-previous and the previous kit's verified model folder. Stop if either selection is missing or changes. Never repeat an unguarded swap. No running process changes. Check the GPU before Serve: with an unknown GPU only the exact checked optimized selection comes back, and a private kit needs its own pass on that folder. no-verify skips only the fresh check: the warm step can still run.",
   ), part("Waiting",
   `These general waits apply only outside review. When a run must move before the next step, call rightnow_run {id, "workspace-id":WORKSPACE_ID, wait:true}, and call it again while data.changed and data.settled are false, ${WAIT_IN_ALL}. To wait for the end: ${MCP_WAIT} Without a link, give its ID and workspace. A run read names that wait while a step is the person's. When your host lets one tool call run longer, give timeout (at most ${MCP_RUN_WAIT_MAX_S}) and one call waits that long. Give less for a client with a shorter deadline. Progress updates do not extend the deadline.`,
   ),
@@ -650,9 +660,13 @@ function requiredOf(c: Command): string[] {
   return toolParams(c).filter((p) => p.required || more.includes(p.name)).map(argName);
 }
 
-/** A flag as a tool argument: of the tools named first, else of any tool that takes a flag of that name. */
-function paramOf(flag: string, ...first: Command[]): Param | undefined {
-  for (const c of [...first, ...COMMANDS.filter((x) => !x.shellOnly)]) {
+/** The tools that a host is shown, by name. undefined: every tool, which is what `rightnow mcp --all` lists. */
+export type Shown = ReadonlySet<string> | undefined;
+const isShown = (c: Command, shown: Shown): boolean => !c.shellOnly && (shown === undefined || shown.has(toolName(c)));
+
+/** A flag as a tool argument: of the tools named first, else of any tool on the host's list that takes a flag of that name. */
+function paramOf(flag: string, shown: Shown, ...first: Command[]): Param | undefined {
+  for (const c of [...first, ...COMMANDS.filter((x) => isShown(x, shown))]) {
     const p = toolParams(c).find((q) => q.name === flag);
     if (p) return p;
   }
@@ -660,37 +674,51 @@ function paramOf(flag: string, ...first: Command[]): Param | undefined {
 }
 
 /** A flag as its tool argument says it: the argument's name, and a switch as that name set true. */
-const flagWords = (flag: string, m: string, ...first: Command[]): string => {
-  const p = paramOf(flag, ...first);
+const flagWords = (flag: string, m: string, shown: Shown, ...first: Command[]): string => {
+  const p = paramOf(flag, shown, ...first);
   return p === undefined ? m : p.type === "boolean" ? `${argName(p)} true` : argName(p);
 };
 
-let forms: readonly ToolForm[] | undefined;
-/** Every command's words, the longest first, with its tool and the arguments that tool takes. */
-function toolForms(): readonly ToolForm[] {
-  return forms ??= COMMANDS.map((c): ToolForm => ({
-    words: c.words.join(" "), tool: c.shellOnly ? null : toolName(c),
+const forms = new Map<Shown, readonly ToolForm[]>();
+/** Every command's words, the longest first, with its tool and the arguments that tool takes. A tool that the host does not list keeps its line. */
+function toolForms(shown: Shown): readonly ToolForm[] {
+  const have = forms.get(shown);
+  if (have) return have;
+  const made = COMMANDS.map((c): ToolForm => ({
+    words: c.words.join(" "), tool: isShown(c, shown) ? toolName(c) : null, ...(!c.shellOnly && !isShown(c, shown) && { unlisted: toolName(c) }),
     flags: new Map((c.shellOnly ? [] : toolParams(c)).map((p) => [p.name, { name: argName(p), type: p.type }])),
     positional: c.params.find((p) => p.positional)?.name,
-  })).sort((a, b) => b.words.length - a.words.length);
+  // The line that starts this server is no command of the list, and it stays a line with its flags.
+  })).concat({ words: "mcp", tool: null, flags: new Map(), positional: undefined }).sort((a, b) => b.words.length - a.words.length);
+  forms.set(shown, made);
+  return made;
+}
+
+/** A text for the tools of this host: a command line is its call, and what the host does not list is a line for a shell. */
+function hostWords(text: string, shown: Shown, prose?: (text: string) => string): string {
+  if (shown === undefined) return toolCalls(text, toolForms(shown), prose);
+  const own = SESSION_WARM.reduce((t, s) => t.replace(s, ""), text);
+  return shellLines(toolCalls(own, toolForms(shown), prose), toolForms(shown));
 }
 
 const FLAG = /--([a-z][a-z0-9-]*)/g;
 
 /** A refusal's sentence as a tool reads it: a flag is named as its tool argument (--count is count). */
-export function argWords(text: string, c: Command): string {
-  return toolCalls(text, toolForms(), (t) => t.replace(FLAG, (m, f: string) => {
-    const p = paramOf(f, c);
+export function argWords(text: string, c: Command, shown?: Shown): string {
+  return hostWords(text, shown, (t) => t.replace(FLAG, (m, f: string) => {
+    const p = paramOf(f, shown, c);
     return p === undefined ? m : argName(p);
   }));
 }
 
 /** What to do, as a tool's argument says it: a command line is its tool call, and a switch is its argument set true. */
-export const callWords = (text: string, ...c: Command[]): string =>
-  toolCalls(text, toolForms(), (t) => t.replace(FLAG, (m, f: string) => flagWords(f, m, ...c)));
+export const callWords = (text: string, ...c: Command[]): string => callWordsFor(undefined, text, ...c);
+/** The same for a host that is shown some of the tools. */
+export const callWordsFor = (shown: Shown, text: string, ...c: Command[]): string =>
+  hostWords(text, shown, (t) => t.replace(FLAG, (m, f: string) => flagWords(f, m, shown, ...c)));
 
 /** The bare words of a command with its flags after them, as a description names one: kit verify --last --post. */
-const bareLine = (): RegExp => new RegExp(`(?<![a-z_-]|rightnow )(${toolForms().filter((f) => f.tool).map((f) => f.words).join("|")})(?= --[a-z])`, "g");
+const bareLine = (): RegExp => new RegExp(`(?<![a-z_-]|rightnow )(${toolForms(undefined).filter((f) => f.tool).map((f) => f.words).join("|")})(?= --[a-z])`, "g");
 
 /**
  * A text written for a terminal, as a tool's argument says it: a command line names its tool (`rightnow runs --json`
@@ -698,8 +726,8 @@ const bareLine = (): RegExp => new RegExp(`(?<![a-z_-]|rightnow )(${toolForms().
  * MCP every result is JSON and an error is read by error.code. A line for the person's own shell, with a placeholder
  * (rightnow kit serve <dir>), stays a shell line.
  */
-export function toolWords(text: string, c: Command): string {
-  return callWords(text
+export function toolWords(text: string, c: Command, shown?: Shown): string {
+  return callWordsFor(shown, text
     .replace(/Under --json, /g, "")
     .replace(bareLine(), "rightnow $1"), c)
     .replace(/\(([a-z_]+), exit [0-9]+\)/g, "($1)")
@@ -711,16 +739,16 @@ const AS_IT_IS = /^(?:say|ask|link|code|action|argv|command|line|lines|start_her
 /** The texts of data that tell the agent what to do. A flag in any other one can be an engine's own. */
 const TELLS = /(?:^|_)(?:step|why|note|notes|notice|reason|hint|guide|never|fragment|contents)$/;
 
-/** A result as an MCP host reads it: every command line that its texts name is the tool call that does the same. */
-export function toolBody(body: Record<string, unknown>): Record<string, unknown> {
+/** A result as an MCP host reads it: every command line that its texts name is the tool call that does the same. `shown`: the tools on its list. */
+export function toolBody(body: Record<string, unknown>, shown?: Shown): Record<string, unknown> {
   const c = COMMANDS.filter((x) => x.words.join(" ") === body.command);
   const outside = new Set(Array.isArray(body.untrusted) ? body.untrusted as string[] : []);
   const said = (v: unknown, path: string, tells: boolean): unknown => {
     if (outside.has(path)) return v;
-    if (typeof v === "string") return tells ? callWords(v, ...c) : toolCalls(v, toolForms());
+    if (typeof v === "string") return tells ? callWordsFor(shown, v, ...c) : hostWords(v, shown);
     if (Array.isArray(v)) return v.map((x, i) => said(x, `${path}[${i}]`, tells));
     if (v === null || typeof v !== "object") return v;
-    if ("tool" in v && "arguments" in v) return typedStep(v);
+    if ("tool" in v && "arguments" in v) return typedStep(v, shown);
     return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, AS_IT_IS.test(k)
       ? x : said(x, `${path}.${k}`, tells && path.startsWith("human") || TELLS.test(k))]));
   };
@@ -730,16 +758,18 @@ export function toolBody(body: Record<string, unknown>): Record<string, unknown>
     // The step for after the person's word keeps its line beside the call, and what the person reads first stays as it is.
     const after = (body.human as { after_they_pressed?: AfterPress }).after_they_pressed;
     if (after) {
-      (out.human as Record<string, unknown>).after_they_pressed = after.tool ? { command: after.command, ...typedStep(after) as object } : after;
-      out.show_first = showFirstOverMcp(String(body.show_first), after);
+      // A tool that the host does not list leaves the line alone, in both places.
+      const { command } = after, then: AfterPress = after.tool && lists(after.tool, shown) ? after : { command };
+      (out.human as Record<string, unknown>).after_they_pressed = then.tool ? { command, ...typedStep(then, shown) as object } : then;
+      out.show_first = showFirstOverMcp(String(body.show_first), then);
     }
   }
   const e = body.error as Record<string, unknown> | null | undefined;
   if (e) {
-    out.error = { ...e, ...(typeof e.message === "string" && { message: c[0] ? argWords(e.message, c[0]) : e.message }),
-      ...(typeof e.hint === "string" && { hint: callWords(e.hint, ...c) }), ...("data" in e && { data: said(e.data, "error.data", false) }) };
+    out.error = { ...e, ...(typeof e.message === "string" && { message: c[0] ? argWords(e.message, c[0], shown) : e.message }),
+      ...(typeof e.hint === "string" && { hint: callWordsFor(shown, e.hint, ...c) }), ...("data" in e && { data: said(e.data, "error.data", false) }) };
   }
-  if (Array.isArray(body.next)) out.next = body.next.map(typedStep);
+  if (Array.isArray(body.next)) out.next = body.next.map(n => typedStep(n, shown));
   // A shell ends such a wait with the number of a failure to reach RightNow. A tool has no exit, so ok true never stands beside one.
   if (body.ok === true && (body.exit_means === STILL_WAITING || body.exit_means === NEWS_TOLD)) out.exit = 0;
   return out;
@@ -778,10 +808,49 @@ function destroys(c: Command): boolean {
 /** The tools of a host that may only look (mcp --read-only): each one its own list marks as reading, and no other. */
 export const readTools = (): Command[] => COMMANDS.filter((c) => !c.shellOnly && readsOnly(c));
 
+/**
+ * The tools of the way: sign in, check, the Start page, the run, the kit in the person's program and its check. They are the
+ * ones that a step of our guides names (page.md and start.md of src/agent, and the guide for a run on the person's own
+ * computer), and tests/mcp-way-list.test.ts reads them there. `runs` stands beside them: it is the next step after a page
+ * that somebody prepared for the person who pays. `kit pull` is on it for an agent that has tools alone, on a computer without the
+ * GPUs: it downloads and checks, starts nothing, and its answer has the lines for the person's program. A host pays for each tool of a list in every session, so `rightnow mcp`
+ * lists these alone.
+ */
+const WAY: ReadonlySet<string> = new Set(["version", "guide", "catalog", "doctor", "bench", "check", "login", "whoami", "optimize", "run", "runs", "deploy", "kit_pull", "kit_verify"].map(t => "rightnow_" + t));
+/** What `rightnow mcp` serves, by identity: it lists the tools of the way, and any other that only reads still answers. */
+export const WAY_LIST: readonly Command[] = COMMANDS.filter(c => WAY.has(toolName(c)));
+/** The tools that a registry shows its host, where it answers to more than it lists. */
+const shownOf = (registry: Registry): Shown => registry === WAY_LIST ? WAY : undefined;
+/** The commands that a registry knows. The usual list refuses those that it does not show and that do more than read (notListed). */
+const answersOf = (registry: readonly Command[]): readonly Command[] => registry === WAY_LIST ? COMMANDS : registry;
+const lists = (tool: string, shown: Shown): boolean => shown === undefined || shown.has(tool);
+
+/**
+ * A host decides by the marks in its list whether it asks its person first. For a tool that it never listed it may ask
+ * nobody, so a server starts none of those that changes, sends or costs something. One that is marked as reading answers.
+ * A command for a shell alone is no tool of any list and has its own refusal, which repeats nothing of the call.
+ */
+const unasked = (c: Command, shown: Shown): boolean => !c.shellOnly && !isShown(c, shown) && !readsOnly(c);
+
+/** The refusal of such a call. Its line has the call's own arguments where a shell takes them all, else it is the command's help. */
+function notListed(c: Command, args: unknown): CliError {
+  let argv = [...c.words, "--help"];
+  try {
+    const given = argvOf(c, args as Record<string, unknown>), only = toolParams(c).filter(p => !c.params.includes(p));
+    if (!only.some(p => Object.hasOwn(args as object, argName(p)))) argv = [...given, "--json"];
+  } catch { /* The arguments fit no line. */ }
+  return new CliError("tool_not_listed", "This tool can change, send or cost something, and this server does not list it. Your host may not have asked the person first, so nothing was started.", "refused",
+    `Ask the person first. With their yes, start this server as rightnow mcp --all, which lists it, or run this line in a shell: ${nextLine({ argv: ["rightnow", ...argv], tool: null, arguments: {} }, true)}`);
+}
+
+/** How a host with the short list reaches everything else. */
+const THE_REST = "This list holds the tools of the way from the check to the kit. Every other command is a line for a shell on this computer, with --json at its end. Ask before each one that reads files, measures, downloads, changes or sends something, and run it only within the permissions already given. Without a shell, show the person the line and stop. There an argument is a flag: check:true is --check. A step in next with argv and tool null is such a line. Started as `rightnow mcp --all`, this server lists every command as a tool.";
+
 /** A version check needs no sign-in, machine inspection or deployment advice.
  * Keep all consent and recovery instructions whenever an operational tool is present. */
 function discoveryInstructions(commands: readonly Command[]): string {
   if (commands === COMMANDS) return HOST_INSTRUCTIONS;
+  if (commands === WAY_LIST) return callWordsFor(WAY, HOST_INSTRUCTIONS) + " " + THE_REST;
   const available = commands.filter(c => !c.shellOnly);
   if (!available.length) return "No RightNow tools are available here. Stop if you need one. Keep the current permissions.";
   const version = COMMANDS.find(c => toolName(c) === "rightnow_version");
@@ -839,7 +908,7 @@ const previewOnly = (c: Command): boolean => ordersOrChecks(c) && c.sendsOut ===
 /** Describe the arguments a host can supply. The command remains responsible for
  * value-dependent checks, such as duplicate GPU choices and wait limits.
  * A restricted view must not expose the full tool's absent arguments. */
-function inputSchema(c: Command, o: McpOverride): Json {
+function inputSchema(c: Command, o: McpOverride, shown: Shown): Json {
   const required = requiredOf(c);
   const order = ordersOrChecks(c);
   const local = previewOnly(c);
@@ -852,7 +921,7 @@ function inputSchema(c: Command, o: McpOverride): Json {
     const choices = o.choices?.[p.name] ?? p.enum;
     properties[name] = {
       type: integer ? "integer" : p.type,
-      ...(words && { description: toolWords(words, c) }),
+      ...(words && { description: toolWords(words, c, shown) }),
       ...(choices ? { enum: [...choices] } : {}),
       ...(local && name === "gpu" ? { not: noLocalProbe } : {}),
       ...(order && name === "dry-run" ? { const: true } : {}),
@@ -877,13 +946,14 @@ function inputSchema(c: Command, o: McpOverride): Json {
 }
 
 export function toolList(commands: readonly Command[] = COMMANDS): Json[] {
+  const shown = shownOf(commands);
   return commands.filter((c) => !c.shellOnly).map((c) => {
     const o = MCP_OVERRIDES[toolName(c)] ?? {};
     const readOnly = readsOnly(c);
     return {
       name: toolName(c),
-      description: toolWords((previewOnly(c) ? undefined : o.description) ?? c.summary, c),
-      inputSchema: inputSchema(c, o),
+      description: toolWords((previewOnly(c) ? undefined : o.description) ?? c.summary, c, shown),
+      inputSchema: inputSchema(c, o, shown),
       annotations: { readOnlyHint: readOnly, destructiveHint: destroys(c), openWorldHint: c.sendsOut !== false },
     };
   }) as Json[];
@@ -1030,6 +1100,8 @@ export interface CallContext {
   onEvent?: (e: AgentEvent) => void;
   /** Tests only: a shorter wait cap than waitCapOf gives. serve() never sets it, and no argument reaches it. */
   waitCapS?: number;
+  /** The tools on this host's list, when it is shorter than what the server answers to. */
+  shown?: Shown;
 }
 
 /** A line for a person, on stderr. A host that stopped reading it never ends a call. */
@@ -1046,8 +1118,8 @@ function toStderr(line: string): void {
  * lose the whole answer with a short sentence there. Most hosts give the model one of the two, so an answer is kept small
  * itself: no step twice, a long list as its range, a long text in parts.
  */
-function toolResult(body: Record<string, unknown>, isError: boolean): Json {
-  const said = toolBody(body);
+function toolResult(body: Record<string, unknown>, isError: boolean, shown?: Shown): Json {
+  const said = toolBody(body, shown);
   return { content: [{ type: "text", text: JSON.stringify(said) }], structuredContent: said, isError } as Json;
 }
 
@@ -1061,13 +1133,15 @@ const NEXT_NUMBER = /^[0-9]+(\.[0-9]+)?$/;
  * A next step as its tool's schema types it, so a client that checks a call against the schema takes it as it is: a
  * numeric argument still supplied as text becomes a number, and a flag whose tool argument has another name
  * (allow_unread_gpus) gets that name. The tool and its arguments are the whole step. argv is there only where no tool
- * does it, for the person's own shell.
+ * does it, for the person's own shell, and where the host does not list the tool, for the agent's.
  */
-function typedStep(step: unknown): unknown {
+function typedStep(step: unknown, shown?: Shown): unknown {
   if (typeof step !== "object" || step === null) return step;
   const n = step as Next;
   const cmd = COMMANDS.find((c) => !c.shellOnly && toolName(c) === n.tool);
   if (!cmd || typeof n.arguments !== "object" || n.arguments === null) return step;
+  // A step without a line, the status of a warm-up in this connection, comes only where every tool is listed.
+  if (!isShown(cmd, shown) && Array.isArray(n.argv)) return { argv: n.argv, tool: null, arguments: {}, ...(n.run_on !== undefined && { run_on: n.run_on }) };
   const args: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(n.arguments)) {
     const p = toolParams(cmd).find((q) => argName(q) === k) ?? toolParams(cmd).find((q) => q.name === k);
@@ -1084,9 +1158,9 @@ function typedStep(step: unknown): unknown {
 const endsWithInput = (cmd: Command): boolean => readsOnly(cmd) || toolName(cmd) === "rightnow_check";
 
 /** The answer of a read or a check that the end of the input stopped: a host that closes its end first and then reads gets one for each call. */
-const inputEnded = (cmd: Command): Json => toolResult(errorBody(cmd.words.join(" "), new CliError("call_cancelled",
+const inputEnded = (cmd: Command, shown: Shown): Json => toolResult(errorBody(cmd.words.join(" "), new CliError("call_cancelled",
   "The input of this server ended before the answer came, so this call was stopped.", "stopped",
-  "This call started nothing and charged nothing. Start the server again and keep its input open until the answer is there.")), true);
+  "This call started nothing and charged nothing. Start the server again and keep its input open until the answer is there.")), true, shown);
 
 /**
  * Run one tool: the command's JSON as the result, or its error as a tool error (isError), with the command's name, the
@@ -1094,6 +1168,8 @@ const inputEnded = (cmd: Command): Json => toolResult(errorBody(cmd.words.join("
  */
 export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {}): Promise<Json> {
   const command = cmd.words.join(" ");
+  const answer = (body: Record<string, unknown>, isError: boolean): Json => toolResult(body, isError, ctx.shown);
+  if (unasked(cmd, ctx.shown)) return answer(errorBody(command, notListed(cmd, args), { retry: false }), true);
   let argv: string[];
   try {
     if (typeof args !== "object" || args === null || Array.isArray(args)) throw usage("The arguments must be an object.");
@@ -1101,7 +1177,7 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
   } catch (e) {
     const err = e instanceof CliError ? e : usage("The arguments do not fit this tool.");
     const allowed = takes(cmd, args);
-    return toolResult(errorBody(command, new CliError(err.code, err.message, err.exit, err.hint ? `${err.hint} ${allowed}` : allowed)), true);
+    return answer(errorBody(command, new CliError(err.code, err.message, err.exit, err.hint ? `${err.hint} ${allowed}` : allowed)), true);
   }
   let workspace: string | undefined;
   let flags: Parsed["flags"] | undefined;
@@ -1127,7 +1203,7 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
     const end = Date.now() + waitCapS * 1000, stop = endsWithInput(cmd) ? ctx.signal : undefined;
     if (command === "kit status" && parsed.flags.has("warm-id")) {
       if (!ctx.warm) throw usage("Read the warm-up on its original MCP connection.");
-      return toolResult(resultBody(ctx.warm.read(parsed.words[2]!, parsed.flags.get("warm-id") as string)), false);
+      return answer(resultBody(ctx.warm.read(parsed.words[2]!, parsed.flags.get("warm-id") as string)), false);
     }
     if (command === "kit warm") {
       if (parsed.flags.delete("session-warm")) {
@@ -1136,22 +1212,22 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
           const local: Io = { entry: "mcp", json: true, sessionWarm: true, signal, out: io.out, err: io.err, onEvent: () => {} };
           return runWithProfile(profile, local, () => cmd.run(parsed, local));
         }, ctx.signal);
-        return toolResult(resultBody(result), false);
+        return answer(resultBody(result), false);
       }
       ctx.warm?.beforeForeground();
     }
     // A trace window may outlast one call: it runs on in this server, and the same call reads it (trace/background.ts).
     const window = MCP_OVERRIDES[toolName(cmd)]?.window;
-    if (window) return toolResult(resultBody(await byDeadline(end, () => windowCall(cmd, parsed, args as Record<string, unknown>, io, window), stop)), false);
-    return toolResult(resultBody(await byDeadline(end, () => saysWhenSlow(command, parsed, io, () => runWithProfile(profile, io, () => cmd.run(parsed, io))), stop)), false);
+    if (window) return answer(resultBody(await byDeadline(end, () => windowCall(cmd, parsed, args as Record<string, unknown>, io, window), stop)), false);
+    return answer(resultBody(await byDeadline(end, () => saysWhenSlow(command, parsed, io, () => runWithProfile(profile, io, () => cmd.run(parsed, io))), stop)), false);
   } catch (e) {
     // A tool that orders signs in again with a sign-in that may order (request:true), in the call's workspace.
-    const err = describeUnexpected(e);
+    const err = await withSide(describeUnexpected(e), { signal: ctx.signal });
     const named = command === "guide" && err.code === "usage"
       ? new CliError(err.code, err.message, err.exit, SHORT_GUIDE, { next: err.next, data: err.data, human: err.human }) : err;
     // The command itself adds the short address that came with a confirmed ID (core/read-workspace.ts, remote.ts orderAsk).
     const confirmed = flags?.get("workspace");
-    return toolResult(errorBody(command, forOrder(named, cmd.words, workspace ?? (typeof confirmed === "string" ? confirmed : undefined), flags)), true);
+    return answer(errorBody(command, forOrder(named, cmd.words, workspace ?? (typeof confirmed === "string" ? confirmed : undefined), flags)), true);
   }
 }
 
@@ -1170,6 +1246,8 @@ type ReadView = {
 };
 type Registry = readonly Command[] | ReadView;
 const isView = (registry: Registry): registry is ReadView => !Array.isArray(registry);
+/** Whether the host is offered the guide's steps and prompts: with every tool in reach, listed or not. */
+const guides = (registry: Registry): boolean => registry === COMMANDS || registry === WAY_LIST;
 
 /** A separate, closed tool list for a host that has permission to plan only.
  * Reuse the typed flags and the local builder. Never dispatch to the network
@@ -1277,7 +1355,7 @@ export async function handle(req: Req, ctx: CallContext = {}, registry: Registry
     case "initialize": {
       return reply({
         protocolVersion: negotiatedProtocol(req),
-        capabilities: { tools: { listChanged: false }, ...(registry === COMMANDS && GUIDE_CAPABILITIES) },
+        capabilities: { tools: { listChanged: false }, ...(guides(registry) && GUIDE_CAPABILITIES) },
         serverInfo: { name: "rightnow", title: "RightNow", version: VERSION },
         instructions: isView(registry) ? registry.instructions : discoveryInstructions(registry),
       });
@@ -1312,12 +1390,12 @@ export async function handle(req: Req, ctx: CallContext = {}, registry: Registry
         if (!names.some(n => n === name)) return fail(-32602, unknownTool(name, names));
         return reply(await registry.call(name, argumentsOf(req), ctx.signal));
       }
-      const cmd = registry.find((c) => !c.shellOnly && toolName(c) === name);
+      const cmd = answersOf(registry).find((c) => !c.shellOnly && toolName(c) === name);
       if (!cmd) return fail(-32602, unknownTool(name, registry.filter((c) => !c.shellOnly).map(toolName)));
-      return reply(await callTool(cmd, argumentsOf(req), ctx));
+      return reply(await callTool(cmd, argumentsOf(req), { ...ctx, shown: shownOf(registry) }));
     }
     default: {
-      const guide = registry === COMMANDS && guideRequest(req.method, req.params, callWords);
+      const guide = guides(registry) && guideRequest(req.method, req.params, (text) => callWordsFor(shownOf(registry), text));
       return guide ? { jsonrpc: "2.0", id: req.id, ...guide } : fail(-32601, "Method not found.");
     }
   }
@@ -1518,10 +1596,10 @@ export function idOfEdges(head: string, tail: string): string | number | null {
 
 /**
  * The server on input and write. Serve either the supplied commands or one
- * explicitly granted read view. A view owns no background operations.
+ * explicitly granted read view. A view owns no background operations. `note`: what the first answer to a tool call says once.
  */
-export async function serve(input: AsyncIterable<Uint8Array> = Bun.stdin.stream(), write: (line: string) => void = toStdout, registry: Registry = COMMANDS): Promise<number> {
-  const commands = isView(registry) ? [] : registry;
+export async function serve(input: AsyncIterable<Uint8Array> = Bun.stdin.stream(), write: (line: string) => void = toStdout, registry: Registry = COMMANDS, note: (() => string | null) | null = null): Promise<number> {
+  const commands = isView(registry) ? [] : answersOf(registry), shown = shownOf(registry);
   const warm = new WarmSession();
   let protocol = PROTOCOLS[0]!;
   const decoder = new TextDecoder();
@@ -1551,6 +1629,17 @@ export async function serve(input: AsyncIterable<Uint8Array> = Bun.stdin.stream(
   /** Calls that change something, running now, by tool and arguments, with each one's stop: a retry never runs twice at once. */
   const changing = new Map<string, AbortSignal>();
 
+  /** The first answer that a tool gives carries the note, both copies of it alike. A refused request is no answer of a tool. */
+  const noted = (msg: Json | undefined): Json | undefined => {
+    const result = (msg as { result?: { structuredContent?: Record<string, unknown> } } | undefined)?.result;
+    if (note === null || !result?.structuredContent) return msg;
+    const words = note();
+    note = null;
+    if (words === null) return msg;
+    const { ok, show_first, ...rest } = result.structuredContent, said = { ok, ...(show_first !== undefined && { show_first }), note: words, ...rest };
+    return { ...(msg as object), result: { ...result, content: [{ type: "text", text: JSON.stringify(said) }], structuredContent: said } } as Json;
+  };
+
   /** A tools/call: its answer once it ends (undefined when it was cancelled), or a refusal at once. */
   const start = (req: Req & { id: string | number }): Json | Promise<Json | undefined> => {
     const id = req.id;
@@ -1560,7 +1649,7 @@ export async function serve(input: AsyncIterable<Uint8Array> = Bun.stdin.stream(
     const args = argumentsOf(req);
     // Preserve independent queries and stop waiting when the host leaves.
     const query = cmd !== undefined && endsWithInput(cmd);
-    const key = cmd && !query ? callKey(cmd, args) : null;
+    const key = cmd && !query && !unasked(cmd, shown) ? callKey(cmd, args) : null;
     const held = key !== null ? changing.get(key) : undefined;
     if (held !== undefined) {
       // A duplicate cannot know whether the order or report reached RightNow, even after cancellation.
@@ -1591,7 +1680,7 @@ export async function serve(input: AsyncIterable<Uint8Array> = Bun.stdin.stream(
         busy = new CliError("call_running", message, "refused", held.aborted
           ? "Call it again in a few seconds if you still need it." : "It answers when it ends. Call it again after that if you still need to.");
       }
-      return { jsonrpc: "2.0", id, result: toolResult(errorBody(cmd!.words.join(" "), busy, read ? undefined : { retry: false }), true) };
+      return { jsonrpc: "2.0", id, result: toolResult(errorBody(cmd!.words.join(" "), busy, read ? undefined : { retry: false }), true, shown) };
     }
     const meta = req.params?._meta as { progressToken?: unknown } | undefined;
     const token = typeof meta?.progressToken === "string" ||
@@ -1613,10 +1702,10 @@ export async function serve(input: AsyncIterable<Uint8Array> = Bun.stdin.stream(
         if (key !== null) changing.delete(key);
         // A cancelled call gets no answer (the spec's rule). One that the end of the input stopped gets one: what it had
         // read, a refusal that did come, or that it was stopped.
-        if (!stop.signal.aborted) return msg;
+        if (!stop.signal.aborted) return noted(msg);
         if (cancelled) return undefined;
         const code = (msg as { result?: { structuredContent?: { error?: { code?: unknown } } } } | undefined)?.result?.structuredContent?.error?.code;
-        return cmd && (msg === undefined || code === "network" || code === "call_cancelled") ? { jsonrpc: "2.0", id, result: inputEnded(cmd) } : msg;
+        return cmd && (msg === undefined || code === "network" || code === "call_cancelled") ? { jsonrpc: "2.0", id, result: inputEnded(cmd, shown) } : msg;
       });
     // Nothing after a call has settled may end the server, which other calls still run in.
     running.set(id, { stop, done: ends.then(ignore, ignore), stopOnClose: isView(registry) || query });

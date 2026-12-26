@@ -8,6 +8,9 @@
  *
  * A line that no tool can do stays as it is: a command without a tool (setup, profile), a flag for a person's own terminal
  * (--watch, --start --yes), a template (<folder>, [OPTIONS]). The person types those.
+ *
+ * A host can list fewer tools than this server answers to (src/mcp.ts WAY_LIST). A line of a command that it does not list
+ * stays a line too and ends with --json, and a sentence that names such a tool gets the line in its place (shellLines).
  */
 export interface ToolArgument {
   /** Its name in a tool call. */
@@ -17,8 +20,10 @@ export interface ToolArgument {
 export interface ToolForm {
   /** The command's own words, "kit verify". */
   words: string;
-  /** null: a command for a person's own terminal, so its line stays. */
+  /** null: a command for a person's own terminal, or one whose tool this host does not list, so its line stays. */
   tool: string | null;
+  /** The tool that this host does not list. The agent runs the line in a shell, so the line asks for JSON. */
+  unlisted?: string;
   /** By the flag's name, without its dashes. */
   flags: ReadonlyMap<string, ToolArgument>;
   /** The argument that a shell takes without a flag. */
@@ -72,14 +77,14 @@ function wordAt(text: string, at: number): { word: string; end: number } | null 
 
 /**
  * The call for the line that starts at `at`, just after the program's name, and where the line ends. null: no tool does
- * it, so the line stays, up to `end`.
+ * it, so the line stays, up to `end`. `json`: it is an agent's line that does not ask for JSON yet.
  */
-function lineAt(text: string, at: number, forms: readonly ToolForm[]): { call: string | null; end: number } {
+function lineAt(text: string, at: number, forms: readonly ToolForm[]): { call: string | null; end: number; json: boolean } {
   const rest = text.slice(at + 1);
   const form = forms.find((f) => rest.startsWith(f.words) && !/^[A-Za-z0-9_-]/.test(rest.slice(f.words.length)));
   let end = form ? at + 1 + form.words.length : at;
-  let own = form !== undefined && form.tool !== null;
-  let positional = false;
+  let own = form !== undefined && (form.tool ?? form.unlisted) != null;
+  let positional = false, asked = false;
   const args: Argument[] = [];
   for (let next = wordAt(text, end); next; next = wordAt(text, end)) {
     const stop = SENTENCE.exec(next.word)?.[0].length ?? 0;
@@ -102,8 +107,9 @@ function lineAt(text: string, at: number, forms: readonly ToolForm[]): { call: s
           end = after!.end - cut;
           if (cut) break;
         } else args.push([p.name]);
-      } else if (flag[1] === "news-exit" && / 0(?![^ `.,;:)])/.test(text.slice(end, end + 3))) end += 2; // A shell's exit code, and a tool call has none.
-      else if (flag[1] !== "json") own = false;
+      } else if (flag[1] === "json") asked = true;
+      else if (flag[1] === "news-exit" && / 0(?![^ `.,;:)])/.test(text.slice(end, end + 3))) end += 2; // A shell's exit code, and a tool call has none.
+      else own = false;
     } else if (/^[<[$>|]/.test(word) || word === "&&") {
       own = false;
       end = next.end - stop;
@@ -114,7 +120,7 @@ function lineAt(text: string, at: number, forms: readonly ToolForm[]): { call: s
     } else break;
     if (stop) break;
   }
-  return { call: own && form?.tool ? callText(form.tool, args) : null, end };
+  return { call: own && form?.tool ? callText(form.tool, args) : null, end, json: own && form?.unlisted !== undefined && !asked };
 }
 
 /**
@@ -141,8 +147,52 @@ export function toolCalls(text: string, forms: readonly ToolForm[], prose: (text
     const call = SHELL_SETTING.test(text.slice(0, start)) ? null : line.call;
     // A line in backticks loses them with its shell form.
     const ticked = call !== null && start > from && text[start - 1] === "`" && text[line.end] === "`";
-    out += between(ticked ? start - 1 : start) + (call ?? text.slice(start, line.end));
+    out += between(ticked ? start - 1 : start) + (call ?? text.slice(start, line.end) + (line.json ? " --json" : ""));
     from = ticked ? line.end + 1 : line.end;
   }
   return out + between(text.length);
+}
+
+/** One argument of a call as a sentence writes it: dir, last:true, "workspace-id":WORKSPACE_ID. */
+const ONE_ARGUMENT = /^\s*(?:"([a-z][a-z0-9_-]*)"|([A-Za-z_][A-Za-z0-9_-]*))(?:\s*:\s*("[A-Za-z0-9_.:/-]+"|[A-Za-z0-9_.:/[\]-]+))?\s*$/;
+
+/** The words of a shell for a call's arguments, or null when a shell has no such flag or the text is no argument list. */
+function shellWords(list: string, form: ToolForm): string | null {
+  const flags = new Map([...form.flags].map(([flag, a]) => [a.name, { flag, type: a.type }]));
+  let first = "", rest = "";
+  for (const one of list.split(",")) {
+    const m = ONE_ARGUMENT.exec(one), name = m?.[1] ?? m?.[2], a = name === undefined ? undefined : flags.get(name);
+    if (!a) return null;
+    const value = m![3]?.replace(/^"|"$/g, "");
+    if (a.type === "boolean") {
+      if (value === "false") continue;
+      if (value !== undefined && value !== "true") return null;
+      rest += ` --${a.flag}`;
+    } else if (name === form.positional) first = ` ${value ?? name!.toUpperCase()}`;
+    else rest += ` --${a.flag} ${value ?? name!.toUpperCase().replaceAll("-", "_")}`;
+  }
+  return first + rest;
+}
+
+/**
+ * Every tool that this host does not list as the line that does the same in a shell:
+ *
+ *   rightnow_kit_status {dir:KIT_HOME, process:true}
+ *   `rightnow kit status KIT_HOME --process --json`
+ *
+ * Only our own sentences name a tool so, and what they put in for a value is a placeholder, a word or a number. A name
+ * inside a path, an address or a longer word is somebody's own and stays.
+ */
+export function shellLines(text: string, forms: readonly ToolForm[]): string {
+  const by = new Map(forms.flatMap((f) => f.unlisted === undefined ? [] : [[f.unlisted, f] as const]));
+  if (!by.size || !text.includes("rightnow_")) return text;
+  // A file that a program imports can have the name of a tool, and that line is code.
+  return text.replace(/(?<![\w./\\:@-]|\bimport )(`?)(rightnow_[a-z0-9_]+)(?![\w/\\:@-]|\.\w)(?: \{([^{}]*)\})?(`?)/g, (m, open: string, name: string, list: string | undefined, close: string) => {
+    const form = by.get(name);
+    if (!form) return m;
+    const said = list === undefined ? "" : shellWords(list, form);
+    // A call that no shell line can say: the command's own help has the rest.
+    const line = `rightnow ${form.words}${said ?? " --help"} --json`;
+    return open || close ? open + line + close : `\`${line}\``;
+  });
 }

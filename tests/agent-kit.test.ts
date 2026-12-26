@@ -999,7 +999,7 @@ describe("a GPU in use is told from a free one before warm or verify", () => {
     expect(e?.data).toEqual({ free_gpus: [1], busy_gpus: [0], needs: 1 });
     expect(refused(() => gpuGuard(m, 1, { CUDA_VISIBLE_DEVICES: "1" }, again))).toBeNull();
     expect(refused(() => gpuGuard(m, 1, { CUDA_VISIBLE_DEVICES: "0" }, again))?.code).toBe("gpu_busy");
-    expect(refused(() => gpuGuard(m, 2, {}, again))?.hint).toBe("The kit needs 2 free GPUs and 1 is free. Run it when enough are free, or ask the person.");
+    expect(refused(() => gpuGuard(m, 2, {}, again))?.hint).toBe("The kit needs 2 free GPUs and 1 is free. Run it when enough are free, or on another computer with the same GPUs. What runs there may serve people: ask the person before anything stops.");
     // Not read: nothing starts, since an engine may serve on them unseen, unless the person says it may.
     const unread = refused(() => gpuGuard({ ...m, gpus: null }, 1, {}, again));
     expect(unread?.code).toBe("gpu_unread");

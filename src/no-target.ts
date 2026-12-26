@@ -44,20 +44,23 @@ export function readNoTargetKinds(v: unknown): string[] | undefined {
 
 // What this very process was told, as long as a list of what can be ordered holds (known-words.ts). A sign-in and a sign-out end it.
 const FRESH_MS = 15 * 60_000, MOST = 64;
-const told = new Map<string, number>();
+const told = new Map<string, { at: number; says: "none" | "text" }>();
 const key = (model: string, revision: string | undefined): string => JSON.stringify([process.env.RIGHTNOW_API_URL ?? "", model.toLowerCase(), revision ?? ""]);
-/** The last answer counts, so one that says it no more takes it back. */
-export function rememberNoTarget(model: string, revision: string | undefined, none: boolean, now = Date.now()): void {
+/** The last answer counts, so one that says it no more takes it back. `text`: RightNow's plain word that this model answers with text. */
+export function rememberNoTarget(model: string, revision: string | undefined, none: boolean, now = Date.now(), text = false): void {
   const at = key(model, revision);
   told.delete(at);
-  if (none) told.set(at, now);
+  if (none || text) told.set(at, { at: now, says: none ? "none" : "text" });
   if (told.size > MOST) told.delete(told.keys().next().value!);
 }
 export const forgetNoTarget = (): void => told.clear();
-export function knownNoTarget(model: string, revision: string | undefined, now = Date.now()): boolean {
-  const at = told.get(key(model, revision));
-  return at !== undefined && now - at >= 0 && now - at < FRESH_MS;
-}
+const known = (says: "none" | "text") => (model: string, revision: string | undefined, now = Date.now()): boolean => {
+  const last = told.get(key(model, revision));
+  return last?.says === says && now - last.at >= 0 && now - last.at < FRESH_MS;
+};
+export const knownNoTarget = known("none");
+/** Said by RightNow in this very process, never taken from its silence. */
+export const knownText = known("text");
 
 /** RightNow's own sentence, with the same check without the target as what comes next. `line`: that check as a person types it. */
 export const targetNotTaken = (step: Next, line: string, sent: boolean): CliError =>

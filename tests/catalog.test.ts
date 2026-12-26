@@ -11,7 +11,7 @@ import { runFolder } from "../src/remote.ts";
 import { npmChannel } from "../src/core/packages.ts";
 import { VERSION } from "../src/core/version.ts";
 import { GUIDE, guideText, MCP_PAGE, NEVER, PAGE } from "../src/agent/text.ts";
-import { callWords, handle, MCP_RUN_WAIT_MAX_S, toolList } from "../src/mcp.ts";
+import { callWords, handle, MCP_RUN_WAIT_MAX_S, toolList, WAY_LIST } from "../src/mcp.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import rawGuide from "../src/agent/guide.md" with { type: "text" };
@@ -102,7 +102,7 @@ describe("the error codes", () => {
     expect(ERRORS.needs_free_gpu.next).toContain("Never stop it yourself");
     expect(ERRORS.needs_free_gpu.next).not.toContain("unless");
     expect(ERRORS.needs_free_gpu.next).toContain("the line in next");
-    expect(ERRORS.needs_free_gpu.say).toBe("Nothing was started. Stop what serves on this machine's GPUs yourself, then run the same deploy line again.");
+    expect(ERRORS.needs_free_gpu.say).toBe("Nothing was started. Stop what serves on this machine's GPUs yourself, then run the same deploy line again. If people use it, choose another time or another computer with the same GPUs.");
   });
 
   test("ending a run: a stop is the run page's, and a withdraw keeps the person's y in their own terminal", () => {
@@ -269,7 +269,7 @@ describe("the agent prompt", () => {
 });
 
 describe("the guide and the prompt that starts an optimization", () => {
-  const texts = { guide: catalog.agent_guide, prompt: catalog.agent_start_prompt };
+  const texts = { guide: GUIDE, prompt: catalog.agent_start_prompt };
 
   /** Every `rightnow ...` line a text names, in backticks or in a fenced block, as its words. */
   function linesOf(text: string): string[][] {
@@ -296,7 +296,7 @@ describe("the guide and the prompt that starts an optimization", () => {
     expect(on).toContain("The CLI's only package is rightnow-cli on npm (the same as @rightnowai/cli). Install nothing else.");
     expect(off).not.toMatch(/\bnpm i(?:nstall)? /);
     expect(off).toMatch(/Install it with these lines only\.$/m);
-    for (const text of [on, off, catalog.agent_guide]) expect(text).not.toContain("<!--");
+    for (const text of [on, off, GUIDE, catalog.agent_guide]) expect(text).not.toContain("<!--");
     expect(npmChannel("2.1.1", null)).toBe(false);
     expect(npmChannel("2.1.1", "2.1.1")).toBe(true);
     expect(npmChannel("2.10.0", "2.9.3")).toBe(true);
@@ -313,15 +313,15 @@ describe("the guide and the prompt that starts an optimization", () => {
     for (const text of [both, python, guideText(rawGuide, true), guideText(rawGuide, false)]) {
       expect(text).not.toMatch(/\b(?:pip|pipx|uv|uvx)\b|<!--|\{\{packageNames\}\}/);
     }
-    for (const text of [catalog.agent_guide, catalog.agent_prompt, catalog.agent_review_prompt]) {
+    for (const text of [GUIDE, catalog.agent_prompt, catalog.agent_review_prompt]) {
       expect(text).toContain(names);
       expect(text).toContain("Install nothing else.");
     }
   });
 
   test("the release file carries both from the same source the binary compiles in", async () => {
-    const { GUIDE, GUIDE_URL, START_PROMPT } = await import("../src/agent/text.ts");
-    expect(catalog.agent_guide).toBe(GUIDE);
+    const { WEB_GUIDE, GUIDE_URL, START_PROMPT } = await import("../src/agent/text.ts");
+    expect(catalog.agent_guide).toBe(WEB_GUIDE);
     expect(catalog.agent_start_prompt).toBe(START_PROMPT);
     expect(catalog.agent_guide_url).toBe(GUIDE_URL);
     expect(GUIDE_URL).toBe("https://www.rightnowai.co/agents/optimize.md");
@@ -330,7 +330,7 @@ describe("the guide and the prompt that starts an optimization", () => {
   });
 
   test("every command the guide names is one the CLI has today, with only that command's flags", () => {
-    const lines = linesOf(catalog.agent_guide);
+    const lines = linesOf(GUIDE);
     expect(lines.length).toBeGreaterThan(12);
     const named = new Set<string>();
     for (const words of lines) {
@@ -349,7 +349,7 @@ describe("the guide and the prompt that starts an optimization", () => {
     }
     for (const name of ["doctor", "whoami", "login", "optimize", "runs", "run", "kit pull", "kit check", "kit warm", "kit verify", "kit serve", "kit rollback"]) expect(named.has(name), name).toBe(true);
     const flags = new Set(catalog.commands.flatMap((c) => c.params.filter((p) => !p.positional).map((p) => `--${p.name}`)));
-    for (const [w] of catalog.agent_guide.matchAll(/(?<![\w-])--[a-z][a-z0-9-]*/g)) expect(globalFlag(w) || flags.has(w), w).toBe(true);
+    for (const [w] of GUIDE.matchAll(/(?<![\w-])--[a-z][a-z0-9-]*/g)) expect(globalFlag(w) || flags.has(w), w).toBe(true);
   });
 
   test("it goes in the order of the road: install, sign in, find, one yes to measure, yours today, the owner's Start, wait, GPU machine, pull, check, weights, warm, verify, send, serve line, report", () => {
@@ -383,17 +383,17 @@ describe("the guide and the prompt that starts an optimization", () => {
     ];
     let at = -1;
     for (const part of order) {
-      const i = catalog.agent_guide.indexOf(part, at + 1);
+      const i = GUIDE.indexOf(part, at + 1);
       expect(i, part).toBeGreaterThan(at);
       at = i;
     }
   });
 
   test("it installs only by the signed installers or npm's rightnow-cli, never by a switch that skips a check", () => {
-    for (const line of [catalog.install.binary, catalog.install.powershell]) expect(catalog.agent_guide).toContain(line);
+    for (const line of [catalog.install.binary, catalog.install.powershell]) for (const text of [GUIDE, catalog.agent_guide]) expect(text).toContain(line);
     const npm = npmChannel(VERSION);
     expect(catalog.install.npm).toBe(npm ? "npm install -g rightnow-cli" : null);
-    if (!npm) for (const text of [catalog.agent_guide, catalog.agent_prompt, catalog.agent_start_prompt]) expect(text).not.toMatch(/\bnpm i(?:nstall)? /);
+    if (!npm) for (const text of [GUIDE, catalog.agent_guide, catalog.agent_prompt, catalog.agent_start_prompt]) expect(text).not.toMatch(/\bnpm i(?:nstall)? /);
     for (const text of Object.values(texts)) {
       expect(text).not.toMatch(/\b(?:pip|pipx|uv|uvx|brew|apt|conda)\b/);
       // The installers' own switches (a pinned --version, PowerShell's -Version, an install folder) never appear; a
@@ -459,7 +459,7 @@ describe("the guide and the prompt that starts an optimization", () => {
   test("the prompt and the guide agree on starting a kit: the person runs the line in their own terminal, never the agent", async () => {
     const { NEVER } = await import("../src/agent/text.ts");
     const p = catalog.agent_start_prompt;
-    const g = catalog.agent_guide;
+    const g = GUIDE;
     // One source for the Never lines: the prompt carries never.md whole.
     expect(p).toContain(NEVER);
     expect(NEVER).toContain("Never run that line yourself. If deploy prints start_here instead, show me that exact line after my yes.");
@@ -477,7 +477,7 @@ describe("the guide and the prompt that starts an optimization", () => {
     const io = { out: () => {}, err: () => {}, json: false };
     const step = await guide.run(parse(["guide", "--step", "1"]), io);
     const texts = {
-      step: step.text!, guide: catalog.agent_guide, start: catalog.agent_start_prompt,
+      step: step.text!, guide: GUIDE, start: catalog.agent_start_prompt,
       review: catalog.agent_review_prompt, resume: catalog.agent_continue_prompt, deploy: catalog.agent_prompt,
     };
     for (const [name, text] of Object.entries(texts)) {
@@ -501,7 +501,7 @@ describe("the guide and the prompt that starts an optimization", () => {
     const r = await cmd.run(parse(["guide"]), io);
     const { sha256 } = await import("../src/agent/check.ts");
     // The whole guide and the prompt are longer than an agent reads at once: they stay in the catalog and in the steps.
-    expect(r.data).toEqual({ guide: PAGE, never: NEVER, prompt: null, guide_url: catalog.agent_guide_url, guide_sha256: sha256(catalog.agent_guide) });
+    expect(r.data).toEqual({ guide: PAGE, never: NEVER, prompt: null, guide_url: catalog.agent_guide_url, guide_sha256: sha256(GUIDE) });
     // The dashboard consumes the exported catalog, not the in-memory builder.
     const exported = JSON.parse(readFileSync(join(import.meta.dir, "../docs/commands.json"), "utf8"));
     expect([exported.agent_guide, exported.agent_start_prompt]).toEqual([catalog.agent_guide, catalog.agent_start_prompt]);
@@ -510,7 +510,7 @@ describe("the guide and the prompt that starts an optimization", () => {
     expect(outs[0]!.startsWith("Paste this into your coding agent:\n\n")).toBe(true);
     expect(outs[0]).toContain(catalog.agent_short_prompt);
     expect(outs[0]).toContain("Run `rightnow guide --json`. Follow data.guide and data.never.");
-    expect(outs[0]).not.toContain(catalog.agent_guide.trimEnd());
+    expect(outs[0]).not.toContain(GUIDE.trimEnd());
     const mcp = (await callTool(cmd, {})) as { isError: boolean; structuredContent: { data: unknown } };
     expect(mcp.isError).toBe(false);
     // The same page in the words of a tool: a call where the shell has a line.
@@ -616,12 +616,16 @@ describe("the help", () => {
 describe("the MCP tools the catalog publishes", () => {
   test("an agent can discover the full server's actual arguments without treating terminal flags as tool inputs", async () => {
     const reference = JSON.parse(readFileSync(join(import.meta.dir, "../docs/mcp-tools.json"), "utf8")) as {
-      version: string;
+      version: string; default_list: string[];
       tools: { name: string; inputSchema: { properties: Record<string, unknown>; required?: string[]; dependentRequired?: Record<string, string[]> } }[];
     };
     const listed = await handle({ jsonrpc: "2.0", id: 1, method: "tools/list" }) as { result: { tools: typeof reference.tools } };
     expect(reference.version).toBe(VERSION);
     expect(reference.tools).toEqual(listed.result.tools);
+    // The ones that `rightnow mcp` lists, each of them a tool of the reference.
+    const short = await handle({ jsonrpc: "2.0", id: 1, method: "tools/list" }, {}, WAY_LIST) as typeof listed;
+    expect(reference.default_list).toEqual(short.result.tools.map(t => t.name));
+    expect(reference.tools.map(t => t.name)).toEqual(expect.arrayContaining(reference.default_list));
     const schemas = Object.fromEntries(reference.tools.map(t => [t.name, t.inputSchema]));
     const params = schemas.rightnow_run!.properties;
     for (const name of ["profile", "resume", "save-resume", "agent-config", "watch", "open"]) {

@@ -83,7 +83,7 @@ export interface HfLocal {
 const NOT_FOUND: HfLocal = { found: false, from: null, revision: null, config: false, safetensors: 0, missing_shards: 0, dangling: 0, incomplete: false, bytes: 0 };
 
 /** The model's folder in `root`: models--<org>--<name>, else the same name in another case (the hub's ids ignore case). */
-function modelFolder(root: string, id: string): string | null {
+export function modelFolder(root: string, id: string): string | null {
   const want = `models--${id.replace("/", "--")}`;
   if (existsSync(join(root, want))) return join(root, want);
   try {

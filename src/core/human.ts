@@ -4,6 +4,7 @@ import { KIT_IN_PRICE, NO_KIT_BUILD, type KitPayment } from "./money.ts";
 import { LENT_AT, LENT_GET } from "./packages.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
 import { CliError, runPage, writeLast } from "./errors.ts";
+import { namesSeveral } from "../models/road.ts";
 import { beforeStart, CHECK_KIT_HEAD, CODE_PRESSES, DASHBOARD_FUNDS, fundsSayHead, KIT_SAY_HEAD, LOCK_SAY_HEAD, OWN_CHARGED, startSayHead, nextLine, nextStep, waitFor, type Human, type Next } from "./output.ts";
 
 /**
@@ -84,7 +85,7 @@ export const approveSay = (link: string, code: string, expiresUtc: string): stri
 export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.";
 
 /** The sentence a person reads when a RightNow page opened in this machine's own browser. */
-export const BROWSER_SAY = "A RightNow page opened in your default browser on this computer. Press Authorize there to sign in this terminal. If no page opened, open the link on this computer, or ask me for a code. " + OWNER_STEP;
+export const BROWSER_SAY = "A RightNow page opened in your default browser on this computer. Press Authorize there to sign in this terminal. Press Authorize only if you asked me for this just now. If no page opened, open the link on this computer, or ask me for a code. " + OWNER_STEP;
 
 /** The sentence a person reads for a kit to pay. */
 export const paySay = (link: string): string => `${KIT_SAY_HEAD}, ${link}. Once the kit is ready, confirm where to download it with your agent.`;
@@ -101,7 +102,10 @@ export const startSay = (link: string, theirs = false): string => `${startSayHea
 /** Before Start of a run on the person's own GPUs: what has to lie on that computer, and what the run fetches to it by itself. */
 export const MODEL_THERE = "Before you press Start, the model has to be on the computer with these GPUs.";
 export const TEST_DATA = "The run also downloads a few GB of test data to your machine.";
-const GETS_MODEL = "This line gets the model there:";
+/** Where the line that lends the computer names the model: nobody types a second one. */
+export const FETCHES_MODEL = "The yes there also downloads the model's missing files from Hugging Face.";
+/** The line starts Hugging Face's command from the Python that the lending lays on that computer: before that, a fresh server has none. */
+const GETS_MODEL = "Once that computer shows its code, this line gets the model there:";
 /**
  * The same message as an agent writes it on: its chat reads markdown, and an agent that is careful with it puts a backslash
  * before a star or an underscore. A line that was copied from there then names no folder. So every line to type stands in code
@@ -112,31 +116,36 @@ export const typedInCode = (say: string): string => say
   .replace(`run ${LENT_GET} there first, then `, `run \`${LENT_GET}\` there first, then `)
   .replace(/, then (~\/\.local\/bin\/rightnow [^`\n]*?)\.$/m, ", then `$1`.")
   .replace(new RegExp(`${GETS_MODEL} (.+)$`, "m"), (_, line: string) => `${GETS_MODEL}\n\n   \`\`\`sh\n   ${line}\n   \`\`\`\n`);
+/** Before anybody presses: what a test can do to the person's own computer, in the words of the question before the lend. */
+const SAVE_FIRST = "Before you press Start, save your work on that computer: a test can freeze its screen, reset every GPU there or restart it.";
+const COME_BACK = "Once you have pressed Start, come back here and write: pressed. This agent cannot look by itself.";
 /**
  * What a person hears before Start, in five short points: what to look at, the page, one press, the money, the kit.
  * `notice` names what the link leaves out. `connect`: the run is on their own GPUs, so the command that lends that computer
  * comes first, because the page asks which computer it is. `get`: the line that gets the model onto it, which a run there waits
  * for. `fewer`: what to add to it on a computer with more GPUs than the run takes. Everything else is for the agent, in `aboutStart`.
  */
-export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = ""): string => [
+export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false): string => [
   ...(connect === null ? [] : [`On the computer with these GPUs, run ${connect} and leave it open. It shows a code, and the Start page asks for that computer. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}.`]),
-  ...(get === null ? [] : [`${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
+  ...(get === null ? [] : [connect?.includes(" --fetch-model ") ? `${FETCHES_MODEL} ${TEST_DATA}` : `${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
+  ...(connect === null ? [] : [SAVE_FIRST]),
   "Review the settings, At most and the terms on the Start page" +
     (revision ? `, and select the exact commit ${revision}. Stop if it differs or is missing.` : ".") + (notice ? " " + notice : ""),
   `If you already pressed Start, skip this page. Otherwise open ${registered ? "this private link: " : ""}${link}`,
   "If everything matches, press Start once. If a card payment follows, check the amount and pay there. Once it is paid, the run starts by itself: do not press Start again.",
   // A page that is shown again names no computer to lend, and still the line that gets the model there: each is of their own GPUs alone.
   connect === null && get === null ? "What is not charged goes back to your balance, not your card, and all of it if RightNow cannot run this model. A run that finds no gain can still be charged."
-    : `What is not charged goes back to your balance, not your card, and all of it if the run ends without a gain before our first compiled version is on your machine. ${OWN_CHARGED} A run that finds no gain can still be charged.`,
+    : `What is not charged goes back to your balance, not your card, and all of it if the run ends without a gain before our first compiled version is made available to your machine. ${OWN_CHARGED} A run that finds no gain can still be charged.`,
   ...(kit === "none" ? [NO_KIT_BUILD] : kit === "included" ? [KIT_IN_PRICE] : kit ? ["A kit, if the run makes one, is a second payment after the result."] : []),
+  ...(back ? [COME_BACK] : []),
 ].map((point, i) => `${i + 1}. ${point}`).join("\n");
 
 export const NO_RETURN = "No automatic return. Confirm the original workspace and exact run ID after Start.";
 /** The same for a run on the person's own GPUs, with the two commands that find it and follow it. */
 export const FIND_PRESS = "RightNow cannot tell this terminal of that press. After Start, rightnow runs shows the run, and rightnow run ID --wait follows it.";
 /** The rest about Start, for the agent: it answers from this when its person asks. A page without a registration names no run by itself. */
-export const aboutStart = (registered: boolean, get: string | null = null): string[] => [
-  ...(get === null ? [] : [`Tell them before they press Start: the model has to be on the computer with these GPUs, and this line gets it there: ${get}`, "If you work on that computer, run that line only with their yes."]),
+export const aboutStart = (registered: boolean, get: string | null = null, fetches = false): string[] => [
+  ...(get === null ? [] : fetches ? [`Tell them before they press Start: ${FETCHES_MODEL}`, "If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."] : [`Tell them before they press Start: the model has to be on the computer with these GPUs, and once that computer shows its code, this line gets it there: ${get}`, "If you work on that computer, you run both lines there, the one that lends it and this one, each only after their yes. Say that beside the page."]),
   beforeStart(get !== null),
   DASHBOARD_FUNDS,
   ...(registered ? ["Keep the link private."] : [NO_RETURN]),
@@ -273,7 +282,8 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   // No order endpoint is available on a checked browser review. In particular a signed-out
   // workspace read may only offer a plain, scoped sign-in, even before the fresh Check.
   const prepare = flags?.get("start-only");
-  if (words[0] === "optimize" && (prepare === true || prepare === "true" || prepare === "1")) {
+  // An order of several models only opens its page too, so its own next steps stay.
+  if (words[0] === "optimize" && (prepare === true || prepare === "true" || prepare === "1" || namesSeveral(flags))) {
     return forOrder(e, ["check"], workspace, flags, terminal);
   }
   const wait = flags?.get("wait");

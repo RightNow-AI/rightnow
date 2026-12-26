@@ -8,6 +8,7 @@ import { childEnv } from "../core/child.ts";
 import { ERRORS } from "../core/codes.ts";
 import { CliError, localWriteReason } from "../core/errors.ts";
 import { heldAnswer, whileHeld } from "../core/held.ts";
+import { writeProgress } from "../core/stderr.ts";
 import { activeProfile } from "../profiles/context.ts";
 import { ownerSid, processStarted } from "./winsec.ts";
 
@@ -113,10 +114,31 @@ function entryName(api: string, id: string): string {
   return "profile#" + createHash("sha256").update(JSON.stringify([profile.storeNamespace, api, id])).digest("hex");
 }
 
+/** What a person reads while the keychain waits for them. A Mac asks after each update whose program another key signed. */
+const KEYCHAIN_WAITS = process.platform === "darwin"
+  ? "Your Mac asks on its screen whether rightnow may open your saved sign-in.\nChoose Always Allow there. This command waits one minute for it.\n"
+  : "This computer's keychain has not answered yet. If a window asks for it, unlock\nit there. This command waits one minute for it.\n";
+
+/**
+ * A read of the keychain, which can stand behind a question on the screen that nobody sees: a coding agent's command hung
+ * there without a word. So after `sayMs` it says what it waits for, and after `waitMs` the read ends as refused. Only a read
+ * ends so: a write or a removal that is given up could still happen later.
+ */
+export async function keychainAnswer<T>(read: Promise<T>, sayMs = 3_000, waitMs = 60_000, say: (text: string) => void = writeProgress): Promise<T> {
+  let end: ReturnType<typeof setTimeout> | undefined;
+  const words = setTimeout(() => say(KEYCHAIN_WAITS), sayMs);
+  try {
+    return await Promise.race([read, new Promise<never>((_, refuse) => { end = setTimeout(() => refuse(new Error("the keychain gave no answer")), waitMs); })]);
+  } finally {
+    clearTimeout(words);
+    clearTimeout(end);
+  }
+}
+
 export function osVault(env: Env): Vault | null {
   if (env.RIGHTNOW_KEYCHAIN === "off" || typeof Bun === "undefined" || !Bun.secrets) return null;
   return {
-    get: (name) => Bun.secrets.get({ service: SERVICE, name }),
+    get: (name) => keychainAnswer(Bun.secrets.get({ service: SERVICE, name })),
     set: (name, value) => Bun.secrets.set({ service: SERVICE, name, value }),
     delete: (name) => Bun.secrets.delete({ service: SERVICE, name }),
   };
@@ -1184,11 +1206,24 @@ export const store = {
       const name = entryName(c.api, id);
       /** What the keychain held under this name before, put back if the file cannot follow (undefined: no keychain). */
       let prior: string | null | undefined;
+      let made = false;
       try {
         prior = await vault.get(name);
-        await vault.set(name, JSON.stringify({ access_token: c.access_token, refresh_token: c.refresh_token, workspace_id: c.workspace.id, ...redeemed }));
+        const body = JSON.stringify({ access_token: c.access_token, refresh_token: c.refresh_token, workspace_id: c.workspace.id, ...redeemed });
+        await vault.set(name, body);
+        // A Mac takes an entry from a program whose signature does not hold and never gives it back, not even to that
+        // program: every later command would find the sign-in shut away. So a new entry is read once.
+        made = prior === null;
+        if (made && (await vault.get(name)) !== body) throw new Error("the keychain does not give back what it took");
       } catch {
-        // no keychain here (a headless box): the private file below
+        // no keychain here (a headless box), or none that this program can read: the private file below
+        if (made) {
+          try {
+            await vault.delete(name);
+          } catch {
+            // it stays there, and neither this program nor a record can open it
+          }
+        }
         prior = undefined;
       }
       if (prior !== undefined) {

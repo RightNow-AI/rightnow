@@ -1,4 +1,4 @@
-import { bool, KIT_RUN_SELECTION_HINT, num, only, requireRunId, requireRunSelection, RUN_SELECTION_HINT, str, type Parsed } from "../core/args.ts";
+import { bool, KIT_RUN_SELECTION_HINT, num, only, requireRunId, requireRunSelection, RUN_SELECTION_HINT, SHORT_RUN_ID, str, type Parsed } from "../core/args.ts";
 import { positional } from "../core/files.ts";
 import { blocksRetry, CliError, isRunMismatch, usage } from "../core/errors.ts";
 import { LogSignOut } from "../core/human.ts";
@@ -8,8 +8,8 @@ import { event, fitHint, nextLine, nextStep, personHint, terminalWidth, type Io,
 import { personsScreen } from "../core/screen.ts";
 import { colourOn, dimLine, marks } from "../core/style.ts";
 import { quietKeys } from "../core/yes.ts";
-import { answeredNo, unreadable4xx, utcTime } from "../api/client.ts";
-import { monoOf, realClock, RETRY_SLEEP_S, span, type WaitClock } from "../core/clock.ts";
+import { answeredNo, pauseAfter, unreadable4xx, utcTime } from "../api/client.ts";
+import { monoOf, realClock, span, type WaitClock } from "../core/clock.ts";
 import { authed, clean, current, kitKeySet, type Session } from "../auth/session.ts";
 import { LIVE_STAGES, liveNow, readRunLive, runLiveLines, stagePhrase, type RunLive } from "../run-live.ts";
 import { workSays, workStep } from "../run-agent.ts";
@@ -17,6 +17,7 @@ import { ourEndLines, ourEndWords, readOurEnd } from "../run-look.ts";
 import { ownNeverBegan } from "../run-own.ts";
 import { beyondWords, readBeyond } from "../run-why.ts";
 import { stepSays } from "../run-usual.ts";
+import { readSaid, type RunSaid } from "../run-said.ts";
 import type { Command } from "../commands.ts";
 
 /**
@@ -64,6 +65,8 @@ export interface EventsPage {
   events: RunEvent[];
   /** RightNow holds the order back now. Absent otherwise, and from an older RightNow. */
   held?: true;
+  /** What happened last in a run in which RightNow's agent writes the versions (run-said.ts), the newest page's word on the whole run. */
+  agent_events?: RunSaid[];
   next: string | null;
   more: boolean;
   /** How long RightNow asks a follower to wait before it reads again, or null when nothing moves any more. Absent when the server does not say. */
@@ -219,7 +222,7 @@ export const restartLine = (mark: string, n: number | null) => n === null
 
 /** One page read member by member: a page that is not an object reads as an empty one, so a follow never hangs on it. */
 export function pageFrom(b: unknown): EventsPage {
-  const o = (b ?? {}) as Record<string, unknown>;
+  const o = (b ?? {}) as Record<string, unknown>, said = readSaid(o.agent_events);
   return {
     schema: typeof o.schema === "string" ? o.schema.slice(0, 60) : "",
     id: typeof o.id === "string" ? o.id.slice(0, 64) : "",
@@ -229,6 +232,7 @@ export function pageFrom(b: unknown): EventsPage {
     restarted: o.restarted === true,
     events: Array.isArray(o.events) ? o.events.map(readEvent) : [],
     ...(o.held === true && { held: true as const }),
+    ...(said && { agent_events: said }),
     next: typeof o.next === "string" && CURSOR.test(o.next) ? o.next : null,
     more: o.more === true,
     ...(o.poll_after_s === null ? { poll_after_s: null } : typeof o.poll_after_s === "number" && Number.isFinite(o.poll_after_s) && o.poll_after_s >= 0 ? { poll_after_s: o.poll_after_s } : {}),
@@ -277,20 +281,22 @@ async function readDetail(session: Session, id: string, signal?: AbortSignal): P
  */
 async function liveStatus(session: Session, id: string, signal?: AbortSignal) {
   try {
-    const { readRun, kitOnHold, liveInLine, matchesLiveState, detailOf, awaitingSettlement, hideComparison, logEnd, ownLogLine, ourEnd, stepTime, stillWord } = await import("../remote.ts");
+    const { readRun, kitOnHold, liveInLine, matchesLiveState, detailOf, awaitingSettlement, moneyOpen, hideComparison, logEnd, ownLogLine, ourEnd, stepTime, stillWord } = await import("../remote.ts");
     const d = await readRun(session, id, { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
-    const settling = awaitingSettlement(d);
+    // The detail alone brings the amounts, so its reading decides whether they are still open.
+    let settling = moneyOpen(d);
     let end: ReturnType<typeof logEnd> = {};
-    return { review: kitOnHold(d), settling, own: d.runs_on !== undefined, began: ownNeverBegan(d.own_run), still: d.own_run ? stillWord(d) : null, ownLine: ownLogLine, end: () => end, time: (body: Record<string, unknown>) => stepTime(detailOf(d, body)), current: (body: Record<string, unknown>): RunLive | null => {
+    return { review: kitOnHold(d), settling: () => settling, own: d.runs_on !== undefined, began: ownNeverBegan(d.own_run), still: d.own_run ? stillWord(d) : null, ownLine: ownLogLine, end: () => end, time: (body: Record<string, unknown>) => stepTime(detailOf(d, body)), current: (body: Record<string, unknown>): RunLive | null => {
       // Use the same two reads as run. The last event does not settle the order.
       const read = detailOf(d, body);
+      settling = moneyOpen(read);
       const live = liveInLine(read);
       if (!live) return null;
       // Why it ended, as run says it: the live view alone does not name every end.
       if (!hideComparison(read) && !settling) end = logEnd(read);
-      if (settling && live.phase === "ended" && (live.result === null || live.result === "gain_confirmed")) {
-        // The order is still settling. Only a repeated reading can name a gain.
-        return { ...live, result: null, ...(hideComparison(read) && { best: null, target_verdict: null,
+      if (awaitingSettlement(read) && live.phase === "ended" && (live.result === null || live.result === "gain_confirmed")) {
+        // The order is still settling, or its kit is on its way. Only a repeated reading can name a gain, and only final amounts end it.
+        return { ...live, ...((settling || hideComparison(read)) && { result: null }), ...(hideComparison(read) && { best: null, target_verdict: null,
           tries: live.tries.map(t => ({ ...t, gain_pct: null })) }) };
       }
       return !hideComparison(read) && matchesLiveState(d, live) ? { ...live, ...(ourEnd(read) && { end_why: ourEnd(read)! }) } : null;
@@ -546,10 +552,12 @@ export const LOGS_COMMAND: Command = {
   readOnly: true,
   run: readCommand(async (p: Parsed, io: Io): Promise<Result> => {
     only(p, ["follow", "tail", "limit", "after", "poll-after", "stage", "source", "since", "until", "search", "workspace", "workspace-id"]);
-    const id = positional(p, 1, "run id");
+    const typed = positional(p, 1, "run id");
     const hint = kitKeySet(process.env) ? KIT_RUN_SELECTION_HINT : undefined;
-    requireRunSelection(id, hint);
-    requireRunId(id, hint ?? (scopedRead() ? RUN_SELECTION_HINT : "Find it with: rightnow runs --json"));
+    requireRunSelection(typed, hint);
+    // A key for a server lists no runs, so there the whole ID is needed.
+    const short = hint === undefined && personsScreen() && SHORT_RUN_ID.test(typed);
+    if (!short) requireRunId(typed, hint ?? (scopedRead() ? RUN_SELECTION_HINT : "Find it with: rightnow runs --json"));
     const stage = requestedStage(p);
     const filter = requestedFilter(p);
     const tail = num(p, "tail", 1, TAIL_MAX);
@@ -573,6 +581,7 @@ export const LOGS_COMMAND: Command = {
         throw usage("The pause leaves too little time for this read.", "Wait the full interval outside this call. Keep the original workspace, run and cursor.");
       }
     }
+    const id = short ? await (await import("../remote.ts")).wholeRunId(typed, io) : typed;
     const remember = (delay?: number) => {
       if (!filter.searching) rememberRead(() => logsStep(id, follow, tail, after, stage, filter, { limit, pause: delay }), nextLine);
     };
@@ -898,7 +907,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // Whose act the end was, and why, stand before the run's other lines, as in its own block.
       const ours = status && !status.review ? readOurEnd(current.end_why) : null, time = status?.time(detail!);
       if (ours) for (const line of ourEndLines(ours, status?.began)) out(fitHint(`  ${line}`, 80));
-      for (const line of runLiveLines(current, { snapshot: o.follow, review: status?.review ?? true, settling: status?.settling === true, still: status?.still ?? null, ...(time && { stepTime: stepSays(time) }),
+      for (const line of runLiveLines(current, { snapshot: o.follow, review: status?.review ?? true, settling: status?.settling() === true, still: status?.still ?? null, ...(time && { stepTime: stepSays(time) }),
         ...(ours ? { specificFailure: true, agentEnd: ourEndWords(ours, status?.began) } : status?.end()) })) out(status?.own ? status.ownLine(line, status.end().agentEnd?.line) : line);
       await flush();
       liveSaid = true;
@@ -1116,7 +1125,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
         // Hand the wait and cursor back intact if the server's next allowed read is outside this command's budget.
         if (now + asked >= limit) throw resumable(failed);
         const backoff = Math.min(RECONNECT_MAX_MS, RECONNECT_FIRST_MS * 2 ** n / 2);
-        const due = Math.min(limit, now + Math.max(Math.min(asked, RETRY_SLEEP_S * 1000), backoff));
+        const due = Math.min(limit, now + pauseAfter(failed, backoff));
         if (n === 1 && !io.json) {
           moving?.clear();
           io.err(dim(lostLine(clock.now(), endless)));

@@ -1,11 +1,13 @@
 import { nextLine, nextStep } from "../core/output.ts";
 import { BUN_RUNTIME_ENV } from "../core/packages.ts";
 import { VERSION } from "../core/version.ts";
-import { skillInPlace, skillNewer, skillOlder, SKILL_DIFF, type InstalledSkill } from "../setup/agent.ts";
+import { REAL_SETUP, skillInPlace, skillNewer, skillOlder, SKILL_DIFF, type InstalledSkill } from "../setup/agent.ts";
+import { configLine } from "../setup/all.ts";
+import { oldEntries } from "../setup/entries.ts";
 import type { Check } from "./doctor.ts";
 
 /** The checks doctor adds on rightnow itself, beside the machine's: each warns when false, and never fails (gradeOf). */
-export const CLI_CHECK_IDS: ReadonlySet<string> = new Set(["agent_skill", "bun_env"]);
+export const CLI_CHECK_IDS: ReadonlySet<string> = new Set(["agent_skill", "tools_entry", "bun_env"]);
 
 /** A BUN_BE_BUN value Bun 1.4.2 reads as off: empty, 0, false, no or off, in any case. Any other turns it on. */
 const BE_BUN_OFF = /^(?:|0|false|no|off)$/i;
@@ -33,6 +35,8 @@ const BUN_DOES: Readonly<Record<(typeof BUN_RUNTIME_ENV)[number], string>> = {
  *   wrote it. A newer skill can name options this CLI lacks. No row without our skill.
  *   Its reason names setup agent by the line a finished sign-in prints (nextLine): the binary's full path when the
  *   installer put it in place, so it runs where that folder is not on PATH.
+ * - tools_entry: on Windows, an agent's settings start our tools in the old way, through a command window (setup/entries.ts oldEntries).
+ *   It names the agents and the line that prints today's entry, never a path, and changes nothing.
  * - bun_env: a variable Bun reads before rightnow starts is set here to a value it acts on. Named, never its value. No
  *   row when none is. From the release binary only BUN_OPTIONS reaches this row (a preload that is there, or other
  *   flags): a BUN_BE_BUN Bun reads as on makes the binary Bun before doctor runs, and npm's launcher drops both.
@@ -41,6 +45,7 @@ export function cliChecks(
   env: Record<string, string | undefined> = process.env,
   platform: string = process.platform,
   skill: () => InstalledSkill | null = skillInPlace,
+  entries: () => { agent: string; mode: string | null }[] = () => oldEntries({ ...REAL_SETUP, platform }),
 ): Omit<Check, "result">[] {
   const checks: Omit<Check, "result">[] = [];
   const installed = skill();
@@ -56,6 +61,12 @@ export function cliChecks(
         ? { id: "agent_skill", state: "false", value: from, why: `The RightNow skill in Claude Code's folder was written by rightnow ${from}, and this is ${VERSION}: it may not name what this version does. To bring it up to date, in your own terminal: ${nextLine(nextStep(["setup", "agent"], null))}.` }
         : { id: "agent_skill", state: "true", value: from, why: `The RightNow skill in Claude Code's folder was written by rightnow ${from}.` },
     );
+  }
+  const old = entries();
+  if (old.length) {
+    const lines = [...new Set(old.map(e => configLine(e.mode)))], whole = old.some(e => e.mode === null);
+    checks.push({ id: "tools_entry", state: "false", value: old.map(e => e.agent).join(", "),
+      why: `The settings of ${old.map(e => e.agent).join(" and ")} start RightNow's tools with an old entry. It goes through a command window, which some apps keep on the screen for the whole session. ${lines.join(" or ")} prints today's entry, which needs no such window.${whole ? ` In your own terminal ${nextLine(nextStep(["setup"], null))} shows it and writes it after your yes.` : ""} The window goes once the app has started the tools anew.` });
   }
   const set = bunEnvSet(env, platform);
   if (set.length) {

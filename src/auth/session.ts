@@ -327,7 +327,7 @@ async function movedMeanwhile(old: Credentials, env: Env, vault: Vault | null): 
  * over tokens still saved here. A sign-in moved from that entry takes it along too (store.clear with logout). All of
  * it holds the settle lock, so a settle under way in another command ends first and this logout reads what it saved.
  */
-export async function signOut(env: Env, vault: Vault | null = osVault(env)): Promise<boolean | "unreadable" | null> {
+export async function signOut(env: Env, vault: Vault | null = osVault(env)): Promise<SignedOut | "unreadable" | null> {
   // Strict: a sign-out never runs beside a refresh, whose save would bring the sign-in back after the clear. A folder
   // that is not there holds no sign-in to keep apart.
   const release = existsSync(configDir(env)) ? await store.lockSettle(env, { strict: true }) : () => {};
@@ -346,10 +346,10 @@ export async function signOut(env: Env, vault: Vault | null = osVault(env)): Pro
       // A record that no longer reads may still have left its tokens in the keychain, named for this folder there
       // (store.orphan). Ask RightNow to end that sign-in too.
       const orphan = read.miss === "unreadable" ? await store.orphan(env, vault).catch(() => null) : null;
-      const requested = orphan !== null && (await endOnServer(env, orphan));
+      const requested: SignedOut = orphan !== null && (await endOnServer(env, orphan));
       await clearAfter(env, vault, requested);
       forgetRunReferences(orphan?.api, env);
-      return requested ? true : read.miss === "unreadable" ? "unreadable" : null;
+      return requested ? requested : read.miss === "unreadable" ? "unreadable" : null;
     }
     const requested = await endOnServer(env, read.creds);
     await clearAfter(env, vault, requested);
@@ -360,12 +360,34 @@ export async function signOut(env: Env, vault: Vault | null = osVault(env)): Pro
   }
 }
 
-/** The saved login only. Even a valid saved login may belong to another API address. */
-export async function endOnServer(env: Env, creds: Credentials): Promise<boolean> {
+/** What RightNow says of an access token: taken, not taken, or no word on it. One that only ran out is no word: it ends by itself. */
+async function tokenTaken(base: string, token: string): Promise<boolean | null> {
   try {
-    const base = apiBase(env);
+    const me = await call<unknown>(base, { method: "GET", path: "/me", token, timeoutMs: 5_000, retry: false, pass: [401], signInStep: true });
+    return me.status === 200 ? true : me.status === 401 && errorCode(me.body) !== "token_expired" ? false : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The saved login only. Even a valid saved login may belong to another API address. "ended": RightNow took this sign-in before,
+ * both tokens were acknowledged, and it takes it no more. An acknowledgement alone is the same for a token that it never knew.
+ */
+export async function endOnServer(env: Env, creds: Credentials): Promise<SignedOut> {
+  try {
+    const base = apiBase(env), token = creds.access_token;
     if (creds.api !== base) return false;
-    return await requestPairEnd(base, creds, 10_000, env.RIGHTNOW_TOKEN);
+    const before = token === env.RIGHTNOW_TOKEN || !TOKEN.test(token) ? null : await tokenTaken(base, token);
+    if (!(await requestPairEnd(base, creds, 20_000, env.RIGHTNOW_TOKEN, 2))) return false;
+    if (before !== true) return true;
+    let after = await tokenTaken(base, token);
+    // An answer from a moment ago can still stand somewhere on the way.
+    if (after === true) {
+      await new Promise(done => setTimeout(done, 1_000));
+      after = await tokenTaken(base, token);
+    }
+    return after === null ? true : after ? false : "ended";
   } catch {
     return false;
   }
@@ -373,33 +395,41 @@ export async function endOnServer(env: Env, creds: Credentials): Promise<boolean
 
 /**
  * A saved refresh token may already have rotated. Try the saved access token first, then the refresh token
- * under the same deadline, once each. An empty 200 is the same for known and unknown tokens.
+ * under the same deadline. An empty 200 is the same for known and unknown tokens. `tries`: how often one is sent while
+ * no answer comes that can be read, or one that says RightNow is busy. Any other answer stands. To end a sign-in twice changes nothing.
  */
-async function requestPairEnd(base: string, pair: Pick<Credentials, "access_token" | "refresh_token">, bound: number, fixed?: string): Promise<boolean> {
+async function requestPairEnd(base: string, pair: Pick<Credentials, "access_token" | "refresh_token">, bound: number, fixed?: string, tries = 1): Promise<boolean> {
   const until = performance.now() + bound;
   let complete = true;
   for (const token of new Set([pair.access_token, pair.refresh_token])) {
-    const timeoutMs = Math.floor(until - performance.now());
-    if (timeoutMs <= 0) return false;
+    const left = () => Math.floor(until - performance.now());
+    if (left() <= 0) return false;
     if (token === fixed || !TOKEN.test(token)) {
       complete = false;
       continue;
     }
-    const reply = await call(base, { method: "POST", path: "/token/revoke", body: { token }, timeoutMs, retry: false }).catch(() => null);
-    if (reply?.status !== 200 || !reply.body || typeof reply.body !== "object" || Array.isArray(reply.body) || Object.keys(reply.body).length) complete = false;
+    const send = () => call(base, { method: "POST", path: "/token/revoke", body: { token }, timeoutMs: Math.min(left(), 10_000), retry: false }).catch((e: unknown) => (e instanceof CliError && e.exit === "network" ? "lost" as const : null));
+    let reply = await send();
+    for (let i = 1; i < tries && reply === "lost" && left() > 1_500; i++) {
+      await new Promise(done => setTimeout(done, 1_000));
+      reply = await send();
+    }
+    if (reply === "lost" || reply?.status !== 200 || !reply.body || typeof reply.body !== "object" || Array.isArray(reply.body) || Object.keys(reply.body).length) complete = false;
   }
   return complete;
 }
 
-/** Keep the legacy key. Even a successful submission proves no server-side match. */
-export function revokeResult(requested: boolean) {
+/** What came of a sign-out: "ended", read back. True: both tokens were acknowledged, and no read could prove more. False: not confirmed, or RightNow still takes it. */
+export type SignedOut = boolean | "ended";
+/** Keep the legacy key. A successful submission alone proves no server-side match: only the read after it does. */
+export function revokeResult(requested: SignedOut) {
   return requested
-    ? { revoked: null, revocation_requested: true, end_session_url: END_SESSION_URL }
+    ? { revoked: requested === "ended" ? true : null, revocation_requested: true, end_session_url: END_SESSION_URL }
     : { revoked: false, end_session_url: END_SESSION_URL };
 }
 
 /** A local write error stays visible even when the server answered both requests. */
-async function clearAfter(env: Env, vault: Vault | null, requested: boolean): Promise<void> {
+async function clearAfter(env: Env, vault: Vault | null, requested: SignedOut): Promise<void> {
   try {
     await store.clear(env, vault, true);
   } catch (e) {
@@ -742,7 +772,8 @@ const PROCESS_STOPS: RefreshStops = {
   on: (signal, stop) => process.on(signal, stop),
   off: (signal, stop) => process.off(signal, stop),
   exit: (code) => process.exit(code),
-  say: (line) => void process.stderr.write(`${line}\n`),
+  // A line that is still moving stands on the terminal, so this one starts below it.
+  say: (line) => void process.stderr.write(`${process.stderr.isTTY ? "\n" : ""}${line}\n`),
 };
 
 let refreshStops: RefreshStops = PROCESS_STOPS;

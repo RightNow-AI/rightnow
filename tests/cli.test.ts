@@ -6,7 +6,7 @@ import { DEFAULT_API, installExample } from "../src/api/client.ts";
 import { store } from "../src/auth/store.ts";
 import { RESULT_SCHEMA } from "../src/core/output.ts";
 import { VERSION } from "../src/core/version.ts";
-import { COMMANDS, commandHelp, find, helpText, versionData } from "../src/commands.ts";
+import { COMMANDS, commandHelp, environmentHelp, find, versionData } from "../src/commands.ts";
 import { handle, planView, toolList } from "../src/mcp.ts";
 import { fakeApi } from "./fake-api.ts";
 
@@ -85,27 +85,29 @@ describe("the command line", () => {
     const lines = r.out.trimEnd().split("\n");
     // Usage first, the one line under it, no version line above it and no footer under the options.
     // Reuse the current sign-in when possible. Explain the scope needed before signing in.
-    expect(lines.slice(0, 19)).toEqual([
+    expect(lines.slice(0, 17)).toEqual([
       "Usage: rightnow [OPTIONS] COMMAND [ARGS]...",
       "",
-      "  RightNow generates kernels for your model and your GPU. Yours to keep.",
+      "  RightNow generates kernels for your model and your GPU.",
+      "  What wins is yours to keep.",
       "  Multiple installs? Use this CLI's full path in place of rightnow.",
+      "  Set up:  rightnow setup",
+      "  Agent:   rightnow guide",
       "  Today:   rightnow catalog",
-      "           What can be ordered: GPU types, how many, requests at once, goals.",
       "  Sign in: rightnow login",
       "  Check:   rightnow check ORG/NAME --gpu KIND --count N",
       "           Sends your model ID and settings to RightNow. Creates no order.",
-      '           Shows "At most" and any reason the run cannot start.',
-      "           On the GPU machine, --gpu here reads its KIND and N.",
-      "           Have a speed to reach? Add --target-ms MS --at-load LOAD.",
       "  Then run the line it prints. The workspace owner presses Start in the browser.",
       "  Guide:   rightnow guide --help",
       "  Plan:    rightnow guide --plan",
       "  Account: rightnow whoami",
       "  Preview: rightnow check --dry-run ORG/NAME --gpu KIND --count N",
-      "           Keep --dry-run to preview offline. Nothing is sent. Each preview",
-      "           starts fresh.",
+      "           Keep --dry-run to preview offline. Nothing is sent.",
     ]);
+    // What the first screen no longer explains stands on the page of its command.
+    const said = (...words: string[]) => run(...words, "--help").out.replace(/\s+/g, " ");
+    for (const line of ["--gpu here reads this machine's GPU type and count.", "The target, with --at-load:", "can it start, and its At most figure.", "Each preview starts fresh."]) expect(said("check")).toContain(line);
+    expect(said("version")).toContain("rightnow --version prints the same.");
     expect(r.out).not.toContain(VERSION);
     expect(r.out).not.toContain("Add --json");
     const group = (title: string) => {
@@ -116,22 +118,34 @@ describe("the command line", () => {
     };
     // The check comes before the ask it checks. Its line names At most and the reason, never a fit check as a gate.
     expect(group("Commands:")).toEqual(["check", "optimize", "catalog", "deploy"]);
-    const commandWidth = Math.max(...lines.slice(lines.indexOf("Commands:") + 1, lines.indexOf("Options:"))
+    const commandWidth = Math.max(...lines.slice(lines.indexOf("Commands:") + 1, lines.indexOf("More:"))
       .filter((line) => line.startsWith("  ")).map((line) => line.trim().split(/\s{2,}/)[0]!.length));
     expect(lines).toContain("  " + "check".padEnd(commandWidth + 2) + "Check a model: can it start, and its At most figure.");
     expect(r.out).not.toMatch(/fit check|orders nothing/i);
-    expect(lines).toContain("  " + "setup".padEnd(commandWidth + 2) + "Install the Claude Code skill and sign in, or preview Codex MCP.");
+    expect(lines).toContain("  " + "setup".padEnd(commandWidth + 2) + "Set up the coding agents on this computer, and sign in.");
     expect(group("Runs:")).toEqual(["runs", "run", "logs", "withdraw", "stop", ...(ownRunsOpen() ? ["connect"] : [])]);
     expect(group("Kits:")).toEqual(["kit", "update"]);
     expect(group("Onboarding:")).toEqual(["setup"]);
-    expect(group("Configuration:")).toEqual(["login", "whoami", "logout", "profile", "guide", "completion", "mcp", "version"]);
-    // --human is the way back to text in a coding agent's shell, and the variables a person may set are named.
+    expect(group("Measure:")).toEqual(["doctor", "bench"]);
+    expect(group("Configuration:")).toEqual(["login", "whoami", "logout", "guide", "mcp"]);
+    expect(lines.slice(lines.indexOf("More:"), lines.indexOf("Options:") - 1)).toEqual([
+      "More:",
+      "  gpu-test, detect, brief, shape, models, trace, profile, completion, version",
+      "  Help on one: rightnow COMMAND --help",
+      "  Environment: rightnow help environment",
+    ]);
+    // --human is the way back to text in a coding agent's shell.
     expect(lines.slice(lines.indexOf("Options:"))).toEqual([
       "Options:",
       "  --json      One JSON document on stdout, for agents.",
       "  --human     Text for a person, even in a coding agent's shell.",
-      "  --version   Print the version and exit.",
       "  -h, --help  Show this message and exit.",
+    ]);
+    // What a person can set in the shell has a page of its own, and the first screen names it.
+    expect(run("help", "environment").out.trimEnd().split("\n")).toEqual([
+      "Usage: rightnow help environment",
+      "",
+      "  What you can set in your shell. Each one is optional.",
       "",
       "Environment:",
       "  NO_COLOR=1                No colour.",
@@ -147,13 +161,14 @@ describe("the command line", () => {
       "  RIGHTNOW_MODEL_DIR        Kit model folder when --model is omitted.",
       "  MODEL                     Used only if RIGHTNOW_MODEL_DIR is also unset.",
     ]);
+    expect(JSON.parse(run("help", "environment", "--json").out)).toMatchObject({ ok: true, command: "help", data: { environment: { RIGHTNOW_TOKEN: "Overrides the saved sign-in. Keep it private." } } });
     // One short line each: no paragraph on the first screen.
     for (const l of lines.filter((x) => x.startsWith("  "))) expect(l.length, l).toBeLessThanOrEqual(80);
-    // Every command's first word is in exactly one group, so a new command cannot be left off the first screen.
+    // Every command's first word is in exactly one group and on the screen, so a new command cannot be left off it.
     const { COMMANDS, HELP_GROUPS } = await import("../src/commands.ts");
     const listed = HELP_GROUPS.flatMap((g) => g.items.map(([name]) => name));
     expect(new Set(listed).size).toBe(listed.length);
-    for (const w of new Set(COMMANDS.map((c) => c.words[0]!))) expect(listed, w).toContain(w);
+    for (const w of new Set(COMMANDS.map((c) => c.words[0]!))) { expect(listed, w).toContain(w); expect(r.out).toMatch(new RegExp(`^  (?:.*, )?${w}(?:,|  |$)`, "m")); }
     // --json keeps its shape: every command in the catalog's order.
     const doc = JSON.parse(run("--help", "--json").out);
     expect(doc.data.commands[0].words).not.toEqual(["doctor"]);
@@ -161,7 +176,7 @@ describe("the command line", () => {
 
   test("operator help keeps environment names readable at narrow widths and out of JSON", () => {
     for (const columns of [32, 40, 52, 80]) {
-      const environment = helpText(columns, false).split("Environment:\n")[1]!;
+      const environment = environmentHelp(columns).text!.split("Environment:\n")[1]!;
       expect(environment.replace(/\s+/g, " ")).toContain("RIGHTNOW_TOKEN Overrides the saved sign-in.");
       expect(environment).not.toContain("RIGHTNOW_API_URL");
       for (const line of environment.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
@@ -312,6 +327,8 @@ describe("the command line", () => {
       "                             named it. That question was shown already.",
       "  --told WORD                With --wait --until done, keep this value from the",
       "                             line that named it. That news was told already.",
+      "  --heard NUMBER             With --wait --until done, keep this value from the",
+      "                             line that named it. News up to it was told.",
       "  --news-exit 0              With --wait --until done, end with 0 at news of a",
       "                             run that goes on.",
       "  --profile PROFILE          Match the name set in RIGHTNOW_PROFILE.",
@@ -437,7 +454,7 @@ describe("the command line", () => {
     expect(run("help", "help", "--human").out).toBe(run("--help").out);
     const flag = run("version", "--short", "--human");
     expect(flag.err).toContain("\n  This command takes no flags.\n  Try: rightnow version --help\n");
-    expect(run("doctor", "--gpu", "b200", "--human").err).toContain("\n  Flags: --for, --kit-dir\n  Try: rightnow doctor --help\n");
+    expect(run("doctor", "--gpu", "b200", "--human").err).toContain("\n  Flags: --for, --kit-dir, --network\n  Try: rightnow doctor --help\n");
     // The agent's hints are the same as before, word for word, with the command meant named first when there is one.
     expect(JSON.parse(run("logn", "--json").out).error.hint).toBe("Did you mean `rightnow login`? Run `rightnow --help` for the list.");
     expect(JSON.parse(run("version", "--short", "--json").out).error.hint).toBe("This command takes no flags but --json.");
@@ -481,7 +498,14 @@ describe("the command line", () => {
       expect(JSON.parse(run(...args).out)).toEqual({ mcpServers: { rightnow: version } });
       expect(JSON.parse(run(...args, "--json").out).data).toEqual({ mcpServers: { rightnow: version }, ...copy });
     }
-    for (const invalid of ["--version-only=false", "--version-only=0", "--version-only=maybe", "--version-onl"]) {
+    // The longer list is the same entry with one more word, and it goes with no restriction.
+    expect(JSON.parse(run("mcp", "--all", "--config").out)).toEqual({ mcpServers: { rightnow: { ...entry, args: [...entry.args, "--all"] } } });
+    for (const other of ["--version-only", "--plan-only", "--read-only"]) for (const both of [["--all", other], [other, "--all"]]) {
+      const result = run("mcp", ...both, "--config", "--json");
+      expect([both, result.code, JSON.parse(result.out).error.code]).toEqual([both, 2, "usage"]);
+    }
+    expect(run("mcp", "--all", "--help").out).toBe(run("mcp", "--help").out);
+    for (const invalid of ["--all=false", "--version-only=false", "--version-only=0", "--version-only=maybe", "--version-onl"]) {
       const result = run("mcp", invalid, "--config", "--json");
       expect(result.code).toBe(2);
       expect(JSON.parse(result.out).error.code).toBe("usage");
@@ -492,9 +516,10 @@ describe("the command line", () => {
     expect(h.out.trimEnd().split("\n")).toEqual([
       "Usage: rightnow mcp [OPTIONS]",
       "",
-      "  Serve these commands to a coding agent over MCP.",
+      "  Serve commands to a coding agent over MCP.",
       "  Your host starts it over stdio. The tool list comes in one reply.",
-      "  In full mode, look for guide steps in your host's resources.",
+      "  It names the tools from the check to the kit. Add --all for every tool.",
+      "  Look for guide steps in your host's resources.",
       "  Prompts include rightnow_plan, rightnow_continue and rightnow_review_kit.",
       "  Choosing a prompt grants no permission to act.",
       "  Multiple installs? Use this CLI's full path in place of rightnow.",
@@ -513,6 +538,9 @@ describe("the command line", () => {
       "                     automatic JSON output in an agent shell, read",
       "                     data.mcpServers. Codex config.toml needs TOML. Do not paste",
       "                     this JSON there.",
+      "  --all              List every command as a tool, those for the log, separate",
+      "                     kit steps and traces too. Without it, a tool that is not",
+      "                     listed answers only if it just reads.",
       "  --version-only     Offer only rightnow_version. Use it to check the connection",
       "                     without signing in.",
       "  --plan-only        Offer only rightnow_version and rightnow_check_preview.",
@@ -539,9 +567,10 @@ describe("the command line", () => {
       exit: 0,
       data: {
         name: "mcp",
-        summary: "Serve these commands as tools to a coding agent over MCP (stdio). Full mode also offers guide steps and prompts to plan, check a run or review a saved kit result.",
+        summary: "Serve commands as tools to a coding agent over MCP (stdio): those of the way from the check to the kit, or with --all every one. Both offer guide steps and prompts to plan, check a run or review a saved kit result.",
         flags: [
           { name: "config", description: "Print the MCP entry for an agent's host, then exit. Starts no server. It names this binary by its full path, or from npm the rightnow command (on Windows through cmd). Use --human to put mcpServers at the top level. With --json or automatic JSON output in an agent shell, read data.mcpServers. Codex config.toml needs TOML. Do not paste this JSON there." },
+          { name: "all", description: "List every command as a tool, those for the log, separate kit steps and traces too. Without it, a tool that is not listed answers only if it just reads." },
           { name: "version-only", description: "Offer only rightnow_version. Use it to check the connection without signing in." },
           { name: "plan-only", description: "Offer only rightnow_version and rightnow_check_preview. Preview locally. No sign-in, file or GPU lookup. In Codex, keep --plan-only in args and list only these two tools in enabled_tools." },
           { name: "read-only", description: "Offer only the tools that read. None signs in, orders, downloads, measures, starts or changes anything. An existing sign-in is used to read runs and kits." },

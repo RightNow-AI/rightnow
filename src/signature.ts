@@ -77,6 +77,16 @@ export const licenceSay = (l: Licence): string => l.own_terms
   ? "This model has a licence of its own. On the Start page you confirm that you read it and may use this model for what you plan."
   : `The licence of this model, ${l.name}, limits how it may be used. On the Start page you confirm that you may use it for what you plan.`;
 
+/** A licence that limits business use, beside a company's run (2.6.30). A fact alone: nothing is confirmed on the Start page for it, so nobody is told that they do. Where they do, RightNow sends `licence`. */
+export interface LicenceNote { id: string; name: string; page: string }
+/** Whole or not at all: a name outside its form is a stranger's text, and then there is no line. RightNow's own sentence beside it is never read. */
+export function readLicenceNote(v: unknown, model: string): LicenceNote | null {
+  const l = readLicence(v, model);
+  return l && l.name !== undefined && l.name === obj(v)?.name ? { id: l.id, name: l.name, page: l.page } : null;
+}
+/** Without the address: that carries the model's name, so it stands in its own member and on a line of its own. */
+export const licenceNoteSay = (n: LicenceNote): string => `The page of this model on Hugging Face names the licence ${n.name}, which limits business use. Whether yours fits is for you to check.`;
+
 /** Its owner closed it to a region, and Hugging Face judges by the address that asks, which is RightNow's. */
 export const REGION_CLOSED = { fact: "The owner of this model does not offer it in the EU, so we do not start it.", step: "Choose another model." } as const;
 

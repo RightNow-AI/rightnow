@@ -126,6 +126,9 @@ export function atOnce(print: () => void, term: LiveTerminal = STDERR): void {
   up?.draw();
 }
 
+/** Whether a line moves on that terminal now. While a question stands there none does. */
+export const moves = (term: LiveTerminal = STDERR): boolean => !questions.has(term) && top(term) !== undefined;
+
 /** While `does` goes on nothing moves on that terminal and no other line is printed into it: a question stands there. */
 export async function still<T>(does: () => Promise<T>, term: LiveTerminal = STDERR): Promise<T> {
   const asked = questions.get(term) ?? { open: 0, waits: [] };
@@ -143,15 +146,24 @@ export async function still<T>(does: () => Promise<T>, term: LiveTerminal = STDE
   }
 }
 
-/** The time at the end of a line, with the two spaces or more that part it from what it is the time of. */
-const CLOCK = / {2,}\S(?:\S| (?! )){0,13}$/;
+/** The last part of a line, with the two spaces or more that part it from what stands before it: its time, or some words that end in one ("no change for 12 min"). */
+const LAST = /(?<=\S) {2,}(?:\S(?:\S| (?! )){0,13}|\S(?:\S| (?! )){0,37} \d+ (?:s|min|h))$/;
+/**
+ * A line in `columns`. Its last part stands whole or not at all, because half of a time is another time. `keeps`: a time by
+ * itself stays, and what it is the time of gives way, down to 8 columns. Words that end in a time go before anything else.
+ */
+function whole(line: string, columns: number, keeps: boolean): string {
+  const last = Bun.stringWidth(line) <= columns ? undefined : LAST.exec(line)?.[0];
+  if (last === undefined) return clipFrame(line, columns);
+  const rest = line.slice(0, line.length - last.length), name = columns - Bun.stringWidth(last);
+  return keeps && /^ +\d/.test(last) && name >= 8 ? whole(rest, name, keeps) + last : whole(rest, columns, keeps);
+}
 /** `end` whole, then the time, and as much of the rest as the width leaves. A terminal too narrow for more shows the end alone. */
 function fitted(line: string, end: string, columns: number | undefined): string {
-  if (end === "") return columns === undefined ? line : clipFrame(line, columns);
-  const behind = `   ${end}`;
-  if (columns === undefined) return line + behind;
-  const room = columns - Bun.stringWidth(behind), time = CLOCK.exec(line)?.[0] ?? "", name = room - Bun.stringWidth(time);
-  return room < 8 ? clipFrame(end, columns) : Bun.stringWidth(line) <= room || name < 8 ? clipFrame(line, room) + behind : clipFrame(line.slice(0, line.length - time.length), name) + time + behind;
+  if (columns === undefined) return end === "" ? line : `${line}   ${end}`;
+  if (end === "") return whole(line, columns, false);
+  const behind = `   ${end}`, room = columns - Bun.stringWidth(behind);
+  return room < 8 ? clipFrame(end, columns) : whole(line, room, true) + behind;
 }
 
 /**
@@ -234,6 +246,8 @@ export const CTRL_C = {
   /** A paid run stands here, and the person has not yet said that it goes on: a press ends this start and nothing of the run. */
   waits: "Ctrl-C stops here, the paid run waits",
   run: "Ctrl-C twice ends this paid run for good",
+  /** For AGAIN_MS after the first press, and then the usual words come back. */
+  again: "Ctrl-C again within 10 s ends it for good",
   /** A sign-in by itself, with no order behind it. */
   login: "Ctrl-C stops",
 } as const;

@@ -17,7 +17,7 @@ import { checkTime, timeWords } from "./step-time.ts";
  * yes there is. A coding agent gets the question and the line that asks it, and no code: a code is drawn only after the yes.
  */
 /** The ends of a check that say nothing about the kit. After any other end that is no pass, no yes counts, and none after one of these where the kit did not run to its end before. */
-const SILENT: readonly string[] = ["stock_failed", "no_runtime", "no_memory", "stopped", "unsteady", "check_failed", "no_network", "needs_sounds"];
+const SILENT: readonly string[] = ["stock_failed", "no_runtime", "no_memory", "stopped", "unsteady", "check_failed", "no_network", "needs_sounds", "needs_rows"];
 const SINCE = { gpu_changed: " since its GPUs changed", driver_changed: " since its GPU driver changed" } as const;
 type Changed = keyof typeof SINCE | null;
 

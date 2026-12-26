@@ -4,6 +4,7 @@ import { closeSync, constants, copyFileSync, createReadStream, existsSync, fstat
 import { join } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
 import { hfLine } from "../core/packages.ts";
+import { beside as above, liveLine } from "../core/live.ts";
 import { commandLine, event, fmt, lineShell, shellQuote, type Io, type LineShell } from "../core/output.ts";
 import { HF_ELSEWHERE, hfHelp, hfStart, pythonOf, type HfStart } from "../hf-line.ts";
 import { uniqueNames } from "./contract.ts";
@@ -15,7 +16,7 @@ import { personalTerminal } from "../profiles/profiles.ts";
 import { layOut, namesHere, type Piece } from "./step-lay.ts";
 import { madeHere, ownModel, READ_PROGRAM } from "./step-model.ts";
 import { gainOf, seenName, STEP_CHECK, type StepManifest } from "./step.ts";
-import { checkLimitS, checkTime, longerThanTold, PAST, timeData, timeWords, type CheckTime } from "./step-time.ts";
+import { checkLimitS, checkTime, clock, longerThanTold, PAST, timeData, timeWords, type CheckTime } from "./step-time.ts";
 import { ensureVerifyWork } from "./uk.ts";
 import { endTreeOnWindows } from "../core/child.ts";
 
@@ -71,6 +72,7 @@ export const WORDS: Readonly<Record<string, readonly [StepVerdict, string]>> = {
   line_refused: ["not_comparable", "the check did not take the start line of your engine, so nothing was started. That says nothing about the kit"],
   kernel_silent: ["not_comparable", "your engine ran with the kit, and the kernel answered none of its calls. So the kit did nothing here, neither good nor bad"],
   needs_sounds: ["not_comparable", "the check needs recordings of your own and found none it can use"],
+  needs_rows: ["not_comparable", "the kit was judged on your own requests, and the check got none"],
   stock_not_repeatable: ["not_comparable", "the original does not give the same answer twice on this machine, so nothing can be held to it"],
   answers_too_alike: ["not_comparable", "the check could not tell a wrong answer from a right one, so it says nothing about the kit"],
   settings_failed: ["not_comparable", "the check did not finish. That says nothing about the kit"],
@@ -287,7 +289,9 @@ export interface CheckOptions { io: Io; env: Env;
   path?: string | null;
   before?: (work: string, kept: boolean) => void; timeoutMs?: number; stopAfterMs?: number; stopMs?: number; python?: string; plain?: Plain | null;
   /** A check in the background has no terminal to lose: a hangup does not stop it. */
-  hangup?: "ignore" }
+  hangup?: "ignore";
+  /** The terminal and the ticker of the line that moves, for a test. */
+  live?: Parameters<typeof liveLine>[1] }
 export { pythonOf };
 
 /**
@@ -316,6 +320,7 @@ export function forgetCheck(kit: StepKit, work: string, env: Env, look: boolean,
   keepFall(kit, work, still);
   // What the kit did wrong beside another server is answered by a new test of its own.
   if (besideKept(kit, env)?.verdict === "failed") for (const f of [BESIDE, BESIDE_ON]) rmSync(join(work, f), { force: true });
+  if (otherAnswers(kit, env) !== null && !look) rmSync(join(work, ANSWERS), { force: true });
   // A refusal of the whole test counts on until another whole test has written its answer: one that is broken off lifts nothing.
   if (!holds) rmSync(join(work, REFUSED), { force: true });
   else if (!keep) try { if (wholeNeeded(keptAt(kit, env, RESULT))) renameSync(join(work, RESULT), join(work, REFUSED)); } catch { /* None, or none that says anything. */ }
@@ -336,10 +341,31 @@ export function forgetBeside(kit: StepKit, work: string, env: Env, still: Holds)
 export const besideLate = (seconds: number, about: number, log: string): string | null =>
   seconds > about ? `This takes longer than usual. Where the GPU has no room for the last step, the check waits for it, and you may stop your server then. The log says so: ${log}` : null;
 const BEAT_S = 30;
-/** What a person reads at each beat of a check that runs: the time now and then, and once why a look beside their server takes longer. */
-export const beatWords = (told: number, seconds: number, about: CheckTime, late: string | null): string | null =>
-  late !== null && seconds <= (about.most_s ?? about.s) + BEAT_S ? late : told % 10 !== 0 ? null
-    : `Still measuring: ${Math.round(seconds / 60)} min ${!longerThanTold(seconds, about, "min") ? `of about ${timeWords(about, about.most_s === null ? "min" : "")}.` : late === null ? `so far. ${PAST}` : "so far, longer than usual."}`;
+/**
+ * What is read at each beat of a check that runs: what it does now and for how long, and once why a look beside their
+ * server takes longer. A pipe stands still without it, and an agent takes that for a fault. `moves`: a person's terminal
+ * has both in the line that moves, so only that reason is left.
+ */
+export const beatWords = (seconds: number, about: CheckTime, what: string, late: string | null, moves = false): string | null =>
+  late !== null && seconds <= (about.most_s ?? about.s) + BEAT_S ? late : moves ? null
+    : `Comparing ${what}: ${clock(seconds)} ${!longerThanTold(seconds, about, "min") ? `of about ${timeWords(about)}.` : late === null ? `so far. ${PAST}` : "so far, longer than usual."}`;
+
+/** The line that moves while the check runs: what goes on and for how long. What Ctrl-C does stands at its end until somebody pressed it. */
+export const movingWords = (sign: string, seconds: number, about: CheckTime, what: string, stopping: boolean): string =>
+  `${sign} ${stopping ? "Stopping" : longerThanTold(seconds, about, "min") ? "Comparing, longer than usual" : `Comparing ${what}`}   ${clock(seconds)}`;
+export const CTRL_C_CHECK = "Ctrl-C stops it, no result is kept";
+/** What a kit's check holds the kit to, in the fewest words. */
+const heldTo = (kit: StepKit, server: boolean): string => server ? "with your server" : kit.step.judged.beside === "library" ? "with the original" : "with a tuned engine";
+
+/** Words of a check that ran through to its end: its time is one that the next one will take too. */
+const RAN_THROUGH: readonly string[] = ["kernel_gain", "faster_here", "no_gain", "different_answers"];
+/** How long the check takes: what the same one took the last time on this very machine, else what the kit says. Read before that answer is taken away. */
+export function timeHere(kit: StepKit, look: boolean, env: Env, still: Holds): CheckTime {
+  const told = checkTime(kit.step, look);
+  let last: StepAnswer | null = null;
+  try { if (still()) last = keptAt(kit, env, look ? LOOK : RESULT); } catch { /* What nobody can read says no time. */ }
+  return last !== null && last.seconds > 0 && RAN_THROUGH.includes(last.word) ? { s: last.seconds, here: true } : told;
+}
 
 /** What one start of the kit's check is asked for, and how the file it writes is read. */
 export interface Asked<T> {
@@ -363,7 +389,7 @@ export interface Asked<T> {
 export async function runCheck(kit: StepKit, model: string, o: CheckOptions): Promise<CheckRun> {
   const { env, plain, look = false, beside = null } = o, name = beside ? BESIDE : look ? LOOK : RESULT;
   const { got: answer, ...ran } = await startCheck(kit, model, o, {
-    name, words: beside ? beside.words : look ? ["--quick"] : [], about: checkTime(kit.step, look), limitS: checkLimitS(kit.step, look),
+    name, words: beside ? beside.words : look ? ["--quick"] : [], about: beside ? checkTime(kit.step, look) : timeHere(kit, look, env, o.holds ?? (() => false)), limitS: checkLimitS(kit.step, look),
     before(work) {
       const still = o.holds ?? (() => false), holds = still(), keep = look && (wholeKept(work) || existsSync(join(work, REFUSED))) && holds;
       if (beside) forgetBeside(kit, work, env, still);
@@ -421,20 +447,23 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     const fd = openSync(log, "w", 0o600), started = performance.now(), limitMs = o.timeoutMs ?? a.limitS * 1000, mark = stepMark();
     const seconds = () => Math.round((performance.now() - started) / 1000), ends = timeData("about", about);
     event(io, { event: "started", step: "verify", ...(!theirs && { log }), ...ends, limit_s: Math.round(limitMs / 1000) });
-    let told = 0;
+    let why: "stopped" | "timeout" | null = null;
+    const what = theirs ? "on your examples" : heldTo(kit, beside !== null);
+    const line = liveLine(io, { env, ...o.live }), say = (text: string) => above(() => io.err(text), o.live?.term);
+    line.set(sign => movingWords(sign, (performance.now() - started) / 1000, about, what, why !== null), () => why === null ? CTRL_C_CHECK : "");
     const beat = setInterval(() => {
       if (io.json) event(io, { event: "running", step: "verify", seconds: seconds(), ...ends, limit_s: Math.round(limitMs / 1000) });
-      else {
-        const say = beatWords(++told, seconds(), about, beside && besideLate(seconds(), about.most_s ?? about.s, log));
-        if (say !== null) io.err(say);
+      else if (why === null) {
+        const words = beatWords(seconds(), about, what, beside && besideLate(seconds(), about.most_s ?? about.s, log), line.on);
+        if (words !== null) say(words);
       }
     }, BEAT_S * 1000);
-    let why: "stopped" | "timeout" | null = null, child: ReturnType<typeof spawn> | undefined, kill: ReturnType<typeof setTimeout> | undefined;
+    let child: ReturnType<typeof spawn> | undefined, kill: ReturnType<typeof setTimeout> | undefined;
     // The check ends what it started and writes its answer: so it alone is asked, and its helpers only when it does not.
     const stop = (reason: "stopped" | "timeout") => {
       if (why !== null) return;
       why = reason;
-      if (reason === "stopped" && !io.json) io.err("Stopping. The check has to free the GPU first. That can take a minute.");
+      if (reason === "stopped" && !io.json) say("Stopping. The check has to free the GPU first. That can take a minute.");
       // Windows has no gentle stop for a program without a window, and would leave what the check started on the GPU.
       if (process.platform === "win32") { if (child?.pid) void endTreeOnWindows(child.pid).then(ended => { if (!ended) child?.kill(); }); return; }
       child?.kill("SIGTERM");
@@ -464,6 +493,7 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
       for (const t of [limit, test, kill]) clearTimeout(t);
       clearInterval(beat);
       clearInterval(watch);
+      line.stop();
       for (const s of signals) process.off(s, pressed);
       io.signal?.removeEventListener("abort", pressed);
       closeSync(fd);
@@ -562,6 +592,29 @@ function keptAt(kit: StepKit, env: Env, name: string): StepAnswer | null {
 export const wholeAnswer = (kit: StepKit, env: Env): StepAnswer | null => keptAt(kit, env, RESULT) ?? keptAt(kit, env, REFUSED);
 /** The answer of the first look here, or null: none, or one that nobody can read. */
 export const lookAnswer = (kit: StepKit, env: Env): StepAnswer | null => { try { return keptAt(kit, env, LOOK); } catch { return null; } };
+/**
+ * What was kept of a look at the answers alone, beside something else that held the GPU (kit/step-answers.ts): how it ended and
+ * how many requests were asked. A gain that was seen there is no gain, so none is kept. `answers_held`: whichever was faster.
+ */
+export interface AnswersLook { word: string; seconds: number; asked: number | null; outside: number | null }
+export const ANSWERS = "step-answers-look.json", ANSWERS_SCHEMA = "rightnow-step-answers-look.v1";
+export function answersKept(kit: StepKit, env: Env): AnswersLook | null {
+  try {
+    const o = JSON.parse(readFileSync(join(ensureVerifyWork(kit.manifest.kit_id, env), ANSWERS), "utf8")) as Record<string, unknown>, count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+    if (o.schema !== ANSWERS_SCHEMA || o.manifest_sha256 !== ownSha(kit) || typeof o.word !== "string" || (o.word !== "answers_held" && o.word !== "unknown" && !Object.hasOwn(WORDS, o.word)) || !count(o.seconds)) return null;
+    return { word: o.word, seconds: o.seconds, asked: count(o.asked) ? o.asked : null, outside: count(o.outside) ? o.outside : null };
+  } catch { return null; }
+}
+/** Other answers are other answers, whatever else ran: after them no pass stands. Every other end of that look says nothing for or against the kit's use. */
+function otherAnswers(kit: StepKit, env: Env): StepAnswer | null {
+  const a = answersKept(kit, env);
+  return a?.word !== "different_answers" ? null : { quick: true, seconds: a.seconds, word: a.word, verdict: "failed", gain_at_least: null, gain_middle: null, settings_gain: null, asked: a.asked, outside: a.outside, file: { manifest_sha256: ownSha(kit), started_epoch: 0 } };
+}
+/** Before such a look: its own older answer and what an ended check left. It touches no answer of the kit's own tests. */
+export function forgetAnswers(kit: StepKit, work: string, env: Env): void {
+  const before = readDetached(kit, env);
+  for (const f of [ANSWERS, ANSWERS + ".part", LOG, LOG_OF, ...(before && !detachedAlive(before) ? [DETACH_RECORD, DETACH_OUT] : [])]) rmSync(join(work, f), { force: true });
+}
 /** The last look beside the person's own server, or null: none, or one of which nobody knows beside what it was. */
 export function besideKept(kit: StepKit, env: Env): StepAnswer | null {
   try {
@@ -583,7 +636,7 @@ export function besideKept(kit: StepKit, env: Env): StepAnswer | null {
 export function lastAnswer(kit: StepKit, env: Env): StepAnswer | null {
   if (kit.step.check.full_s === null) return besideKept(kit, env);
   const a = ofTheTwo(kit, env), b = passedHere(a?.verdict) ? besideKept(kit, env) : null;
-  const now = b?.verdict === "failed" ? b : a, says = now !== null && !passedHere(now.verdict);
+  const now = b?.verdict === "failed" ? b : (passedHere(a?.verdict) || a === null || silent(a) ? otherAnswers(kit, env) : null) ?? a, says = now !== null && !passedHere(now.verdict);
   if (says && !silent(now)) return now;
   const fell = fellIn(kit, ensureVerifyWork(kit.manifest.kit_id, env), KIT_FELL);
   if (fell === null) return now;

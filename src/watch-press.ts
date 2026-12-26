@@ -4,7 +4,8 @@ import { retrySafe } from "./core/codes.ts";
 import { blocksRetry, CliError } from "./core/errors.ts";
 import { forOrder } from "./core/human.ts";
 import { event, NEWS_EXIT, nextStep, type Io, type Next, type Result } from "./core/output.ts";
-import { START_WAIT_MAX_S, startRetryDelay } from "./remote.ts";
+import { newsExit, START_WAIT_MAX_S, startRetryDelay, startRetrySleep } from "./remote.ts";
+import { AGENT_WAIT_S } from "./run-news.ts";
 import { changedSay, type Changed } from "./start-review.ts";
 
 /**
@@ -37,32 +38,47 @@ function sameLine(p: Parsed): Next {
 const NOT_REACHED = "RightNow did not answer for an hour. A run may have started. Run next in the background again: it only reads, and it finds the run if they pressed. Never submit again.";
 
 export async function watchPress(p: Parsed, io: Io, d: WatchDeps): Promise<Result> {
-  const tick = monoOf(realClock);
+  const tick = monoOf(realClock), began = tick();
+  // An agent host can stop a longer background command without a word (run-news.ts). A person's terminal watches until the page ends.
+  const own = io.json && io.entry !== "mcp", left = (): number => AGENT_WAIT_S - (tick() - began) / 1000;
   // No answer at all, and an answer that names the run while the run itself cannot be read: an hour of each.
   let lost: number | undefined, blind: number | undefined, pause = 0;
   for (;;) {
     let r: Result | undefined, error: unknown;
+    if (own) io.watchS = Math.max(1, left());
     try { r = await d.start(p, io); } catch (e) { error = e; }
     const found = (r?.data ?? {}) as { id?: string; changed_on_page?: readonly Changed[] };
-    if (r && typeof found.id === "string" && !r.exit?.match(/^(?:network|refused|stopped)$/)) return follow(p, r, found.id, found.changed_on_page ?? [], io, d);
+    if (r && typeof found.id === "string" && !r.exit?.match(/^(?:network|refused|stopped)$/)) {
+      // The run's own wait has what is left of it, and a minute at the least.
+      if (own) io.watchS = Math.max(60, left());
+      return follow(p, r, found.id, found.changed_on_page ?? [], io, d);
+    }
     // The press has its run, and only the read of it was lost: the reference still names it, so the same read goes again.
     const unread = !!r && typeof found.id === "string" && r.exit === "network" && !io.signal?.aborted;
-    if (r && !unread) return r;
+    if (r && !unread) return own && left() <= 1 && !io.signal?.aborted && r.exit === "network" && (r.data as { start_state?: unknown }).start_state === "pending" ? stillWatched(p, r) : r;
     const again = error ?? new CliError("network", "RightNow could not be read.", "network");
     if (io.signal?.aborted) throw again;
     // Anything but a lost answer throws here, and stands as the wait said it.
     pause = startRetryDelay(again, pause || 2_500);
+    const rest = startRetrySleep(again, pause);
     const since = unread ? (blind ??= tick()) : (lost ??= tick());
     // The reference was answered, so whatever was lost before it is over.
     if (unread) lost = undefined;
-    if (tick() + pause - since > START_WAIT_MAX_S * 1000) {
+    if (tick() + rest - since > START_WAIT_MAX_S * 1000) {
       if (r) return r;
       const e = again as CliError;
       throw said(new CliError(e.code, e.message, e.exit, NOT_REACHED, { data: { ...e.data, start_unconfirmed: true }, next: [sameLine(p)] }));
     }
-    await realClock.sleep(pause, io.signal);
+    await realClock.sleep(rest, io.signal);
     if (io.signal?.aborted) throw again;
   }
+}
+
+/** Its own limit was reached and nothing happened that a person has to hear: the same line again, at once. What a refused press or an open payment needs stays as the wait said it. */
+const WATCH_AGAIN = "Nothing new for the person: tell them nothing of this. Run next again now, in the background: it goes on watching for their press.";
+function stillWatched(p: Parsed, r: Result): Result {
+  const data = r.data as Record<string, unknown>, quiet = (data.last_press === undefined || data.last_press_told === true) && data.waiting_for === undefined;
+  return { ...r, ...(newsExit(p) && { exit: "ok" as const }), data: { ...data, ...(quiet && { next_step: WATCH_AGAIN }) }, next: [sameLine(p)] };
 }
 
 /** The run itself. What is known of it stays with every answer from here on: a Start that has its run is never unconfirmed again. */

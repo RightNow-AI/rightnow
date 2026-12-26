@@ -99,7 +99,7 @@ for (const [target, bytes] of Object.entries(BINARIES)) {
  * A signed release of `version` in `dir`: every platform's fake binary, the notices, SHA256SUMS and its signature, and
  * `extra` files (such as the agent guide or the bill of materials) written and listed after them.
  */
-export function fakeRelease(dir: string, version: string, extra: Readonly<Record<string, string>> = {}, pins?: Record<string, string>): { installer: string } {
+export function fakeRelease(dir: string, version: string, extra: Readonly<Record<string, string | Uint8Array>> = {}, pins?: Record<string, string>): { installer: string } {
   const key = generateKeyPairSync("ed25519");
   const pem = key.publicKey.export({ type: "spki", format: "pem" }).toString().trimEnd();
   const der = key.publicKey.export({ type: "spki", format: "der" });

@@ -70,12 +70,16 @@ export function packageNames(packages: { npm: string; npm_scoped: string; pypi: 
 /** The public source of the CLI, which every package names as its repository (the home page is DOCS_URL). */
 export const SOURCE_URL = "https://github.com/RightNow-AI/rightnow";
 
+/** The first sentence that npm, PyPI, the public README and GitHub say about the CLI: one sentence, the same everywhere. */
+export const FIRST_SENTENCE =
+  "Optimize any AI model on any chip, down to the GPU kernel, from your coding agent: the RightNow command line and MCP server.";
+
 /**
  * What the CLI is for, in the words the npm and PyPI listings show: the one product as RightNow's site says it, with no
  * price, gain, model or card name.
  */
 export const DESCRIPTION =
-  "The rightnow command: optimization as a service for any AI model on any chip, down to the GPU kernel. Our engine generates kernels for your model, every version is measured beside the stock engine, and the compiled kit is yours to keep, for ever.";
+  `${FIRST_SENTENCE} Our engine generates kernels for your model, every version is measured beside the stock engine, and the compiled kit is yours to keep, for ever.`;
 
 /** The listings' keywords, the same on npm and PyPI: plain words of what the CLI is for, never a model or a card. */
 export const KEYWORDS = ["rightnow", "optimization", "model-optimization", "hugging-face", "gpu", "gpu-kernels", "llm", "cli", "mcp", "coding-agent"] as const;

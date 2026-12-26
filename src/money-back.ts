@@ -17,8 +17,11 @@ export function noGainReturns(word: unknown): string[] {
 /** Beside a charge that is mostly the fixed amount for each GPU, by RightNow's own word (charged_most). No figure comes with it. */
 export const MOST_FIXED = "Most of the charge is the fixed amount for your GPU, which is charged once GPU work has started.";
 
-/** What a run without a gain was charged for, in the run page's own words. `stopped`: its buyer pressed Stop run. */
-export const chargedFor = (stopped: boolean): string => (stopped ? "for the work done up to the stop" : "for the work done");
+/** The same for a company's run on its own GPUs, in the run page's own words. */
+export const MOST_FIXED_THEIRS = "Most of this is the fixed amount per GPU. The rest is for the work done.";
+
+/** What was charged for. It names the run and no part of it: the fixed amount is most of some charges. `stopped`: its buyer pressed Stop run. */
+export const chargedFor = (stopped: boolean): string => (stopped ? "for this run up to the stop" : "for this run");
 
 /**
  * What a run without a gain says of its money, to whoever pays, the same for every such end: how much is back, then what was
@@ -37,4 +40,4 @@ export function moneyBack(body: Record<string, unknown>, money: { charged: numbe
 }
 
 /** The part of that note that says what is back. A terminal has the charge on a row of its own. */
-export const backOnly = (note: string | undefined): string | undefined => note?.replace(/ ?(?:USD |\$)[\d,.]+ was charged for the work done(?: up to the stop)?\.$/, "") || undefined;
+export const backOnly = (note: string | undefined): string | undefined => note?.replace(/ ?(?:USD |\$)[\d,.]+ was charged for this run(?: up to the stop)?\.$/, "") || undefined;

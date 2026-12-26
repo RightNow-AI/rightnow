@@ -174,7 +174,8 @@ describe("the loopback listener", () => {
     // drawn for a sign-in that succeeded.
     const done = await fetch(new URL("/done", bw.redirect_uri));
     expect(done.status).toBe(200);
-    expect(await done.text()).toContain("This terminal is signed in");
+    const drawn = await done.text();
+    for (const said of ["This terminal is signed in", "Close this tab and go back to your terminal or your coding agent."]) expect(drawn).toContain(said);
     expect((await fetch(new URL("/denied", bw.redirect_uri))).status).toBe(404);
     expect((await fetch(new URL("/failed", bw.redirect_uri))).status).toBe(404);
     const creds = await bw.wait();

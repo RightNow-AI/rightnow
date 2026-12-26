@@ -6,6 +6,7 @@ import { answeredNo, causeOf, isLoopback, retryAfterS, upgradeAdvice, USER_AGENT
 import { sleep } from "../core/clock.ts";
 import { CliError, forRun, localWriteReason, usage, writeLast } from "../core/errors.ts";
 import { pathArg } from "../core/files.ts";
+import { throughProxy } from "../core/network-env.ts";
 import { event, shellQuote, type Io } from "../core/output.ts";
 import { colourOn, marks, paintLines } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
@@ -604,22 +605,12 @@ const linkOver = () => new CliError("kit_url_expired", "The kit's download link 
 /** What is kept for the next pull, as a hint's first sentence. */
 const keptWords = (have: number): string => (have > 0 ? "What was downloaded is kept." : "Nothing was downloaded.");
 
-/**
- * Whether NO_PROXY sends `host` past the proxy, as curl and Bun read it: a comma list of names, each the host itself or
- * a domain it sits under (a leading dot or none), with any port ignored; "*" for every host.
- */
-export function bypassesProxy(host: string, noProxy: string): boolean {
-  const h = host.toLowerCase().replace(/\.$/, "");
-  return noProxy.split(",").map((e) => e.trim().toLowerCase().replace(/:\d+$/, "").replace(/^\*?\./, "")).some((e) => e === "*" || (e !== "" && (h === e || h.endsWith(`.${e}`))));
-}
-
 /** Bun returns a refused CONNECT as the download response. Storage can also send a 403 for an expired link. */
 function proxyRefusal(res: Response, url: URL, have: number): CliError | null {
   const signIn = res.status === 407 || res.headers.has("Proxy-Authenticate");
   if (!signIn) {
-    if (res.status !== 403 || url.protocol !== "https:" || !(process.env.HTTPS_PROXY || process.env.https_proxy)) return null;
     // A host NO_PROXY sends past the proxy was answered by itself: its 403 is never the proxy's.
-    if (bypassesProxy(url.hostname, process.env.NO_PROXY ?? process.env.no_proxy ?? "")) return null;
+    if (res.status !== 403 || url.protocol !== "https:" || !throughProxy(url.hostname)) return null;
     // Keep storage's structured errors on the expired-link path.
     const type = res.headers.get("Content-Type");
     if (type && !isPage(res) && !/^\s*text\/plain\b/i.test(type)) return null;

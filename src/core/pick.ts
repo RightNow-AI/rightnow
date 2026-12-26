@@ -1,8 +1,7 @@
-import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
 import { clipFrame, motionOn, STDERR, type LiveTerminal } from "./live.ts";
-import { commandLine, ownLine, personsScreen, selfBin, type Io } from "./output.ts";
+import { commandLine, personsScreen, typedBin, type Io } from "./output.ts";
 import { boldLine, colourOn, dimLine } from "./style.ts";
 import { inFront } from "./yes.ts";
 
@@ -26,6 +25,8 @@ export interface PickList {
   /** One sentence right under the title. */
   note?: string | null;
   entries: readonly Entry[];
+  /** Nothing is chosen at first, so Enter alone takes nothing: for a question whose answer changes what somebody pays. */
+  open?: true;
   /** The lines right above the title, always as many while the list stands. `ends`: it is over, and what comes back now stays on the screen. */
   above?: (ends: boolean) => readonly string[];
   /** Once it is over, however it ends, the lines above are drawn again. */
@@ -37,8 +38,8 @@ export interface PickList {
   /** How long after it came up no key counts. */
   deafMs?: number;
 }
-/** An entry by its place. "left": Escape, no key for a long time, or nothing can be typed any more. "stopped": Ctrl-C. "unread": no key was read here, and the list stands as plain lines. */
-export type Picked = number | "left" | "stopped" | "unread";
+/** An entry by its place. "left": Escape. "unanswered": no key for a long time, or nothing can be typed any more, so nobody said anything. "stopped": Ctrl-C. "unread": no key was read here, and the list stands as plain lines. */
+export type Picked = number | "left" | "unanswered" | "stopped" | "unread";
 
 const IDLE_MS = 5 * 60_000;
 /** Nobody reads a list and answers it so fast: such a key was pressed for something before it. */
@@ -46,13 +47,8 @@ const DEAF_MS = 150;
 /** So many entries have a number each. A longer list is narrowed by the letters that are typed. */
 const NUMBERED = 9;
 
-/** Whether a shell finds this very program under its plain name. */
-function named(): boolean {
-  const at = Bun.which("rightnow");
-  try { return at !== null && realpathSync(at) === realpathSync(process.execPath); } catch { return false; }
-}
-/** A line of this program to type, by its plain name where that is enough, else by its whole path (output.ts ownLine). */
-export const lineFor = (argv: readonly string[]): string => (selfBin() !== "rightnow" && named() ? commandLine(["rightnow", ...argv]) : ownLine(...argv));
+/** A line of this program to type, by its plain name where that is enough, else by its whole path (output.ts typedBin). */
+export const lineFor = (argv: readonly string[]): string => commandLine([typedBin(), ...argv]);
 
 /**
  * A list to pick from, for a person at their own terminal: arrows or a number move to an entry, Enter takes it, Escape leaves.
@@ -67,7 +63,7 @@ export async function pick(io: Io, o: PickList): Promise<Picked> {
   const width = (): number => term.columns() || Infinity, above = o.above ?? (() => []), say = (...lines: string[]): void => { if (lines.length > 0) io.err(lines.join("\n") + "\n"); };
   const rows = o.entries.map(e => ({ label: e.label, line: e.part ?? (e.argv ? lineFor(e.argv) : "") }));
   const note = o.note ? [o.note] : [], title = [boldLine(o.title, on), ...note];
-  const column = Math.max(...rows.map(r => r.label.length)) + 2, many = rows.length > NUMBERED;
+  const column = Math.max(0, ...rows.map(r => (r.line ? r.label.length : 0))) + 2, many = rows.length > NUMBERED;
   // A line stands beside its entry only where it fits whole. Half of a line to type is another line, so a longer one gets a row of its own.
   type Row = (typeof rows)[number];
   const beside = (r: Row): boolean => r.line === "" || 2 + column + Bun.stringWidth(r.line) < width();
@@ -84,7 +80,7 @@ export async function pick(io: Io, o: PickList): Promise<Picked> {
   const picked = Promise.withResolvers<Picked>();
   let over = false, idle: ReturnType<typeof setTimeout> | undefined;
   const end = (p: Picked): void => { over = true; picked.resolve(p); }, stop = (): void => end("stopped");
-  const awake = (): void => { clearTimeout(idle); idle = setTimeout(end, o.idleMs ?? IDLE_MS, "left"); };
+  const awake = (): void => { clearTimeout(idle); idle = setTimeout(end, o.idleMs ?? IDLE_MS, "unanswered"); };
   const rest = (): void => { clearTimeout(idle); o.signal?.removeEventListener("abort", stop); };
   o.signal?.addEventListener("abort", stop, { once: true });
   if (o.signal?.aborted) stop();
@@ -101,14 +97,14 @@ export async function pick(io: Io, o: PickList): Promise<Picked> {
       else if (Number.isInteger(n) && n >= 1 && n <= rows.length) end(n - 1);
       else ask();
     });
-    rl.on("close", () => end("left"));
+    rl.on("close", () => end("unanswered"));
     ask();
     try { return await picked.promise; } finally { rest(); rl.close(); }
   }
 
   const long = rows.filter(r => !beside(r));
   if (long.length > 0) say("", ...long.flatMap(r => whole(r)), "");
-  let at = 0, letters = "", drawn: number[] = [];
+  let at = o.open ? -1 : 0, letters = "", drawn: number[] = [];
   const open = (): number[] => rows.flatMap((r, i) => (r.label.toLowerCase().includes(letters.trim().toLowerCase()) ? [i] : []));
   /** Back to the first cell of what was drawn. A window that became narrower has folded its rows since, so they are counted anew. */
   const back = (): string => {
@@ -137,7 +133,7 @@ export async function pick(io: Io, o: PickList): Promise<Picked> {
     awake();
     const n = open().length;
     if (key.name === "escape") return end("left");
-    if (key.name === "up" || key.name === "down") at = n === 0 ? 0 : (at + (key.name === "up" ? n - 1 : 1)) % n;
+    if (key.name === "up" || key.name === "down") at = n === 0 ? 0 : at < 0 ? (key.name === "up" ? n - 1 : 0) : (at + (key.name === "up" ? n - 1 : 1)) % n;
     else if (!many && /^[1-9]$/.test(said ?? "") && Number(said) <= n) at = Number(said) - 1;
     else if (many && rl.line !== letters) { letters = rl.line; at = 0; }
     draw();
@@ -145,7 +141,7 @@ export async function pick(io: Io, o: PickList): Promise<Picked> {
   input.on("keypress", press);
   rl.on("line", () => { const i = open()[at]; if (i !== undefined && !over && Date.now() >= hears) end(i); });
   rl.on("SIGINT", stop);
-  rl.on("close", () => end("left"));
+  rl.on("close", () => end("unanswered"));
   // The shell gets its keys back before this program sleeps. It wakes up right here, below whatever was shown meanwhile.
   rl.on("SIGTSTP", () => { keys(false); term.write("\n"); process.kill(process.pid, "SIGTSTP"); drawn = []; keys(true); draw(); });
   process.once("exit", erase);

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Session } from "../src/auth/session.ts";
 import { parse } from "../src/core/args.ts";
+import { spread } from "../src/core/clock.ts";
 import { CliError } from "../src/core/errors.ts";
 import { errorBody, personHint } from "../src/core/output.ts";
 import { onPersonsScreen } from "../src/core/screen.ts";
@@ -131,7 +132,7 @@ const logsOf = (lines: string[]): string[] => lines.filter((l) => /^(?:\d{2}-\d{
  * (dayLine, say()).
  */
 const row = (date: string, time: string, stage: string, status: string, rest = ""): string =>
-  date === "" ? `${time}  ${stage.padEnd(20)}  ${status.padEnd(7)}  ${rest}`.trimEnd() : date;
+  date === "" ? `${time}  ${stage.padEnd(22)}  ${status.padEnd(7)}  ${rest}`.trimEnd() : date;
 
 describe("run response identity", () => {
   const other = "run_other02";
@@ -292,8 +293,8 @@ describe("rightnow logs", () => {
       expect(ioLines).toEqual([
         LOG_HEAD,
         "12-06",
-        "09:00:01  wait gpu              ok       ~1 min left",
-        "09:00:02  measure               ok",
+        "09:00:01  wait gpu                ok       ~1 min left",
+        "09:00:02  measure                 ok",
       ]);
       // The events go to stdout, so a pipe or a file gets them, and nothing else is said on stderr.
       expect(outs).toEqual(ioLines);
@@ -668,12 +669,12 @@ test("a host event's estimate is a flag, and an order state that is not a closed
 
 test("a log line: the stage's phrase and the status as words in columns that line up as --follow prints them, and the GPU without the vendor's word", () => {
   const line = (e: Record<string, unknown>): string => eventLine(readEvent({ source: "host", seq: 1, at_utc: "2026-12-06T09:00:02Z", eta_s: null, ...e }));
-  expect(line({ stage: "queued", step: "gpu_starting", status: "started", eta_s: 30, gpu: "NVIDIA B200", count: 2 })).toBe("09:00:02  Waiting for a GPU     started  ~1 min left, 2x B200");
-  expect(line({ stage: "done", step: "run_ended", status: "gain_confirmed", at_utc: null })).toBe("--:--:--  Finishing             gain confirmed");
+  expect(line({ stage: "queued", step: "gpu_starting", status: "started", eta_s: 30, gpu: "NVIDIA B200", count: 2 })).toBe("09:00:02  Waiting for a GPU       started  ~1 min left, 2x B200");
+  expect(line({ stage: "done", step: "run_ended", status: "gain_confirmed", at_utc: null })).toBe("--:--:--  Finishing               gain confirmed");
   // Each stage reads as the run page says it; the longest phrase sits within its column, so every line keeps it.
-  for (const [stage, said] of [["queued", "Waiting for a GPU"], ["preparing", "Preparing"], ["measuring_stock", "Measuring stock"], ["kernel_work", "Optimizing"],
+  for (const [stage, said] of [["queued", "Waiting for a GPU"], ["preparing", "Preparing"], ["measuring_stock", "Measuring the original"], ["kernel_work", "Optimizing"],
     ["serving_setup", "Optimizing"], ["confirming", "Repeating the result"], ["packaging", "Finishing"], ["done", "Finishing"]] as const) {
-    expect(line({ stage, step: "run_planned", status: "skipped" }), stage).toBe(`09:00:02  ${said.padEnd(20)}  skipped`);
+    expect(line({ stage, step: "run_planned", status: "skipped" }), stage).toBe(`09:00:02  ${said.padEnd(22)}  skipped`);
   }
   // A word that is not a stage reads as itself, with spaces, and longer than its column it pushes only its own line along.
   expect(line({ stage: "a_stage_longer_than_its_column", step: "x", status: "done", eta_s: 5400 })).toBe("09:00:02  a stage longer than its column  done     ~90 min left");
@@ -716,7 +717,7 @@ test("--follow into a reader that closes early (logs RUN --follow | head -1): th
 }, 30000);
 
 test("the header's heads start where their columns start: UTC time over the time, then Stage and Status", () => {
-  expect(LOG_HEAD).toBe("UTC time  Stage                 Status");
+  expect(LOG_HEAD).toBe("UTC time  Stage                   Status");
   // Words within the closed widths keep every line's columns under the header's; the day line names the date alone.
   const dated = eventLine(readEvent({ source: "host", seq: 1, at_utc: "2026-12-07T01:02:03Z", stage: "confirming", step: "final_measured", status: "started", eta_s: null }));
   const plain = eventLine(readEvent({ source: "host", seq: 2, at_utc: "2026-12-07T01:02:04Z", stage: "queued", step: "box_started", status: "done", eta_s: null }));
@@ -841,7 +842,7 @@ test("the log opens with how long the step that runs now usually takes, and says
       const person = testIo();
       await followLogs({ session: sessionFor(api.url), id: RUN, follow: true, tail: null, after: null, io: person.io, clock: testClock() });
       const text = person.outs.join("\n");
-      if (says) expect(text).toContain("Measuring stock. Usually about 25 minutes.");
+      if (says) expect(text).toContain("Measuring the original. Usually about 25 minutes.");
       else expect(text).not.toMatch(/usual/i);
     } finally { api.stop(); }
   }
@@ -864,7 +865,7 @@ test("follow labels its opening snapshot once, even without a timestamp, and kee
       expect(text).toMatch(/^  snapshot +Getting a GPU ready$/m);
       expect(text).not.toMatch(/^  now +/m);
       expect(text.includes("as of")).toBe(updated_at !== null);
-      expect(text).toMatch(/snapshot[\s\S]*Measuring stock[\s\S]*Optimizing/);
+      expect(text).toMatch(/snapshot[\s\S]*Measuring the original[\s\S]*Optimizing/);
       const json = testIo({ json: true });
       const result = await followLogs({ ...opts, io: json.io, clock: testClock() });
       expect(api.details()).toBe(1);
@@ -950,12 +951,12 @@ test("the log keeps events without projecting an old gain over a hold, disputed 
   }
 });
 
-test("the terminal log cannot finalize a return before the order or restore a disputed charge", async () => {
+test("the terminal log says final amounts while the kit is on its way, none of a refused offer, and restores no disputed charge", async () => {
   const stale = { held_cents: 900, at_most_cents: 900, charged_cents: 400, returned_cents: 500, return_reason: "unused" };
   const full = { ...stale, charged_cents: 0, returned_cents: 900, return_reason: "our_fault" };
   const pending = { id: RUN, state: "confirmed", order_state: "result_confirmed", step: { code: "settling", who: "us" } };
   const final = { id: RUN, state: "failed", order_state: "run_failed", end: "kit_not_taken", step: { code: "no_kit", who: "nobody" } };
-  const read = async (run?: Record<string, unknown>, money = stale, result: string | null = "gain_confirmed", cost?: unknown) => {
+  const read = async (run?: Record<string, unknown>, money: object = stale, result: string | null = "gain_confirmed", cost?: unknown) => {
     const live = { schema: "optimization-run-live.v1", id: RUN, phase: "ended", result, money };
     const api = eventsApi({ "": page([ev(1)]) }, { id: RUN, live, one_job: { cost } }, run);
     try {
@@ -968,12 +969,20 @@ test("the terminal log cannot finalize a return before the order or restore a di
       api.stop();
     }
   };
-  for (const run of [pending, { ...pending, end: "kit_not_taken" }]) {
-    for (const result of ["gain_confirmed", null]) {
-      const text = await read(run, stale, result);
+  const open = { ...stale, charged_cents: null, returned_cents: null, return_reason: null };
+  for (const result of ["gain_confirmed", null]) {
+    // An offer that was refused gives more back, and an amount that did not come is not final.
+    for (const [run, money] of [[{ ...pending, end: "kit_not_taken" }, stale], [pending, open]] as const) {
+      const text = await read(run, money, result);
       expect(text).toMatch(/settling/i);
       expect(text).not.toMatch(/charged|returned|back on your balance/i);
     }
+  }
+  for (const order_state of ["result_confirmed", "kit_paid"]) {
+    const text = await read({ ...pending, order_state }, stale);
+    expect(text).toMatch(/charged +USD 4\.00/);
+    expect(text).toMatch(/returned +USD 5\.00/);
+    expect(text).not.toMatch(/settling|still pending/i);
   }
   expect(await read()).not.toMatch(/charged|returned|back on your balance/i);
   expect(await read(final, full, "ended_ours", stale)).not.toMatch(/charged|returned|back on your balance/i);
@@ -1075,6 +1084,31 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
       expect(r.text).toBe(`Next: rightnow run ${RUN}`);
     } finally {
       api.stop();
+    }
+  });
+
+  test("a pause that RightNow names before the next try is kept, up to a fifth longer and never shorter", async () => {
+    const draw = spread.draw;
+    try {
+      for (const [d, rest] of [[0, 90_000], [1, 108_000]] as const) {
+        spread.draw = () => d;
+        let fails = 1;
+        const api = eventsApi({
+          "": () => page([ev(1)], { more_expected: true, next: "r1" }),
+          r1: () => (fails-- > 0 ? new Response(null, { status: 429, headers: { "Retry-After": "90" } }) : page([ev(2)], { more_expected: false, next: "r2" })),
+        });
+        try {
+          const { io } = testIo();
+          const clock = testClock();
+          const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: true, tail: null, after: null, clock });
+          expect((r.data as { events: RunEvent[] }).events.map((e) => e.seq)).toEqual([1, 2]);
+          expect(clock.slept).toEqual([5_000, rest]);
+        } finally {
+          api.stop();
+        }
+      }
+    } finally {
+      spread.draw = draw;
     }
   });
 

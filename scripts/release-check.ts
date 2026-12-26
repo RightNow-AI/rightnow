@@ -7,13 +7,14 @@
  *   bun run scripts/release-check.ts [--version <x.y.z>]      checks dist/ (or RIGHTNOW_DIST) and prints the result
  */
 import { createHash, createPublicKey, verify, type KeyObject } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
 import { OPENING } from "../src/opening.ts";
 import type { OldKey } from "./release-changes.ts";
+import { packHit } from "./packed.ts";
 import { sshPublicKey } from "./ssh-signature.ts";
-import { binaryName, BOM_FILE, GUIDE_FILE, INSTALLER_FILES, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
+import { binaryName, BOM_FILE, GUIDE_FILE, INSTALLER_FILES, PACKED, PACKED_FILES, packedName, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
 
 /** Signing and publishing check the same pins. Rotate this list and src/kit/keys.ts together. */
 export const RELEASE_KIT_KEYS: Readonly<Record<string, string>> = Object.freeze({
@@ -101,7 +102,7 @@ export function pinnedKeyPs1(installerText: string): { key: KeyObject; fingerpri
 }
 
 export type CheckedRelease = {
-  /** The release's files: binaries first, then the notices, then the agent guide, the bill of materials and the two installers when it lists them. SHA256SUMS lists exactly these. */
+  /** The release's files: binaries first, then the notices, then the agent guide, the bill of materials, the two installers and the packed programs when it lists them. SHA256SUMS lists exactly these. */
   files: string[];
   sums: Map<string, string>;
   sumsBytes: Buffer;
@@ -113,6 +114,9 @@ export type CheckedRelease = {
 
 export function checkRelease(dist: string, installerText: string, version: string = VERSION): CheckedRelease {
   releaseVersion(version);
+  // A source map holds the whole source. It is kept with the release run (scripts/source-map.ts) and never lies beside what ships.
+  const maps = readdirSync(dist, { recursive: true }).map(String).filter((f) => /\.map$/i.test(f));
+  if (maps.length) throw new Error(`dist/ holds a source map, which never ships: ${maps.join(", ")}`);
   const sumsBytes = readFileSync(join(dist, "SHA256SUMS"));
   const lines = sumsBytes.toString("utf8").trim().split("\n");
   const sums = new Map(lines.map((l) => { const [h, f] = l.split(/ {2}/); return [f!, h!] as const; }));
@@ -120,8 +124,9 @@ export function checkRelease(dist: string, installerText: string, version: strin
   // it to the binaries' own before anything is signed (scan-build.ts), so a listed guide is a scanned one.
   // From 2.6.17 it also lists the bill of materials, which the release scan writes again and compares before signing.
   // From 2.6.26 it lists the two installers, both of them; from 2.6.27 what checks the packages and npm's launcher too.
+  // A release after 2.6.31 also lists the packed programs, all of them, and each opens to exactly the program beside it.
   const binaries = Object.keys(TARGETS).map(binaryName);
-  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : []), ...[INSTALLER_FILES, TOOL_FILES].flatMap((both) => (both.some((f) => sums.has(f)) ? both : []))];
+  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : []), ...[INSTALLER_FILES, TOOL_FILES, PACKED_FILES].flatMap((both) => (both.some((f) => sums.has(f)) ? both : []))];
   if (sums.size !== files.length || lines.length !== files.length) throw new Error(`SHA256SUMS has ${lines.length} lines for ${sums.size} names, a release has ${files.length} files`);
   const read = (file: string): Buffer => {
     const want = sums.get(file);
@@ -136,6 +141,10 @@ export function checkRelease(dist: string, installerText: string, version: strin
       const hits = binaryKitKeyHits(f, bytes, undefined, undefined, version !== VERSION);
       if (hits.length) throw new Error(hits.join(", "));
     }
+  }
+  for (const f of PACKED) {
+    const hit = sums.has(packedName(f)) ? packHit(packedName(f), read(packedName(f)), read(f)) : null;
+    if (hit) throw new Error(`dist/${hit}`);
   }
   if (!read("THIRD-PARTY-NOTICES.txt").toString("utf8").startsWith(`rightnow ${version}: `)) throw new Error(`dist/ is not rightnow ${version}: its notices name another version`);
   const { key, fingerprint } = pinnedKey(installerText);

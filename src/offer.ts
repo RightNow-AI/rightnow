@@ -76,8 +76,8 @@ export const startsOn = (counts: readonly number[]): string => counts.length ===
 /** The GPU types by name, a few at most. The only one there is comes with its counts. */
 const kinds = (gpus: NonNullable<Offer["gpus"]>): string => (gpus.length === 1 ? setup(gpus[0]!.name, gpus[0]!.counts) : gpus.length > NAMED ? `${gpus.slice(0, NAMED).map(g => g.name).join(", ")} and ${gpus.length - NAMED} more in rightnow catalog` : or(gpus.map(g => g.name)));
 const setup = (name: string, counts: readonly number[]): string => `${name} with ${countWords(counts)} ${counts.length === 1 && counts[0] === 1 ? "GPU" : "GPUs"}`;
-/** What a run can start with today, in one sentence. Nothing where the catalog did not say. */
-export const orderToday = (offer: Offer | null): string => (!offer?.gpus ? "" : offer.gpus.length ? `Today you can order ${kinds(offer.gpus)}.` : "No GPU type can be ordered today.");
+/** What a run can start with today on GPUs that RightNow rents, in one sentence. Nothing where the catalog did not say, and nothing where it names none: a run on the person's own GPUs may start all the same. */
+export const orderToday = (offer: Offer | null): string => (offer?.gpus?.length ? `Today you can order ${kinds(offer.gpus)}.` : "");
 /** What RightNow itself names for this very ask in place of one that no run takes: it passed all that a Start asks. Absent: nothing else can be ordered for it. */
 export interface Instead { gpu_kind: string; count: number; /** Absent for a model that no serving engine serves: its run is measured beside the model's own library. */ engine?: string }
 export function readInstead(v: unknown): Instead | null {
@@ -252,7 +252,7 @@ export function stopToday(word: string | null | undefined, offer: Offer | null, 
     if (!offer || listed || asked.open) return null;
     const near = asked.gpu === null || offer.kinds.includes(asked.gpu) ? null : nearKind(offer, asked.gpu);
     const unknown = asked.gpu !== null && !offer.kinds.includes(asked.gpu) ? unknownGpu(asked.gpu) : null;
-    if (!today && !near) return unknown;
+    if (!near && (!today || (unknown && !today.length))) return unknown;
     const one = today?.find(g => g.kind === near) ?? (today?.length === 1 ? today[0] : undefined);
     return { fact: unknown?.fact ?? "This GPU type cannot be ordered today.", step: [near && `Did you mean ${near}?`, orderToday(offer)].filter(Boolean).join(" "),
       ...(one ? { again: { gpu: one.kind, count: countOf(one.counts, asked.count) } } : near ? { again: { gpu: near, count: asked.count ?? 1 } }

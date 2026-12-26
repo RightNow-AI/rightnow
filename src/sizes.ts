@@ -10,7 +10,7 @@ import type { Next } from "./core/output.ts";
  */
 export type Size = Readonly<Record<string, number>>;
 export const MEASURED = ["all", "commonest", "part", "none"] as const;
-export interface SizesSaid { sent: readonly Size[]; /** Null: RightNow did not say. */ measured: (typeof MEASURED)[number] | null; says: string }
+export interface SizesSaid { sent: readonly Size[]; /** Null: RightNow did not say. */ measured: (typeof MEASURED)[number] | null; says: string; /** On their own GPUs: which calls the kit answers itself (own-sizes.ts). */ kit_says?: string }
 const num = (v: number): string => v.toLocaleString("en-US");
 
 /** The words of a number, the same as on the Start page. One that this CLI does not know is said by its own letters. */
@@ -89,7 +89,7 @@ export const sizesUnread = (all: readonly Size[]): CliError => notTaken("not_rea
   `Nothing was asked or charged. The words are ${KNOWN_SAYS}. Look at each number and its word again, or run the same check without --sizes.`, { sizes: all });
 
 /** The one that most requests have. Undefined where two have the same share. */
-const commonest = (all: readonly Size[]): Size | undefined => {
+export const commonest = (all: readonly Size[]): Size | undefined => {
   const [first, second] = [...all].sort((a, b) => b.share! - a.share!);
   return first && first.share !== second?.share ? first : undefined;
 };

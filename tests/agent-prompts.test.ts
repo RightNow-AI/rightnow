@@ -4,6 +4,7 @@ import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemp
 import { buildCatalog } from "../scripts/catalog.ts";
 import { VERIFY_POLL_S } from "../src/kit/deploy.ts";
 import { START_WAY } from "./start-way.ts";
+import { GUIDE } from "../src/agent/text.ts";
 
 // The review and continue prompts beside agent_prompt: built through the same guard (a command or flag the CLI does not
 // have fails the build), each with the {run} and {model} stand-ins, sheet fields only, and the money and serving rules.
@@ -45,7 +46,7 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
   });
 
   test("the guide and continue prompt use the original verification reference and stop on refusal", () => {
-    const guide = (catalog as { agent_guide: string }).agent_guide;
+    const guide = GUIDE;
     const loops = {
       guide: guide.slice(guide.indexOf("**Managed deploy**"), guide.indexOf("**Manual setup**")),
       continue: cont.split("\n").find((l) => l.startsWith("6. "))!,
@@ -132,15 +133,15 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
 
 test("every run and log read in the guide and copied briefs carries the original workspace", () => {
   const built = buildCatalog();
-  for (const text of [built.agent_guide, START_WAY, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
+  for (const text of [GUIDE, START_WAY, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
     const reads = [...text.matchAll(/rightnow (?:run|logs) (?:RUN|ID|\{run\})[^\n`]*?--json/g)];
     expect(reads.length).toBeGreaterThan(0);
     for (const [line] of reads) expect(line).toContain("--workspace-id WORKSPACE_ID");
     expect(text).toContain("data.workspace.id");
     expect(text).toContain("Never use the browser workspace ID");
   }
-  expect(built.agent_guide).toContain("data.run_url");
-  expect(built.agent_guide).not.toContain("/dashboard/optimizations/RUN");
+  expect(GUIDE).toContain("data.run_url");
+  expect(GUIDE).not.toContain("/dashboard/optimizations/RUN");
 });
 
 test("a ready deployment offers only the confirmed line after a separate decision", () => {
@@ -160,7 +161,7 @@ test("a ready deployment offers only the confirmed line after a separate decisio
 
 test("the guide and prompts check installed options before using them", () => {
   const built = buildCatalog();
-  for (const text of [built.agent_guide, START_WAY, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
+  for (const text of [GUIDE, START_WAY, built.agent_prompt, built.agent_review_prompt, built.agent_continue_prompt]) {
     expect(text).toContain("rightnow version --json");
     expect(text).toContain("rightnow COMMAND --help --json");
     expect(text).not.toContain("rightnow --json with no command");
@@ -176,9 +177,9 @@ test("the guide and prompts check installed options before using them", () => {
     expect(text).toContain("If support is missing or unclear, stop.");
     expect(text).toContain("Never drop a required option or upgrade on your own.");
   }
-  expect(built.agent_guide).toContain("serverInfo.version");
-  expect(built.agent_guide).toContain("tools/list");
-  expect(built.agent_guide).toContain("inputSchema");
+  expect(GUIDE).toContain("serverInfo.version");
+  expect(GUIDE).toContain("tools/list");
+  expect(GUIDE).toContain("inputSchema");
 });
 
 describe("the npm package the prompts name", () => {

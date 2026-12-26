@@ -200,7 +200,7 @@ const HEADERS: Record<string, string> = {
 };
 
 const PAGES = {
-  done: PAGE("This terminal is signed in", "You can close this tab and go back to your terminal."),
+  done: PAGE("This terminal is signed in", "Close this tab and go back to your terminal or your coding agent."),
   denied: PAGE("Nothing was signed in", "You turned this sign-in down. You can close this tab."),
   failed: PAGE("This terminal is not signed in", "Run rightnow login again in your terminal."),
   other: PAGE("This terminal is not signed in", "This sign-in was for another workspace than the terminal asked for, so it was not kept. Your terminal says what to run next."),

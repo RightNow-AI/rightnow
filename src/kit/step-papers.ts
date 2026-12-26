@@ -16,7 +16,7 @@ import { bad, DTYPE, list, obj, one, pctOf, text, whole } from "./step.ts";
  * said. Everything about them stands in this file: the names, their form and the lines for a person. `unseen_loaders` is
  * held to its form and said nowhere: the kit's own page tells it.
  */
-export const PAPERS = ["outputs", "called", "unseen_loaders", "took_ms", "set_aside", "considered", "own_code", "lengths", "batches", "sizes", "sizes_left_out"] as const;
+export const PAPERS = ["outputs", "called", "unseen_loaders", "took_ms", "set_aside", "considered", "own_code", "lengths", "batches", "sizes", "sizes_left_out", "reads"] as const;
 /** Milliseconds from the asking to the whole answer, over the judged requests. `p99` is null where fewer than 100 were timed. */
 interface Took { middle: number; p99: number | null; slowest: number }
 /** How the original's own words call it. Null: each call brings its own. A number: it was judged at this value alone, and another one is refused. */
@@ -34,6 +34,8 @@ export interface StepPapers {
   /** Of the judged requests, how many the kit's own code answered. The others went to the original, whole. */
   own_code?: { asked: number; own: number };
   lengths?: Lengths;
+  /** The places, from 1 on, of the parts of an answer that the kit makes. Any other part is the original's. Not there: it makes each. */
+  reads?: number[];
   /** A request with another number of rows is split into judged ones and put together again. What that gained, for some numbers of rows. */
   batches?: { rows: number; gain: number }[];
   /** The sizes that the person named, each judged by itself, and the ones that were not. */
@@ -68,7 +70,7 @@ export const padsAway = (dir: string, files: StepList["files"], inputs: readonly
 /** `m`: the kit's own manifest.json. `call`: whether it is one that a program of the person's calls. `pads`: see `padsAway`. */
 export function papersOf(m: Record<string, unknown>, call: boolean, pads: () => boolean = () => false): StepPapers {
   const has = (k: (typeof PAPERS)[number]): boolean => Object.hasOwn(m, k), out: StepPapers = {};
-  for (const k of ["outputs", "called", "unseen_loaders", "own_code", "lengths"] as const) if (has(k) && !call) throw bad(k);
+  for (const k of ["outputs", "called", "unseen_loaders", "own_code", "lengths", "reads"] as const) if (has(k) && !call) throw bad(k);
   if (has("outputs")) out.outputs = list(m.outputs, "outputs", 1, 64).map(o => {
     const x = obj(o, "outputs", ["name", "dtype", "least", "most"]);
     return { name: x.name === null ? null : text(x.name, "outputs", PART), dtype: text(x.dtype, "outputs", DTYPE), least: sides(x.least, 0), most: sides(x.most, 1) };
@@ -77,6 +79,10 @@ export function papersOf(m: Record<string, unknown>, call: boolean, pads: () => 
     out.called = list(m.called, "called", 1, 16).map(c => { const x = obj(c, "called", ["name", "value"]); return { name: text(x.name, "called", WORD), value: x.value === null ? null : whole(x.value, "called", 1, 2 ** 20) }; });
     // Python takes a name once in a call.
     if (new Set(out.called.map(c => c.name)).size !== out.called.length) throw bad("called");
+  }
+  if (has("reads")) {
+    out.reads = list(m.reads, "reads", 1, 64).map(n => whole(n, "reads", 1, 64));
+    if (out.reads.some((n, at) => at > 0 && n <= out.reads![at - 1]!)) throw bad("reads");
   }
   if (has("unseen_loaders")) for (const l of list(m.unseen_loaders, "unseen_loaders", 1, 4096)) text(l, "unseen_loaders", LOADER);
   if (has("took_ms")) { const x = obj(m.took_ms, "took_ms", ["kit", "original"]); out.took_ms = { kit: took(x.kit), original: took(x.original) }; }
@@ -105,10 +111,16 @@ const wrong = (at: string): never => { throw bad(at); };
 /** The certificate of a kit, where it brings one. */
 const certificateOf = (dir: string, files: StepList["files"]): Record<string, unknown> =>
   files.some(f => f.path === "certificate.json") ? Object(JSON.parse(readFileSync(join(dir, "certificate.json"), "utf8"))) : {};
+const RECIPE = "recipe/inputs.json";
 /** What the certificate says of these too, it says in the same letters: a kit that tells two things is not read. */
 export function sameInCertificate(dir: string, files: StepList["files"], m: Record<string, unknown>): void {
   const c = certificateOf(dir, files);
   for (const k of ["set_aside", "considered"] as const) if (Object.hasOwn(c, k) && !isDeepStrictEqual(c[k], m[k])) throw bad(k);
+  // The kit's own use.py goes by this file, and a person by what the manifest says: they name the same parts.
+  if (Object.hasOwn(m, "reads") && files.some(f => f.path === RECIPE)) {
+    const own = Object(JSON.parse(readFileSync(join(dir, RECIPE), "utf8"))) as Record<string, unknown>;
+    if (Object.hasOwn(own, "reads") && !isDeepStrictEqual(own.reads, m.reads)) throw bad("reads");
+  }
 }
 /** What says more of a kit and is needed for nothing: in a form that this version does not know it is read over, as a name is that it does not know. */
 const later = <T>(read: () => T): T | undefined => { try { return read(); } catch { return undefined; } };
@@ -149,7 +161,7 @@ export const saysMore = (dir: string, files: StepList["files"], own: readonly ob
   || laterForm(certificateOf(dir, files).schema, "rightnow-step-certificate.v1");
 
 /** The papers of a kit are numbered. This version reads them up to here. */
-const READS = 4;
+const READS = 6;
 /**
  * A kit may say which rightnow it needs: the first release that reads it, or the number of its papers. It is read before
  * anything else of the kit, so that no member of a later kit is told as a fault of it.
@@ -173,12 +185,14 @@ export const paperWords = (p: StepPapers): string[] => [
   ...(saysWhy(p.set_aside) ? foldSays(asideSays(p.set_aside, "kit")) : p.set_aside ? ["left out: faster settings of the original that broke the rule"] : []),
   ...foldSays([p.considered?.says, p.settings_judged?.says].filter(s => s !== undefined)),
   ...(p.own_code ? [`of our ${said(p.own_code.asked)} requests the kit's own code answered ${said(p.own_code.own)}`] : []),
+  ...(p.reads ? [`the kit makes ${partsSaid(p.reads)} of an answer. Any other part comes from the original`] : []),
 ];
+const partsSaid = (at: readonly number[]): string => at.length === 1 ? `part ${at[0]}` : `parts ${at.slice(0, -1).join(", ")} and ${at.at(-1)}`;
 /** For a program that reads `kit check`. A gain is in percent there, never a bare number. */
 export const paperData = (p: StepPapers) => ({ ...(p.outputs && { outputs: p.outputs }), ...(p.called && { called: p.called }), ...(p.took_ms && { took_ms: p.took_ms }),
   ...(p.set_aside && { not_compared: p.set_aside }), ...(saysWhy(p.set_aside) && { not_compared_says: asideSays(p.set_aside, "kit").join(" ") }),
   ...(p.considered && { considered: p.considered }), ...(p.settings_judged && { settings_judged: p.settings_judged }), ...(p.own_code && { own_code: p.own_code }), ...lengthsData(p),
-  ...(p.batches && { other_rows: p.batches.map(b => ({ rows: b.rows, gain_pct: pctOf(b.gain) })) }), ...(p.sizes && { sizes: p.sizes }), ...(p.sizes_left_out && { sizes_not_judged: p.sizes_left_out }) });
+  ...(p.batches && { other_rows: p.batches.map(b => ({ rows: b.rows, gain_pct: pctOf(b.gain) })) }), ...(p.sizes && { sizes: p.sizes }), ...(p.sizes_left_out && { sizes_not_judged: p.sizes_left_out }), ...(p.reads && { answer_parts: p.reads }) });
 /** The sizes that the person named, one a line, and beneath them the ones that were not judged. */
 export const sizeWords = (p: StepPapers): string[] => [...(p.sizes ?? []).map(sizeSaid), ...(p.sizes_left_out ?? []).map(s => `not judged: ${sizeSaid(s)}`)];
 const sizeSaid = ({ share, says: s }: NamedSize): string => `${share}% of requests: ${[...(s.rows ? [`${said(s.rows)} ${s.rows === 1 ? "row" : "rows"}`] : []), ...(s.length ? [`length ${said(s.length)}`] : []),

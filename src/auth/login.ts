@@ -1,4 +1,4 @@
-import { call, isLoopback, requestClosed } from "../api/client.ts";
+import { call, isLoopback, requestClosed, spreadMs } from "../api/client.ts";
 import { CliError, writeLast } from "../core/errors.ts";
 import { barePage, OFF_SITE_STEP, SITE_ORIGIN } from "../core/human.ts";
 import { humanLoginLine, nextLine, nextStep, type Next } from "../core/output.ts";
@@ -507,13 +507,13 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
   return { state: "pending", pending: { ...pending, interval } };
 }
 
-/** How long to pause after a poll that got no answer, or null when waiting cannot help. */
+/** How long to pause after a poll that got no answer, or null when waiting cannot help. A pause RightNow asked for is spread, never shorter. */
 function blipMs(e: unknown, intervalMs: number): number | null {
   if (!(e instanceof CliError) || !["network", "server", "rate_limited"].includes(e.code)) return null;
   const cause = e.data?.cause;
   if (cause === "tls" || cause === "redirect" || cause === "proxy") return null;
   const asked = e.data?.retry_after_s;
-  return Math.max(intervalMs, typeof asked === "number" ? asked * 1000 : 0);
+  return Math.max(intervalMs, typeof asked === "number" ? spreadMs(asked, true) : 0);
 }
 
 /** Whether a login's error is a code a CLI here spent with an answer it never saved (poll, ended): a new code starts. */

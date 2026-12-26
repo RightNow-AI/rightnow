@@ -412,7 +412,7 @@ describe("a record that is not what it should be", () => {
     const e = await refused(signOut(env, null));
     expect(e).toBeInstanceOf(CliError);
     expect(e!.code).toBe("local_write");
-    expect(e!.data).toMatchObject({ revoked: null, revocation_requested: true });
+    expect(e!.data).toMatchObject({ revoked: true, revocation_requested: true });
     expect(e!.hint).toContain("The saved sign-in was deleted.");
     expect(e!.hint).toContain("Signed-in terminals");
     expect(e!.hint).not.toContain("ended on the server");
@@ -433,7 +433,7 @@ describe("a record that is not what it should be", () => {
     // A power cut while the record was written: its bytes are zeros.
     writeFileSync(store.credentialsPath(env), Buffer.alloc(200));
     const revokedBefore = api.revoked.length;
-    expect(await signOut(env, vault)).toBe(true);
+    expect(await signOut(env, vault)).toBe("ended");
     expect(api.revoked.slice(revokedBefore)).toEqual([creds.access_token, creds.refresh_token]);
     expect(box.size).toBe(0);
     expect(readdirSync(env.RIGHTNOW_CONFIG_DIR!)).toEqual([]);
@@ -459,7 +459,7 @@ describe("logout while RIGHTNOW_TOKEN is set", () => {
     const r = await cli({ ...env, RIGHTNOW_TOKEN: token }, "logout", "--json");
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.out);
-    expect(doc.data).toMatchObject({ signed_out: false, token_from_env: true, revoked: null, revocation_requested: true });
+    expect(doc.data).toMatchObject({ signed_out: false, token_from_env: true, revoked: true, revocation_requested: true });
     expect(api.revoked.slice(before)).toEqual([creds.access_token, creds.refresh_token]);
     expect(doc.next).toBeUndefined();
     expect(r.out).not.toContain(token);

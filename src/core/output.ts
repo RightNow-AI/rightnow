@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { personsScreen, typedHere } from "./screen.ts";
 import { agentShell, servesKits } from "./agent.ts";
 import { ERRORS, retrySafe } from "./codes.ts";
@@ -115,7 +116,7 @@ export const BEFORE_START = "Our agent generates the kernels. If RightNow cannot
 export const DASHBOARD_FUNDS = "If Start asks for a card payment, check the amount there. Once it is paid, the run starts by itself. Do not press Start again. Adding funds elsewhere starts no run.";
 /** From when a run on the person's own GPUs is charged: the website's own sentence, word for word. */
 export const OWN_CHARGED = "On your own GPUs, a run is charged for what it used from the moment our first compiled version is on your machine, unless the fault was ours.";
-const BEFORE_START_THEIRS = `Our agent generates the kernels. Until our first compiled version is on your machine, the full hold goes back to your balance, not your card, if the run ends without a gain. ${OWN_CHARGED} A run that finds no gain has no kit, and it can still be charged.`;
+const BEFORE_START_THEIRS = `Our agent generates the kernels. Until our first compiled version is made available to your machine, the full hold goes back to your balance, not your card, if the run ends without a gain. ${OWN_CHARGED} A run that finds no gain has no kit, and it can still be charged.`;
 export const beforeStart = (theirs: boolean): string => theirs ? BEFORE_START_THEIRS : BEFORE_START;
 /** The one of the two that this text opens with, or null. No other text is ever passed on in its place. */
 export const beforeStartOf = (text: unknown): string | null =>
@@ -287,6 +288,8 @@ export interface Io {
   onEvent?: (e: AgentEvent) => void;
   /** The most seconds one call may wait for something to move. Set by the MCP server in code, never by an argument. */
   waitCapS?: number;
+  /** What is left of an agent's own limit while one command watches for the press of Start and then follows the run (watch-press.ts), in seconds. */
+  watchS?: number;
   /**
    * Which entry point runs the command, set by that entry point in code and never read from the environment: "shell" is
    * src/main.ts (a command the person's own shell ran, through their own permission prompt), "mcp" is the MCP server.
@@ -456,6 +459,7 @@ const OUTCOME_MEANS: Readonly<Record<string, string>> = {
   question: "The run waits for an answer to its question. Nothing failed.",
   gpu_started: NEWS_TOLD,
   first_faster: NEWS_TOLD,
+  news: NEWS_TOLD,
 };
 const EXIT_MEANS: Readonly<Partial<Record<ExitName, string>>> = {
   refused: "The answer is no, or it needs a review first. This command did not fail.",
@@ -472,7 +476,7 @@ const EXIT_MEANS: Readonly<Partial<Record<ExitName, string>>> = {
 function exitMeans(r: Result): { exit_means?: string } {
   const d = r.data as { outcome?: unknown; start_state?: unknown; changed?: unknown; settled?: unknown; question?: unknown } | null;
   // A wait for one move that saw none ends as a wait for the end does: the same words, whatever its exit is.
-  if ((r.exit ?? "ok") === "ok") return r.command === "run" && (d?.outcome === "gpu_started" || d?.outcome === "first_faster") ? { exit_means: NEWS_TOLD } : r.command === "run" && d?.changed === false && d.settled === false && d.outcome === undefined && !d.question ? { exit_means: STILL_WAITING } : {};
+  if ((r.exit ?? "ok") === "ok") return r.command === "run" && (d?.outcome === "gpu_started" || d?.outcome === "first_faster" || d?.outcome === "news") ? { exit_means: NEWS_TOLD } : r.command === "run" && d?.changed === false && d.settled === false && d.outcome === undefined && !d.question ? { exit_means: STILL_WAITING } : {};
   const outcome = r.command === "run" ? d?.outcome ?? (r.exit === "stopped" ? "stopped" : null) : d?.start_state === "pending" ? "timeout" : null;
   return { exit_means: r.exitMeans ?? (typeof outcome === "string" && Object.hasOwn(OUTCOME_MEANS, outcome) ? OUTCOME_MEANS[outcome] : undefined)
     ?? EXIT_MEANS[r.exit!] ?? "One part of it did not work, and data says which. The rest did." };
@@ -518,7 +522,7 @@ export function emit(io: Io, r: Result): number {
     const narrow = owner || ((width < 80 || singleRun) && r.shownOrderPage) ? { width, page: r.shownOrderPage, singleRun } : undefined;
     const text = [r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human, tty, r.next, narrow, io) : []), ...(r.tail ?? [])].join("\n");
     const help = r.command === "help" || (r.command === "mcp" && text.startsWith("Usage:"));
-    io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(personsScreen() && tty ? narrowed(text, io.tty?.outColumns) : text, colourOn(tty)));
+    io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(personsScreen() && tty ? r.command === "connect" ? folded(text, io.tty?.outColumns) : narrowed(text, io.tty?.outColumns) : text, colourOn(tty)));
   }
   return resultExit(r);
 }
@@ -904,6 +908,7 @@ export function commandLine(argv: readonly string[], shell: LineShell = lineShel
             (w === "<model folder>" || /^<folder of revision [0-9a-f]{40}>$/.test(w))) return "MODEL_DIR";
         if (command === "kit" && flag === "--sounds" && w === "<folder of recordings>") return "SOUNDS_DIR";
         if (command === "kit" && flag === "--requests" && w === "<folder of examples>") return "EXAMPLES_DIR";
+        if (command === "kit" && flag === "--requests" && w === "<file of requests>") return "REQUESTS_FILE";
       }
       if (shell === "posix") return shellQuote(w);
       if (i === 0) {
@@ -970,7 +975,8 @@ const NPM_PROGRAM = /^[A-Za-z]:\\(?!.*\\_npx\\).*\\node_modules\\@rightnowai\\cl
  * path that stays, so that one keeps cmd.
  */
 export type McpEntry = { mcpServers: { rightnow: { command: string; args: string[]; env?: Record<string, string> } } };
-export type McpMode = "full" | "version-only" | "plan-only" | "read-only" | "run-only";
+/** "full" is `rightnow mcp` as it is: it lists the tools of the way, and another that only reads answers too. "all" lists every one. */
+export type McpMode = "full" | "all" | "version-only" | "plan-only" | "read-only" | "run-only";
 export function mcpEntry(execPath: string = process.execPath, platform: string = process.platform, mode: McpMode = "full"): McpEntry {
   const bin = selfBin(execPath);
   const args = mode === "full" ? ["mcp"] : ["mcp", "--" + mode];
@@ -1049,24 +1055,47 @@ function personArgv(argv: readonly string[]): readonly string[] {
 /** A next step as a person types it: its argv (without --json unless kept), written for this machine's shell (commandLine). */
 export const nextLine = (n: Next, keepJson = false, shell: LineShell = lineShell()): string => lineOf({ ...n, argv: [...personArgv(n.argv)] }, keepJson, shell);
 function lineOf(n: Next, keepJson: boolean, shell: LineShell): string {
-  if (keepJson || n.argv.at(-1) !== "--json") return commandLine(n.argv, shell);
-  const argv = n.argv.slice(0, -1);
+  // A step for another machine, and a program that is not this one, keep the name that they have.
+  const all = n.argv[0] === selfBin() ? [shownBin(), ...n.argv.slice(1)] : n.argv;
+  if (keepJson || all.at(-1) !== "--json") return commandLine(all, shell);
+  const argv = all.slice(0, -1);
   if (humanReadLine(n)) argv.push("--human");
   return commandLine(argv, shell);
 }
 /** A line of this CLI that a person can copy, by the name that this program has here. */
-export const ownLine = (...words: string[]): string => commandLine([selfBin(), ...words]);
+export const ownLine = (...words: string[]): string => commandLine([shownBin(), ...words]);
+
+/** Whether a shell finds this very program under its plain name. Another copy of it, an older one too, is another program. */
+export function named(execPath: string = process.execPath, at: string | null = Bun.which("rightnow", { PATH: process.env.PATH ?? "" })): boolean {
+  try { return at !== null && realpathSync(at) === realpathSync(execPath); } catch { return false; }
+}
+/** Asked once for a program and its PATH, so a long page looks at the disk once. */
+let byName: { of: string; is: boolean } | undefined;
+/** The name to type for this program: the plain one where that starts this very program, else its whole path. */
+export function typedBin(): string {
+  const own = selfBin(), of = `${process.execPath}\0${process.env.PATH ?? ""}`;
+  if (own === "rightnow") return own;
+  if (byName?.of !== of) byName = { of, is: named() };
+  return byName.is ? "rightnow" : own;
+}
+/** The same where a line is printed: an agent, a pipe and --json have no screen of a person's, and keep the whole path. */
+const shownBin = (): string => (personsScreen() ? typedBin() : selfBin());
 
 /**
- * Text for a terminal narrower than the 80 columns that it was written for: no line breaks inside a word. What stands beside
+ * Text for the terminal's own width, whatever it was written for: a line that is longer breaks between words. What stands beside
  * a name goes on under itself. A link and a line to copy stay in one piece, so the terminal alone wraps them.
  */
 export function narrowed(text: string, columns: number | undefined): string {
-  if (!columns || columns >= 80 || columns < 24) return text;
+  if (!columns || columns < 24) return text;
   const own = selfBin();
+  // The names of the start screen have a column of one letter more than those of rightnow doctor, and a card's rows of a run
+  // that our agent made have a wider one (person-order.ts wideRow).
+  const beside = (line: string): number | undefined => [13, ...(/^ {2}\S/.test(line) ? [14, ...(line[15] === " " ? [17] : [])] : [])].find(at => line[at - 1] === " " && line[at] !== " " && line.slice(0, at - 1).trim());
+  // What is there to copy begins with the name or stands behind a colon. A sentence that names the command breaks like any other.
+  const copied = (line: string): boolean => line.includes(`${own} `) || /(?:^|: +)rightnow \S/.test(line.trim());
   return text.split("\n").flatMap(line => {
-    if (line.length < columns || /https?:\/\//.test(line) || line.includes(`${own} `)) return [line];
-    const lead = /^ */.exec(line)![0].length, under = " ".repeat(line[12] === " " && line[13] !== " " && line.slice(0, 12).trim() ? 13 : lead);
+    if (line.length < columns || /https?:\/\//.test(line) || copied(line)) return [line];
+    const lead = /^ */.exec(line)![0].length, under = " ".repeat(beside(line) ?? lead);
     const out = [" ".repeat(lead)];
     for (const [i, word] of line.slice(lead).split(/(?<=\S)(?<!\bUSD(?= \d)) (?=\S)/).entries()) {
       const last = out.at(-1)!;
@@ -1074,6 +1103,22 @@ export function narrowed(text: string, columns: number | undefined): string {
       else out[out.length - 1] = last + (i > 0 && last.trim() ? " " : "") + word;
     }
     return out;
+  }).join("\n");
+}
+
+/** What Hugging Face's own command does is a line to copy too, and it has no form that hintPieces knows. */
+const HF_LINE = /(?:^|[\s\\/"'])hf(?:\.exe)?["']? (?:auth|download) |huggingface_hub\.cli\.hf /;
+/**
+ * A long text of rightnow connect on a person's own screen, at any width: a line ends between two words and never in one, and
+ * what stands behind a mark or a dash goes on under itself. No word changes. A link and a line to copy stay in one piece.
+ */
+export function folded(text: string, columns: number | undefined): string {
+  if (!columns || columns < 24) return text;
+  const width = terminalWidth(columns) - 2;
+  return text.split("\n").map(line => {
+    if (line.length <= width || HF_LINE.test(line)) return line;
+    const lead = /^ *(?:[^\w\s"'([/\\] |\d\. )?/.exec(line)![0].length;
+    return fitHint(line.slice(lead), width - lead).split("\n").map((l, i) => (i === 0 ? line.slice(0, lead) : " ".repeat(lead)) + l).join("\n");
   }).join("\n");
 }
 
@@ -1088,7 +1133,7 @@ export const CLAUDE_PLAN_PREVIEW = "rightnow mcp --config --plan-only --human";
 export function helpExample(example: string, terminal: boolean): string {
   const argv = example.split(" ");
   if (argv[0] !== "rightnow" || !argv.every(word => PLAIN_WORD.test(word))) return example;
-  if (terminal) argv[0] = selfBin();
+  if (terminal) argv[0] = agentShell() ? selfBin() : typedBin();
   const humanRead = argv.includes("--help") || /^(?:guide|whoami|doctor|check|runs?|logs|stop)$/.test(argv[1] ?? "") ||
     (argv[1] === "mcp" && argv.includes("--config")) ||
     example === "rightnow kit check KIT_DIR" ||

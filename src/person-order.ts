@@ -1,36 +1,42 @@
-import { apiBase, isLoopback } from "./api/client.ts";
+import { apiBase, isLoopback, pauseAfter, spreadMs } from "./api/client.ts";
 import { startOpener, openerArgv, browserHere } from "./auth/browser.ts";
 import { store } from "./auth/store.ts";
 import { HERE_SENDS } from "./ask-first.ts";
 import { nearest, parse, type Parsed } from "./core/args.ts";
 import { CliError, runPage, usage } from "./core/errors.ts";
-import { MODEL_THERE, TEST_DATA } from "./core/human.ts";
-import { hoursRow, type CardHours } from "./core/own-takes.ts";
+import { FETCHES_MODEL, TEST_DATA } from "./core/human.ts";
+import { hoursRow, lendLonger, lentShortSay, type CardHours, type LentShort } from "./core/own-takes.ts";
 import { shortTime } from "./core/clock.ts";
 import { beside, liveLine } from "./core/live.ts";
 import { BREAKS, kitMadeFor, NO_KIT_LINES, usd } from "./core/money.ts";
 import { fitHint, narrowed, ownLine, type Io, type Next, type Result } from "./core/output.ts";
 import { cutWords } from "./run-live.ts";
-import { hfThere } from "./core/packages.ts";
-import { resolvedRevision } from "./core/read-workspace.ts";
 import { colourOn, dimLine, marks, paintLines } from "./core/style.ts";
 import { answeredYes, quietEnter, quietKeys } from "./core/yes.ts";
-import { goalWords, type Goal } from "./focus.ts";
+import { goalWords, reachedRows, type Goal, type Reached } from "./focus.ts";
 import { INTERACTIVE } from "./interactive.ts";
 import { ownNeeds } from "./own/able.ts";
-import { callLoad } from "./core/load.ts";
+import { atLoad, callLoad } from "./core/load.ts";
+import { cutTimes, HOLDS_ON_SAYS, timesFast } from "./core/times.ts";
+import { ownCompilerToday, ownPythonToday } from "./own/road.ts";
 import { gpuNamed } from "./kit/pull.ts";
 import { kitAfter } from "./kit-after.ts";
-import { lending, marked, moving, notLent, SAYS, together, told, type Lend, type Lending, type Shared } from "./lend-here.ts";
-import { readGpus } from "./machine/doctor.ts";
-import { hfLocal } from "./machine/hf.ts";
+import { lending, marked, moving, notLent, PAGE_STANDS, SAYS, together, told, type Lend, type Lending, type Shared } from "./lend-here.ts";
+import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
+import { readGpus, typeOf } from "./machine/doctor.ts";
 import { writesNoText } from "./no-target.ts";
+import { examSays } from "./original-settings.ts";
 import { ownRoadHere, spotOf, type Spot } from "./place.ts";
 import { cardFacts, type CardFacts } from "./prepared.ts";
+import { namesMore } from "./own-sizes.ts";
+import { cardSays, halfSays, type CardWord, type HalfWord } from "./shared-card.ts";
+import type { AgentGain, AgentWork } from "./run-agent.ts";
+import { timeWords, whyPairs, whySay } from "./run-why.ts";
 import { saysSeveral, sizesShown, type SizesSaid } from "./sizes.ts";
+import { licenceNoteSay, type LicenceNote } from "./signature.ts";
 import { WORKS_SAY } from "./start-return.ts";
 import { changedSay, type Changed } from "./start-review.ts";
-import { answersFor, answersIn, answersName, type AnswerRule, type AnswersOffer } from "./answers.ts";
+import { answersFor, answersHeldSay, answersIn, answersName, type AnswerRule, type AnswersHeld, type AnswersOffer } from "./answers.ts";
 import { gpuName, targetOf, targetSaidWords, targetWords, type Target, type TargetSaid } from "./one-job.ts";
 import { editorTerminal, personHere, screensHere } from "./profiles/profiles.ts";
 
@@ -54,13 +60,13 @@ export interface PersonDeps {
   lend?: Lend;
   /** Tests alone: how long the Start page is asked once more. */
   page_ms?: number;
-  /** Whether the model's files are whole in the cache of this computer. */
-  model?: typeof modelHere;
+  /** What a run on this very computer still lacks here, in rightnow connect's own words. */
+  lacks?: typeof lacksHere;
   /** A question that only y or yes says yes to. */
   sure?: (question: string, signal?: AbortSignal) => Promise<boolean | null>;
   /** Whether the kit of a run is for a GPU like the one in this computer. */
   fits?: (r: Result) => Promise<boolean>;
-  ask?: (question: string, signal?: AbortSignal) => Promise<boolean | null>; open?: (url: string) => boolean; now?: () => number; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; /** Between two looks for a run that was started elsewhere. */ minute?: (signal: AbortSignal) => Promise<void>;
+  ask?: (question: string, signal?: AbortSignal) => Promise<boolean | null>; open?: (url: string) => boolean; now?: () => number; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; /** Between two looks for a run that was started elsewhere, `ms` long. */ minute?: (signal: AbortSignal, ms: number) => Promise<void>;
   /** The Start page that this sign-in prepared last, kept beside it. */
   keep?: { read(): Kept | null; write(k: Kept | null): void };
 }
@@ -114,18 +120,26 @@ export const forPerson = (p: Parsed, io: Io, d: Pick<PersonDeps, "person" | "env
 const meansOne = (p: Parsed): boolean => { const gpu = p.flags.get("gpu"); return !p.flags.has("count") && typeof gpu === "string" && !/[:,]/.test(gpu) && gpu !== "here"; };
 export const asPerson = (p: Parsed): Parsed => meansOne(p) ? { ...p, flags: new Map([...p.flags, ["count", "1"]]) } : p;
 
-/** Whole in Hugging Face's own cache here, by what stands in it: no shard missing, no download that broke off. One that lies anywhere else counts as missing. */
-function modelHere(model: string, revision: string | undefined, env: Record<string, string | undefined>): boolean {
-  const at = hfLocal(model, env);
-  return at.found && at.safetensors > 0 && at.missing_shards === 0 && at.dangling === 0 && !at.incomplete && (revision === undefined || at.revision === revision);
+/** What rightnow connect says of this computer after the yes, seen before it: no C compiler works here, or the Python here lacks something. A look that fails says nothing: connect looks again. */
+async function lacksHere(env: Record<string, string | undefined>, say: (line: string) => void): Promise<readonly string[]> {
+  try {
+    const gpu = (await readGpus()).gpu, maker = gpu?.vendor ?? null;
+    return gpu ? (await Promise.all([ownCompilerToday(env, maker), ownPythonToday(env, say, { maker, target: typeOf(gpu), quick: true })])).flatMap(x => (x ? [x.says] : [])) : [];
+  } catch { return []; }
 }
+/** A line far away: this window goes with its connection. Inside tmux or screen it does not. */
+const farAway = (env: Record<string, string | undefined>): boolean => ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].some(k => !!env[k]) && !env.TMUX && !env.STY;
+const ROOT_NEXT = "Nothing was lent and nothing was ordered. Type the same line as that ordinary user. For a run on another computer, add --no-lend.";
+const FAR = "You are on a server. If this connection drops, this window closes. Start it inside tmux:";
+/** Where no browser can open, the link is for another computer. */
+const THERE_OPENS = "Open this link on your own computer:";
 
 const DAY = 86_400_000;
 /** Once Start was pressed for a run, the computer that was chosen on the page hears of it within some seconds. */
 const TAKES_MS = 90_000;
 /** How long the Start page is asked once more whose Start it was. It answers at once where it knows. */
 const PAGE_MS = 5_000;
-const STILL_THERE = "Stopped waiting. The Start page still works, and the same line brings you back to it.";
+const STILL_THERE = `Stopped waiting. ${PAGE_STANDS}`;
 /** The page opens by itself only where this computer has a browser, and only one of ours. */
 const openStart = (url: string, env: Record<string, string | undefined>): boolean => {
   if (!START_PAGE.test(url) || browserHere(env) !== "open") return false;
@@ -134,7 +148,7 @@ const openStart = (url: string, env: Record<string, string | undefined>): boolea
 };
 
 interface Way { where: string; open?: boolean; at_most_cents?: number | null; /** The same run for a person's own use, where RightNow says it beside a company's total. */ personal_at_most_cents?: number; why?: string; /** Closed for the disk alone. */ disk?: unknown }
-interface Checked { /** For how many hours a run needs their GPUs, by RightNow's own word. */ card_hours?: CardHours; kit_covers?: string; open_page?: { link: string; says: string }; focus?: { goals: Goal[] }; sizes?: SizesSaid; measured_says?: string; answers?: AnswersOffer; wish?: AnswerRule; places?: Way[]; model: string; gpu: string; count: number; at_most_cents?: number | null; compiled_kit_included?: boolean; no_kit?: boolean; kit_payment?: string; answers_with?: string; no_token_target?: boolean; open_order_id?: string | null; before_start?: string; start_open?: boolean; start_pending?: { expires_utc?: string; waiting_for?: string }; earlier?: { kit?: "ready"; says: string };
+interface Checked { /** For how many hours a run needs their GPUs, by RightNow's own word. */ card_hours?: CardHours; /** Their computer is lent already, and for less time than that. */ lent_too_short?: LentShort; /** Its licence limits business use, beside a company's run. No page asks for it, so it is said here. */ licence_note?: LicenceNote; kit_covers?: string; open_page?: { link: string; says: string }; focus?: { goals: Goal[] }; sizes?: SizesSaid; measured_says?: string; /** This run on their own GPUs takes sizes. */ own_sizes_most?: number; shared_card?: CardWord; half_precision?: HalfWord; answers?: AnswersOffer; wish?: AnswerRule; places?: Way[]; model: string; gpu: string; count: number; at_most_cents?: number | null; compiled_kit_included?: boolean; no_kit?: boolean; kit_payment?: string; answers_with?: string; no_token_target?: boolean; open_order_id?: string | null; before_start?: string; start_open?: boolean; start_pending?: { expires_utc?: string; waiting_for?: string }; earlier?: { kit?: "ready"; says: string };
   /** Whose GPUs were asked about. The total is that place's own. */
   runs_on?: Spot["runs_on"];
   candidates?: { gpu_kind: string; gpu_count: number; fit?: { verdict?: string }; room?: { word?: string; at_once?: number } ; places?: Way[]; target_said?: TargetSaid }[]; target?: Target | null;
@@ -142,6 +156,10 @@ interface Checked { /** For how many hours a run needs their GPUs, by RightNow's
   usual?: number;
   /** This very window lends the computer to the run. */
   lends_here?: boolean;
+  /** The run is for its person's own use. Not there: nobody said whose it is. */
+  personal?: boolean;
+  /** Why no run can happen on this very computer, and what a run here still lacks. Both in rightnow connect's words. */
+  this_computer?: { reason: string; says: string }; lacks?: readonly string[];
   /** The names in RightNow's list that are near the one that was typed, or the listed name that it stood for. */
   gpu_near?: string[]; gpu_says?: string }
 /** A company as this person knows it: the name that they or a colleague typed, if it is a plain one, else its address. */
@@ -156,7 +174,7 @@ const usualLoad = (start?: Next, link?: string): number | undefined =>
  */
 function costRows({ at_most_cents: most, open }: CardFacts, ways: readonly Way[]): string[] {
   const back = "What the run does not use returns to your balance", opens = open.includes("theirs");
-  const restarts = [row("", "If it restarts after our first version reached it,"), row("", "you pay for what the run used, and for its fixed part,"), row("", "if it has one.")], needs = ownNeeds();
+  const restarts = [row("", "If your computer restarts after our first version was made"), row("", "available to it, you pay for what the run used, and for its"), row("", "fixed part, if it has one.")], needs = ownNeeds();
   // Whoever serves a model on these GPUs has to know it before the order, and not only once the computer is lent.
   const takes = [row("", "While the run works, nothing else can use them, and"), row("", "a model served on them is offline."), ...(needs ? [row("", needs)] : [])];
   if (most.ours === undefined) return most.theirs === undefined ? [] : [row("At most", `${usd(most.theirs)} on your own GPUs, no GPU charge`), ...restarts, row("", back), row("Your GPUs", "nothing else can use them while the run works, and"), ...takes.slice(1)];
@@ -189,10 +207,17 @@ function kitHere(next: Result["next"]): string | null {
 const answersRows = (rule: AnswerRule, offer: AnswersOffer): string[] =>
   [row("Answers", `${answersName(rule)}. The Start page can change it`), ...(offer.why ? fold(offer.why, 68).map(line => row("", line.trim())) : [])];
 /** A model that writes no text is measured with as many as its person sends in one call, and its kit is fast for just that. */
-const callRows = (load: number | null, sized: boolean, noKit: boolean, own: boolean): string[] => own && !sized
-  ? [row("Measured", "with one in a call, on your own GPUs"), ...(noKit ? [] : [row("", "The kit is fast for one in a call."), row("", "Any other number runs as before.")])]
+const callRows = (load: number | null, sized: boolean, noKit: boolean, own: boolean, /** RightNow takes the number there too. */ named = false): string[] => own && !sized
+  ? [row("Measured", "with one in a call, on your own GPUs"), ...(noKit ? [] : [row("", "The kit is fast for one in a call."), row("", "Any other number runs as before.")]), ...(named ? [row("", "Several in one call: --sizes rows:N")] : [])]
   : [...(load ? [row("Your code", load === 1 ? "sends one at a time" : `sends ${callLoad(load)}`)] : sized ? [] : [row("Measured", "one at a time. Several in one call: --usual-load N")]),
     ...(noKit ? [] : [row("", "The kit is fast for what is measured."), row("", "Any other size runs as before, unless your"), row("", "model brings it to that size first.")])];
+/** Whose run it is: the price and the terms go by that word. */
+const forRows = (personal: boolean | undefined): string[] => personal === undefined ? [] : personal ? [row("For", "you: a personal run")] : [row("For", "a company: production"), row("", "For your own use: add --personal")];
+/** What decides before the yes. Nobody finds it out after it. */
+const hereRows = ({ this_computer: shut, lacks = [] }: Checked): string[] => {
+  const says = shut ? [shut.says] : lacks;
+  return says.length ? ["", "  About this computer:", ...says.flatMap(line => fold(line))] : [];
+};
 /** The check as one short card. Only what RightNow said, in as few words as it takes, and the target that was typed. Its facts are the ones that the Start page is handed (prepared.ts). */
 export function card(c: Checked, workspace: string, m = marks(), kit: string | null = null): string {
   const one = c.candidates?.[0], f = cardFacts({ ...c, usual_load: c.usual }, c.runs_on);
@@ -200,31 +225,38 @@ export function card(c: Checked, workspace: string, m = marks(), kit: string | n
     // A name that was read as another one is said before anything is paid for it.
     ...(c.gpu_says ? [...fold(c.gpu_says), ""] : []),
     // What the memory holds is not what a run takes today, so the card names no number of requests.
+    ...forRows(c.personal),
     row("Fit", f.fit === "fits" ? `${m.done} fits` : "not sure yet. The run finds out"),
     ...(one?.target_said ? ["", ...fold(targetSaidWords(one.target_said, `${c.count}x ${gpuName(c.gpu)}`, c.target ?? null)), ""] : []),
     ...(c.target ? [row("Target", targetWords(c.target))] : []),
     ...f.goals.map((g, i) => row(i === 0 ? "Aims for" : "", goalWords(g))),
-    ...(c.sizes ? ["", ...sizesShown(c.sizes).flatMap(line => fold(line)), ""] : c.measured_says ? ["", ...fold(c.measured_says), ""] : []),
+    ...(c.sizes ? ["", ...sizesShown(c.sizes).flatMap(line => fold(line)), ...(c.sizes.kit_says ? fold(c.sizes.kit_says) : []), ""] : c.measured_says ? ["", ...fold(c.measured_says), ""] : []),
     ...costRows(f, c.places ?? one?.places ?? []),
     row("We make", "kernels for this model on this GPU, each version"), row("", "measured beside the original"),
     ...(c.no_kit ? NO_KIT_LINES.map((line, i) => row(i === 0 ? "Kit" : "", line)) : [...(f.kit_included ? ["in the price, if the run makes one"] : c.kit_payment === "second_payment" ? ["a second payment, after the result"] : []), kitMadeFor(gpuName(c.gpu))].map((line, i) => row(i === 0 ? "Kit" : "", line))),
     ...(c.kit_covers && !c.no_kit ? ["", ...fold(c.kit_covers), ""] : []),
     ...(c.answers && f.answers ? answersRows(f.answers, c.answers) : []),
     // A target names its own load, and its row says it.
-    ...(c.target ? [] : writesNoText(c) ? callRows(f.usual_load, !!c.sizes || saysSeveral(c.measured_says), !!c.no_kit, c.runs_on === "theirs") : f.usual_load ? [row("Usual load", `${f.usual_load} at once`)] : []),
+    ...(c.target ? [] : writesNoText(c) ? callRows(f.usual_load, !!c.sizes || saysSeveral(c.measured_says), !!c.no_kit || (!!c.sizes?.kit_says && !namesMore(c.sizes.sent)), c.runs_on === "theirs", !!c.own_sizes_most) : f.usual_load ? [row("Usual load", `${f.usual_load} at once`)] : []),
+    ...(f.shared ? [row("Card", cardSays(f.shared)), ...(f.shared === "alone" ? [row("", "Other programs on it too: --shared-card yes")] : [])] : []),
+    ...(typeof c.half_precision === "boolean" ? fold(halfSays(c.half_precision)!, 68).map((line, i) => row(i === 0 ? "Beside" : "", line.trim())) : []),
     ...(c.runs_on === "theirs" && c.card_hours ? [hoursRow(c.card_hours), ...(c.lends_here ? ["Keep this window open"] : ["That computer stays on, and so does the window that", "lends it. Lend it for longer than that"])]
       : c.lends_here ? [HOW_LONG_HERE] : c.runs_on === "theirs" ? HOW_LONG_THEIRS : [HOW_LONG]).map((line, i) => row(i === 0 ? "Time" : "", line)),
+    // A window that lends this computer itself makes a new offer, so what another one leaves is not said there.
+    ...(c.runs_on === "theirs" && c.lent_too_short && !c.lends_here ? ["", ...fold(lentShortSay(c.lent_too_short, c.count)), ...lendLonger().flatMap(l => fold(l)), ""] : []),
     ...(workspace ? [row("Workspace", workspace)] : []),
     ...(c.earlier ? ["", ...fold(c.earlier.says), ...(kit ? ["", "  Get that kit:", "", `  ${kit}`] : [])] : []),
     // Two pages of one model are open then. Whoever reads the card hears what the older one opens with, and that one press is enough.
     ...(c.open_page ? ["", ...fold(c.open_page.says), "", `  ${c.open_page.link}`] : []),
-    ...(c.before_start ? ["", ...fold(c.before_start)] : [])].join("\n");
+    ...(c.licence_note ? ["", ...fold(licenceNoteSay(c.licence_note)), "", `  ${c.licence_note.page}`] : []),
+    ...(c.before_start ? ["", ...fold(c.before_start)] : []),
+    ...hereRows(c)].join("\n");
 }
 /** The place that was typed, as the check reads it: this computer's own GPUs are theirs by themselves. */
 const typedSpot = (p: Parsed): Spot => spotOf({ own: p.flags.has("own") || (p.flags.get("gpu") === "here" && ownRoadHere()), personal: p.flags.has("personal") });
 /** The check with what its person typed beside it. */
 const withTyped = (c: Checked, p: Parsed, usual: number | undefined): Checked =>
-  ({ ...c, runs_on: typedSpot(p).runs_on, target: c.target ?? targetOf(p), wish: p.flags.get("answers") as AnswerRule | undefined, usual });
+  ({ ...c, runs_on: typedSpot(p).runs_on, ...(typedSpot(p).runs_on === "theirs" && { personal: p.flags.has("personal") }), target: c.target ?? targetOf(p), wish: p.flags.get("answers") as AnswerRule | undefined, usual });
 const fold = (text: string, width = 76): string[] => text.split(BREAKS).reduce<string[]>((lines, word) => {
   if (lines.at(-1)!.length + word.length + 1 > width) lines.push("  " + word); else lines[lines.length - 1] += (lines.at(-1) === "  " ? "" : " ") + word;
   return lines;
@@ -323,7 +355,9 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   // In an editor's terminal nobody knows who typed (interactive.ts), so nothing is said of a person there.
   const sits = d.here ?? d.person ?? personHere(io, env), why = !sits ? [] : [...(p.flags.get("gpu") === "here" ? [] : ["gpu:named_by_person"]), ...(p.flags.has("target-ms") ? ["target:named_by_person"] : [])];
   const asking = ["check", p.words[1]!, ...typed, ...(why.length && !p.flags.has("why") ? ["--why", why.join(",")] : []), "--workspace", typeof slug === "string" ? slug : w.slug, "--workspace-id", w.id];
-  if (p.flags.get("gpu") === "here") quiet(fitHint(HERE_SENDS, 78));
+  if (here) quiet(fitHint(HERE_SENDS, 78));
+  // Asked beside the check, so nobody waits for it twice.
+  const lacking = here && !noLend && ownRoadHere() ? (d.lacks ?? lacksHere)(env, quiet) : null;
   const checked = await during("Checking the model", () => d.run(asking, { ...inner, noQuestion: true })).catch(e => {
     // They typed one line and get that line back without the target. The check inside it was never theirs.
     const plain = e instanceof CliError && e.code === "target_not_taken" ? [...p.flags].filter(([k]) => k !== "target-ms" && k !== "at-load").flatMap(([k, v]) => v === true ? [`--${k}`] : [`--${k}`, v]) : null;
@@ -342,7 +376,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
     mute();
     say(marked(m.wait, says));
     io.err("");
-    const lent = lending((mine, heard) => road.start({ workspace_id: w.id, ...(count !== undefined && { count }), ...(typeof between === "string" && { between }) }, mine, heard), io, say, waits);
+    const lent = lending((mine, heard) => road.start({ workspace_id: w.id, ...(count !== undefined && { count }), ...(typeof between === "string" && { between }), model: p.words[1]! }, mine, heard), io, say, waits);
     opened.lent = { lent, shared };
     return lent;
   };
@@ -390,9 +424,13 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
 
   io.err("");
   const road = lend && !stands?.works ? lend : null;
-  say(card({ ...withTyped(c, p, usualLoad(start, before?.link)), lends_here: road !== null }, name, m, kitHere(checked.next)));
+  const lacks = await during("Looking at this computer", async () => await lacking ?? []);
+  say(card({ ...withTyped(c, p, usualLoad(start, before?.link)), lends_here: road !== null, lacks, ...(noLend && { this_computer: undefined }) }, name, m, kitHere(checked.next)));
   io.err("");
+  // rightnow connect would refuse it after the page was made. So no page is made.
+  if (road && c.this_computer) return { command: "optimize", data: { started: false, this_computer: c.this_computer }, exit: "refused", text: told(c.this_computer.reason === "root_user" ? ROOT_NEXT : SAYS.another) };
   if (road) { say(told(SAYS.nothing)); io.err(""); }
+  if (road && farAway(env)) { say(marked(m.going, FAR)); quiet("  tmux new -s rightnow"); io.err(""); }
   let link = before?.link, wait: Next | undefined = before?.wait;
   if (!link) {
     const ready = await during("Preparing the Start page", () => step(start!));
@@ -403,7 +441,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   }
   const open = d.open ?? (url => openStart(url, env)), page = link;
   // The page can refuse before anything here is looked at. Now this computer, and only its code makes the page of use.
-  const connects = ownLine("connect", ...(typeof between === "string" ? ["--between", between] : [])), lent = road && lendNow(road, SAYS.first, c.count), otherComputer = SAYS.page(connects);
+  const connects = ownLine("connect", ...(typeof between === "string" ? ["--between", between] : []), "--fetch-model", p.words[1]!), lent = road && lendNow(road, SAYS.first, c.count), otherComputer = SAYS.page(connects);
   if (lent && road) {
     await moving(shared, lent, SAYS.getting, lent.shown);
     // Start was pressed on an offer of before, which this start goes on with.
@@ -417,17 +455,15 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
     say(`${m.wait} ${here && !sits && editorTerminal(io, env) ? INTERACTIVE.yes : SAYS.there}`);
     quiet(`  ${connects}`);
   }
-  // On this very computer it can be seen whether the model is there. What is missing in it for this very run, connect says after Start.
+  // The line that lends that computer names the model, so the yes there covers its files too. Where this window lends it, the person has just read that.
   if (theirs) {
-    const commit = resolvedRevision(p.flags.get("revision"));
-    if (!lent || !(d.model ?? modelHere)(p.words[1]!, commit, env)) {
-      say(`${m.wait} ${MODEL_THERE.replace(/\.$/, ":")}`);
-      quiet(`  ${hfThere(p.words[1]!, commit)}`);
-    }
+    if (!lent) say(`  ${FETCHES_MODEL}`);
     say(`  ${TEST_DATA}`);
   }
   const code = lent?.code();
   say(code ? marked(m.wait, SAYS.code(code)) : `${m.wait} Review the settings and At most on the Start page, then press Start there.`);
+  const opensHere = d.open !== undefined || browserHere(env) === "open";
+  if (!opensHere) say(`  ${THERE_OPENS}`);
   quiet(`  ${link}`);
   if (!wait && !lent) return { command: "optimize", data: { started: null }, text: `Once you pressed Start, see the run:\n${ownLine("runs")}` };
 
@@ -436,7 +472,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   // Watched from the first second: whoever has the page open already, or opens the link by hand, is never waited for here.
   // Enter opens it. Until then this terminal reads the keys, so Ctrl-C comes from there.
   const halt = new AbortController(), pressed = new AbortController(), found = new AbortController(), signal = AbortSignal.any([halt.signal, ...(io.signal ? [io.signal] : [])]), looks: Io = { ...inner, signal: AbortSignal.any([signal, found.signal]), onEvent: e => { if (e.event === "start_refused") { refused = true; paying = false; unpaid = e.why === "not_paid"; worksFor(e.works_for as string | undefined); } else if (e.event === "start_waiting") refused = false; else if (e.event === "start_pressed") { refused = false; paying = true; } else if (e.event === "start_page_opened") seen = true; } };
-  say("  Press Enter to open it in your browser.");
+  if (opensHere) say("  Press Enter to open it in your browser.");
   void ask("", AbortSignal.any([signal, pressed.signal])).then(yes => {
     if (pressed.signal.aborted || signal.aborted) return;
     // While this computer is lent, only a press of Ctrl-C ends the wait. A terminal that closed is heard by the lending itself.
@@ -444,21 +480,25 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
     // Start can have gone through in this very moment. Then one press ends nothing, and the keys are read on.
     if (yes === null && lent && io.counts?.() === false) return mute();
     if (!yes) { lent?.stop(); return halt.abort(); }
+    // Nothing said that Enter opens it here.
+    if (!opensHere) return;
     // A browser that cannot be opened is no fault of the lending.
     let opens = false;
     try { opens = open(page); } catch { /* said below */ }
     if (!opens) beside(() => quiet("  No browser opened here. Open the link above."));
   }).catch(() => undefined);
   // The page knows this terminal only in the tab that it was opened in. A reload, a sign-in on the way or another tab loses
-  // that, and the person presses Start all the same. So the same check is asked once a minute: when it was asked first, no run
+  // that, and the person presses Start all the same. So the same check is asked again and again: when it was asked first, no run
   // for this model and these GPUs was open, and one that is open now is the one they started. A computer that is lent here hears
   // of its run by itself, so then nobody asks.
   let elsewhere: string | null = null;
-  const minute = d.minute ?? ((stop: AbortSignal) => new Promise<void>(done => { const t = setTimeout(done, 60_000); stop.addEventListener("abort", () => { clearTimeout(t); done(); }, { once: true }); }));
+  // Every minute for the first ten, then every five: a page that is open for hours is asked for no more than that. The check is
+  // the dearest question of a waiting computer, so each pause is spread (api/client.ts), and many of them never ask together.
+  const minute = d.minute ?? ((stop: AbortSignal, ms: number) => new Promise<void>(done => { const t = setTimeout(done, ms); stop.addEventListener("abort", () => { clearTimeout(t); done(); }, { once: true }); }));
   void lent?.moved.then(() => found.abort());
   if (!lent) void (async () => {
-    for (const over = AbortSignal.any([signal, pressed.signal]); ;) {
-      await minute(over);
+    for (const over = AbortSignal.any([signal, pressed.signal]), since = now(); ;) {
+      await minute(over, spreadMs(now() - since < 600_000 ? 60 : 300, true));
       if (over.aborted) return;
       const open = await d.run(asking, { ...inner, signal: over }).then(r => (r.data as Checked).open_order_id, () => null);
       if (over.aborted) return;
@@ -484,7 +524,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
         if (lent && !(e instanceof CliError && (e.exit === "network" || e.code === "rate_limited"))) { await heard(); break; }
         if (!(e instanceof CliError) || !(e.exit === "network" || e.code === "rate_limited") || signal.aborted || now() - began > DAY) throw e;
         away = true;
-        await rest(Math.min(60_000, 5_000 * ++lost));
+        await rest(pauseAfter(e, Math.min(60_000, 5_000 * ++lost)));
         if (elsewhere || moved() || (lent && signal.aborted)) break;
         if (signal.aborted) return stopped(STILL_THERE);
         continue;
@@ -570,24 +610,78 @@ export function checkedHere(r: Result, p: Parsed, m = marks()): Result {
 }
 
 interface Money { held_cents?: number | null; charged_cents?: number | null; returned_cents?: number | null }
-interface Ended { id?: string; state?: string; kit_state?: string; review_required?: boolean; under_review?: boolean; question?: unknown; run_url?: string; order?: { gpu_count?: number | null };
+/** Each has sentences of its own in the long words, and a person has to read them. */
+const SAYS_MORE = ["measurement_review", "gain_note", "failure_note", "kit_note", "last_look_note", "own_note", "cancel_note", "report_note", "money_note"] as const;
+interface Ended extends Partial<Record<(typeof SAYS_MORE)[number], unknown>> { id?: string; state?: string; kit_state?: string; review_required?: boolean; under_review?: boolean; question?: unknown; run_url?: string; order?: { gpu_count?: number | null };
   result?: { identical_on_tested?: boolean; best?: { stock_ms_per_token?: number; best_ms_per_token?: number; gain_pct?: number; at_load?: number; outputs?: string; confirmed?: boolean } };
-  one_job?: { target?: unknown; cost?: Money | null; kits?: { gpu_kind: string; state: string }[] }; live?: { phase?: string; result?: string; money?: Money | null; agent_work?: unknown } }
+  one_job?: { target?: unknown; cost?: Money | null; kits?: { gpu_kind: string; state: string }[] };
+  live?: { phase?: string; result?: string; money?: Money | null; agent_work?: Partial<AgentWork> | null; best?: unknown; target?: { value_tenths_ms: number; at_load: number } | null; target_verdict?: string | null };
+  agent_end?: string; agent_gain?: AgentGain; answers_held?: AnswersHeld; focus_reached?: Reached[]; measured_for?: string; charge_note?: string; settled?: boolean; runs_on?: unknown; kit?: { inputs?: KitInput[] } | null }
+
+/** What the least gain of the head stands beside, in one breath with it. */
+const RIVAL: Readonly<Record<NonNullable<AgentGain["beside"]>, string>> = { library: "the original at its best settings", engine: "a tuned serving engine", as_it_comes: "your model as it comes" };
+/** A row beside a longer name than `row` has room for. What is too long goes on under itself, within 80 columns. */
+const wideRow = (name: string, says: string): string[] => fitHint(says, 63).split("\n").map((line, i) => `  ${(i ? "" : name).padEnd(15)}${line}`);
+
 /**
- * How a run ended, for the person who watched it: one card for the plain good end, a confirmed gain with its kit ready and
- * every figure there and the same in both places. Any other end keeps the command's own words, which say what it takes.
+ * The rows of a run that our agent made: its gain is so many times as fast, whatever a call of the model is, and its answers
+ * were held to the person's own rule. Every figure and word is one that the long rows say (run-live.ts), so nothing is worked
+ * out here: what the settings gave stands apart from our own work, and what only our own bench measured has no row. Null: the
+ * long rows say something that this card has no place for, or two of its members do not agree.
+ */
+function agentCard(d: Ended): { head: string; rows: string[]; limits: string[] } | null {
+  const g = d.agent_gain!, w = d.live!.agent_work ?? {}, why = w.why ?? {}, o = why.original?.by === "bench" ? undefined : why.original, held = d.answers_held, goal = d.live!.target, met = d.live!.target_verdict, came = why.target;
+  const least = cutTimes(g.times_at_least), engine = why.original?.engine;
+  if ((d.agent_end !== undefined && d.agent_end !== "kept") || !g.beside || !(least > 1) || d.result?.best || d.live!.best || (held && held.outside !== 0) || SAYS_MORE.some(k => d[k] !== undefined) || w.settings ||
+      // Beside the model as it comes the head holds what the settings gave too, and it may not pass for our own work.
+      (g.beside === "as_it_comes" && (g.parts?.settings ?? why.settings_times ?? 1) > 1) || (d.one_job?.target && !goal) ||
+      (met === "met" && came !== undefined && came !== "reached") || (met === "missed" && came === "reached")) return null;
+  const two = new Map(whyPairs(why, g.parts, g.times_at_least)), verdict = met === "met" || met === "missed" ? met : came === "reached" ? "reached" : came ? "not reached" : null;
+  const lines = (name: string, ...says: (string | null | undefined | false)[]): string[] => says.filter(x => typeof x === "string" && x !== "").flatMap((x, i) => wideRow(i ? "" : name, x as string));
+  return {
+    head: `At least ${timesFast(least)} as ${RIVAL[g.beside]}`,
+    rows: [
+      ...lines("Original", o && `${timeWords(o.ms)} as it comes${o.load !== undefined && o.load !== g.load ? ` ${atLoad(o.load)}` : ""}`),
+      ...lines("From settings", two.get("From settings") ?? two.get("The original, tuned")),
+      ...lines("New kernels", two.get("New kernels, on top")), ...lines("Our own work", two.get("Our own work, on top")),
+      ...lines("Measured", `${g.load === undefined ? "" : `${atLoad(g.load)}, `}on ${d.runs_on ? "your" : "a fresh"} machine`, g.holds_on && HOLDS_ON_SAYS, d.kit?.inputs?.length ? kitInputsSaid(d.kit.inputs) : null, d.measured_for),
+      ...lines("Outputs", held?.rule && held.rule !== "identical" && `Held to "${answersName(held.rule)}".`, held ? answersHeldSay(held) : "passed the check"),
+      ...lines("Target", goal ? `${goal.value_tenths_ms / 10} ms per token ${atLoad(goal.at_load)}${verdict ? `, ${verdict}` : ""}` : verdict),
+      ...reachedRows(d.focus_reached ?? [], true).flatMap(([name, says]) => lines(name.replace("goal", "Goal"), says)),
+    ],
+    limits: [...whySay({ why: { ...(o && engine && { original: { ms: o.ms, engine } }), ...(came === "beyond" && { target: came }) }, left_out: w.left_out, ahead: w.ahead }, true),
+      w.set_aside_says ?? (w.settings_judged?.aside ? examSays(w.settings_judged, "run").join(" ") : undefined), w.call_share?.says].flatMap(x => x ? [fitHint(`  ${x}`, 80)] : []),
+  };
+}
+
+/**
+ * How a run ended, for the person who watched it: one card for a plain good end, a confirmed gain with its kit ready and its
+ * amounts the same in both places. A figure for each token stands with its pair, and a gain of our agent with what it was
+ * measured beside (agentCard). Any other end keeps the command's own words, which say what it takes.
  */
 export function endedHere(r: Result, m = marks()): Result {
-  const d = r.data as Ended, b = d.result?.best, paid = d.live?.money, cost = d.one_job?.cost, kit = d.one_job?.kits, figures = [b?.stock_ms_per_token, b?.best_ms_per_token, b?.gain_pct, b?.at_load, paid?.charged_cents, paid?.returned_cents];
-  if ((r.exit !== undefined && r.exit !== "ok") || d.state !== "confirmed" || d.kit_state !== "ready" || d.review_required || d.under_review || d.question || d.live?.phase !== "ended" || d.live.result !== "gain_confirmed" || d.live.agent_work !== undefined ||
-      d.one_job?.target || !b?.confirmed || b.outputs !== "identical" || d.result?.identical_on_tested !== true || !figures.every(f => typeof f === "number" && Number.isFinite(f)) || !(b.gain_pct! > 0) || !(b.best_ms_per_token! < b.stock_ms_per_token!) ||
-      kit?.length !== 1 || kit[0]!.state !== "ready" || !d.id || !cost || cost.charged_cents !== paid!.charged_cents || cost.returned_cents !== paid!.returned_cents) return r;
+  const d = r.data as Ended, b = d.result?.best, paid = d.live?.money, cost = d.one_job?.cost, kit = d.one_job?.kits, amount = (x: unknown) => typeof x === "number" && Number.isFinite(x);
+  if ((r.exit !== undefined && r.exit !== "ok") || d.state !== "confirmed" || d.kit_state !== "ready" || d.review_required || d.under_review || d.question || d.live?.phase !== "ended" || d.live.result !== "gain_confirmed" ||
+      kit?.length !== 1 || kit[0]!.state !== "ready" || !d.id) return r;
+  // Somebody who may not read the amounts gets no row of them. Amounts in one place alone, or two that differ, are no plain end.
+  const unread = !!d.agent_gain && !paid && !cost && d.settled !== false;
+  if (!unread && (!amount(paid?.charged_cents) || !amount(paid?.returned_cents) || cost?.charged_cents !== paid!.charged_cents || cost?.returned_cents !== paid!.returned_cents)) return r;
+  const money = unread ? null : `${usd(paid!.charged_cents!)}${paid!.returned_cents! > 0 ? `. ${usd(paid!.returned_cents!)} is back on your balance` : ""}`;
+  const ready = `ready, for Linux with ${d.order?.gpu_count ? `${d.order.gpu_count}x ` : ""}${gpuName(kit[0]!.gpu_kind)}`, get = ["  Get the kit:", "", `  ${ownLine("kit", "pull", d.id)}`];
+  if (d.agent_gain) {
+    const made = agentCard(d);
+    if (!made) return r;
+    return { ...r, text: [`${m.done} ${made.head}`, "", ...made.rows, ...(money ? [...wideRow("Paid", money), ...(d.charge_note ? wideRow("", d.charge_note) : [])] : []), ...wideRow("Kit", ready), ...(made.limits.length ? ["", ...made.limits] : []), "",
+      ...get, ...(d.run_url ? ["", "  All figures stand on the run's page.", `  ${d.run_url}`] : [])].join("\n") };
+  }
+  // The long rows alone say how a target was met, so its row is theirs. Two readings that differ are no plain end.
+  const target = d.one_job?.target || d.live.target ? /^ {2}target {2,}(\S.*)$/m.exec(r.text ?? "")?.[1] : undefined, figures = [b?.stock_ms_per_token, b?.best_ms_per_token, b?.gain_pct, b?.at_load];
+  if (d.live.agent_work !== undefined || ((d.one_job?.target || d.live.target) && (!target || target.includes("live reading"))) || !b?.confirmed || b.outputs !== "identical" || d.result?.identical_on_tested !== true ||
+      !figures.every(amount) || !(b.gain_pct! > 0) || !(b.best_ms_per_token! < b.stock_ms_per_token!)) return r;
   const ms = (x: number) => `${cutWords(x)} ms per token`, load = b.at_load === 1 ? "one request at a time" : `${b.at_load} requests at once`;
   return { ...r, text: [`${m.done} ${b.gain_pct}% faster`, "",
-    row("Original", ms(b.stock_ms_per_token!)), row("Yours", `${ms(b.best_ms_per_token!)}, ${load}`), row("Outputs", "identical on the tested requests"),
-    row("Paid", `${usd(paid!.charged_cents!)}${paid!.returned_cents! > 0 ? `. ${usd(paid!.returned_cents!)} is back on your balance` : ""}`),
-    row("Kit", `ready, for Linux with ${d.order?.gpu_count ? `${d.order.gpu_count}x ` : ""}${gpuName(kit[0]!.gpu_kind)}`), "",
-    "  Get the kit:", "", `  ${ownLine("kit", "pull", d.id)}`, ...(d.run_url ? ["", `  ${d.run_url}`] : [])].join("\n") };
+    row("Original", ms(b.stock_ms_per_token!)), row("Yours", `${ms(b.best_ms_per_token!)}, ${load}`), row("Outputs", "identical on the tested requests"), ...(target ? [row("Target", target)] : []),
+    row("Paid", money!), row("Kit", ready), "", ...get, ...(d.run_url ? ["", `  ${d.run_url}`] : [])].join("\n") };
 }
 
 /** By the name that this computer's own driver gives its GPU. Not read is no. */

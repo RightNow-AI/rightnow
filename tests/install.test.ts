@@ -7,6 +7,7 @@ import { createServer, type TLSSocket } from "node:tls";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "bun:test";
 import { sshPublicKey, sshSign } from "../scripts/ssh-signature.ts";
 
@@ -631,6 +632,50 @@ itSigns("a good run on the PATH says what was checked, where rightnow is and wha
 	}
 }, 60_000);
 
+// A shell runs a script from a pipe as its lines arrive. Whatever is missing at its end, nothing of it may run: no request,
+// no folder, no word on the screen that sounds like done. The whole of it, through the same pipe, installs.
+itSigns("of a download that broke off nothing runs, wherever it broke, and the whole one installs", () => {
+	const f = fixture();
+	writeMirror(f, "rightnow-linux-x64", f.bytes);
+	const whole = readFileSync(signSums(f));
+	// The downloader stands in the shell itself (runHttpsInstall says why), before the script and in the same pipe.
+	const curl = Buffer.from('curl() { for a; do url="$a"; done; printf "%s\\n" "$url" >>fetched; f="mirror/${url##*/}"; [ -f "$f" ] || return 22; cat "$f"; }\n');
+	const piped = (as: string[], script: Buffer): ReturnType<typeof spawnSync> =>
+		spawnSync(shell, ["-c", 'exec "$@"', "sh", ...as, "-s", "--", "--target", "linux-x64", "--version", floor],
+			{ cwd: f.root, env: cleanedEnv(f.root), input: Buffer.concat([curl, script]), encoding: "utf8", windowsHide: true, timeout: 30_000 });
+	// Every start of a shell is slow on Windows, where sh is bash: fewer of both there.
+	const [shellNames, closing, spread] = process.platform === "win32" ? [["sh", "dash"], 24, 6] as const : [["sh", "dash", "bash", "busybox sh"], 60, 60] as const;
+	const shells = shellNames.map((name) => name.split(" "))
+		.filter(([name]) => spawnSync(shell, ["-c", 'command -v "$1"', "sh", name!], { windowsHide: true }).status === 0);
+	// Each byte of the last lines, where a call without its options could stand, the last twenty line ends, and places
+	// spread over the whole file, each with the end of its line.
+	const ends = [...whole.entries()].filter(([, byte]) => byte === 10).map(([at]) => at + 1);
+	const cuts = new Set(ends.slice(-20));
+	for (let left = 1; left <= closing; left++) cuts.add(whole.length - left);
+	for (let i = 1; i <= spread; i++) {
+		const at = Math.floor((i * whole.length) / (spread + 1));
+		cuts.add(at).add(ends.find((end) => end > at)!);
+	}
+	const files = (): string[] => readdirSync(f.root, { recursive: true }).map(String).sort();
+	const before = files();
+	for (const as of shells) {
+		for (const cut of cuts) {
+			const result = piped(as, whole.subarray(0, cut));
+			const where = `${as.join(" ")}, ${whole.length - cut} bytes missing: ${output(result)}`;
+			expect(result.stdout, where).toBe("");
+			expect(files(), where).toEqual(before);
+		}
+		const result = piped(as, whole);
+		expect(result.status, output(result)).toBe(0);
+		expect(output(result)).toContain(`RightNow CLI ${floor}\n`);
+		expect(output(result)).toContain(` RightNow ${floor} is installed. Its signature was checked.\n`);
+		expect(readFileSync(path.join(f.root, "home/.local/bin/rightnow"), "utf8")).toBe(f.bytes);
+		expect(existsSync(path.join(f.root, "fetched"))).toBe(true);
+		rmSync(path.join(f.root, "home/.local"), { recursive: true });
+		rmSync(path.join(f.root, "fetched"));
+	}
+}, 180_000);
+
 // From the line with "is installed." on.
 const endOf = (text: string): string => {
 	const at = text.indexOf(` RightNow ${floor} is installed.`);
@@ -1062,7 +1107,7 @@ describe("a company network in the way", () => {
 			const r = runHttpsInstall(f, {}, { official: true, args });
 			expect(r.status).toBe(1);
 			expect(r.stderr).toContain("Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443.");
-			expect(r.stderr).toContain("Kit downloads use storage.googleapis.com.");
+			expect(r.stderr).toContain("Kit downloads use kits.rightnowai.co and storage.googleapis.com.");
 			expect(r.stderr).not.toMatch(/\*\.|[?&]X-Goog-/i);
 			expect(r.stderr).toContain("https://www.rightnowai.co/docs/optimizations/cli");
 			expect(r.stderr).not.toMatch(/\b(?:npm|npx)\b|same signed program/i);
@@ -1491,6 +1536,141 @@ describe("a download that does not arrive says why", () => {
 	}, 60_000);
 });
 
+// The program as gzip, from the release after 2.6.31: under half of it has to arrive, and every check stands as it stood.
+describe("the packed program of an official release", () => {
+	const NAME = "rightnow-linux-x64";
+	const BEFORE = program("0.0.1");
+	const roomy = "df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/one disk 9102400 1024 5120700 7%% /home\\n'; }";
+	const sum = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
+	/** A release that serves the program whole and packed, over a program that was there before. */
+	const release = (over: { listed?: Buffer | null; served?: Buffer | null; bytes?: string } = {}) => {
+		const f = fixture();
+		const bytes = over.bytes ?? f.bytes;
+		const pack = over.listed === undefined ? gzipSync(bytes) : over.listed;
+		const served = over.served === undefined ? pack : over.served;
+		writeMirror(f, NAME, bytes, `${sum(bytes)}  ${NAME}\n${pack ? `${sum(pack)}  ${NAME}.gz\n` : ""}`);
+		if (served) writeFileSync(path.join(f.mirror, `${NAME}.gz`), served);
+		writeFileSync(path.join(f.mirror, "latest"), floor + "\n");
+		writeFileSync(path.join(f.install, "rightnow"), BEFORE, { mode: 0o755 });
+		return { f, bytes, script: signSums(f) };
+	};
+	const asked = (f: Fixture): string[] => readFileSync(path.join(f.root, "fetched"), "utf8").trim().split("\n").map((l) => l.split("/").pop()!);
+	const now = (f: Fixture): string => readFileSync(path.join(f.install, "rightnow"), "utf8");
+	const run = (r: { f: Fixture; script: string }, before: string[] = [], env: Record<string, string> = {}) =>
+		runHttpsInstall(r.f, env, { official: true, script: r.script, before: [roomy, ...before] });
+	const nothingLeft = (f: Fixture): void => {
+		expect(readdirSync(f.install).filter((n) => n.startsWith("."))).toEqual([]);
+		expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
+	};
+
+	itSigns("comes instead of the whole one, after the list and its signature, whatever GZIP says here", () => {
+		for (const env of [{}, { GZIP: "-l" }]) {
+			const r = release();
+			// A gzip of before 2018 takes switches from that variable, today's no longer does. This one is the old kind.
+			const result = run(r, ['gzip() { [ -z "${GZIP:-}" ] || return 1; command gzip "$@"; }'], env as Record<string, string>);
+			expect(result.status, output(result)).toBe(0);
+			expect(now(r.f)).toBe(r.bytes);
+			expect(asked(r.f)).not.toContain(NAME);
+			expect(asked(r.f).indexOf("SHA256SUMS.sig")).toBeGreaterThan(asked(r.f).indexOf("SHA256SUMS"));
+			expect(asked(r.f).indexOf(`${NAME}.gz`)).toBeGreaterThan(asked(r.f).indexOf("SHA256SUMS.sig"));
+			nothingLeft(r.f);
+		}
+	}, 60_000);
+
+	itSigns("stays away where it is not listed, not served, cannot be opened or has no room: the whole one comes", () => {
+		const whole = (r: ReturnType<typeof release>, before: string[], packAsked: boolean): void => {
+			const result = run(r, before);
+			expect(result.status, output(result)).toBe(0);
+			expect(now(r.f)).toBe(r.bytes);
+			expect(asked(r.f)).toContain(NAME);
+			expect(asked(r.f).includes(`${NAME}.gz`)).toBe(packAsked);
+			nothingLeft(r.f);
+		};
+		whole(release({ listed: null }), [], false);
+		whole(release({ served: null }), [], true);
+		whole(release({ listed: Buffer.from("no gzip at all") }), [], true);
+		whole(release(), ["gzip() { return 127; }"], false);
+		whole(release(), [roomy.replace("5120700", String(120 * 1024))], false);
+		whole(release(), ["df() { return 127; }"], false);
+	}, 90_000);
+
+	itSigns("a mirror serves the whole one as ever, and is not asked for another", () => {
+		const r = release();
+		const result = runHttpsInstall(r.f, {}, { script: r.script, before: [roomy], args: ["--version", floor] });
+		expect(result.status, output(result)).toBe(0);
+		expect(asked(r.f)[0]).toBe(NAME);
+		expect(asked(r.f)).not.toContain(`${NAME}.gz`);
+	}, 60_000);
+
+	itSigns("nothing packed is asked for when the signature does not hold, or is not checked", () => {
+		const bad = release();
+		writeFileSync(path.join(bad.f.mirror, "SHA256SUMS"), readFileSync(path.join(bad.f.mirror, "SHA256SUMS"), "utf8").replace(/^./u, (c) => (c === "0" ? "1" : "0")));
+		const refused = run(bad);
+		expect(refused.status, output(refused)).toBe(1);
+		expect(output(refused)).toContain("SIGNATURE VERIFICATION FAILED");
+		expect(asked(bad.f)).not.toContain(`${NAME}.gz`);
+		expect(asked(bad.f)).not.toContain(NAME);
+		expect(now(bad.f)).toBe(BEFORE);
+
+		const unsigned = release();
+		for (const end of ["sig", "sshsig"]) rmSync(path.join(unsigned.f.mirror, `SHA256SUMS.${end}`));
+		const allowed = run(unsigned, [], { RIGHTNOW_ALLOW_UNSIGNED: "1" });
+		expect(allowed.status, output(allowed)).toBe(0);
+		expect(output(allowed)).toContain("signature was NOT checked");
+		expect(asked(unsigned.f)).toContain(NAME);
+		expect(asked(unsigned.f)).not.toContain(`${NAME}.gz`);
+	}, 60_000);
+
+	itSigns("other bytes, another program and one that swells are refused, and the program that was there stays", () => {
+		const other = gzipSync(program("6.6.6"));
+		const big = `${program(floor)}#${"x".repeat(5000)}\n`;
+		const refused = (r: ReturnType<typeof release>, file: string): void => {
+			const result = run(r);
+			expect(result.status, output(result)).toBe(1);
+			expect(output(result)).toContain(`checksum mismatch on ${file}`);
+			expect(now(r.f)).toBe(BEFORE);
+			nothingLeft(r.f);
+		};
+		refused(release({ served: other }), `${NAME}.gz. Nothing has been installed.`);
+		refused(release({ listed: other }), NAME);
+		const swells = release({ bytes: big });
+		const text = readFileSync(swells.script, "utf8");
+		expect(text).toContain("| head -c 536870912)");
+		writeFileSync(swells.script, text.replace("| head -c 536870912)", "| head -c 1000)"));
+		refused(swells, NAME);
+	}, 60_000);
+
+	itSigns("on a terminal the line of the download stands while it runs, and is gone at the end", () => {
+		const r = release();
+		const text = readFileSync(r.script, "utf8");
+		expect(text.split("\nwaiting=0\n")).toHaveLength(2);
+		writeFileSync(r.script, text.replace("\nwaiting=0\n", "\nwaiting=0\nlive=yes\n"));
+		const result = run(r);
+		expect(result.status, output(result)).toBe(0);
+		const raw = String(result.stdout), after = raw.slice(raw.indexOf("Signature verified"));
+		expect(after.match(/Downloading rightnow-linux-x64/gu)).toHaveLength(1);
+		// What is left on the screen once each line that was taken away is gone.
+		const screen: string[] = [];
+		for (const line of raw.split("\n")) {
+			const ups = line.split("\u001B[1A\r\u001B[2K").length - 1;
+			screen.splice(screen.length - ups, ups);
+			screen.push(line.replaceAll("\u001B[1A\r\u001B[2K", ""));
+		}
+		expect(screen.join("\n")).not.toContain("Downloading");
+		expect(screen.join("\n")).toMatch(/Signature verified\n[^\n]*Installed/u);
+	}, 60_000);
+
+	itSigns("a line that breaks off says so, and is no reason to ask for more", () => {
+		const r = release();
+		const result = run(r, ['curl() { for a; do url="$a"; done; printf "%s\\n" "$url" >>fetched; case "$url" in *.gz) printf half; return 18 ;; esac; cat "mirror/${url##*/}"; }']);
+		expect(result.status, output(result)).toBe(1);
+		expect(output(result)).toContain("The download broke off. Run the line again.");
+		expect(asked(r.f)).not.toContain(NAME);
+		expect(now(r.f)).toBe(BEFORE);
+		nothingLeft(r.f);
+	}, 60_000);
+});
+
 // 2026-12-24: after a kill -9 the staging folder stayed for ever, with up to 80 MB in it.
 itSigns("an install takes away its own old staging folder and nothing else", () => {
 	const f = fixture();
@@ -1504,7 +1684,7 @@ itSigns("an install takes away its own old staging folder and nothing else", () 
 		if (when) utimesSync(at, when, when);
 		return name;
 	};
-	const ours = folder(".rightnow.download.AbC123", ["rightnow", "THIRD-PARTY-NOTICES.txt"], old);
+	const ours = folder(".rightnow.download.AbC123", ["rightnow", "rightnow.gz", "THIRD-PARTY-NOTICES.txt"], old);
 	const windows = folder(".rightnow.download.Zz9y8x", ["rightnow.exe"], old);
 	const kept = [
 		folder(".rightnow.download.NewOne", ["rightnow"], null),

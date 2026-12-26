@@ -25,3 +25,9 @@ delete process.env.CLAUDE_CONFIG_DIR;
 // a test that sets no API address gets one on this machine that answers nothing, and against a loopback API the CLI
 // opens no browser on any platform (auth/browser.ts openerAllowed). Every spawned CLI inherits this.
 if (process.env.RIGHTNOW_API_URL === undefined || process.env.RIGHTNOW_API_URL === "") process.env.RIGHTNOW_API_URL = "http://127.0.0.1:9";
+// Chance spreads the pauses between tries (api/client.ts spreadMs). Here each one is as long as it says, so a test reads it
+// exactly. A test of the spread sets its own draw. A CLI that a test starts as a program of its own still draws by chance.
+const { spread } = await import("../src/core/clock.ts");
+spread.draw = (asked) => (asked ? 0 : 0.5);
+// A file with an await of its own at the top is a module, and this says so.
+export {};

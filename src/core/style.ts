@@ -36,14 +36,14 @@ export function paintHelp(text: string, on: boolean): string {
   return text.split("\n").map((line) => {
     if (!line) rows = false;
     if (/^[A-Za-z][A-Za-z ]*:$/.test(line)) {
-      rows = line !== "Example:" && line !== "Help on one:" && line !== "Start here:";
+      rows = line !== "Example:" && line !== "Help on one:" && line !== "More:" && line !== "Start here:";
       return wrap(SGR.bold, line);
     }
     if (rows) {
       // Keys start two spaces in. A command is followed by the column gap, a flag may take an argument.
       return line.replace(/^  ((?:-h, )?--[a-z][\w-]*(?= |$)|[a-z][\w-]*(?=  |$)|[A-Z][A-Z_0-9]*(?==)|\d+(?=  |$))/, (_, key) => "  " + wrap(SGR.bold, key));
     }
-    return line.replace(/^(  )?(Usage:|Guide:|Plan:|Account:|Preview:|Sign in:|Check:|Agent:|Resume:|Help on one:)(?= |$)/, (_, indent, label) => (indent ?? "") + wrap(SGR.bold, label));
+    return line.replace(/^(  )?(Usage:|Set up:|Today:|Guide:|Plan:|Account:|Preview:|Sign in:|Check:|Agent:|Resume:|Help on one:|Environment:)(?= |$)/, (_, indent, label) => (indent ?? "") + wrap(SGR.bold, label));
   }).join("\n");
 }
 

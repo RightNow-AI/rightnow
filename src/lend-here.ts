@@ -1,9 +1,10 @@
 import { parse } from "./core/args.ts";
 import { shortTime } from "./core/clock.ts";
 import { CliError } from "./core/errors.ts";
-import { atOnce, beside, CTRL_C, liveLine } from "./core/live.ts";
+import { atOnce, beside, CTRL_C, liveLine, moves } from "./core/live.ts";
+import { STOP_COSTS } from "./core/money.ts";
 import { emitError, fitHint, LEFT, ownLine, personHint, type Io, type Result } from "./core/output.ts";
-import { pressCounts } from "./core/press.ts";
+import { AGAIN_MS, PAID_PRESS, pressCounts } from "./core/press.ts";
 import type { Marks } from "./core/style.ts";
 import { readGpus } from "./machine/doctor.ts";
 import { lendsHere, offeredOther, ownPause, standsHere, type ownCommand } from "./own/road.ts";
@@ -18,6 +19,9 @@ import { lendsHere, offeredOther, ownPause, standsHere, type ownCommand } from "
  * breaks in this half ends the work here, and the run waits.
  */
 
+/** The page that was made stands for a day. The same line comes back to it where RightNow still names it, and else it makes a new one, which ends the first. */
+export const PAGE_STANDS = "The Start page still works. The same line can make a new one, and then this one ends: use the new one.";
+
 /** Every sentence that this road says besides connect's own. `line`: the command that lends a computer, as this copy is started. */
 export const SAYS = {
   // Before Start.
@@ -25,14 +29,14 @@ export const SAYS = {
   first: "This run works on this computer, so you lend it first. Read what runs here and what leaves it, then say yes or no.",
   getting: "Getting this computer ready",
   lent: (until: string): string => `Lent until ${until} by this clock`,
-  code: (code: string): string => `On the Start page choose the machine with the code ${code}. Review the settings and At most, then press Start there.`,
+  code: (code: string): string => `On the Start page, check that your machine shows the code ${code}. Review the settings and At most, then press Start there.`,
   there: "On the computer with these GPUs, run this and leave it open. It shows a code:",
   window: "Another window on this computer lends it already. Its code stands there: choose the machine with that code.",
   works: (id: string): string => `Run ${id} works on this computer, in another window. A computer takes one run at a time.`,
   waits: (id: string): string => `Run ${id} waits for this computer. This goes on with it:`,
   another: "Nothing new was lent and nothing was ordered. For a run on another computer, add --no-lend.",
   back: "It works on this computer, and no window lends it now. With your yes it goes on here.",
-  page: (line: string): string => `Nothing was ordered. The Start page still works, and the same line brings you back to it. To lend another computer, run ${line} there.`,
+  page: (line: string): string => `Nothing was ordered. ${PAGE_STANDS} To lend another computer, run ${line} there.`,
   pageOver: "The Start page ran out, so this computer is not offered any more. The same line makes a new page.",
   // From Start on.
   taking: "Start was pressed. This computer takes the run",
@@ -44,7 +48,7 @@ export const SAYS = {
   two: (here: string, own: string): string => `Run ${here} works on this computer. Your own run ${own} is at work on another computer, and it is paid too.`,
   other: (its: string, yours: string): string => `This run is for ${its}, not for ${yours}. Someone in your workspace chose this computer for it. Your yes was for one run of the workspace, whichever it is.`,
   started: "A run can take some hours. Keep this computer on and this window open. If it closes, run the same line again within the hour, and the run goes on. RightNow emails you when it ends.",
-  ctrlC: "Press Ctrl-C twice to end the run for good and give this computer back. Once our first version has reached it, you pay for what the run used, and for its fixed part, if it has one.",
+  ctrlC: "Press Ctrl-C twice to end the run for good and give this computer back. " + STOP_COSTS,
   /** The run is at RightNow and has not come to this computer. One that was started for this computer ends with its offer. */
   notHere: "Press Ctrl-C twice to take this computer back. If the run was started for this computer, that ends it for good. On another computer it goes on: stop it on its page.",
   goesOn: "If the run was started on another computer, it goes on there. Stop it on its page.",
@@ -60,7 +64,7 @@ export const SAYS = {
   broke: "Something broke in the part of this window that lends this computer. So what works here ends now.",
   stands: "Your run still stands, and nothing works on it now. Run the same line again within the hour, and it goes on.",
   standsUntil: (time: string): string => `Your run still stands, and nothing works on it now. Run the same line again before ${time}, and it goes on.`,
-  runOver: "Its page says what the run came to.",
+  runOver: "Its page says what the run came to, and what became of the money.",
   left: (paths: readonly string[]): string => `Something of the run is still on this computer, and it could not be taken away: ${paths.join(", ")}.`,
 } as const;
 
@@ -70,7 +74,7 @@ export interface Taken { id: string; model: { repo: string; revision: string } }
 /** `given`: the person said yes to all of it, so from here on a stop is a word on the run that stands here. */
 export type Heard = { code: string; until: number } | { order: Taken } | { given: true };
 /** What the lending needs of the check: the hours that were typed, and how many GPUs the run takes. */
-export interface LendAsk { between?: string; count?: number; workspace_id: string }
+export interface LendAsk { between?: string; count?: number; workspace_id: string; /** The run's model, so that the yes names it for the download of its files. */ model?: string }
 /** The road to a run on this computer, where this release has it. A test plays it. */
 export interface Lend {
   /** What stands here already, by the files of an earlier start alone. `works`: a window lends this computer now. */
@@ -87,12 +91,12 @@ export const ownLend = (own: Own, env: Record<string, string | undefined> = proc
     const here = await standsHere(env);
     return here && { what: here.what, run: here.run, works: own.worksHere(own.ownRoot(env)) };
   },
-  async start({ between, count, workspace_id }, io, heard) {
+  async start({ between, count, workspace_id, model }, io, heard) {
     // A run takes fewer GPUs than this computer has: the ones that a check of it would name.
     const { gpu, gpus } = count === undefined ? { gpu: null, gpus: null } : await readGpus(), some = gpu && count! < gpu.count ? lendsHere(count!, gpu, gpus, env) : null;
     // An offer of before that names others stands as it is: connect goes on with it.
     const few = some !== null && offeredOther(env, some) ? null : some;
-    const typed = ["connect", ...(between === undefined ? [] : ["--between", between]), ...(few === null ? [] : ["--gpus", few])];
+    const typed = ["connect", ...(between === undefined ? [] : ["--between", between]), ...(few === null ? [] : ["--gpus", few]), ...(model === undefined ? [] : ["--fetch-model", model])];
     return await own.connectHere(parse(typed, new Set(own.connectCommand.booleans)), io, { heard, workspace_id, one_window: true });
   },
   left: () => own.leftHere(env, own.ownRoot(env)).map(l => l.why === "runs" ? `process ${l.pid} of ${l.path}` : l.path),
@@ -143,7 +147,13 @@ export function lending(begin: (io: Io, heard: (what: Heard) => void) => Promise
     try { beside(() => say(SAYS.broke)); } catch { /* it ends all the same */ }
   };
   // Which press is the person's word (core/press.ts). Before their yes a stop ends nothing of a run that stands here, and before Start none is paid.
-  io.counts = pressCounts({ paid: () => !free && !now.broke && !stopping() && (now.order !== null || paid || (waits && given)), says: lines => atOnce(() => { for (const line of [...lines, ...ownPause()]) say(told(line)); }) });
+  io.counts = pressCounts({ paid: () => !free && !now.broke && !stopping() && (now.order !== null || paid || (waits && given)), says: () => {
+    const text = moves() ? PAID_PRESS.moves : PAID_PRESS.still;
+    // Drawn with the line that stays. Whatever this window comes to meanwhile has words of its own, and those stand.
+    io.holds = CTRL_C.again;
+    setTimeout(() => { if (io.holds === CTRL_C.again) io.holds = CTRL_C.run; }, AGAIN_MS).unref();
+    atOnce(() => { for (const line of [text, ...ownPause()]) say(told(line)); });
+  } });
   const heard = (what: Heard): void => {
     if ("given" in what) {
       given = true;

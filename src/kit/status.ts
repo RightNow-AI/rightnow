@@ -112,7 +112,7 @@ function describeStep(name: string, { kit, step: value }: Extract<Slot, { kit: S
     ...modelRows(value), ["Made for", `${o.gpu_count}x ${o.gpu_name} (${s.chip.target}), ${o.engine} ${o.engine_version}`],
     ...measuredWords(s.judged).map((l, at): [string, string] => [at === 0 ? "Gain" : "", l]), ["", askedWords(s.judged)],
     ...rivalWords(s.judged).map((l): [string, string] => ["", l]),
-    ["", s.judged.measured === "theirs" ? "by our judge, from the numbers of a machine of yours" : "by our judge, on our machine"],
+    ["", s.judged.measured === "theirs" ? "by our judge, from what the run measured on a computer of yours" : "by our judge, on our machine"],
     ["Answers", gradeWords(s.answers.grade)], ["", setWords(s.answers)],
     ["Check here", saved === null ? "none found" : saved.verdict === "unknown" ? "unconfirmed" : saved.says],
     ["", saved === null ? "Only a check here says what it is on this machine" : saved.verdict === "unknown" ? null : `${saved.quick ? "a first look" : "the whole test"}, started ${saved.started_utc}`]]);

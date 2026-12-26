@@ -9,6 +9,16 @@ import powershell from "./completion/powershell.txt" with { type: "text" };
 import scanner from "./completion/scanner.txt" with { type: "text" };
 
 export const SHELLS = ["bash", "zsh", "fish", "powershell"] as const;
+/**
+ * What a person types to switch it on in the shell that is open now. Only the plain name is completed, so the line has it too.
+ * The bash of macOS reads nothing from `source <(...)`. The script for zsh may leave with a return, which must not end the file
+ * that holds the line, so that one is sourced. PowerShell loads a saved file (commands.ts powerShellNote).
+ */
+export const SWITCH_ON = {
+  bash: 'eval "$(rightnow completion bash --human)"',
+  zsh: "source <(rightnow completion zsh --human)",
+  fish: "rightnow completion fish --human | source",
+} as const;
 type Subject = Pick<Command, "words" | "params">;
 type Row = [string, string[]];
 
@@ -40,9 +50,9 @@ function rows(commands: readonly Subject[]): Row[] {
     });
     leaves.set(name, flags.sort());
   }
-  // The dispatcher accepts help for any command or group, including help itself.
+  // The dispatcher accepts help for any command or group, including help itself, and for the environment.
   const names = [...roots, "help"].sort();
-  const result: Row[] = [["@", names], ["help", names], ["help help", []]];
+  const result: Row[] = [["@", names], ["help", [...names, "environment"].sort()], ["help help", []], ["help environment", []]];
   for (const name of [...families.keys()].sort()) {
     if (leaves.has(name)) throw new Error("Invalid completion metadata.");
     const members = families.get(name)!.sort();

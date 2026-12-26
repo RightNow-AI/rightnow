@@ -1,7 +1,8 @@
 import { callWords, everyLength, type Called, type Lengths } from "./step-papers.ts";
-import { useLines, useText, type UseIn } from "./step.ts";
+import { useData, useText, type UseIn } from "./step.ts";
 import { passedHere } from "./step-check.ts";
 import { timeData, timeWords, type CheckTime } from "./step-time.ts";
+import { ROWS_ASK, ROWS_SAYS } from "./step-rows.ts";
 import { SOUNDS_ASK, SOUNDS_SAYS } from "./step-sounds.ts";
 import { wordLines, wordNotes, wordsOf, type StepEngine } from "./step-engine.ts";
 import { atWork, atWorkWords } from "./step-engine-here.ts";
@@ -32,6 +33,7 @@ import { OTHERS_REACH, OTHERS_REACH_LINES } from "./step-serve.ts";
 import { modelFilesMissing, SELECTION_REASONS, selectionDiffers, UNREAD_WHYS, type ModelFiles, type SelectionProblem } from "./weights.ts";
 import { answeredYes } from "../core/yes.ts";
 import { BACK } from "./way-back.ts";
+import { forProject } from "./project-line.ts";
 import { LOCAL_ONLY, needsFreeGpu, REAL_SYSTEM, relatedStart, selectionOf, startedHere, startKit, stopKit, stopLine, type StartSystem } from "./deploy-start.ts";
 
 /**
@@ -108,18 +110,20 @@ function stepDeploy({ data, next: after }: Result, kitDir: string, ask: string, 
   // A kit that goes into the person's own engine: another engine than its own is as another GPU.
   const e = c.engine as (StepEngine & { fit: string; says: string; before_yes: string }) | undefined, engine = record(c.this_machine).engine;
   if (e && engine !== "true") return end(engine === "false" ? "does_not_fit" : "needs_check", { ...kind, fit: e.fit, next_step: c.next_step }, `${m.going} The kit is here and as signed. It ${engine === "false" ? e.says : `was not checked here: ${e.says}`}.\n${String(c.next_step)}`, engine === "false" ? { exit: "machine" } : { next: [nextStep(["kit", "serve"], dir, {})] });
-  const whole = c.whole_needed === true, hears = c.needs_sounds === true, check = nextStep(["kit", "verify"], dir, { model: model ?? MODEL_ASK, whole: whole || undefined, sounds: hears ? SOUNDS_ASK : undefined }), get = typeof c.download_line === "string" ? c.download_line : null, help = typeof c.download_help === "string" ? c.download_help : null;
+  const whole = c.whole_needed === true, hears = c.needs_sounds === true, judged = c.needs_rows === true, check = nextStep(["kit", "verify"], dir, { model: model ?? MODEL_ASK, whole: whole || undefined, sounds: hears ? SOUNDS_ASK : undefined, requests: judged ? ROWS_ASK : undefined }), get = typeof c.download_line === "string" ? c.download_line : null, help = typeof c.download_help === "string" ? c.download_help : null;
+  // The lines for their own program are no secret until then: whoever has to plan the change reads them now.
+  const later = c.after_check === undefined ? {} : { after_check: c.after_check };
   // Said before the model's files are fetched and before the check, by the kit's own numbers and this machine's card.
   const fills = typeof c.fills_card === "string" ? c.fills_card : null, fillsLines = fills === null ? "" : `\n${fills.replaceAll(". ", ".\n")}`, own = nextStep(["kit", "serve"], dir, { model: model ?? MODEL_ASK });
   // As for a kit with a server of the older form: the same command again with the one value that is missing, and no next step that would only come back here.
-  if (model === null) return end("needs_model", { ...kind, model: c.model, input: { name: "model", flag: "--model", value: "model_dir", line: ask }, ...(get !== null && { download_line: get }), ...(get !== null && help !== null && { download_help: help }), ...(fills !== null && { fills_card: fills }) },
+  if (model === null) return end("needs_model", { ...kind, ...later, model: c.model, input: { name: "model", flag: "--model", value: "model_dir", line: ask }, ...(get !== null && { download_line: get }), ...(get !== null && help !== null && { download_help: help }), ...(fills !== null && { fills_card: fills }) },
     `${m.wait} The kit is here and as signed.${fillsLines}\n${get === null ? "Give the folder of your own model, in the version that the run was given." : `Give the folder with the model's files. Where they are not here yet, this gets them:\n  ${get}${help === null ? "" : `\n${help}`}`}\nNext: ${ask}`);
   // Its own check could not finish here, and the same one ends in the same place: the lines, with that said first.
   const open = typeof c.not_measured === "string" ? c.not_measured : null;
   if (open === null && !passedHere(typeof c.checked_here === "string" ? c.checked_here : null)) {
     if (c.verify_whole_s === null) return end("needs_check", { ...kind, checked_here: c.checked_here, next_step: c.next_step }, `${m.going} The kit is here and as signed. ${String(c.next_step)}${c.serve_by_yes === true ? `\nIt starts only by your own yes, and this asks for it: ${nextLine(own)}` : ""}`, c.serve_by_yes === true ? { next: [own] } : {});
-    const takes: CheckTime = { s: Number(whole ? c.verify_whole_s : c.verify_s), most_s: (whole ? c.verify_whole_most_s : c.verify_most_s) as CheckTime["most_s"] }, needs = `${whole ? "the kit was refused here, and its whole test decides. It" : "the kit's own check"} needs its GPUs free for about ${timeWords(takes)}.${typeof c.verify_why === "string" ? ` ${c.verify_why}.` : ""}${hears ? ` ${SOUNDS_SAYS}` : ""}${e ? ` ${e.before_yes}` : ""}`, asks = `Ask the person first: ${needs}`;
-    return end("needs_check", { ...kind, checked_here: c.checked_here, ...timeData("verify", takes), ...(fills !== null && { fills_card: fills }), next_step: fills === null ? asks : `${asks} ${fills}` }, `${m.going} The kit is here and as signed. ${personsScreen() ? `${needs[0]!.toUpperCase()}${needs.slice(1)}` : asks}${fillsLines}\nNext: ${nextLine(check)}${fills !== null && c.serve_by_yes === true ? `\nOr without the check, by your own yes: ${nextLine(own)}` : ""}`, { next: [check, same(model)] });
+    const takes: CheckTime = { s: Number(whole ? c.verify_whole_s : c.verify_s), most_s: (whole ? c.verify_whole_most_s : c.verify_most_s) as CheckTime["most_s"] }, needs = `${whole ? "the kit was refused here, and its whole test decides. It" : "the kit's own check"} needs its GPUs free for about ${timeWords(takes)}.${typeof c.verify_why === "string" ? ` ${c.verify_why}.` : ""}${hears ? ` ${SOUNDS_SAYS}` : ""}${judged ? ` ${ROWS_SAYS}` : ""}${e ? ` ${e.before_yes}` : ""}`, asks = `Ask the person first: ${needs}`;
+    return end("needs_check", { ...kind, ...later, checked_here: c.checked_here, ...timeData("verify", takes), ...(fills !== null && { fills_card: fills }), next_step: fills === null ? asks : `${asks} ${fills}` }, `${m.going} The kit is here and as signed. ${personsScreen() ? `${needs[0]!.toUpperCase()}${needs.slice(1)}` : asks}${fillsLines}\nNext: ${nextLine(check)}${fills !== null && c.serve_by_yes === true ? `\nOr without the check, by your own yes: ${nextLine(own)}` : ""}`, { next: [check, same(model)] });
   }
   if (e) {
     const words = wordsOf(kitDir, e), now = atWork(kitDir, e), notes = wordNotes(words, e, process.env);
@@ -128,7 +132,7 @@ function stepDeploy({ data, next: after }: Result, kitDir: string, ask: string, 
   if (c.serve === null) {
     // kit check looked which Python the kit works in here.
     const at: UseIn = { ...(typeof c.use_python === "string" && { use_python: c.use_python }), ...(typeof c.use_needs === "string" && { use_needs: c.use_needs }) }, called = c.called as Called[] | undefined;
-    return end("ready", { ...kind, lines: {}, kit_dir: kitDir, inputs: c.inputs, ...(called && { called }), ...(c.other_rows !== undefined && { other_rows: c.other_rows }), ...(c.lengths !== undefined && { lengths: c.lengths }), use: useLines(kitDir, model, at, called), ...at, ...(open !== null && { checked_here: c.checked_here, not_measured: open }), way_back: BACK.call }, [...(open !== null ? [`${m.going} The kit is here and as signed. It has no server.`, open.replaceAll(". ", ".\n")] : [`${m.done} The kit is here, and its own check passed on this machine. It has no server.`]), ...useText(kitDir, model, at, called), ...everyLength(c.lengths as Lengths | undefined), ...callWords(c as Parameters<typeof callWords>[0])].join("\n"));
+    return end("ready", { ...kind, lines: {}, kit_dir: kitDir, inputs: c.inputs, ...(called && { called }), ...(c.other_rows !== undefined && { other_rows: c.other_rows }), ...(c.lengths !== undefined && { lengths: c.lengths }), ...useData(kitDir, model, at, called), ...(open !== null && { checked_here: c.checked_here, not_measured: open }) }, [...(open !== null ? [`${m.going} The kit is here and as signed. It has no server.`, open.replaceAll(". ", ".\n")] : [`${m.done} The kit is here, and its own check passed on this machine. It has no server.`]), ...useText(kitDir, model, at, called), ...everyLength(c.lengths as Lengths | undefined), ...callWords(c as Parameters<typeof callWords>[0])].join("\n"));
   }
   const line = nextStep(["kit", "serve"], dir, { model });
   // It needs the memory of its GPUs, and 8000 is often the port of the server that stands on them.
@@ -139,12 +143,12 @@ function stepDeploy({ data, next: after }: Result, kitDir: string, ask: string, 
 /**
  * The first look in this terminal, where a person sits at it: their yes to the one question starts it, and any other answer
  * leaves the line for later. Null: nobody is asked. Not offered where the check could not start on this GPU as it is now, and
- * where it needs more than a yes: the whole test, the person's recordings, a second model, or their own engine.
+ * where it needs more than a yes: the whole test, the person's recordings or requests, a second model, or their own engine.
  */
 async function lookHere(c: Record<string, unknown>, steps: DeploySteps, person: boolean, kitDir: string, io: Io): Promise<Result | null> {
   const here = record(c.this_machine);
   if (!person || here.gpu === "false" || here.memory_taken === true || !steps.look || c.runs_here === false || typeof c.model_folder !== "string" || passedHere(typeof c.checked_here === "string" ? c.checked_here : null) ||
-      c.verify_whole_s === null || c.not_measured !== undefined || c.whole_needed === true || c.needs_sounds === true || c.second !== undefined || c.engine !== undefined) return null;
+      c.verify_whole_s === null || c.not_measured !== undefined || c.whole_needed === true || c.needs_sounds === true || c.needs_rows === true || c.second !== undefined || c.engine !== undefined) return null;
   const order = record(c.order), n = order.gpu_count === 1 ? "the GPU" : `${String(order.gpu_count)} GPUs`;
   io.err([`${marks().going} The kit is here and as signed. Now its own check, a first look beside ${record(c.judged).beside === "library" ? "the original" : "a tuned engine"}.`, `It needs ${n} free for about ${timeWords({ s: Number(c.verify_s), most_s: c.verify_most_s as CheckTime["most_s"] })} and sends nothing.`, ...(typeof c.verify_why === "string" ? [`${c.verify_why}.`] : []),
     ...(typeof c.fills_card === "string" ? [c.fills_card.replaceAll(". ", ".\n")] : [])].join("\n"));
@@ -493,7 +497,7 @@ async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: 
     if (polling && attempt() !== o.resumeKit) throw replaced();
     return {
       command: "deploy",
-      data: { state, run: o.id, kit_dir: kitDir, steps: log, ...data },
+      data: { state, run: o.id, kit_dir: kitDir, steps: log, ...data, ...(state === "ready" && forProject(o.id, kitDir)) },
       text: (key ? "A key for a server cannot send results. New measurements stay here (--no-send).\n" : "") +
         (data.verification_source === "saved" ? "Saved result. This call took no new measurements.\n" : "") + text,
       ...more,

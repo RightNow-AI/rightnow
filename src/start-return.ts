@@ -4,6 +4,7 @@ import { resolvedRevision } from "./core/read-workspace.ts";
 import type { Result } from "./core/output.ts";
 import type { Candidate, Target } from "./one-job.ts";
 import { OURS, saysSpot, type Spot } from "./place.ts";
+import { RECORD } from "./models/road.ts";
 
 const ATTEMPT = /^[0-9a-f]{32}$/;
 const ORDER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -70,6 +71,7 @@ export function startAskDigest(o: PublicSelection, check: PublicCheck | null, sp
     hf_repo: check.model,
     ...(revision && { hf_revision: revision }),
     kind: spot.kind,
+    ...RECORD.asked(o.body),
     runs_on: spot.runs_on,
     ...(target && { target: { at_load: target.at_load, metric: target.metric, value_tenths_ms: tenths } }),
   }));
@@ -99,18 +101,20 @@ export function registeredStart({ status, body }: Answer<unknown>, ref: string, 
 // A repeat check can describe the original review. It cannot reconstruct its
 // private reference or issue a replacement wait. Keep only the known fields.
 // waiting_for: Start was pressed and its card payment is open. RightNow says so only to a CLI that reads it.
+// poll_after_s: how long to wait before the next read, so RightNow can slow all waits down at once. Only a whole number of 5 to
+// 60 seconds counts. Anything else in it is left out, and the answer stands as it would without it.
 export function pendingStart(value: unknown, now = Date.now(), opens = false) {
   // Only the read of a reference says when its page was opened. One that cannot be so makes the whole answer unknown.
-  const { opened_at, ...rest } = (opens && typeof value === "object" && value !== null && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
-  const opened = opened_at === undefined ? undefined : openedAt(opened_at, now), body: unknown = opened === undefined ? value : rest;
+  const { opened_at, poll_after_s, ...rest } = (opens && typeof value === "object" && value !== null && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
+  const opened = opened_at === undefined ? undefined : openedAt(opened_at, now), body: unknown = opened_at === undefined && poll_after_s === undefined ? value : rest;
   if (opened === null) return null;
   const paying = fields(body, ["state", "expires_utc", "waiting_for"]) && body.waiting_for === "payment";
   if (!(paying || fields(body, ["state", "expires_utc"])) || body.state !== "pending" ||
       typeof body.expires_utc !== "string" || !currentExpiry(body.expires_utc, now)) return null;
-  return { state: "pending" as const, expires_utc: body.expires_utc, ...(paying && { waiting_for: "payment" as const }), ...(opened !== undefined && { opened_at: opened }) };
+  return { state: "pending" as const, expires_utc: body.expires_utc, ...(paying && { waiting_for: "payment" as const }), ...(opened !== undefined && { opened_at: opened }), ...(typeof poll_after_s === "number" && Number.isInteger(poll_after_s) && poll_after_s >= 5 && poll_after_s <= 60 && { poll_after_s }) };
 }
 
-export type StartRead = { state: "started"; id: string } | { state: "pending"; /** Until then the same read answers. */ until: string; paying?: true; /** When the page was opened, as RightNow says it. */ opened?: string } | { state: "ended"; /** The press was not paid. Any other reason stands on the page. */ why?: "not_paid"; /** Their own computer works on this other run of the same workspace. */ works_for?: string } | { state: "unknown" };
+export type StartRead = { state: "started"; id: string } | { state: "pending"; /** Until then the same read answers. */ until: string; paying?: true; /** When the page was opened, as RightNow says it. */ opened?: string; /** The seconds until the next read, where RightNow names them. */ poll_after_s?: number } | { state: "ended"; /** The press was not paid. Any other reason stands on the page. */ why?: "not_paid"; /** Their own computer works on this other run of the same workspace. */ works_for?: string } | { state: "unknown" };
 /** Their own computer is there and works for another run of this workspace. That it is not connected would be untrue. */
 export const WORKS_SAY = "Your computer is working on another run.";
 /** Why a press ended without a run, in the closed words of RightNow. Another word makes the answer unknown. */
@@ -118,7 +122,7 @@ const ENDED_WHY = ["not_paid", "shop", "price", "model", "run_open", "our_stop",
 export function readRegisteredStart({ status, body }: Answer<unknown>, now = Date.now()): StartRead {
   if (status === 200) {
     const pending = pendingStart(body, now, true);
-    if (pending) return { state: "pending", until: pending.expires_utc as string, ...(pending.waiting_for && { paying: true }), ...(pending.opened_at !== undefined && { opened: pending.opened_at }) };
+    if (pending) return { state: "pending", until: pending.expires_utc as string, ...(pending.waiting_for && { paying: true }), ...(pending.opened_at !== undefined && { opened: pending.opened_at }), ...(pending.poll_after_s !== undefined && { poll_after_s: pending.poll_after_s }) };
     if (fields(body, ["state", "order_id"]) && body.state === "started" &&
         typeof body.order_id === "string" && ORDER_ID.test(body.order_id)) return { state: "started", id: body.order_id };
     // Which run their computer works on is said beside the word for that computer alone. Anything but a run's ID is left out, and the word stands.

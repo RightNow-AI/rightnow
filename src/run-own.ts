@@ -1,4 +1,5 @@
 import { supportPage } from "./core/errors.ts";
+import { STOP_COSTS } from "./core/money.ts";
 import { diskShort, diskShortSay, type DiskShort } from "./disk.ts";
 import { utcWords } from "./one-job.ts";
 import { ownLine } from "./own/road.ts";
@@ -14,7 +15,7 @@ import { OWN_NO_RESULT, OWN_NO_RESULT_SAID } from "./run-look.ts";
 export const OWN_RUN_STATES = ["waiting", "working", "idle", "checking", "resting", "away", "ended"] as const;
 /** Why the work on that machine is over. Of these, runner_withdrawn and no_twin are ours. stopped and finished are said by the order's own end. */
 export const OWN_RUN_ENDS = ["stopped_on_machine", "machine_away", "machine_lost", "restarted", "time_over", "rested_out", "check_too_long", "work_refused", "wrong_model",
-  "model_never_came", "machine_paused", "machine_slept", "machine_taken", "machine_busy", "machine_unfit", "line_too_slow", ...OWN_NO_RESULT, "runner_withdrawn", "no_twin", "stopped", "finished", "gain_too_large", "ended_unexplained"] as const;
+  "model_never_came", "machine_paused", "machine_slept", "machine_taken", "machine_busy", "machine_unfit", "line_too_slow", ...OWN_NO_RESULT, "runner_withdrawn", "no_twin", "stopped", "finished", "gain_too_large", "ended_unexplained", "no_longer_started"] as const;
 export interface OwnRun {
   /** "unknown": a word of a newer RightNow. Nothing is said for it. */
   state: (typeof OWN_RUN_STATES)[number] | "unknown";
@@ -32,6 +33,8 @@ export interface OwnRun {
   hours?: { from: string; to: string; weekend: "same" | "all" };
   /** Once it is over: why, where RightNow says it. "unknown": RightNow says why in a word that this version cannot read. */
   end_why?: (typeof OWN_RUN_ENDS)[number] | "unknown";
+  /** Beside stopped_on_machine: its bill is not there yet, so the order still reads as running. Nothing runs, and nobody can stop it once more. */
+  settling?: true;
   /** Beside machine_unfit: it was the disk of that machine, and nothing else of it. */
   disk?: DiskShort & { word: "small_disk" };
 }
@@ -60,7 +63,7 @@ export function readOwnRun(b: Record<string, unknown>, orderState: string, held 
     const small = isRow(row.disk) && row.disk.word === "small_disk" ? diskShort(row.disk) : null;
     // The machine finished its part, and the reason stands beside it, only in words that came after this version.
     const later = (why === undefined || why === "finished" || why === "stopped") && laterEnd(b);
-    return { state: "ended", ...(later ? { end_why: "unknown" as const } : why !== undefined && { end_why: why }), ...(!later && why === "machine_unfit" && small && { disk: { word: "small_disk" as const, ...small } }) };
+    return { state: "ended", ...(why === "stopped_on_machine" && !later && ["measuring", "provisional"].includes(orderState) && { settling: true as const }), ...(later ? { end_why: "unknown" as const } : why !== undefined && { end_why: why }), ...(!later && why === "machine_unfit" && small && { disk: { word: "small_disk" as const, ...small } }) };
   }
   const times = said === "away" ? ["last_heard_utc", "returns_by_utc"] as const : said === "resting" ? ["rests_until_utc", "rest_ends_utc"] as const : [];
   const hours = said === "waiting" || said === "resting" ? row.hours : null;
@@ -74,21 +77,22 @@ const STATE_WORDS: Partial<Record<OwnRun["state"], string>> = { waiting: "waitin
 /** Every word that stands there, for a list that is asked for one of them. */
 export const OWN_STATE_WORDS: readonly string[] = Object.values(STATE_WORDS);
 /** What stands in place of the order's own state while no work goes on, else null. */
-export const ownStateWord = (own: OwnRun | undefined): string | null => (own ? STATE_WORDS[own.state] ?? null : null);
+export const ownStateWord = (own: OwnRun | undefined): string | null => (own ? own.settling ? "stopped" : STATE_WORDS[own.state] ?? null : null);
 /** What a wait and a watch count as a move of the machine: work and the pauses between two tests are one, and so is every time it was heard. */
 export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null ? null : [own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : [])].join(" "));
 
 /**
  * How the run goes on, in the run page's sentences, and the one command that helps now, for the person at that machine, who
  * may sit at another one than the reader. `stopping`: somebody asked for a Stop. A release without that command names the
- * page instead, which shows it.
+ * page instead, which shows it. `here`: the reader sits at the very window that lends the machine.
  */
-export function ownRunSay(own: OwnRun | undefined, stopping: boolean): string[] {
+export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = false): string[] {
   const line = ownLine(), open = line !== null;
   const command = (word = ""): string => (open ? `On that machine: ${line}${word}` : "The run's page shows the command for that machine.");
   const back = (at: string | undefined): string[] => (at === undefined ? [] : [`If it does not come back by ${utcWords(at)}, the run ends.`]);
   const hours = own?.hours ? [`It works from ${own.hours.from} to ${own.hours.to}${own.hours.weekend === "all" ? " and all weekend" : ""}, by its own clock.`] : [];
-  if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.", "Keep its window open: it says what is missing.", ...hours];
+  if (own?.settling) return ["It was stopped on your machine, and nothing runs any more.", "Its bill comes in a few minutes. Then the amounts stand here."];
+  if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.", `Keep ${here ? "this" : "its"} window open: it says what is missing.`, ...hours];
   if (own?.state === "away") return stopping
     ? ["We tell your machine to stop as soon as it answers. Press Ctrl-C twice in its window to stop it now.", ...back(own.returns_by_utc), command(" --stop")]
     // Its network is well: what helps is the model, and then the same command.
@@ -146,6 +150,8 @@ const ENDS: Readonly<Record<(typeof OWN_RUN_ENDS)[number], End | null>> = {
   gain_too_large: { line: "The gain measured on your machine is too large to be believed, so there is no kit.", next: "To go further, start a run with another model or other GPUs." },
   // No next step: that computer may have to wait before its next Start, so none is promised.
   ended_unexplained: { line: "The run ended without a result, and our records don't show why. It costs what it used.", next: null },
+  // Nor here: the model started there before, and nobody knows yet why it no longer did.
+  no_longer_started: { line: "The run ended: the model no longer started on your machine.", next: null },
   stopped: null, finished: null,
 };
 /** RightNow named a reason that came after this version. Never silence, and never a guess at it. */
@@ -181,8 +187,8 @@ const HERE: readonly (readonly [string, string])[] = [
   ["again on the new machine", "again on your machine"],
   ["on a fresh machine", "on your machine"],
   ["on a machine of its own", "on your machine"],
-  // Nothing is charged there for GPU work that began, only from our first version on their machine on (core/money.ts AT_MOST_MEANS_THEIRS).
-  ["If you stop after its GPU work starts, most of the amount is charged.", "Once our first version is on your machine, a Stop charges most of the amount."],
+  // Nothing is charged there for GPU work that began, only once a version of ours was made available to it (core/money.ts STOP_COSTS).
+  ["If you stop after its GPU work starts, most of the amount is charged.", STOP_COSTS],
 ];
 export const onOwnMachine = (text: string): string => HERE.reduce((said, [ours, theirs]) => said.replaceAll(ours, theirs), text);
 

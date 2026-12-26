@@ -348,7 +348,7 @@ export function needsFreeGpu(e: unknown, o: { id: string; line: string; next?: N
   const message = `The kit needs ${needs} free GPU${needs === 1 ? "" : "s"} here, and ${n === 0 ? "none is" : `only ${n} ${n === 1 ? "is" : "are"}`} free.`;
   const human: Human = {
     action: "free_gpus", run: o.id, link: `${runPage(o.id)}?tab=kit#run-deploy`,
-    say: `${message} Stop what serves on this machine's GPUs yourself${o.next ? ". Your agent runs the deploy again once you say it is stopped." : ", then run the same deploy line again."}`,
+    say: `${message} Stop what serves on this machine's GPUs yourself${o.next ? ". Your agent runs the deploy again once you say it is stopped." : ", then run the same deploy line again."} If people use it, choose another time or another computer with the same GPUs.`,
     wait_command: o.line,
   };
   return new CliError("needs_free_gpu", message, "machine",

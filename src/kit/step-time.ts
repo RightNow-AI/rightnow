@@ -12,6 +12,8 @@ export interface CheckTime {
   s: number;
   /** The second end, whole minutes in seconds. Null: it can take much longer, and no figure is told. Absent: as the kit says. */
   most_s?: number | null;
+  /** It is what the same check took on this very machine the last time, and no figure of the kit's. */
+  here?: true;
 }
 /** Past this many times the kit's own length a figure says nothing any more. */
 const TIMES_MOST = 4;
@@ -48,12 +50,14 @@ export function timeWords(t: CheckTime, unit: "min" | "minutes" | "s" | "" = "mi
 /** Whether it runs longer than was told, in the unit in which it is told. */
 export const longerThanTold = (seconds: number, t: CheckTime, unit: "min" | "s" = "s"): boolean =>
   unit === "s" ? seconds > (t.most_s ?? t.s) : inMinutes(seconds) > inMinutes(t.most_s ?? t.s);
+/** Minutes and seconds, as they stand in a line that moves. */
+export const clock = (seconds: number): string => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds) % 60).padStart(2, "0")}`;
 /** Said past the told length, in the words that a run's own page has for it. */
 export const PAST = `L${LONGER}.`;
 const differs = (t: CheckTime): boolean => timeWords(t) !== timeWords({ s: t.s });
 /** The same at the end of a sentence, with the reason for a second end. */
 export const timeSays = (step: StepManifest, t: CheckTime): string =>
-  `${timeWords(t)}${differs(t) ? `: this computer has fewer processor cores than ${step.judged.measured === "theirs" ? "the one it was measured on" : "ours"}` : ""}`;
+  `${timeWords(t)}${t.here ? ", as the last time here" : differs(t) ? `: this computer has fewer processor cores than ${step.judged.measured === "theirs" ? "the one it was measured on" : "ours"}` : ""}`;
 /** That reason with both numbers, a line of its own. Null where the lengths are told as the kit says them. */
 export const timeWhy = (step: StepManifest, told: readonly CheckTime[], cores = coresHere()): string | null =>
   told.some(differs) ? `Measured with ${step.machine!.cores} processor cores, and ${cores} can be used here` : null;

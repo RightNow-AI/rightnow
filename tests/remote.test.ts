@@ -699,12 +699,12 @@ describe("MCP", () => {
 });
 
 describe("logout", () => {
-  test("requests revocation without claiming a match, then deletes the saved sign-in", async () => {
+  test("ends the sign-in on RightNow, reads that back, then deletes the saved one", async () => {
     const saved = (await store.read(env))!;
     const before = api.revoked.length;
     const r = await run("logout", "--json");
     expect(r.code).toBe(0);
-    expect(JSON.parse(r.out).data).toEqual({ signed_out: true, revoked: null, revocation_requested: true,
+    expect(JSON.parse(r.out).data).toEqual({ signed_out: true, revoked: true, revocation_requested: true,
       end_session_url: "https://www.rightnowai.co/dashboard/settings/cli#terminals" });
     expect(api.revoked.slice(before)).toEqual([saved.access_token, saved.refresh_token]);
     expect(r.out).not.toContain(saved.access_token);

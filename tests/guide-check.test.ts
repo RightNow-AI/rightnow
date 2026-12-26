@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkGuide, GUIDE_SHA256, guideUrl, sha256 } from "../src/agent/check.ts";
+import { checkGuide, GUIDE_SHA256, WEB_GUIDE_SHA256, guideUrl, sha256 } from "../src/agent/check.ts";
 import type { CliError } from "../src/core/errors.ts";
-import { GUIDE, PAGE, GUIDE_URL } from "../src/agent/text.ts";
+import { WEB_GUIDE, PAGE, GUIDE_URL } from "../src/agent/text.ts";
 import { listsGuide } from "../scripts/fetch-release.ts";
 import { distGuideHits } from "../scripts/scan-build.ts";
 import { GUIDE_FILE } from "../scripts/targets.ts";
@@ -51,21 +51,21 @@ describe("rightnow guide --check", () => {
   });
 
   test("the same bytes pass and name the hash the release lists", async () => {
-    api.guide = { body: GUIDE };
+    api.guide = { body: WEB_GUIDE };
     const r = await check();
     expect(r.code).toBe(0);
-    expect(r.doc.data).toEqual({ guide_url: `${api.url}/agents/optimize.md`, release_sha256: GUIDE_SHA256, web_sha256: GUIDE_SHA256, same: true });
-    expect(GUIDE_SHA256).toBe(sha256(GUIDE));
+    expect(r.doc.data).toEqual({ guide_url: `${api.url}/agents/optimize.md`, release_sha256: WEB_GUIDE_SHA256, web_sha256: WEB_GUIDE_SHA256, same: true });
+    expect(WEB_GUIDE_SHA256).toBe(sha256(WEB_GUIDE));
   });
 
   test("one changed byte is guide_differs, with both hashes and the binary's own guide to follow", async () => {
-    const changed = GUIDE.replace(/[a-z]/, "!");
-    expect(changed).not.toBe(GUIDE);
+    const changed = WEB_GUIDE.replace(/[a-z]/, "!");
+    expect(changed).not.toBe(WEB_GUIDE);
     api.guide = { body: changed };
     const r = await check();
     expect(r.code).toBe(3);
     expect(r.doc.error?.code).toBe("guide_differs");
-    expect(r.doc.error?.data).toEqual({ release_sha256: GUIDE_SHA256, web_sha256: sha256(changed) });
+    expect(r.doc.error?.data).toEqual({ release_sha256: WEB_GUIDE_SHA256, web_sha256: sha256(changed) });
     expect(r.doc.error?.hint).toContain("rightnow guide --json");
   });
 
@@ -130,7 +130,7 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
 
   test("a busy site (503 or 429) and a dropped connection are tried once more within the check's bound, and the guide then passes", async () => {
     for (const first of [new Response(null, { status: 503 }), new Response(null, { status: 429, headers: { "Retry-After": "1" } }), "reset" as const]) {
-      const s = site((n) => (n === 0 ? first : new Response(GUIDE, { status: 200 })));
+      const s = site((n) => (n === 0 ? first : new Response(WEB_GUIDE, { status: 200 })));
       try {
         const r = await checkGuide(s.env);
         expect(r.same).toBe(true);
@@ -225,7 +225,7 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
     } finally {
       globalThis.fetch = real;
     }
-    const s = site(() => new Response(GUIDE));
+    const s = site(() => new Response(WEB_GUIDE));
     const env = s.env;
     s.stop();
     const e = await failed(checkGuide(env));
@@ -235,8 +235,8 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
 
 describe("the guide in the signed release (agent-guide.md)", () => {
   test("the release scan holds dist's guide to the binaries' own, and scans it", () => {
-    expect(distGuideHits(GUIDE)).toEqual([]);
-    expect(distGuideHits(GUIDE + "\n")).toEqual([`${GUIDE_FILE}: is not the guide the binaries carry (src/agent/text.ts GUIDE)`]);
+    expect(distGuideHits(WEB_GUIDE)).toEqual([]);
+    expect(distGuideHits(WEB_GUIDE + "\n")).toEqual([`${GUIDE_FILE}: is not the guide the binaries carry (src/agent/text.ts WEB_GUIDE)`]);
   });
 
   test("a SHA256SUMS lists the guide only on a line of its own", () => {
@@ -264,16 +264,16 @@ describe("the guide in the signed release (agent-guide.md)", () => {
     const pem = key.publicKey.export({ type: "spki", format: "pem" }).toString().trimEnd();
     const der = key.publicKey.export({ type: "spki", format: "der" });
     const pinned = `RELEASE_KEY_FINGERPRINT="${createHash("sha256").update(der.subarray(der.length - 32)).digest("hex")}"\n\tcat >"$1" <<'RIGHTNOW_RELEASE_KEY'\n${pem}\nRIGHTNOW_RELEASE_KEY\n`;
-    writeFileSync(join(withGuide, GUIDE_FILE), GUIDE);
-    const sums = Buffer.from(readFileSync(join(withGuide, "SHA256SUMS"), "utf8") + `${sha256(GUIDE)}  ${GUIDE_FILE}\n`);
+    writeFileSync(join(withGuide, GUIDE_FILE), WEB_GUIDE);
+    const sums = Buffer.from(readFileSync(join(withGuide, "SHA256SUMS"), "utf8") + `${sha256(WEB_GUIDE)}  ${GUIDE_FILE}\n`);
     writeFileSync(join(withGuide, "SHA256SUMS"), sums);
     writeFileSync(join(withGuide, "SHA256SUMS.sig"), sign(null, sums, key.privateKey));
     expect(inst2).not.toBe(pinned);
     const r = checkRelease(withGuide, pinned, "2.1.1");
     expect(r.files.at(-1)).toBe(GUIDE_FILE);
-    expect(r.read(GUIDE_FILE).toString("utf8")).toBe(GUIDE);
+    expect(r.read(GUIDE_FILE).toString("utf8")).toBe(WEB_GUIDE);
 
-    writeFileSync(join(withGuide, GUIDE_FILE), GUIDE + "changed");
+    writeFileSync(join(withGuide, GUIDE_FILE), WEB_GUIDE + "changed");
     expect(() => checkRelease(withGuide, pinned, "2.1.1")).toThrow(`dist/${GUIDE_FILE} does not match SHA256SUMS`);
   });
 });

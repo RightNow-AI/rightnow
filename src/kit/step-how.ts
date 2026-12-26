@@ -53,6 +53,8 @@ export function jsonProblem(dir: string, files: StepList["files"], whole: boolea
     if (strings(row(v)?.how).some(s => UP.test(s))) return "a way up in how";
     // The check needs recordings and the kit has none (kit/step-sounds.ts): said as true, or not at all.
     if (how && Object.hasOwn(how, "sounds") && how.sounds !== true) return "how.sounds";
+    // It was judged on the buyer's own requests and holds none of them (kit/step-rows.ts): said as true, or not at all.
+    if (how && Object.hasOwn(how, "rows") && how.rows !== true) return "how.rows";
     // The original ran with the person's own settings: said as true, or not at all.
     if (how && Object.hasOwn(how, "yours") && how.yours !== true) return "how.yours";
     if (how && Object.hasOwn(how, "server")) { if (!whole) return "how.server"; const no = startProblem(how.server); if (no) return no; }

@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { apiBase, causeOf, isLoopback, refusedOnTheWay, retryAfterS, unreachable, USER_AGENT, type NetCause } from "../api/client.ts";
 import { CliError } from "../core/errors.ts";
-import { GUIDE, GUIDE_URL } from "./text.ts";
+import { GUIDE, GUIDE_URL, WEB_GUIDE } from "./text.ts";
 
 /**
  * `rightnow guide --check`: whether the guide RightNow's site serves is this release's guide, byte for byte. The binary
- * carries its own guide, the installer checked the binary against the signed SHA256SUMS, and that file also lists the
+ * carries that page too (WEB_GUIDE), the installer checked the binary against the signed SHA256SUMS, and that file also lists the
  * guide (dist/agent-guide.md), so the hash below is the one the release key signed. Nothing about this machine is sent.
  */
 
@@ -18,8 +18,10 @@ export function sha256(s: string | Uint8Array): string {
   return createHash("sha256").update(s).digest("hex");
 }
 
-/** The sha256 of this release's guide, as SHA256SUMS lists it for agent-guide.md. */
+/** The sha256 of the steps that this binary carries: an agent that reads one in parts sees by it that they belong together. */
 export const GUIDE_SHA256: string = sha256(GUIDE);
+/** The sha256 of the page for the site, as SHA256SUMS lists it for agent-guide.md. */
+export const WEB_GUIDE_SHA256: string = sha256(WEB_GUIDE);
 
 /** Where the check reads the guide: always GUIDE_URL, except the same path on a loopback RIGHTNOW_API_URL, for a self-test. */
 export function guideUrl(env: Record<string, string | undefined> = process.env): string {
@@ -34,7 +36,8 @@ export interface GuideCheck {
   same: true;
 }
 
-async function capped(res: Response): Promise<Uint8Array | null> {
+/** An answer read in pieces, and no further than the most that it can be. Null: it is longer. */
+export async function capped(res: Pick<Response, "body">, most = MAX_GUIDE): Promise<Uint8Array | null> {
   const reader = res.body?.getReader();
   if (!reader) return new Uint8Array();
   const parts: Uint8Array[] = [];
@@ -43,7 +46,7 @@ async function capped(res: Response): Promise<Uint8Array | null> {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.byteLength;
-    if (size > MAX_GUIDE) {
+    if (size > most) {
       await reader.cancel().catch(() => {});
       return null;
     }
@@ -136,11 +139,11 @@ export async function checkGuide(env: Record<string, string | undefined> = proce
       throw new CliError("server", "The guide did not arrive whole from RightNow's site.", "network", `Run rightnow guide --check --json again. ${FOLLOW_LOCAL}`);
     }
     const web = sha256(bytes);
-    if (web !== GUIDE_SHA256) {
+    if (web !== WEB_GUIDE_SHA256) {
       throw new CliError("guide_differs", "The guide on RightNow's site is not this release's guide.", "refused", `${FOLLOW_LOCAL} A newer or older rightnow differs too: rightnow version --json names this one.`, {
-        data: { release_sha256: GUIDE_SHA256, web_sha256: web },
+        data: { release_sha256: WEB_GUIDE_SHA256, web_sha256: web },
       });
     }
-    return { guide_url: url, release_sha256: GUIDE_SHA256, web_sha256: web, same: true };
+    return { guide_url: url, release_sha256: WEB_GUIDE_SHA256, web_sha256: web, same: true };
   }
 }

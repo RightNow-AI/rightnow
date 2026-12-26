@@ -15,26 +15,33 @@ export function agentShell(env: Record<string, string | undefined> = process.env
 }
 
 /**
+ * Codex's own variables in the shell that it opens: its sandbox where that is on, and the number of the talk always. A person's own
+ * terminal has neither. An empty number is nobody's.
+ */
+const inCodex = (env: Record<string, string | undefined>): boolean =>
+  env.CODEX_SANDBOX !== undefined || env.CODEX_SANDBOX_NETWORK_DISABLED !== undefined || (env.CODEX_THREAD_ID ?? "") !== "";
+
+/**
  * The coding agent this CLI runs inside, as the closed label a sign-in sends as a claim when the person gives no
  * --label: "Claude Code", "Cursor", "VS Code" or "Codex", each read from that host's own variable, or null. A claim only:
  * any program can set these, so the approval page shows it as what the terminal says it is.
  */
 export function hostLabel(env: Record<string, string | undefined> = process.env): string | null {
   if (env.CLAUDECODE === "1") return "Claude Code";
-  if (env.CODEX_SANDBOX !== undefined || env.CODEX_SANDBOX_NETWORK_DISABLED !== undefined) return "Codex";
+  if (inCodex(env)) return "Codex";
   if (typeof env.CURSOR_TRACE_ID === "string" && env.CURSOR_TRACE_ID !== "") return "Cursor";
   if (env.TERM_PROGRAM === "vscode") return "VS Code";
   return null;
 }
 
 /**
- * The coding agent this CLI runs inside, read only from that agent's own variable: CLAUDECODE=1 (Claude Code) or Codex's
- * sandbox. Never an editor's terminal (TERM_PROGRAM, CURSOR_TRACE_ID): a person types there into whatever agent they use,
+ * The coding agent this CLI runs inside, read only from that agent's own variables: CLAUDECODE=1 (Claude Code) or Codex's
+ * (inCodex). Never an editor's terminal (TERM_PROGRAM, CURSOR_TRACE_ID): a person types there into whatever agent they use,
  * and Cursor reads Claude Code's skills too. null otherwise. setup agent picks the skill's place by it.
  */
 export function agentHost(env: Record<string, string | undefined> = process.env): "Claude Code" | "Codex" | null {
   if (env.CLAUDECODE === "1") return "Claude Code";
-  if (env.CODEX_SANDBOX !== undefined || env.CODEX_SANDBOX_NETWORK_DISABLED !== undefined) return "Codex";
+  if (inCodex(env)) return "Codex";
   return null;
 }
 

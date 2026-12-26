@@ -94,7 +94,9 @@ def tarball_name(name, version):
 INSTALLERS = {"install.sh", "install.ps1"}
 # This checker and the launcher of npm's package (from 2.6.27, both or neither).
 TOOLS = {"verify-packages.py", "launcher.cjs"}
-LISTED_WHEN_SENT = {"agent-guide.md", "rightnow-cli.cdx.json"} | INSTALLERS | TOOLS
+# The programs packed for the installers (from the release after 2.6.31, all or none). A Mac's is not packed.
+PACKED = {binary_name(p) + ".gz" for p in PLATFORMS if not p.startswith("darwin-")}
+LISTED_WHEN_SENT = {"agent-guide.md", "rightnow-cli.cdx.json"} | INSTALLERS | TOOLS | PACKED
 
 
 def read_sums(sums_bytes):
@@ -108,7 +110,7 @@ def read_sums(sums_bytes):
             raise Refused("SHA256SUMS: a line that is not one sha256 and one new name: " + json.dumps(line))
         sums[m.group(2)] = m.group(1)
     want = {binary_name(p) for p in PLATFORMS} | {"THIRD-PARTY-NOTICES.txt"}
-    for both in (INSTALLERS, TOOLS):
+    for both in (INSTALLERS, TOOLS, PACKED):
         want |= both if both & set(sums) else set()
     odd = (want - set(sums)) | (set(sums) - want - LISTED_WHEN_SENT)
     if odd:

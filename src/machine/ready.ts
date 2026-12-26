@@ -10,7 +10,7 @@ import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfConfig, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
 import { MAC_TODAY } from "../own/able.ts";
-import { DISK_GUIDE, DISK_RULE_GB, onMacChip, type Check, type Report } from "./doctor.ts";
+import { DISK_GUIDE, DISK_RULE_GB, gpuNamed, onMacChip, type Check, type Report } from "./doctor.ts";
 
 /**
  * `rightnow doctor --for <org/name>`: is this machine ready to run a kit of that model, read here alone. No network:
@@ -256,7 +256,8 @@ export function readyText(f: ReadyFor): string {
 
 /** What a person reads of this machine's GPUs behind their name, or that none was read. `rightnow doctor` and `rightnow` alone (home.ts) say the same. */
 /** `row`: for one row of the first screen, where a long name of a card stands before it. */
-export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus">, row = false): string {
+export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver">, row = false): string {
+  if (!r.gpu && r.gpu_by_driver) return "a driver, but no tool of its maker";
   if (!r.gpu) return r.os === "darwin" ? "no Apple chip read" : "no NVIDIA or AMD GPU read";
   // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
   const all = r.gpus ?? [];
@@ -270,7 +271,7 @@ export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus">, row = false): st
         : busy.length > 2
           ? `${busy.length} of ${all.length} in use`
           : row && all.length === 1 ? "in use" : `GPU ${busy.join(", ")} in use`;
-  const memory = r.gpu.shared ? `${r.gpu.memory_gb} GB shared with the computer` : `${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`;
+  const memory = r.gpu.mixed ? "of different kinds" : r.gpu.shared ? `${r.gpu.memory_gb} GB shared with the computer` : `${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`;
   // macOS has no word for what uses its chip, so nothing is missing where none is said.
   if (onMacChip(r)) return r.gpu.memory_gb ? memory : "memory not read";
   return [memory, ...(r.gpu.sm && !row ? [r.gpu.sm] : []), use].join(", ");
@@ -298,6 +299,8 @@ function checkNote(c: Check, r: Report): string {
       if (c.state === "false" && c.value === VERSION) return SKILL_DIFF;
       if (typeof c.value === "string" && skillNewer(c.value)) return `CLI ${VERSION}. Check --version with the newer CLI's full path.`;
       return c.state === "false" ? `this is ${VERSION}, run rightnow setup agent` : "";
+    case "tools_entry":
+      return "opens a window, run rightnow setup";
     case "bun_env": {
       const them = String(c.value).includes(" ") ? "them" : "it";
       return `Bun reads ${them} first, unset ${them}`;
@@ -319,6 +322,8 @@ const OS_NAMES: ReadonlyMap<string, string> = new Map([
  * end shown as "...". The os row names the system (Windows, not win32). data.checks[].value keeps the raw value.
  */
 function checkValue(c: Check, r: Report, room: number): string {
+  // The name of the first one would stand for all of them. Each has its own line below.
+  if (c.id === "gpu" && r.gpu?.mixed) return `${r.gpu.count} GPUs`;
   if (c.id === "gpu" && r.gpu) {
     const count = `${r.gpu.count}x `;
     return count.length + r.gpu.name.length <= room ? `${count}${r.gpu.name}` : `${count}${r.gpu.name.slice(0, Math.max(1, room - count.length - 3))}...`;
@@ -336,6 +341,11 @@ function checkValue(c: Check, r: Report, room: number): string {
 /** A doctor row's widest line. */
 const DOCTOR_LINE = 80;
 
+/** One GPU of several, within `room` columns: "GPU 0  New Chip 9, 48 GB, free". Only a name too long for the line is cut. */
+function gpuLine(g: NonNullable<Report["gpu_list"]>[number], room: number): string {
+  const head = `GPU ${g.index}  `, tail = `${gpuNamed({ name: "", memory_gb: g.memory_gb })}${g.busy === null ? "" : g.busy ? ", in use" : ", free"}`, left = room - head.length - tail.length;
+  return `${head}${g.name.length <= left ? g.name : `${g.name.slice(0, Math.max(1, left - 3))}...`}${tail}`;
+}
 /** One sentence a line, and one that is longer than a line goes on in the next. */
 const inLines = (says: string): string[] => says.split(/(?<=\.) /).flatMap(line => fitHint(line, 80).split("\n"));
 /**
@@ -359,11 +369,12 @@ export function doctorText(r: Report): string {
   const fits = (w: number): boolean => values.every((v, i) => v.length > w || inline(v, notes[i]!, w));
   const width = [...new Set(values.map((v) => v.length))].sort((a, b) => b - a).find(fits) ?? 0;
   const pairs: [string, string][] = [];
-  r.checks.forEach((_, i) => {
+  r.checks.forEach((c, i) => {
     const value = values[i]!;
     const note = notes[i]!;
     if (inline(value, note, width)) pairs.push([keys[i]!, `${value.padEnd(width)}  ${note}`.trimEnd()]);
     else pairs.push([keys[i]!, value], ["", note]);
+    if (c.id === "gpu") pairs.push(...(r.gpu_list ?? []).map((g): [string, string] => ["", gpuLine(g, DOCTOR_LINE - lead)]));
   });
   const count = (g: Check["result"]) => grades.filter((x) => x === g).length;
   const guide = r.checks.some(c => c.id === "disk") ? [DISK_GUIDE] : [];

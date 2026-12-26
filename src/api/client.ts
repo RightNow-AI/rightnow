@@ -7,7 +7,7 @@ import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
 import { nextLine, nextStep } from "../core/output.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../core/packages.ts";
 import { TARGETS } from "../core/platform-targets.ts";
-import { RETRY_MOST_S } from "../core/clock.ts";
+import { RETRY_MOST_S, RETRY_SLEEP_S, spread } from "../core/clock.ts";
 import { answeredPause, timed } from "../core/slow.ts";
 import { usd } from "../core/money.ts";
 import { VERSION } from "../core/version.ts";
@@ -591,11 +591,20 @@ const STOPS = {
 } as const satisfies Partial<Record<ErrorCode, ((when: string) => string) | null>>;
 export type StopWord = keyof typeof STOPS;
 export const START_STOPS = Object.keys(STOPS) as StopWord[];
+/** `new_today`, beside a full shop: only the day's number of runs for new customers is used up, and places may be free. */
+export type StopWhy = "our_side" | "your_machine" | "new_today";
 /** Why the next run on their own GPUs waits, by RightNow's own word. Neither: the sentence of the stop itself. `your_machine` counts, and without a count it is not read. */
-export type LookWhy = { start_stop_why?: "our_side" } | { start_stop_why: "your_machine"; start_stop_runs: number };
-export type StartStop = { start_stop: StopWord; retry_at?: string; start_stop_why?: "our_side" | "your_machine"; start_stop_runs?: number } & Partial<PayWays>;
+export type LookWhy = { start_stop_why?: "our_side" | "new_today" } | { start_stop_why: "your_machine"; start_stop_runs: number };
+export type StartStop = { start_stop: StopWord; retry_at?: string; start_stop_why?: StopWhy; start_stop_runs?: number } & Partial<PayWays>;
+/** The two that say every place is taken, or the day's number of them. */
+export const FULL: ReadonlySet<string> = new Set<StopWord>(["shop_full", "engine_full_today"]);
+/** What of a full shop is used up: the places, or the number of a day. */
+export const fullIs = (stop: Pick<StartStop, "start_stop" | "start_stop_why">): "full" | "today" => (stop.start_stop === "engine_full_today" || stop.start_stop_why === "new_today" ? "today" : "full");
+/** Beside a setup that would start: what alone is missing. */
+export const ONLY_FULL = { full: "This setup can be ordered as it is: only a free place is missing now.", today: "This setup can be ordered as it is: only today's number of runs is used up." } as const;
 /** A check says it as start_stop_why and start_stop_runs, the refusal of a Start as why and runs. */
 function lookWhy(word: StopWord, said: Record<string, unknown> | null | undefined): LookWhy {
+  if (FULL.has(word)) return (said?.start_stop_why ?? said?.why) === "new_today" ? { start_stop_why: "new_today" } : {};
   const why = word === "waits_for_our_look" ? said?.start_stop_why ?? said?.why : undefined, runs = said?.start_stop_runs ?? said?.runs;
   return why === "our_side" ? { start_stop_why: why } : why === "your_machine" && Number.isInteger(runs) && (runs as number) >= 1 && (runs as number) <= 10_000 ? { start_stop_why: why, start_stop_runs: runs as number } : {};
 }
@@ -622,6 +631,7 @@ const laterThanADay = (t: string): boolean => Date.parse(t) - Date.now() > 25 * 
 /** When it ends by itself. A pause of days ends on a day: its second is no help to anybody, and the day is the one of RightNow's clock, UTC. */
 const endsItself = (stop: StartStop): string => {
   const t = stop.retry_at, from = STOPS[stop.start_stop];
+  if (stop.start_stop_why === "new_today") return t ? `New ones start from ${t.slice(0, 10)} ${t.slice(11, 19)} UTC.` : "Check again tomorrow.";
   if (!t || !from) return ERRORS[stop.start_stop].say;
   return from(stop.start_stop === "limit_reached" || laterThanADay(t) ? t.slice(0, 10) : `${t.slice(0, 10)} ${t.slice(11, 19)} UTC`);
 };
@@ -643,8 +653,9 @@ export function startStopMeaning(stop: StartStop): string {
   if (ways) return word === "limit_reached" ? `${ERRORS[word].meaning} A new payment of ${usd(ways.pay_cents)} opens this run now.` : payFirst(ways);
   if (word === "faults_today" && t) return `${laterThanADay(t) ? "New runs are paused for you because of how your earlier runs ended."
     : "You have reached today's limit for new runs, because several runs gave their whole payment back."} Nothing was charged for this attempt.`;
+  if (stop.start_stop_why === "new_today") return "Today's runs for new customers are taken. Nothing was charged.";
   if (stop.start_stop_why === "our_side") return "Your last runs ended early on our side, and we look at them first. Nothing was charged for this attempt.";
-  if (stop.start_stop_why === "your_machine") { const n = stop.start_stop_runs!; return `${n === 1 ? "1 run" : `${n.toLocaleString("en-US")} runs`} on your own GPUs in the last 30 days ended on your machine before our first version reached it, and nothing was charged for ${n === 1 ? "it" : "them"}.`; }
+  if (stop.start_stop_why === "your_machine") { const n = stop.start_stop_runs!; return `${n === 1 ? "1 run" : `${n.toLocaleString("en-US")} runs`} on your own GPUs in the last 30 days ended on your machine before our first version was made available to it, and nothing was charged for ${n === 1 ? "it" : "them"}.`; }
   return ERRORS[word === "engine_full_today" && !t ? "shop_full" : word].meaning;
 }
 
@@ -742,6 +753,12 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   if (status === 451 && raw === "region_not_served") {
     return new CliError("region_not_served", ERRORS.region_not_served.meaning, "refused", ERRORS.region_not_served.next, { retry: false });
   }
+  if (status === 451 && raw === "not_sold_here") return new CliError(raw, ERRORS.not_sold_here.meaning, "refused", ERRORS.not_sold_here.next, { retry: false });
+  // A personal run alone is not sold there. Which of the two sentences it is, is said by one closed member and never by RightNow's text.
+  if (status === 451 && raw === "personal_not_sold_here") {
+    const { meaning, next } = ERRORS.personal_not_sold_here, tax = (e as { data?: { company_needs_tax_id?: unknown } } | undefined)?.data?.company_needs_tax_id === true;
+    return new CliError(raw, tax ? meaning.replace(/\.$/, " with its tax ID.") : meaning, "refused", next, { retry: false });
+  }
   // The workspace hold can outlast a card dispute. These two requests are
   // refused before a charge. The separate 402 below concerns a kit payment.
   if (status >= 400 && status < 500 && raw === "payment_disputed" && method === "POST" && (path === "/check" || path === "/optimizations")) {
@@ -758,6 +775,10 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
   // Whoever ordered it withdrew by letter: then its kit goes to nobody, whatever the run found. The sentence is the run page's own.
   if (status === 409 && raw === "no_kit" && method === "GET" && id && KIT_LINK.test(path) && given?.kit_lock === "person_withdrew") {
     return new CliError("no_kit", "You withdrew from this order.", "refused", "There is no kit to download, and nothing to pay. The run's page says what came back.", { data: { kit_lock: "person_withdrew" }, retry: false });
+  }
+  // They said so on the page, and nobody has decided it yet. Read before the next check too, for the same reason.
+  if (status === 409 && raw === "withdrawal_deciding" && method === "GET" && id && KIT_LINK.test(path)) {
+    return new CliError(raw, ERRORS.withdrawal_deciding.meaning, "refused", ERRORS.withdrawal_deciding.next, { retry: false });
   }
   // A refusal is not an offer. An old payment link beside an included
   // delivery cannot create a second charge or a command to retry it.
@@ -1049,20 +1070,43 @@ const KIT_LINK = /^\/optimizations\/[^/]+\/kit$/;
 /** The most a command waits on Retry-After by itself, over all its tries. Past it, the wait is the agent's to make. */
 const MAX_WAIT_S = 15;
 
-/**
- * The draw that spreads the pauses between tries (0 to 1), so many machines that meet one outage do not all come back at
- * the same instant. A test may set it, to read a pause exactly.
- */
-export const spread = { draw: (): number => Math.random() };
+export { spread };
 
 /**
  * The pause before the next try, in ms, for `s` seconds: a wait RightNow asked for (Retry-After) and up to a fifth more,
  * or the CLI's own backoff, between half and one and a half of it. Whether a try comes at all is read on `s` alone.
  */
-function spreadMs(s: number, asked: boolean): number {
-  const d = Math.min(1, Math.max(0, spread.draw()));
+export function spreadMs(s: number, asked: boolean): number {
+  const d = Math.min(1, Math.max(0, spread.draw(asked)));
   return Math.round(s * 1000 * (asked ? 1 + 0.2 * d : 0.5 + d));
 }
+
+/** The seconds that RightNow named with a failure (Retry-After), RETRY_SLEEP_S at most. Null: it named none. */
+export const askedS = (e: unknown): number | null => {
+  const s = e instanceof CliError ? e.data?.retry_after_s : undefined;
+  return typeof s === "number" && s > 0 ? Math.min(s, RETRY_SLEEP_S) : null;
+};
+
+/**
+ * Whether RightNow itself answered that it has no time now: it named a wait, counted too many requests, or failed inside.
+ * `server` stands for an answer that nobody could read too, such as the sign-in page of a network: that is no word of RightNow's.
+ */
+export const busyItself = (e: unknown): boolean => e instanceof CliError && (askedS(e) !== null || e.code === "rate_limited" ||
+  (e.code === "server" && /^RightNow (is busy|answered (408|5\d\d)\.)/.test(e.message)));
+
+/**
+ * The pause of a wait after a try that did not get through, in ms: its own (`own`, in ms) or the one RightNow named, whichever
+ * is longer, each spread (spreadMs). Many computers wait at the same time, and a rhythm they all kept would bring them all back
+ * together. A pause that RightNow named is never made shorter. What a wait does while RightNow answers stays exact: this is
+ * for a failure alone.
+ */
+export const pauseAfter = (e: unknown, own: number): number => {
+  const asked = askedS(e);
+  return Math.max(own > 0 ? spreadMs(own / 1000, false) : 0, asked === null ? 0 : spreadMs(asked, true));
+};
+
+/** A wait's own pause after its nth failure in a row (from 1): 5 s, then twice as long each time, a minute at most. */
+export const doubled = (n: number): number => Math.min(60_000, 5_000 * 2 ** Math.min(n - 1, 10));
 
 /** A sleep between two tries that ends early when `signal` stops the call, and leaves no timer behind. */
 function pause(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1103,6 +1147,14 @@ export function retryAfterS(raw: string | null, most = RETRY_MOST_S): number | n
  */
 const NET_CAUSES = ["timeout", "tls", "redirect", "refused", "dns", "reset", "proxy", "answer_lost"] as const;
 export type NetCause = (typeof NET_CAUSES)[number];
+/**
+ * Something on the way answered in RightNow's place: a hotel's or a train's own page shows itself to an https address as
+ * another certificate, as a redirect or as a refusal. One call ends on it, since the person has something to do. A wait that
+ * RightNow answered before takes it for a lost connection for so long: people move between networks, and their run goes on.
+ */
+export const inTheWay = (e: unknown): boolean => e instanceof CliError && e.exit === "network" && e.retry !== false && ["tls", "redirect", "proxy"].includes(String(e.data?.cause));
+export const IN_THE_WAY_MS = 3_600_000;
+export const IN_THE_WAY = "This network answers in RightNow's place, as one does that wants its own sign-in first.";
 
 /**
  * The cause of a failed fetch or body read: the call's own time ran out (`timeout` is that call's timer), then the

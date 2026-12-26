@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
+import "./core/first-act.ts";
 import { upgradeAdvice } from "./api/client.ts";
 import { RULES_PAGE } from "./ask-first.ts";
 import { refreshesSettled } from "./auth/session.ts";
-import { COMMANDS, commandHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
+import { COMMANDS, commandHelp, environmentHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
 import { homeHere } from "./home.ts";
 import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
@@ -14,6 +15,7 @@ import { BILLING_URL } from "./core/codes.ts";
 import { endLending } from "./place.ts";
 import { CliError, describeUnexpected, EXIT, isRunMismatch, PRICING_TEXT, usage } from "./core/errors.ts";
 import { forOrder, lostStart } from "./core/human.ts";
+import { withSide } from "./core/whose-side.ts";
 import { emit, emitError, event, fitHint, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, type Io, type McpMode, type Result } from "./core/output.ts";
 import { marks } from "./core/style.ts";
 import { saysWhenSlow } from "./core/slow.ts";
@@ -21,10 +23,11 @@ import { DETACHED_ENV } from "./kit/local.ts";
 import { ID } from "./kit/manifest.ts";
 import { settleNetwork } from "./core/network-env.ts";
 import { heldToNpm } from "./core/npm-program.ts";
-import { closeOwnConsole } from "./core/own-console.ts";
+import { closeOwnConsole, deafWindow, throughCmd } from "./core/own-console.ts";
 import { readRunOnly, runOnlyEntry, RUN_ONLY_PARAMS, type RunOnly } from "./core/run-only.ts";
 import { reportsSettled } from "./kit/report.ts";
 import { VERSION } from "./core/version.ts";
+import { oldStartNote } from "./setup/all.ts";
 import { stoppedBeforeStart } from "./start-return.ts";
 import { readerGone } from "./core/stderr.ts";
 import { afterDocument, appendDocument, waitForOutput, writeDocument, writeLogPage } from "./core/stdout.ts";
@@ -40,6 +43,7 @@ function mcpHelp(mcpMode: McpMode = "full"): Result {
 function helpOf(words: readonly string[]): Result | null {
   if (words.length === 0 || (words.length === 1 && words[0] === "help")) return helpResult(COMMANDS, helpText());
   if (words.length === 1 && words[0] === "mcp") return mcpHelp();
+  if (words.length === 1 && words[0] === "environment") return environmentHelp();
   const hit = find(words);
   if (hit && hit.used === words.length) return helpResult([hit.cmd], commandHelp(hit.cmd));
   const group = words.length === 1 ? groupOf(words[0]!) : [];
@@ -92,8 +96,8 @@ function planningHelp(name: string, head: readonly string[], error: CliError): C
       (!has("--plan-only") && !has("--version-only") && !has("--read-only") && RUN_ONLY_PARAMS.some(p => has("--" + p.name))))) {
     return usage("Keep one run ID, its original workspace and checks. Use --run-only without another mode.", "Try: rightnow mcp --run-only --help");
   }
-  if (name === "mcp" && ["--version-only", "--plan-only", "--read-only"].filter(has).length > 1) {
-    return usage(error.message, "Use only one restriction. Choose --version-only for a connection test, --plan-only for a local preview or --read-only for the tools that read.");
+  if (name === "mcp" && ["--version-only", "--plan-only", "--read-only", "--all"].filter(has).length > 1) {
+    return usage(error.message, "Use only one of them. Choose --version-only for a connection test, --plan-only for a local preview, --read-only for the tools that read or --all for every tool.");
   }
   const selected = name === "check" && has("--dry-run") ? "check --dry-run"
     : name === "guide" && asked(head, "plan") ? "guide --plan"
@@ -501,16 +505,16 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       p.flags.delete("human");
       if (p.flags.has("run-only")) mode = "run-only";
       only(p, mode === "run-only" ? MCP_HELP.params.map(f => f.name) : MCP_FLAGS);
-      for (const name of ["version-only", "plan-only", "read-only"] as const) {
+      for (const name of ["version-only", "plan-only", "read-only", "all"] as const) {
         if (!p.flags.has(name)) continue;
-        if (!bool(p, name)) throw usage(`Use --${name} without a value to keep this restriction.`);
-        if (mode !== "full") throw usage("Choose only one MCP restriction.");
+        if (!bool(p, name)) throw usage(name === "all" ? "Use --all without a value." : `Use --${name} without a value to keep this restriction.`);
+        if (mode !== "full") throw usage(name === "all" ? "--all lists every tool, so it goes with no restriction." : "Choose only one MCP restriction.");
         mode = name;
       }
       if (p.rest.length) throw nothingAfterEnd("rightnow mcp", "Run `rightnow mcp --help` for what it takes.");
       const stray = p.words[1];
       if (stray !== undefined) {
-        if (mode !== "full") throw usage("The restricted MCP server takes no extra words.");
+        if (mode !== "full" && mode !== "all") throw usage("The restricted MCP server takes no extra words.");
         const shown = wordShown(stray);
         throw usage(shown === null ? "A word given is not an argument of rightnow mcp." : `"${shown}" is not an argument of rightnow mcp.`, "Run `rightnow mcp --help` for what it takes.");
       }
@@ -529,14 +533,19 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     } catch (e) {
       return emitError(io, "mcp", e instanceof CliError ? planningHelp("mcp", head, e) : describeUnexpected(e));
     }
-    const { serve, toolName, planView, readTools, runStatusView } = await import("./mcp.ts");
+    // Nobody can answer in such a window and the agent hears nothing from it, so it closes and the agent sees that the server ended.
+    if (deafWindow()) return EXIT.machine;
+    const { serve, toolName, planView, readTools, runStatusView, WAY_LIST } = await import("./mcp.ts");
+    // Asked at the first answer, so no start waits for it. A copy whose own entry goes through cmd (one that npx fetched) has no better one to name.
+    const note = () => mcpEntry().mcpServers.rightnow.command !== "cmd" && throughCmd() ? oldStartNote(mode) : null;
     for (const line of mcpTerminalLines(process.stdin.isTTY === true, mode)) process.stderr.write(`${line}\n`);
     switch (mode) {
-      case "version-only": return serve(undefined, undefined, COMMANDS.filter(c => toolName(c) === "rightnow_version"));
-      case "plan-only": return serve(undefined, undefined, planView());
-      case "read-only": return serve(undefined, undefined, readTools());
-      case "run-only": return serve(undefined, undefined, runStatusView(selection!));
-      case "full": return serve();
+      case "version-only": return serve(undefined, undefined, COMMANDS.filter(c => toolName(c) === "rightnow_version"), note);
+      case "plan-only": return serve(undefined, undefined, planView(), note);
+      case "read-only": return serve(undefined, undefined, readTools(), note);
+      case "run-only": return serve(undefined, undefined, runStatusView(selection!), note);
+      case "all": return serve(undefined, undefined, COMMANDS, note);
+      case "full": return serve(undefined, undefined, WAY_LIST, note);
     }
   }
   const found = hit ?? soleMember(head, first);
@@ -666,6 +675,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     // A command that orders signs in again with a sign-in that may order, in the call's workspace (core/human.ts forOrder).
     const workspace = parsed?.flags.get("workspace");
     const terminal = !io.json && io.tty?.out === true && io.tty.err === true;
+    if (e instanceof CliError) await withSide(e, { signal: io.signal });
     return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed) : describeUnexpected(e),
       found.cmd.words, typeof workspace === "string" ? workspace : undefined, parsed?.flags, terminal));
   } finally {

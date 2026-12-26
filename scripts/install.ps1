@@ -33,10 +33,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.29'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.29
+#   $env:RIGHTNOW_VERSION = '2.6.32'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.32
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.29" or "v2.6.29".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.32" or "v2.6.32".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -76,7 +76,7 @@
 # .DESCRIPTION
 # Use outbound HTTPS on port 443. The installer comes from www.rightnowai.co
 # and downloads the program from releases.rightnowai.co. Sign-in and API
-# requests use www.rightnowai.co. Kit downloads use storage.googleapis.com.
+# requests use www.rightnowai.co. Kit downloads use kits.rightnowai.co and storage.googleapis.com.
 # Allow only the hosts you need. Never share a signed download link.
 # .PARAMETER Version
 # The newest official release must meet the minimum version. For an official
@@ -92,6 +92,12 @@ param(
 	[switch]$AddToPath
 )
 
+# Everything below stands in one pair of braces, and the last of them is the
+# last character of this file, with no line end after it. PowerShell reads a
+# statement whole before it runs any of it, so a download that broke off runs
+# nothing. It is no function: that would leave a name in your window, an alias
+# of that name would run in its place, and $args would no longer be this file's.
+if ($true) {
 # Everything runs inside one script block, so `irm | iex` leaves no variable or
 # function behind in your window. A failure ends the block with a message; only
 # a script run as a file ends its process with an exit code, because `exit`
@@ -138,7 +144,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 
 	$DOWNLOAD_BASE_DEFAULT = 'https://releases.rightnowai.co/rightnow-cli'
 	# What a person behind a company proxy can do about a download that did not arrive.
-	$BLOCKED_HINT = 'Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com.'
+	$BLOCKED_HINT = 'Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use kits.rightnowai.co and storage.googleapis.com.'
 	$OTHER_WAY_HINT = 'For other install options, see https://www.rightnowai.co/docs/optimizations/cli'
 	$BROKE_OFF = 'The download broke off. Run the line again.'
 	$ARTIFACT = 'rightnow-windows-x64.exe'
@@ -147,8 +153,10 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
 	# The free space an install takes, in MB, for the one sentence that says a disk is full. The release names no
-	# sizes, so this is a constant: the Windows build of 2.6.29 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
+	# sizes, so this is a constant: the Windows build of 2.6.32 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
 	$NEEDED_MB = 90
+	# The same with the packed program lying beside the opened one for a moment.
+	$PACKED_NEEDED_MB = 140
 
 	# The minimum version for official releases. The `latest` file is
 	# not signed, and every older release still verifies, so without this floor
@@ -156,7 +164,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.29'
+	$MIN_RELEASE = '2.6.32'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -483,7 +491,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	function Remove-LeftOver([string]$Folder) {
 		try {
 			$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-			$name = '\A\.(' + [regex]::Escape($ARTIFACT) + '|' + [regex]::Escape($NOTICES) + ')\.download\.[0-9]{1,10}\z'
+			$name = '\A\.(' + [regex]::Escape($ARTIFACT) + '(\.gz)?|' + [regex]::Escape($NOTICES) + ')\.download\.[0-9]{1,10}\z'
 			foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force -ErrorAction Stop)) {
 				if ($item.PSIsContainer -or $item.Name -cnotmatch $name) { continue }
 				if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
@@ -608,6 +616,28 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		return $hash.ToLowerInvariant()
 	}
 
+	# Opens gzip into a new file, and never more of it than $MaxBytes. Windows brings what this uses: nothing is installed for
+	# it. Returns $false where it does not open, does not fit, or gives more than that.
+	function Expand-RnFile([string]$Packed, [string]$Destination, [long]$MaxBytes) {
+		$in = $null; $gzip = $null; $out = $null
+		try {
+			$in = [System.IO.File]::OpenRead($Packed)
+			$gzip = New-Object System.IO.Compression.GZipStream ($in, [System.IO.Compression.CompressionMode]::Decompress)
+			$out = New-Object System.IO.FileStream ($Destination, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+			$buffer = New-Object byte[] 1048576
+			[long]$total = 0
+			while (($read = $gzip.Read($buffer, 0, $buffer.Length)) -gt 0) {
+				$total += $read
+				if ($total -gt $MaxBytes) { return $false }
+				$out.Write($buffer, 0, $read)
+			}
+			$out.Flush()
+			return $true
+		} catch { return $false } finally {
+			foreach ($one in @($out, $gzip, $in)) { if ($null -ne $one) { try { $one.Dispose() } catch { } } }
+		}
+	}
+
 	# 64 raw bytes, or the base64 of them with any line wrapping; else $null.
 	function Read-Signature([string]$Path) {
 		$bytes = [System.IO.File]::ReadAllBytes($Path)
@@ -672,6 +702,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# --------------------------------------------------------------- the run
 
 	$staged = ''
+	$packed = ''
 	$stagedNotices = ''
 	$noticesBackup = ''
 	$noticesDestination = ''
@@ -766,14 +797,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.29'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.32'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.29.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.32.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -857,7 +888,36 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		catch { Fail "cannot write to $InstallDir." @($_.Exception.GetBaseException().Message, $writeHint) }
 		Remove-LeftOver $InstallDir
 		$staged = Join-Path $InstallDir (".$ARTIFACT.download.$PID")
-		if (-not (Save-RnFile "$sourceBase/$ARTIFACT" $staged $MAX_BINARY $true)) {
+		# A release also serves the program packed, as gzip of exactly the program,
+		# and SHA256SUMS lists both. Packed, less than half has to arrive. Nothing
+		# packed is opened before the signature over that list held and the packed
+		# bytes are the ones it names, and what comes out is held to the program's
+		# own hash below. A mirror, and a disk without room for both, get the
+		# program whole as ever.
+		$opened = $false
+		$packedExpected = $(if ($sourceIsRelease -and $signatureChecked) { Get-ManifestHash "$ARTIFACT.gz" $sums } else { '' })
+		if ($packedExpected -match '^[0-9a-f]{64}$' -and (Get-FreeMb $InstallDir) -ge $PACKED_NEEDED_MB) {
+			$packed = Join-Path $InstallDir (".$ARTIFACT.gz.download.$PID")
+			# Where it is refused, for whatever reason, the program is asked for whole, and that gives the reason. One that broke
+			# off or had no room to be written says so, as the whole one does.
+			$came = $false
+			try { $came = Save-RnFile "$sourceBase/$ARTIFACT.gz" $packed $MAX_BINARY $true } catch { if (Test-Path -LiteralPath $packed) { throw } }
+			if ($came) {
+				$actual = Get-Sha256Hex $packed
+				if ($actual -ne $packedExpected) {
+					Fail "checksum mismatch on $ARTIFACT.gz. Nothing has been installed." @(
+						"expected  $packedExpected",
+						"got       $actual",
+						'The download is damaged or it is not the file the release published.',
+						'Try again, and if it happens twice do not use the file.')
+				}
+				$opened = Expand-RnFile $packed $staged $MAX_BINARY
+				if (-not $opened) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+			}
+			Remove-Item -LiteralPath $packed -Force -ErrorAction SilentlyContinue
+			$packed = ''
+		}
+		if (-not $opened -and -not (Save-RnFile "$sourceBase/$ARTIFACT" $staged $MAX_BINARY $true)) {
 			Fail "$sourceLabel lists $ARTIFACT but does not serve it." @('Nothing has been installed. This release is incomplete.')
 		}
 		$actual = Get-Sha256Hex $staged
@@ -1142,6 +1202,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		Set-Variable -Name rightnowInstallFailed -Value $true -Scope 1
 	} finally {
 		if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+		if ($packed) { Remove-Item -LiteralPath $packed -Force -ErrorAction SilentlyContinue }
 		if ($stagedNotices) { Remove-Item -LiteralPath $stagedNotices -Force -ErrorAction SilentlyContinue }
 		if ($noticesReplaced -and $noticesBackup -and $noticesDestination) {
 			try { Move-Item -LiteralPath $noticesBackup -Destination $noticesDestination -Force }
@@ -1169,3 +1230,4 @@ if ($rightnowInstallFailedNow) {
 	throw 'rightnow install did not finish (the reason is above).'
 }
 Remove-Variable rightnowInstallFailedNow -ErrorAction SilentlyContinue
+}

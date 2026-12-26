@@ -1093,7 +1093,7 @@ describe("from verified to serving: root inside a container, the health address,
     expect(e.data).toEqual({ free_gpus: [], busy_gpus: [0], needs: 1, run: RUN });
     // The person typed the start in their own terminal: the line to run again is that same start, and no agent gets a step.
     expect(e.human).toMatchObject({ action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-deploy`, wait_command: line });
-    expect(e.human?.say).toBe("The kit needs 1 free GPU here, and none is free. Stop what serves on this machine's GPUs yourself, then run the same deploy line again.");
+    expect(e.human?.say).toBe("The kit needs 1 free GPU here, and none is free. Stop what serves on this machine's GPUs yourself, then run the same deploy line again. If people use it, choose another time or another computer with the same GPUs.");
     expect(e.next).toBeUndefined();
     expect(busy.calls.spawn).toEqual([]);
     expect(busy.calls.reserved).toEqual([]);
