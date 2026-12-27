@@ -695,7 +695,7 @@ describe("whoami's scopes", () => {
     // login refuses while RIGHTNOW_TOKEN is set, so the token keeps the runs. A saved sign-in that cannot order is
     // pointed at login --request (agent-api.test.ts).
     const plain = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["whoami"]);
-    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
+    expect(plain.out).toBe(`${marks().done} Signed in to Test Workspace\n  can order   no. A person orders on the Start page\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
     expect(plain.out).not.toContain("rightnow login");
   });
 

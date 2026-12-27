@@ -1,5 +1,21 @@
 {
-  "version": "2.6.29",
+  "version": "2.6.32",
+  "default_list": [
+    "rightnow_version",
+    "rightnow_doctor",
+    "rightnow_bench",
+    "rightnow_guide",
+    "rightnow_login",
+    "rightnow_whoami",
+    "rightnow_optimize",
+    "rightnow_catalog",
+    "rightnow_check",
+    "rightnow_runs",
+    "rightnow_run",
+    "rightnow_kit_pull",
+    "rightnow_kit_verify",
+    "rightnow_deploy"
+  ],
   "tools": [
     {
       "name": "rightnow_version",
@@ -17,7 +33,7 @@
     },
     {
       "name": "rightnow_doctor",
-      "description": "Ask first. Read this machine: GPUs and their use, driver, engine, systemd, disk, user, Linux Python 3. Sends nothing. With for, read data.for.verdict and data.for.fix_first.",
+      "description": "Ask first. Read this machine: GPUs and their use, driver, engine, disk, user, Python 3. Sends nothing. With for, read data.for.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -28,6 +44,10 @@
           "kit-dir": {
             "type": "string",
             "description": "Ask first. Existing absolute folder whose drive to read."
+          },
+          "network": {
+            "type": "boolean",
+            "description": "Alone: RightNow addresses this network blocks."
           }
         },
         "dependentRequired": {
@@ -230,6 +250,40 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "rightnow_models",
+      "description": "Record how your program calls one model or several. A check hands it to RightNow for a run, on the days when RightNow takes such a record. Without a flag it says whether that is so today and what it is for. With the names of the models and new it writes one small Python file for your coding agent to read and use beside your program. It sends nothing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "With new: each model that the program uses, with its full commit, as rightnow_check answers both: ORG/NAME@COMMIT, or several with a comma between them."
+          },
+          "new": {
+            "type": "string",
+            "description": "The record to make, such as rightnow-models.json. rightnow_models.py is written beside it, and that file makes the record."
+          },
+          "program": {
+            "type": "string",
+            "description": "With new: theirs for a program of the person's own, example for a small one that you write after the example on the model's page. For an example the model's files have to be on this computer, and a model that brings a program of its own is refused.",
+            "enum": [
+              "theirs",
+              "example"
+            ]
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Replace the files that are there. Only with the person's yes."
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
         "openWorldHint": false
       }
     },
@@ -578,6 +632,14 @@
           "answers": {
             "type": "string"
           },
+          "shared-card": {
+            "type": "string",
+            "description": "As checked."
+          },
+          "half-precision": {
+            "type": "string",
+            "description": "As checked."
+          },
           "usual-load": {
             "type": "integer",
             "minimum": 1,
@@ -595,17 +657,37 @@
           "workspace": {
             "type": "string"
           },
+          "call": {
+            "type": "string",
+            "description": "An absolute path to the record of real calls of this model, made with rightnow_models. Its content is never an argument. Needs revision with the full commit."
+          },
+          "models": {
+            "type": "string",
+            "description": "For a program that uses several models: an absolute path to the record of its calls. The model is then all of their names, as ORG/FIRST@COMMIT,ORG/SECOND@COMMIT. Its content is never an argument."
+          },
+          "record-sha256": {
+            "type": "string",
+            "description": "With call or models: data.record_sha256 of the preview the person said yes to."
+          },
+          "record-kept": {
+            "type": "string",
+            "description": "With call or models: data.record_kept of the same preview, how long RightNow keeps the record."
+          },
+          "body-sha256": {
+            "type": "string",
+            "description": "With models: data.body_sha256 of the preview the person said yes to. It holds for the workspace that was shown there."
+          },
           "own": {
             "type": "boolean",
-            "description": "Keep it from the checked command. It names a run on their own company's GPUs."
+            "description": "As checked."
           },
           "personal": {
             "type": "boolean",
-            "description": "Keep it from the checked command. It names a run on their own computer."
+            "description": "As checked."
           },
           "between": {
             "type": "string",
-            "description": "Keep it from the checked command. The hours in which their computer may be used, by its own clock."
+            "description": "As checked."
           },
           "workspace-id": {
             "type": "string",
@@ -651,9 +733,6 @@
           "gpu"
         ],
         "dependentRequired": {
-          "workspace-id": [
-            "check-sha256"
-          ],
           "check-sha256": [
             "workspace-id"
           ],
@@ -710,7 +789,7 @@
           },
           "gpu": {
             "type": "string",
-            "description": "1 to 4 types as rightnow_catalog names them, comma separated, with count or each as kind:N. here reads this machine's GPUs and sends their type and number, for an unlisted one also maker, name, memory, free memory and free disk: only with permission, never in a preview or a reviewed call."
+            "description": "1 to 4 types as rightnow_catalog names them, comma separated, with count or each as kind:N. here reads this machine's GPUs and sends their type and number, for an unlisted one also maker, name, type, memory, free memory and free disk: only with permission. Alone with dry-run it sends nothing."
           },
           "count": {
             "type": "integer",
@@ -758,6 +837,14 @@
             "type": "string",
             "description": "Only if a check offers it: identical, as_accurate or written, how strictly answers are held to the original's. The Start page can change it."
           },
+          "shared-card": {
+            "type": "string",
+            "description": "Only when asked: do other programs share the card? yes, no or unknown."
+          },
+          "half-precision": {
+            "type": "string",
+            "description": "Only when asked: is the model loaded in half precision? yes, no or unknown."
+          },
           "usual-load": {
             "type": "integer",
             "description": "Without a target: their usual requests at once. For a model that writes no text, on GPUs that RightNow rents: how many they send in one call.",
@@ -780,13 +867,29 @@
             "type": "string",
             "description": "Another workspace is refused (other_workspace), and nothing is sent."
           },
+          "call": {
+            "type": "string",
+            "description": "An absolute path to the record of real calls of this model, made with rightnow_models. Its content is never an argument. Needs revision with the full commit."
+          },
+          "models": {
+            "type": "string",
+            "description": "For a program that uses several models: an absolute path to the record of its calls. The model is then all of their names, as ORG/FIRST@COMMIT,ORG/SECOND@COMMIT. Its content is never an argument."
+          },
+          "record-sha256": {
+            "type": "string",
+            "description": "With call or models: data.record_sha256 of the preview the person said yes to."
+          },
+          "record-kept": {
+            "type": "string",
+            "description": "With call or models: data.record_kept of the same preview, how long RightNow keeps the record."
+          },
           "own": {
             "type": "boolean",
-            "description": "A run on the GPUs of their own company, such as their server, in place of GPUs that RightNow rents. The total, the question and the Start page are then the ones for their GPUs. Only if the person says so."
+            "description": "A run on the GPUs of their own company, such as their server, in place of GPUs that RightNow rents. Only if the person says so."
           },
           "between": {
             "type": "string",
-            "description": "With own true or personal true: the hours in which their computer may be used, by its own clock, as 20:00-06:00. Only if the person named them. It is not sent with the check. It stands in the Start page's link and in the line that lends the computer."
+            "description": "With own true or personal true: the hours in which their computer may be used, by its own clock, as 20:00-06:00. Only if the person named them. It is not sent with the check."
           },
           "workspace-id": {
             "type": "string"
@@ -934,7 +1037,7 @@
     },
     {
       "name": "rightnow_run",
-      "description": "Read one run's GPUs, state, measurements, kit and page. Read data.changed with wait, data.outcome with until done. For a ready kit, use next for rightnow_kit_pull or rightnow_deploy on Linux GPUs. Stop unless the original workspace slug and API ID match.",
+      "description": "Read one run's GPUs, state, measurements, kit and page. Read data.changed with wait, data.outcome with until done. Ready kit: do data.next_step (rightnow_deploy, rightnow_kit_pull). Stop unless the original workspace slug and API ID match.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -991,6 +1094,12 @@
               "machine"
             ]
           },
+          "heard": {
+            "type": "integer",
+            "description": "As next has it.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
           "until": {
             "type": "string",
             "description": "done waits for the end, a step of the person, a payment that clears or the timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still, and once data.settled is true. On question, do show_first and end your turn. On gpu_started or first_faster say data.say word for word and call next. Never ask for a second payment while one clears. With data.review_required true, stop and read rightnow_guide {mcp:true, part:4}.",
@@ -1022,7 +1131,7 @@
     },
     {
       "name": "rightnow_kit_pull",
-      "description": "Ask first. Download a run's kit, check its signature and every file, and unpack it. Installs nothing. data.local_only true: a checked copy was reused, without asking RightNow. Sends no error code unless post is true.",
+      "description": "Ask first. Download a run's kit on any computer, check signature and files, unpack it. Installs and starts nothing. data.after_check: lines for their program. data.local_only true: a checked copy was reused, without asking RightNow. Sends no error code unless post is true.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1031,7 +1140,7 @@
           },
           "dir": {
             "type": "string",
-            "description": "Absolute kit home on the GPU machine. Keep data.kit_dir for this exact copy."
+            "description": "Absolute kit home. Keep data.kit_dir."
           },
           "gpu": {
             "type": "string",
@@ -1424,7 +1533,7 @@
           },
           "agreed": {
             "type": "string",
-            "description": "With beside, only after the person said yes to data.ask: the code that call gave as agreed."
+            "description": "data.agreed, only after the person said yes to data.ask."
           }
         },
         "required": [

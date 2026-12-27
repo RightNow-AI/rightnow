@@ -4,7 +4,7 @@
  *
  * It reads RightNow's own closed words alone: no model, no kind of model, no GPU and no company decides anything here.
  */
-import type { Place } from "./one-job.ts";
+import type { Place, Way } from "./one-job.ts";
 
 export const CHECK_REASONS = ["model", "kind", "gpu", "count", "load", "size", "engine", "goal", "own_gpus", "access", "open_order", "open_start", "shop", "funds", "choice", "sign_in", "unknown"] as const;
 export type CheckReason = (typeof CHECK_REASONS)[number];
@@ -43,8 +43,11 @@ export const exitOf = (why: CheckReason | null, leadsOn: boolean, nothing = fals
 
 /** A place that takes this very setup: it is named open, or it is paused, which is how RightNow sends it while a full shop or a limit holds new runs. No hour opens a place that is shut for another reason. */
 export const takesSetup = (places: readonly Place[] | null | undefined): boolean => places?.some(p => p.open || p.why === "paused") === true;
-/** Whether a stop of new runs is what holds this setup, whichever stop it is. Where each of its places is shut for a reason of its own (its kind of model, its GPU), that reason is the answer. A GPU that is too small has other ways where RightNow names some, and the stop holds those too. */
-export const heldByStop = (places: readonly Place[] | null | undefined): boolean => !places?.length || takesSetup(places) || places.some(p => p.fact?.ways?.length || p.disk);
+/** Whether a stop of new runs is what holds this setup, whichever stop it is. Where each of its places is shut for a reason of its own (its kind of model, its GPU), that reason is the answer. A GPU that is too small has other ways where RightNow names some, and the stop holds those too. A way that RightNow names as shut (`open: false`) waits for no free place. */
+export const heldByStop = (places: readonly Place[] | null | undefined): boolean => !places?.length || takesSetup(places) || places.some(p => p.fact?.ways?.some(w => w.open !== false) || p.disk);
+
+/** Of several ways out, the one that surely holds the model, in the fewest machines and for the least total, comes first: 21 small GPUs hold a model too, and nobody has them. A total that is not shown says nothing. */
+export const byBest = (a: Way, b: Way): number => Number(!!a.may_fit) - Number(!!b.may_fit) || (a.machines ?? 1) - (b.machines ?? 1) || (a.at_most_cents ?? Infinity) - (b.at_most_cents ?? Infinity) || a.count - b.count;
 
 /** Why no place takes the setup, where each of them is closed. `word`: what RightNow's own reason is about, if it named one.
  * `own`: a GPU of the person's own, by its own name, that RightNow has none of. */
@@ -87,21 +90,24 @@ export const fewerThere = (fewer: number, asked: number, of: { personal: boolean
   ? `A run on your own GPUs starts with ${fewer} of these today, not with ${asked}. A computer that has more lends only ${fewer}. ${countIs(of.personal)}`
   : `${fewer === 1 ? ONE_GPU : `Today a run there needs a computer with ${fewer} of these GPUs, not with ${asked}.`}${of.withOne ? ` ${WITH_ONE[of.withOne]}` : ""} ${countIs(of.personal)}`;
 
+/** Beside the number that starts, where every place for a run is taken: the number is right, and it waits as well. */
+export const FULL_BESIDE = "Every place for a run is taken right now, and the check of that number says when to try again.";
+
 /** Nothing leads on today: that, why in one sentence, and what somebody can do instead. Never a GPU, never a date. */
-export function nothingToday(why: CheckReason, of: { personal: boolean; tooLarge: boolean; /** The kinds that start today (openKindsSay). */ open?: string | null; bench: boolean; count?: number | null; /** The GPUs that were asked about, by name. */ on?: string; /** This release can lend some of several GPUs. */ lendsOne?: boolean; /** RightNow's word about a computer with one of these GPUs. */ withOne?: WithOne }): string {
+export function nothingToday(why: CheckReason, of: { personal: boolean; tooLarge: boolean; bench: boolean; count?: number | null; /** The GPUs that were asked about, by name. */ on?: string; /** This release can lend some of several GPUs. */ lendsOne?: boolean; /** RightNow's word about a computer with one of these GPUs. */ withOne?: WithOne }): string {
   if (why === "own_gpus") {
-    return nothingOnTheirs(why, { personal: of.personal, tooLarge: of.tooLarge, kinds: null, bench: of.bench, count: of.count, on: of.on, lendsOne: of.lendsOne, withOne: of.withOne });
+    return nothingOnTheirs(why, { personal: of.personal, tooLarge: of.tooLarge, bench: of.bench, count: of.count, on: of.on, lendsOne: of.lendsOne, withOne: of.withOne });
   }
   if (why === "shop") return "No run can be ordered here now. Check again later.";
-  if (why === "kind") return "No run of this kind of model starts today, so nothing can be ordered for this model. " + (of.open ?? "Check another model.");
+  if (why === "kind") return "No run of this model starts today, so nothing can be ordered for it. Check another model.";
   if (of.tooLarge) return "Nothing can be ordered for this model today, because none of the GPUs that hold it is open. A smaller model may fit.";
   // The GPU is what stops it, so the model may start on another one, and nothing is said of the model alone.
-  if (why === "gpu" || why === "count") return `Nothing can be ordered for this model on ${of.on ?? "these GPUs"} today. ${of.open ?? "Check other GPUs, another model, or this one again later."}`;
-  return `Nothing can be ordered for this model today. ${of.open ?? "Check another model, or this one again later."}`;
+  if (why === "gpu" || why === "count") return `Nothing can be ordered for this model on ${of.on ?? "these GPUs"} today. Check other GPUs, another model, or this one again later.`;
+  return "Nothing can be ordered for this model today. Check another model, or this one again later.";
 }
 
-/** The same for the person's own GPUs, in a release that can use them. `kinds`: which models a run there takes today, as RightNow says it. */
-export function nothingOnTheirs(why: CheckReason, of: { personal: boolean; tooLarge: boolean; kinds: string | null; open?: string | null; /** It is closed for the disk alone, and the row says so with both numbers. */ disk?: boolean; /** The model writes text: rightnow bench measures a server of text and no other. */ bench: boolean; /** How many GPUs in one computer were asked about. */ count?: number | null; /** Those GPUs by name: another of their own may take this very model. */ on?: string; /** This release can lend some of several GPUs. */ lendsOne?: boolean; /** RightNow's word about a computer with one of these GPUs. */ withOne?: WithOne }): string {
+/** The same for the person's own GPUs, in a release that can use them. */
+export function nothingOnTheirs(why: CheckReason, of: { personal: boolean; tooLarge: boolean; /** It is closed for the disk alone, and the row says so with both numbers. */ disk?: boolean; /** The model writes text: rightnow bench measures a server of text and no other. */ bench: boolean; /** How many GPUs in one computer were asked about. */ count?: number | null; /** Those GPUs by name: another of their own may take this very model. */ on?: string; /** This release can lend some of several GPUs. */ lendsOne?: boolean; /** RightNow's word about a computer with one of these GPUs. */ withOne?: WithOne }): string {
   if (why === "shop") return "No run can be ordered there now. Check again later.";
   if (of.disk) return `${of.personal ? "No personal run" : "No run"} of this model can start there until more of that disk is free. Free some of it, then check again.`;
   const what = of.tooLarge ? "This model is too large for these GPUs. A smaller one may fit."
@@ -109,12 +115,14 @@ export function nothingOnTheirs(why: CheckReason, of: { personal: boolean; tooLa
     // Where one such GPU does not hold the model, no run for many computers of one is a way on either.
     : why === "own_gpus" && (of.count ?? 1) > 1 ? `${of.withOne ? `${ONE_GPU} ${WITH_ONE[of.withOne]}` : of.lendsOne ? "No run there starts with so many of these GPUs today." : ONE_GPU} ${countIs(of.personal || of.withOne === "too_small")}`
     : `${of.personal ? "No personal run" : "No run"} of this model can start on your own ${of.on ?? "GPUs"} today.`;
-  return [what, of.open ?? of.kinds, of.bench && "rightnow bench measures what your engine does today."].filter(Boolean).join(" ");
+  // A no never ends without a way on. Where no measure of today can be named, another check is one.
+  const ways = of.bench ? ["rightnow bench measures what your engine does today."] : [];
+  return [what, ...(ways.length || of.tooLarge || (of.count ?? 1) > 1 ? ways : ["Check another model, or this one again later."])].join(" ");
 }
 
 /** What the exit of a no says here. A script sees a number and no error, so one sentence says which no it is. */
 const NO_MEANS: Readonly<Partial<Record<CheckReason, string>>> = {
-  model: "no run of this model starts today", kind: "no run of this kind of model starts today", access: "RightNow may not read this model, so no run of it starts today",
+  model: "no run of this model starts today", kind: "no run of this model starts today", access: "RightNow may not read this model, so no run of it starts today",
   gpu: "no run of this model starts on these GPUs today", count: "no run starts on this number of these GPUs today", own_gpus: "no run of this model starts on your own GPUs today",
   load: "no run takes this many requests at once today", size: "no run takes requests of this size today", engine: "no run takes this engine today", goal: "no run can aim for this goal today",
 };

@@ -94,7 +94,7 @@ export function stepOfPage(now: string | null, seen: StepSeen | undefined): { st
 
 // ---- the words.
 
-const PHRASE: Readonly<Record<UsualStep, string>> = { gpu: "Waiting for a GPU", preparing: "Preparing", measuring: "Measuring stock" };
+const PHRASE: Readonly<Record<UsualStep, string>> = { gpu: "Waiting for a GPU", preparing: "Preparing", measuring: "Measuring the original" };
 export const usualPhrase = (step: UsualStep): string => PHRASE[step];
 const HOURS_FROM = 120;
 export const minutesWords = (n: number): string => (n >= HOURS_FROM ? span(n * 60) : `${n} ${n === 1 ? "minute" : "minutes"}`);

@@ -21,6 +21,8 @@ export function requireRunSelection(id: string, hint = RUN_SELECTION_HINT): void
  * server to judge. A plain word and a UUID that was cut short are neither.
  */
 const RUN_ID_FORM = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Za-z0-9]+_[A-Za-z0-9_-]{1,60})$/i;
+/** What a person copies from a page or an e-mail is often the first part of a run ID. Only at their own terminal it is looked up (remote.ts wholeRunId). */
+export const SHORT_RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f-]{0,26})?$/;
 /** A word or a cut ID is said here, before anything is sent: no other workspace holds a run of that name either. */
 export function requireRunId(id: string, hint: string): void {
   if (!RUN_ID_FORM.test(id)) throw usage("That is not a run id.", `A run ID has 36 characters in five groups, with hyphens between them. ${hint}`);

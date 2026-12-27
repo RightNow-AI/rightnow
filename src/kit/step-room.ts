@@ -32,13 +32,15 @@ const gb = (bytes: number, to: (n: number) => number = Math.ceil): string => `${
 /** What the kit's own server takes of each card, or null where the kit cannot say it. */
 export const needsBytes = (kit: Kit): number | null => besideRoom(checkFile(kit)) ?? kit.step.check.memory_bytes;
 
+/** What there is beside stopping a program that holds the GPU: it may serve people. */
+export const ELSEWHERE = "Run it when the GPU is free, on another GPU, or on another computer with the same GPU. What uses it now may serve people, so stop it only on the word of whoever runs it.";
 /** What a person has to do before the check of a model that fills their card, a sentence a line. Null where both fit side by side, or where a number is missing. */
 export function fillsCard(kit: Kit, m: Pick<Report, "gpu">, whole = false): string[] | null {
   const { check, serve, engine } = kit.step, card = cardBytes(m, 0.5), most = check.memory_bytes;
   if (card === null || most === null || check.full_s === null || most + (needsBytes(kit) ?? most) <= card) return null;
   // A length with no second figure stands without "about", so that the line stays within a screen.
   const time = checkTime(kit.step, !whole);
-  return [`This model fills the ${kit.manifest.order.gpu_count === 1 ? "card" : "cards"}.`, `To check the kit there, stop your own ${serve || engine ? "server" : "program"} for ${time.most_s === null ? "" : "about "}${timeWords(time, "minutes")}.`];
+  return [`This model fills the ${kit.manifest.order.gpu_count === 1 ? "card" : "cards"}.`, `To check the kit there, stop your own ${serve || engine ? "server" : "program"} for ${time.most_s === null ? "" : "about "}${timeWords(time, "minutes")}.`, "Or check it at another time, or on another computer with the same GPU."];
 }
 
 /**
@@ -54,9 +56,23 @@ export function takenNow(kit: Kit, m: Pick<Report, "gpu" | "gpus" | "available_m
   const free = Math.max(0, Math.min(card - g.memory_used_mib * MIB, shared ? m.available_mib! * MIB : Infinity) - keptFree(m, card));
   return needs <= free ? null : { used: shared ? null : g.memory_used_mib * MIB, free, needs };
 }
+/**
+ * Whether the kit's check fits beside what holds these GPUs now: on every card that this shell shows, for nobody can tell
+ * which of them it takes. The card's size is taken at its least. Null: a number is missing, or the chip has no memory of its
+ * own, so nothing is said of it. `used`: the most that is held on one card. `free`: the least. What holds them may serve
+ * people and grow meanwhile, so it fits only where a tenth of the card stays free on top.
+ */
+export interface RoomBeside { used: number; free: number; needs: number; fits: boolean }
+export function roomBeside(kit: Kit, m: Pick<Report, "gpu" | "gpus">, env: Env): RoomBeside | null {
+  const needs = kit.step.check.memory_bytes, card = cardBytes(m), { chosen, unmapped } = visibleCards(m, env), cards = chosen?.cards ?? m.gpus ?? [];
+  if (!needs || card === null || m.gpu!.shared || unmapped || cards.length === 0 || (chosen?.unknown ?? 0) > 0) return null;
+  const used = Math.max(...cards.map(g => g.memory_used_mib)) * MIB, free = Math.max(0, card - used);
+  return { used, free, needs, fits: needs + card * KEPT_FREE.share <= free };
+}
+export const roomWords = (r: RoomBeside): string => `About ${gb(r.used)} of the GPU's memory are in use, and about ${gb(r.free, Math.floor)} are free. The kit's check needs about ${gb(r.needs)} at a time, and a tenth of the card has to stay free for what runs there, so it ${r.fits ? "fits" : "does not fit"} beside it.`;
 export const takenWords = (t: Taken): string => `its memory is taken at the moment: ${t.used === null ? "" : `about ${gb(t.used)} in use, `}at most ${gb(t.free)} free`;
 
-const NOT = "Nothing was started.";
+const NOT = "Nothing was started.", PEOPLE = "If it serves people, start the kit at another time or on another computer.";
 /** Why nothing says that the kit's server fits on these cards, or null: held before a start that no check stands behind. `same`: the very card that the kit was made on. */
 export function noRoom(kit: Kit, m: Pick<Report, "gpu">, fits: "true" | "false" | "unknown", same: boolean): CliError | null {
   const card = cardBytes(m), need = needsBytes(kit);
@@ -80,11 +96,11 @@ export function noneFree(kit: Kit, m: Pick<Report, "gpu" | "gpus" | "available_m
   const card = cardBytes(m), { name, chosen } = visibleCards(m, env), cards = chosen?.cards ?? m.gpus ?? [];
   if (card === null || cards.length === 0 || (chosen?.unknown ?? 0) > 0 || (shared && m.available_mib === undefined)) return checked ? null
     : new CliError("gpu_unread", "What is free on this machine's GPU could not be read, so nothing says that the kit fits.", "machine", `${NOT} Without the kit's own check that has to be known.`);
-  const used = Math.max(...cards.map(g => g.memory_used_mib)), free = Math.max(0, Math.min(card - used * MIB, shared ? m.available_mib! * MIB : Infinity) - keptFree(m, card)), stop = `Stop what holds it, your own server for example, or name a free GPU in ${name}.`;
+  const used = Math.max(...cards.map(g => g.memory_used_mib)), free = Math.max(0, Math.min(card - used * MIB, shared ? m.available_mib! * MIB : Infinity) - keptFree(m, card)), stop = `Stop what holds it, your own server for example, or name a free GPU in ${name}. ${PEOPLE}`;
   if (need === null) return cards.every(g => !g.busy && g.memory_used_mib <= BUSY_MIB) ? null
     : new CliError("gpu_busy", `This kit does not say how much memory it takes, and about ${gb(used * MIB)} of the GPU's are held already.`, "machine", `${NOT} ${stop}`);
   if (need <= free) return null;
   return shared
-    ? new CliError("gpu_busy", `The kit's server needs about ${gb(need)} of the memory that this GPU shares with the computer, and about ${gb(free, Math.floor)} of it can go to it now.`, "machine", `${NOT} Close programs that hold much of it, your own server for example, and start it again.`)
+    ? new CliError("gpu_busy", `The kit's server needs about ${gb(need)} of the memory that this GPU shares with the computer, and about ${gb(free, Math.floor)} of it can go to it now.`, "machine", `${NOT} Close programs that hold much of it, your own server for example, and start it again. ${PEOPLE}`)
     : new CliError("gpu_busy", `The kit's server needs about ${gb(need)} of the GPU's memory, and about ${gb(free, Math.floor)} are free.`, "machine", `${NOT} ${stop}`);
 }

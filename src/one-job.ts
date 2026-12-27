@@ -27,7 +27,7 @@ const MAX_REQUEST_CHOICES = 4;
 // A saved order can name its original GPU and up to four alternatives.
 // The check and request commands have a separate input limit.
 export const MAX_ORDER_CHOICES = 5;
-const MAX_GPUS = 64;
+export const MAX_GPUS = 64;
 const MAX_LOADS = 8;
 /** A bench file holds numbers for at most six loads: a few kilobytes. Anything past a megabyte is not one. */
 const MAX_BENCH_BYTES = 1024 * 1024;
@@ -498,7 +498,7 @@ export interface Way { gpu: string; count: number; at_most_cents: number | null;
 /** may_fit: so many of them may hold the model, and do not surely. */
 export type PlaceFact = ({ word: "needs_gpus"; ways: Way[]; may_fit?: true } | { word: "too_large"; ways?: Way[] }) & { alone?: true;
   /** The memory that a name was counted with, where such a one is sold with more than one: a no by its name alone is no no. */ counted_with?: { memory_gb: number; assumed: true } };
-export interface Place { where: (typeof PLACES)[number]; open: boolean; at_most_cents?: number | null; /** What the same run costs a person for their own use, beside a company's total. */ personal_at_most_cents?: number; may_fit?: true; /** With may_fit: how many of them hold the model for certain. */ fits_from?: number; machines?: number; why?: (typeof PLACE_CLOSED)[number] | "unknown"; /** Closed for the disk of the computer that is lent, and for nothing else. */ disk?: DiskShort; fact?: PlaceFact }
+export interface Place { where: (typeof PLACES)[number]; open: boolean; at_most_cents?: number | null; /** What the same run costs a person for their own use, beside a company's total. */ personal_at_most_cents?: number; /** What the run would cost in a place that takes none today. Never a total: nothing can be ordered at it. */ would_be_cents?: number; may_fit?: true; /** With may_fit: how many of them hold the model for certain. */ fits_from?: number; machines?: number; why?: (typeof PLACE_CLOSED)[number] | "unknown"; /** Closed for the disk of the computer that is lent, and for nothing else. */ disk?: DiskShort; fact?: PlaceFact }
 
 const isTotal = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 1e10;
 const isShown = (v: unknown): v is number | null => v === null || isTotal(v);
@@ -535,7 +535,7 @@ export function readPlaces(v: unknown): Place[] | null {
     if (!where || out.some(p => p.where === where) || typeof row.open !== "boolean") return null;
     // A closed place may stand without a total: no such GPU is rented, or its price is not set. An open one never.
     if (row.fact !== undefined ? !fact || row.open || row.at_most_cents != null : row.at_most_cents !== undefined ? !isShown(row.at_most_cents) : row.open || row.why == null) return null;
-    out.push({ where, open: row.open, ...(where === "theirs" && row.open && isTotal(row.at_most_cents) && isTotal(row.personal_at_most_cents) && { personal_at_most_cents: row.personal_at_most_cents }), ...(!fact && isShown(row.at_most_cents) && { at_most_cents: row.at_most_cents, ...(row.may_fit === true && { may_fit: true as const, ...(Number.isInteger(row.fits_from) && (row.fits_from as number) >= 2 && (row.fits_from as number) <= MAX_GPUS && { fits_from: row.fits_from as number }) }), ...spread(row.machines) }), ...(row.open || row.why == null ? {} : { why: pick(row.why, PLACE_CLOSED) }), ...(where === "theirs" && !row.open && !fact && row.why === "in_development" && diskShort(row.disk) && { disk: diskShort(row.disk)! }), ...(fact && { fact }) });
+    out.push({ where, open: row.open, ...(where === "theirs" && row.open && isTotal(row.at_most_cents) && isTotal(row.personal_at_most_cents) && { personal_at_most_cents: row.personal_at_most_cents }), ...(!fact && !row.open && row.why != null && row.at_most_cents === undefined && isTotal(row.would_be_cents) && row.would_be_cents > 0 && { would_be_cents: row.would_be_cents }), ...(!fact && isShown(row.at_most_cents) && { at_most_cents: row.at_most_cents, ...(row.may_fit === true && { may_fit: true as const, ...(Number.isInteger(row.fits_from) && (row.fits_from as number) >= 2 && (row.fits_from as number) <= MAX_GPUS && { fits_from: row.fits_from as number }) }), ...spread(row.machines) }), ...(row.open || row.why == null ? {} : { why: pick(row.why, PLACE_CLOSED) }), ...(where === "theirs" && !row.open && !fact && row.why === "in_development" && diskShort(row.disk) && { disk: diskShort(row.disk)! }), ...(fact && { fact }) });
   }
   return out;
 }
@@ -544,13 +544,13 @@ const PLACE_NAME: Readonly<Record<Place["where"], string>> = { ours: "our GPUs",
 const CLOSED_WORDS: Readonly<Record<NonNullable<Place["why"]>, string>> = {
   not_rented: "RightNow has no GPU of this type to rent",
   in_development: "No run of this setup starts on your own GPUs today",
-  kind_in_development: "No run of this kind of model starts there today. Another kind would start on these GPUs",
+  kind_in_development: "No run of this model starts there today. Another model can start on these GPUs",
   awaits_first_run: "This GPU has its price. It waits for its first proven run on our side, so no run starts there today",
   paused: "New runs there are paused",
   unknown: "No run starts there now",
 };
-/** Why no run starts in a place today. On our GPUs this very setup is named. `going`: the place that waits for one of their own runs to end, or `full` where every place is taken: nothing there is paused then. */
-const closedWords = (p: Place, asked?: string | null, count?: number | null, going?: Place["where"] | "full"): string => p.why === "paused" && going === "full" ? "Every place there is taken right now" : p.why === "paused" && p.where === going ? "One of your runs has to end first" : p.why === "in_development" && p.where === "ours"
+/** Why no run starts in a place today. On our GPUs this very setup is named. `going`: the place that waits for one of their own runs to end, or `full` where every place is taken and `today` where the number of a day is: nothing there is paused then. */
+const closedWords = (p: Place, asked?: string | null, count?: number | null, going?: Place["where"] | "full" | "today"): string => p.why === "paused" && going === "full" ? "Every place there is taken right now" : p.why === "paused" && going === "today" ? "Today's runs there are taken" : p.why === "paused" && p.where === going ? "One of your runs has to end first" : p.why === "in_development" && p.where === "ours"
   ? `No run of this setup starts on ${asked && count ? `${count}x ${gpuName(asked)}` : "these GPUs"} today` : p.disk ? diskShortSay(p.disk) : CLOSED_WORDS[p.why ?? "unknown"];
 /** Of one computer that several are asked of. */
 export const holdsWords = (f: PlaceFact): string => (f.word === "needs_gpus" && f.may_fit ? "may hold this model, and does not surely" : "holds this model");
@@ -559,7 +559,7 @@ const over = (x: { machines?: number }): string => (x.machines === undefined ? "
 export const wayWords = (w: Way, hidden = NOT_SHOWN): string => `${w.count}x ${gpuName(w.gpu)}${over(w)} on ${PLACE_NAME[w.runs_on]}${w.at_most_cents !== null ? `, at most ${usd(w.at_most_cents)}` : w.open === false ? "" : `, ${hidden}`}${w.may_fit ? ` (${MAY_FIT})` : ""}`;
 const MAY_FIT = "the model may fit there, and does not surely", NOT_SHOWN = "its total is shown only to someone who may pay in this workspace";
 /** What a place costs and whether a run starts there, in one sentence or two. `asked`: the GPU type that was asked about. null: a machine that no type names. */
-export function placeWords(p: Place, hidden = NOT_SHOWN, asked?: string | null, count?: number | null, going?: Place["where"] | "full"): string {
+export function placeWords(p: Place, hidden = NOT_SHOWN, asked?: string | null, count?: number | null, going?: Place["where"] | "full" | "today"): string {
   const by = p.fact?.counted_with;
   if (p.fact?.word === "too_large" && by) return countedWords(by);
   if (p.fact?.word === "too_large") return p.fact.alone ? "This model does not fit on this computer" : `This model is too large for ${MAX_GPUS} of these GPUs`;
@@ -568,24 +568,27 @@ export function placeWords(p: Place, hidden = NOT_SHOWN, asked?: string | null, 
     // How many of the GPU that was asked about comes before another GPU.
     const ways = p.fact.ways, own = p.fact.alone ? [] : ways.filter(w => w.runs_on === p.where && !w.may_fit), way = own.find(w => w.gpu === asked) ?? own[0] ?? ways[0]!;
     const rest = (w: Way): [string, string] => [w.runs_on === p.where ? "" : ` on ${PLACE_NAME[w.runs_on]}`, w.at_most_cents === null ? "" : `: at most ${usd(w.at_most_cents)}`];
+    const shut = (w: Way): string => (w.open === false ? ". Cannot be ordered today" : "");
     if (p.fact.alone) {
       if (p.why === "not_rented") return CLOSED_WORDS.not_rented;
       // A total of another GPU is never said of this computer.
       const one = asked === undefined ? way : ways.find(w => w.gpu === asked && w.count === 1);
-      return `Each of these is a computer of its own, so several are never one setup. One of it ${holdsWords(p.fact)}${one ? rest(one).join("") : ""}`;
+      return `Each of these is a computer of its own, so several are never one setup. One of it ${holdsWords(p.fact)}${one ? rest(one).join("") + shut(one) : ""}`;
     }
     const { count, gpu } = way, [there, total] = rest(way);
-    return `This model needs ${count}x ${gpuName(gpu)}${over(way)}${there}${total}${way.open === false ? ". Cannot be ordered today" : ""}`;
+    return `This model needs ${count}x ${gpuName(gpu)}${over(way)}${there}${total}${shut(way)}`;
   }
   // A closed place without a total has none for anybody, so none is called hidden there.
   const total = p.at_most_cents === undefined || !p.open && p.at_most_cents === null ? null : p.at_most_cents === null ? hidden : `at most ${usd(p.at_most_cents)}${over(p)}${p.where === "theirs" ? ", no GPU charge" : ""}`;
-  return [total, p.may_fit ? `It may not fit on ${asked && count ? `${count}x ${gpuName(asked)}` : "these GPUs"}${p.fits_from === undefined ? "" : `. ${p.fits_from} are enough`}` : null, p.open ? null : closedWords(p, asked, count, going)].filter(x => x !== null).join(". ");
+  return [total, p.may_fit ? `It may not fit on ${asked && count ? `${count}x ${gpuName(asked)}` : "these GPUs"}${p.fits_from === undefined ? "" : `. ${p.fits_from} are enough`}` : null, p.open ? null : closedWords(p, asked, count, going),
+    // Behind the no, so that nobody reads it as an offer.
+    p.would_be_cents === undefined ? null : `It would cost at most ${usd(p.would_be_cents)}`].filter(x => x !== null).join(". ");
 }
 /** The person's own GPUs are named before ours, everywhere. */
 export const ownFirst = (places: readonly Place[]): Place[] => [...places].sort((a, b) => Number(a.where === "ours") - Number(b.where === "ours"));
 /** Under the places' totals, where no kit row says it. */
 export const kitLine = (places: readonly Place[] | null, kit?: KitPayment): string[] => (!places?.some(p => typeof p.at_most_cents === "number") ? [] : kit === "none" ? [...NO_KIT_LINES] : [KIT_IN_PRICE]);
-export const placeRows = (places: readonly Place[] | null, asked?: string | null, hidden = NOT_SHOWN, count?: number | null, going?: Place["where"] | "full"): [string, string][] => ownFirst(places ?? []).map(p => [PLACE_NAME[p.where], placeWords(p, hidden, asked, count, going)]);
+export const placeRows = (places: readonly Place[] | null, asked?: string | null, hidden = NOT_SHOWN, count?: number | null, going?: Place["where"] | "full" | "today"): [string, string][] => ownFirst(places ?? []).map(p => [PLACE_NAME[p.where], placeWords(p, hidden, asked, count, going)]);
 
 /**
  * The reasons RightNow names for an ask it does not start, as its closed words: a not_yet candidate's reason, a check's

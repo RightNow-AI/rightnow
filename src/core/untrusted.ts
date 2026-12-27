@@ -62,6 +62,7 @@ export const OUTSIDE_TEXT: readonly string[] = [
   // The model's own page and the page of its licence: the name again, inside an address.
   "signature.page",
   "licence.page",
+  "licence_note.page",
   "runs.model",
   // A run's row in `rightnow runs` (data.items[]): the model and the engine as RightNow's list hands them on, free text.
   "items.model",

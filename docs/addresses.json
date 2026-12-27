@@ -50,5 +50,23 @@
       ["GET", "https://releases.rightnowai.co/rightnow-cli/{version}/THIRD-PARTY-NOTICES.txt"],
       ["GET", "https://releases.rightnowai.co/rightnow-cli/{version}/{program}"]
     ]
+  },
+  "hosts": {
+    "about": "Every address outside the computer that this CLI needs, for a network team: HTTPS on port 443, outbound only. asked: rightnow doctor --network asks it for its first page. run: a run on your own GPU needs it once it is paid, so it is asked before the question of a lend. The README's table is this list.",
+    "list": [
+      { "host": "www.rightnowai.co", "why": "The installer, your sign-in, checks and runs", "asked": true },
+      { "host": "releases.rightnowai.co", "why": "The program and its signed release files, also for rightnow kit pack", "asked": true },
+      { "host": "kits.rightnowai.co", "why": "A finished kit", "asked": true, "run": true },
+      { "host": "storage.googleapis.com", "why": "The versions that a run tests on your GPU, and a kit's second address", "asked": true, "run": true },
+      { "host": "huggingface.co", "why": "The model's files, by Hugging Face's own tool", "asked": true },
+      { "host": "status.rightnowai.co", "why": "Whether RightNow has a fault, read only when something did not answer", "asked": true, "optional": true },
+      { "host": "github.com", "why": "RightNow's own Python for a run on your GPU, only after your yes to it", "asked": false },
+      { "host": "release-assets.githubusercontent.com", "why": "RightNow's own Python for a run on your GPU, only after your yes to it", "asked": false },
+      { "host": "objects.githubusercontent.com", "why": "RightNow's own Python for a run on your GPU, only after your yes to it", "asked": false },
+      { "host": "download.pytorch.org", "why": "RightNow's own Python for a run on your GPU, only after your yes to it", "asked": false },
+      { "host": "download-r2.pytorch.org", "why": "RightNow's own Python for a run on your GPU, only after your yes to it", "asked": false },
+      { "host": "files.pythonhosted.org", "why": "RightNow's own Python for a run on your GPU, only after your yes to it", "asked": false },
+      { "host": "stable.repo.amd.com", "why": "RightNow's own Python for a run on your GPU, only after your yes to it", "asked": false }
+    ]
   }
 }

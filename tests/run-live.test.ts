@@ -171,7 +171,7 @@ describe("runLiveLines", () => {
   test("each now word reads as the run page says it, and a word with no phrase reads as its stage's", () => {
     const said: Record<string, string> = {
       in_line: "Queued. It starts in turn.",
-      waiting_for_gpu: "Getting a GPU ready", starting: "Starting", fetching_model: "Fetching the model", preparing: "Preparing", measuring_stock: "Measuring stock",
+      waiting_for_gpu: "Getting a GPU ready", starting: "Starting", fetching_model: "Fetching the model", preparing: "Preparing", measuring_stock: "Measuring the original",
       profiling: "Profiling", measuring_try: "Measuring a try", checking_answers: "Checking the answers", repeating_result: "Repeating the result",
       checking_result: "Checking the result on the GPU",
       packing_result: "Writing up the result", writing_kernel: "Preparing an optimization", compiling: "Compiling the optimization",
@@ -181,7 +181,7 @@ describe("runLiveLines", () => {
       expect(runLiveLines(live({ now }))[0], now).toBe(`  now            ${said[now]}`);
     }
     // No word of its own: the stage's phrase.
-    for (const [stage, phrase] of [["queued", "Getting a GPU ready"], ["measuring_stock", "Measuring stock"], ["serving_setup", "Optimizing"], ["confirming", "Repeating the result"], ["packaging", "Finishing"]] as const) {
+    for (const [stage, phrase] of [["queued", "Getting a GPU ready"], ["measuring_stock", "Measuring the original"], ["serving_setup", "Optimizing"], ["confirming", "Repeating the result"], ["packaging", "Finishing"]] as const) {
       expect(liveNow(live({ now: null, stage })), stage).toBe(phrase);
     }
     expect(liveNow(live({ stop: { can: false, requested_at: "2026-12-15T12:40:00Z" } }))).toBe("Stopping");

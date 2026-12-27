@@ -128,8 +128,6 @@ export const NOT_A_PROMISE = "A goal, not a promise.";
 export const focusSay = (goals: readonly Goal[]): string =>
   `This is what we will aim for: ${goals.length === 1 ? goalWords(goals[0]!) : goals.map((g, i) => `${i + 1}. ${goalWords(g)}`).join(", ")}. ${NOT_A_PROMISE} How exact the answers are stays as you chose.`;
 export const FOCUS_ASK = "What matters most to you here? Say it in your own words.";
-/** The same question beside the first one, in one message: whoever answers this alone has said yes to nothing. */
-export const FOCUS_BESIDE = `${FOCUS_ASK} I also need your yes or no to the first question.`;
 /** For a coding agent, beside the goals in the catalog. */
 export const FOCUS_STEP = `Ask the person, unless they have said it already: ${FOCUS_ASK} Turn the answer into the goals in data.focus_offered, the most important first, and add them to rightnow check as --focus GOAL:NUMBER,GOAL. ` +
   "Never send their words. Say plainly which wish has no goal here. If they don't know, leave --focus out.";

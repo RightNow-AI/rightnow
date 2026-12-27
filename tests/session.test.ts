@@ -1224,7 +1224,7 @@ describe("an older CLI still running beside a moved sign-in", () => {
     olderSave(env.RIGHTNOW_CONFIG_DIR, mine, box);
     await settleLegacy(env, vault);
     expect(olderReads(box)).toBe(mine.refresh_token);
-    expect(await signOut(env, vault)).toBe(true);
+    expect(await signOut(env, vault)).toBe("ended");
     expect(api.revoked).toContain(mine.refresh_token);
     expect(box.size).toBe(0);
   });
@@ -1261,7 +1261,7 @@ describe("an older CLI still running beside a moved sign-in", () => {
       expect(r.status).toBe(200);
       expect(s.creds.refresh_token).not.toBe(mine.refresh_token);
       expect(box.get(other.url)).toBe(theirs);
-      expect(await signOut(env, vault)).toBe(true);
+      expect(await signOut(env, vault)).toBe("ended");
       expect(box.get(other.url)).toBe(theirs);
       expect(box.size).toBe(1);
     } finally {

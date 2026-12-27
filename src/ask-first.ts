@@ -17,10 +17,12 @@ import { nameOf } from "./own/able.ts";
  */
 export const bodySha = (body: unknown): string => createHash("sha256").update(JSON.stringify(body)).digest("hex");
 
-interface OwnMachine { maker: string; name: string; count: number; memory_gb: number; host_gb?: number; disk_gb?: number }
+export interface OwnMachine { maker: string; name: string; count: number; /** Null: its driver gives none, and nobody guesses. */ memory_gb: number | null; /** What a compiler builds for on it, by its driver's own word (doctor.ts typeOf). With the memory it is all that a run needs to know of a GPU that no list holds. */ target?: string; host_gb?: number; disk_gb?: number }
 const plainWords = (text: string): string => ` ${text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).join(" ")} `;
 /** The maker goes out beside the card's name, so it is said beside it, and once where that name holds it already. */
 const cardName = (own: OwnMachine): string => (plainWords(own.name).includes(plainWords(own.maker)) ? own.name : `${nameOf(own.maker)} ${own.name}`);
+/** Its type and its memory, each where it goes out. */
+const cardSaid = (own: OwnMachine): string => { const said = [own.target && `type ${own.target}`, own.memory_gb !== null && `${own.memory_gb} GB`].filter(Boolean); return said.length ? ` (${said.join(", ")})` : ""; };
 /**
  * A check may go again with the name that RightNow writes for the same card (remote.ts checkSignedOut and spelledCheck), so the
  * yes says that too. Only a name with a number or a mark in it has more than one spelling.
@@ -28,28 +30,31 @@ const cardName = (own: OwnMachine): string => (plainWords(own.name).includes(pla
 const alsoSpelled = (gpus: readonly Candidate[]): string => { const n = gpus.filter(c => /[0-9_-]/.test(c.gpu_kind)).length; return n ? ` (also as RightNow writes ${gpus.length === 1 ? "that name" : "those names"})` : ""; };
 
 /** What a check with `--gpu here` takes along. The GPU is read after the yes, so the question names all that such a check can hold. */
-export const HERE_SENDS = "The check sends the model's name and this computer's GPU type and number. Where RightNow's list does not hold that GPU as it is, its maker, name and memory go along, with the free memory and the free disk.";
+export const HERE_SENDS = "The check sends the model's name and this computer's GPU type and number. Where RightNow's list does not hold that GPU as it is, its maker, name, type and memory go along, with the free memory and the free disk.";
 /** What goes out with a check, from the very body that goes out. A member without words of its own is still named, as it is written. */
-function sends(body: Readonly<Record<string, unknown>>): string {
-  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, machine, ...more } = body;
+export function sends(body: Readonly<Record<string, unknown>>, beside?: string): string {
+  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, shared_card, half_precision, machine, ...more } = body;
   const gpus = (candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[], aim = target as Target | undefined, own = machine as OwnMachine | undefined;
-  const sent = [`the model ${hf_repo}`, hf_revision && `its commit ${hf_revision}`, own ? `this machine's ${own.count}x ${cardName(own)} (${own.memory_gb} GB)${own.host_gb !== undefined || own.disk_gb !== undefined ? " with its free memory and disk" : ""}` : `the GPUs ${gpus.map(c => candidateWords([c])).join(" or ")}${alsoSpelled(gpus)}`,
+  const sent = [`the model ${hf_repo}`, hf_revision && `its commit ${hf_revision}`, own ? `this machine's ${own.count}x ${cardName(own)}${cardSaid(own)}${own.host_gb !== undefined || own.disk_gb !== undefined ? " with its free memory and disk" : ""}` : `the GPUs ${gpus.map(c => candidateWords([c])).join(" or ")}${alsoSpelled(gpus)}`,
     aim && `your target of ${aim.value} ms per token at ${aim.at_load} ${aim.at_load === 1 ? "request" : "requests"} at once`,
     engine && `the engine ${engine}${engine_version ? `, version ${engine_version}` : ""}`, `the goal ${goalSays(preference) === ANY_GOAL ? `"${ANY_GOAL}"` : preference}`,
     Array.isArray(focus) && `what to aim for: ${(focus as Goal[]).map(goalWords).join(", then ")}`,
     Array.isArray(sizes) && `the sizes your code sends: ${sizesList(sizes as Size[])}`,
+    shared_card !== undefined && (shared_card === "unknown" ? "that you do not know whether other programs share the card" : `that ${shared_card === true ? "other programs share" : "no other program shares"} the card`),
+    half_precision !== undefined && (half_precision === "unknown" ? "that you do not know whether your program loads the model in half precision" : `that your program ${half_precision === true ? "loads" : "does not load"} the model in half precision`),
     // Whom the run is for and whose GPUs they are: one sentence that names both where both go out.
-    kind === "personal" ? (runs_on === "theirs" ? "that the run is for your own use on your own computer" : "that it is your own computer") : runs_on === "theirs" ? "that the run is on your own company's GPUs" : kind !== undefined && `the kind ${kind}`, ...Object.entries(more).map(([name, value]) => `${name} ${JSON.stringify(value)}`)].filter(Boolean);
-  return `I would send only this: ${sent.join(", ")}, and as with every call the CLI's version and your system. That starts, orders and pays nothing.`;
+    kind === "personal" ? (runs_on === "theirs" ? "that the run is for your own use on your own computer" : "that it is your own computer") : runs_on === "theirs" ? "that the run is on your own company's GPUs" : kind !== undefined && `the kind ${kind}`, ...Object.entries(more).map(([name, value]) => `${name} ${JSON.stringify(value)}`), beside].filter(Boolean);
+  return onlyThis(sent.join(", "));
 }
+export const onlyThis = (what: string): string => `I would send only this: ${what}, and as with every call the CLI's version and your system. That starts, orders and pays nothing.`;
 
 /**
  * One yes covers the check and the sign-in that it may need: the preview reads no sign-in, so it cannot know whether one is
  * needed, and the question says so. What the person does by hand stays theirs: they press Authorize.
  */
 export function checkQuestion(a: { body: Readonly<Record<string, unknown>>; agent: string | null }): string {
-  return `May I ask RightNow if this fits and what it would cost, and start a sign-in where one is needed? ${sends(a.body)} ` +
-    `For a sign-in you press Authorize in your browser yourself. RightNow then also learns ${a.agent ? `that I am ${a.agent}` : "which coding agent I am"}. The sign-in stays on this machine until you sign out, and can start, pay for or buy nothing.`;
+  return `May I ask RightNow if this fits and what it would cost, and start a sign-in if one is needed? ${sends(a.body)} ` +
+    `You press Authorize yourself in your browser. RightNow then also learns ${a.agent ? `that I am ${a.agent}` : "which coding agent I am"}. The sign-in stays for up to 90 days, or until you sign out, and can buy nothing.`;
 }
 
 /** For the agent, wherever the answer to that check needs a sign-in to go on: the yes was given already. */
@@ -83,7 +88,7 @@ export const RULES_PAGE = "https://www.rightnowai.co/optimization-terms";
  */
 export function beforeYes(a: { atMostCents: number; /** Undefined where RightNow did not say how a kit is paid for: then nothing is said of it. */ kit: KitPayment | undefined; /** The GPU type of the run by its name. */ gpu: string; /** The part that a run without a gain gives back, as RightNow names it (money-back.ts backWord). */ back: string | null; /** The run is on the person's own GPUs. */ theirs: boolean; /** False only by RightNow's word that this order has no fixed part: then none is named. */ fixed?: false }): string {
   const ends = `it finds no gain, finds only better settings, reaches that amount${a.theirs ? ", your computer restarts" : ""} or you stop it`, pay = a.fixed === false ? "for the work it did" : "for the work it did and, once GPU work has started, a fixed part";
-  const cost = a.theirs ? `once a compiled version of ours has reached your machine you can still be charged for the work it did${a.fixed === false ? "" : " and a fixed part"}` : `you still pay ${pay}`;
+  const cost = a.theirs ? `once a compiled version of ours was made available to your machine you can still be charged for the work it did${a.fixed === false ? "" : " and a fixed part"}` : `you still pay ${pay}`;
   const only = `is for this version of the model on ${a.gpu} alone`;
   return [`Start holds ${usd(a.atMostCents)}, and what the run does not use goes back to your balance, not your card${a.back ? `, and so does ${a.back[0]!.toLowerCase()}${a.back.slice(1)} if the run finds no gain` : ""}.`,
     a.kit === "none" ? `This build makes no kit: if ${ends.replace("finds only better settings, ", "")}, ${cost}.` : `The run can end without a kit, because ${ends}, and ${cost}.`,

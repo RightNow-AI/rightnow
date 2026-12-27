@@ -165,7 +165,7 @@ test("MCP rejects a pasted RUN_ID before a workspace read or kit action", async 
   const host = mcpServer({
     RIGHTNOW_CONFIG_DIR: join(dir, "placeholder"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: TOKEN,
     RIGHTNOW_API_URL: `http://127.0.0.1:${endpoint.port}`,
-  });
+  }, ["mcp", "--all"]);
   try {
     for (const [index, tool] of ["run", "logs", "kit_pull", "deploy", "stop", "withdraw"].entries()) {
       const args = tool === "kit_pull" ? { dir: join(dir, "missing"), id: "RUN_ID" } : { id: "RUN_ID" };

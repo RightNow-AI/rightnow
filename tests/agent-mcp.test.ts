@@ -88,7 +88,7 @@ async function until<T>(get: () => T | undefined, ms: number): Promise<T | undef
 
 /** `rightnow mcp` as a host runs it: a child process, one JSON-RPC message a line on stdin and stdout. */
 function mcpServer(extra: Record<string, string> = {}) {
-  const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn(["bun", MAIN, "mcp", "--all"], { cwd: dir, env: { ...process.env, ...env, ...extra }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const seen: any[] = [];
   void (async () => {
     const dec = new TextDecoder();
@@ -335,7 +335,7 @@ describe("the MCP server never blocks (item 5)", () => {
   }, 30_000);
 
   test("a client that stops reading never ends the server: a call runs on, and the server ends when stdin closes", async () => {
-    const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const p = Bun.spawn(["bun", MAIN, "mcp", "--all"], { cwd: dir, env: { ...process.env, ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     const send = (msg: unknown) => {
       p.stdin.write(JSON.stringify(msg) + "\n");
       p.stdin.flush();
@@ -950,12 +950,17 @@ describe("help an agent can read (item 37)", () => {
     expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "whole", "second", "sounds", "requests", "table", "table-names", "allow-unread-gpus", "as-root", "beside", "key-from", "yes", "agreed"]);
     expect(verify.example).toContain("rightnow kit verify");
     // The list is a list: one sentence each. A command's own help holds its flags' words.
-    // What a release with the road to their own GPUs adds is its own short way and one command. The rest keeps its bound.
-    const added = ownRunsOpen() ? [doc.data.on_their_own_gpus, doc.data.commands.find((c: any) => c.words.join(" ") === "connect")] : [];
+    // What a release with the road to their own GPUs adds is its own short way, two commands and the names of the record on two others. The rest keeps its bound.
+    const added = ownRunsOpen() ? [doc.data.on_their_own_gpus, doc.data.commands.find((c: any) => c.words.join(" ") === "connect"), doc.data.commands.find((c: any) => c.words.join(" ") === "models"),
+      ...["check", "optimize"].flatMap(name => doc.data.commands.find((c: any) => c.words.join(" ") === name).params.filter((p: any) => ["call", "models", "record-sha256", "record-kept"].includes(p.name)))] : [];
     expect(added.every(Boolean)).toBe(true);
     const road = added.reduce((n: number, part: object) => n + JSON.stringify(part).length, 0);
-    expect(road).toBeLessThan(1_000);
+    expect(road).toBeLessThan(1_600);
     expect(r.out.length - road).toBeLessThan(20_500);
+    // A flag that is offered nowhere stands in its command's own help alone.
+    const check = (d: any) => d.data.commands.find((c: any) => c.words.join(" ") === "check").params.map((p: any) => p.name);
+    const alone = JSON.parse((await cli({}, "check", "--help", "--json")).out);
+    for (const name of ["engine", "shared-card", "half-precision"]) expect([check(doc).includes(name), check(alone).includes(name)], name).toEqual([false, true]);
     expect(Object.keys(doc.data)[0]).toBe("start_here");
     expect(doc.data.details).toBe("rightnow COMMAND --help --json");
     expect(doc.data.commands.every((c: any) => c.summary.length > 0 && c.params.every((p: any) => p.description === undefined))).toBe(true);

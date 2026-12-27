@@ -1,6 +1,7 @@
 import { accessSync, constants, statSync } from "node:fs";
 import type { ErrorCode } from "./codes.ts";
 import type { Human, Next } from "./output.ts";
+import { VERSION } from "./version.ts";
 
 /**
  * Every failure the CLI reports is a CliError: a closed code (core/codes.ts lists them all), one plain sentence, an
@@ -175,7 +176,27 @@ function unreadable(error: unknown): boolean {
   }
 }
 
-/** An unexpected error is reported by its type only: its message may carry a path or a value. */
+/** A frame of a stack that lies in the released program itself, by the folder that Bun gives a compiled one. */
+const OWN_FRAME = /^\s+at .*(?:\/\$bunfs|\b[A-Z]:[\\/]~BUN)[\\/].*:(\d{1,7}):(\d{1,9})\)?$/;
+
+/**
+ * What names an unexpected error: its kind, the line and column of the program where it arose, and the version. Those
+ * numbers find the line of the source for that version, and say nothing of the machine. A run from source has none.
+ */
+function faultOf(error: unknown): string {
+  let kind: unknown, place: RegExpExecArray | null = null;
+  try {
+    kind = error instanceof Error ? error.name : typeof error;
+    const { stack, message } = error as Error;
+    // The message stands at the head of the stack and may hold anything, a line that looks like a frame among it.
+    const at = message ? stack!.indexOf(message) : -1;
+    for (const line of stack!.slice(at < 0 ? 0 : at + message.length).split("\n")) if ((place = OWN_FRAME.exec(line))) break;
+  } catch { /* no stack to read, or one that answers with a fault of its own */ }
+  const named = typeof kind === "string" && /^[A-Za-z]{1,40}$/.test(kind) ? kind : "Error";
+  return `${named}${place ? ` at ${place[1]}:${place[2]}` : ""}, rightnow ${VERSION}`;
+}
+
+/** An unexpected error is reported by its type and its place in the program: its message may carry a path or a value. */
 export function describeUnexpected(error: unknown): CliError {
   if (error instanceof CliError) return error;
   // A file another program holds open (Windows answers EBUSY): it passes once that program lets go.
@@ -196,7 +217,6 @@ export function describeUnexpected(error: unknown): CliError {
     const hint = `Free disk space, or name a folder this user can write (--dir for a kit, --out for a file). For the sign-in, set RIGHTNOW_CONFIG_DIR to the full path of a new folder in ${home} that only rightnow uses. Then run the same command again.`;
     return new CliError("local_write", message, "machine", hint, { data: { reason } });
   }
-  const kind = error instanceof Error ? error.name : typeof error;
-  return new CliError("internal", `Something unexpected failed (${kind}).`, "failed",
+  return new CliError("internal", `Something unexpected failed (${faultOf(error)}).`, "failed",
     writeLast("Run the command again. If it fails again, update rightnow with its installer and run it once more."));
 }

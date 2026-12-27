@@ -273,10 +273,11 @@ describe("--yours-today", () => {
       "--today-engine", "vllm", "--today-engine-version", "0.11.0", "--json", "--yours-today"];
     const small = await cli([...check, benchFile("small.json")], signedIn);
     expect(small.code).toBe(0);
-    expect(api.checks).toHaveLength(1);
+    // Without the numbers first, and with them once RightNow said that this model writes text.
+    expect(api.checks.map(c => "yours_today" in (c as object))).toEqual([false, true]);
     const big = await cli([...check, benchFile("big.json", 2 * 1024 * 1024)], signedIn);
     expect(big.code).toBe(2);
     expect(big.doc?.error?.code).toBe("usage");
-    expect(api.checks).toHaveLength(1);
+    expect(api.checks).toHaveLength(2);
   });
 });

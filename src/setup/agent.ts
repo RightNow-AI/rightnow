@@ -15,7 +15,8 @@ import { ACCESS_RECOVERY, CHECK_ACCESS, CHECK_CONSENT, CLI_PATH, forReader, KIT_
 import type { Command } from "../commands.ts";
 
 /**
- * `rightnow setup agent`: it installs what a coding agent reads in later
+ * `rightnow setup agent --target NAME`: one agent alone. Without a target it is every agent on this computer (all.ts).
+ * It installs what a coding agent reads in later
  * sessions, signs this machine in when it is not, and says so in a few short lines: a marked line, aligned rows, Next.
  *
  * - An explicit Codex target only previews a local MCP entry. Only Claude Code installs a skill:
@@ -26,9 +27,8 @@ import type { Command } from "../commands.ts";
  * - Only the skill: SKILL.md in skills/rightnow under Claude Code's folder (CLAUDE_CONFIG_DIR when it is a full path,
  *   else ~/.claude), or under a project's .claude with --project. It is stamped with this CLI's version, written through
  *   a name beside it, flushed to disk and renamed into place. Only that one file is ever written or deleted (and the
- *   temp files of setups that were killed): anything the person keeps beside it stays. No MCP entry and no permission
- *   rule is written anywhere: the agent drives the CLI through its own shell, whose wait outlasts a tool call, and the
- *   hosted MCP server will be the one entry named rightnow.
+ *   temp files of setups that were killed): anything the person keeps beside it stays. No permission rule is written
+ *   anywhere, and Claude Code gets no MCP entry: it drives the CLI through its own shell, whose wait outlasts a tool call.
  * - The skill carries the pasted prompt's Never lines word for word, from the same constant (agent/never.md), so this
  *   way into a session never says less than the prompt.
  * - A skill folder or file that is a link, or a file the person wrote, is left as it is: the person gets the path. So is
@@ -93,7 +93,7 @@ export interface SetupSystem {
 const TEMP = /^\.SKILL\.md\.(\d{1,10})\.tmp$/;
 
 /** Whether a process holds this pid: one this user may not signal still runs. */
-function alive(pid: number): boolean {
+export function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -272,7 +272,7 @@ export function newerThan(a: string, b: string): boolean {
 }
 
 const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
-const displayablePath = (bin: string): boolean => !/[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(bin);
+export const displayablePath = (bin: string): boolean => !/[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(bin);
 
 /** A skill's text without its stamp line: what the stamp's hash is taken over. */
 function unstamped(text: string): string {
@@ -334,7 +334,7 @@ function claudeDir(sys: SetupSystem): string {
 }
 
 /** Which agent hosts are on this machine, for the also found row: their command on PATH, or their folder. */
-function hostsFound(sys: SetupSystem): string[] {
+export function hostsFound(sys: SetupSystem): string[] {
   const found: string[] = [];
   if (sys.which("claude") !== null || sys.exists(claudeDir(sys))) found.push("Claude Code");
   if (sys.which("cursor") !== null || sys.exists(join(sys.home, ".cursor"))) found.push("Cursor");
@@ -343,7 +343,7 @@ function hostsFound(sys: SetupSystem): string[] {
   return found;
 }
 
-const skillDir = (sys: SetupSystem): string => join(claudeDir(sys), "skills", "rightnow");
+export const skillDir = (sys: SetupSystem): string => join(claudeDir(sys), "skills", "rightnow");
 
 export type InstalledSkill = { from: string | null; differentSetup?: true };
 export const SKILL_DIFF = "Instructions differ. Check which CLI to use.";
@@ -683,7 +683,7 @@ function projectOf(p: Parsed, sys: SetupSystem): string | null {
   return at;
 }
 
-function signInGuidance(error: CliError, plan: boolean): string[] {
+export function signInGuidance(error: CliError, plan: boolean): string[] {
   // A whoami error can carry its own login or workspace replacement instructions.
   // Keep the cause and exit code, but do not turn a preview into an access change.
   if (plan && error.exit === "auth" && error.code !== "keychain_unread") {
@@ -702,7 +702,7 @@ function resumeLines(bin: string, shell: ReturnType<typeof lineShell>, human: bo
 }
 
 /** A reviewable Codex fragment. Do not discover the host, read settings, sign in or invoke a tool here. */
-const entryBin = (sys: SetupSystem): string => sys.platform === "win32" && sys.program !== undefined && isNpmProgram(sys.program) ? sys.program : sys.bin;
+export const entryBin = (sys: SetupSystem): string => sys.platform === "win32" && sys.program !== undefined && isNpmProgram(sys.program) ? sys.program : sys.bin;
 function codexPreview(sys: SetupSystem, planning: boolean): Result {
   const mode = planning ? "plan-only" : "version-only";
   const tools = planning ? ["rightnow_version", "rightnow_check_preview"] : ["rightnow_version"];
@@ -745,7 +745,7 @@ function codexPreview(sys: SetupSystem, planning: boolean): Result {
 }
 
 /** Use the selected CLI for the check as well as the skill. Keep the example out of executable next steps. */
-function checkExample(sys: SetupSystem, who: Me, existing: boolean): string {
+export function checkExample(sys: SetupSystem, who: Me, existing: boolean): string {
   if (!displayablePath(sys.bin)) return "Use a path without control characters before checking a model.";
   const reminder = sys.bin === "rightnow" ? "Check that your shell uses the RightNow copy you chose.\n" : "";
   const shell = lineShell(sys.platform, sys.env);
@@ -758,6 +758,56 @@ function checkExample(sys: SetupSystem, who: Me, existing: boolean): string {
   if (human) args.push("--human");
   if (existing) return reminder + [...resumeLines(sys.bin, shell, human), "Check a new model. This sends its ID and settings to RightNow.", "  " + commandLine(args, shell)].join("\n");
   return reminder + "Next: " + commandLine(args, shell);
+}
+
+export interface SignedIn {
+  who: Me | null;
+  /** It stood already: nobody signed in here now. */
+  reused: boolean;
+  /** A sign-in read (read) or a sign-in (not read) that failed. */
+  failed: { e: CliError; read: boolean } | null;
+  stopped: boolean;
+  pending?: Next;
+}
+/** The sign-in: read with one short try, and when there is none and `may`, signed in here in the person's own terminal. */
+export async function signedIn(io: Io, deps: SetupDeps, still: string, workspace: string | null, may: boolean): Promise<SignedIn> {
+  const note = !io.json && io.tty?.err === true ? () => io.err(still) : null;
+  const read = () => shortRead(deps.me ?? realMe, deps.readCapMs ?? SIGN_IN_READ_MS, deps.noteAfterMs ?? STILL_READING_MS, note);
+  const cliOf = (e: unknown): CliError => (e instanceof CliError ? e : describeUnexpected(e));
+  let who: Me | null = null;
+  let failed: SignedIn["failed"] = null;
+  let stopped = false;
+  let pending: Next | undefined;
+  try {
+    who = await read();
+  } catch (e) {
+    failed = { e: cliOf(e), read: true };
+  }
+  const reused = who !== null;
+  if (failed === null && who === null && may && !io.json && io.tty?.out === true) {
+    try {
+      const result = await (deps.signIn ?? signInHere)(io, workspace);
+      stopped = result?.stopped === true;
+      pending = result?.pending;
+    } catch (e) {
+      failed = { e: cliOf(e), read: false };
+    }
+    if (failed === null && !stopped) {
+      try {
+        who = await read();
+      } catch (e) {
+        failed = { e: cliOf(e), read: true };
+      }
+    }
+  }
+  return { who, reused, failed, stopped, ...(pending && { pending }) };
+}
+/** What the sign-in may do, on its row. */
+export function accessOf(who: Me | null, reused: boolean): string | null {
+  const fixed = who?.fixed === true, source = fixed ? "RIGHTNOW_TOKEN" : reused ? "Existing" : "Current";
+  return !who ? null : who.kitOnly ? "Key for a server. Downloads only."
+    // Ordinary access is all an agent needs: Start is a person's press, so it is no lack of this sign-in.
+    : who.can_request ? `${source}. Can request a run.` : `Signed in${fixed ? " with RIGHTNOW_TOKEN" : ""}. A person starts each run in the browser.`;
 }
 
 export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promise<Result> {
@@ -859,36 +909,7 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
   // skill is in place already, so a read or a sign-in that fails is reported beside it, never in its place.
   const placed = skill.state === "added" || skill.state === "updated" || skill.state === "already";
   const still = `${m.going} ${placed && !plan ? "Skill in place. " : ""}Still reading this machine's sign-in from RightNow...`;
-  const note = !io.json && io.tty?.err === true ? () => io.err(still) : null;
-  const read = () => shortRead(deps.me ?? realMe, deps.readCapMs ?? SIGN_IN_READ_MS, deps.noteAfterMs ?? STILL_READING_MS, note);
-  const cliOf = (e: unknown): CliError => (e instanceof CliError ? e : describeUnexpected(e));
-  let who: Me | null = null;
-  /** A sign-in read (read) or a sign-in (not read) that failed. */
-  let failed: { e: CliError; read: boolean } | null = null;
-  let stopped = false;
-  let pending: Next | undefined;
-  try {
-    who = await read();
-  } catch (e) {
-    failed = { e: cliOf(e), read: true };
-  }
-  const reused = who !== null;
-  if (failed === null && who === null && !plan && !io.json && io.tty?.out === true) {
-    try {
-      const result = await (deps.signIn ?? signInHere)(io, workspace);
-      stopped = result?.stopped === true;
-      pending = result?.pending;
-    } catch (e) {
-      failed = { e: cliOf(e), read: false };
-    }
-    if (failed === null && !stopped) {
-      try {
-        who = await read();
-      } catch (e) {
-        failed = { e: cliOf(e), read: true };
-      }
-    }
-  }
+  const { who, reused, failed, stopped, pending } = await signedIn(io, deps, still, workspace, !plan);
 
   const { head, rows: skillRows } = skillLines(skill, plan, m, forceNext);
   // The version a real run moves our own older skill from, in a dry run too. Our own skill at this same version, edited
@@ -899,10 +920,7 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
   const other = workspace !== null && who !== null && who.slug !== null && who.slug !== workspace;
   const unverified = workspace !== null && who !== null && who.slug === null;
   const fixed = who?.fixed === true;
-  const source = fixed ? "RIGHTNOW_TOKEN" : reused ? "Existing" : "Current";
-  const access = !who ? null : who.kitOnly ? "Key for a server. Downloads only."
-    // Ordinary access is all an agent needs: Start is a person's press, so it is no lack of this sign-in.
-    : who.can_request ? `${source}. Can request a run.` : `Signed in${fixed ? " with RIGHTNOW_TOKEN" : ""}. A person starts each run in the browser.`;
+  const access = accessOf(who, reused);
   // A code issued over SSH must stay on that code even if the next shell has a browser.
   // A later successful or failed identity read takes precedence over this pending hint.
   const loginNext = pending ?? nextStep(["login"], null, { workspace: workspace ?? undefined });
@@ -967,19 +985,21 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
 
 export const SETUP_AGENT_COMMAND: Command = {
   words: ["setup", "agent"],
-  summary: "With --target codex, preview a local MCP entry for rightnow_version by default. Add --plan-only for local planning. The preview can include this CLI's path. It reads no Codex settings, changes nothing and never signs in. For Claude Code, install the RightNow skill under CLAUDE_CONFIG_DIR when set and check the current sign-in, including on --dry-run. Keep existing access. A new sign-in uses ordinary access and needs the owner's approval. It keeps a skill you wrote or edited and one a newer CLI wrote. --force replaces only a RightNow skill. Run changes in your own terminal. Use --dry-run to preview them from any shell. Neither target writes an MCP entry.",
+  summary: "Set up the coding agents on this computer. Without --target it lists each agent that it found and each file that it would write, and writes only after a person at a terminal of their own says yes: the RightNow skill for Claude Code, and one MCP entry for Codex, Cursor and VS Code. From a coding agent, over a pipe and with --json it prints that plan, writes nothing and exits 3. --remove takes away what it wrote and names what it left. What the person changed in those files stays, and no key and no sign-in goes into them. With --target codex, preview a local MCP entry for rightnow_version by default. Add --plan-only for local planning. The preview can include this CLI's path. It reads no Codex settings, changes nothing and never signs in. With --target claude, install the RightNow skill under CLAUDE_CONFIG_DIR when set and check the current sign-in, including on --dry-run. Keep existing access. A new sign-in uses ordinary access and needs the owner's approval. It keeps a skill you wrote or edited and one a newer CLI wrote. --force replaces only a RightNow skill. Run changes in your own terminal. Use --dry-run to preview them from any shell.",
   params: [
-    { name: "target", type: "string", enum: [...SETUP_TARGETS], description: "Use claude for the Claude Code skill or codex to preview MCP settings without signing in or changing anything. By default, look for Claude Code." },
+    { name: "target", type: "string", enum: [...SETUP_TARGETS], description: "Use claude for the Claude Code skill or codex to preview MCP settings without signing in or changing anything. By default, every coding agent that it finds here." },
     { name: "workspace", type: "string", description: "The workspace the sign-in must be in, by its slug, when it signs in." },
     { name: "project", type: "string", description: "Put the skill in a project's .claude folder instead, for everyone who works in it: the folder named, or the one this runs in when none is named. Its copy names no path of this machine." },
     { name: "dry-run", type: "boolean", description: "Say what it would change, and change nothing." },
     { name: "plan-only", type: "boolean", description: "With --target codex, preview TOML for rightnow_version and rightnow_check_preview only. No settings change. The agent host may retain typed settings." },
-    { name: "remove", type: "boolean", description: "Take away the skill it wrote, and nothing else." },
+    { name: "remove", type: "boolean", description: "Take away what it wrote, and nothing else." },
     { name: "force", type: "boolean", description: "Replace or remove our own skill even when it was edited by hand or a newer rightnow wrote it. A file the person wrote, or a link, is never touched." },
   ],
   booleans: ["dry-run", "plan-only", "remove", "force"],
   readOnly: false,
   changesMachine: true,
   shellOnly: true,
-  run: (p, io) => setupAgent(p, io),
+  // One agent named, one project, one workspace or --force: the skill alone, or Codex's preview. Without them: every agent on this computer.
+  run: async (p, io) => ["target", "project", "workspace", "plan-only", "force"].some(f => p.flags.has(f)) || (p.flags.has("dry-run") && p.flags.has("remove"))
+    ? setupAgent(p, io) : (await import("./all.ts")).setupAll(p, io),
 };

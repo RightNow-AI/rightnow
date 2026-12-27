@@ -11,7 +11,7 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { binaryName, BOM_FILE, DOWNLOAD_BASE, GUIDE_FILE, INSTALLER_FILES, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
+import { binaryName, BOM_FILE, DOWNLOAD_BASE, GUIDE_FILE, INSTALLER_FILES, PACKED_FILES, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
 
 export const RELEASE_FILES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", "SHA256SUMS", "SHA256SUMS.sig"];
 
@@ -37,7 +37,7 @@ export async function fetchRelease(dist: string, version: string, base = `${DOWN
   // The release check holds every listed file to SHA256SUMS, so a listed guide is fetched too.
   const sums = readFileSync(join(dist, "SHA256SUMS"), "utf8");
   if (listsGuide(sums)) await get(GUIDE_FILE);
-  for (const f of [BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES]) if (lists(sums, f)) await get(f);
+  for (const f of [BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES, ...PACKED_FILES]) if (lists(sums, f)) await get(f);
   return written;
 }
 

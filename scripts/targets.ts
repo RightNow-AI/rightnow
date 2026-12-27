@@ -12,6 +12,10 @@ export { TARGETS };
 export const COMPILE_FLAGS: readonly string[] = Object.freeze([
   "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--no-compile-autoload-tsconfig", "--no-compile-autoload-package-json",
   "--minify", "--sourcemap=none",
+  // The outermost functions are compiled at the build (Bun ties that to its own exact version, and build.ts holds the
+  // runtime to this one), so a start reads less. Depth 0 alone: each deeper level adds megabytes to every download. The
+  // JavaScript stays in the file beside it and stays what the scan reads. ESM, because src/main.ts waits at its top level.
+  "--bytecode", "--bytecode-depth=0", "--format=esm",
 ]);
 
 /**
@@ -31,7 +35,7 @@ export { BUN_RUNTIME_ENV } from "../src/core/packages.ts";
 
 /**
  * The agent guide a release lists in SHA256SUMS (from 2.1.1): the same bytes the binaries carry (src/agent/text.ts
- * GUIDE), so the signed list names the hash `rightnow guide --check` compares the site's copy with. A release before
+ * WEB_GUIDE), so the signed list names the hash `rightnow guide --check` compares the site's copy with. A release before
  * 2.1.1 does not list it.
  */
 export const GUIDE_FILE = "agent-guide.md";
@@ -58,8 +62,15 @@ export const TOOL_FILES: readonly string[] = ["verify-packages.py", "launcher.cj
 export const placeOf = (file: string): string => (file === "launcher.cjs" ? "npm/launcher.cjs" : file);
 
 export const binaryName = (platform: string): string => `rightnow-${platform}${platform.startsWith("windows") ? ".exe" : ""}`;
+/**
+ * The packed twins a release lists from the one after 2.6.31 (scripts/packed.ts), all or none. The two Mac programs have
+ * none yet: Apple's signature goes into them after the build, so theirs can only be packed after that step.
+ */
+export const packedName = (file: string): string => `${file}.gz`;
+export const PACKED: readonly string[] = Object.keys(TARGETS).filter((t) => !t.startsWith("darwin-")).map(binaryName);
+export const PACKED_FILES: readonly string[] = PACKED.map(packedName);
 /** Every file a build's SHA256SUMS lists, in the order the origin check is given them. */
-export const RELEASE_NAMES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", GUIDE_FILE, BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES];
+export const RELEASE_NAMES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", GUIDE_FILE, BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES, ...PACKED_FILES];
 
 /** The release a release script works on: `--version <x.y.z>`, else this checkout's own (src/core/version.ts). */
 export function versionArg(argv: readonly string[] = process.argv.slice(2)): string {

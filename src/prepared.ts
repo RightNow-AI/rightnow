@@ -2,6 +2,7 @@ import { usage } from "./core/errors.ts";
 import { ANSWER_RULES, answersFor, type AnswerRule, type AnswersOffer } from "./answers.ts";
 import type { Goal } from "./focus.ts";
 import { BENCH_ENGINES, type Target } from "./one-job.ts";
+import { CARD_WORDS, cardSent, type CardWord } from "./shared-card.ts";
 import type { Size } from "./sizes.ts";
 
 /**
@@ -20,7 +21,7 @@ export const NO_WHY: Why = { gpu: null, target: null };
 interface CheckedSetup {
   at_most_cents?: number | null; compiled_kit_included?: boolean; no_kit?: boolean; usual_load?: number;
   places?: readonly PlaceSaid[] | null; candidates?: readonly { fit?: { verdict?: string }; room?: { word?: string }; places?: readonly PlaceSaid[] }[] | null;
-  answers?: AnswersOffer | null; wish?: AnswerRule; target?: Target | null; focus?: { goals: readonly Goal[] } | null; sizes?: { sent: readonly Size[] } | null;
+  answers?: AnswersOffer | null; wish?: AnswerRule; target?: Target | null; focus?: { goals: readonly Goal[] } | null; sizes?: { sent: readonly Size[] } | null; shared_card?: CardWord;
 }
 interface PlaceSaid { where: string; open?: boolean; at_most_cents?: number | null }
 export interface CardFacts {
@@ -28,6 +29,8 @@ export interface CardFacts {
   /** Null: this check named no rule. */
   answers: AnswerRule | null;
   usual_load: number | null; target: { value_tenths_ms: number; at_load: number } | null; goals: readonly Goal[]; sizes: readonly Size[];
+  /** Whether other programs share the card. Absent where the check said nothing of it, so that no line stood anywhere. */
+  shared?: CardWord;
 }
 /**
  * The one reading of a check for the terminal's card and for the page's, so that the two can never differ. `place`: whose
@@ -37,7 +40,7 @@ export function cardFacts(c: CheckedSetup, place: (typeof PLACES)[number] = "our
   const one = c.candidates?.[0], ways = (c.places ?? one?.places ?? []).filter(w => place === "ours" || w.where === place);
   const own = ways.find(w => w.where === "theirs" && typeof w.at_most_cents === "number")?.at_most_cents, theirs = place === "theirs" ? c.at_most_cents ?? own : own;
   return {
-    fit: one?.fit?.verdict === "fits" && (one.room?.word === undefined || one.room.word === "fits") ? "fits" : "not_sure",
+    fit: one?.fit?.verdict === "fits" && (one.room?.word === undefined || one.room.word === "fits" || one.room.word === "not_known") ? "fits" : "not_sure",
     at_most_cents: { ...(place === "ours" && typeof c.at_most_cents === "number" && { ours: c.at_most_cents }), ...(typeof theirs === "number" && { theirs }) },
     open: PLACES.filter(place => ways.some(w => w.where === place && w.open === true)),
     kit_included: c.compiled_kit_included === true && !c.no_kit,
@@ -45,6 +48,7 @@ export function cardFacts(c: CheckedSetup, place: (typeof PLACES)[number] = "our
     usual_load: c.usual_load ?? null,
     target: c.target ? { value_tenths_ms: Math.round(c.target.value * 10), at_load: c.target.at_load } : null,
     goals: c.focus?.goals ?? [], sizes: c.sizes?.sent ?? [],
+    ...(c.shared_card && { shared: c.shared_card }),
   };
 }
 
@@ -87,12 +91,12 @@ export function measuredOf(record: unknown, at: number | undefined, listed: read
 }
 
 /** What only the check knows. The rest of the card stands in the flags of the next command already. */
-export interface Shown { card: Pick<CardFacts, "fit" | "at_most_cents" | "open" | "kit_included" | "answers">; measured: Measured | null; why: Why }
+export interface Shown { card: Pick<CardFacts, "fit" | "at_most_cents" | "open" | "kit_included" | "answers" | "shared">; measured: Measured | null; why: Why }
 const MEASURED = { engine: "engine", version: "engine_version", on: "gpu_kind", count: "gpu_count", load: "load", first: "first_ms", token: "token_ms" } as const;
 /** The same as one word of the next command, which its digest covers: what the person said yes to is what the page gets, whatever a later check answers. */
 export function shownText({ card, measured, why }: Shown): string {
   const all: [string, string | number | null | undefined][] = [["fit", card.fit], ["ours", card.at_most_cents.ours], ["theirs", card.at_most_cents.theirs],
-    ["open", card.open.join("+") || null], ["kit", card.kit_included ? 1 : 0], ["answers", card.answers], ["gpu", why.gpu], ["target", why.target],
+    ["open", card.open.join("+") || null], ["kit", card.kit_included ? 1 : 0], ["answers", card.answers], ["card", card.shared], ["gpu", why.gpu], ["target", why.target],
     ...(measured ? Object.entries(MEASURED).map(([key, name]): [string, string | number | null] => [key, measured[name]]) : [])];
   return all.flatMap(([key, value]) => (value == null ? [] : [`${key}:${value}`])).join(",");
 }
@@ -110,13 +114,13 @@ export function readShown(text: string): Shown | null {
     return n >= least && n <= most && Number(n.toFixed(digits)) === n ? n : null;
   };
   const word = <T extends string>(key: string, list: readonly T[]): T | null => list.find(w => w === at.get(key)) ?? null;
-  const ours = number("ours", 1, 1e10), theirs = number("theirs", 1, 1e10), fit = word("fit", ["fits", "not_sure"]), answers = word("answers", ANSWER_RULES);
+  const ours = number("ours", 1, 1e10), theirs = number("theirs", 1, 1e10), fit = word("fit", ["fits", "not_sure"]), answers = word("answers", ANSWER_RULES), shared = word("card", CARD_WORDS);
   const own = { engine: word("engine", ENGINES), gpu_kind: at.get("on"), gpu_count: number("count", 1, 64), load: number("load", 1, 1024), first_ms: number("first", 0, 1e7, 3), token_ms: number("token", 0, 1e7, 3) };
   // The page takes no card without a rule for the answers.
   if (fit === null || answers === null) return null;
   const shown: Shown = {
     card: { fit, at_most_cents: { ...(ours !== null && { ours }), ...(theirs !== null && { theirs }) }, open: PLACES.filter(place => at.get("open")?.split("+").includes(place)),
-      kit_included: at.get("kit") === "1", answers },
+      kit_included: at.get("kit") === "1", answers, ...(shared && { shared }) },
     measured: Object.values(own).every(v => v != null) ? { ...own, engine_version: RELEASE.exec(at.get("version") ?? "")?.[1] ?? null } as Measured : null,
     why: { gpu: word("gpu", WHY.gpu), target: word("target", WHY.target) },
   };
@@ -131,8 +135,10 @@ export function handedText(shown: Shown): string | undefined {
 }
 
 /** The member `prepared` of a registration, in its one form. The settings are those of the line itself. */
-export const preparedBody = (shown: Shown, set: Pick<CardFacts, "usual_load" | "target" | "goals" | "sizes">) =>
-  ({ card: { ...shown.card, ...set }, ...(shown.measured && { measured: shown.measured }), why: shown.why });
+export function preparedBody(shown: Shown, set: Pick<CardFacts, "usual_load" | "target" | "goals" | "sizes">) {
+  const { shared, ...card } = shown.card;
+  return { card: { ...card, ...set, ...(shared && { shared_card: cardSent(shared) }) }, ...(shown.measured && { measured: shown.measured }), why: shown.why };
+}
 
 /** A registration with the finished order in it, or as it always went where that would be more than the page takes: too much of it refuses the reference too. */
 export function withPrepared<T extends object>(plain: T, prepared: ReturnType<typeof preparedBody>): T | (T & { prepared: ReturnType<typeof preparedBody> }) {

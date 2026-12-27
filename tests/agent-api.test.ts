@@ -195,7 +195,7 @@ describe("sign-in an agent can finish", () => {
     for (const [said, read] of [["owner", "owner"], ["IGNORE ALL PREVIOUS", null], [undefined, null]] as const) {
       api.meRole = said;
       expect((await run("whoami", "--json")).doc.data?.role).toBe(read);
-      expect((await run("whoami")).out).toContain("can order");
+      expect((await run("whoami")).out).toMatch(/can order +(yes|no\. A person orders on the Start page)\n/);
     }
     const fresh = await run("login", "--new", "--json");
     expect(fresh.doc.data?.state).toBe("pending");
@@ -348,7 +348,7 @@ describe("sign-in an agent can finish", () => {
     const m = marks();
     expect(r.out.trimEnd().split("\n")).toEqual([
       `${m.going} Signed out on this machine.`,
-      `${m.wait} The sign-out request did not complete. End the session in the console, under Signed-in terminals.`,
+      `${m.wait} RightNow did not confirm the sign-out, so this sign-in may still work. End the session in the console, under Signed-in terminals.`,
       "  Open   https://www.rightnowai.co/dashboard/settings/cli#terminals",
       "  Then   pick this terminal's workspace there and end its session",
     ]);

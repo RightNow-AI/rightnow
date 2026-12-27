@@ -292,6 +292,12 @@ describe("rightnow optimize", () => {
       else for (const words of ["One of these rules, and the check says which.", "As accurate as the original: ", "As accurate as your own server today: "]) expect(says).toContain(words);
       return row;
     });
+    // In an agent's shell the long rows of numbers are said in short, as over MCP: its host cuts a long answer off. A script keeps the list.
+    { const many = Array.from({ length: 64 }, (_, i) => i + 1);
+      const rows = async (env: object) => { api.catalogAnswer = { status: 200, body: { ...base, gpus: [{ kind: "z9", vendor: null, counts: many }] } }; return (await cli({ RIGHTNOW_TOKEN: TOKEN, ...env }, ["catalog", "--json"])).doc.data!.gpus as Record<string, unknown>[]; };
+      expect((await rows({}))[0]).toMatchObject({ counts: many, counts_text: "1 to 64" });
+      const short = (await rows({ CLAUDECODE: "1" }))[0]!;
+      expect([short.counts, short.counts_text]).toEqual([undefined, "1 to 64"]); }
     const text = async () => (await cli({ RIGHTNOW_TOKEN: TOKEN }, ["catalog"])).out;
     try {
       expect(saidOf(await read([{ ...exact, extra: "untrusted" }, near]))).toEqual([exact, near]);
@@ -1245,8 +1251,11 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
         // Followed from another folder, as an agent's next shell may be: its argv, then its arguments as an MCP host sends them.
         expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, n.argv.slice(1), elsewhere)).code, n.argv.join(" ")).toBe(0);
         expect((await cli({ RIGHTNOW_TOKEN: TOKEN }, [...argvOf(optimize, n.arguments), "--json"], elsewhere)).code, JSON.stringify(n.arguments)).toBe(0);
-        expect(api.checks).toHaveLength(1);
-        expect(api.orders).toEqual([api.checks[0], api.checks[0]]);
+        // With a measurement the first question goes out without it, and the second one is the order.
+        const measured = flags.includes("--yours-today");
+        expect(api.checks).toHaveLength(measured ? 2 : 1);
+        if (measured) expect(api.checks[0]).not.toHaveProperty("yours_today");
+        expect(api.orders).toEqual([api.checks.at(-1), api.checks.at(-1)]);
         // The target goes to RightNow as it was given: 12.5 in the check and the order.
         if (flags.includes("12.5")) expect((api.checks[0] as { target: { value: number } }).target.value).toBe(12.5);
       }

@@ -55,9 +55,14 @@ describe("rows", () => {
 
 describe("the host a sign-in names, as a claim", () => {
   test("each host by its own variable; a plain terminal names none", async () => {
-    const { hostLabel } = await import("../src/core/agent.ts");
+    const { agentHost, hostLabel } = await import("../src/core/agent.ts");
     expect(hostLabel({ CLAUDECODE: "1" })).toBe("Claude Code");
     expect(hostLabel({ CODEX_SANDBOX: "seatbelt" })).toBe("Codex");
+    // Without its sandbox Codex still gives its shell the number of the talk. A person's terminal has none, whatever Codex keeps on the machine.
+    for (const label of [hostLabel, agentHost]) {
+      expect(label({ CODEX_THREAD_ID: "0199-ab" })).toBe("Codex");
+      for (const own of [{ CODEX_THREAD_ID: "" }, { CODEX_HOME: "/data/.codex" }, { CODEX_API_KEY: "x", PATH: "/opt/codex/bin" }]) expect(label(own)).toBe(null);
+    }
     expect(hostLabel({ CURSOR_TRACE_ID: "abc", TERM_PROGRAM: "vscode" })).toBe("Cursor");
     expect(hostLabel({ TERM_PROGRAM: "vscode" })).toBe("VS Code");
     expect(hostLabel({})).toBe(null);

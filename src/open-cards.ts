@@ -5,9 +5,8 @@
  */
 import { GPU_KIND, gpuName } from "./one-job.ts";
 
-/** Far above every GPU type and kind of model there is: a longer list would be read as none. */
+/** Far above every GPU type there is: a longer list would be read as none. */
 const MOST = 4096, SHOWN = 6;
-const TASK = /^[a-z0-9-]{3,40}$/;
 /** A list in its own form, or null: half a list would be another answer. */
 const listOf = (v: unknown, most: number, form: RegExp): string[] | null =>
   Array.isArray(v) && v.length <= most && new Set(v).size === v.length && v.every(k => typeof k === "string" && form.test(k)) ? [...v] as string[] : null;
@@ -15,23 +14,13 @@ const listOf = (v: unknown, most: number, form: RegExp): string[] | null =>
 /** `own_cards_open` of a check: the person's own GPUs on which this very ask would start now, in RightNow's order. */
 export const ownCardsOpen = (v: unknown): string[] | null => { const kinds = listOf(v, MOST, GPU_KIND); return kinds?.length ? kinds : null; };
 
-/** What starts today, by RightNow's own list: tasks as Hugging Face names them, and the GPUs of each place. */
-export interface StartsNow { readonly starts_today?: readonly string[]; /** Those of them that start on the person's own GPUs, where RightNow says it place by place. */ readonly own_tasks?: readonly string[]; readonly starts_today_gpus?: { readonly ours: readonly string[]; readonly theirs: readonly string[] } }
+/** The GPUs of each place on which runs start today, by RightNow's own list. No kind of model stands beside them: whether one starts, its own check says. */
+export interface StartsNow { readonly starts_today_gpus?: { readonly ours: readonly string[]; readonly theirs: readonly string[] } }
 export function readStartsNow(b: Record<string, unknown>): StartsNow {
-  // The catalog says both place by place, an answer about one model gives the tasks as one list.
-  const places = (v: unknown, most: number, form: RegExp) => { const o = typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {}, ours = listOf(o.ours, most, form), theirs = listOf(o.theirs, most, form); return ours && theirs ? { ours, theirs } : null; };
-  const by = places(b.starts_today, MOST, TASK), tasks = by ? [...new Set([...by.theirs, ...by.ours])] : listOf(b.starts_today, MOST, TASK), gpus = places(b.starts_today_gpus, MOST, GPU_KIND);
-  return { ...(tasks && { starts_today: tasks }), ...(by?.theirs.length && { own_tasks: by.theirs }), ...(gpus && { starts_today_gpus: gpus }) };
+  const v = b.starts_today_gpus, o = typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : {}, ours = listOf(o.ours, MOST, GPU_KIND), theirs = listOf(o.theirs, MOST, GPU_KIND);
+  return ours && theirs ? { starts_today_gpus: { ours, theirs } } : {};
 }
 
-/** Tasks whose name says less than plain words do. Any other name is read as its own words, and one of a later day stands as it is. */
-const TASKS: Readonly<Record<string, string>> = {
-  "text-generation": "text generation", "image-classification": "image classification", "object-detection": "object detection", "image-segmentation": "image segmentation", "depth-estimation": "depth estimation",
-  "text-classification": "text classification", "token-classification": "token classification", "question-answering": "question answering", "video-classification": "video classification", "audio-classification": "audio classification",
-  "feature-extraction": "embeddings", "sentence-similarity": "sentence embeddings", "image-feature-extraction": "image feature extraction", "automatic-speech-recognition": "speech to text", "text-to-speech": "text to speech",
-  "text-to-image": "text to image", "image-to-image": "image to image", "image-to-text": "image to text", "image-text-to-text": "text from images and text", "text-to-video": "text to video", "text-to-audio": "text to audio",
-};
-export const taskName = (task: string): string => (Object.hasOwn(TASKS, task) ? TASKS[task]! : task);
 const some = (names: readonly string[]): string => names.slice(0, SHOWN).join(", ") + (names.length > SHOWN ? ` and ${names.length - SHOWN} more` : "");
 
 /**
@@ -40,12 +29,14 @@ const some = (names: readonly string[]): string => names.slice(0, SHOWN).join(",
  * where RightNow says nothing of it, or where nothing starts.
  */
 export function startsNowSay(now: StartsNow, theirs: boolean): string | null {
-  const tasks = now.starts_today ?? [], gpus = now.starts_today_gpus, own = theirs ? gpus?.theirs ?? [] : [], ours = gpus?.ours ?? [];
-  if (gpus && !gpus.ours.length && !gpus.theirs.length || !tasks.length && !own.length && !ours.length) return null;
-  return [tasks.length ? `What starts today: models for ${some(tasks.map(taskName))}.` : "Runs start today.", own.length ? `On your own GPUs: ${some(own.map(gpuName))}.` : "", ours.length ? `On GPUs that RightNow rents: ${some(ours.map(gpuName))}.` : "",
+  const gpus = now.starts_today_gpus, own = theirs ? gpus?.theirs ?? [] : [], ours = gpus?.ours ?? [];
+  if (!own.length && !ours.length) return null;
+  return ["Runs start today.", own.length ? `On your own GPUs: ${some(own.map(gpuName))}.` : "", ours.length ? `On GPUs that RightNow rents: ${some(ours.map(gpuName))}.` : "",
     "Whether one model starts, only its own check says."].filter(Boolean).join(" ");
 }
 
+/** For a person whose own GPU takes no run today: the ones that do, and where to go with one. "" where RightNow names none. */
+export const otherCardsSay = (kinds: readonly string[]): string => kinds.length === 0 ? "" : `On your own computers a run starts today on ${some(kinds.map(gpuName))}. If another computer of yours has one, run rightnow connect there.`;
 /** The very same run would start there. It says nothing of a gain. */
 export const ownCardsSay = (kinds: readonly string[]): string => `If you have ${kinds.length === 1 ? "this GPU" : "one of these GPUs"} yourself, the same run would start on it today: ${some(kinds.map(gpuName))}.`;
 /** Each check in next is one of those GPUs, the first two. */

@@ -83,7 +83,7 @@ export function wheelsOn(page: string, index: string, id: string, build: string)
   return out.sort((a, b) => a.url < b.url ? -1 : 1);
 }
 /** The list as it lies in the repository: one line for each wheel. */
-export const listText = (list: readonly Listed[]): string => `[\n${list.map(l => `  { "id": ${JSON.stringify(l.id)}, "builds": ${JSON.stringify(l.builds)}${l.wheels ? `, "wheels": [\n${l.wheels.map(w => `    ${JSON.stringify(w)}`).join(",\n")}\n  ]` : ""} }`).join(",\n")}\n]\n`;
+export const listText = (list: readonly Listed[]): string => `[\n${list.map(l => `  { "id": ${JSON.stringify(l.id)}, "builds": ${JSON.stringify(l.builds)}${l.makers ? `, "makers": ${JSON.stringify(l.makers)}` : ""}${l.wheels ? `, "wheels": [\n${l.wheels.map(w => `    ${JSON.stringify(w)}`).join(",\n")}\n  ]` : ""} }`).join(",\n")}\n]\n`;
 
 async function read(w: Omit<Wheel, "libraries">, id: string): Promise<Wheel> {
   const own = join(root, "tmp/publisher-builds", w.sha256.slice(0, 16)), to = join(own, "one.whl");
@@ -115,7 +115,7 @@ if (import.meta.main) {
       console.log(`${now.libraries.slice(0, 16)} ${decodeURIComponent(basename(now.url))}`);
       wheels.push(now);
     }
-    next.push({ id: l.id, builds: l.builds, ...(wheels.length > 0 && { wheels }) });
+    next.push({ id: l.id, builds: l.builds, ...(l.makers && { makers: l.makers }), ...(wheels.length > 0 && { wheels }) });
   }
   if (other.length > 0) { console.error(`Other libraries than the list says:\n${other.join("\n")}`); process.exit(1); }
   if (JSON.stringify(listOf(next)) !== JSON.stringify(next)) throw new Error("the list would not be in its form");

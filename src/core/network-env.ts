@@ -27,6 +27,18 @@ export function settleNetwork(env: Env = process.env): boolean {
 }
 
 /**
+ * Whether NO_PROXY sends `host` past the proxy, as curl and Bun read it: a comma list of names, each the host itself or
+ * a domain it sits under (a leading dot or none), with any port ignored; "*" for every host.
+ */
+export function bypassesProxy(host: string, noProxy: string): boolean {
+  const h = host.toLowerCase().replace(/\.$/, "");
+  return noProxy.split(",").map((e) => e.trim().toLowerCase().replace(/:\d+$/, "").replace(/^\*?\./, "")).some((e) => e === "*" || (e !== "" && (h === e || h.endsWith(`.${e}`))));
+}
+
+/** Whether an HTTPS request to `host` leaves this computer through a proxy. */
+export const throughProxy = (host: string, env: Env = process.env): boolean => !!(env.HTTPS_PROXY || env.https_proxy) && !bypassesProxy(host, env.NO_PROXY ?? env.no_proxy ?? "");
+
+/**
  * The user behind an open loopback connection of this machine, read by its port on Linux: `closed` when the table was
  * read and holds no open one, null when it cannot be read. Only state 01 (established) counts: Linux shows user 0 for a
  * connection its owner already closed, and one that was reset is gone, so another account could send and leave. A

@@ -1,0 +1,42 @@
+[
+  {
+    "maker": "nvidia",
+    "says": "NVIDIA",
+    "runtime": "CUDA",
+    "each": "/proc/driver/nvidia/gpus",
+    "card": {
+      "bus": [{ "file": "{each}/information", "line": "Bus Location" }],
+      "name": [{ "file": "{each}/information", "line": "Model" }]
+    },
+    "whole": { "module": [{ "file": "/sys/module/nvidia/version" }] }
+  },
+  {
+    "maker": "amd",
+    "says": "AMD",
+    "runtime": "ROCm",
+    "each": "/sys/class/kfd/kfd/topology/nodes",
+    "only": { "file": "{each}/properties", "line": "vendor_id", "is": "4098" },
+    "card": {
+      "target": [{ "file": "{each}/properties", "line": "gfx_target_version", "word": "gfx", "parts": [[10000, 10], [100, 16], [1, 16]] }],
+      "node": [{ "file": "{each}/properties", "line": "drm_render_minor" }],
+      "id": [{ "file": "{each}/gpu_id" }],
+      "memory": [
+        { "file": "{each}/mem_banks/0/properties", "line": "size_in_bytes", "unit": 1 },
+        { "file": "/sys/class/drm/renderD{node}/device/mem_info_vram_total", "unit": 1 }
+      ],
+      "used": [{ "file": "/sys/class/drm/renderD{node}/device/mem_info_vram_used", "unit": 1 }],
+      "bus": [{ "file": "/sys/class/drm/renderD{node}/device/uevent", "line": "PCI_SLOT_NAME" }],
+      "device": [{ "file": "/sys/class/drm/renderD{node}/device/device", "after": "0x" }],
+      "revision": [{ "file": "/sys/class/drm/renderD{node}/device/revision", "after": "0x" }],
+      "name": [
+        { "file": "/sys/class/drm/renderD{node}/device/product_name" },
+        { "file": "/usr/share/libdrm/amdgpu.ids", "line": "{device}, {revision},", "alone": true }
+      ]
+    },
+    "programs": { "each": "/sys/class/kfd/kfd/proc", "file": "{each}/vram_{id}" },
+    "whole": {
+      "module": [{ "file": "/sys/module/amdgpu/version" }],
+      "runtime": [{ "file": "/opt/rocm/.info/version" }]
+    }
+  }
+]

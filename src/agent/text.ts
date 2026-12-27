@@ -4,10 +4,12 @@ import never from "./never.md" with { type: "text" };
 import start from "./start.md" with { type: "text" };
 import path from "./path.md" with { type: "text" };
 import page from "./page.md" with { type: "text" };
+import web from "./web.md" with { type: "text" };
 import { MCP_CALL_WAIT_S, MCP_RUN_WAIT_MAX_S } from "../core/waits.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, npmChannel, packageNames, pypiChannel } from "../core/packages.ts";
 import { KIT_PAYER_RULE } from "../core/codes.ts";
 import { VERSION } from "../core/version.ts";
+import { callGuide } from "../models/road.ts";
 import { ownGuide } from "../own/road.ts";
 import { GATED } from "../signature.ts";
 
@@ -30,7 +32,7 @@ export const LOGIN_DISPLAY = [
 export const LOGIN_SHELL_WAIT = "While data.state is pending, run the latest human.after_they_pressed unchanged, and only once the owner says that they pressed Authorize. Stop on error or if it is missing. Continue only after data.state reads signed_in. data.state kit_key means RIGHTNOW_TOKEN holds a key for a server and no sign-in happened: use it only to pull kits.";
 
 /** One order in every text that starts an agent. The sign-in comes last, and only when it is asked for. */
-export const FIRST_ORDER = "The order is always the same: the preview (rightnow check with --dry-run), one yes to data.ask, the check, and a sign-in only when its answer asks for one, under that same yes.";
+export const FIRST_ORDER = "First the preview (rightnow check with --dry-run), one yes to data.ask, the check, then a sign-in only when its answer asks for one, under that same yes.";
 
 /** Where RightNow's site serves the guide. The prompt names this exact address. */
 export const GUIDE_URL = "https://www.rightnowai.co/agents/optimize.md";
@@ -49,7 +51,7 @@ export const forReader = (text: string, mcp: boolean): string => sourceText(text
 /** How long an agent over MCP waits before it hands back to the person, in every text that says it. */
 export const WAIT_IN_ALL = `for at most ${MCP_RUN_WAIT_MAX_S / 60} minutes in all`;
 /** Behind the install, for this very computer's GPU: one question in place of three. A release without that road says nothing of it. */
-export const ONE_QUESTION = "If the run is meant for this very computer's GPU, ask this one question instead, and part 1 of `rightnow guide --own` asks nothing again: \"May I install RightNow's command line here (its signature is checked first), read this computer's GPU and engine settings, and ask RightNow whether the model fits? That sends the model's name and this computer's GPU maker, name, number and memory, with its free memory and disk. You sign in yourself in your browser. It starts nothing and costs nothing.\" A no to one part is a no to that part alone: ask which part is fine and do no more.";
+export const ONE_QUESTION = "If the run is meant for this very computer's GPU, ask this one question instead, and part 1 of `rightnow guide --own` asks nothing again: \"May I install RightNow's command line here (its signature is checked first), read this computer's GPU and engine settings, and ask RightNow whether the model fits? That sends the model's name, this computer's GPU maker, name, type, number and memory, its free memory and disk, and as with every call the CLI's version and your system. You sign in yourself in your browser, and RightNow learns which coding agent I am. It starts nothing and costs nothing.\" A no to one part is a no to that part alone: ask which part is fine and do no more.";
 /** The one way to wait for a run over MCP. Its figures are the server's own. */
 export const MCP_WAIT = `Call rightnow_run {id, "workspace-id":WORKSPACE_ID, wait:true, until:"done"} again while data.settled is false, ${WAIT_IN_ALL}. ` +
   `One call waits at most ${MCP_CALL_WAIT_S} s. Then show data.run_url unchanged, say that the run goes on without this chat and that they can ask you again, and end your turn.`;
@@ -92,7 +94,7 @@ const READ_RULES = [
 
 // Keep the full disclosure beside the first sign-in, rather than repeating it in every guide step.
 const READ_DETAILS = [
-  "May I read this repository, this machine's GPUs and your engine's settings, and ask RightNow for a check? It sends the model's name and any commit you chose, your GPU types and counts, and your target if you gave one. With here as the GPU this computer's type and count go. For a GPU that RightNow does not list, its maker, name and memory go too, with the free memory and the free disk. Your own measured speeds go only if you add them. The check starts nothing and costs nothing.",
+  "May I read this repository, this machine's GPUs and your engine's settings, and ask RightNow for a check? It sends the model's name and any commit you chose, your GPU types and counts, and your target if you gave one. With here as the GPU this computer's type and count go. For a GPU that RightNow does not list, its maker, name, type and memory go too, with the free memory and the free disk. Your own measured speeds go only if you add them. The check starts nothing and costs nothing.",
   "Name the machine and selected files or packages. Leave unneeded reads out of the question. Plain doctor checks the local system, GPUs and engine. For detect, name the exact engine address first. It reads model information, version and metrics there and checks local GPUs.",
   "Explain once that authenticated calls use the current sign-in. RightNow receives the CLI version, OS and CPU architecture. The whoami and catalog reads cover the workspace, permissions and choices. Following a run sends its ID.",
   SIGN_IN_LABEL,
@@ -119,16 +121,17 @@ export const CHECK_CONSENT = [
   "Show the exact fields before check. If this check was not approved, ask to send those fields to RightNow first. For each new or changed detail, including a private model ID or new measurements, ask separately. \"One more detail would go to RightNow: DETAIL. May I send it?\"",
   "Never guess the model or send an unapproved value. If the check is declined, stop. Use --revision COMMIT (MCP revision) only for a commit the person chose. Keep all 40 lowercase hex characters with that model on each approved check and submission. Never infer it from a run or add it to a link. requested_revision records the request only. For a check, stop on revision_conflict or review_required true, even without an ID.",
   "Show data.unconfirmed_fits as unknown for those GPU types and counts. A price cannot confirm fit. data.yours_today_loads compares concurrency only. Never infer a target result from a matching load.",
-  "Show data.before_yes (else data.before_start) word for word, before funding or Start, even for a check alone. A check cannot confirm that the engine can run the model.",
-  "On check, data.at_most_cents is the estimated run limit in US cents. Show At most once, written as the CLI writes money: USD in front and two decimals. Divide cents by 100. If absent, say the price is unavailable. The owner reviews the final limit before Start. The price includes the kit if the run makes one, unless data.kit_payment says second_payment. Where it says none, the run brings no kit.",
+  "Show data.before_yes (else data.before_start) word for word once, before funding or Start, even for a check alone. A check cannot confirm that the engine can run the model.",
+  "On check, data.at_most_cents is the estimated run limit in US cents. Show At most once, written as the CLI writes money: USD in front and two decimals. Divide cents by 100. If absent, say the price is unavailable. The owner reviews the final limit before Start. Say: \"Your gain beside the original, and your kit if our kernels beat it.\" The price includes the kit if the run makes one, unless data.kit_payment says second_payment. Where it says none, the run brings no kit.",
   "When data.start_needs is present, stop. For hardware, ask which one GPU type and count to use. For target, ask for ms per token after the first, then for the requests at once. Ask one question at a time. Keep the other settings and any chosen revision. Show the changes and ask before a fresh check. Never substitute a direct order.",
   "For not_yet internal or why private_model, the model may be missing or private. Check the ID and revision with the person. Never ask for a token. For why not_read_without_sign_in, say that RightNow could not read it without a sign-in, and never that it is private.",
   "With data.no_token_target ask for no target and send none. On target_not_taken, run error.next after a yes.",
   "For high_load or outputs_not_offered, stop. Keep the target, load and hardware. With permission read catalog data.outputs. Match the requested outputs to their own max_load in requests at once. Null means no separate limit. Missing data.outputs means unknown. Never switch options, lower the load or retry silently. Ask before a changed check.",
+].join(" ") + "\n\n" + [
+  // Paragraphs of their own, so that no part of the guide grows past what one answer over MCP carries.
   "For listing_files, listing_extras, remote_code or pickle_weights, report a file issue. Never infer a bad model ID, a GPU problem or a need for code. Name a path or format issue only for why listing_paths or weights_format. Only why custom_code says the model configuration requests code.",
   "For hf_not_connected or hf_scope_missing, the account's owner connects Hugging Face in the console. Never ask for a Hugging Face token, accept one or put one in a command.",
 ].join(" ") + "\n\n" +
-  // A paragraph of its own, so that no part of the guide grows past what one answer over MCP carries.
   "For weights_gguf_only or weights_pickle_only, a run opens only .safetensors weights, and the repository has none: ask the person which model to check. Never convert weights. With packed_of RightNow names the original: show ask word for word and wait. Only after a yes run next, never another model by yourself.";
 
 export const MEASURE_CONSENT = "Ask separately before measuring each time. \"May I measure your engine at ADDRESS? It sends made-up requests and loads the GPU while it runs.\" State the loads, the time (about 7 minutes at most with the default loads, else up to --seconds for each), the requests that only warm the engine, one extra probe and any local output file before asking. That yes never covers sending measurements to RightNow. Report the request count and errors at each load, and data.notes word for word: they say what stands against a number. Treat the output length as fixed only when data.exact_length is true. Never infer missing token counts or application deadlines.";
@@ -313,9 +316,16 @@ export function pathStep(n: number, mcp = false): string | null {
 }
 
 /** The whole way on one page (page.md): what `rightnow guide` answers without a step. The steps are for what goes wrong. */
-const pageFor = (mcp: boolean) => forReader(page, mcp).replace("{{lend}}", ownGuide().page ? "You lend this computer if the run is on it, then press" : "You press").replace("{{theirs}}", ownGuide().page || "The check says the most a run there costs and whether it can start now. Say so.");
+const pageFor = (mcp: boolean) => forReader(page, mcp).replace("{{lend}}", ownGuide().page ? "If the run is on this computer, you lend it when asked. You press" : "You press").replace("{{theirs}}", ownGuide().page || "The check says the most a run there costs and whether it can start now. Say so.").replace("{{call}}", callGuide().page || "See if it is Python and one call holds several inputs.");
 export const PAGE: string = pageFor(false);
 export const MCP_PAGE: string = pageFor(true);
+
+/**
+ * The guide at GUIDE_URL (web.md): how to get the CLI, then the very page that `rightnow guide` answers with, and the names of
+ * the steps. An agent that finds us by a search reads this first, so it is one page too. Each step whole is in the binary
+ * alone (GUIDE). The release signs it as agent-guide.md, and `rightnow guide --check` holds the site's copy to it.
+ */
+export const WEB_GUIDE: string = sourceText(web).replace("{{page}}", () => PAGE.trimEnd()).replace("{{topics}}", GUIDE_TOPICS.map(([n, title]) => `${n}. ${title}`).join("\n"));
 
 // Keep the shared rules together. Group whole paragraphs roughly their size, as an answer carries them (a quotation mark
 // takes two characters there), without cutting sentences or assuming a particular tool host's limit. Preserve separators
@@ -344,15 +354,14 @@ export const NEVER: string = sourceText(never).trimEnd();
 export const LOCAL_GUIDE = [
   "Start with rightnow guide --json: data.guide is the whole way on one page.",
   FIRST_ORDER,
-  "For a longer step, find its number N in rightnow guide --help --json.",
-  "Read that step with rightnow guide --step N --json.",
-  "When an answer is not named there, read the whole step before you act: rightnow guide --step N --all --json.",
-  "If that is cut off, start again with rightnow guide --step N --part 1 --json.",
+  "For a longer step find N in rightnow guide --help --json and read rightnow guide --step N --json.",
+  "An answer not named there: read the step whole before you act, with --all.",
+  "Cut off: start again with rightnow guide --step N --part 1 --json.",
   "Read all parts in order with the same data.guide_sha256 before acting.",
 ].join(" ");
 
-/** The prompt a person pastes into a coding agent (prompt.md), with the Never lines in place. */
-export const START_PROMPT: string = permissions(sourceText(prompt)).replace("{{localGuide}}", LOCAL_GUIDE)
+/** The prompt a person pastes into a coding agent (prompt.md), with the Never lines in place. The page that it starts with holds the whole order. */
+export const START_PROMPT: string = permissions(sourceText(prompt)).replace("{{localGuide}}", LOCAL_GUIDE.replace(FIRST_ORDER, "Sign in only when an answer asks for it."))
   .replace("{{topics}}", GUIDE_TOPICS.map(([n, title]) => `${n}. ${title}`).join("\n")).replace("{{never}}", NEVER);
 
 /**

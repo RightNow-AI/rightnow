@@ -174,10 +174,10 @@ describe("rightnow run RUN --watch", () => {
       const first = await readRun(session, id);
       const io = ioFor(false, { out: false, err: false });
       const reads = api.seen.length;
-      io.watchDrain = async () => !io.outs.some(line => line.includes("Measuring stock"));
+      io.watchDrain = async () => !io.outs.some(line => line.includes("Measuring the original"));
       const clock = testClock(() => api.runAnswers.set(id, pullKit(id)));
       const result = await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
-      expect(io.outs.join("\n")).toContain("Measuring stock");
+      expect(io.outs.join("\n")).toContain("Measuring the original");
       expect(api.seen.slice(reads).map(q => q.path)).toEqual([`/optimizations/${id}/events`]);
       expect(result.exit).toBe("stopped");
       expect(result.next?.[0]?.arguments).toMatchObject({ id, watch: true });
@@ -481,18 +481,23 @@ test("a watch beside a piece of the run on this computer says what Ctrl-C does t
 });
 
 test("a person who has to press Authorize sees a line that moves, and what Ctrl-C does there with and without an order", async () => {
-  const shown = async (order: Io["order"], io = ioFor()) => {
+  const shown = async (order: Io["order"], io = ioFor(), seconds = 600, columns = 120) => {
     const t = liveTerm();
+    t.term.columns = () => columns;
     io.order = order;
-    const line = await onPersonsScreen([], () => authorizeWait(io, { term: t.term, ticker: t.ticker, env: XTERM.env }));
+    const line = await onPersonsScreen([], () => authorizeWait(io, seconds, { term: t.term, ticker: t.ticker, env: XTERM.env }));
     line?.stop();
     return line === null ? null : t.writes[0]!.replace(ERASED, "");
   };
-  expect(await shown("preparing")).toMatch(/^\S Waiting for you to press Authorize   0:00   Ctrl-C stops, nothing is ordered$/);
+  expect(await shown("preparing")).toMatch(/^\S Waiting for you to press Authorize, up to 10 minutes   0:00   Ctrl-C stops, nothing is ordered$/);
+  // The number is the wait's own, and a narrow window keeps it.
+  expect(await shown("preparing", ioFor(), 600, 80)).toMatch(/^\S Press Authorize, up to 10 minutes   0:00   Ctrl-C stops, nothing is ordered$/);
+  expect(await shown(undefined, ioFor(), 300, 80)).toMatch(/^\S Waiting for you to press Authorize, up to 5 minutes   0:00   Ctrl-C stops$/);
+  expect(await shown(undefined, ioFor(), 45)).toContain("up to 45 seconds");
   expect(await shown(undefined)).toMatch(/   0:00   Ctrl-C stops$/);
   // Nothing moves for --json, and nothing for a reader who is no person at a screen: they read the line of before.
   expect(await shown(undefined, ioFor(true))).toBeNull();
-  expect(authorizeWait(ioFor(), { term: liveTerm().term, env: XTERM.env })).toBeNull();
+  expect(authorizeWait(ioFor(), 600, { term: liveTerm().term, env: XTERM.env })).toBeNull();
 });
 
 test("the live line is cut by the cells a terminal shows, never inside a sign, and a screen of one cell gets none", () => {
@@ -711,7 +716,7 @@ describe("the run's stages in a watch", () => {
     expect(frames.get(50_000)).toContain("Preparing");
     expect(frames.get(60_000)).toContain("No change for 1 min");
     expect(frames.get(60_000)).toContain("Preparing");
-    expect(frames.get(80_000)).toContain("Measuring stock");
+    expect(frames.get(80_000)).toContain("Measuring the original");
     expect(frames.get(80_000)).not.toContain("No change");
     expect(io.lines.join("\n")).not.toContain("No change");
     expect(io.outs).toEqual([]);
@@ -747,15 +752,15 @@ describe("the run's stages in a watch", () => {
       const lines = [`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, "○ running, kit not ready", "○ machine away, kit not ready", ...AWAY, "○ running, kit not ready",
         "○ resting, kit not ready", "  Your machine rests until 2026-12-23 18:00 UTC.", "  The run goes on then, and resting costs nothing.", "✓ confirmed, kit ready"];
       const seen = await follow(false, { out: true, err: true });
-      expect(seen.io.lines.join("\n").split("\n").filter(line => !/^ {2}\S .*(Measuring stock|Finishing)/.test(line))).toEqual(lines);
-      expect(seen.frames.get(20)).toContain("Measuring stock");
+      expect(seen.io.lines.join("\n").split("\n").filter(line => !/^ {2}\S .*(Measuring the original|Finishing)/.test(line))).toEqual(lines);
+      expect(seen.frames.get(20)).toContain("Measuring the original");
       expect(seen.frames.get(70)).toContain("machine away");
-      expect(seen.frames.get(70)).not.toContain("Measuring stock");
-      expect(seen.frames.get(150)).toContain("Measuring stock");
+      expect(seen.frames.get(70)).not.toContain("Measuring the original");
+      expect(seen.frames.get(150)).toContain("Measuring the original");
       expect(seen.frames.get(190)).toContain("resting");
       // A log gets the same lines, each with its time, and an agent the closed word with each move.
       const piped = await follow(false, { out: false, err: false });
-      expect(piped.io.outs.join("\n").split("\n").map(line => line.replace(/^\d\d:\d\d:\d\d UTC {2}/, "")).filter(line => !/^ {2}\S .*(Measuring stock|Finishing)/.test(line))).toEqual(lines);
+      expect(piped.io.outs.join("\n").split("\n").map(line => line.replace(/^\d\d:\d\d:\d\d UTC {2}/, "")).filter(line => !/^ {2}\S .*(Measuring the original|Finishing)/.test(line))).toEqual(lines);
       const agent = await follow(true, { out: false, err: false });
       expect(agent.io.events.filter(e => e.event === "run_move").map(e => [e.state, e.own_state])).toEqual([["measuring", "away"], ["measuring", "working"], ["measuring", "resting"], ["confirmed", "ended"]]);
       expect([...agent.io.lines, ...agent.io.outs]).toEqual([]);
@@ -795,11 +800,11 @@ describe("the run's stages in a watch", () => {
   // Each stage by its page's phrase, never its code: kernel work reads Optimizing, and packaging and done, which share
   // Finishing, are one line.
   const tree = [
-    "  ✓ Waiting for a GPU     1x B200",
-    "  ✓ Preparing             2 min",
-    "  ✓ Measuring stock",
-    "  ✓ Optimizing            25 min",
-    "  ✓ Finishing             1 min 40 s",
+    "  ✓ Waiting for a GPU       1x B200",
+    "  ✓ Preparing               2 min",
+    "  ✓ Measuring the original",
+    "  ✓ Optimizing              25 min",
+    "  ✓ Finishing               1 min 40 s",
   ];
 
   test("a terminal draws a tree of finished stages under the run's line, in the server's order, with how long each took", async () => {
@@ -936,9 +941,9 @@ describe("the run's stages in a watch", () => {
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "○ running, kit not ready",
       ...tree.slice(0, 3),
-      "  ○ Optimizing            ~35 min left",
-      "  ○ Optimizing            failed",
-      "  ✗ Optimizing            6 min 40 s",
+      "  ○ Optimizing              ~35 min left",
+      "  ○ Optimizing              failed",
+      "  ✗ Optimizing              6 min 40 s",
       "✗ failed, kit none",
     ]);
     expect(r.exit).toBe("failed");
@@ -961,14 +966,14 @@ describe("the run's stages in a watch", () => {
     await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
     expect(io.lines).toEqual([]);
     expect(io.outs.filter((l) => l.includes("    ✓ "))).toEqual([
-      "09:00:00 UTC    ✓ Waiting for a GPU     1x B200",
-      "09:03:00 UTC    ✓ Preparing             2 min",
-      "09:06:40 UTC    ✓ Measuring stock",
-      "09:33:20 UTC    ✓ Optimizing            25 min",
-      "09:36:40 UTC    ✓ Finishing             1 min 40 s",
+      "09:00:00 UTC    ✓ Waiting for a GPU       1x B200",
+      "09:03:00 UTC    ✓ Preparing               2 min",
+      "09:06:40 UTC    ✓ Measuring the original",
+      "09:33:20 UTC    ✓ Optimizing              25 min",
+      "09:36:40 UTC    ✓ Finishing               1 min 40 s",
     ]);
     // The stage under way said once, by its phrase, and no step's word, on the list or off it.
-    expect(io.outs.filter((l) => l.includes("○ Optimizing"))).toEqual(["09:08:20 UTC    ○ Optimizing            ~35 min left"]);
+    expect(io.outs.filter((l) => l.includes("○ Optimizing"))).toEqual(["09:08:20 UTC    ○ Optimizing              ~35 min left"]);
     expect(io.outs.join("\n")).not.toMatch(/kernel|gemm/);
     api.eventsAnswers.delete(id);
   });
@@ -993,11 +998,11 @@ describe("the run's stages in a watch", () => {
     });
     const io = ioFor(false, { out: false, err: false });
     await watchRun({ session, id, first, io, clock, env: {}, platform: "linux" });
-    const said = io.outs.map((l) => l.slice(14)).filter((l) => /far below|Measuring stock|Optimizing|started again/.test(l));
+    const said = io.outs.map((l) => l.slice(14)).filter((l) => /far below|Measuring the original|Optimizing|started again/.test(l));
     expect(said).toEqual([
-      "  ✓ Measuring stock", "  Your target is far below what this GPU can do with this model. The work of this model alone takes about 96.5 ms.", "  ○ Optimizing",
+      "  ✓ Measuring the original", "  Your target is far below what this GPU can do with this model. The work of this model alone takes about 96.5 ms.", "  ○ Optimizing",
       expect.stringContaining("attempt 2: the run started again"),
-      "  ✓ Measuring stock", "  Your target is far below what this GPU can do with this model.", "  ○ Optimizing", expect.stringMatching(/✓ Optimizing/),
+      "  ✓ Measuring the original", "  Your target is far below what this GPU can do with this model.", "  ○ Optimizing", expect.stringMatching(/✓ Optimizing/),
     ]);
     api.eventsAnswers.delete(id);
   });
@@ -1243,11 +1248,11 @@ describe("the run's stages in a watch", () => {
     expect(list.add(read(ev("queued", "leased", "done", 0)))).toBe(true);
     expect(list.add(read(ev("queued", "leased", "done", 0)))).toBe(false);
     expect(list.finished(false)).toEqual([]);
-    expect(list.going()!.line).toBe("  ○ Waiting for a GPU     done");
+    expect(list.going()!.line).toBe("  ○ Waiting for a GPU       done");
     expect(list.going()).toBe(null);
     list.add(read(ev("nope", "x", "done", 5), ev("preparing", "model_checked", "started", 30)));
     expect(list.finished(false).map((f) => f.line)).toEqual(["  ✓ Waiting for a GPU"]);
-    expect(list.live("⠋", Date.parse(at(90)))).toBe("  ⠋ Preparing             1 min");
+    expect(list.live("⠋", Date.parse(at(90)))).toBe("  ⠋ Preparing               1 min");
     expect(list.finished(true).map((f) => f.line)).toEqual(["  ✓ Preparing"]);
     expect(list.live("⠋", Date.parse(at(90)))).toBe(null);
   });
@@ -1262,14 +1267,14 @@ describe("the run's stages in a watch", () => {
       return { running, stays: list.finished(false).map(f => f.line), last: list.live("⠋", t0 + 55_000), end: list.finished(true).map(f => f.line) };
     };
     const person = onPersonsScreen([], steps), other = steps();
-    expect(person.running).toBe("  ⠋ Preparing             14 s");
-    expect(person.stays).toEqual(["  ✓ Preparing             14 s"]);
-    expect(person.last).toBe("  ⠋ Finishing             26 s");
-    expect(person.end).toEqual(["  ✓ Finishing             26 s"]);
+    expect(person.running).toBe("  ⠋ Preparing               14 s");
+    expect(person.stays).toEqual(["  ✓ Preparing               14 s"]);
+    expect(person.last).toBe("  ⠋ Finishing               26 s");
+    expect(person.end).toEqual(["  ✓ Finishing               26 s"]);
     // Everybody else keeps the time between a step's own first and last event.
-    expect(other.stays).toEqual(["  ✓ Preparing             9 s"]);
-    expect(other.last).toBe("  ⠋ Finishing             done  41 s");
-    expect(other.end).toEqual(["  ✓ Finishing             26 s"]);
+    expect(other.stays).toEqual(["  ✓ Preparing               9 s"]);
+    expect(other.last).toBe("  ⠋ Finishing               done  41 s");
+    expect(other.end).toEqual(["  ✓ Finishing               26 s"]);
   });
 
   test("the live line's estimate counts down from its step, and says nothing once it has run out", () => {
@@ -1277,14 +1282,14 @@ describe("the run's stages in a watch", () => {
     list.add([ev("kernel_work", "kernel_candidate_tested", "started", 0, { eta_s: 1800 })].map(readEvent));
     const t0 = Date.parse(at(0));
     const min = 60_000;
-    expect(list.live("⠋", t0)).toBe("  ⠋ Optimizing            ~30 min left  0 s");
-    expect(list.live("⠋", t0 + 25 * min)).toBe("  ⠋ Optimizing            ~5 min left  25 min");
-    expect(list.live("⠋", t0 + 29.5 * min)).toBe("  ⠋ Optimizing            under a minute left  29 min 30 s");
-    expect(list.live("⠋", t0 + 45 * min)).toBe("  ⠋ Optimizing            45 min");
+    expect(list.live("⠋", t0)).toBe("  ⠋ Optimizing              ~30 min left  0 s");
+    expect(list.live("⠋", t0 + 25 * min)).toBe("  ⠋ Optimizing              ~5 min left  25 min");
+    expect(list.live("⠋", t0 + 29.5 * min)).toBe("  ⠋ Optimizing              under a minute left  29 min 30 s");
+    expect(list.live("⠋", t0 + 45 * min)).toBe("  ⠋ Optimizing              45 min");
     // A clock behind the server's counts no time gone.
-    expect(list.live("⠋", t0 - 5 * min)).toBe("  ⠋ Optimizing            ~30 min left  0 s");
+    expect(list.live("⠋", t0 - 5 * min)).toBe("  ⠋ Optimizing              ~30 min left  0 s");
     // The line that stays carries its own time, so it keeps the estimate as the step sent it.
-    expect(list.going()!.line).toBe("  ○ Optimizing            ~30 min left");
+    expect(list.going()!.line).toBe("  ○ Optimizing              ~30 min left");
   });
 });
 
@@ -1325,5 +1330,27 @@ describe("the live line (core/live.ts)", () => {
     old.ticks[0]!();
     expect(old.writes).toEqual(["\r\u001b[2K| waiting", "\r\u001b[2K/ waiting"]);
     plain.stop();
+  });
+
+  test("the time in it stands whole or not at all, at every width, with what Ctrl-C does behind it and without", () => {
+    const stop = "Ctrl-C stops, nothing is ordered", again = "Ctrl-C twice ends this paid run for good";
+    const shown = (cols: number, text: string, end?: string): string => {
+      const t = liveTerm(cols), line = liveLine(person, { ...XTERM, term: t.term, ticker: t.ticker });
+      line.set(() => text, end === undefined ? undefined : () => end);
+      const said = t.writes.at(-1)!.slice(ERASED.length);
+      line.stop();
+      return said;
+    };
+    const waits = "  ⠋ Tuning your model  12 min  no change for 2 min";
+    expect([40, 60, 80, 100].map(cols => shown(cols, waits))).toEqual(["  ⠋ Tuning your model  12 min", waits, waits, waits]);
+    expect([60, 80, 100].map(cols => shown(cols, waits, again))).toEqual([`  ⠋ Tuni  12 min   ${again}`, `  ⠋ Tuning your model  12 min   ${again}`, `${waits}   ${again}`]);
+    // Too narrow for both: what a press does stands alone, as ever.
+    expect(shown(40, waits, again)).toBe(again.slice(0, 39));
+    for (const end of [undefined, stop, again]) for (let cols = 24; cols <= 120; cols++) for (const time of ["2 min", "59 min", "1 h 3 min"]) {
+      const said = shown(cols, `  ⠋ Tuning your model  12 min  no change for ${time}`, end);
+      expect(Bun.stringWidth(said)).toBeLessThan(cols);
+      const left = said.replace(end ?? "", "").trimEnd();
+      expect(left === (end ?? "").slice(0, cols - 1).trimEnd() || !/no|\d/.test(left) || left.endsWith(`  12 min  no change for ${time}`) || left.endsWith("  12 min"), `${cols}: ${said}`).toBe(true);
+    }
   });
 });

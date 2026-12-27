@@ -108,14 +108,15 @@ export function workUnsafe(work: string): CliError {
   );
 }
 
-/** `what` is the one thing in the kit folder that is not this user's alone, by its name. Without it, it is the folder itself. */
-export function kitFolderUnsafe(what?: string): CliError {
+/** `what` is the one thing in the kit folder that is not this user's alone, by its name, and `file` its place there. Without them, it is the folder itself. */
+export function kitFolderUnsafe(what?: string, file?: string): CliError {
   return new CliError(
     "kit_folder_unsafe",
     what ? `In the kit folder, ${what} belongs to another user or other users can change it, so nothing was run.`
       : "The kit folder belongs to another user or other users can change it, so nothing was run.",
     "refused",
     "Pull the kit again with `rightnow kit pull RUN_ID --dir KIT_HOME --no-send` into a folder only you can write to.",
+    file === undefined ? undefined : { data: { reason: "files_differ", differ: [{ file, what: "not_yours_alone" }] } },
   );
 }
 

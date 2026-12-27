@@ -33,9 +33,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.29 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.32 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.29" or "v2.6.29".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.32" or "v2.6.32".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -68,6 +68,11 @@
 #                                SHA256SUMS.sshsig
 #                                THIRD-PARTY-NOTICES.txt
 #
+# and, for Linux and Windows, each program once more as <name>.gz: gzip of
+# exactly the program. It is taken only from the default release source, only
+# when SHA256SUMS lists it and its signature held, and what it opens to is held
+# to the program's own line. Everything else gets the program whole.
+#
 # SHA256SUMS is coreutils format: one "<64 lowercase hex>  <artifact>" line per
 # artifact. If a build is missing from a release, the machine that needs it
 # gets a refusal naming the exact file, which is the correct outcome. Installing
@@ -95,6 +100,12 @@
 # same thing as the download being tamper proof, and this installer does not
 # claim that.
 
+# Everything below is one function, and the last line of this file calls it. A
+# shell runs a script from a pipe as its lines arrive, so a download that broke
+# off would otherwise run as far as it came. This way it runs nothing: what is
+# missing always holds the end of the last line. That line stands in braces, so
+# even a part of it is no command, and no line end follows it.
+main() {
 set -eu
 
 # pipefail is not in POSIX sh. dash does not have it, bash, ksh, zsh and
@@ -105,7 +116,7 @@ if (set -o pipefail 2>/dev/null); then set -o pipefail; fi
 
 DOWNLOAD_BASE_DEFAULT="https://releases.rightnowai.co/rightnow-cli"
 # What a person behind a company proxy can do about a download that did not arrive.
-BLOCKED_HINT="Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com."
+BLOCKED_HINT="Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use kits.rightnowai.co and storage.googleapis.com."
 OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/optimizations/cli"
 
 # The minimum version for official releases and mirrors. The `latest` file is not
@@ -114,11 +125,13 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.29"
+MIN_RELEASE="2.6.32"
 # The free space an install takes, in MB, for the one sentence that says a disk
 # is full. The release names no sizes, so this is a constant: the largest build
-# of 2.6.29 is 85 MB and most are 80, plus a little room to grow.
+# of 2.6.32 is 85 MB and most are 80, plus a little room to grow.
 NEEDED_MB=90
+# The same with the packed program lying beside the opened one for a moment.
+PACKED_NEEDED_MB=140
 BINARY_NAME="rightnow"
 NOTICES_NAME="THIRD-PARTY-NOTICES.txt"
 
@@ -133,6 +146,7 @@ server_answer=""
 signature_checker=""
 download_headers=""
 staged_path=""
+packed_path=""
 staged_notices_path=""
 staged_dir=""
 notices_backup_path=""
@@ -250,6 +264,7 @@ cleanup() {
 	if [ -n "$staged_path" ] && [ -e "$staged_path" ]; then
 		rm -f "$staged_path"
 	fi
+	if [ -n "$packed_path" ]; then rm -f "$packed_path"; fi
 	if [ -n "$staged_dir" ] && [ -d "$staged_dir" ]; then
 		rmdir "$staged_dir" 2>/dev/null ||
 			printf 'rightnow install: could not remove the staging folder %s\n' "$staged_dir" >&2
@@ -264,7 +279,7 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.29" or "v2.6.29". Default: newest.
+  --version VALUE       Release to install, "2.6.32" or "v2.6.32". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, such as linux-x64. Default: detected.
@@ -276,7 +291,7 @@ or in PowerShell: irm https://www.rightnowai.co/cli/install.ps1 | iex
 
 Use outbound HTTPS on port 443. The installer comes from www.rightnowai.co
 and downloads the program from releases.rightnowai.co. Sign-in and API
-requests use www.rightnowai.co. Kit downloads use storage.googleapis.com.
+requests use www.rightnowai.co. Kit downloads use kits.rightnowai.co and storage.googleapis.com.
 Allow only the hosts you need. Never share a signed download link.
 
 The same values are read from RIGHTNOW_VERSION, RIGHTNOW_INSTALL_DIR,
@@ -314,7 +329,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.29."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.32."
 		version_req="$2"
 		shift
 		;;
@@ -1260,7 +1275,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.29"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.32"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1285,7 +1300,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.29" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.32" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -1373,7 +1388,7 @@ fi
 prepare_signature_check
 
 # An install that was killed outright (kill -9, a machine that went down) leaves
-# its staging folder behind, with up to 90 MB in it. Takes away only a folder this
+# its staging folder behind, with up to 140 MB in it. Takes away only a folder this
 # script made: the exact name that mktemp gives below, a real folder and no link,
 # of this user, older than a day. A download still running is never that old: at
 # the lowest speed that download lets pass it takes less than a day. +1 is more
@@ -1385,8 +1400,8 @@ remove_left_overs() {
 		case "${left_over#"${install_dir}/.${BINARY_NAME}.download."}" in *[!0-9A-Za-z]*) continue ;; esac
 		[ ! -L "$left_over" ] && [ -d "$left_over" ] || continue
 		[ -n "$(find "$left_over" -prune -type d -user "$(id -u)" -mtime +1 -print 2>/dev/null || true)" ] || continue
-		[ -z "$(find "$left_over" ! -path "$left_over" ! -name "$BINARY_NAME" ! -name "${BINARY_NAME}.exe" ! -name "$NOTICES_NAME" -print 2>&1 || echo unknown)" ] || continue
-		rm -f "${left_over:?}/${BINARY_NAME:?}" "${left_over:?}/${BINARY_NAME:?}.exe" "${left_over:?}/${NOTICES_NAME:?}" 2>/dev/null || true
+		[ -z "$(find "$left_over" ! -path "$left_over" ! -name "$BINARY_NAME" ! -name "${BINARY_NAME}.exe" ! -name "${BINARY_NAME}.gz" ! -name "$NOTICES_NAME" -print 2>&1 || echo unknown)" ] || continue
+		rm -f "${left_over:?}/${BINARY_NAME:?}" "${left_over:?}/${BINARY_NAME:?}.exe" "${left_over:?}/${BINARY_NAME:?}.gz" "${left_over:?}/${NOTICES_NAME:?}" 2>/dev/null || true
 		rmdir "${left_over:?}" 2>/dev/null || true
 	done
 }
@@ -1404,36 +1419,97 @@ staged_dir="$(mktemp -d "${install_dir}/.${BINARY_NAME}.download.XXXXXX")" ||
 staged_path="${staged_dir}/${BINARY_NAME}${exe_suffix}"
 ( set -C; : >"$staged_path" ) || die "could not create ${staged_path}."
 
+# A release also serves its programs packed, as gzip of exactly the program, and
+# SHA256SUMS lists both. Packed, less than half has to arrive. That road is taken
+# only for an official release, where gzip works here and both fit on the disk.
+# Everywhere else, and for a mirror, the program arrives whole as it always did.
+can_open_packed() {
+	[ "$source_is_release" = yes ] || return 1
+	# A person's GZIP variable holds switches for gzip, and none belongs here.
+	[ "$( (unset GZIP; printf rightnow | gzip -c | gzip -dc | head -c 8) 2>/dev/null || true)" = rightnow ] || return 1
+	room_mb="$(free_mb "$install_dir")"
+	[ "${room_mb:-0}" -ge "$PACKED_NEEDED_MB" ]
+}
+
 # The one line of the download. It names the build, so a log says which one this machine got.
 say_dim "  Downloading ${artifact}"
 waiting=1
-if download "${source_base}/${artifact}" "$staged_path" progress; then :; else
-	transfer=$?
-	die_for_transfer "$transfer" "$install_dir" "$NEEDED_MB" "pick another folder with --install-dir"
-	if [ "$transfer" -eq 22 ] && file_is_missing "${source_base}/${artifact}"; then
-		if [ -n "$version_req" ]; then other_version="Check the version, or leave it out for the newest one. "; else other_version=""; fi
-		die "this release has no build for ${target}." \
-			"There is no file at ${source_base}/${artifact}" \
-			"${other_version}Nothing has been installed." "$OTHER_WAY_HINT"
+
+# The signed list comes first here: nothing packed is opened before the release
+# key's signature held and the packed bytes are the ones that the list names.
+# Where the list does not arrive, the road below asks again and gives the reason.
+list_checked=no
+packed_sha=""
+if can_open_packed && download "${source_base}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" quiet 2>/dev/null; then
+	verify_release_signature "${tmp_dir}/SHA256SUMS"
+	list_checked=yes
+	# On a terminal that answer took the line of the download away, and the download only starts now.
+	if [ "$live" = yes ]; then
+		say_dim "  Downloading ${artifact}"
+		waiting=1
 	fi
-	die "could not download ${artifact}" \
-		"from ${source_base}/${artifact}" \
-		"${server_answer:+The server answered ${server_answer}. }Nothing has been installed." \
-		"$BLOCKED_HINT" "$OTHER_WAY_HINT"
+	if [ "$signature_checked" = yes ]; then packed_sha="$(manifest_checksum "${artifact}.gz" "${tmp_dir}/SHA256SUMS" | tr 'ABCDEF' 'abcdef')"; fi
+	case "$packed_sha" in *[!0-9a-f]*) packed_sha="" ;; esac
+	if [ "${#packed_sha}" -ne 64 ]; then packed_sha=""; fi
 fi
 
-if download "${source_base}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" quiet; then :; else
-	die_for_transfer "$?" "${tmp_dir%/*}" 1 "point TMPDIR at another folder"
-	die "could not download SHA256SUMS from ${source_base}/SHA256SUMS" \
-		"Without it the binary cannot be verified, so nothing has been installed."
+opened=no
+if [ -n "$packed_sha" ]; then
+	packed_path="${staged_dir}/${BINARY_NAME}.gz"
+	( set -C; : >"$packed_path" ) || die "could not create ${packed_path}."
+	if download "${source_base}/${artifact}.gz" "$packed_path" progress; then
+		actual_sha="$(sha256_of "$packed_path" | tr 'ABCDEF' 'abcdef')"
+		if [ "$actual_sha" != "$packed_sha" ]; then
+			die "checksum mismatch on ${artifact}.gz. Nothing has been installed." \
+				"expected  ${packed_sha}" \
+				"got       ${actual_sha}" \
+				"The download is damaged or it is not the file the release published." \
+				"Try again, and if it happens twice do not use the file."
+		fi
+		# No more than download lets through comes out, whatever the file says
+		# of itself. What came out is held to the program's own hash below.
+		if (unset GZIP; gzip -dc <"$packed_path" | head -c 536870912) >"$staged_path" 2>/dev/null && [ -s "$staged_path" ]; then opened=yes; fi
+	else
+		transfer=$?
+		if [ "$transfer" -eq 18 ]; then die_for_transfer "$transfer" "$install_dir" "$PACKED_NEEDED_MB" "pick another folder with --install-dir"; fi
+	fi
+	rm -f "$packed_path"
+	packed_path=""
 fi
 
-# Authenticate the manifest before reading a single hash out of it. Nothing
-# below this line is trustworthy on its own: SHA256SUMS arrives from the same
-# place as the binary, so an attacker able to swap the binary can swap its
-# recorded hash to match. The signature is what makes the checksum mean
-# something, which is why it is checked first.
-verify_release_signature "${tmp_dir}/SHA256SUMS"
+# Whole: what every mirror and every machine without gzip gets, and what is left
+# where the packed form did not come or did not open.
+if [ "$opened" = no ]; then
+	if download "${source_base}/${artifact}" "$staged_path" progress; then :; else
+		transfer=$?
+		die_for_transfer "$transfer" "$install_dir" "$NEEDED_MB" "pick another folder with --install-dir"
+		if [ "$transfer" -eq 22 ] && file_is_missing "${source_base}/${artifact}"; then
+			if [ -n "$version_req" ]; then other_version="Check the version, or leave it out for the newest one. "; else other_version=""; fi
+			die "this release has no build for ${target}." \
+				"There is no file at ${source_base}/${artifact}" \
+				"${other_version}Nothing has been installed." "$OTHER_WAY_HINT"
+		fi
+		die "could not download ${artifact}" \
+			"from ${source_base}/${artifact}" \
+			"${server_answer:+The server answered ${server_answer}. }Nothing has been installed." \
+			"$BLOCKED_HINT" "$OTHER_WAY_HINT"
+	fi
+fi
+
+if [ "$list_checked" = no ]; then
+	if download "${source_base}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" quiet; then :; else
+		die_for_transfer "$?" "${tmp_dir%/*}" 1 "point TMPDIR at another folder"
+		die "could not download SHA256SUMS from ${source_base}/SHA256SUMS" \
+			"Without it the binary cannot be verified, so nothing has been installed."
+	fi
+
+	# Authenticate the manifest before reading a single hash out of it. Nothing
+	# below this line is trustworthy on its own: SHA256SUMS arrives from the same
+	# place as the binary, so an attacker able to swap the binary can swap its
+	# recorded hash to match. The signature is what makes the checksum mean
+	# something, which is why it is checked first.
+	verify_release_signature "${tmp_dir}/SHA256SUMS"
+fi
 
 # GNU writes "<hash>  <name>", and in binary mode "<hash> *<name>". Match both,
 # and match only the exact artifact name so that "rightnow-linux-x64" can never
@@ -1951,3 +2027,5 @@ fi
 say ""
 say "  Next, type:  ${run}"
 if [ "$name_in_new" = yes ]; then say "  In a new terminal, ${BINARY_NAME} is enough."; fi
+}
+{ main "$@"; }

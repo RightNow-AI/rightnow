@@ -204,7 +204,7 @@ export function agentNow(w: AgentWork): string {
 export function agentLasts(w: AgentWork): string | null {
   if (w.kit) return null;
   if (w.state === "starting") return "This takes a few minutes. A large model can take 20.";
-  if (w.state === "measuring") return "This takes a few minutes.";
+  if (w.state === "measuring") return "This can take half an hour or more.";
   if (w.state === "working") return "A new try comes every few minutes.";
   if (w.state === "judging") return "We measure it beside yours, on a machine of its own." + (w.check_minutes !== null ? ` This takes up to ${n(w.check_minutes)} ${w.check_minutes === 1 ? "minute" : "minutes"}.` : "");
   return w.state === "packing" && !w.kit ? "This takes a few seconds." : null;

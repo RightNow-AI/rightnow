@@ -80,14 +80,14 @@ interface Origin {
  * A kit that changed since it was pulled. Once the signature has verified, the hint is the exact pull that mends it:
  * `kit pull` moves the changed folder aside and downloads the kit again in its place. Before that `at` is the folder.
  */
-function changed(what: string, at: Origin | string): CliError {
-  const message = `The kit folder does not match its signed list: ${what}.`;
+function changed(what: string, at: Origin | string, one?: Wrong): CliError {
+  const message = `The kit folder does not match its signed list: ${what}.`, data = one && { reason: "files_differ", differ: [one] };
   if (typeof at === "string") {
     const { words, next } = again(at);
-    return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. ${words}`, { next: [next] });
+    return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. ${words}`, { next: [next], data });
   }
   const next = nextStep(["kit", "pull"], { name: "id", value: at.runId }, { dir: at.home, "expect-kit": at.kitId, "no-send": true });
-  return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. ${basename(at.root) === "kit-" + at.kitId ? "This folder is kept: the download moves it aside." : "This folder stays as it is."} Download the kit again: ${nextLine(next, true)}`, { next: [next] });
+  return new CliError("kit_changed", message, "refused", `${TAMPERED} Nothing was run. ${basename(at.root) === "kit-" + at.kitId ? "This folder is kept: the download moves it aside." : "This folder stays as it is."} Download the kit again: ${nextLine(next, true)}`, { next: [next], data });
 }
 
 /** The person's runs, each with its ID: the step where nothing on this machine can name the run. */
@@ -168,6 +168,9 @@ function noList(root: string, named: boolean): CliError {
 interface Differs { file: string; what: "missing" | "size" | "bytes" | "permission" | "unreadable" }
 const DIFFERS: Readonly<Record<Differs["what"], string>> = { missing: "is missing", size: "has another size", bytes: "has other bytes", permission: "lost its run permission", unreadable: "cannot be read by this user" };
 
+/** The one thing that ended the reading of a kit folder at once, by its place in the kit (shownEntry). */
+interface Wrong { file: string; what: Differs["what"] | "link" | "not_a_file" | "not_a_folder" | "not_yours_alone" | "too_large" }
+
 /** A line of a kit's own start script that keeps a cache in the kit folder, as an older kit's README starts it by hand. */
 const OWN_CACHE = /^export [A-Z_]*CACHE[A-Z_]*="(?:\$\{[A-Z_]+:-)?\$KIT\/([A-Za-z0-9_-]{1,64})\}?"$/gm;
 /**
@@ -214,17 +217,17 @@ function there(path: string, owner: Owner): boolean {
 /** Whether the file system refused to let this user read a file: its rights are shut, which is neither a full disk nor a program that holds it. */
 const mayNotRead = (e: unknown): boolean => ["EACCES", "EPERM"].includes((e as NodeJS.ErrnoException | null)?.code ?? "");
 
-/** `what` is the word of a refusal: a file of the kit by its own name, as a person may read it (shownEntry). */
-function regular(path: string, what: string, owner: Owner, at: Origin | string): number {
+/** `file` is its place in the kit, as a person may read it (shownEntry), and `what` the words for it in a refusal. */
+function regular(path: string, file: string, owner: Owner, at: Origin | string, what = file): number {
   let st: Entry;
   try {
     st = owner.lstat(path);
   } catch {
-    throw changed(`${what} is missing`, at);
+    throw changed(`${what} is missing`, at, { file, what: "missing" });
   }
-  if (st.isSymbolicLink()) throw changed(`${what} is a link`, at);
-  if (!st.isFile()) throw changed(`${what} is not a file`, at);
-  if (!onlyMine(st, owner)) throw kitFolderUnsafe(what);
+  if (st.isSymbolicLink()) throw changed(`${what} is a link`, at, { file, what: "link" });
+  if (!st.isFile()) throw changed(`${what} is not a file`, at, { file, what: "not_a_file" });
+  if (!onlyMine(st, owner)) throw kitFolderUnsafe(what, file);
   return st.size;
 }
 
@@ -381,6 +384,8 @@ interface SignedList {
 type SoldList = SignedList & { manifest: Manifest };
 const sold = (l: SignedList): l is SoldList => !isStepList(l.manifest);
 
+/** The two files of ours that lie hidden in a kit folder, in the words of a refusal. */
+const THE_LIST = `the signed list (${MANIFEST_FILE})`, THE_SIGNATURE = `the signature (${SIGNATURE_FILE})`;
 /** The kit folder, its owner, the folders above it, and its signed list against a pinned key (or `signed`, kit pull's). */
 function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Owner, signed?: KitSignature): SignedList {
   const given = resolve(pathArg(dir));
@@ -414,26 +419,26 @@ function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Ow
   if (!onlyMine(top, owner)) throw kitFolderUnsafe();
   // Another account that can rename the kit folder could put its own in its place after the check below.
   if (!foldersAboveSafe(dirname(root), owner)) throw kitAboveUnsafe();
-  if (regular(mPath, "the signed list", owner, root) > MAX_MANIFEST) throw changed("the signed list is too large", root);
+  if (regular(mPath, MANIFEST_FILE, owner, root, THE_LIST) > MAX_MANIFEST) throw changed(`${THE_LIST} is too large`, root, { file: MANIFEST_FILE, what: "too_large" });
   let sig: { key_id?: unknown; signature?: unknown } | KitSignature;
   if (signed) {
     sig = signed;
   } else {
-    regular(sPath, "the signature", owner, root);
+    regular(sPath, SIGNATURE_FILE, owner, root, THE_SIGNATURE);
     try {
       sig = JSON.parse(readFileSync(sPath, "utf8"));
     } catch {
-      throw changed("the signature is not readable", root);
+      throw changed(`${THE_SIGNATURE} is not readable`, root, { file: SIGNATURE_FILE, what: "unreadable" });
     }
   }
   let text: string;
   try {
     text = readFileSync(mPath, "utf8");
   } catch (e) {
-    if (mayNotRead(e)) throw changed("the signed list cannot be read by this user", root);
+    if (mayNotRead(e)) throw changed(`${THE_LIST} cannot be read by this user`, root, { file: MANIFEST_FILE, what: "unreadable" });
     throw e;
   }
-  if (typeof sig?.key_id !== "string" || typeof sig?.signature !== "string") throw changed("the signature is not readable", root);
+  if (typeof sig?.key_id !== "string" || typeof sig?.signature !== "string") throw changed(`${THE_SIGNATURE} is not readable`, root, { file: SIGNATURE_FILE, what: "unreadable" });
   try {
     verifyManifest(Buffer.from(text, "utf8"), sig.signature, sig.key_id, keys);
   } catch (e) {
@@ -442,7 +447,7 @@ function openList(dir: string, keys: Readonly<Record<string, string>>, owner: Ow
     // The list in this folder is not the one RightNow signed. That is the gravest thing a check can find, never a bad line.
     if (e instanceof CliError && e.code === "kit_signature_bad" && !signed) {
       const { words, next } = again(root);
-      throw new CliError(e.code, "The signed list in this folder is not the one RightNow signed.", e.exit, `${TAMPERED} Nothing was run. ${words}`, { next: [next] });
+      throw new CliError(e.code, `The signed list in this folder is not the one RightNow signed: ${MANIFEST_FILE} was changed, or its signature ${SIGNATURE_FILE}.`, e.exit, `${TAMPERED} Nothing was run. ${words}`, { next: [next] });
     }
     throw e;
   }
@@ -476,14 +481,14 @@ async function checkFiles(l: SignedList, owner: Owner, files: readonly Manifest[
         continue;
       }
       const folder = shownEntry(relative(root, d).replaceAll("\\", "/"));
-      if (st.isSymbolicLink()) throw changed(`the folder ${folder} is a link`, at);
-      if (!st.isDirectory()) throw changed(`${folder} is not a folder`, at);
-      if (!onlyMine(st, owner)) throw kitFolderUnsafe(`the folder ${folder}`);
+      if (st.isSymbolicLink()) throw changed(`the folder ${folder} is a link`, at, { file: folder, what: "link" });
+      if (!st.isDirectory()) throw changed(`${folder} is not a folder`, at, { file: folder, what: "not_a_folder" });
+      if (!onlyMine(st, owner)) throw kitFolderUnsafe(`the folder ${folder}`, folder);
     }
     if (gone || !there(p, owner)) { not("missing"); continue; }
     const size = regular(p, name, owner, at);
     // A folder on the way replaced by a link resolves somewhere else.
-    if (realpathSync(p) !== p) throw changed(`${name} is reached through a link`, at);
+    if (realpathSync(p) !== p) throw changed(`${name} is reached through a link`, at, { file: name, what: "link" });
     if (size !== f.bytes) { not("size"); continue; }
     if (process.platform !== "win32" && f.executable && (lstatSync(p).mode & 0o100) === 0) { not("permission"); continue; }
     const now = seenOf(p);
@@ -740,6 +745,8 @@ export interface Detached {
   look?: true;
   /** A step kit's check with examples of the person's own. */
   requests?: true;
+  /** A step kit's look at the answers alone, beside something else that uses the GPU (kit/step-answers.ts). */
+  answers?: true;
   /** Only a look beside the person's own server: its port. */
   beside?: number;
   /** Distinguish an old or incomplete record from an explicit local choice. */
@@ -807,6 +814,7 @@ function workerRecord(ref: VerifyRef, name: string, env: Env, owner: Owner): Det
     post: r.post === true,
     ...(r.look === true && { look: true as const }),
     ...(r.requests === true && { requests: true as const }),
+    ...(r.answers === true && { answers: true as const }),
     ...(typeof r.beside === "number" && Number.isInteger(r.beside) && r.beside >= 1 && r.beside <= 65_535 && { beside: r.beside }),
     ...(typeof r.post !== "boolean" || r.post_unrecorded === true ? { post_unrecorded: true as const } : {}),
     kit_dir: typeof r.kit_dir === "string" && r.kit_dir.length < 4096 ? r.kit_dir : null,
@@ -2044,7 +2052,7 @@ async function letGo(path: string, line: string): Promise<void> {
  */
 export const STEP_ENV: readonly string[] = [
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR",
-  "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ROCM_PATH", "LD_LIBRARY_PATH",
+  "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES", "CUDA_HOME", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "ROCM_PATH", "LD_LIBRARY_PATH",
   "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
 ];
 /**
@@ -2307,7 +2315,7 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
   const hint =
     free.length >= need
       ? `Run it on free GPUs: ${name}=${available.slice(0, need).join(",")} ${nextLine(again, true)}`
-      : `The kit needs ${gpuWord(need)} and ${free.length} ${free.length === 1 ? "is" : "are"} free. Run it when enough are free, or ask the person.`;
+      : `The kit needs ${gpuWord(need)} and ${free.length} ${free.length === 1 ? "is" : "are"} free. Run it when enough are free, or on another computer with the same GPUs. What runs there may serve people: ask the person before anything stops.`;
   throw new CliError("gpu_busy", "A GPU on this machine is in use (it may be serving), so the kit's engine was not started.", "machine", hint, { data: { free_gpus: free, busy_gpus: busy, needs: need } });
 }
 

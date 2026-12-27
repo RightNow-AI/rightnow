@@ -74,7 +74,7 @@ const flat = (s: string): string => s.replace(/\s+/g, " ");
 
 /** `rightnow mcp` as a host runs it, for one call: initialize, the call, then close. The tool's result as --json prints it. */
 async function mcpCall(name: string, args: Record<string, unknown>): Promise<Doc> {
-  const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn(["bun", MAIN, "mcp", "--all"], { cwd: dir, env: { ...process.env, ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }) + "\n");
   p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }) + "\n");
   p.stdin.flush();

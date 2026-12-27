@@ -10,7 +10,7 @@
  * the PowerShell line for a Windows without it, then uv and pipx for a Python environment or a GPU container. Only the installer path is called signature-checked: pip checks no
  * signature at install, so the PyPI lines say what a wheel carries and how to check its attestation.
  */
-import { DOCS_URL, NPM_GET, NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DOCS_URL, FIRST_SENTENCE, NPM_GET, NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, versionArg } from "./targets.ts";
 
 export type ReadmeOptions = { version: string; /** PyPI is one of this release's channels. */ pypi: boolean };
@@ -31,7 +31,7 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
   const lines = [
     "# rightnow",
     "",
-    "The RightNow CLI. Optimization as a service for any AI model on any chip, with kernels optimized for your hardware.",
+    FIRST_SENTENCE,
     "Our engine generates kernels for your model. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs. The check says the most a run can cost, with its kit inside.",
     "",
     "From a terminal or a coding agent: check a model, ask for the run, follow it, then pull, verify and serve the kit",

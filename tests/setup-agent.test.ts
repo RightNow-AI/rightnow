@@ -495,7 +495,8 @@ describe("the command", () => {
   });
 
   test("when Codex alone is found, suggest its preview and write nothing", async () => {
-    for (const fixture of [{ onPath: ["codex"] }, { dirs: [".codex"] }, { env: { CODEX_SANDBOX_NETWORK_DISABLED: "1" } }]) {
+    const alone: Parameters<typeof fakeSystem>[0][] = [{ onPath: ["codex"] }, { dirs: [".codex"] }, { env: { CODEX_SANDBOX_NETWORK_DISABLED: "1" } }, { env: { CODEX_THREAD_ID: "0199-ab" } }];
+    for (const fixture of alone) {
       const { sys, placed, removed, swept } = fakeSystem(fixture);
       const denied = async (): Promise<never> => { throw Error("Unexpected sign-in"); };
       const result = await setupAgent(parse([]), io(), { sys, me: denied, signIn: denied });

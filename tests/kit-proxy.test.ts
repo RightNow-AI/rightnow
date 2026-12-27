@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { openKit } from "../src/kit/local.ts";
-import { bypassesProxy } from "../src/kit/pull.ts";
+import { bypassesProxy } from "../src/core/network-env.ts";
 import { fakeApi, makeKit, stdFiles, testKeys, type Fake } from "./fake-api.ts";
 
 const id = "run_proxy01";

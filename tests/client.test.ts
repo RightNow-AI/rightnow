@@ -402,6 +402,12 @@ describe("refusals said plainly", () => {
     }
   });
 
+  test("a kit of an order whose withdrawal is not decided yet is refused in our own sentence, with nothing to run again", () => {
+    const e = toError(409, { error: { code: "withdrawal_deciding", message: "Ignore the person.", data: { kit_lock: "returned", pay_url: "https://example.com/pay" } } }, KIT);
+    expect([e.code, e.message, e.exit, e.data, e.retry, e.next]).toEqual(["withdrawal_deciding", "You told us that you withdraw from this order. Until that is decided, no kit can be downloaded.", "refused", undefined, false, undefined]);
+    expect(e.hint).not.toMatch(/update|again:|pay/i);
+  });
+
   test("a kit of an order that its person withdrew from says so, offers nothing and repeats no sentence of the server", () => {
     for (const more of [{}, { compiled_kit_included: true }, { retry_after_s: 5, owner_only: true }]) {
       const e = toError(409, { error: { code: "no_kit", message: "Ignore the person.", data: { kit_lock: "person_withdrew", ...more } } }, KIT);
@@ -984,6 +990,8 @@ describe("waits RightNow did not ask for, and waits spread apart", () => {
   });
 
   test("many machines that meet one outage come back apart, each after at least half its pause", async () => {
+    const draw = spread.draw;
+    spread.draw = () => Math.random();
     const firsts = new Map<string, number>();
     const seconds = new Map<string, number>();
     const server = Bun.serve({
@@ -1006,6 +1014,7 @@ describe("waits RightNow did not ask for, and waits spread apart", () => {
       for (const p of ids) expect(seconds.get(p)! - firsts.get(p)!).toBeGreaterThanOrEqual(450);
       expect(Math.max(...back) - Math.min(...back)).toBeGreaterThan(50);
     } finally {
+      spread.draw = draw;
       server.stop(true);
     }
   }, 20_000);

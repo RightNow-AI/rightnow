@@ -124,7 +124,7 @@ export class Plain {
   }
 
   /** Null where this shell is not root. Otherwise the user that the kit's programs run as, or why there is none. */
-  static async of(kit: StepKit, model: string, python: string | null, env: Env, more: readonly string[] = [], own: readonly string[] = [], what: "sounds" | "requests" = "sounds"): Promise<Plain | null> {
+  static async of(kit: StepKit, model: string, python: string | null, env: Env, more: readonly string[] = [], own: readonly string[] = [], what: "sounds" | "requests" | "rows" = "sounds"): Promise<Plain | null> {
     if (process.platform === "win32" || process.getuid?.() !== 0) return null;
     sweepPlaces();
     const id = freeNumber(), card = cardFiles();
@@ -185,6 +185,7 @@ const WHY = {
   // Recordings of people are not to be opened to every user of a machine, so no other place is proposed for them.
   sounds: ["That user cannot read the recordings", `Start it from the shell of a user who can, ${AS_ROOT}.`],
   requests: ["That user cannot read your examples", `Start it from the shell of a user who can, ${AS_ROOT}.`],
+  rows: ["That user cannot read the file with your requests", `Start it from the shell of a user who can, ${AS_ROOT}.`],
 } as const;
 const stays = (what: keyof typeof WHY, model?: string): CliError => new CliError("start_refused", `This shell is root, and a kit runs as an ordinary user. ${WHY[what][0]}, so nothing was started.`, "refused", WHY[what][1],
   { data: { as_root_needed_for: what, ...(what === "model" && model !== undefined && { model_dir: model }) }, retry: false });

@@ -1,8 +1,8 @@
 # rightnow
 
-`rightnow`: kernels generated for your model. The command orders, checks and serves them on your own GPUs, and the compiled kit is yours to keep.
+Optimize any AI model on any chip, down to the GPU kernel, from your coding agent: the RightNow command line and MCP server. The command orders kernels generated for your model, pulls them and checks every file. What wins is yours to keep.
 
-- Use the CLI in a terminal or give your coding agent the prompt from the dashboard. An MCP host can run `rightnow mcp` to offer tools.
+- Use the CLI in a terminal or give your coding agent the prompt from the dashboard. An MCP host can run `rightnow mcp` to offer tools. It lists those from the check to the kit, and `rightnow mcp --all` lists every one.
 - You can record traffic as a trace of timings, token counts and engine details. The trace contains no prompts or answers.
 - When a run ends with a kit, verify it on your own GPUs. Starting a service is a separate step.
 
@@ -56,14 +56,24 @@ To check it, use the exact wheel filename and the repository in the package READ
 For the official standalone installer and the default service, allow outbound HTTPS on port 443
 only where each step runs.
 
-| Host | When it is needed |
+| Host | What it is for |
 | --- | --- |
-| `www.rightnowai.co` | Download the installer, sign in and use the API |
-| `releases.rightnowai.co` | Download the standalone program and signed release files, also for `rightnow kit pack` |
-| `kits.rightnowai.co` | Download a kit on the machine doing the pull |
-| `storage.googleapis.com` | The same kit's second address. Version 2.6.27 and older use it alone |
+| `www.rightnowai.co` | The installer, your sign-in, checks and runs |
+| `releases.rightnowai.co` | The program and its signed release files, also for rightnow kit pack |
+| `kits.rightnowai.co` | A finished kit |
+| `storage.googleapis.com` | The versions that a run tests on your GPU, and a kit's second address |
+| `huggingface.co` | The model's files, by Hugging Face's own tool |
+| `status.rightnowai.co` | Whether RightNow has a fault, read only when something did not answer |
+| `github.com` | RightNow's own Python for a run on your GPU, only after your yes to it |
+| `release-assets.githubusercontent.com` | RightNow's own Python for a run on your GPU, only after your yes to it |
+| `objects.githubusercontent.com` | RightNow's own Python for a run on your GPU, only after your yes to it |
+| `download.pytorch.org` | RightNow's own Python for a run on your GPU, only after your yes to it |
+| `download-r2.pytorch.org` | RightNow's own Python for a run on your GPU, only after your yes to it |
+| `files.pythonhosted.org` | RightNow's own Python for a run on your GPU, only after your yes to it |
+| `stable.repo.amd.com` | RightNow's own Python for a run on your GPU, only after your yes to it |
 
-A machine using a local kit offline does not need download access. Keep signed download links
+`rightnow doctor --network` asks the first six from your machine and lists the blocked ones for your
+network team. A machine using a local kit offline does not need download access. Keep signed download links
 private. For a company mirror, use the exact host your administrator provides and mirror the
 signed release files. Specify the exact version to replace a different installed copy.
 Package managers use their own registries.
@@ -81,8 +91,8 @@ The CLI does not read a browser's proxy settings. Set these where it runs:
 1. If you ever lent this computer for a run: `rightnow connect --stop`, then
    `rightnow connect --remove-python`.
 2. End each sign-in: `rightnow logout`, once for each profile you saved. It also asks RightNow to end it.
-3. If you installed the skill for Claude Code: `rightnow setup agent --target claude --remove`, and once more
-   with `--project` in each project that has it. Take the RightNow entry out of the settings of any other agent.
+3. If you set up your coding agents: `rightnow setup --remove`, and `rightnow setup --target claude --remove --project`
+   in each project that has the skill. Take an entry that you put in yourself out of that agent's settings.
 4. Remove the program: delete `rightnow` and `THIRD-PARTY-NOTICES.txt` beside it, or uninstall the
    npm or PyPI package with the tool that installed it.
 5. Delete the settings folder, the cache, and what `rightnow connect` kept:
@@ -100,6 +110,17 @@ Kit folders are yours and stay until you delete them. A kit runs without the CLI
 
 In your own terminal, type `rightnow` alone. It shows what stands on this computer and a list of what you can do next. Nothing is sent before you pick something.
 
+The Tab key can complete its commands and flags. `rightnow completion bash --human` prints the script for that. Review it before loading it. Then one line switches it on in the shell that is open:
+
+| Shell | Line |
+|---|---|
+| bash | `eval "$(rightnow completion bash --human)"` |
+| zsh | `source <(rightnow completion zsh --human)` |
+| fish | `rightnow completion fish --human \| source` |
+| PowerShell | Save what `rightnow completion powershell --human` prints as a .ps1 file and dot-source it. |
+
+To keep it, put that line into your shell's own start file. In zsh it stands behind `compinit`. The CLI writes no shell file.
+
 Give your coding agent the model, hardware and goal. Replace the capitalized placeholders below with your settings.
 
 > I serve ORG/NAME on N GPUs of type KIND. Reduce the time per output token for each user. Show a local plan first. Ask before reading files, contacting a service or making changes. Ask one question at a time. Stop at the plan until I approve the next step.
@@ -110,10 +131,15 @@ For an agent host that accepts JSON, `rightnow mcp --plan-only --config --human`
 
 **Optional agent setup**
 
+- **Every agent on this computer.** Type `rightnow setup` in your own terminal. It shows the coding agents that it found and each file that it would write, then asks. Enter writes nothing. Claude Code gets the skill. Codex, Cursor and VS Code get one MCP entry each. What you changed in those files stays, and no key and no sign-in goes into them. `rightnow setup --remove` takes it back. For any other agent, it names the line that prints the entry.
 - **Codex.** `rightnow setup agent --target codex` previews a connection check with `rightnow_version` only. For local planning, run `rightnow setup agent --target codex --plan-only --human` to preview the TOML. Review the CLI path and keep `args` and `enabled_tools` together. Compare any existing entry before saving. Use `codex mcp get rightnow` to check it privately. The preview never signs in.
 - **Claude Code.** `rightnow setup agent --target claude --dry-run` previews the skill and checks your sign-in with RightNow. To install the skill, omit `--dry-run` in your own terminal. A new sign-in uses ordinary access.
 
-Neither setup command writes MCP settings.
+With `--target`, setup writes no MCP settings.
+
+### Every command as a tool
+
+`rightnow mcp` lists the tools of the way: sign in, check, your runs and the kit. A host reads the whole list in every session, so it stays short. For each other command an answer gives the line to run in a shell. A call of a tool that is not listed works if it only reads. One that can change, send or cost something is refused, because your host may not have asked you. Start it as `rightnow mcp --all` to list every command as a tool, those for the log, separate kit steps and traces included. `rightnow mcp --all --config --human` prints that entry.
 
 ### Let an agent look, and nothing more
 
@@ -135,7 +161,7 @@ The server offers `rightnow_version` and `rightnow_run_status`. Both take no arg
 
 1. **Choose your CLI.** `rightnow --version` shows the version. With multiple installs, use the selected CLI's full path throughout.
 
-   **Preview offline.** Run `rightnow check --dry-run ORG/NAME --gpu KIND --count N` to see the exact request body for typed settings. You can add a revision and a target as in step 3. Nothing is sent. This skips sign-in, file and hardware reads, fit and cost. Leave out `--gpu here` and `--yours-today`. Keep the output private if it includes a private model name.
+   **Preview offline.** Run `rightnow check --dry-run ORG/NAME --gpu KIND --count N` to see the exact request body for typed settings. You can add a revision and a target as in step 3. Nothing is sent. This skips sign-in, file reads, fit and cost. On the computer with the GPU, `--gpu here` in place of the type and count reads them there, and that sends nothing either. Leave out `--yours-today`. Keep the output private if it includes a private model name.
 
 2. **Confirm your workspace.** Run `rightnow whoami --json`. Reuse your sign-in. On `signed_out`, use `rightnow login` for a model check or an existing run, then check again. Keep `data.workspace.id` as `WORKSPACE_ID`, and `data.workspace.slug` as `SLUG` for a later sign-in. Stop if either is missing or changes. The browser link can use a different ID.
 

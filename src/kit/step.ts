@@ -14,6 +14,7 @@ import { LONG, longOf, type StepLong } from "./step-long.ts";
 import { modelOf, ownModel, type StepModel } from "./step-model.ts";
 import { useFromOwnPython, useLikeOwnPython } from "../own/road.ts";
 import { callOf, IN_INPUT, judgedIn, MOST_GAIN, needsNewer, padsAway, PAPERS, papersOf, restartOf, sameInCertificate, saysMore, type Called, type JudgedIn, type Restart, type StepPapers } from "./step-papers.ts";
+import { needsRows } from "./step-rows.ts";
 import { needsSounds } from "./step-sounds.ts";
 import { slowestOf, slowestSays, type Slowest } from "./step-slowest.ts";
 import { heldToJudge } from "./step-tie.ts";
@@ -115,7 +116,7 @@ export interface StepManifest {
   /** One more model that the original loads where it is at its best (kit/step-second.ts), or null. */
   second: SecondModel | null;
   /** memory_bytes: the most that one program of the check held on the chip, null when the judge's machine could not say it. chip_alone: whether the step ends when another program uses the chip, null when nobody could try. */
-  check: { /** Null: this kit cannot start the original by itself. */ full_s: number | null; quick_s: number; memory_bytes: number | null; chip_alone: boolean | null; /** The model hears: the check needs recordings of the person's own (kit/step-sounds.ts). */ sounds: boolean };
+  check: { /** Null: this kit cannot start the original by itself. */ full_s: number | null; quick_s: number; memory_bytes: number | null; chip_alone: boolean | null; /** The model hears: the check needs recordings of the person's own (kit/step-sounds.ts). */ sounds: boolean; /** It was judged on the buyer's own requests, and its check needs them (kit/step-rows.ts). */ rows: boolean };
   /** How a server is run, null for a kit without one. */
   serve: StepServe | null;
   /** The engine of the person's that it goes into, null for a kit that goes into none. */
@@ -294,7 +295,7 @@ function read(dir: string, manifest: StepList): StepManifest {
     machine: machineOf(m.machine),
     made_from: m.made_from === null ? null : madeFrom(m.made_from, manifest.files),
     check: { full_s: check.full_s === null ? null : whole(check.full_s, "check", 1, 86_400), quick_s: whole(check.quick_s, "check", 1, 86_400), memory_bytes: check.memory_bytes === null ? null : whole(check.memory_bytes, "check", 0, 2 ** 50),
-      chip_alone: check.chip_alone === null || typeof check.chip_alone === "boolean" ? check.chip_alone : (() => { throw bad("check"); })(), sounds: false },
+      chip_alone: check.chip_alone === null || typeof check.chip_alone === "boolean" ? check.chip_alone : (() => { throw bad("check"); })(), sounds: false, rows: false },
     serve: null, engine: null, second: readSecond(m.second) ?? null, papers: papersOf(m, kind === "call", () => padsAway(dir, manifest.files, m.inputs as { name: string }[] | null)),
   };
   if (m.second != null && out.second === null) throw bad("second");
@@ -323,6 +324,7 @@ function read(dir: string, manifest: StepList): StepManifest {
   const no = jsonProblem(dir, manifest.files, out.check.full_s !== null);
   if (no !== null) throw bad(no);
   out.check.sounds = needsSounds(dir, manifest.files);
+  out.check.rows = needsRows(dir, manifest.files);
   out.judged.theirs = theirSettings(dir, manifest.files);
   sameInCertificate(dir, manifest.files, m);
   const ran = Object.hasOwn(judged, "stock_is") ? one(judged.stock_is, "judged.stock_is", STOCK_IS) : null, without = Object.hasOwn(judged, "stock_without") && one(judged.stock_without, "judged.stock_without", ["downloaded_kernels"] as const) !== null;
@@ -372,6 +374,21 @@ export const OTHER_SIZES = "Any other type or size goes to the original: right, 
 /** The same for a person, and the way back with it. The kit's check ran in one Python: another one may lack what it needs. */
 export const useText = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]): string[] => [useHead(at), ...useLines(dir, model, at, called).map(l => `  ${l}`), OTHER_SIZES, BACK.call];
 
+/** Beside the same lines before the kit's own check passed here: whoever plans the change can read them, and nobody makes it yet. */
+export const AFTER_CHECK = "These are the lines for the person's own program, and the kit's README.md and the run's Kit page have them too. Show them to whoever plans the change. Make it only once the kit's check passed on this machine: the answer then has them as data.use, for the right Python.";
+
+/** The same on a computer that cannot run the kit, where the developer often sits. The folder is the other machine's, so no path of this one stands in a line. */
+export const KIT_THERE = "<kit folder on that machine>";
+export const AFTER_CHECK_THERE = "These are the lines for the person's own program on the machine with the GPU, and the kit's README.md and the run's Kit page have them too. Show them to whoever plans the change. Make it only once the kit's check passed on that machine: rightnow kit check gives them there as data.use, with that machine's folders and the right Python.";
+
+/**
+ * Said with those lines, for a coding agent alone. They are a change in the person's own code: the agent shows it, the
+ * person's own test tries it, and the person decides. A kit is never put into a program by this CLI or by an agent alone.
+ */
+export const USE_STEP = "Show the person data.use as an ordinary change in their own program, as a diff, with data.way_back beside it. With their yes, make the change and run the same ten calls again that were timed before the run, or their own test where there were none. Say both times and how many answers agree. Whether it stays is their decision. For this, start or stop no server, move no traffic and change nothing in their Python.";
+/** The same for a program: the lines, the Python they are for, what to do with them and the way back. */
+export const useData = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]) => ({ use: useLines(dir, model, at, called), ...at, use_step: USE_STEP, way_back: BACK.call });
+
 /** A gain in percent, cut down and never rounded up: 1.544 on top is 154.4 percent. For a program alone: a person reads so many times as fast (core/times.ts). */
 export const pctOf = (g: number): number => Math.floor(Number((g * 1000).toFixed(6))) / 10;
 /** Both figures of one gain, each by the name that says what it counts from. */
@@ -380,7 +397,8 @@ export const gainOf = <K extends "at_least" | "middle" | "with_settings_alone">(
 /** The judge's figures as this CLI answers them: in percent, by the name that says so, so that nobody has to know what a gain counts from. */
 /** True of a kit that was judged beside the model's own library, unless it can say so itself and does not. It stands once beside a gain, never in place of what the gain is beside. */
 const without = (j: StepManifest["judged"]): boolean => j.stock ? j.stock.without : j.beside === "library";
-const WITHOUT = "The original ran without the kernels that its library can download.";
+/** What was different for the original, and what that means for the figure. */
+const WITHOUT = ["The original did not use the ready-made kernels that its library can download.", "With them it may be faster, and the gain smaller."];
 /** True of a kit that was judged beside the library on a computer of the person's own: its gain says which computers it holds on. */
 const onTheirs = (j: StepManifest["judged"]): boolean => j.beside === "library" && j.measured === "theirs";
 export const judgedOf = (j: StepManifest["judged"], kind: StepManifest["kind"]) => ({
@@ -408,8 +426,12 @@ export const atItsBest = (j: StepManifest["judged"]): boolean => ranAs(j, j.sett
 /** What a gain stands beside, after the figure. `settings`: what settings alone gave the original, where they gave something. */
 export const besideShort = (j: StepManifest["judged"], settings: number | null): string => (j.beside === "library" ? ["the original", ...howIt(j, settings)].join(" ") : ranAs(j, settings) === "yours" ? "your engine as you start it"
   : !j.rival && ranAs(j, settings) === "best" ? "a tuned serving engine" : [j.rival ? `${j.rival.name} ${j.rival.version}` : "a serving engine", ...howIt(j, settings)].join(" "));
+/** Whether settings made the original faster where a gain was measured, and it had its best ones there: then the gain comes on top of theirs. */
+export const hadItsBest = (j: StepManifest["judged"], settings: number | null): boolean => settings !== null && ranAs(j, settings) === "best";
+/** The original without any of those settings. */
+export const asItComes = (j: StepManifest["judged"]): string => `${j.beside === "library" ? "the original" : j.rival ? `${j.rival.name} ${j.rival.version}` : "a serving engine"} ${PLAIN}`;
 /** What else is true of the two that a gain was measured between, a line for each. It stands once beside a gain. */
-export const underGain = (j: StepManifest["judged"]): string[] => [...(j.inputs_in ? [GIVEN[j.inputs_in]] : []), ...(onTheirs(j) ? [HOLDS_ON_SAYS] : []), ...(without(j) ? [WITHOUT] : []), ...(j.inputs_in ? [GIVEN_LESS] : [])];
+export const underGain = (j: StepManifest["judged"]): string[] => [...(j.inputs_in ? [GIVEN[j.inputs_in]] : []), ...(onTheirs(j) ? [HOLDS_ON_SAYS] : []), ...(without(j) ? WITHOUT : []), ...(j.inputs_in ? [GIVEN_LESS] : [])];
 const GIVEN = { host_memory: "with the inputs in the computer's memory, for both" } as const, GIVEN_LESS = "A program that keeps its inputs on the GPU gains less.";
 const ofLibrary = (j: StepManifest["judged"]): string[] => [...(j.beside === "library" ? howIt(j, j.settings_gain) : []), ...underGain(j)];
 /** What was measured, a line for each entry. A gain in one part of an answer is never told as one of the whole answer. */

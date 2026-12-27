@@ -1,0 +1,82 @@
+/**
+ * What happened last in a run in which RightNow's agent writes the versions, as closed words: `agent_events` of the order
+ * and of its events read, at most five, the oldest first, each with the number that it is told by. And how long that run has
+ * been quiet: `sign` of the live view, the last sign of life of what works on it.
+ *
+ * The sentences are the run page's own, word for word. A word that this version does not know is dropped, and never a
+ * figure is said: what a version is worth is the judge's to say, at the end.
+ */
+import { shortTime } from "./core/clock.ts";
+import { utcWords } from "./one-job.ts";
+
+const SAID = {
+  original_measured: "The original was measured.",
+  version_faster: "A new version beat every earlier one on our bench, and its answers hold. Not yet judged.",
+  version_slower: "A version was not faster and was put aside.",
+  version_differs: "A version gave answers outside your rule and was dropped.",
+  version_broke: "A version did not run and was dropped.",
+  found_early: "An early check found a fault in a version. It goes back to be mended.",
+  measures_again: "Measuring again, in case your computer was busy.",
+  found_slow: "Faster at first, not when measured again. Its answers were right.",
+  packed: "The kit is packed.",
+} as const;
+export type SaidWord = keyof typeof SAID;
+/** One of them. `n` grows with each: whoever was told that one has heard every one up to it. `says` is our own sentence, never RightNow's text. */
+export interface RunSaid { n: number; at: string; word: SaidWord; says: string }
+/** The last sign of life of a run that works. `still`: RightNow has not heard from it for too long, and looks at it. */
+export interface RunSign { last_at: string; still?: true }
+
+/** The most of them that one answer brings. */
+export const SAID_MOST = 5;
+const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?Z$/;
+const timeOf = (v: unknown): string | null => (typeof v === "string" && TIME.test(v) && !Number.isNaN(Date.parse(v)) ? v : null);
+const obj = (v: unknown): Record<string, unknown> | null => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+
+/** The list, or undefined where the answer has none. A row without a number, an hour or a word of ours is dropped, and so is one that does not stand after the row before it. */
+export function readSaid(v: unknown): RunSaid[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: RunSaid[] = [];
+  for (const row of v.slice(-SAID_MOST)) {
+    const o = obj(row), n = o?.n, at = timeOf(o?.at), word = o?.word;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n <= (out.at(-1)?.n ?? 0) || at === null || typeof word !== "string" || !Object.hasOwn(SAID, word)) continue;
+    out.push({ n, at, word: word as SaidWord, says: SAID[word as SaidWord] });
+  }
+  return out;
+}
+
+/** The ones that came after the last one told. */
+export const saidSince = (list: readonly RunSaid[] | undefined, heard: number): RunSaid[] => (list ?? []).filter(e => e.n > heard);
+
+/** Its sign, or null. A form that is not the one we know says nothing: nobody is told that a run is silent on a guess. */
+export function readSign(v: unknown): RunSign | null {
+  const o = obj(v), last_at = timeOf(o?.last_at);
+  return o === null || last_at === null || (o.still !== undefined && o.still !== true) ? null : { last_at, ...(o.still === true && { still: true as const }) };
+}
+
+/** What does not come from a try: the original's own time, and the kit. */
+const NO_TRY: readonly SaidWord[] = ["original_measured", "packed"];
+const MINUTE = 60_000;
+/** From when on a try is some minutes old, and how fresh the sign of life has to be for the agent to be at work. The run page's own two. */
+const TRY_IS_OLD = 5 * MINUTE, HEARD_LATELY = 10 * MINUTE;
+
+const ago = (ms: number): string => {
+  const minutes = Math.floor(ms / MINUTE), hours = Math.floor(minutes / 60);
+  return hours > 0 ? `${hours} ${hours === 1 ? "hour" : "hours"} ago` : `${minutes} minutes ago`;
+};
+
+/** That we have not heard from the run, one entry a line, in the reader's own time or, for an agent's data, in UTC. None while we do. */
+export function silentLines(sign: RunSign | undefined, now: number, hour: "here" | "utc" = "here"): string[] {
+  return sign?.still ? [`We have not heard from this run since ${hour === "utc" ? utcWords(sign.last_at) : shortTime(Date.parse(sign.last_at), now)}.`, "We are looking at it. Nothing for you to do."] : [];
+}
+/** The same as one text, or null. */
+export const silentSays = (sign: RunSign | undefined, now: number, hour: "here" | "utc" = "here"): string | null => silentLines(sign, now, hour).join(" ") || null;
+
+/** While the agent is at work and its last try is some minutes old: that it thinks, and how old. The minutes are those of the try, never of the sign of life. */
+export function thinksSays(sign: RunSign | undefined, said: readonly RunSaid[] | undefined, now: number): string | null {
+  const last = said?.findLast(e => !NO_TRY.includes(e.word));
+  // While it measures once more it does not think, and that is no try of its own.
+  if (said?.at(-1)?.word === "measures_again") return null;
+  if (!sign || sign.still || !last || now - Date.parse(sign.last_at) > HEARD_LATELY) return null;
+  const age = now - Date.parse(last.at);
+  return age > TRY_IS_OLD ? `Our agent is thinking about its next version. Last try ${ago(age)}.` : null;
+}

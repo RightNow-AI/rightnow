@@ -9,6 +9,7 @@ import { createServer } from "node:http";
 import { type AddressInfo, createServer as createLineServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { VERSION } from "../src/core/version.ts";
 
@@ -170,22 +171,25 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		writeFileSync(pinned, swapped);
 	});
 
-	const mirror = (opts: { sign?: "good" | "other" | "none"; tamperSums?: boolean; tamperExe?: boolean; line?: string } = {}) => {
+	const mirror = (opts: { sign?: "good" | "other" | "none"; tamperSums?: boolean; tamperExe?: boolean; line?: string; packed?: { listed?: (exe: Buffer) => Buffer; served?: (exe: Buffer) => Buffer | null } } = {}) => {
 		const root = scratch();
 		const dir = path.join(root, "mirror");
 		mkdirSync(dir);
 		const exe = readFileSync(opts.line === undefined ? fakeExe : buildExe(root, opts.line));
 		const sha = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+		const pack = opts.packed ? (opts.packed.listed ?? gzipSync)(exe) : null;
+		const served = pack && (opts.packed!.served ? opts.packed!.served(exe) : pack);
+		if (served) writeFileSync(path.join(dir, "rightnow-windows-x64.exe.gz"), served);
 		const sums = Buffer.from(
-			`${sha(exe)}  rightnow-windows-x64.exe\n${sha(notices)}  THIRD-PARTY-NOTICES.txt\n`,
+			`${sha(exe)}  rightnow-windows-x64.exe\n${sha(notices)}  THIRD-PARTY-NOTICES.txt\n${pack ? `${sha(pack)}  rightnow-windows-x64.exe.gz\n` : ""}`,
 		);
 		writeFileSync(path.join(dir, "rightnow-windows-x64.exe"), opts.tamperExe ? Buffer.concat([exe, Buffer.from("x")]) : exe);
 		writeFileSync(path.join(dir, "THIRD-PARTY-NOTICES.txt"), notices);
 		const signer = opts.sign === "other" ? generateKeyPairSync("ed25519").privateKey : keys.privateKey;
 		if (opts.sign !== "none") writeFileSync(path.join(dir, "SHA256SUMS.sig"), cryptoSign(null, sums, signer));
-		const served = Buffer.from(sums);
-		if (opts.tamperSums) served[0] = served[0] === 0x30 ? 0x31 : 0x30;
-		writeFileSync(path.join(dir, "SHA256SUMS"), served);
+		const list = Buffer.from(sums);
+		if (opts.tamperSums) list[0] = list[0] === 0x30 ? 0x31 : 0x30;
+		writeFileSync(path.join(dir, "SHA256SUMS"), list);
 		return { url: `file:///${dir.replaceAll("\\", "/")}`, install: path.join(root, "bin") };
 	};
 
@@ -286,6 +290,109 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			RN_TEST_FILES: m.url, RIGHTNOW_INSTALL_BASE_URL: "", RIGHTNOW_VERSION: floor, RIGHTNOW_ALLOW_UNSIGNED: "", ...env,
 		});
 	};
+
+	// The program as gzip, from the release after 2.6.31. What is asked for is written down by the installer's own download.
+	describe("the packed program of an official release", () => {
+		const EXE = "rightnow-windows-x64.exe";
+		const ROOM: [string, string] = ["[math]::Floor((New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Folder)))).AvailableFreeSpace / 1MB)", "[math]::Floor(5000)"];
+		const packedRun = (m: { url: string; install: string }, swaps: [string, string][] = [], env: Record<string, string> = {}) => {
+			const fixture = path.join(path.dirname(m.install), "install-packed.ps1");
+			const log = path.join(path.dirname(m.install), "asked.txt");
+			let text = readFileSync(pinned, "utf8");
+			for (const [from, to] of [
+				["$mirror = Get-MirrorFolder $Url", "[System.IO.File]::AppendAllText($env:RN_TEST_ASKED, ([uri]$Url).Segments[-1] + \"`n\"); $mirror = Get-MirrorFolder ($env:RN_TEST_FILES + '/' + ([uri]$Url).Segments[-1])"],
+				["$client = Get-HttpClient", "throw 'Unexpected network access'"], ...(swaps.some(([from]) => from === ROOM[0]) ? [] : [ROOM]), ...swaps,
+			] as [string, string][]) {
+				if (!text.includes(from)) throw new Error(`install.ps1 no longer holds: ${from}`);
+				text = text.replace(from, () => to);
+			}
+			writeFileSync(fixture, text);
+			mkdirSync(m.install, { recursive: true });
+			writeFileSync(path.join(m.install, "rightnow.exe"), "the program that was here before");
+			writeFileSync(log, "");
+			const out = run(powershell!, ["-File", fixture, "-InstallDir", m.install], {
+				RN_TEST_FILES: m.url, RN_TEST_ASKED: log, RIGHTNOW_INSTALL_BASE_URL: "", RIGHTNOW_VERSION: floor, RIGHTNOW_ALLOW_UNSIGNED: "", ...env,
+			});
+			return { ...out, asked: readFileSync(log, "utf8").trim().split("\n") };
+		};
+		const program = (m: { url: string }): Buffer => readFileSync(path.join(m.url.replace(/^file:\/\/\//u, ""), EXE));
+		const installed = (m: { url: string; install: string }, out: ReturnType<typeof packedRun>): void => {
+			expect(out.status, out.stdout).toBe(0);
+			expect(readFileSync(path.join(m.install, "rightnow.exe")).equals(program(m))).toBe(true);
+			expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		};
+		const refused = (m: { install: string }, out: ReturnType<typeof packedRun>, words: string): void => {
+			expect(out.status, out.stdout).toBe(1);
+			expect(out.stdout).toContain(words);
+			expect(readdirSync(m.install)).toEqual(["rightnow.exe"]);
+			expect(readFileSync(path.join(m.install, "rightnow.exe"), "utf8")).toBe("the program that was here before");
+		};
+
+		itWin("comes instead of the whole one, after the list and its signature", () => {
+			const m = mirror({ packed: {} });
+			const out = packedRun(m);
+			installed(m, out);
+			expect(out.asked).not.toContain(EXE);
+			expect(out.asked.indexOf(`${EXE}.gz`)).toBeGreaterThan(out.asked.indexOf("SHA256SUMS.sig"));
+			expect(out.asked.indexOf("SHA256SUMS.sig")).toBeGreaterThan(out.asked.indexOf("SHA256SUMS"));
+		});
+
+		itWin("stays away where it is not listed, not served, does not open or has no room: the whole one comes", () => {
+			for (const [opts, swaps, packAsked] of [
+				[{}, [], false],
+				[{ packed: { served: () => null } }, [], true],
+				[{ packed: { listed: () => Buffer.from("no gzip at all") } }, [], true],
+				[{ packed: {} }, [[ROOM[0], "[math]::Floor(120)"]], false],
+			] as [Parameters<typeof mirror>[0], [string, string][], boolean][]) {
+				const m = mirror(opts);
+				const out = packedRun(m, swaps);
+				installed(m, out);
+				expect(out.asked).toContain(EXE);
+				expect(out.asked.includes(`${EXE}.gz`)).toBe(packAsked);
+			}
+		});
+
+		itWin("is not asked for from a mirror, or where the signature does not hold or is not checked", () => {
+			const other = mirror({ packed: {} });
+			const fromMirror = packedRun(other, [], { RIGHTNOW_INSTALL_BASE_URL: "https://mirror.invalid/release" });
+			installed(other, fromMirror);
+			expect(fromMirror.asked).not.toContain(`${EXE}.gz`);
+			const bad = mirror({ packed: {}, tamperSums: true });
+			const stopped = packedRun(bad);
+			refused(bad, stopped, "SIGNATURE VERIFICATION FAILED");
+			expect(stopped.asked).not.toContain(`${EXE}.gz`);
+			const unsigned = mirror({ packed: {}, sign: "none" });
+			const allowed = packedRun(unsigned, [], { RIGHTNOW_ALLOW_UNSIGNED: "1" });
+			installed(unsigned, allowed);
+			expect(allowed.asked).not.toContain(`${EXE}.gz`);
+		});
+
+		itWin("one that is refused brings the whole one, one that breaks off says so", () => {
+			const head = "function Save-RnFile([string]$Url, [string]$Destination, [long]$MaxBytes, [bool]$Tell = $false) {";
+			const answers = (then: string): [string, string][] => [[head, `${head}\n\t\tif ($Url.EndsWith('.gz')) { ${then} }`]];
+			const shut = mirror({ packed: {} });
+			const whole = packedRun(shut, answers("Fail 'downloading failed: HTTP 403.'"));
+			installed(shut, whole);
+			expect(whole.stdout).not.toContain("403");
+			const cut = mirror({ packed: {} });
+			const broken = packedRun(cut, answers("[System.IO.File]::WriteAllText($Destination, 'half'); Fail 'The download broke off. Run the line again.'"));
+			refused(cut, broken, "rightnow install: The download broke off. Run the line again.");
+			expect(broken.asked).not.toContain(EXE);
+		});
+
+		itWin("other bytes and another program are refused, one that swells is left, and the program that was there stays", () => {
+			const another = gzipSync("another program");
+			const bytes = mirror({ packed: { served: () => another } });
+			refused(bytes, packedRun(bytes), `checksum mismatch on ${EXE}.gz. Nothing has been installed.`);
+			const opens = mirror({ packed: { listed: () => another } });
+			refused(opens, packedRun(opens), `checksum mismatch on ${EXE}. Nothing has been installed.`);
+			// The limit of the opened file, here below the program's own size: the packed form is given up and the whole one comes.
+			const swells = mirror({ packed: {} });
+			const out = packedRun(swells, [["Expand-RnFile $packed $staged $MAX_BINARY", "Expand-RnFile $packed $staged 1000"]]);
+			installed(swells, out);
+			expect(out.asked.slice(-2)).toContain(EXE);
+		});
+	});
 
 	itWin("HTTPS mirrors use the same signature and exact version rules as file mirrors", () => {
 		const env = { RIGHTNOW_INSTALL_BASE_URL: "https://mirror.invalid/release" };
@@ -422,6 +529,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		};
 		file(".rightnow-windows-x64.exe.download.4242");
 		file(".THIRD-PARTY-NOTICES.txt.download.4242");
+		file(".rightnow-windows-x64.exe.gz.download.4242");
 		const kept = [
 			file(".rightnow-windows-x64.exe.download.4243", null),
 			file(".rightnow-windows-x64.exe.download.42a"),
@@ -768,6 +876,51 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(failed.stdout).toContain("SIGNATURE VERIFICATION FAILED");
 	});
 
+	// PowerShell reads a text whole before it runs it, so what is left of a broken-off one must never be a whole text
+	// that installs without the options, or without saying that it failed.
+	itWin("of a download that broke off nothing runs, wherever it broke, and the whole one installs", () => {
+		const m = mirror();
+		const text = readFileSync(pinned, "latin1");
+		const ends = [...text.matchAll(/\n/gu)].map((end) => end.index + 1);
+		const cuts = new Set(ends.slice(-20));
+		for (let left = 1; left <= 400; left++) cuts.add(text.length - left);
+		for (let i = 1; i <= 60; i++) {
+			const at = Math.floor((i * text.length) / 61);
+			cuts.add(at).add(ends.find((end) => end > at)!);
+		}
+		const dir = scratch();
+		const each = path.join(dir, "each.ps1");
+		writeFileSync(each, [
+			"$text = [IO.File]::ReadAllText($env:RN_TEST_FILE)",
+			"foreach ($cut in $env:RN_TEST_CUTS -split ',') {",
+			"	$said = ''",
+			"	try { $said = Invoke-Expression $text.Substring(0, [int]$cut) 2>$null 6>&1 | Out-String } catch { }",
+			"	if ($said.Trim() -or (Test-Path -LiteralPath $env:RIGHTNOW_INSTALL_DIR)) { \"ran with $($text.Length - $cut) missing: $said\"; break }",
+			"}",
+			"'every cut was tried'",
+			"Invoke-Expression $text",
+		].join("\n"));
+		// Through -Command, as `irm | iex` runs it: inside a file the installer would take itself for one.
+		const out = run(powershell!, ["-Command", `Invoke-Expression ([IO.File]::ReadAllText('${each}'))`], {
+			...BARE, RN_TEST_FILE: pinned, RN_TEST_CUTS: [...cuts].join(","), RIGHTNOW_INSTALL_BASE_URL: m.url, RIGHTNOW_INSTALL_DIR: m.install, RIGHTNOW_VERSION: floor,
+		});
+		expect(screenOf(out)).toStartWith(`every cut was tried\n\nRightNow CLI ${floor}\n`);
+		expect(screenOf(out)).toContain(` RightNow ${floor} is installed. Its signature was checked.\n`);
+		expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		// The same as a file, with its options: broken off in the very line that hands them on, and at the last byte.
+		const options = text.lastIndexOf("} $Version $InstallDir");
+		expect(options).toBeGreaterThan(0);
+		for (const cut of [options + 1, options + "} $Version".length, text.indexOf("\n", options), text.length - 1]) {
+			const none = mirror();
+			const file = path.join(dir, `cut-${cut}.ps1`);
+			writeFileSync(file, text.slice(0, cut), "latin1");
+			const result = run(powershell!, ["-File", file, "-BaseUrl", none.url, "-InstallDir", none.install], { ...BARE, RIGHTNOW_INSTALL_DIR: none.install });
+			expect(result.status, `cut at ${cut}: ${result.stdout}`).not.toBe(0);
+			expect(result.stdout).not.toContain("RightNow CLI");
+			expect(existsSync(none.install)).toBe(false);
+		}
+	});
+
 	// `latest` is not signed and every older release still verifies: a default install refuses a `latest` below the
 	// floor the installer carries (review of 2026-12-04). A pinned version below it is refused too, unless
 	// RIGHTNOW_ALLOW_OLD=1 says so on purpose.
@@ -1000,7 +1153,7 @@ describe("nothing that the network sent is printed", () => {
 		const said = (latest: string, pin = ""): string => screenOf(run(anyPowerShell!, ["-File", file], { TEST_LATEST: latest, TEST_PIN: pin, RIGHTNOW_ALLOW_OLD: "" }));
 		for (const text of ["<html>LOOK at this page</html>", "LOOK", "99999999999999999999.0.0"]) {
 			expect(said(text)).toBe("rightnow install: could not work out the newest release. Nothing has been installed.\n"
-				+ "  Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use storage.googleapis.com.\n"
+				+ "  Official installs use releases.rightnowai.co and www.rightnowai.co over HTTPS on port 443. Kit downloads use kits.rightnowai.co and storage.googleapis.com.\n"
 				+ "  For other install options, see https://www.rightnowai.co/docs/optimizations/cli\n");
 		}
 		expect(said("987.6.5\n")).toBe("https://releases.rightnowai.co/rightnow-cli/987.6.5\n");
