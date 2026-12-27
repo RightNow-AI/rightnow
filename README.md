@@ -123,7 +123,7 @@ To keep it, put that line into your shell's own start file. In zsh it stands beh
 
 Give your coding agent the model, hardware and goal. Replace the capitalized placeholders below with your settings.
 
-> I serve ORG/NAME on N GPUs of type KIND. Reduce the time per output token for each user. Show a local plan first. Ask before reading files, contacting a service or making changes. Ask one question at a time. Stop at the plan until I approve the next step.
+> I run ORG/NAME on one GPU of type KIND, in my own program. Make each answer come sooner. Show a local plan first. Ask before reading files, contacting a service or making changes. Ask one question at a time. Stop at the plan until I approve the next step.
 
 For a conversation that uses only what you share, copy the prompt from `rightnow guide --plan`. It asks one question at a time and stops at a local plan. Use `rightnow guide` for the full workflow. You can also choose the model, hardware and goal in the console.
 
@@ -161,19 +161,19 @@ The server offers `rightnow_version` and `rightnow_run_status`. Both take no arg
 
 1. **Choose your CLI.** `rightnow --version` shows the version. With multiple installs, use the selected CLI's full path throughout.
 
-   **Preview offline.** Run `rightnow check --dry-run ORG/NAME --gpu KIND --count N` to see the exact request body for typed settings. You can add a revision and a target as in step 3. Nothing is sent. This skips sign-in, file reads, fit and cost. On the computer with the GPU, `--gpu here` in place of the type and count reads them there, and that sends nothing either. Leave out `--yours-today`. Keep the output private if it includes a private model name.
+   **Preview offline.** Run `rightnow check --dry-run ORG/NAME --gpu KIND --count 1 --own` to see the exact request body for typed settings. You can add a revision and a target as in step 3. Nothing is sent. This skips sign-in, file reads, fit and cost. On the computer with the GPU, `--gpu here` in place of the type and count reads them there, and that sends nothing either. Leave out `--yours-today`. Keep the output private if it includes a private model name.
 
 2. **Confirm your workspace.** Run `rightnow whoami --json`. Reuse your sign-in. On `signed_out`, use `rightnow login` for a model check or an existing run, then check again. Keep `data.workspace.id` as `WORKSPACE_ID`, and `data.workspace.slug` as `SLUG` for a later sign-in. Stop if either is missing or changes. The browser link can use a different ID.
 
    If `data.kit_key` is `null`, continue to step 3. A key for a server only allows downloads of the kits of paid runs. Confirm that `data.kit_key.run` matches the exact run ID or is explicitly `null` for this workspace's paid kits. With a matching key, skip to step 6 and keep reports local. Stop if access is missing or unknown. Leave the key in place.
 
-3. **Check fit and cost.** To follow an existing run, skip to step 5. With permission, run `rightnow check ORG/NAME --gpu KIND --count N --workspace-id WORKSPACE_ID`. This sends the model ID and settings to RightNow without placing an order.
+3. **Check fit and cost.** To follow an existing run, skip to step 5. With permission, run `rightnow check ORG/NAME --gpu KIND --count 1 --own --workspace-id WORKSPACE_ID`. `--own` names a run on your company's GPUs. For your own computer and your own use, write `--personal` in its place. The [price page](https://www.rightnowai.co/pricing) shows which runs are open. This sends the model ID and settings to RightNow without placing an order.
 
    - If you chose a model revision, add `--revision COMMIT` with the full 40-character lowercase commit. Check that the run later confirms it.
-   - Use `--target-ms MS --at-load L` for milliseconds per token after the first, with L requests at once. `rightnow catalog` shows how many can be ordered today. Requests per second measure a different load.
+   - A target in milliseconds per token is for a model that writes text. On your own GPUs a run measures one request at a time.
    - Review any GPU choices marked **Fit unconfirmed**. An estimate alone cannot confirm that a model fits. A matching load in your benchmark only confirms the number of simultaneous requests.
 
-4. **Submit once.** A new run needs `data.can_request` set to `true` in `whoami`. Ask the owner before using `rightnow login --request --workspace SLUG` to change access. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the most the run can cost. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
+4. **Submit once.** An ordinary sign-in is enough for a run on your own GPUs. First run `rightnow connect` on the machine with the GPUs. It shows what runs and what leaves, and asks for your yes. Reconfirm the workspace and repeat the preview after any sign-in change. Review the settings and **At most**, the most the run can cost. With approval, run the exact `optimize` command from Next once. Only the owner presses Start or pays.
 
    Use the supplied Start wait once. If the last check was pending (exit 7, `ok: true`, `data.start_state: pending`), ask before waiting longer. Use only the returned read with the exact same arguments. For an uncertain result, confirm the original workspace and run ID. Never resubmit.
 
