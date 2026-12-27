@@ -33,10 +33,12 @@ When no setting helps any more, record one real request with the engine's profil
 
 ## 4. New GPU kernels for this model
 
-RightNow AI optimizes any AI model on any chip, down to the GPU kernel, measures it beside the stock engine, and the run includes the kit to serve it on the user's own GPUs.
+RightNow AI optimizes any AI model on any chip, down to the GPU kernel, measures it beside the stock engine, and the run includes the kit to serve it on the user's own GPUs. If the gain comes from settings alone, the user gets the settings and no kit.
 
 1. Read https://www.rightnowai.co/pricing.md. It says what can start today and what a run costs at most. If the user's case cannot start today, say so and stop here.
-2. Ask before you install the command line: `npm install -g rightnow-cli`, or on Linux and macOS `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`.
+2. Ask before you install the command line, then use the line for the user's system:
+   - Linux and macOS: `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`. If the name is not found after it, call `~/.local/bin/rightnow`.
+   - Windows: in PowerShell `irm https://www.rightnowai.co/cli/install.ps1 | iex`, or `npm.cmd install -g rightnow-cli`.
 3. Preview the question. This sends nothing and needs no sign-in:
 
    ```sh
@@ -44,7 +46,14 @@ RightNow AI optimizes any AI model on any chip, down to the GPU kernel, measures
    ```
 
    The GPU's name is the one on the card, such as RTX 4090. `rightnow doctor --json` reads it and sends nothing. For a company's GPUs write `--own` in place of `--personal`.
-4. Show the user `data.ask` word for word and wait for a yes. Then follow the `next_step` that the command returns.
+4. Show the user `data.ask` word for word and wait for a yes.
+5. Read the whole way from the command line itself, offline, and follow `data.guide`. It leads from the sign-in to the running kit:
+
+   ```sh
+   rightnow guide --own --json
+   ```
+
+   Use it when the model runs on the user's own GPUs. For a run on RightNow's GPUs: `rightnow guide --json`.
 
 The whole path for an agent: https://www.rightnowai.co/docs/optimizations/agent.md
 
