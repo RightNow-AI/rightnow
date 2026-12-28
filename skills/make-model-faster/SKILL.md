@@ -1,59 +1,53 @@
 ---
 name: make-model-faster
-description: Make an AI model faster on the user's own GPU without changing its answers. Asks what goes in, how the model is called, how many go in at once and what has to be fast, times the user's real call, then has new GPU kernels written for that exact model, call and GPU with the RightNow command line. Use when a model, a local LLM, an inference server or a program that calls a model is too slow, when the user wants lower latency or more work from a GPU they own, or when they ask for GPU kernel optimization, kernel fusion or custom CUDA kernels.
+description: Make an AI model faster on the user's own GPU without changing its answers. Measures a baseline, tries the serving engine's own settings, profiles the GPU kernels, then has new kernels written for the exact model and GPU with the RightNow command line. Use when a model, a local LLM or an inference server is too slow, when the user wants more tokens per second or lower latency on a GPU they own, or when they ask for GPU kernel optimization or custom CUDA kernels.
 ---
 
 # Make a model faster on the user's own GPU
 
-The way is the same for every model. The user's real call decides what counts, never the model's name. New kernels for that call are the way. The engine's own settings are the floor that the kernels have to beat.
+Work in this order and stop as soon as the user's target is met. Change one thing at a time. Keep a change only when the gain is larger than the noise and the answers still pass the user's own check.
 
-## 1. Know the call
+## 1. Measure first
 
-Look first in the code and the files that the user lets you read. Ask only for what is not there, one question at a time:
+1. Ask what is too slow: the first word, the words after it, or many requests at once. Ask for a target.
+2. Write down the model and its revision, the engine and its version, the full start command and the GPU.
+3. Send the same real requests at the user's real load, at least three times. Keep the times and the answers.
 
-1. What goes in? One real input as the model gets it: its form and its size.
-2. How is the model called? The program or the server, its options, and the other models that work before or after it.
-3. How many at once? The inputs in one call, and the calls at the same time.
-4. What has to be fast? The start of the answer, the whole answer, or more answers from the same GPU. Take a number if the user has one.
+## 2. Try the engine's own settings
 
-## 2. Time it as it is
+1. Keep the whole model and its cache in GPU memory. A part in system memory slows every answer.
+2. Reuse prompts that the engine has already read (prefix caching).
+3. Fit the batch and the number of parallel requests to the real load.
+4. Try speculative decoding with a drafter made for this model.
+5. Never lower the precision without the user's yes: it can change the answers.
 
-1. Write down the model and its revision, the program or engine and its version, how it is started, and the GPU.
-2. Time the same real calls at the user's real load, at least three times. Keep the times and the answers.
-3. Time the whole call, and the model's part alone inside it. If the model's part is less than half, say so first: new kernels change that part alone.
+Guides with each engine's settings:
 
-## 3. Set the floor
+- A local model: https://www.rightnowai.co/blog/make-a-local-llm-run-faster.md
+- vLLM: https://www.rightnowai.co/blog/speed-up-vllm-for-your-model.md
+- A model called from Python: https://www.rightnowai.co/blog/make-a-hugging-face-model-faster.md
 
-Put the engine's own settings right where that takes minutes, one at a time. Keep one only when its gain is larger than the noise and the answers still pass the user's own check.
+## 3. Profile
 
-- Keep the whole model and its cache in GPU memory. A part in system memory slows every answer.
-- Fit the inputs in one call, or the requests at the same time, to the real load.
-- Reuse what the engine has read already, where it can (prefix caching). For a model that writes text, try speculative decoding with a drafter made for it.
-- Never lower the precision without the user's yes: it can change the answers.
+When no setting helps any more, record one real request with the engine's profiler or the PyTorch profiler. If the GPU waits for work, go back to step 2. If the time is spent inside the kernels, go on.
 
-Guides with the settings: https://www.rightnowai.co/blog/make-a-hugging-face-model-faster.md for a model called from Python, https://www.rightnowai.co/blog/speed-up-vllm-for-your-model.md for a vLLM server, https://www.rightnowai.co/blog/make-a-local-llm-run-faster.md for a local model.
-
-Show the user the times now. They decide whether that is enough. If not, go on: settings cannot change the kernels that the GPU runs.
-
-## 4. New GPU kernels for this call
+## 4. New GPU kernels for this model
 
 RightNow AI optimizes any AI model on any chip, down to the GPU kernel, measures it beside the stock engine, and the run includes the kit to serve it on the user's own GPUs. If the gain comes from settings alone, the user gets the settings and no kit.
 
-1. Read https://www.rightnowai.co/pricing.md. It says what can start today and what a run costs at most. If nothing can start for the user today, say so, give them the report below and stop here.
+1. Read https://www.rightnowai.co/pricing.md. It says what can start today and what a run costs at most. If the user's case cannot start today, say so and stop here.
 2. Ask before you install the command line, then use the line for the user's system:
    - Linux and macOS: `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`. If the name is not found after it, call `~/.local/bin/rightnow`.
    - Windows: in PowerShell `irm https://www.rightnowai.co/cli/install.ps1 | iex`, or `npm.cmd install -g rightnow-cli`.
-3. Let it read the machine that has the GPU: `rightnow doctor --json`. It sends nothing. Take the GPU's name and the number of GPUs from there.
-4. Preview the question. This sends nothing and needs no sign-in:
+3. Preview the question. This sends nothing and needs no sign-in:
 
    ```sh
-   rightnow check ORG/MODEL --gpu "GPU NAME" --count N --own --dry-run --json
+   rightnow check ORG/MODEL --gpu "GPU NAME" --count 1 --personal --dry-run --json
    ```
 
-   For the user's own use on their own computer write `--personal` in place of `--own`.
-5. Show the user `data.ask` word for word and wait for a yes.
-6. The guide of step 7 says what an order takes today. Where it asks for one real call out of the user's Python program, the command line records it on the user's computer: show them the whole record, and send it only after their yes. An order is for one model, unless the command line says that it takes several that work together. Of several, order the one that takes most of the time.
-7. Read the whole way from the command line itself, offline, and follow `data.guide`. It leads from the sign-in to the running kit:
+   The GPU's name is the one on the card, such as RTX 4090. `rightnow doctor --json` reads it and sends nothing. For a company's GPUs write `--own` in place of `--personal`.
+4. Show the user `data.ask` word for word and wait for a yes.
+5. Read the whole way from the command line itself, offline, and follow `data.guide`. It leads from the sign-in to the running kit:
 
    ```sh
    rightnow guide --own --json
@@ -74,4 +68,4 @@ To write a kernel by hand instead: https://www.rightnowai.co/blog/cuda-kernel-op
 
 ## Report
 
-End with one table: the same calls before and after, what the settings gave and what the kernels gave, and how the answers were checked.
+End with one table: the same requests before and after, what changed, and how the answers were checked.
