@@ -33,10 +33,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.35'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.35
+#   $env:RIGHTNOW_VERSION = '2.6.36'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.36
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.35" or "v2.6.35".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.36" or "v2.6.36".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -153,7 +153,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
 	# The free space an install takes, in MB, for the one sentence that says a disk is full. The release names no
-	# sizes, so this is a constant: the Windows build of 2.6.35 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
+	# sizes, so this is a constant: the Windows build of 2.6.36 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
 	$NEEDED_MB = 90
 	# The same with the packed program lying beside the opened one for a moment.
 	$PACKED_NEEDED_MB = 140
@@ -164,7 +164,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.35'
+	$MIN_RELEASE = '2.6.36'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -809,14 +809,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.35'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.36'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.35.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.36.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {

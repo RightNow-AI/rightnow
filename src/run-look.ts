@@ -61,8 +61,8 @@ export function readEndMissing(why: unknown, v: unknown, files?: readonly { path
   }
   return { file, count };
 }
-export const missingLine = (missing?: EndMissing, where: "here" | "to the lent computer" = "to the lent computer"): string =>
-  `The model's files did not all come ${where}.` + (missing ? ` Missing: \`${missing.file}\`${missing.count > 1 ? ` and ${missing.count - 1} more` : ""}.` : "");
+export const missingLine = (missing?: EndMissing, where: "here" | "to the lent computer" = "to the lent computer", /** The name was chosen by whoever published the model, so a text that an agent reads says the number alone. */ named = true): string =>
+  `The model's files did not all come ${where}.` + (!missing ? "" : named ? ` Missing: \`${missing.file}\`${missing.count > 1 ? ` and ${missing.count - 1} more` : ""}.` : ` Missing: ${missing.count} ${missing.count === 1 ? "file" : "files"}.`);
 
 /** The order's own name of each one, in its answer, and the word of it in a block, a list and a wait: never "cancelled", which reads as the buyer's own act. */
 export const OUR_END_NAME: Readonly<Record<OurEnd, "ours" | "before_end">> = { waited_too_long: "ours", machine_gone: "before_end" };

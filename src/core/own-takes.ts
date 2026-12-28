@@ -1,12 +1,19 @@
 import { ownNeeds } from "../own/able.ts";
 import { ownLine } from "../own/road.ts";
 import { shortTime, span, whenHere } from "./clock.ts";
+import { CliError } from "./errors.ts";
 
 /**
  * Where a new version starts first. Said only where RightNow's own answer shows that it rents this kind of GPU: on any other
  * the first start is on their computer, and the question there says so.
  */
 export const FIRST_THERE = "Each new version starts on a GPU of the same kind that we rent first.";
+/** Before the first grant a paid run can end in minutes. */
+/** Set by a release that carries no run on own GPUs (own/road.ts): it says nothing of that road. */
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
+export const AGAIN_SOON = typeof OWN_ROAD_LEFT_OUT === "undefined" ? "Run rightnow connect right away with the same GPUs and the same Python." : "";
+/** A saved offer alone tells neither window whether the run is still there. */
+export class RunEndUnknown extends CliError {}
 /** For how many hours a run needs their GPUs whole, by RightNow's own word for this very model: at the longest, and as a rule where that is known. */
 export interface CardHours { usual?: number; longest: number }
 const half = (v: unknown): v is number => typeof v === "number" && v >= 0.5 && v <= 1000 && Number.isInteger(v * 2);
@@ -21,7 +28,7 @@ export const hoursRow = (h: CardHours): string => h.usual === undefined || h.usu
 /** What a run on their own GPUs takes from them, a sentence a line. Said before Start, not only once their computer is lent. */
 export const ownTakes = (h: CardHours | null | undefined, by?: string): string[] => ["While the run works, nothing else can use the GPUs you lend, and a model served on them is offline.",
   h ? `${h.usual === undefined || h.usual === h.longest ? `At most ${hours(h.longest)}` : `Usually about ${hours(h.usual)}, at most ${h.longest}`}. Fetching the model and your pauses come on top.` : "That can take some hours.", ...(by ? [lentPressSay(by)] : [])];
-export const lentPressSay = (by: string): string => `Press Start by ${whenHere(by)} to use this computer.`;
+export const lentPressSay = (by: string): string => `Press Start by ${whenHere(by)} to use the lent computer.`;
 /** What the model takes in, where it writes no text itself: RightNow names it for a run on the person's own GPUs alone. */
 export type Reads = "text" | "pictures";
 /** Read whole or not at all: one or two of the words, each once. */

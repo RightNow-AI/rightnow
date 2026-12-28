@@ -44,10 +44,9 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "data.why_note",
   "data.say",
   "events.gpu",
-  // The chip as its driver names it, and one line of a compiler, a driver or a framework (rightnow gpu-test).
+  // The chip and programs as the driver names them (rightnow gpu-test).
   "languages.device",
   "gpu_use.programs",
-  "languages.tool_said",
   "gpus.name",
   // This machine's own card, by the name its driver gives it (rightnow check --gpu here).
   "machine.name",

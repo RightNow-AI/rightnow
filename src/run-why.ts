@@ -188,7 +188,8 @@ export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number): [
   ] : [
     // A run can end before any version was judged. Then our own bench alone measured the original, and its figures say so.
     [o?.by === "bench" ? "Tuned original, not checked" : "The original, tuned", s === undefined ? null : `${timesWords(s)}${o?.best_ms === undefined ? "" : `, ${timeWords(o.best_ms)}`}`],
-    [b?.by === "judge" ? "Our version, beside the tuned original" : "Our version, not checked", b ? timesWords(b.times) + loadShort(b.load) : null],
+    // Every figure of ours stands beside the original with its best settings, also our own bench's. Its load is in the row of the original. Another one is said here, in few words, so that the row fits 80 signs.
+    b?.by === "bench" ? ["Our version, not checked", `${timesWords(b.times)} as ${b.load === o?.load || b.load === undefined ? "the tuned original" : `tuned${loadShort(b.load)}`}`] : ["Our version, beside the tuned original", b ? timesWords(b.times) + loadShort(b.load) : null],
   ];
   const pairs: [string, string | null][] = [
     ...two,

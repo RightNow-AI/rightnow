@@ -281,8 +281,8 @@ export const COMMANDS: Command[] = [
       const [refuses, own_python] = lends ? await Promise.all([ownRefusesToday(process.env, machine.gpu, { starts: true }), ownPythonToday(process.env, io.json ? undefined : line => io.err(line), lends)]) : [[], null];
       const own_wall = lends && OWN?.wallWarning();
       const r = { ...machine, ...(refuses[0] && { own_run: { open: false as const, reason: refuses[0].reason, says: refuses.map(x => x.says).join(" ") } }), ...(own_python && { own_python }), ...(own_wall && { own_wall }) };
-      const head = [doctorText(r), doctorCounts(r.gpu, !r.own_run), own_wall].filter(Boolean).join("\n");
-      if (model === undefined) return { command: "doctor", data: r, text: head };
+      const counts = doctorCounts(r.gpu, !r.own_run, r.gpus), head = [doctorText(r), counts.text, own_wall && fitHint(own_wall, 80)].filter(Boolean).join("\n");
+      if (model === undefined) return { command: "doctor", data: r, text: head, ...(counts.next && { next: counts.next }) };
       // Only where this machine has no engine and the model may need none: what the person's own Python calls it with.
       const config = r.engine ? null : hfConfig(model, process.env), name = calledBy(config) === "engine" ? null : libraryOf(config), version = name && await readLibrary(name);
       const deps = { kitDir, library: name && version ? { name, version } : null }, first = readyFor(model, r, deps);
@@ -1391,7 +1391,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       wait: ["", "Print the run when it changes."],
       until: ["done", "With --wait, follow until completion, Start,\npayment or timeout."],
       timeout: ["SECONDS", "Default 10 minutes per change or 24 hours with\n--until done in your terminal."],
-      "status-only": ["", "Review the state without links or actions.\nUse without --watch, --wait, --until,\n--timeout or --open."],
+      "status-only": ["", "Read the state once for a person to review, without links or actions. Exit 3 means that they should read it, not that it failed.\nUse without --watch, --wait, --until,\n--timeout or --open."],
       open: ["", "Open the run's page in this computer's browser."],
       workspace: WORKSPACE_FLAG,
       "workspace-id": READ_WORKSPACE_ID,

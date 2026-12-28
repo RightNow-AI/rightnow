@@ -14,7 +14,7 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, rea
 import { pathArg, positional } from "../core/files.ts";
 import { requestLoad } from "../core/load.ts";
 import { event, fmt, GPU_MACHINE, nextLine, nextStep, runnable, selfArgv, selfBin, shellQuote, table, type Io, type Next, type Result } from "../core/output.ts";
-import { doctor, gpuKinds, gpuNamed, numbersWords, readGpus, selectedGpu, type Report } from "../machine/doctor.ts";
+import { doctor, gpuKinds, gpuNamed, gpuUuid, numbersWords, readGpus, selectedGpu, typeOf, type Report } from "../machine/doctor.ts";
 import { colourOn, marks, paintLines, rows as styleRows } from "../core/style.ts";
 import { gainReached, lostWithKit, reachedWords, REASON_WORD, reasonLine, WORDS, type GainReached } from "../verify/verdict.ts";
 import { bodySha, buildVerify, NEW_READER, newReaderNeeded, notJudged, readingFigure, readRecordResult, readVerifySnapshot, VERDICTS, type LoadRow, type NotJudged, type RecordSnapshot, type Side, type Verdict, type VerifyBody } from "../verify/report.ts";
@@ -159,7 +159,7 @@ export interface Fits { gpu: State; engine: State }
 export type { Side };
 
 /** NVIDIA's GPU type as a kit names it (fit.gpu) or doctor reads it (sm): its digits, and the letter after them, if any.
- * Any other maker's target (fit.gpu is any lowercase token, uk.ts) is never read as digits: it fits by the GPU's name. */
+ * Any other maker's target (fit.gpu is any lowercase token, uk.ts) is never read as digits: it is that whole word or another one. */
 const SM = /^sm_([0-9]{2,3})([a-z]?)$/;
 
 /**
@@ -169,19 +169,25 @@ const SM = /^sm_([0-9]{2,3})([a-z]?)$/;
  * on an NVIDIA B200), as the kit's own loader decides. A letter after the kit's digits (sm_100a) is the target's own
  * suffix: a kit built for it runs on exactly those digits, so the digits decide, never a nearby type. When the kit names
  * the measured GPU's memory (`kitMemoryGb`), a card of the same type with other memory is another card (an H100 is not
- * an H200): it must be within a tenth of it. Else by name, as the order names the GPU (kit/same-card.ts).
+ * an H200): it must be within a tenth of it. Another maker's GPU is compared the same way where its driver says what a
+ * compiler builds for on it (doctor's type): that whole word, for a word has no part that may differ. Else by name, as
+ * the order names the GPU (kit/same-card.ts).
  */
 export function gpuFit(order: Pick<AnyManifest["order"], "gpu_vendor" | "gpu_name" | "gpu_count">, m: Report, kitGpu?: string | null, kitMemoryGb?: number | null, linuxAlone = true): { state: State; by: "type" | "name" } {
   // A kit that names its own systems is held to them by runsOn, and here to the card alone.
   if (linuxAlone && m.os !== "linux") return { state: "false", by: "name" };
   if (!m.gpu) return { state: "unknown", by: "name" };
   const kit = kitGpu ? SM.exec(kitGpu) : null;
-  const here = m.gpu.vendor === "nvidia" && m.gpu.sm ? SM.exec(m.gpu.sm) : null;
-  const by = kit && here ? "type" : "name";
-  if (m.gpu.vendor !== order.gpu_vendor || m.gpu.count < order.gpu_count) return { state: "false", by };
+  const here = m.gpu.sm ? SM.exec(m.gpu.sm) : null;
+  // Two whole words, both from a driver: the kit's from the GPU that it was measured on, and this one's.
+  // A kit whose own driver said none carries a word that stands for that, and then the names decide as on a computer that says none.
+  const word = kitGpu && typeOf({ type: kitGpu }) !== null && m.gpu.type !== undefined ? typeOf(m.gpu) : null;
+  const match = kit && here ? Number(kit[1]) === Number(here[1]) : word !== null ? word === kitGpu : null;
+  const by = match === null ? "name" : "type";
+  // Even unlike cards can all report the same target. A different target rules every one of them out.
+  if (match === false || m.gpu.vendor !== order.gpu_vendor || m.gpu.count < order.gpu_count) return { state: "false", by };
   if (m.gpu.mixed || (by === "name" && m.gpu.name === "unknown")) return { state: "unknown", by };
-  const same = kit && here ? Number(kit[1]) === Number(here[1]) : sameCard(m.gpu.name, order.gpu_name, m.gpu.vendor);
-  if (!same) return { state: "false", by };
+  if (match === null && !sameCard(m.gpu.name, order.gpu_name, m.gpu.vendor)) return { state: "false", by };
   if (kitMemoryGb != null) {
     const gb = m.gpu.memory_gb;
     if (!Number.isFinite(gb) || gb <= 0) return { state: "unknown", by };
@@ -249,7 +255,7 @@ function fitText(k: LocalKit, f: Fits, m: Report): string {
   const compared = m.gpu ? ` Compared: ${comparedText(o, m, k.uk.fit.gpu)}${k.uk.fit.gpu_memory_gb == null ? "" : ", GPU memory"}${m.engine ? ", and the engine build" : ""}.` : "";
   if (f.gpu === "true" && f.engine === "true") return `It fits this machine (${made}).${k.uk.optimized ? ` ${ONE_BUILD(o)}` : ""}${compared}`;
   if (f.gpu === "false" || f.engine === "false") {
-    const here = f.gpu === "false" && m.gpu ? `GPU: ${m.gpu.count}x ${m.gpu.name}${m.gpu.sm ? ` (${m.gpu.sm})` : ""} here` : m.engine ? `engine: ${m.engine.name} ${m.engine.version} here` : "engine";
+    const here = f.gpu === "false" && m.gpu ? `GPU: ${m.gpu.count}x ${m.gpu.name}${typeOf(m.gpu) !== null ? ` (${typeOf(m.gpu)})` : ""} here` : m.engine ? `engine: ${m.engine.name} ${m.engine.version} here` : "engine";
     return `It was ${made}. This machine differs (${here}), so its numbers here may not match ours.${compared}`;
   }
   if (!m.gpu) return `It was ${made}. No GPU was read on this machine (check nvidia-smi, amd-smi or rocm-smi).`;
@@ -329,7 +335,7 @@ export interface KitDeps {
 
 /** This computer with a new reading of its GPUs. */
 async function gpusAnew(m: Report, d: KitDeps, env: Record<string, string | undefined>): Promise<Report> {
-  const { available_mib: _, ...before } = m;
+  const { available_mib: _, gpus: _use, free_gpus: _free, ...before } = m;
   return kitDevices({ ...before, ...await (d.machine ? d.machine() : readGpus()) }, env);
 }
 /** The refusal of a GPU that is in use and that no free one stands in for, or null: every other one stays the guard's own. */
@@ -343,9 +349,9 @@ const FREES_LOOKS = 10;
 /**
  * A program that has just ended gives its GPU back when the driver has cleaned up, a second or two later. So a GPU that is in use
  * is looked at again for some seconds before anybody hears no. Gives the last reading: whoever asked holds it to the guard, and
- * what is really in use is refused there as ever. A GPU that is free is read once.
+ * what is really in use is refused there as ever. A GPU that is free needs no wait.
  */
-async function onceFree(m: Report, d: KitDeps, o: { need: number; env: Record<string, string | undefined>; io: Io; allowUnread?: boolean | undefined; again: Next }): Promise<Report> {
+async function onceFree(m: Report, d: KitDeps, o: { read: () => Promise<Report>; need: number; env: Record<string, string | undefined>; io: Io; allowUnread?: boolean | undefined; again: Next }): Promise<Report> {
   const every = d.freesMs ?? (d.machine ? null : 1_000);
   const inUse = (r: Report): boolean => {
     try { gpuGuard(r, o.need, o.env, o.again, o.allowUnread); return false; } catch (e) { return e instanceof CliError && Array.isArray(e.data?.busy_gpus); }
@@ -356,7 +362,7 @@ async function onceFree(m: Report, d: KitDeps, o: { need: number; env: Record<st
   for (let look = 0; look < FREES_LOOKS && inUse(now); look++) {
     await sleep(every, o.io.signal);
     checkVerificationActive(o.io.signal);
-    now = await gpusAnew(m, d, o.env);
+    now = await o.read();
   }
   return now;
 }
@@ -2542,7 +2548,7 @@ function machineRows(k: LocalKit, f: Fits, m: Report): Row[] {
   const by = `compared on GPU ${gpuFit(k.manifest.order, m, k.uk.fit.gpu).by}, GPU count${memory}${m.engine ? " and engine build" : ""}`;
   if (f.gpu === "false" || f.engine === "false") {
     const amount = memory && m.gpu.memory_gb ? `, ${m.gpu.memory_gb} GB` : "";
-    const here = `${m.gpu.count}x ${m.gpu.name}${m.gpu.sm ? ` (${m.gpu.sm})` : ""}${amount}, ${m.engine ? `${m.engine.name} ${m.engine.version}` : "engine not read"}`;
+    const here = `${m.gpu.count}x ${m.gpu.name}${typeOf(m.gpu) !== null ? ` (${typeOf(m.gpu)})` : ""}${amount}, ${m.engine ? `${m.engine.name} ${m.engine.version}` : "engine not read"}`;
     return [["this machine", `differs, ${by}`], ["", `here: ${here}`], ["", "so its numbers here may not match ours"]];
   }
   if (f.engine === "unknown") return [["this machine", "its GPU fits, its engine could not be read"],
@@ -2910,7 +2916,23 @@ const engineStep = (kit: StepKit, e: StepEngine, f: Fit): string => refuses(f)
 const otherCard = (kit: StepKit, name: string | null): boolean => name !== null && name.toLowerCase() !== kit.manifest.order.gpu_name.toLowerCase();
 
 /** Whether these are the cards that this command looked at first: it said what it knows of a kit about those. */
-const sameGpus = (a: Report, b: Report): boolean => { const of = ({ gpu: g }: Report) => JSON.stringify(g && [g.name, g.count, g.memory_gb, g.driver]); return of(a) === of(b); };
+const sameGpus = (a: Report, b: Report): boolean => { const of = ({ gpu: g }: Report) => JSON.stringify(g && [g.vendor, g.name, g.count, g.memory_gb, g.driver, !!g.mixed]); return of(a) === of(b); };
+
+/** Another card by its own number. One that was not read says nothing. */
+const swapped = (a: Report, b: Report): boolean => { const of = (r: Report) => { const ids = (r.gpus ?? []).map(gpuUuid); return ids.length && !ids.includes(null) ? ids.join().toLowerCase() : null; }, was = of(a), is = of(b); return was !== null && is !== null && was !== is; };
+/** The newest reading. Where the tool leaves out this time what a compiler builds for on the very same cards, its word of a moment ago stands. */
+const withTarget = (m: Report, now: Report): Report =>
+  m.gpu && now.gpu && typeOf(m.gpu) !== null && typeOf(now.gpu) === null && sameGpus(m, now) && !swapped(m, now) ? { ...now, gpu: { ...now.gpu, sm: m.gpu.sm, ...(m.gpu.type !== undefined && { type: m.gpu.type }) } } : now;
+
+function stepGpuFit(kit: StepKit, m: Report, step: "verify" | "serve"): State {
+  const order = kit.manifest.order, fit = gpuFit(order, m, kit.step.chip.target, null, false).state;
+  if (fit === "false") {
+    const gpu = `${order.gpu_count}x ${order.gpu_name}`;
+    throw new CliError("kit_does_not_fit", `The kit was made for ${gpu}, and this machine's GPU is another one.`, "machine",
+      `Nothing was started. ${step === "verify" ? "Check it on" : "Use"} a machine with ${gpu}.`);
+  }
+  return fit;
+}
 
 /** The last check's answer here, or null: one that cannot be read says nothing, and kit verify --last says why. */
 function keptAnswer(kit: StepKit, env: Record<string, string | undefined>): StepAnswer | null {
@@ -3083,8 +3105,12 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
   }
   const m = kitDevices(host, env);
   if (!runsOn(kit, m.os, d)) throw otherSystem(kit);
-  const gpu = `${order.gpu_count}x ${order.gpu_name}`;
-  if (gpuFit(order, m, s.chip.target, null, false).state === "false") throw new CliError("kit_does_not_fit", `The kit was made for ${gpu}, and this machine's GPU is another one.`, "machine", `Nothing was started. Check it on a machine with ${gpu}.`);
+  stepGpuFit(kit, m, "verify");
+  const read = async (): Promise<Report> => {
+    const now = withTarget(m, await gpusAnew(m, d, env));
+    stepGpuFit(kit, now, "verify");
+    return now;
+  };
   if (s.check.full_s === null && !beside) throw noOriginal(kit, knownModel(o.model, env, model)?.folder ?? null);
   // Beside a server of theirs the original is not started, so nothing is built.
   const bare = beside ? null : await lacksCompiler(kit, m, env, d);
@@ -3120,7 +3146,7 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     }
   }
   // Not beside their own server: that one is on these GPUs, and stays.
-  const freed = beside ? m : await onceFree(m, d, { need: order.gpu_count, env, io, allowUnread: o.allowUnread, again: stepVerifyNext(kit, folder, o.whole) });
+  const freed = beside ? m : await onceFree(m, d, { read, need: order.gpu_count, env, io, allowUnread: o.allowUnread, again: stepVerifyNext(kit, folder, o.whole) });
   // Something else uses the GPU, and it may serve people. Where the check fits beside it, the answers can be compared after their yes, and no speed is said.
   let answers = false;
   if (!beside && !examples && !o.whole && line === null && s.check.chip_alone !== true) {
@@ -3145,31 +3171,39 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
     } else if (room?.fits) { answers = true; agreed = o.agreed; }
     if (answers && !detach) usedUp(mark);
   }
-  if (detach) return detachStepVerify(kit, folder, { ...o, agreed, answers, sounds: sounds ?? undefined, requests: rows ?? undefined, ...(examples && { requests: examples.folder, ...(table !== null && { table }) }) }, io, { ...d, env }, freed, examples && { files: filesOf(examples), n: examples.examples.length, ...ownTime(kit, examples) });
+  if (detach) return detachStepVerify(kit, folder, { ...o, agreed, answers, sounds: sounds ?? undefined, requests: rows ?? undefined, ...(examples && { requests: examples.folder, ...(table !== null && { table }) }) }, io, { ...d, env }, read, examples && { files: filesOf(examples), n: examples.examples.length, ...ownTime(kit, examples) });
   // It counts once: whatever comes of this look, the next one is asked again.
   if (ask !== null) usedUp(asked);
   const again = examples ? requestsNext(kit.dir, folder) : beside ? besideNext(kit.dir, folder, { url: o.beside, key_from: beside.key_from }) : stepVerifyNext(kit, folder, o.whole, sounds, rows), look = o.whole !== true;
   gpuGuard(freed, order.gpu_count, env, again, o.allowUnread, beside !== null || answers);
   const held = await holdModel(kit, folder, io, false, env), second = await secondOf(kit, o.second, work, io, env);
   checkVerificationActive(io.signal);
-  if (!io.json && examples) {
-    io.err(`Comparing the kit with the original on your own ${fmt(examples.examples.length)} example${examples.examples.length === 1 ? "" : "s"}. About ${timeSays(s, ownTime(kit, examples).about)}. ${OWN_STAYS}`);
-    if (examples.examples.length < examples.form.judges) io.err(`The kit's rule needs at least ${fmt(examples.form.judges)}, so these can show a fault and no pass.`);
-  } else if (!io.json && answers) io.err(answersStart(kit));
-  else if (!io.json) io.err(`${look ? "A first look at the kit" : "Measuring the kit"} beside ${beside ? `your server on port ${beside.port}` : s.judged.beside === "library" ? "the original" : "a tuned engine"} on this machine. About ${timeSays(s, beside ? checkTime(s, look) : timeHere(kit, look, env, stillHere(kit, work, m)))}. Nothing is sent.`);
-  if (e && !io.json) io.err(line === null ? startsTwice(e, { model: folder, second: join(work, SECOND) }) : `Your own ${e.name} is started twice: once as it is, and once with the kernel. By your own line.${line.named.length ? ` Named without a value, so not set here: ${line.named.join(", ")}.` : ""} ${INSIDE_SAYS}`);
-  const used = ourPython(env);
-  if (used !== null) {
-    keepPython(kit, env, used);
-    if (!io.json) io.err(ownPythonUsed());
-  }
   const asRoot = isRoot() && o.asRoot === true, plain = asRoot ? null : await Plain.of(held, folder, pythonOf(env), env, second?.map(f => f.from!), examples ? filesOf(examples) : [...(sounds === null ? [] : soundFiles(sounds)), ...(rows === null ? [] : [rows])], examples ? "requests" : rows !== null ? "rows" : "sounds"), given = line && (plain?.put(OWN_LINE, line.text) ?? join(work, OWN_LINE));
   try {
+    const now = await read();
+    checkVerificationActive(io.signal);
+    gpuGuard(now, order.gpu_count, env, again, o.allowUnread, beside !== null || answers);
+    // What runs there can have taken more while the files were prepared, and the yes was to a look that fits beside it.
+    const left = answers ? roomBeside(kit, now, env) : null;
+    if (left && !left.fits) throw new CliError("gpu_busy", "The kit's check does not fit beside what uses the GPU now.", "machine", `Nothing was started. ${takenRoom(left)} ${ELSEWHERE}`, { data: { used_bytes: left.used, free_bytes: left.free, check_needs_bytes: left.needs, fits_beside: false } });
+    const on = machineOfReport(now);
+    const still = stillHere(kit, work, now);
+    if (!io.json && examples) {
+      io.err(`Comparing the kit with the original on your own ${fmt(examples.examples.length)} example${examples.examples.length === 1 ? "" : "s"}. About ${timeSays(s, ownTime(kit, examples).about)}. ${OWN_STAYS}`);
+      if (examples.examples.length < examples.form.judges) io.err(`The kit's rule needs at least ${fmt(examples.form.judges)}, so these can show a fault and no pass.`);
+    } else if (!io.json && answers) io.err(answersStart(kit));
+    else if (!io.json) io.err(`${look ? "A first look at the kit" : "Measuring the kit"} beside ${beside ? `your server on port ${beside.port}` : s.judged.beside === "library" ? "the original" : "a tuned engine"} on this machine. About ${timeSays(s, beside ? checkTime(s, look) : timeHere(kit, look, env, still))}. Nothing is sent.`);
+    if (e && !io.json) io.err(line === null ? startsTwice(e, { model: folder, second: join(work, SECOND) }) : `Your own ${e.name} is started twice: once as it is, and once with the kernel. By your own line.${line.named.length ? ` Named without a value, so not set here: ${line.named.join(", ")}.` : ""} ${INSIDE_SAYS}`);
+    const used = ourPython(env);
+    if (used !== null) {
+      keepPython(kit, env, used);
+      if (!io.json) io.err(ownPythonUsed());
+    }
     if (given && !plain) writeFileSync(given, line!.text, { mode: 0o600 });
     if (!io.json && (asRoot || plain)) io.err(asRoot ? AS_ROOT_LINE : PLAIN_LINE);
     const how = { io, env, timeoutMs: d.timeoutMs, stopAfterMs: d.stopAfterMs, live: d.live, plain, hangup: inBackground ? "ignore" as const : undefined, second, path: e && env.PYTHONPATH }, lineWords = given ? ["--line", given] : [];
     if (examples) {
-      const r = await runOwn(kit, folder, examples, how, { table, names: o.tableNames === true, on: machineOfReport(m) });
+      const r = await runOwn(kit, folder, examples, how, { table, names: o.tableNames === true, on });
       // What a check in the background answers lies in a file: counts alone, and neither a single example nor where the table is.
       return ownOf(inBackground ? { ...r, numbers: undefined, table_at: null } : r, "fresh", folder);
     }
@@ -3178,9 +3212,9 @@ async function verifyStepKit(kit: StepKit, o: KitVerifyOptions, io: Io, d: KitDe
       const r = await runAnswers(kit, folder, { ...how, more });
       return answersResult(kit, r.answers, { source: "fresh", next: stepVerifyNext(kit, folder, false, inBackground ? null : sounds, inBackground ? null : rows), passed: passedHere(keptAnswer(kit, env)?.verdict), log: r.log, took: tookWords });
     }
-    const ran = await runCheck(kit, folder, { ...how, look, more, holds: stillHere(kit, work, m), beside: beside && { port: beside.port, words: besideWords(beside), input: besideInput(beside) },
+    const ran = await runCheck(kit, folder, { ...how, look, more, holds: still, beside: beside && { port: beside.port, words: besideWords(beside), input: besideInput(beside) },
       // The whole test's answer stays with the machine and the send it belongs to.
-      before: (at, kept) => beside ? keepBeside(at, machineOfReport(m), beside.port, asRoot) : keepMachine(at, machineOfReport(m), asRoot, kept, onOurs(env)) });
+      before: (at, kept) => beside ? keepBeside(at, on, beside.port, asRoot) : keepMachine(at, on, asRoot, kept, onOurs(env)) });
     if (used === null && passedHere(ran.answer.verdict)) forgetPython(kit, env);
     const answer = beside ? besideKept(kit, env) ?? ran.answer : ran.answer;
     const mend = await mendOf(kit, answer, env);
@@ -3214,7 +3248,7 @@ const checkRuns = (kit: StepKit, model: string | undefined): CliError => {
  * claim, and a process that is that check from its start to its result. Asked here first is all that can refuse it, but for
  * the inside of the model's files: to read those can take longer than a tool call may wait.
  */
-async function detachStepVerify(kit: StepKit, model: string, o: KitVerifyOptions & { answers?: boolean }, io: Io, d: KitDeps, machine: Report, own: { files: string[]; n: number; about: CheckTime; limitS: number } | null = null): Promise<Result> {
+async function detachStepVerify(kit: StepKit, model: string, o: KitVerifyOptions & { answers?: boolean }, io: Io, d: KitDeps, read: () => Promise<Report>, own: { files: string[]; n: number; about: CheckTime; limitS: number } | null = null): Promise<Result> {
   const env = d.env ?? process.env, id = kit.manifest.kit_id, work = ensureVerifyWork(id, env), last = lastVerifyNext(kit.dir, model), asRoot = isRoot() && o.asRoot === true, look = o.whole !== true, port = besideOf(o.beside, o.keyFrom, !look, env)?.port;
   const held = await holdModel(kit, model, io, true, env);
   if (o.second === undefined || kit.step.second === null) await secondOf(kit, o.second, work, io, env);
@@ -3222,6 +3256,7 @@ async function detachStepVerify(kit: StepKit, model: string, o: KitVerifyOptions
   // What the kit's own user cannot read here is said now. The check makes that user's folder anew, and takes it away.
   if (!asRoot) (await Plain.of(held, model, pythonOf(env), env, [], own ? own.files : [...(o.sounds === undefined ? [] : soundFiles(o.sounds)), ...(o.requests === undefined ? [] : [o.requests])], own ? "requests" : o.requests !== undefined ? "rows" : "sounds"))?.end();
   return claimDetach(id, () => checkRuns(kit, model), async () => {
+    const machine = await read();
     checkVerificationActive(io.signal);
     if (liveDetached(id, env) || verifyRunning(kit, env)) throw checkRuns(kit, model);
     gpuGuard(machine, kit.manifest.order.gpu_count, env, own ? requestsNext(kit.dir, model) : nextStep(["kit", "verify"], atDir(kit.dir), { model, detach: true, whole: !look || undefined, sounds: o.sounds, requests: o.requests, [AS_ROOT_PARAM.name]: asRoot || undefined }), o.allowUnread, port !== undefined || o.answers === true);
@@ -3288,9 +3323,7 @@ async function serveStepKit(kit: StepKit, o: { model?: string; second?: string; 
   env = itsGpus(kit, host, env)?.env ?? env;
   const m = kitDevices(host, env), work = ensureVerifyWork(kit.manifest.kit_id, env);
   if (!runsOn(kit, m.os, d)) throw otherSystem(kit);
-  const gpu = `${order.gpu_count}x ${order.gpu_name}`;
-  const fits = gpuFit(order, m, s.chip.target, null, false).state;
-  if (fits === "false") throw new CliError("kit_does_not_fit", `The kit was made for ${gpu}, and this machine's GPU is another one.`, "machine", `Nothing was started. Use a machine with ${gpu}.`);
+  const fits = stepGpuFit(kit, m, "serve");
   const last = lastAnswer(kit, env), changed = changedHere(kit, work, m), whole = changed === null && wholeNeeded(last);
   const needed = !passedHere(last?.verdict) ? "not_verified" : changed, alone = serve !== null && s.check.full_s === null && needed !== null;
   // Only the comparison goes by a yes. The card and its memory are held here, what is free and the files at the start.
@@ -3337,11 +3370,12 @@ async function serveStepKit(kit: StepKit, o: { model?: string; second?: string; 
   };
   // A person thinks as long as they like, and a model's files take minutes. Another program can take the cards in that time.
   const asItIs = async (): Promise<Report> => {
-    const now = await gpusAnew(m, d, env);
+    const now = withTarget(m, await gpusAnew(m, d, env));
     if (!sameGpus(m, now)) throw new CliError("start_refused", "This machine shows other GPUs now than when this command began.", "machine", "Nothing was started. Start it again, and it goes by what is there then.");
+    stepGpuFit(kit, now, "serve");
     return now;
   };
-  room(await onceFree(typed ? await asItIs() : m, d, { need: order.gpu_count, env, io, allowUnread: o.allowUnread, again: again(own ? { agreed: own.code } : {}) }));
+  room(await onceFree(typed ? await asItIs() : m, d, { read: asItIs, need: order.gpu_count, env, io, allowUnread: o.allowUnread, again: again(own ? { agreed: own.code } : {}) }));
   const held = await heldModel(kit, folder, work, io);
   const second = await secondOf(kit, o.second, work, io, env), plain = asRoot ? null : await Plain.of(held, folder, pythonOf(env), env, second?.map(f => f.from!));
   try {

@@ -1,13 +1,15 @@
 import { parse } from "./core/args.ts";
 import { shortTime } from "./core/clock.ts";
-import { CliError } from "./core/errors.ts";
+import { CliError, runPage } from "./core/errors.ts";
 import { atOnce, beside, CTRL_C, liveLine, moves } from "./core/live.ts";
 import { STOP_COSTS } from "./core/money.ts";
+import { AGAIN_SOON, RunEndUnknown } from "./core/own-takes.ts";
 import { emitError, fitHint, LEFT, ownLine, personHint, type Io, type Result } from "./core/output.ts";
-import { AGAIN_MS, PAID_PRESS, pressCounts } from "./core/press.ts";
+import { AGAIN_MS, OFFER_PRESS, PAID_PRESS, pressCounts } from "./core/press.ts";
 import type { Marks } from "./core/style.ts";
-import { readGpus } from "./machine/doctor.ts";
-import { lendsHere, offeredOther, ownPause, standsHere, type ownCommand } from "./own/road.ts";
+import { freeNumbers, readGpus } from "./machine/doctor.ts";
+import { ownPause, standsHere, type ownCommand } from "./own/road.ts";
+import { gpuForm, lendsHere } from "./place.ts";
 
 /**
  * `rightnow optimize MODEL --gpu here` for a person at their own terminal: this computer is lent to the run in the same window
@@ -33,12 +35,12 @@ export const SAYS = {
   there: "On the computer with these GPUs, run this and leave it open. It shows a code:",
   window: "Another window on this computer lends it already. Its code stands there: choose the machine with that code.",
   works: (id: string, away = "on this computer, in another window"): string => `Run ${id} works ${away}. A computer takes one run at a time.`,
-  waits: (id: string): string => `Run ${id} waits for this computer. This goes on with it:`,
-  unsaid: (id: string): string => `You stopped run ${id} here, and RightNow did not confirm it. This says it again:`,
+  waits: (id: string, soon = false): string => `Run ${id} waits for this computer. ${soon ? AGAIN_SOON : "This goes on with it:"}`,
+  unsaid: (id: string): string => `You asked to stop run ${id}. RightNow did not confirm it. Try again:`,
   another: "Nothing new was lent and nothing was ordered. For a run on another computer, add --no-lend.",
   back: "It works on this computer, and no window lends it now. With your yes it goes on here.",
   page: (line: string): string => `Nothing was ordered. Add --no-lend to the same line to see the Start page. On the other computer, run ${line}`,
-  pageOver: "The Start page ran out, so this computer is not offered any more. The same line makes a new page.",
+  pageOver: "The Start page ran out. The same line makes a new page.",
   // From Start on.
   taking: "Start was pressed. Taking the run",
   elsewhere: "This computer has not got that run yet. It can be that another one was chosen on the Start page.",
@@ -48,7 +50,7 @@ export const SAYS = {
   came: (id: string): string => `Run ${id} was started on this computer. It can be somebody else's in your workspace.`,
   two: (here: string, own: string): string => `Run ${here} works on this computer. Your own run ${own} is at work on another computer, and it is paid too.`,
   other: (its: string, yours: string): string => `This run is for ${its}, not for ${yours}. Someone in your workspace chose this computer for it. Your yes was for one run of the workspace, whichever it is.`,
-  started: "A run can take some hours. Keep this computer on and this window open. If it closes, run the same line again right away, and the run goes on. RightNow emails you when it ends.",
+  started: `Keep this computer on and this window open. If it closes, take this step here. ${AGAIN_SOON} RightNow emails you when it ends.`,
   ctrlC: "Press Ctrl-C twice to end the run for good and give this computer back. " + STOP_COSTS,
   /** The run is at RightNow and has not come to this computer. One that was started for this computer ends with its offer. */
   notHere: "Press Ctrl-C twice to take this computer back. If the run was started for this computer, that ends it for good. On another computer it goes on: stop it on its page.",
@@ -58,14 +60,16 @@ export const SAYS = {
   ending: "Ending it here and giving this computer back. Leave this window open",
   after: "Ctrl-C only stops following the run now.",
   unseen: "The run goes on here. How it stands at RightNow cannot be shown now:",
-  unseenThere: "How the run stands at RightNow cannot be shown now, and it has not come to this computer. So this computer is not offered any more:",
+  unseenThere: "How the run stands at RightNow cannot be shown now, and it has not come to this computer yet:",
+  /** Nobody knows whether it was started for this computer, and taking the offer back would end such a run for good. */
+  stillWaits: "This computer still waits for it, so leave this window open. If the run was started on another computer, press Ctrl-C twice here: it goes on there.",
+  waiting: "Waiting for the run",
   /** In the half that follows the page. */
   brokePage: "Something broke in the part of this window that follows the page.",
   /** In the half that lends. */
   broke: "Something broke in the part of this window that lends this computer. So what works here ends now.",
   stands: "Your run still stands, and nothing works on it now. Run the same line again within the hour, and it goes on.",
-  /** The same before that run began here: RightNow ends it once this computer says nothing for five minutes. */
-  standsSoon: "Your run still stands, and nothing works on it now. Run the same line again within five minutes, and it goes on.",
+  standsSoon: `Your run still stands, and nothing works on it now. ${AGAIN_SOON}`,
   standsUntil: (time: string): string => `Your run still stands, and nothing works on it now. Run the same line again before ${time}, and it goes on.`,
   runOver: "Its page says what the run came to, and what became of the money.",
   left: (paths: readonly string[]): string => `Something of the run is still on this computer, and it could not be taken away: ${paths.join(", ")}.`,
@@ -76,21 +80,26 @@ export { CTRL_C };
 export interface Taken { id: string; model: { repo: string; revision: string } }
 /** `given`: the person said yes to all of it, so from here on a stop is a word on the run that stands here. */
 export type Heard = { code: string; until: number } | { order: Taken } | { given: true };
+/** The page is done waiting. The person's stop remains available if a run arrives. */
+type LendIo = Io & { depart?: AbortSignal };
 /** What the lending needs of the check: the hours that were typed, and how many GPUs the run takes. */
 export interface LendAsk { between?: string; count?: number; longest?: number; workspace_id: string; /** The run's model, so that the yes names it for the download of its files. */ model?: string; /** It goes on with the run that waits here, and with no other. */ resumes?: true }
 /** The road to a run on this computer, where this release has it. A test plays it. */
 export interface Lend {
   /** What stands here already, by the files of an earlier start alone. `works`: a window lends this computer now. `away`: where that window is, if this program cannot see it. `stopped`: its person stopped it, and RightNow did not confirm that yet. */
   stands(): Promise<{ what: "run" | "offer" | "unread"; run: string | null; works: boolean; away?: string; stopped?: true; /** That run has not begun here. */ waits?: true } | null>;
-  start(ask: LendAsk, io: Io, heard: (what: Heard) => void): Promise<Result>;
+  start(ask: LendAsk, io: LendIo, heard: (what: Heard) => void): Promise<Result>;
   /** What of a run is still on this computer, by a look alone. */
   left?(): readonly string[];
 }
 
-/** Which GPUs of this computer a run on so many of them takes, as --gpus names them. Null: all, or this system does not number them. */
+/** For a printed line only. Name free GPUs or show the form for choosing that many. */
 export async function gpusToLend(count: number, env: Record<string, string | undefined> = process.env): Promise<string | null> {
   const { gpu, gpus } = await readGpus();
-  return gpu && count < gpu.count ? lendsHere(count, gpu, gpus, env) : null;
+  if (!gpu) return gpuForm(count);
+  if (count >= gpu.count) return null;
+  const free = gpus ? freeNumbers(gpus) : [], some = lendsHere(count, gpu, gpus, env);
+  return some && some.split(",").every(n => free.includes(Number(n))) ? some : gpuForm(count);
 }
 
 type Own = NonNullable<ReturnType<typeof ownCommand>>;
@@ -101,12 +110,8 @@ export const ownLend = (own: Own, env: Record<string, string | undefined> = proc
     return here && { what: here.what, run: here.run, works: own.worksHere(own.ownRoot(env)), ...(away && { away }), ...(stopped && { stopped }), ...(waits && { waits }) };
   },
   async start({ between, count, longest, workspace_id, model, resumes }, io, heard) {
-    // A run takes fewer GPUs than this computer has: the ones that a check of it would name.
-    const some = count === undefined ? null : await gpusToLend(count, env);
-    // An offer of before that names others stands as it is: connect goes on with it.
-    const few = some !== null && offeredOther(env, some) ? null : some;
-    const typed = ["connect", ...(between === undefined ? [] : ["--between", between]), ...(few === null ? [] : ["--gpus", few]), ...(model === undefined ? [] : ["--fetch-model", model])];
-    return await own.connectHere(parse(typed, new Set(own.connectCommand.booleans)), io, { heard, workspace_id, one_window: true, ...(resumes && { resumes }), ...(longest !== undefined && { longest }) });
+    const typed = ["connect", ...(between === undefined ? [] : ["--between", between]), ...(model === undefined ? [] : ["--fetch-model", model])];
+    return await own.connectHere(parse(typed, new Set(own.connectCommand.booleans)), io, { heard, workspace_id, one_window: true, checked_count: count, ...(io.depart && { depart: io.depart }), ...(resumes && { resumes }), ...(longest !== undefined && { longest }) });
   },
   left: () => own.leftHere(env, own.ownRoot(env)).map(l => l.why === "runs" ? `process ${l.pid} of ${l.path}` : l.path),
 });
@@ -122,8 +127,10 @@ export interface Lending {
   broke(): boolean;
   /** The page says that Start went through. This computer may not have heard of it yet. */
   paid(): void;
-  /** The run is over, or it never came here: nothing paid hangs on a press any more. */
+  /** The run is over: nothing paid hangs on a press any more, until another one comes. */
   free(): void;
+  /** Start went through and the run has not come to this computer. It can still be on its way here, and then it ends with the offer. */
+  owed(): boolean;
   /** The code is known, or a run took this computer, or it is over. */
   shown: Promise<void>;
   /** A run took this computer, or it is over. */
@@ -142,9 +149,9 @@ export interface Lending {
  * person's press or by a word from outside, never by a fault of the other half. `say`: a line of connect's, for the screen.
  * `waits`: a paid run stands on this computer already, and this goes on with it.
  */
-export function lending(begin: (io: Io, heard: (what: Heard) => void) => Promise<Result>, io: Io, say: (line: string) => void, waits = false): Lending {
+export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Promise<Result>, io: Io, say: (line: string) => void, waits = false): Lending {
   let pressed = false, given = false, paid = false, free = false;
-  const stop = new AbortController(), shown = Promise.withResolvers<void>(), moved = Promise.withResolvers<void>();
+  const stop = new AbortController(), depart = new AbortController(), shown = Promise.withResolvers<void>(), moved = Promise.withResolvers<void>();
   const now: { code: string | null; until: number; order: Taken | null; ended: Ended | null; broke: boolean } = { code: null, until: 0, order: null, ended: null, broke: false };
   const stopping = (): boolean => pressed || io.signal?.aborted === true;
   // What the half that follows the page can break at is caught there. So an error that nobody caught is one of this half, also where
@@ -155,24 +162,28 @@ export function lending(begin: (io: Io, heard: (what: Heard) => void) => Promise
     stop.abort(LEFT);
     try { beside(() => say(SAYS.broke)); } catch { /* it ends all the same */ }
   };
-  // Which press is the person's word (core/press.ts). Before their yes a stop ends nothing of a run that stands here, and before Start none is paid.
-  io.counts = pressCounts({ paid: () => !free && !now.broke && !stopping() && (now.order !== null || paid || (waits && given)), says: () => {
-    const text = moves() ? PAID_PRESS.moves : PAID_PRESS.still;
+  // Start can have gone through before either half of the window hears of it.
+  const known = () => now.order !== null || paid || (waits && given);
+  io.counts = pressCounts({ paid: () => !free && !now.broke && !stopping() && (known() || given || now.code !== null), says: () => {
+    const lines = known() ? [moves() ? PAID_PRESS.moves : PAID_PRESS.still, ...ownPause()] : [OFFER_PRESS];
     // Drawn with the line that stays. Whatever this window comes to meanwhile has words of its own, and those stand.
     io.holds = CTRL_C.again;
-    setTimeout(() => { if (io.holds === CTRL_C.again) io.holds = CTRL_C.run; }, AGAIN_MS).unref();
-    atOnce(() => { for (const line of [text, ...ownPause()]) say(told(line)); });
+    setTimeout(() => { if (io.holds === CTRL_C.again) io.holds = known() ? CTRL_C.run : CTRL_C.offered; }, AGAIN_MS).unref();
+    atOnce(() => { for (const line of lines) say(told(line)); });
   } });
   const heard = (what: Heard): void => {
     if ("given" in what) {
       given = true;
-      if (waits) io.holds = CTRL_C.run;
+      io.holds = waits ? CTRL_C.run : CTRL_C.offered;
       return;
     }
     if ("order" in what) {
+      // Another run than the one that is over: a press ends that one, so it takes two again.
+      if (now.order?.id !== what.order.id) free = false;
       now.order = what.order;
       io.holds = CTRL_C.run;
       moved.resolve();
+      if (depart.signal.aborted) beside(() => say(told(`Start was pressed for run ${what.order.id}. See ${runPage(what.order.id)}`)));
     } else {
       if (now.order !== null) return;
       now.code = what.code;
@@ -187,7 +198,7 @@ export function lending(begin: (io: Io, heard: (what: Heard) => void) => Promise
   io.holds = waits ? CTRL_C.waits : CTRL_C.ready;
   process.on("uncaughtException", net);
   process.on("unhandledRejection", net);
-  const goes = async (): Promise<Result> => await begin({ ...io, err: line => beside(() => say(line)), signal: AbortSignal.any([stop.signal, ...(io.signal ? [io.signal] : [])]) }, heard);
+  const goes = async (): Promise<Result> => await begin({ ...io, depart: depart.signal, err: line => beside(() => say(line)), signal: AbortSignal.any([stop.signal, ...(io.signal ? [io.signal] : [])]) }, heard);
   const over = goes().then((result): Ended => ({ result }), (error: unknown): Ended => ({ error })).then(ended => {
     now.ended = ended;
     io.holds = undefined;
@@ -197,8 +208,8 @@ export function lending(begin: (io: Io, heard: (what: Heard) => void) => Promise
     shown.resolve();
     moved.resolve();
   });
-  return { code: () => now.code, until: () => now.until, order: () => now.order, ended: () => now.ended, broke: () => now.broke, shown: shown.promise, moved: moved.promise, over, stop: () => { pressed = true; stop.abort(); }, stopping, takeBack: () => stop.abort(),
-    paid: () => { paid = true; if (now.ended === null) io.holds = CTRL_C.run; }, free: () => { free = true; } };
+  return { code: () => now.code, until: () => now.until, order: () => now.order, ended: () => now.ended, broke: () => now.broke, shown: shown.promise, moved: moved.promise, over, stop: () => { pressed = true; stop.abort(); }, stopping, takeBack: () => depart.abort(),
+    paid: () => { paid = true; if (now.ended === null) io.holds = CTRL_C.run; }, free: () => { free = true; }, owed: () => paid && !free && now.order === null };
 }
 
 /** The end of a lending in its own words. */
@@ -225,7 +236,7 @@ export async function moving({ io, env, now }: Shared, lent: Lending, what: stri
 
 /** An error of connect's, whole and in its own words, and behind it how it goes on from here. The exit is the error's own. */
 function brokeOff({ io }: Shared, e: unknown, data: object, then: string): Result {
-  if (!(e instanceof CliError)) throw e;
+  if (!(e instanceof CliError) || e instanceof RunEndUnknown) throw e;
   emitError(io, "connect", e);
   return { command: "optimize", data, text: then, exit: e.exit };
 }
@@ -260,32 +271,49 @@ export async function together(w: Shared, lent: Lending, lend: Lend, id: string,
   const { io, m } = w, its = lent.order()?.model.repo, say = (line: string) => beside(() => w.say(line));
   if (its === undefined && !lent.ended()) say(told(SAYS.elsewhere));
   if (its !== undefined && its !== model) say(told(SAYS.other(its, model)));
-  // What a press ends is said for the run that works here, and only from then on. Until then it takes this computer back and nothing else.
+  // Only a run that this computer has heard of is known to work here.
   const holds = (texts: readonly string[]): void => beside(() => { for (const text of texts) w.quiet(told(text)); io.err(""); });
+  let departing = false;
   if (lent.order()) holds([SAYS.started, SAYS.ctrlC]);
   else if (!lent.ended()) {
     holds([SAYS.notHere]);
-    void lent.moved.then(() => { if (lent.order() && !lent.ended()) holds([SAYS.started, SAYS.ctrlC]); }).catch(() => undefined);
+    void lent.moved.then(() => {
+      if (departing) return;
+      const here = lent.order();
+      if (here && here.id !== id) say(told(SAYS.two(here.id, id)));
+      if (here && !lent.ended()) holds([SAYS.started, SAYS.ctrlC]);
+    }).catch(() => undefined);
   }
   const away = new AbortController(), seen: { result?: Result; error?: unknown; over: boolean } = { over: false };
   const follower: Io = { ...io, err: line => beside(() => io.err(line)), signal: AbortSignal.any([away.signal, ...(io.signal ? [io.signal] : [])]), get holds() { return io.holds; } };
   const watch = (async () => await w.run(["run", id, "--watch"], follower))().then(result => { seen.result = result; }, (error: unknown) => { seen.error = error; }).then(() => { seen.over = true; });
   await Promise.race([watch, lent.over]);
   if (!lent.ended()) {
-    const r = seen.result, settled = (r?.data as { settled?: boolean } | undefined)?.settled === true;
-    // Nobody follows the run in this window any more. Where it never came to this computer, nothing here waits for it either.
-    const none = lent.order() === null;
+    const r = seen.result, here = lent.order(), settled = (here === null || here.id === id) && (r?.data as { settled?: boolean } | undefined)?.settled === true;
+    // Nobody follows the run in this window any more. One that is over and never came to this computer needs nothing here.
+    // Any other can still be on its way here, whatever became of the watch, and it would end with the offer: so that stays.
+    const none = here === null;
     if (r === undefined && !lent.stopping()) say(`${marked(m.going, none ? SAYS.unseenThere : SAYS.unseen)}\n${told(seen.error instanceof CliError ? seen.error.message : SAYS.brokePage)}`);
-    if (settled || none) lent.free();
-    if (none) lent.takeBack();
-    await moving(w, lent, settled || none ? SAYS.clearing : SAYS.working, lent.over, settled || none);
+    if (settled && none) {
+      departing = true;
+      lent.takeBack();
+      await moving(w, lent, SAYS.waiting, lent.moved);
+      const late = lent.order();
+      if (late && late.id !== id) return await together(w, lent, lend, late.id, model);
+    }
+    if (settled) lent.free();
+    if (!settled && none && !lent.stopping()) {
+      say(told(SAYS.stillWaits));
+      await moving(w, lent, SAYS.waiting, lent.moved);
+    }
+    if (!lent.ended()) await moving(w, lent, settled ? SAYS.clearing : SAYS.working, lent.over, settled);
   }
-  const end = lent.ended()!;
+  const end = lent.ended()!, local = lent.order()?.id ?? id;
   if (lent.broke() && !lent.stopping()) {
     away.abort();
     await watch;
-    const r = await brokenHere(w, lend, { run_id: id }, SAYS.runOver);
-    return { ...r, text: [r.text, "", "  See the run:", "", `  ${ownLine("run", id)}`].join("\n") };
+    const r = await brokenHere(w, lend, { run_id: local }, SAYS.runOver);
+    return { ...r, text: [r.text, "", "  See the run:", "", `  ${ownLine("run", local)}`].join("\n") };
   }
   if (lent.stopping() || "error" in end) {
     away.abort();
@@ -294,11 +322,11 @@ export async function together(w: Shared, lent: Lending, lend: Lend, id: string,
     const gone = "error" in end && end.error instanceof CliError && end.error.data?.reason === "taken_over";
     const left = gone ? null : await lend.stands().catch(() => null), still = left?.what === "run" ? told(left.waits ? SAYS.standsSoon : SAYS.stands) : null;
     if ("error" in end && !lent.stopping()) {
-      if (gone) return brokeOff(w, end.error, { run_id: id }, ["", "  See the run:", "", `  ${ownLine("run", id)}`].join("\n"));
+      if (gone) return brokeOff(w, end.error, { run_id: local }, ["", "  See the run:", "", `  ${ownLine("run", local)}`].join("\n"));
       if (still === null) throw end.error;
-      return brokeOff(w, end.error, { run_id: id }, still);
+      return brokeOff(w, end.error, { run_id: local }, still);
     }
-    return { command: "optimize", data: { run_id: id }, exit: "stopped", text: [marked(m.going, endedSays(end)), ...(still === null ? [] : [still]), ...(lent.order() === null ? [told(SAYS.goesOn)] : []), "", "  See the run:", "", `  ${ownLine("run", id)}`].join("\n") };
+    return { command: "optimize", data: { run_id: local }, exit: "stopped", text: [marked(m.going, endedSays(end)), ...(still === null ? [] : [still]), ...(lent.order() === null ? [told(SAYS.goesOn)] : []), "", "  See the run:", "", `  ${ownLine("run", local)}`].join("\n") };
   }
   if ("result" in end) say(marked(end.result.exit ? m.going : m.done, endedSays(end)));
   // This computer is theirs again, and the run can still go on at RightNow.

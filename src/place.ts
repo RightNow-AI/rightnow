@@ -14,6 +14,13 @@ export const OURS: Spot = { kind: "production", runs_on: "ours" };
 
 /** This release can lend a computer to a run. Without that, no page of a run on the person's own GPUs is ever linked. */
 export const ownRoadHere = (): boolean => ownLine() !== null;
+/** For display only. Never put a placeholder in a command an agent can run. */
+export const gpuForm = (count: number): string => Array.from({ length: count }, () => "N").join(",");
+/** `line`: the command that lends, named where the person reads this at another one. */
+export const chooseGpus = (count: number, line = ""): string => {
+  const how = `with ${line && `${line} `}--gpus ${gpuForm(count)}. Use ${count === 1 ? "its number" : "their numbers"} from rightnow doctor.`, which = count === 1 ? "one free GPU" : `${count} free GPUs`;
+  return line ? `When you lend, choose ${which} ${how}` : `Choose ${which} ${how}`;
+};
 /** The line that lends a computer to a run, with the hours that its person named. `gpus`: the numbers of the only ones to lend. Null where this release has no such command. */
 export const lendLine = (spot: Spot, gpus?: string, model?: string): string | null => { const line = ownLine(); return line && `${line}${gpus === undefined ? "" : ` --gpus ${gpus}`}${spot.between === undefined ? "" : ` --between ${spot.between}`}${model === undefined ? "" : ` --fetch-model ${model}`}`; };
 /** What is typed on this computer before that line: it is offered with other GPUs already, and an offer never changes. Null: nothing. */

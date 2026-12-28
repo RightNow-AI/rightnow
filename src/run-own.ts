@@ -174,7 +174,7 @@ const ENDS: Readonly<Record<(typeof OWN_RUN_ENDS)[number], End | null>> = {
   call_too_large: { line: "Your recorded call is larger than we can play.", next: "Record a smaller call, then start a new run." },
   call_type: { line: "The model fails with an input of the type that your recording names.", next: "Record the call again as your code really makes it, then start a new run." },
   call_beside: { line: "The run ended by a fault of ours, before your call was played.", next: "Start again. Your recording is fine." },
-  call_not_built: { line: "We can't play your recorded call yet.", next: "Start again without a recorded call, or say yes to the model's standard call." },
+  call_not_built: { line: "We can't play your recorded call yet.", next: "Start again without a recorded call." },
   stopped: null, finished: null,
 };
 /** RightNow named a reason that came after this version. Never silence, and never a guess at it. */
@@ -193,10 +193,10 @@ export function ownEnd(own: OwnRun | undefined, orderState: string, run: string)
  * The model was the reason why nothing began on that machine: it never came, was not the run's, or its look did not end.
  * Its person had the machine there the whole time, so "your machine did not start it" would be untrue. Null: any other end.
  */
-export function ownNeverBegan(own: OwnRun | undefined): End | null {
+export function ownNeverBegan(own: OwnRun | undefined, named = true): End | null {
   if (own?.end_why !== "model_never_came" && own?.end_why !== "wrong_model" && own?.end_why !== "check_too_long") return null;
   const end = ENDS[own.end_why];
-  return end && own.end_missing ? { ...end, line: missingLine(own.end_missing) } : end;
+  return end && own.end_missing ? { ...end, line: missingLine(own.end_missing, undefined, named) } : end;
 }
 /**
  * The last word where nothing says why a run on the customer's own machine brought no gain: whoever paid for a part of it

@@ -8,19 +8,19 @@
  */
 export const OLD_GPU = "This GPU is older than the ones that RightNow can write kernels for.";
 const SAYS = {
-  starts_closed: "RightNow takes no new runs at the moment. Check again later.",
-  own_closed: "New runs on your own GPUs are closed at the moment. Check again later.",
+  starts_closed: "RightNow takes no new runs at the moment. Run the same check again: it costs nothing.",
+  own_closed: "New runs on your own GPUs are closed at the moment. Run the same check again: it costs nothing.",
   ours_closed: "Runs on RightNow's GPUs are not open yet.",
   our_gpus: "Runs on RightNow's GPUs are not open yet. Your own GPUs are.",
   personal_own: "A personal run is on your own GPUs, never on RightNow's.",
-  gpu_waits: "This GPU is not open for runs yet. Another one may start today.",
+  gpu_waits: "This GPU cannot start a run yet. rightnow catalog names the ones that can.",
   old_cards: OLD_GPU,
   not_reached: "RightNow cannot write kernels for this GPU yet.",
-  other_makers: "A run on your own GPUs takes an NVIDIA GPU today.",
+  other_makers: "A run on your own GPUs works with NVIDIA GPUs so far. If another computer of yours has one, check with that one.",
   no_figure: "This GPU cannot start a run yet: RightNow has no price for it.",
   not_rented: "RightNow has no GPU of this type to rent.",
-  systems: "A run on your own GPUs takes a computer with Linux today.",
-  processors: "A run on your own GPUs takes a computer with an Intel or AMD processor today.",
+  systems: "A run on your own GPUs works on Linux so far. If another computer of yours has it, check with that one.",
+  processors: "A run on your own GPUs works beside an Intel or AMD processor so far. If another computer of yours has one, check with that one.",
   other_count: "A run does not start on this number of GPUs yet. Name another number.",
   count_waits: "This number of these GPUs is not open for runs yet.",
   too_large: "This run is too large for these GPUs. Name a smaller model, a larger GPU or fewer requests at once.",
@@ -37,8 +37,8 @@ const SAYS = {
   no_safetensors: "The model has no weights in safetensors files, the only form that RightNow opens. Name a model that has them.",
   pickle: "The model's weights are in the older .bin form, which can run code when it is opened. RightNow reads safetensors. Name a model that has them.",
   own_code: "This model brings a program of its own, and RightNow runs no model's own program.",
-  private: "This model is private. RightNow reads public models today.",
-  gated: "This model asks for an approval on its own page. RightNow reads models that are open to everybody today.",
+  private: "This model is private, and RightNow reads public ones so far. The public model that it was made from can be checked.",
+  gated: "This model asks for an approval on its own page, and RightNow cannot bring yours yet. Name one that is open to everybody.",
   fewer_bits: "This model's weights are already kept in fewer bits. Name the original model.",
   // What this very model is, never a list of kinds: RightNow decides which model a line is true of.
   written_text: "RightNow is still checking the kits of models like this one.",
@@ -53,7 +53,7 @@ const SAYS = {
   no_request: "RightNow cannot test this model on your own GPUs yet.",
   model_waits: "RightNow does not open this model yet. Check another one.",
   not_found: "RightNow cannot read a model of this name. It is private, or there is none of this name.",
-  several_gpus: "A run on your own GPUs takes a computer with one GPU today.",
+  several_gpus: "This computer has more GPUs than this run takes. If another one of yours has a single GPU, check with that one.",
   closed_space: "That computer cannot keep your files apart from RightNow's tests yet, so no run starts on it.",
   disk: "The disk of that computer has too little free space for the run. Free some space and check again.",
   // What the call of this very model asks, as its record says.
@@ -66,8 +66,9 @@ export interface Because { line: BecauseLine; says: string }
 
 export const BECAUSE_LINES = Object.keys(SAYS) as BecauseLine[];
 
-export function readBecause(v: unknown): Because | null {
+export function readBecause(v: unknown, lendOne = false): Because | null {
   const line = typeof v === "object" && v !== null && !Array.isArray(v) ? (v as { line?: unknown }).line : undefined;
+  if (line === "several_gpus" && lendOne) return { line, says: "This run takes one GPU." };
   return typeof line === "string" && Object.hasOwn(SAYS, line) ? { line: line as BecauseLine, says: SAYS[line as BecauseLine] } : null;
 }
 /** The same for a coding agent, which has to say it to its person. */

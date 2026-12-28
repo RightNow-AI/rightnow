@@ -28,13 +28,21 @@ export const callQuestion = (most: number | undefined, later = false): string =>
 };
 
 /** The finished kit is the first that says how it is used, and then the run is paid. So the program is asked about before Start: with a no the person would pay for a kit that they cannot call. It is their choice, and the check goes on. */
-export const PYTHON_ASK = 'If you do not know it yet, ask too: "Is the program that calls this model in Python?" A kit without a server is loaded from a Python program. With a no, say that the kit cannot be called from theirs, and advise to stop here, unless they would run a Python program beside it. With a yes, ask: "Does it pass the model more than its plain input, such as a mask or an option?" A run is measured with the plain input. The kit answers a call with more as the original does, or refuses it: say that before they order.';
+const IN_PYTHON = 'If you do not know it yet, ask too: "Is the program that calls this model in Python?" A kit without a server is loaded from a Python program. With a no, say that the kit cannot be called from theirs, and advise to stop here, unless they would run a Python program beside it.';
+export const PYTHON_ASK = `${IN_PYTHON} With a yes, ask: "Does it pass the model more than its plain input, such as a mask or an option?" A run is measured with the plain input. The kit answers a call with more as the original does, or refuses it: say that before they order.`;
 
 /** On the person's own GPUs a run is measured with one in a call, whatever their code sends, until RightNow takes sizes there. */
 export const oneOnOwn = (kit = true): string => `A run on your own GPUs is measured with one in a call today${kit ? ", so the kit is fast for one in a call and any other number runs as before" : ""}.`;
 /** That, for an agent to say before Start. `typed`: the number that they named all the same. */
 export const oneOnOwnStep = (typed: number | undefined, later = false): string =>
   `Before ${later ? "that check" : "the Start page"} tell the person: "${oneOnOwn()}"${(typed ?? 1) > 1 ? ` Their ${typed} in one call ${later ? "is no part of that check: leave usual-load out." : "does not go to that page."}` : ""}`;
+
+/**
+ * What an agent does before Start where RightNow has the record of a real call: that call says how many go in it and what is passed
+ * besides the plain input, so neither is asked for, and nobody hears that the run is measured with one or without a mask.
+ */
+export const CALL_MEASURED = "This run is measured with the call that you had recorded, with as many inputs as your program put into it.";
+export const recordedStep = `Before the Start page tell the person: "${CALL_MEASURED}" ${IN_PYTHON}`;
 
 /** The kinds of model without a target, from RightNow's list of what can be ordered. None named, or a list that is no list, is no word of it. */
 export function readNoTargetKinds(v: unknown): string[] | undefined {

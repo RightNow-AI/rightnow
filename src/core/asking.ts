@@ -19,4 +19,6 @@ export function askingOf(file: string, now: number = Date.now()): string {
 export const codeOf = (asking: string, question: string): string => createHash("sha256").update(`${asking}\n${question}`).digest("hex");
 /** Whether that number is still the one of the asking that is open: somebody who takes a yes back takes it away. */
 export const stillOpen = (file: string, asking: string): boolean => { try { return readFileSync(file, "utf8") === asking; } catch { return false; } };
+/** When that number was drawn, so no yes with it is older. Null: none is open. A number that was moved keeps its moment. */
+export const askedWhen = (file: string): number | null => { try { return statSync(file).mtimeMs; } catch { return null; } };
 export const usedUp = (file: string): void => rmSync(file, { force: true });
