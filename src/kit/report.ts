@@ -147,8 +147,12 @@ export async function reportPullRefusal(e: unknown, session: Session, runId: str
   const update = code === "kit_key_unknown";
   const step = update ? ERRORS.kit_key_unknown.say : e.hint;
   const hint = reported ? reportedHint(step) : step;
-  const guidance = update ? `${hint}\nOptional help  ${supportPage(ID.test(runId) ? runId : null)}` : hint;
-  return new CliError(e.code, message, e.exit, guidance, { next: e.next, human: e.human, data: { ...e.data, reported } });
+  const page = supportPage(ID.test(runId) ? runId : null);
+  const guidance = update ? `${hint}\nOptional help  ${page}` : hint;
+  const refusal = new CliError(e.code, message, e.exit, guidance, { next: e.next, human: e.human, data: { ...e.data, reported } });
+  // Never split a URL across lines. A long run ID can stand beside the general help link.
+  if (update && page.length > 78) Object.assign(refusal, { person: `${hint}\nOptional help  ${supportPage()}\nRun  ${runId}` });
+  return refusal;
 }
 
 /**

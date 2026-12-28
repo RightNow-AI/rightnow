@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { toError } from "../src/api/client.ts";
 import { find, type Command } from "../src/commands.ts";
 import { CliError, forRun, writeLast } from "../src/core/errors.ts";
-import { approveInBrowser, approveSay, approveTerminal, BROWSER_SAY, DEVICE_PAGE, lockSay, orderPaySay, pay, paySay, SIGN_IN_SAY, signIn, SITE_ORIGIN, stillWorks } from "../src/core/human.ts";
+import { SIGN_IN_CODE, SIGN_IN_LINE, SIGN_IN_LINK } from "../src/core/codes.ts";
+import { approveInBrowser, approveSay, approveTerminal, BROWSER_SAY, DEVICE_PAGE, lockSay, orderPaySay, pay, paySay, signIn, signInSay, SITE_ORIGIN, stillWorks } from "../src/core/human.ts";
 import { scanText } from "../scripts/words.mjs";
 import { approveLines, BEFORE_START, emit, emitError, fitHint, HUMAN_ACTIONS, humanLines, nextStep, resultBody, waitFor, type Human, type Io } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
@@ -164,15 +165,13 @@ describe("the human block's shape", () => {
     const a = capture(true);
     emit(a, { command: "login", data: { state: "pending" }, human, next });
     const body = JSON.parse(a.outs[0]!);
-    // What the person has to see comes first, and the wait for it stands in the block alone.
-    expect(Object.keys(body)).toEqual(["ok", "show_first", "command", "schema", "exit", "data", "human"]);
-    const { wait_command: command, ...shown } = human;
-    expect(body.human).toEqual({ ...shown, after_they_pressed: { command, tool: next[0]!.tool, arguments: next[0]!.arguments } });
+    expect(Object.keys(body)).toEqual(["ok", "command", "schema", "exit", "data", "human", "next"]);
+    expect(body.human).toEqual(human);
+    expect(body.next).toEqual(next);
     const read = capture(true);
     emit(read, { command: "login", data: { state: "pending" }, human, next: [...next, nextStep(["whoami"], null)] });
     const both = JSON.parse(read.outs[0]!);
-    expect(Object.keys(both)).toEqual(["ok", "show_first", "command", "schema", "exit", "data", "human", "next"]);
-    expect(both.next).toEqual([nextStep(["whoami"], null)]);
+    expect(both.next).toEqual([...next, nextStep(["whoami"], null)]);
     const b = capture(true);
     emitError(b, "whoami", new CliError("signed_out", "You are not signed in.", "auth", "Sign in.", { human: signIn() }));
     const err = JSON.parse(b.outs[0]!);
@@ -220,7 +219,13 @@ describe("the human block's shape", () => {
   });
 
   test("each block carries one sentence for the person, word for word, and a pay block names its run", () => {
-    expect(SIGN_IN_SAY).toBe("This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.");
+    // Only a computer where a page can open says so. Elsewhere the line names the address and the code that come instead.
+    const said = (env: Record<string, string>, o: Record<string, true> = {}) => signInSay(nextStep(["login"], null, o), env), only = "Press Authorize only if you asked me for this just now.";
+    expect(said({ RIGHTNOW_NO_BROWSER: "1" })).toBe(`You get an address now and a code to enter there. ${only}`);
+    expect(said({ SSH_TTY: "/dev/pts/0" })).toBe(said({}, { device: true }));
+    expect(said({ RIGHTNOW_NO_BROWSER: "1" })).toBe(said({}, { device: true }));
+    expect(said({}, { "no-browser": true })).toBe(`You get an address to open now. ${only}`);
+    if (process.platform !== "linux") expect(said({})).toBe(`A page opens now. ${only}`);
     const device = approveSay(DEVICE_PAGE, "BCDF-GHJK", SOON);
     expect(device).toStartWith("Open https://www.rightnowai.co/cli/device, enter the code BCDF-GHJK, press Continue, then Authorize.");
     for (const request of [false, true]) {
@@ -237,7 +242,7 @@ describe("the human block's shape", () => {
       }
     }
     // The person's word is the page's own button: Authorize, never Allow or Approve.
-    for (const said of [SIGN_IN_SAY, approveSay(DEVICE_PAGE, "BCDF-GHJK", SOON)]) expect(said).not.toMatch(/\b(?:allow|approve)/i);
+    for (const said of [SIGN_IN_LINE, SIGN_IN_CODE, SIGN_IN_LINK, approveSay(DEVICE_PAGE, "BCDF-GHJK", SOON)]) expect(said).not.toMatch(/\b(?:allow|approve)/i);
     expect(pay("run_x12345")).toMatchObject({ run: "run_x12345", say: "Pay for the kit on its run page, https://www.rightnowai.co/dashboard/optimizations/run_x12345. Once the kit is ready, confirm where to download it with your agent." });
     expect(signIn().run).toBeUndefined();
     for (const h of [signIn(), pay("run_x12345"), { say: approveSay(DEVICE_PAGE, "BCDF-GHJK", SOON) }]) {
@@ -257,7 +262,7 @@ describe("the human block's shape", () => {
       expect(h!.wait_command).toMatch(/^rightnow [a-z]/);
       expect(h!.wait_command.endsWith(" --json")).toBe(true);
     }
-    expect(signIn()).toEqual({ action: "sign_in", say: SIGN_IN_SAY, wait_command: "rightnow login --json" });
+    expect(signIn()).toEqual({ action: "sign_in", say: signInSay(nextStep(["login"], null)), wait_command: "rightnow login --json" });
     expect(DEVICE_PAGE).toBe("https://www.rightnowai.co/cli/device");
     expect(pay("run_x12345")).toEqual({ action: "pay", run: "run_x12345", link: "https://www.rightnowai.co/dashboard/optimizations/run_x12345", say: paySay("https://www.rightnowai.co/dashboard/optimizations/run_x12345"), wait_command: "rightnow run run_x12345 --wait --until done --json", then: { tool: "rightnow_run", arguments: { id: "run_x12345", wait: true, until: "done" } } });
   });
@@ -295,9 +300,9 @@ describe("sign-in through the binary", () => {
   test("whoami while signed out hands the agent a sign_in block; a refused RIGHTNOW_TOKEN gets none", async () => {
     const r = await cli(freshConfig(), ["whoami", "--json"]);
     expect(r.code).toBe(4);
-    expect(r.doc.human).toEqual({ action: "sign_in", say: SIGN_IN_SAY, wait_command: "rightnow login --json" });
+    expect(r.doc.human).toEqual({ action: "sign_in", say: expect.stringContaining("Press Authorize only if you asked me for this just now."), wait_command: "rightnow login --json" });
     // A code sign-in is shown as its human.say, the one link the CLI prints, never the link that carries the code.
-    expect(r.doc.error?.hint).toContain("If data.method is device, show the person human.say word for word");
+    expect(r.doc.error?.hint).toContain("with next, run it unchanged in the same turn. Without next, follow data.next_step");
     expect(r.doc.error?.hint).not.toContain("verification_uri_complete");
     // No sign-in here replaces a RIGHTNOW_TOKEN, so nothing sends the person to sign in.
     const fixed = await cli({ ...freshConfig(), RIGHTNOW_TOKEN: "at_not_a_live_token_000" }, ["whoami", "--json"]);
@@ -305,9 +310,9 @@ describe("sign-in through the binary", () => {
     expect(fixed.doc.human).toBeUndefined();
   });
 
-  test("a pending login hands the page, the code and the same login to wait with (with --new kept)", async () => {
+  test("a pending login hands the page, the code and the same login to wait with (--new ends with the code it made)", async () => {
     const cfg = freshConfig();
-    const r = await cli(cfg, ["login", "--json"]);
+    const r = await cli(cfg, ["login", "--wait", "0", "--json"]);
     expect(r.code).toBe(0);
     expect(r.doc.data?.state).toBe("pending");
     expect(r.doc.human).toEqual({ action: "approve_terminal", link: `${api.url}/device`, code: "BCDF-GHJK", say: approveSay(`${api.url}/device`, "BCDF-GHJK", r.doc.data?.expires_utc as string), after_they_pressed: { command: "rightnow login --device --wait 90 --json", tool: "rightnow_login", arguments: { device: true, wait: 50 } } });
@@ -317,8 +322,8 @@ describe("sign-in through the binary", () => {
     expect(personWait(r.doc).argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--json"]);
     api.approve();
     expect((await cli(cfg, ["login", "--json"])).doc.data?.state).toBe("signed_in");
-    const renew = await cli(cfg, ["login", "--new", "--json"]);
-    expect(renew.doc.human?.after_they_pressed?.command).toBe("rightnow login --device --wait 90 --new --json");
+    const renew = await cli(cfg, ["login", "--wait", "0", "--new", "--json"]);
+    expect(renew.doc.human?.after_they_pressed?.command).toBe("rightnow login --device --wait 90 --json");
   });
 
   test("no device answer holds the link that carries the code: not under --json, not after a wait, not in a terminal, not over MCP", async () => {
@@ -326,7 +331,7 @@ describe("sign-in through the binary", () => {
     const offered = (await (await fetch(`${api.url}/device/code`, { method: "POST", body: "{}", headers: { "content-type": "application/json" } })).json()) as { verification_uri_complete: string };
     expect(offered.verification_uri_complete).toContain("#code=");
 
-    const json = await cli(freshConfig(), ["login", "--json"]);
+    const json = await cli(freshConfig(), ["login", "--wait", "0", "--json"]);
     expect(json.doc.data?.method).toBe("device");
     expect(json.doc.data?.verification_uri_complete).toBeNull();
     expect(json.doc.human?.link).toBe(`${api.url}/device`);
@@ -337,13 +342,13 @@ describe("sign-in through the binary", () => {
     expect(waited.doc.data?.verification_uri_complete).toBeNull();
     expect(`${waited.out}${waited.err}`).not.toContain("#code=");
 
-    const plain = await cli(freshConfig(), ["login"]);
+    const plain = await cli(freshConfig(), ["login", "--wait", "0"]);
     expect(`${plain.out}${plain.err}`).not.toContain("#code=");
 
     // rightnow mcp as a host runs it: initialize, then the login tool.
     const p = Bun.spawn(["bun", MAIN, "mcp"], { cwd: dir, env: { ...process.env, ...env, ...freshConfig() }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }) + "\n");
-    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "rightnow_login", arguments: {} } }) + "\n");
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "rightnow_login", arguments: { wait: 0 } } }) + "\n");
     p.stdin.flush();
     let buf = "";
     let reply: { result: { structuredContent: { data: Record<string, unknown> } } } | undefined;
@@ -361,7 +366,7 @@ describe("sign-in through the binary", () => {
   }, 20_000);
 
   test("in a terminal the pending login prints the page, the code, who approves, until when and the wait once, on stdout", async () => {
-    const r = await cli(freshConfig(), ["login"]);
+    const r = await cli(freshConfig(), ["login", "--wait", "0"]);
     expect(r.code).toBe(0);
     const lines = r.out.trimEnd().split("\n");
     expect(lines.slice(0, 5)).toEqual([
@@ -385,7 +390,7 @@ describe("sign-in through the binary", () => {
   test("a code sign-in that waited and was not approved says so, never as a refusal, and the block above names who authorizes it", async () => {
     const r = await cli(freshConfig(), ["login", "--wait", "1"]);
     expect(r.code).toBe(0);
-    expect(r.out.trimEnd().split("\n")).toEqual([`${marks().going} Code not authorized yet: the next login picks up the same code`, "Then run: rightnow login --device --wait 90"]);
+    expect(r.out.trimEnd().split("\n")).toEqual([`${marks().going} Still waiting for Authorize on the same code.`, "Then run: rightnow login --device --wait 90"]);
     expect(r.out).not.toContain("Not approved");
     // The block went to stderr before the wait, who authorizes with it, and the wait last.
     const err = r.err.trimEnd().split("\n");
@@ -416,7 +421,7 @@ describe("sign-in through the binary", () => {
     for (const page of refused) {
       const edge = deviceEdge(page);
       try {
-        const r = await cli({ ...freshConfig(), RIGHTNOW_API_URL: edge.url }, ["login", "--json"]);
+        const r = await cli({ ...freshConfig(), RIGHTNOW_API_URL: edge.url }, ["login", "--wait", "0", "--json"]);
         expect(r.code, page).toBe(7);
         expect(r.doc.error?.code).toBe("server");
         expect(r.doc.human).toBeUndefined();
@@ -431,7 +436,7 @@ describe("sign-in through the binary", () => {
     for (const [page, shown] of [["https://www.rightnowai.co/cli/device", "https://www.rightnowai.co/cli/device"], ["https://WWW.RightNowAI.co:443/cli/device", "https://www.rightnowai.co/cli/device"]] as const) {
       const edge = deviceEdge(page);
       try {
-        const r = await cli({ ...freshConfig(), RIGHTNOW_API_URL: edge.url }, ["login", "--json"]);
+        const r = await cli({ ...freshConfig(), RIGHTNOW_API_URL: edge.url }, ["login", "--wait", "0", "--json"]);
         expect(r.code, page).toBe(0);
         expect(r.doc.data?.verification_uri).toBe(shown);
         expect(r.doc.human?.link).toBe(shown);
@@ -449,7 +454,7 @@ describe("sign-in through the binary", () => {
       mkdirSync(cfg.RIGHTNOW_CONFIG_DIR, { recursive: true });
       const file = join(cfg.RIGHTNOW_CONFIG_DIR, "pending-sign-in.json");
       writeFileSync(file, JSON.stringify({ ...saved, verification_uri: page }));
-      const r = await cli(cfg, ["login", "--json"]);
+      const r = await cli(cfg, ["login", "--wait", "0", "--json"]);
       expect(r.code, String(page)).toBe(0);
       expect(r.out).not.toContain("WXYZ-WXYZ");
       if (typeof page === "string") expect(r.out).not.toContain(page);
@@ -462,7 +467,7 @@ describe("sign-in through the binary", () => {
     const cfg = freshConfig();
     mkdirSync(cfg.RIGHTNOW_CONFIG_DIR, { recursive: true });
     writeFileSync(join(cfg.RIGHTNOW_CONFIG_DIR, "pending-sign-in.json"), JSON.stringify({ ...saved, verification_uri: `${api.url}/device` }));
-    const kept = await cli(cfg, ["login", "--json"]);
+    const kept = await cli(cfg, ["login", "--wait", "0", "--json"]);
     expect(kept.doc.data?.new_code).toBe(false);
     expect(kept.doc.human).toMatchObject({ link: `${api.url}/device`, code: "WXYZ-WXYZ" });
     // It starts the binary five times: past bun's default 5 s on a slow runner.
@@ -498,7 +503,7 @@ describe("sign-in through the binary", () => {
     for (const page of holding) {
       const edge = deviceEdge(page);
       try {
-        const r = await cli({ ...freshConfig(), RIGHTNOW_API_URL: edge.url }, ["login", "--json"]);
+        const r = await cli({ ...freshConfig(), RIGHTNOW_API_URL: edge.url }, ["login", "--wait", "0", "--json"]);
         expect(r.code, page).toBe(7);
         expect(r.doc.error?.code, page).toBe("server");
         expect(r.doc.error?.message, page).toBe("The server's sign-in answer was not complete.");
@@ -515,7 +520,7 @@ describe("sign-in through the binary", () => {
     mkdirSync(cfg.RIGHTNOW_CONFIG_DIR, { recursive: true });
     const file = join(cfg.RIGHTNOW_CONFIG_DIR, "pending-sign-in.json");
     writeFileSync(file, JSON.stringify({ api: api.url, device_code: "dc_saved_0123456789", user_code: "WXYZ-WXYZ", verification_uri: `${api.url}/device#code=WXYZ-WXYZ`, verification_uri_complete: null, interval: 5, expires_utc: expires }));
-    const r = await cli(cfg, ["login", "--json"]);
+    const r = await cli(cfg, ["login", "--wait", "0", "--json"]);
     expect(r.code).toBe(0);
     expect(r.out).not.toContain("WXYZ-WXYZ");
     expect(r.doc.data?.new_code).toBe(true);

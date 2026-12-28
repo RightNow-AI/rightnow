@@ -4,8 +4,10 @@ import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { authed, current, toCredentials } from "../src/auth/session.ts";
-import { configDir, store, type Credentials, type DevicePending } from "../src/auth/store.ts";
+import { authed, current, signOut, toCredentials } from "../src/auth/session.ts";
+import { configDir, ownerOnlyProfilePath, store, type Credentials, type DevicePending } from "../src/auth/store.ts";
+import { withProfile } from "../src/profiles/context.ts";
+import { listProfiles, loadProfile, privateCollection, saveProfile } from "../src/profiles/store.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 
 /**
@@ -117,6 +119,89 @@ async function cli(env: Record<string, string>, args: string[]) {
 }
 
 describe("the sign-in's default folder", () => {
+  for (const mode of [0o755, 0o700]) {
+    test.if(!WIN)(`mixed default ${mode.toString(8)} keeps its files and rights while the CLI signs in privately`, async () => {
+      const env = { XDG_CONFIG_HOME: join(root, "mixed-" + mode), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: api.url };
+      const parent = join(env.XDG_CONFIG_HOME, "rightnow");
+      editorFolder(parent);
+      fs.chmodSync(parent, mode);
+      const before = contents(parent);
+      const dir = configDir(env);
+      expect(dirname(dir)).toBe(parent);
+      const start = await cli(env, ["login", "--json", "--wait", "0"]);
+      expect(start.doc.data?.state).toBe("pending");
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(join(dir, "pending-sign-in.json")).mode & 0o777).toBe(0o600);
+      api.approve();
+      expect((await cli(env, ["login", "--json"])).doc.data?.state).toBe("signed_in");
+      expect(fs.statSync(join(dir, "credentials.json")).mode & 0o777).toBe(0o600);
+      expect((await cli(env, ["logout", "--json"])).code).toBe(0);
+      expect(await store.read(env, null)).toBeNull();
+      expect(fs.statSync(parent).mode & 0o777).toBe(mode);
+      expect(contents(parent)).toMatchObject(before);
+    }, 25_000);
+  }
+
+  test.if(!WIN)("move a prior sign-in once, prefer the private copy on conflict, and never revive either after logout", async () => {
+    const env = { XDG_CONFIG_HOME: join(root, "prior"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: api.url };
+    const parent = join(env.XDG_CONFIG_HOME, "rightnow");
+    editorFolder(parent);
+    const old = join(parent, "credentials.json");
+    const first = await issued();
+    writeFileSync(old, oldRecord(first), { mode: 0o600 });
+    expect((await store.read(env, null))?.refresh_token === first.refresh_token).toBeTrue();
+    expect(existsSync(old)).toBeFalse();
+    const privatePath = join(configDir(env), "credentials.json");
+    expect(existsSync(privatePath)).toBeTrue();
+    writeFileSync(old, oldRecord({ ...first, refresh_token: "older" }), { mode: 0o600 });
+    expect((await store.read(env, null))?.refresh_token === first.refresh_token).toBeTrue();
+    writeFileSync(old, oldRecord(first), { mode: 0o600 });
+    await store.clear(env, null, true);
+    expect([existsSync(old), existsSync(privatePath)]).toEqual([false, false]);
+    expect(await store.read(env, null)).toBeNull();
+  });
+
+  test.if(!WIN)("the old keychain entry follows a mixed default folder and logout clears it", async () => {
+    const env = { XDG_CONFIG_HOME: join(root, "mixed-vault") };
+    const held = new Map<string, string>();
+    const vault = { get: async (n: string) => held.get(n) ?? null, set: async (n: string, v: string) => void held.set(n, v), delete: async (n: string) => held.delete(n) };
+    const first = await issued();
+    const parent = configDir(env);
+    await store.write(first, env, vault);
+    editorFolder(parent);
+    expect((await store.read(env, vault))?.refresh_token === first.refresh_token).toBeTrue();
+    expect(existsSync(join(parent, "credentials.json"))).toBeFalse();
+    await store.clear(env, vault, true);
+    expect(held.size).toBe(0);
+    expect(await store.read(env, vault)).toBeNull();
+  });
+
+  test.if(!WIN)("unrelated records with familiar names stay untouched in a mixed folder", async () => {
+    const env = { XDG_CONFIG_HOME: join(root, "mixed-unrelated") };
+    const parent = join(env.XDG_CONFIG_HOME, "rightnow");
+    editorFolder(parent);
+    const other = join(parent, "credentials.json");
+    writeFileSync(other, '{"editor":true}');
+    const mode = fs.statSync(other).mode;
+    await store.write(await issued(), env, null);
+    await store.clear(env, null, true);
+    expect(readFileSync(other, "utf8")).toBe('{"editor":true}');
+    expect(fs.statSync(other).mode).toBe(mode);
+  });
+
+  test.if(!WIN)("a writable mixed parent or a link in place of the private folder is refused", () => {
+    const env = { XDG_CONFIG_HOME: join(root, "unsafe") };
+    const parent = join(env.XDG_CONFIG_HOME, "rightnow");
+    editorFolder(parent);
+    const child = configDir(env);
+    fs.chmodSync(parent, 0o777);
+    expect(() => store.writePending(PENDING(), env)).toThrow();
+    fs.chmodSync(parent, 0o755);
+    fs.symlinkSync(join(parent, "User"), child);
+    expect(() => store.writePending(PENDING(), env)).toThrow();
+    expect(readdirSync(join(parent, "User"))).toEqual(["settings.json"]);
+  });
+
   test.if(!WIN)("a POSIX config folder shared with others keeps its permissions and files", () => {
     const config = join(root, "shared-config");
     const env = { RIGHTNOW_CONFIG_DIR: config, RIGHTNOW_KEYCHAIN: "off" };
@@ -137,21 +222,53 @@ describe("the sign-in's default folder", () => {
     }
   });
 
-  test.if(!WIN)("a POSIX config folder with just CLI records is made private, never through a link", () => {
-    const config = join(root, "old-config");
-    const link = join(root, "linked-config");
-    mkdirSync(config);
-    writeFileSync(join(config, "pending-sign-in.json"), "{}");
-    fs.chmodSync(config, 0o755);
-    fs.symlinkSync(config, link);
-    expect(() => store.prepareSave({ RIGHTNOW_CONFIG_DIR: link })).toThrow("not a plain directory");
-    expect(fs.statSync(config).mode & 0o777).toBe(0o755);
-    try {
-      store.prepareSave({ RIGHTNOW_CONFIG_DIR: config });
-      expect(fs.statSync(config).mode & 0o777).toBe(0o700);
-    } finally {
-      store.endPrepared();
+  test.if(!WIN)("a POSIX config folder with just CLI records is made private, also behind this user's own link", () => {
+    for (const linked of [false, true]) {
+      const config = join(root, "old-config-" + linked);
+      const env = { RIGHTNOW_CONFIG_DIR: linked ? join(root, "linked-config") : config };
+      mkdirSync(config);
+      writeFileSync(join(config, "pending-sign-in.json"), "{}");
+      fs.chmodSync(config, 0o755);
+      if (linked) {
+        fs.symlinkSync(config, env.RIGHTNOW_CONFIG_DIR);
+        // Where others can write nothing is changed through a link.
+        fs.chmodSync(config, 0o775);
+        expect(() => store.prepareSave(env)).toThrow("Other users of this computer can change");
+        expect(fs.statSync(config).mode & 0o777).toBe(0o775);
+        fs.chmodSync(config, 0o755);
+      }
+      try {
+        store.prepareSave(env);
+        expect(fs.statSync(config).mode & 0o777).toBe(0o700);
+      } finally {
+        store.endPrepared();
+      }
     }
+  });
+
+  test.if(!WIN)("behind a link a folder with other files keeps its permissions and files too", () => {
+    const config = join(root, "shared-behind-link");
+    const env = { RIGHTNOW_CONFIG_DIR: join(root, "link-to-shared") };
+    mkdirSync(config);
+    writeFileSync(join(config, "project.txt"), "local");
+    fs.chmodSync(config, 0o755);
+    fs.symlinkSync(config, env.RIGHTNOW_CONFIG_DIR);
+    expect(() => store.prepareSave(env)).toThrow("holds other files");
+    expect(fs.statSync(config).mode & 0o777).toBe(0o755);
+    expect(readdirSync(config)).toEqual(["project.txt"]);
+  });
+
+  test.if(!WIN)("where nothing can be made beside the sign-in's folder, prepare keeps its place in it", () => {
+    const parent = join(root, "closed-parent"), config = join(parent, "mine");
+    const env = { RIGHTNOW_CONFIG_DIR: config };
+    mkdirSync(config, { recursive: true, mode: 0o700 });
+    // A file in its way does the same as a parent that this user may not write to, also where the tests run as root.
+    writeFileSync(config + "-prepare", "of somebody else");
+    expect(store.preparationsDir(env)).toBe(join(config, "prepare"));
+    expect(fs.statSync(join(config, "prepare")).mode & 0o777).toBe(0o700);
+    store.writePending(PENDING(), env);
+    expect(store.readPending(env)).toEqual(PENDING());
+    expect(readFileSync(config + "-prepare", "utf8")).toBe("of somebody else");
   });
 
   test.if(!WIN)("an empty or relative XDG config path falls back to the home folder", () => {
@@ -175,12 +292,84 @@ describe("the sign-in's default folder", () => {
     expect(configDir({ RIGHTNOW_CONFIG_DIR: WIN ? "C:\\cfg" : "/cfg", LOCALAPPDATA: "C:\\x" })).toBe(WIN ? "C:\\cfg" : "/cfg");
   });
 
+  test.if(WIN)("a mixed Local folder keeps its files and access list while the CLI uses its own private child", async () => {
+    const p = profile("local-shared");
+    editorFolder(p.cli);
+    const parent = daclOf(p.cli);
+    const before = contents(p.cli);
+    const dir = configDir(p.env);
+    expect(dirname(dir)).toBe(p.cli);
+    store.writePending(PENDING(), p.env);
+    expect(store.readPending(p.env)).toEqual(PENDING());
+    expect(daclOf(join(dir, "pending-sign-in.json"))).toMatch(new RegExp(`^D:A?I?\\(A;ID;FA;;;${mySid()}\\)$`));
+    await store.clear(p.env, null, true);
+    expect(daclOf(p.cli)).toBe(parent);
+    expect(contents(p.cli)).toMatchObject(before);
+  }, 60_000);
+
+  test("another program's credentials.json that stands alone in the default folder is never replaced", async () => {
+    const p = profile("same-name");
+    const env = WIN ? p.env : { ...p.env, XDG_CONFIG_HOME: join(p.base, "config") };
+    const folder = WIN ? p.cli : join(p.base, "config", "rightnow");
+    const other = join(folder, "credentials.json");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(other, '{"token":"of the other program"}');
+    expect(await store.read(env, null)).toBeNull();
+    const mine = await issued();
+    await store.write(mine, env, null);
+    expect(dirname(configDir(env))).toBe(folder);
+    expect((await store.read(env, null))?.refresh_token === mine.refresh_token).toBeTrue();
+    await store.clear(env, null, true);
+    expect(await store.read(env, null)).toBeNull();
+    expect(readFileSync(other, "utf8")).toBe('{"token":"of the other program"}');
+  }, 60_000);
+
+  test("a mixed folder that others may change: a look reads signed out, a save says the one step that ends it", async () => {
+    const p = profile("others-write");
+    const env = WIN ? p.env : { ...p.env, XDG_CONFIG_HOME: join(p.base, "config") };
+    const folder = WIN ? p.cli : join(p.base, "config", "rightnow");
+    const everyone = (word: string, right: string[]) => {
+      const r = Bun.spawnSync([join(SYSTEM32, "icacls.exe"), folder, word, ...right], { stdout: "ignore", stderr: "ignore", windowsHide: true });
+      expect(r.exitCode).toBe(0);
+    };
+    editorFolder(folder);
+    if (!WIN) fs.chmodSync(folder, 0o755);
+    // Found right once, and looked at again when its rights change.
+    expect(store.readPending(env)).toBeNull();
+    if (WIN) everyone("/grant", ["*S-1-1-0:(OI)(CI)M"]); else fs.chmodSync(folder, 0o775);
+    const before = contents(folder);
+    expect(await store.read(env, null)).toBeNull();
+    expect(store.readPending(env)).toBeNull();
+    let refused: { code?: string; hint?: string } = {};
+    try { store.writePending(PENDING(), env); } catch (e) { refused = e as typeof refused; }
+    expect(refused.code).toBe("local_write");
+    expect(refused.hint).toContain(WIN ? "Set RIGHTNOW_CONFIG_DIR to the full path of a new folder" : `Run chmod go-w '${folder}', then run the same command again.`);
+    expect(contents(folder)).toEqual(before);
+    if (WIN) everyone("/remove:g", ["*S-1-1-0"]); else fs.chmodSync(folder, 0o755);
+    store.writePending(PENDING(), env);
+    expect(store.readPending(env)).toEqual(PENDING());
+  }, 60_000);
+
+  test.if(WIN)("a wait in a mixed folder reads its access list once, not at every look", () => {
+    const p = profile("many-looks");
+    editorFolder(p.cli);
+    store.writePending(PENDING(), p.env);
+    store.readPending(p.env);
+    const programs = spyOn(childProcess, "spawnSync");
+    try {
+      for (let i = 0; i < 50; i++) expect(store.readPending(p.env)).toEqual(PENDING());
+      expect(programs.mock.calls.length).toBe(0);
+    } finally {
+      programs.mockRestore();
+    }
+  }, 60_000);
+
   test.if(WIN)("on Windows login saves beside the old editor's folder, which keeps its files and its access list", async () => {
     const p = profile("login");
     editorFolder(p.old);
     const before = { files: contents(p.old), acls: acls(p.old) };
 
-    const started = await cli(p.env, ["login", "--json"]);
+    const started = await cli(p.env, ["login", "--wait", "0", "--json"]);
     expect(started.code).toBe(0);
     expect(started.doc.data).toMatchObject({ state: "pending", method: "device" });
     api.approve();
@@ -244,7 +433,7 @@ describe("the sign-in's default folder", () => {
     for (const name of ["credentials.json", "pending-sign-in.json"]) expect(daclOf(join(p.cli, name)), name).toMatch(new RegExp(`^D:A?I?\\(A;ID;FA;;;${sid}\\)$`));
   }, 60_000);
 
-  test.if(WIN)("on Windows a record already in the CLI's folder is never replaced, and the old ones stay where they are", async () => {
+  test.if(WIN)("on Windows a record already in the CLI's folder wins until logout clears both places", async () => {
     const p = profile("kept");
     const mine = { ...PENDING(), user_code: "WXYZ-WXYZ" };
     store.writePending(mine, p.env);
@@ -258,7 +447,12 @@ describe("the sign-in's default folder", () => {
     expect(readdirSync(p.cli)).toEqual(["pending-sign-in.json"]);
     expect(readFileSync(join(p.old, "credentials.json"), "utf8")).toBe(oldRecord(creds));
     expect(readdirSync(p.old).sort()).toEqual(["credentials.json", "pending-sign-in.json"]);
-  });
+    // Only an explicit logout clears the dormant copy as well.
+    await store.clear(p.env, null, true);
+    expect(readdirSync(p.old)).toEqual([]);
+    expect(await store.read(p.env, null)).toBeNull();
+    expect(store.readPending(p.env)).toBeNull();
+  }, 60_000);
 
   test.if(WIN)("on Windows RIGHTNOW_CONFIG_DIR wins: the old folder's records are never read or moved", async () => {
     const p = profile("named");
@@ -297,4 +491,149 @@ describe("the sign-in's default folder", () => {
     expect(readdirSync(p.cli)).toEqual(["credentials.json"]);
     expect(existsSync(from)).toBe(false);
   });
+});
+
+/** The default folder of this scratch person, on this system: its environment and its place. */
+function person(name: string) {
+  const p = profile(name);
+  const env = WIN ? p.env : { ...p.env, XDG_CONFIG_HOME: join(p.base, "config") };
+  const folder = WIN ? p.cli : join(p.base, "config", "rightnow");
+  mkdirSync(dirname(folder), { recursive: true });
+  return { base: p.base, env, folder };
+}
+const linkTo = (target: string, at: string) => fs.symlinkSync(target, at, WIN ? "junction" : "dir");
+/** Give everybody the right to write in the folder, or take it back. */
+function forEverybody(folder: string, on: boolean): void {
+  if (!WIN) return fs.chmodSync(folder, on ? 0o777 : 0o700);
+  const r = Bun.spawnSync([join(SYSTEM32, "icacls.exe"), folder, ...(on ? ["/grant", "*S-1-1-0:(OI)(CI)M"] : ["/remove:g", "*S-1-1-0"])], { stdout: "ignore", stderr: "ignore", windowsHide: true });
+  expect(r.exitCode).toBe(0);
+}
+
+test("saved profiles and saved runs stay where they are when another file arrives in the sign-in's folder", () => {
+  const { env, folder } = person("profiles-stay");
+  const work = { name: "work", workspace: "acme", workspace_id: "123e4567-e89b-42d3-a456-426614174000", environment: null };
+  store.writePending(PENDING(), env);
+  saveProfile(work, env);
+  const before = [listProfiles(env), loadProfile("work", env).context, privateCollection(env, true, "resumes")];
+  writeFileSync(join(folder, ".DS_Store"), "of another program");
+  expect(configDir(env)).not.toBe(folder);
+  expect([listProfiles(env), loadProfile("work", env).context, privateCollection(env, false, "resumes")]).toEqual(before);
+  expect(readdirSync(folder).filter(name => name.startsWith("rightnow-"))).toEqual([]);
+}, 60_000);
+
+describe("a sign-in's folder that is a link", () => {
+  for (const kind of ["default", "named"] as const) {
+    test(`${kind}: a private folder of the same user behind it holds the sign-in, and the link stays`, async () => {
+      const p = person("link-" + kind), target = join(p.base, "lasting"), link = kind === "default" ? p.folder : join(p.base, "linked");
+      const env = kind === "default" ? p.env : { ...p.env, RIGHTNOW_CONFIG_DIR: link };
+      // As an earlier version left it: signed in, with the folder moved to another disk since.
+      const mine = await issued();
+      await store.write(mine, { ...p.env, RIGHTNOW_CONFIG_DIR: target }, null);
+      linkTo(target, link);
+      expect((await store.read(env, null))?.refresh_token === mine.refresh_token).toBeTrue();
+      const next = await issued();
+      await store.write(next, env, null);
+      store.writePending(PENDING(), env);
+      expect((await store.read(env, null))?.refresh_token === next.refresh_token).toBeTrue();
+      expect(readdirSync(target).sort()).toEqual(["credentials.json", "pending-sign-in.json"]);
+      expect(fs.lstatSync(link).isSymbolicLink()).toBeTrue();
+      const release = await store.lockSettle(env, { strict: true });
+      release();
+      expect(await signOut(env, null)).not.toBeNull();
+      expect(readdirSync(target)).toEqual([]);
+      expect(await store.read(env, null)).toBeNull();
+      expect(fs.lstatSync(link).isSymbolicLink()).toBeTrue();
+    }, 60_000);
+
+    test(`${kind}: nothing is saved where others can write, and signing out still works`, async () => {
+      const p = person("link-open-" + kind), target = join(p.base, "lasting"), link = kind === "default" ? p.folder : join(p.base, "linked");
+      const env = kind === "default" ? p.env : { ...p.env, RIGHTNOW_CONFIG_DIR: link };
+      await store.write(await issued(), { ...p.env, RIGHTNOW_CONFIG_DIR: target }, null);
+      linkTo(target, link);
+      forEverybody(target, true);
+      const before = contents(target);
+      let refused: { code?: string; message?: string; hint?: string } = {};
+      try { store.writePending(PENDING(), env); } catch (e) { refused = e as typeof refused; }
+      expect(refused).toMatchObject({ code: "local_write", message: "Other users of this computer can change the sign-in's folder, so the CLI did not use it." });
+      expect(refused.hint).toContain(WIN ? "Set RIGHTNOW_CONFIG_DIR to the full path of a new folder" : "Run chmod go-w '");
+      expect(contents(target)).toEqual(before);
+      if (!WIN) expect(fs.statSync(target).mode & 0o777).toBe(0o777);
+      expect(await signOut(env, null)).not.toBeNull();
+      expect(readdirSync(target)).toEqual([]);
+    }, 60_000);
+
+    test(`${kind}: with nothing behind it a look reads signed out, a save names the step, signing out has nothing to do`, async () => {
+      const p = person("link-gone-" + kind), target = join(p.base, "lasting"), link = kind === "default" ? p.folder : join(p.base, "linked");
+      const env = kind === "default" ? p.env : { ...p.env, RIGHTNOW_CONFIG_DIR: link };
+      mkdirSync(target);
+      linkTo(target, link);
+      fs.rmdirSync(target);
+      expect(await store.read(env, null)).toBeNull();
+      expect(store.readPending(env)).toBeNull();
+      let refused: { code?: string; message?: string; hint?: string } = {};
+      try { store.prepareSave(env); } catch (e) { refused = e as typeof refused; } finally { store.endPrepared(); }
+      expect(refused).toMatchObject({ code: "local_write", message: "The sign-in's folder is a link, and the folder behind it is not there." });
+      expect(refused.hint).toContain(link);
+      expect(await signOut(env, null)).toBeNull();
+      expect(existsSync(target)).toBeFalse();
+      // The step that the refusal names ends it.
+      mkdirSync(target, { mode: 0o700 });
+      store.writePending(PENDING(), env);
+      expect(store.readPending(env)).toEqual(PENDING());
+    }, 60_000);
+  }
+
+  test("beside another program's files the sign-in keeps its own folder behind the link too", async () => {
+    const p = person("link-mixed"), target = join(p.base, "lasting");
+    editorFolder(target);
+    if (!WIN) fs.chmodSync(target, 0o755);
+    const before = contents(target);
+    linkTo(target, p.folder);
+    const mine = await issued();
+    await store.write(mine, p.env, null);
+    expect((await store.read(p.env, null))?.refresh_token === mine.refresh_token).toBeTrue();
+    expect(dirname(configDir(p.env))).toBe(fs.realpathSync.native(target));
+    expect(await signOut(p.env, null)).not.toBeNull();
+    expect(contents(target)).toMatchObject(before);
+    expect(readdirSync(configDir(p.env))).toEqual([]);
+  }, 60_000);
+});
+
+describe("what prepare keeps", () => {
+  /** What a sign-in's folder may hold for any version to save in it: files, never a folder. */
+  const folders = (dir: string) => readdirSync(dir, { withFileTypes: true }).filter(e => !e.isFile()).map(e => e.name);
+
+  for (const kind of ["default", "named", "profile"] as const) {
+    test(`${kind}: it lies in a private folder outside the sign-in's own`, () => {
+      const p = person("prepare-" + kind);
+      const env = kind === "named" ? { ...p.env, RIGHTNOW_CONFIG_DIR: join(p.base, "named") } : p.env;
+      if (kind === "profile") saveProfile({ name: "work", workspace: "acme", workspace_id: "123e4567-e89b-42d3-a456-426614174000", environment: null }, env);
+      const look = () => {
+        const signIn = configDir(env), dir = store.preparationsDir(env);
+        expect(relative(signIn, dir)).toStartWith("..");
+        expect(folders(signIn)).toEqual([]);
+        expect(store.preparationsDir(env)).toBe(dir);
+        if (!WIN) expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+        else expect(ownerOnlyProfilePath(dir, true, kind !== "profile")).toBeTrue();
+        // What an earlier test version kept inside goes on from the new place.
+        const inside = join(signIn, "prepare");
+        mkdirSync(inside, { mode: 0o700 });
+        writeFileSync(join(inside, "one"), "kept", { mode: 0o600 });
+        writeFileSync(join(inside, "settle.lock"), "{}", { mode: 0o600 });
+        expect(store.preparationsDir(env)).toBe(dir);
+        expect(readFileSync(join(dir, "one"), "utf8")).toBe("kept");
+        expect(folders(signIn)).toEqual([]);
+      };
+      if (kind === "profile") withProfile(loadProfile("work", env).context, look); else look();
+    }, 60_000);
+  }
+
+  test("a folder of preparations left inside never stops a sign-in from being saved", () => {
+    const p = person("prepare-inside");
+    store.writePending(PENDING(), p.env);
+    mkdirSync(join(configDir(p.env), "prepare", "in-use"), { recursive: true });
+    store.writePending(PENDING(), p.env);
+    expect(store.readPending(p.env)).toEqual(PENDING());
+    expect(configDir(p.env)).toBe(p.folder);
+  }, 60_000);
 });

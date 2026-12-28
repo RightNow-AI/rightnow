@@ -11,6 +11,7 @@ import { store, type Vault } from "../src/auth/store.ts";
 import { handle } from "../src/mcp.ts";
 import { fakeApi, makeKit, stdFiles, type Fake } from "./fake-api.ts";
 import { expectPreview } from "./over-mcp.ts";
+import { stepsOf } from "./steps.ts";
 
 /** Every network command, run as the binary would run, against the local fake API. Nothing leaves this machine. */
 
@@ -57,7 +58,7 @@ afterAll(() => {
 
 describe("sign-in", () => {
   test("login --json returns the code at once and names the machine by closed facts only", async () => {
-    const r = await run("login", "--json");
+    const r = await run("login", "--wait", "0", "--json");
     expect(r.code).toBe(0);
     const d = JSON.parse(r.out).data;
     expect(d.state).toBe("pending");
@@ -103,9 +104,9 @@ describe("sign-in", () => {
       const model = "example/private-fixture";
       const args = ["check", model, "--gpu", "sample", "--count", "2", "--json"];
       const initial = await cli(sample, ...args);
-      expect(initial.code).toBe(4);
+      expect(initial.code).toBe(3);
       const first = JSON.parse(initial.out);
-      expect(first.error).toMatchObject({ code: "workspace_confirmation_required", retry_safe: false, exit: 4,
+      expect(first.error).toMatchObject({ code: "workspace_confirmation_required", retry_safe: false, exit: 3,
         data: { workspace: { id: "ws_test01", slug: "studio" }, model_sent: false } });
       expectPreview(first.next, { model, gpu: "sample", count: 2, "workspace-id": "ws_test01" });
       expect(JSON.stringify({ ...first, next: undefined }) + initial.err).not.toContain(model);
@@ -117,7 +118,7 @@ describe("sign-in", () => {
       expect(local.seen.map(c => c.path)).toEqual(["/me", "/me", "/check", "/catalog"]);
       expect(local.checks).toHaveLength(1);
       expect(local.checks[0]).toMatchObject({ hf_repo: model, gpu_kind: "sample", gpu_count: 2 });
-      expect(JSON.parse(second.out).next[0].arguments).toMatchObject({ model, "workspace-id": agreed.id });
+      expect(stepsOf(JSON.parse(second.out))[0].arguments).toMatchObject({ model, "workspace-id": agreed.id });
       expect(local.orders).toHaveLength(0);
     } finally {
       local.stop();
@@ -639,6 +640,36 @@ describe("kit pull through the binary", () => {
 });
 
 describe("login edges", () => {
+  for (const seconds of [5, 95]) {
+    test(`approval at ${seconds} seconds finishes on one code across the 90 second boundary`, async () => {
+      const env = { RIGHTNOW_CONFIG_DIR: join(dir, "approval-" + seconds), RIGHTNOW_KEYCHAIN: "off" };
+      const begin = Date.now();
+      let now = begin;
+      const clock = { now: () => now, sleep: async (ms: number) => {
+        now += ms;
+        if (now - begin === seconds * 1000) api.approve();
+      } };
+      const issued = api.deviceScopes.length;
+      const first = await start(api.url, env, undefined, begin);
+      // Keep the fake interval aligned with the two press times.
+      first.pending.interval = 5;
+      store.writePending(first.pending, env);
+      let answer = await poll(api.url, env, first, 90, clock);
+      if (seconds > 90) {
+        expect(answer.state).toBe("pending");
+        expect(now - begin).toBe(90_000);
+        const again = await start(api.url, env, undefined, now);
+        expect(again.fresh).toBeFalse();
+        expect(again.pending.device_code === first.pending.device_code).toBeTrue();
+        answer = await poll(api.url, env, again, 90, clock);
+      }
+      expect(now - begin).toBe(seconds * 1000);
+      expect(answer.state).toBe("signed_in");
+      expect(api.deviceScopes.length - issued).toBe(1);
+      expect(store.readPending(env)).toBeNull();
+    }, 20_000);
+  }
+
   test("slow_down adds 5 s to the interval", async () => {
     const e = { RIGHTNOW_CONFIG_DIR: join(dir, "config-slow"), RIGHTNOW_KEYCHAIN: "off" };
     const s = await start(api.url, e, undefined);
@@ -652,7 +683,7 @@ describe("login edges", () => {
 
   test("a refusal in the browser exits 4 and clears the code", async () => {
     const e = { RIGHTNOW_CONFIG_DIR: join(dir, "config-deny"), RIGHTNOW_KEYCHAIN: "off" };
-    await cli(e, "login", "--json");
+    await cli(e, "login", "--wait", "0", "--json");
     api.deny();
     const r = await cli(e, "login", "--json");
     expect(r.code).toBe(4);
@@ -667,7 +698,7 @@ describe("login edges", () => {
 
   test("with no --label the approval page names the terminal by closed facts, never by its host name", async () => {
     const before = api.seen.length;
-    const r = await cli({ RIGHTNOW_CONFIG_DIR: join(dir, "config-default-label"), CI: "true" }, "login", "--json");
+    const r = await cli({ RIGHTNOW_CONFIG_DIR: join(dir, "config-default-label"), CI: "true" }, "login", "--wait", "0", "--json");
     expect(r.code).toBe(0);
     const sent = api.seen.slice(before).find((s) => s.path === "/device/code");
     const label = JSON.parse(sent!.body!).device_label as string;
@@ -704,13 +735,16 @@ describe("logout", () => {
     const before = api.revoked.length;
     const r = await run("logout", "--json");
     expect(r.code).toBe(0);
-    expect(JSON.parse(r.out).data).toEqual({ signed_out: true, revoked: true, revocation_requested: true,
+    // A new sign-in is nothing that runs by itself after a sign-out: its line waits for a word.
+    const { if_yes, ...ended } = JSON.parse(r.out).data;
+    expect([if_yes.argv, JSON.parse(r.out).next]).toEqual([["rightnow", "login", "--json"], undefined]);
+    expect(ended).toEqual({ signed_out: true, revoked: true, revocation_requested: true,
       end_session_url: "https://www.rightnowai.co/dashboard/settings/cli#terminals" });
     expect(api.revoked.slice(before)).toEqual([saved.access_token, saved.refresh_token]);
     expect(r.out).not.toContain(saved.access_token);
     expect(r.out).not.toContain(saved.refresh_token);
     expect(await store.read(env)).toBeNull();
-    expect(JSON.parse((await run("logout", "--json")).out).data).toEqual({ signed_out: true, revoked: null });
+    expect(JSON.parse((await run("logout", "--json")).out).data).toMatchObject({ signed_out: true, revoked: null });
     expect((await run("whoami", "--json")).code).toBe(4);
   });
 });

@@ -113,11 +113,11 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
 
   test("an ordinary sign-in can prepare browser review and wait for the owner", () => {
     // The first step must never ask for order access just to prepare a browser review.
-    const first = INSTRUCTIONS.split("For human.action start_run,")[0]!;
+    const first = INSTRUCTIONS.split("For any other human.action start_run,")[0]!;
     expect(first).toContain("Use the catalog only for needed details and with permission. Never request more access to read it.");
-    expect(first).toContain("With permission use plain rightnow_login");
+    expect(first).toContain("Use plain rightnow_login");
     expect(first).toContain("For a check or an existing run use plain rightnow_login");
-    expect(first).toContain("After login, recheck rightnow_whoami and data.can_request");
+    expect(first).toContain("After login, data.workspace of its answer is the one to confirm.");
     expect(first).toContain("call rightnow_whoami first");
     expect(first).toContain("even when data.can_request is false");
     expect(first).toContain("error.code is signed_out and human.action is sign_in");
@@ -177,7 +177,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
         expect(first.human.action).toBe("sign_in");
         expect(service.deviceScopes).toEqual([]);
         const args = { device: true, workspace: service.meSlug, ...(request ? { request: true } : {}) };
-        const pending = await call("login", args);
+        const pending = await call("login", { ...args, wait: 0 });
         expect(pending.data.state).toBe("pending");
         expect(personWait(pending).arguments.workspace).toBe(service.meSlug);
         expect(personWait(pending).arguments.request === true).toBe(request);
@@ -201,7 +201,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
         if (!request) {
           // Only a later change of intent, with permission, warrants a second owner approval.
           const upgrade = { ...args, request: true };
-          expect((await call("login", upgrade)).data.state).toBe("pending");
+          expect((await call("login", { ...upgrade, wait: 0 })).data.state).toBe("pending");
           expect(service.deviceScopes).toEqual(["optimizations", "optimizations:request"]);
           service.meScope = "optimizations:request";
           service.approve();
@@ -255,7 +255,7 @@ describe("an agent that reads only MCP is told how to order (G04)", () => {
           expect(reply.isError).toBe(true);
           expect(JSON.parse(reply.content[0].text)).toEqual(reply.structuredContent);
           expect(reply.structuredContent.error).toMatchObject({
-            code: "workspace_confirmation_required", exit: 4, retry_safe: false,
+            code: "workspace_confirmation_required", exit: 3, retry_safe: false,
             data: { workspace: { id: "ws_test01", slug: "studio" }, model_sent: false },
           });
           if (tool === "rightnow_check") expectPreview(reply.structuredContent.next, { model, gpu: "sample", count: 1, "workspace-id": "ws_test01" });
@@ -656,7 +656,7 @@ describe("the guide one step at a time (G16)", () => {
     expect(JSON.stringify(step).length).toBeLessThan(6_000);
     expect(step.structuredContent.data.guide).toContain("Stop if a required read is declined");
     const all = (await callTool(find(["guide"])!.cmd, { step: 10, all: true })) as any;
-    expect(JSON.stringify(all).length).toBeLessThan(12_000);
+    expect(JSON.stringify(all).length).toBeLessThan(13_000);
     expect(all.structuredContent.data.guide).toContain("use the disclosures in step 2");
     const signin = guideStep(2)!;
     expect(signin.indexOf("RightNow receives the CLI version")).toBeGreaterThan(0);

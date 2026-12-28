@@ -1,5 +1,5 @@
 import { ID } from "../kit/manifest.ts";
-import { requireRunSelection, str, type Parsed } from "./args.ts";
+import { requireRunId, requireRunSelection, str, type Parsed } from "./args.ts";
 import { usage } from "./errors.ts";
 import { mcpEntry } from "./output.ts";
 import { checkedRunModelHash, checkedRunPageHash, expectedWorkspace, pinOf, resolvedRevision } from "./read-workspace.ts";
@@ -37,6 +37,7 @@ export function readRunOnly(p: Parsed): RunOnly {
   const id = str(p, "run-only");
   if (!id || !ID.test(id)) throw usage("Use --run-only with the ID of an existing run.");
   requireRunSelection(id);
+  requireRunId(id, "Use --run-only with the ID of an existing run.");
   const slug = pinOf(p), workspace = expectedWorkspace(p);
   if (!slug || !workspace || ["ID", "WORKSPACE_ID", "API_WORKSPACE_ID"].includes(workspace)) {
     throw usage("Keep both --workspace and --workspace-id from the original sign-in.");

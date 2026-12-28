@@ -12,6 +12,8 @@ export const AGAIN_MS = 10_000;
  */
 export const PAID_PRESS = { moves: "This run is paid, so one press ends nothing.", still: "This run is paid. Press Ctrl-C again within 10 seconds to end it for good." } as const;
 export const OFFER_PRESS = "Press Ctrl-C again within 10 seconds to take this computer back. If Start went through, that ends the paid run.";
+/** The same where RightNow takes back an unused computer and no other (its catalog's `withdraws_unused`). */
+export const OFFER_PRESS_UNUSED = "Press Ctrl-C again within 10 seconds to take this computer back. If Start went through, the paid run is not ended.";
 
 export interface PressDeps {
   /** Whether a paid run may hang on this computer now. */

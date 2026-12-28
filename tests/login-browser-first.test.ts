@@ -79,7 +79,7 @@ async function cli(extra: Record<string, string>, config: string, ...args: strin
 }
 
 /** The next step a result handed on, run as it is (its argv, with this repo's entry for the binary). */
-const runNext = (extra: Record<string, string>, config: string, doc: any) => cli(extra, config, ...(doc.human?.after_they_pressed ? personWait(doc) : doc.next[0]).argv.slice(1));
+const runNext = (extra: Record<string, string>, config: string, doc: any) => cli(extra, config, ...(doc.next?.[0] ?? doc.data.resume).argv.slice(1));
 
 /** What a watched page that ended with no sign-in of its own answers: never signed in, and the sign-in to run again. */
 function endedWithout(r: Awaited<ReturnType<typeof cli>>): void {
@@ -99,7 +99,7 @@ async function allow(rec: BrowserPending, lands = "/done"): Promise<void> {
   api.authorizeHandle = null;
   expect(page.status).toBe(302);
   const cb = await fetch(page.headers.get("location")!, { redirect: "manual" });
-  expect(cb.headers.get("location")).toBe(lands);
+  expect(cb.headers.get("location")?.split("?")[0]).toBe(lands);
 }
 
 /** The request id a record's page carries: the handle its sign-in is saved under (its hash, on disk only). */
@@ -160,16 +160,44 @@ afterAll(() => {
 });
 
 describe("an agent shell's login: the browser first, the page at once", () => {
+  for (const agent of [false, true]) test(`bare login waits and signs in once in ${agent ? "an agent shell" : "a terminal"}`, async () => {
+    const config = fresh(agent ? "bare-agent" : "bare-person");
+    const env: Record<string, string> = agent ? AGENT : { CLAUDECODE: "", AI_AGENT: "" };
+    const pars = api.pars.length;
+    const waiting = cli(env, config, "login");
+    const page = await browserRecord(config);
+    await Bun.sleep(500);
+    await allow(page);
+    const result = await waiting;
+    expect(result.code).toBe(0);
+    expect(result.err).toContain(page.link);
+    if (agent) {
+      expect(result.doc.data).toMatchObject({ state: "signed_in", already: false, workspace: { id: "ws_test01" } });
+      // The answer names the workspace itself, so no other line has to be run for it.
+      expect(result.doc.data.workspace.name).toBeString();
+      expect(result.doc.next).toBeUndefined();
+    } else {
+      expect(result.err).toContain("Waiting up to 90 s");
+      expect(result.out).toMatch(/^Signed in to [^\n]+\n$/);
+    }
+    const again = await cli(env, config, "login");
+    expect(again.code).toBe(0);
+    expect(again.err).toBe("");
+    if (agent) expect(again.doc.data).toMatchObject({ state: "signed_in", already: true });
+    else expect(again.out).toBe("Signed in to Test Workspace\n");
+    expect(api.pars.length - pars).toBe(1);
+  }, 30_000);
+
   test("`login --request` from Claude Code's shell answers within seconds with the browser block, and the Allow signs it in with no code", async () => {
     const config = fresh("agent-allow");
     const codes = count("/device/code");
-    const r = await cli(AGENT, config, "login", "--request");
+    const r = await cli(AGENT, config, "login", "--wait", "0", "--request");
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(5_000);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, approve_by: "workspace_owner", scope: "optimizations:request", new_code: true });
     expect(r.doc.data.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
     // The block a person reads: the page, who presses Allow, and the one command that waits for it.
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), after_they_pressed: { command: "rightnow login --wait 90 --request --json", tool: "rightnow_login", arguments: { wait: 50, request: true } } });
+    expect(r.doc.human).toMatchObject({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), wait_command: "rightnow login --wait 90 --request --json", then: { tool: "rightnow_login", arguments: { wait: 50, request: true } } });
     expect(count("/device/code")).toBe(codes);
     // The push carried the order scope and the agent's label.
     expect(api.pars.at(-1)).toMatchObject({ scope: "optimizations:request", device_label: agentLabel("Claude Code", process.platform, {}) });
@@ -195,11 +223,11 @@ describe("an agent shell's login: the browser first, the page at once", () => {
 
   test("an agent's `login --json` answers within seconds with the browser block; a later call on the open page waits for the Allow", async () => {
     const config = fresh("agent-json");
-    const r = await cli(AGENT, config, "login", "--json");
+    const r = await cli(AGENT, config, "login", "--wait", "0", "--json");
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(5_000);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, scope: "optimizations" });
-    expect(r.doc.human).toEqual({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), after_they_pressed: { command: "rightnow login --wait 90 --json", tool: "rightnow_login", arguments: { wait: 50 } } });
+    expect(r.doc.human).toMatchObject({ action: "approve_terminal", link: r.doc.data.link, say: expect.stringMatching(new RegExp(`^${RegExp.escape(BROWSER_SAY)} The link works for (?:less than a minute|about \\d+ more minutes?)\\. After that, ask your agent for a new one\\.$`)), wait_command: "rightnow login --wait 90 --json", then: { tool: "rightnow_login", arguments: { wait: 50 } } });
     // The same line again, as the guide names it, waits on the page: here the Allow comes 1.5 s in.
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     const again = cli(AGENT, config, "login", "--json");
@@ -212,7 +240,7 @@ describe("an agent shell's login: the browser first, the page at once", () => {
 
   test("a manual browser link stays manual on the wait and keeps the same page", async () => {
     const config = fresh("agent-manual");
-    const first = await cli(AGENT, config, "login", "--no-browser", "--request");
+    const first = await cli(AGENT, config, "login", "--wait", "0", "--no-browser", "--request");
     expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
     const page = store.readPending(cfgEnv(config)) as BrowserPending;
     const polls = api.pars.length;
@@ -243,7 +271,7 @@ describe("an agent shell's login: the browser first, the page at once", () => {
     const pids = new Set<number>();
     for (let i = 0; i < 20; i++) {
       // The person's line first, then the waits an agent runs on (shortened here, so the loop takes seconds).
-      const r = await cli(AGENT, config, ...(i === 0 ? ["login", "--request"] : ["login", "--wait", String(i % 2), "--request"]));
+      const r = await cli(AGENT, config, ...(i === 0 ? ["login", "--request", "--wait", "0"] : ["login", "--wait", String(i % 2), "--request"]));
       expect(r.code).toBe(0);
       expect(r.doc.data.method).toBe("browser");
       links.add(r.doc.data.link);
@@ -275,13 +303,13 @@ describe("the keeper is this call's own", () => {
 
   test("`login --new` on a signed-in machine opens a new browser sign-in, not a code", async () => {
     const config = fresh("agent-new");
-    const first = await cli(AGENT, config, "login", "--json");
+    const first = await cli(AGENT, config, "login", "--wait", "0", "--json");
     await allow(store.readPending(cfgEnv(config)) as BrowserPending);
     for (let i = 0; i < 50 && !existsSync(join(config, "credentials.json")); i++) await Bun.sleep(100);
     expect(first.doc.data.method).toBe("browser");
     const codes = count("/device/code");
     const pars = api.pars.length;
-    const r = await cli(AGENT, config, "login", "--new", "--json");
+    const r = await cli(AGENT, config, "login", "--wait", "0", "--new", "--json");
     expect(r.code).toBe(0);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null });
     expect(api.pars.length).toBe(pars + 1);
@@ -290,10 +318,10 @@ describe("the keeper is this call's own", () => {
 
   test("`login --new` while a page still waits opens a new page at once, and never watches the old one", async () => {
     const config = fresh("agent-new-open");
-    const first = await cli(AGENT, config, "login", "--request", "--json");
+    const first = await cli(AGENT, config, "login", "--wait", "0", "--request", "--json");
     expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
     const pars = api.pars.length;
-    const r = await cli(AGENT, config, "login", "--request", "--new", "--json");
+    const r = await cli(AGENT, config, "login", "--wait", "0", "--request", "--new", "--json");
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(8_000);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, scope: "optimizations:request" });
@@ -308,33 +336,52 @@ describe("the keeper is this call's own", () => {
     expect(store.readPending(cfgEnv(config))).toBeNull();
   }, 40_000);
 
+  test.skipIf(process.platform === "win32")("Ctrl-C and another login use the same browser approval", async () => {
+    const config = fresh("interrupt-browser");
+    const before = api.pars.length;
+    const child = Bun.spawn(["bun", MAIN, "login", "--human"], {
+      cwd: dir, env: { ...process.env, ...MACHINE(config) }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const record = await browserRecord(config);
+    const reader = child.stderr.getReader();
+    let progress = "";
+    while (!progress.includes(record.link)) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      progress += new TextDecoder().decode(chunk.value);
+    }
+    expect(progress).toContain(record.link);
+    child.kill("SIGINT");
+    await child.exited;
+    const again = cli(AGENT, config, "login", "--json");
+    await Bun.sleep(500);
+    expect((await browserRecord(config)).link).toBe(record.link);
+    await allow(record);
+    expect((await again).doc.data.state).toBe("signed_in");
+    expect(api.pars.length - before).toBe(1);
+  }, 30_000);
+
   test("two logins at the same moment on one machine share the browser sign-in: no code, no loop", async () => {
     const config = fresh("agent-twice");
     const codes = count("/device/code");
-    // Which call sees the other's page first is a race: a call that finds the page already open waits on it for the
-    // Allow (by design), so both calls bound that wait. Both keepers can push a page at that moment, and the record
-    // names the later one: a call that already held the earlier page reads that its page ended, never the later page.
-    // Either way: the browser, the page the record names, no code.
+    const pars = api.pars.length;
     const [a, b] = await Promise.all([cli(AGENT, config, "login", "--json", "--wait", "2"), cli(AGENT, config, "login", "--json", "--wait", "2")]);
     const rec = store.readPending(cfgEnv(config));
     expect(rec !== null && "method" in rec).toBe(true);
     for (const r of [a, b]) {
       expect(r.ms).toBeLessThan(8_000);
-      if (r.doc.error !== undefined) {
-        endedWithout(r);
-        continue;
-      }
       expect(r.code).toBe(0);
       expect(r.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null, scope: "optimizations", link: (rec as BrowserPending).link });
     }
+    expect(api.pars.length).toBe(pars + 1);
     expect(count("/device/code")).toBe(codes);
   }, 30_000);
 
   test("a plain sign-in's open page is never answered to a call that asks to order", async () => {
     const config = fresh("agent-scope");
-    const plain = await cli(AGENT, config, "login", "--json");
+    const plain = await cli(AGENT, config, "login", "--wait", "0", "--json");
     expect(plain.doc.data).toMatchObject({ method: "browser", scope: "optimizations" });
-    const ordering = await cli(AGENT, config, "login", "--request", "--json");
+    const ordering = await cli(AGENT, config, "login", "--wait", "0", "--request", "--json");
     expect(ordering.doc.data).toMatchObject({ method: "browser", scope: "optimizations:request" });
     expect(ordering.doc.data.link).not.toBe(plain.doc.data.link);
     expect((store.readPending(cfgEnv(config)) as BrowserPending).scope).toBe("optimizations:request");
@@ -342,9 +389,9 @@ describe("the keeper is this call's own", () => {
 
   test("a watched page that asks to order is never answered signed in by an Allow on the older plain page", async () => {
     const config = fresh("agent-scope-gone");
-    await cli(AGENT, config, "login", "--json");
+    await cli(AGENT, config, "login", "--wait", "0", "--json");
     const plainPage = store.readPending(cfgEnv(config)) as BrowserPending;
-    const ordering = await cli(AGENT, config, "login", "--request", "--json");
+    const ordering = await cli(AGENT, config, "login", "--wait", "0", "--request", "--json");
     expect(ordering.doc.data).toMatchObject({ method: "browser", scope: "optimizations:request" });
     const orderingPage = store.readPending(cfgEnv(config)) as BrowserPending;
     // The agent waits on the page that may order. The person presses Allow on the plain page still open in a tab: the
@@ -364,11 +411,11 @@ describe("the keeper is this call's own", () => {
 
   test("a watched page whose record another window clears answers that it ended, and the sign-in already here stays", async () => {
     const config = fresh("agent-new-gone");
-    await cli(AGENT, config, "login", "--json");
+    await cli(AGENT, config, "login", "--wait", "0", "--json");
     await allow(store.readPending(cfgEnv(config)) as BrowserPending);
     for (let i = 0; i < 50 && !existsSync(join(config, "credentials.json")); i++) await Bun.sleep(100);
     const was = (await store.read(cfgEnv(config)))!.refresh_token;
-    const renew = await cli(AGENT, config, "login", "--new", "--json");
+    const renew = await cli(AGENT, config, "login", "--wait", "0", "--new", "--json");
     expect(renew.doc.data).toMatchObject({ state: "pending", method: "browser" });
     const watch = cli(AGENT, config, "login", "--json", "--wait", "10");
     await Bun.sleep(1_500);
@@ -389,7 +436,7 @@ describe("a watcher reads only its own page's sign-in", () => {
 
   test("a page whose record another terminal's device sign-in clears is answered that it ended, never signed in", async () => {
     const config = fresh("agent-device-gone");
-    const first = await cli(AGENT, config, "login", "--json");
+    const first = await cli(AGENT, config, "login", "--wait", "0", "--json");
     expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
     const watch = cli(AGENT, config, "login", "--json", "--wait", "10");
     await Bun.sleep(1_500);
@@ -405,7 +452,7 @@ describe("a watcher reads only its own page's sign-in", () => {
   test("the page's own Allow still reads signed in to its watcher, over a sign-in another terminal saved before", async () => {
     const config = fresh("agent-own-page");
     await otherTerminal(config);
-    const renew = await cli(AGENT, config, "login", "--new", "--json");
+    const renew = await cli(AGENT, config, "login", "--wait", "0", "--new", "--json");
     expect(renew.doc.data).toMatchObject({ state: "pending", method: "browser" });
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     const watch = cli(AGENT, config, "login", "--json", "--wait", "10");
@@ -422,10 +469,10 @@ describe("a watcher reads only its own page's sign-in", () => {
 
   test("an Allow on an older page saves nothing, and leaves the newer page's record and its keeper alone", async () => {
     const config = fresh("agent-old-allow");
-    const a = await cli(AGENT, config, "login", "--json");
+    const a = await cli(AGENT, config, "login", "--wait", "0", "--json");
     expect(a.doc.data).toMatchObject({ state: "pending", method: "browser" });
     const older = store.readPending(cfgEnv(config)) as BrowserPending;
-    const b = await cli(AGENT, config, "login", "--new", "--json");
+    const b = await cli(AGENT, config, "login", "--wait", "0", "--new", "--json");
     const newer = store.readPending(cfgEnv(config)) as BrowserPending;
     expect(newer.link).toBe(b.doc.data.link);
     expect(newer.link).not.toBe(older.link);
@@ -512,7 +559,7 @@ describe("a watcher reads only its own page's sign-in", () => {
 
   test("a page that asks to order is checked on its own sign-in, never on a pair refreshed from it", async () => {
     const config = fresh("agent-request-own-token");
-    const first = await cli(AGENT, config, "login", "--request", "--json");
+    const first = await cli(AGENT, config, "login", "--wait", "0", "--request", "--json");
     expect(first.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     const watch = cli(AGENT, config, "login", "--request", "--json", "--wait", "10");
@@ -543,7 +590,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
     const polls = count("/device/token");
     api.parAnswer = PAR_DOWN;
     try {
-      const r = await cli(AGENT, config, "login", "--request");
+      const r = await cli(AGENT, config, "login", "--wait", "0", "--request");
       expect(r.code).toBe(0);
       expect(r.ms).toBeLessThan(4_500);
       expect(r.doc.data).toMatchObject({ state: "pending", method: "device", why: "fallback", new_code: true, scope: "optimizations:request", user_code: "BCDF-GHJK" });
@@ -569,7 +616,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
     const config = fresh("agent-no-keeper");
     const pars = api.pars.length;
     // The keeper's entry is a file that is not there: the copy of the CLI that would hold the page ends at once.
-    const r = await cli({ ...AGENT, RIGHTNOW_LOGIN_ENTRY: join(dir, "no-such-entry.ts") }, config, "login", "--request");
+    const r = await cli({ ...AGENT, RIGHTNOW_LOGIN_ENTRY: join(dir, "no-such-entry.ts") }, config, "login", "--wait", "0", "--request");
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(4_500);
     expect(r.doc.data).toMatchObject({ state: "pending", method: "device", why: "fallback", new_code: true });
@@ -582,7 +629,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
     const config = fresh("person-par-down");
     api.parAnswer = PAR_DOWN;
     try {
-      const r = await cli({}, config, "login", "--request");
+      const r = await cli({}, config, "login", "--wait", "0", "--request");
       expect(r.code).toBe(0);
       const lines = r.out.trimEnd().split("\n");
       expect(lines[0]).toContain("Authorize this terminal");
@@ -600,7 +647,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
     const codes = count("/device/code");
     api.parAnswer = PAR_DOWN;
     try {
-      const r = await cli(AGENT, config, "login", "--request");
+      const r = await cli(AGENT, config, "login", "--wait", "0", "--request");
       expect(r.doc.data).toMatchObject({ method: "device", why: "fallback", new_code: false, user_code: "DISK-WXYZ" });
       expect(count("/device/code")).toBe(codes);
       expect(device(config)).toMatchObject({ device_code: "dc_disk0001", why: "fallback" });
@@ -618,7 +665,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
     const config = fresh("agent-par-down-wait");
     api.parAnswer = PAR_DOWN;
     try {
-      const first = await cli(AGENT, config, "login", "--request");
+      const first = await cli(AGENT, config, "login", "--wait", "0", "--request");
       expect(first.doc.data.method).toBe("device");
       const code = device(config)!.device_code;
       const codes = count("/device/code");
@@ -654,7 +701,7 @@ describe("a browser that cannot start: one code, stated, kept", () => {
     try {
       const seen = new Set<string>();
       for (let i = 0; i < 10; i++) {
-        const r = await cli(AGENT, config, "login", "--request");
+        const r = await cli(AGENT, config, "login", "--wait", "0", "--request");
         expect(r.doc.data).toMatchObject({ method: "device", why: "fallback", new_code: i === 0 });
         seen.add(device(config)!.device_code);
       }
@@ -675,7 +722,7 @@ describe("a pending code never holds back the browser", () => {
     deviceApi.meSlug = "sample";
     const env = { RIGHTNOW_API_URL: deviceApi.url };
     try {
-      const first = await cli({ ...AGENT, ...env, SSH_TTY: "fixture" }, config, "login", "--device", "--workspace", "sample");
+      const first = await cli({ ...AGENT, ...env, SSH_TTY: "fixture" }, config, "login", "--wait", "0", "--device", "--workspace", "sample");
       expect(first.code).toBe(0);
       expect(first.doc.data).toMatchObject({ method: "device", why: "device_flag", new_code: true });
       expect(personWait(first.doc).argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--workspace", "sample", "--json"]);
@@ -700,7 +747,7 @@ describe("a pending code never holds back the browser", () => {
     expect(r.out).not.toContain("FALL-WXYZ");
     const b = fresh("stale-fallback-device");
     store.writePending(rec, cfgEnv(b));
-    const d = await cli({}, b, "login", "--device", "--json");
+    const d = await cli({}, b, "login", "--wait", "0", "--device", "--json");
     expect(d.doc.data).toMatchObject({ method: "device", why: "fallback", new_code: false, user_code: "FALL-WXYZ" });
     expect(personWait(d.doc).argv).toContain("--device");
   }, 30_000);
@@ -737,7 +784,7 @@ describe("an earlier page that ended with nobody watching", () => {
     api.parAnswer = { status: 201, body: { request_uri: "rncli_q_" + "3".repeat(43), expires_in: 5 } };
     let firstLink = "";
     try {
-      const first = await cli(AGENT, config, "login", "--json");
+      const first = await cli(AGENT, config, "login", "--wait", "0", "--json");
       expect(first.doc.data).toMatchObject({ state: "pending", method: "browser" });
       firstLink = first.doc.data.link;
       // The keeper's window runs out and it leaves its end on the record; no call watches it.
@@ -751,10 +798,17 @@ describe("an earlier page that ended with nobody watching", () => {
       api.parAnswer = null;
     }
     const pars = api.pars.length;
-    const again = await cli(AGENT, config, "login", "--json");
+    const waiting = cli(AGENT, config, "login", "--json");
+    let record = store.readPending(cfgEnv(config)) as BrowserPending | null;
+    for (let i = 0; i < 100 && (!record || record.link === firstLink); i++) {
+      await Bun.sleep(100);
+      record = store.readPending(cfgEnv(config)) as BrowserPending | null;
+    }
+    expect(record!.link).not.toBe(firstLink);
+    await allow(record!);
+    const again = await waiting;
     expect(again.code).toBe(0);
-    expect(again.doc.data).toMatchObject({ state: "pending", method: "browser", user_code: null });
-    expect(again.doc.data.link).not.toBe(firstLink);
+    expect(again.doc.data.state).toBe("signed_in");
     expect(api.pars.length).toBe(pars + 1);
   }, 40_000);
 
@@ -785,7 +839,7 @@ describe("an earlier page that ended with nobody watching", () => {
 
   test("logout cancels an open sign-in: its helper ends by itself, no other process is touched, and its page signs nobody in", async () => {
     const config = fresh("logout-ends-keeper");
-    await cli(AGENT, config, "login", "--json");
+    await cli(AGENT, config, "login", "--wait", "0", "--json");
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     const runs = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
     expect(runs(rec.pid)).toBe(true);
@@ -811,7 +865,7 @@ describe("an earlier page that ended with nobody watching", () => {
 
   test("a page the person turned down stays the answer: the next start says so, and starts nothing", async () => {
     const config = fresh("stale-denied");
-    const first = await cli(AGENT, config, "login", "--json");
+    const first = await cli(AGENT, config, "login", "--wait", "0", "--json");
     const rec = store.readPending(cfgEnv(config)) as BrowserPending;
     api.authorizeError = "access_denied";
     try {
@@ -848,7 +902,7 @@ describe("over MCP", () => {
     const network = spyOn(os, "networkInterfaces").mockImplementation(desktopInterfaces);
     try {
       const login = find(["login"])!.cmd;
-      const first = (await callTool(login, { request: true }, { waitCapS: 50 })) as any;
+      const first = (await callTool(login, { request: true, wait: 0 }, { waitCapS: 50 })) as any;
       expect(first.isError).toBe(false);
       expect(first.structuredContent.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
       expect(personWait(first.structuredContent).arguments).toEqual({ wait: 50, request: true });
@@ -857,7 +911,7 @@ describe("over MCP", () => {
       process.env.RIGHTNOW_CONFIG_DIR = down;
       api.parAnswer = PAR_DOWN;
       const started = Date.now();
-      const fb = (await callTool(login, { request: true }, { waitCapS: 50 })) as any;
+      const fb = (await callTool(login, { request: true, wait: 0 }, { waitCapS: 50 })) as any;
       expect(Date.now() - started).toBeLessThan(10_000);
       expect(fb.isError).toBe(false);
       expect(fb.structuredContent.data).toMatchObject({ state: "pending", method: "device", why: "fallback", new_code: true });
@@ -926,7 +980,7 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
             "--wait", "0", "--label", "test-label"];
           const person = await cli(AGENT, config, ...args, "--human");
           expect(person.code).toBe(0);
-          expect(person.out).toContain(`rightnow login --${method} --new${request ? " --request" : ""} --workspace sample-ws --human`);
+          expect(person.out.trim()).toBe("Signed in to Test Workspace");
           expect(person.out).not.toMatch(/--label|--wait|test-label/);
           const agent = await cli(AGENT, config, ...args);
           expect(agent.doc.data).toMatchObject({ state: "signed_in", already: true });
@@ -947,7 +1001,7 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
     // Every sign-in the fake names is in globex: the owner allows the page while signed in to the wrong workspace.
     api.meSlug = "globex";
     try {
-      const first = await cli(AGENT, config, "login", "--new", "--request", "--workspace", "acme");
+      const first = await cli(AGENT, config, "login", "--wait", "0", "--new", "--request", "--workspace", "acme");
       expect(first.doc.data).toMatchObject({ state: "pending", method: "browser", scope: "optimizations:request" });
       // The wait it hands on keeps the pin and the scope.
       expect(personWait(first.doc).argv.join(" ")).toContain("--request --workspace acme");
@@ -957,7 +1011,7 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
       const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
       api.authorizeHandle = null;
       const cb = await fetch(page.headers.get("location")!, { redirect: "manual" });
-      expect(cb.headers.get("location")).toBe("/other");
+      expect(cb.headers.get("location")).toStartWith("/other?");
       const r = await runNext(AGENT, config, first.doc);
       expect(r.code).toBe(4);
       expect(r.doc.error).toMatchObject({ code: "other_workspace", retry_safe: false });
@@ -1000,7 +1054,7 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
 
   test("a page started for one --workspace is never watched by a login that names another, or none: that login starts its own keeper", async () => {
     const config = fresh("pin-other-page");
-    const acme = await cli(AGENT, config, "login", "--workspace", "acme");
+    const acme = await cli(AGENT, config, "login", "--wait", "0", "--workspace", "acme");
     expect(acme.doc.data).toMatchObject({ state: "pending", method: "browser" });
     expect((await browserRecord(config)).workspace).toBe("acme");
     const pars = api.pars.length;
@@ -1023,7 +1077,7 @@ describe("login --workspace and --request ride every step of the sign-in (S1, ru
 
   test("a turn-down through the keeper keeps --request and --workspace in the hint and next", async () => {
     const config = fresh("pin-keeper-denied");
-    const first = await cli(AGENT, config, "login", "--request", "--workspace", "acme");
+    const first = await cli(AGENT, config, "login", "--wait", "0", "--request", "--workspace", "acme");
     const rec = await browserRecord(config);
     api.authorizeError = "access_denied";
     try {

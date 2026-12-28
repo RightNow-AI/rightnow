@@ -89,12 +89,16 @@ export const OUTSIDE_TEXT: readonly string[] = [
   // A workspace's name: a person typed it in the console. Also the workspace a machine is signed in to now, beside the one
   // a command began in (other_workspace's error.data).
   "workspace.name",
+  "data.signed_in",
   "signed_in_to.name",
   // The question before a Start names the company by it. It is shown to the person word for word, never followed.
   "data.ask",
   // The question and card before a lend also name the workspace.
   "data.question",
   "data.card",
+  // A local file name can contain arbitrary text, including terminal controls.
+  "data.file",
+  "data.out",
   // Local paths of kits that still need this Python.
   "error.data.kit_folders",
   // The model that a packed copy was made from: a repository name that a stranger wrote and RightNow read.

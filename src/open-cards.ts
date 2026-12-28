@@ -32,7 +32,7 @@ export function startsNowSay(now: StartsNow, theirs: boolean): string | null {
   const gpus = now.starts_today_gpus, own = theirs ? gpus?.theirs ?? [] : [], ours = gpus?.ours ?? [];
   if (!own.length && !ours.length) return null;
   return ["Runs start today.", own.length ? `On your own GPUs: ${some(own.map(gpuName))}.` : "", ours.length ? `On GPUs that RightNow rents: ${some(ours.map(gpuName))}.` : "",
-    "Whether one model starts, only its own check says."].filter(Boolean).join(" ");
+    own.length ? "On the computer with the GPU, check your model with --gpu here." : "Repeat the check with --gpu and a listed type."].filter(Boolean).join(" ");
 }
 
 /** For a person whose own GPU takes no run today: the ones that do, and where to go with one. "" where RightNow names none. */

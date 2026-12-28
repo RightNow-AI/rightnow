@@ -2,14 +2,20 @@ import { loopbackUser, sameUser } from "../core/network-env.ts";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { networkInterfaces, platform } from "node:os";
 import { spawn } from "node:child_process";
+import { dirname } from "node:path";
 import { call, DEFAULT_API, isLoopback } from "../api/client.ts";
 import { SITE_ORIGIN } from "../core/human.ts";
 import { childEnv } from "../core/child.ts";
+import { outsideProject, systemHome, systemPath, windowsFolder } from "../core/programs.ts";
 import { approveLines, humanLoginLine, nextStep } from "../core/output.ts";
 import { marks } from "../core/style.ts";
 import { CLIENT_ID, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, toCredentials, type Admit, type Env, type Stands, type StandsReason } from "./session.ts";
 import { store, type BrowserPending, type Credentials } from "./store.ts";
+import { keepHandles } from "../core/own-handles.ts";
 import { standsHere } from "../own/road.ts";
+import { browserHere, inWsl, ofSystem, WINDOWS_FROM_WSL, type Which } from "./page-opens.ts";
+
+export { browserHere };
 
 /**
  * The browser sign-in (RFC 8252 loopback with PKCE, RFC 9126 pushed requests): this terminal prepares a PKCE pair,
@@ -44,17 +50,21 @@ export function makePkce(): Pkce {
 
 export const TEST_OPENER = "RIGHTNOW_TEST_OPENER";
 
-type Which = (name: string) => string | null | undefined;
-
 /**
  * The opener for `url`, always an argument array, never a shell string (no `cmd /c start`, no shell injection). The
- * BROWSER variable is never honoured: the opener is the platform's own file handler.
+ * BROWSER variable is never honoured: the opener is the platform's own file handler. In WSL that is the one browserHere
+ * found: wslview, or Windows' own beside the curl.exe that the /ping self-test runs. A Linux in there seldom has a browser.
+ * Where none is here, the path is the usual one, and a start of it fails as one that is not there.
  */
-export function openerArgv(url: string, plat: string = platform(), env: Env = process.env, which: Which = Bun.which): string[] {
-  if (plat === "win32") return [`${env.SystemRoot ?? "C:\\Windows"}\\System32\\rundll32.exe`, "url.dll,FileProtocolHandler", url];
+export function openerArgv(url: string, plat: string = platform(), env: Env = process.env, which: Which = ofSystem(env, plat)): string[] {
+  if (plat === "win32") return [`${windowsFolder(env)}\\System32\\rundll32.exe`, "url.dll,FileProtocolHandler", url];
   if (plat === "darwin") return ["/usr/bin/open", url];
+  if (inWsl(env)) {
+    const wslview = which("wslview");
+    return wslview ? [wslview, url] : [which("rundll32.exe") || `${WINDOWS_FROM_WSL}/rundll32.exe`, "url.dll,FileProtocolHandler", url];
+  }
   const xdg = which("xdg-open");
-  return [typeof xdg === "string" && xdg !== "" ? xdg : "xdg-open", url];
+  return [typeof xdg === "string" && xdg !== "" ? xdg : "/usr/bin/xdg-open", url];
 }
 
 /** The URL an opener may be handed: the pinned page with the request id, or (test seam, loopback API only) its stand-in. */
@@ -85,10 +95,22 @@ export function openerAllowed(url: string, base: string, env: Env = process.env)
   return openerUrlOk(url, env);
 }
 
-/** Open the link in this machine's own browser. A failed spawn is ignored: the link is printed anyway. */
-export function openBrowser(url: string, base: string, env: Env = process.env, plat: string = platform(), which: Which = Bun.which): void {
-  if (!openerAllowed(url, base, env)) return;
-  startOpener(openerArgv(url, plat, env, which));
+/** `failed` turns true once the system's opener could not start, or ended saying that it opened nothing, and `known` once it has no more to say. */
+export type Opened = { failed: boolean; known: boolean };
+
+/** Whether the opener failed within its first second: the sign-in then shows an address and a code instead of a page that nobody sees. */
+export async function openerFailed(opened: Opened, ms = 1_000): Promise<boolean> {
+  for (const until = Date.now() + ms; !opened.known && Date.now() < until;) await Bun.sleep(20);
+  return opened.failed;
+}
+
+/**
+ * Open the link in this machine's own browser. The link is printed anyway. An agent's call that waits reads `failed`: with
+ * no page on the screen it hands the link on at once.
+ */
+export function openBrowser(url: string, base: string, env: Env = process.env, plat: string = platform(), which: Which = ofSystem(env, plat)): Opened {
+  if (!openerAllowed(url, base, env)) return { failed: false, known: true };
+  return startOpener(openerArgv(url, plat, env, which));
 }
 
 /** A run's page `run --open` may hand to the opener: the console's page for that run, in its workspace, or its Kit tab. */
@@ -97,15 +119,37 @@ export function runPageOk(url: string, id: string): boolean {
   return m !== null && m[1] === id;
 }
 
-/** The platform's opener, started apart from the CLI and without its token. A failed spawn is ignored: the link is printed anyway. */
-export function startOpener(argv: string[]): void {
+/**
+ * What the opener gets of this environment: no token, and PATH with the system's own folders alone, because a Linux opener
+ * looks for the browser by its name. It also takes the browser that BROWSER names, as an editor's terminal sets it. That one
+ * stays unless it lies in the project.
+ */
+export function openerEnv(env: Env = process.env, plat: string = platform()): Env {
+  const out: Record<string, string | undefined> = { ...childEnv(env) }, look = { env, platform: plat };
+  for (const name of Object.keys(out)) if (name === "PATH" || (plat === "win32" && name.toUpperCase() === "PATH")) out[name] = systemPath(look);
+  const theirs = (out.BROWSER ?? "").split(":").map(one => one.trim().split(/\s+/)[0]!).filter(one => one.includes("/"));
+  if (theirs.some(one => !outsideProject(dirname(one), look))) delete out.BROWSER;
+  return out;
+}
+
+/**
+ * The platform's opener, started apart from the CLI and without its token. It never throws: the link is printed anyway.
+ * Windows' own opener ends with 1 after it opened the page too, so its exit code says nothing.
+ */
+export function startOpener(argv: string[], byExit = !/rundll32\.exe$/i.test(argv[0] ?? "")): Opened {
+  const opened: Opened = { failed: false, known: false };
+  const failed = () => { opened.failed = opened.known = true; };
   try {
-    const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true, env: childEnv() });
-    child.on("error", () => {});
+    keepHandles();
+    const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true, env: openerEnv(), cwd: systemHome() });
+    child.on("error", failed);
+    if (byExit) child.on("exit", code => { if (code === 0) opened.known = true; else failed(); });
+    else child.on("spawn", () => { opened.known = true; });
     child.unref();
   } catch {
-    // the page is printed anyway
+    failed();
   }
+  return opened;
 }
 
 /**
@@ -118,7 +162,7 @@ export function openRunPage(url: string, id: string, base: string,
   o: { env?: Env; plat?: string; which?: Which; net?: typeof networkInterfaces; start?: (argv: string[]) => void } = {}): boolean {
   const env = o.env ?? process.env;
   const plat = o.plat ?? platform();
-  const which = o.which ?? Bun.which;
+  const which = o.which ?? ofSystem(env, plat);
   try {
     if (isLoopback(new URL(base).hostname)) return false;
   } catch {
@@ -127,38 +171,6 @@ export function openRunPage(url: string, id: string, base: string,
   if (!runPageOk(url, id) || browserHere(env, plat, which, o.net) !== "open") return false;
   (o.start ?? startOpener)(openerArgv(url, plat, env, which));
   return true;
-}
-
-/** Whether this machine has no address but its own: a sandbox with no network. */
-function onlyInternal(net: ReturnType<typeof networkInterfaces>): boolean {
-  const all = Object.values(net).flat();
-  return all.length > 0 && all.every((i) => i?.internal);
-}
-
-/**
- * Can a browser open here, for this sign-in? "open" or null, in the spec's order: the device flag, a CI run, SSH, a
- * sandbox or a machine with no real network address, WSL (before the Linux display rule), a Linux with no display or
- * no opener.
- */
-export function browserHere(env: Env = process.env, plat: string = platform(), which: Which = Bun.which, net: typeof networkInterfaces = networkInterfaces): "open" | null {
-  if (env.RIGHTNOW_NO_BROWSER === "1") return null;
-  const ci = env.CI?.trim().toLowerCase();
-  if ((ci !== undefined && ci !== "" && ci !== "0" && ci !== "false") || env.GITHUB_ACTIONS === "true" || env.GITLAB_CI === "true" || env.BUILDKITE === "true") return null;
-  if ((env.SSH_CONNECTION ?? "") !== "" || (env.SSH_CLIENT ?? "") !== "" || (env.SSH_TTY ?? "") !== "") return null;
-  if (env.CODEX_SANDBOX !== undefined || env.CODEX_SANDBOX_NETWORK_DISABLED !== undefined) return null;
-  if (onlyInternal(net())) return null;
-  if (plat === "win32" || plat === "darwin") return "open";
-  if (inWsl(env)) {
-    // The opener exists; the real proof is the /ping self-test after the bind (startBrowser).
-    return which("wslview") !== null || env.WSL_INTEROP !== undefined ? "open" : null;
-  }
-  if (env.DISPLAY === undefined && env.WAYLAND_DISPLAY === undefined) return null;
-  if (which("xdg-open") === null) return null;
-  return "open";
-}
-
-function inWsl(env: Env): boolean {
-  return env.WSL_DISTRO_NAME !== undefined || env.WSL_INTEROP !== undefined;
 }
 
 /**
@@ -211,6 +223,14 @@ const PAGES = {
 } as const;
 
 const html = (body: string, status = 200): Response => new Response(body, { status, headers: HEADERS });
+/** For a last page that is asked for without its mark: the same before and after the sign-in, with no word about it. */
+const notFound = (): Response => new Response("Not found", { status: 404, headers: { ...HEADERS, "Content-Type": "text/plain; charset=utf-8" } });
+const LAST_PAGE = /^\/(?:done|denied|failed|other|replaced|stands)$/;
+/** The whole text, in constant time once the lengths agree. */
+const sameText = (given: string, own: string): boolean => {
+  const a = Buffer.from(given), b = Buffer.from(own);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
 /** 303 to a path of this listener itself, or to the fixed page of our site that shows the same outcome. */
 const see = (path: string): Response => new Response(null, { status: 303, headers: { ...HEADERS, Location: path } });
 
@@ -290,8 +310,8 @@ const pingNonce = (): string => randomBytes(16).toString("base64url");
  * bind or the WSL self-test fails; a PAR failure is the caller's to map to the device flow, so the record it may
  * have written is cleaned there. The expires_utc is the caller's clock reading for the record; the PAR's own
  * expires_in bounds the wait. The exchange runs inside the listener: the browser is answered 303 to /done only once
- * the sign-in is saved, 303 to /failed otherwise. The server stops 2 s after the callback, or half a second after it
- * first served the final page when that is sooner, and the wait returns only then. It also stops at the expiry or at
+ * the sign-in is saved, 303 to /failed otherwise. The server stops 2 s after the callback, or as soon as the final page
+ * has left when that is sooner, and the wait returns only then. It also stops at the expiry or at
  * close(), which end the wait. A stop while it waits (Ctrl-C, SIGTERM, or a closed terminal outside the keeper) clears
  * this process's own record, so the next `rightnow login` starts clean, and ends the CLI with 130, 143 or 129. The
  * keeper marks its record ended instead, so the call watching it reads the end. The line a stop says names `again`:
@@ -308,7 +328,7 @@ const pingNonce = (): string => randomBytes(16).toString("base64url");
  * revoked, the browser lands on /stands, and the wait ends with that as its outcome.
  */
 export async function startBrowser(base: string, env: Env, scope: string, label: string, now: number, stops: Stops = PROCESS_STOPS, again: string = startAgain(scope),
-  o: { windowS?: number; admit?: Admit; workspace?: string | null; stood?: Stands | null } = {}): Promise<BrowserWait> {
+  o: { locked?: boolean; windowS?: number; admit?: Admit; workspace?: string | null; stood?: Stands | null } = {}): Promise<BrowserWait> {
   const stood = o.stood === undefined ? await standsHere(env) : o.stood;
   const pkce = makePkce();
   const lives = requestWindow(o.windowS ?? REQUEST_WINDOW_S);
@@ -356,7 +376,14 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
   const stopped = new Promise<void>((done) => {
     stop = done;
   });
+  let lastAsked: () => void = () => {};
+  /** Resolves once the browser asked for the last page of the outcome that this listener reached. */
+  const lastPage = new Promise<void>((done) => {
+    lastAsked = done;
+  });
   const n = pingNonce();
+  /** The mark of this sign-in's own last page. It stands in that one redirect alone, never in a record or a log. */
+  const own = pingNonce();
   try {
     server = Bun.serve({
       hostname: "127.0.0.1",
@@ -367,9 +394,13 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
         if (req.method !== "GET" || (req.headers.get("host") ?? "") !== `127.0.0.1:${port}`) return html(PAGES.notThis, 404);
         if (url.pathname === "/ping") return new Response(n, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
         // The page the browser lands on after the callback's 303: drawn only for the outcome this listener reached.
-        // Once it is served the listener stops half a second later at most, and the wait it held returns.
+        // The wait returns as soon as it has left (pageLeft). Half a second later the listener stops at the latest.
+        // Any program here can ask for these addresses. Only the browser that the callback sent on carries the mark, and
+        // only it gets the page and ends the listener: another one that was first never leaves that browser before a closed port.
+        if (LAST_PAGE.test(url.pathname) && !sameText(url.search, `?${own}`)) return notFound();
         const last = (page: string, how?: keyof typeof ON_SITE): Response => {
           stopAfter(0.5);
+          lastAsked();
           const site = how ? siteEnd(how, base) : null;
           return site ? see(site) : html(page);
         };
@@ -387,7 +418,7 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
         }
         const state = url.searchParams.get("state") ?? "";
         // Length first, then constant time; a mismatch is ignored and the wait goes on.
-        if (state.length !== pkce.state.length || !timingSafeEqual(Buffer.from(state), Buffer.from(pkce.state))) return html(PAGES.notThis, 400);
+        if (!sameText(state, pkce.state)) return html(PAGES.notThis, 400);
         if (taken) return html(PAGES.already);
         taken = true;
         const error = url.searchParams.get("error");
@@ -397,14 +428,14 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
           result = { kind: "outcome", outcome };
           stopAfter(2);
           notify?.();
-          return see(outcome === "access_denied" ? "/denied" : "/failed");
+          return see(`${outcome === "access_denied" ? "/denied" : "/failed"}?${own}`);
         }
         const code = url.searchParams.get("code") ?? "";
         if (!AUTH_CODE.test(code)) {
           result = { kind: "outcome", outcome: "failed" };
           stopAfter(2);
           notify?.();
-          return see("/failed");
+          return see(`/failed?${own}`);
         }
         // The exchange, once, inside the handler: the browser is sent to /done only when the sign-in is saved.
         exchanging = true;
@@ -426,7 +457,7 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
             result = { kind: "outcome", outcome: refused };
             stopAfter(2);
             notify?.();
-            return see(refused === "other_workspace" ? "/other" : "/failed");
+            return see(`${refused === "other_workspace" ? "/other" : "/failed"}?${own}`);
           }
           // Saved with this page's request id (its hash, on disk only): the sign-in names the page it came from. Only
           // while this page's own record still names it: a newer page's (a `login --new` since), another sign-in's or
@@ -446,13 +477,13 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
             result = { kind: "outcome", outcome: saved.stands };
             stopAfter(2);
             notify?.();
-            return see("/stands");
+            return see(`/stands?${own}`);
           }
           if (!saved.saved) {
             result = { kind: "replaced" };
             stopAfter(2);
             notify?.();
-            return see("/replaced");
+            return see(`/replaced?${own}`);
           }
           // The sign-in this one replaced here is ended on RightNow too. The browser is not held for it: the wait
           // returns only once it is answered.
@@ -460,13 +491,13 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
           result = { kind: "creds", creds };
           stopAfter(2);
           notify?.();
-          return see("/done");
+          return see(`/done?${own}`);
         } catch {
           // Anything else the exchange answered: the same 303 for the browser, and the wait ends with server.
           result = { kind: "outcome", outcome: "failed" };
           stopAfter(2);
           notify?.();
-          return see("/failed");
+          return see(`/failed?${own}`);
         } finally {
           exchanging = false;
         }
@@ -496,6 +527,16 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
     }
   };
   const redirect_uri = `http://127.0.0.1:${port}/callback`;
+  /**
+   * The browser asked for its last page and no answer of this listener is still being written. What has left is the
+   * browser's to read, also after the port is closed, so nobody has to wait for a clock. stopAfter bounds it.
+   */
+  const pageLeft = async (): Promise<void> => {
+    await lastPage;
+    do {
+      await Bun.sleep(10);
+    } while (!closed && server.pendingRequests > 0);
+  };
 
   // WSL: the browser runs on the Windows side, so prove it can reach this listener before the person is sent there.
   if (inWsl(env) && !wslPing(port, n)) {
@@ -542,7 +583,8 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
   // take this record along and turn this page's Allow into a revoked one. A lock that does not come in time ends the
   // start: the listener stops, and the page was never shown.
   try {
-    await store.putPending(pending, env);
+    if (o.locked) store.writePending(pending, env);
+    else await store.putPending(pending, env);
   } catch (e) {
     close();
     throw e;
@@ -565,10 +607,13 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
     }
     if (env.RIGHTNOW_LOGIN_KEEPER === "1") {
       // An end the page already gave (a turn-down, a refused exchange) stays the answer.
-      if (result === null) mark("failed", env);
+      const r = store.readPending(env);
+      if (result === null && r !== null && "method" in r && r.pid === process.pid && r.link === link) {
+        store.writePending({ ...r, outcome: "failed" }, env);
+      }
     } else {
       const r = store.readPending(env);
-      if (r !== null && "method" in r && r.pid === process.pid) store.clearPending(env);
+      if (r !== null && "method" in r && r.pid === process.pid && r.link === link) store.clearPending(env);
     }
     close();
     stops.say(`${marks(env).going} Sign-in stopped. To try again, run\n  ${again}`);
@@ -604,13 +649,14 @@ export async function startBrowser(base: string, env: Env, scope: string, label:
       if (result === null) {
         close();
         // A stop already left its own end (or none): an expiry is not written over it.
-        if (!stopAsked) mark("expired", env);
+        if (!stopAsked) await mark("expired", pending, env);
         throw new BrowserEnded("expired");
       }
-      if (result.kind === "outcome") mark(result.outcome, env);
-      // The browser follows the callback's 303 a moment later: the listener stays up to serve that page, then stops
-      // (2 s at most), and only then does this return.
-      await stopped;
+      if (result.kind === "outcome") await mark(result.outcome, pending, env);
+      // The browser follows the callback's 303 a moment later: the listener stays up until that page has left (2 s at
+      // most), then stops, and only then does this return.
+      await Promise.race([stopped, pageLeft()]);
+      close();
       if (result.kind === "outcome") {
         if (unsaved !== null) throw unsaved.error;
         throw new BrowserEnded(result.outcome);
@@ -639,10 +685,12 @@ function signedOutHere(env: Env): boolean {
   }
 }
 
-/** The outcome written on a wait that did not sign in: this process's own record only. */
-function mark(outcome: BrowserOutcome, env: Env): void {
-  const r = store.readPending(env);
-  if (r !== null && "method" in r && r.pid === process.pid) store.writePending({ ...r, outcome }, env);
+/** An expired or refused page cannot put its record back over a renewal or a logout. */
+async function mark(outcome: BrowserOutcome, pending: BrowserPending, env: Env): Promise<void> {
+  await store.putPending({ ...pending, outcome }, env, () => {
+    const r = store.readPending(env);
+    return r !== null && "method" in r && r.pid === pending.pid && r.link === pending.link && !r.outcome;
+  });
 }
 
 /** A push the server did not take as the spec names it: status 0 is a push that never landed (a throw, a network end). */

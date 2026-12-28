@@ -25,6 +25,7 @@
     ["POST", "optimizations/{ID}/kit/report"],
     ["POST", "optimizations/{ID}/verify"],
     ["POST", "own-machines"],
+    ["POST", "own-machines/model"],
     ["DELETE", "own-machines/{22 to 128 of A-Za-z0-9_-}"],
     ["POST", "own-runs/{ID}/grant"],
     ["POST", "own-runs/{ID}/next"],

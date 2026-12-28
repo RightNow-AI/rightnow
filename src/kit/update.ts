@@ -8,7 +8,7 @@ import { bool, only, str } from "../core/args.ts";
 import { ERRORS, isErrorCode } from "../core/codes.ts";
 import { CliError, runPage, usage } from "../core/errors.ts";
 import { pathArg, positional } from "../core/files.ts";
-import { commandLine, nextLine, nextStep, selfBin, shellQuote, type Io, type Next } from "../core/output.ts";
+import { carriesYes, commandLine, nextLine, nextStep, selfBin, shellQuote, type Io, type Next } from "../core/output.ts";
 import type { Report } from "../machine/doctor.ts";
 import { ownVerify, unverifiedSwitch, updateWarmRef } from "./run.ts";
 import { orderEnd } from "../run-live.ts";
@@ -20,7 +20,7 @@ import { KIT_KEYS } from "./keys.ts";
 import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openKit, openStep, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
 import { includedShut, NO_OLD_COPY, NOT_ASKED, separateKitSale, TAKEN_BACK } from "./delivery.ts";
-import { downloadEvents, pullKit, shareLines, SHARED_PARAM } from "./pull.ts";
+import { checkExpectedKit, downloadEvents, pullKit, shareLines, SHARED_PARAM } from "./pull.ts";
 import { ALLOW_UNREAD_PARAM, privateBinding, requirePrivateBinding, RECEIPT_LOST, reportingChoice, checkNewVerification, countsVerified, engineLines, environmentChange, fits, type Fits, kitMachine, lastVerifyNext, loadWords, homeModelStatus, modelAdvice, modelWarning, newerFailure, otherHomeModel, uncertainFolder, requireRevision, requireVerifyReader, restoredModelRef, verifiedModelRef, type ModelNotice, verifyCommand, verifyKit, type KitDeps, type Verified } from "./run.ts";
 import { verifyWork } from "./uk.ts";
 import { detachedPostUnknown, outstandingWait, readRun, reportUnavailable, uncertainPost, unconfirmedReport } from "./verification-post.ts";
@@ -519,8 +519,8 @@ function runUpdate(dir: string, given: UpdateOptions, io: Io, d: KitDeps) {
     if (o.expectPrevious !== undefined && (!o.back || typeof o.expectPrevious !== "string" || !ID.test(o.expectPrevious))) {
       throw usage("--expect-previous needs --back and the previous kit ID.");
     }
-    if (o.expectKit !== undefined && (typeof o.expectKit !== "string" || !ID.test(o.expectKit) ||
-        o.back || o.check || o.finishUpdate !== undefined)) {
+    checkExpectedKit(o.expectKit);
+    if (o.expectKit !== undefined && (o.back || o.check || o.finishUpdate !== undefined)) {
       throw usage("Use --expect-kit with the reviewed kit ID and the exact current kit folder.");
     }
     if ((o.fromSelection !== undefined || o.fromOffer !== undefined) &&
@@ -1752,7 +1752,9 @@ export function updateCommand(d: KitDeps = {}): Command {
       // The pending model belongs to the new kit. The home still selects the old one.
       // Keep the polling target in next without offering that pair to a process manager.
       const data = u.state === "verifying" ? { ...u, serve: [], serve_env: undefined } : u;
-      return { command: "update", data, text, ...(next.length ? { next } : {}) };
+      // Numbers that did not arrive are sent again only by a person's yes, as kit verify offers it.
+      const send = next.find(carriesYes);
+      return { command: "update", data, text, ...(next.length ? { next } : {}), ...(send && { ifYes: send }) };
     },
   };
 }

@@ -59,6 +59,16 @@ const print = (s: SecondModel, found: readonly Piece[]): string | null => {
   } catch { return null; }
 };
 
+/** A second model already supplied on this computer. A changed folder needs a fresh check. */
+export function savedSecond(s: SecondModel, work: string): Piece[] | "changed" | null {
+  try {
+    const kept = JSON.parse(readFileSync(join(work, KEPT), "utf8")) as { found: Piece[]; print: string };
+    if (!Array.isArray(kept.found) || typeof kept.print !== "string") return null;
+    return kept.found.length === s.files.length && s.files.every((f, i) => f.path === kept.found[i]?.path && f.sha256 === kept.found[i]?.sha256) &&
+      print(s, kept.found) === kept.print ? kept.found : "changed";
+  } catch { return null; }
+}
+
 /**
  * The second model's files on this machine, or null for a kit without one. A folder that was given once is kept beside the
  * kit's results, on this machine alone, so the next check and the server need no word for it.
@@ -69,9 +79,11 @@ export async function secondOf(kit: StepKit, given: string | undefined, work: st
     if (given !== undefined) throw usage("This kit needs no second model, so --second has nothing to name.", "Nothing was started. Leave it out.");
     return null;
   }
-  const kept = ((): { found: Piece[]; print: string } | null => { try { const v = JSON.parse(readFileSync(join(work, KEPT), "utf8")) as { found: Piece[]; print: string }; return Array.isArray(v.found) && typeof v.print === "string" ? v : null; } catch { return null; } })();
-  if (given === undefined && kept && kept.found.length === s.files.length && s.files.every((f, i) => f.path === kept.found[i]!.path && f.sha256 === kept.found[i]!.sha256) && print(s, kept.found) === kept.print) return kept.found;
-  if (given === undefined) throw await missing(kit, s, env, kept ? "The second model's folder changed since it was last read." : "This kit's own check needs a second model.");
+  if (given === undefined) {
+    const saved = savedSecond(s, work);
+    if (Array.isArray(saved)) return saved;
+    throw await missing(kit, s, env, saved === "changed" ? "The second model's folder changed since it was last read." : "This kit's own check needs a second model.");
+  }
   let folder: string;
   try { folder = realpathSync(pathArg(given)); } catch { throw await missing(kit, s, env, "The folder given with --second does not exist on this machine."); }
   if (!io.json) io.err("Looking for the second model's files by what is in them.");

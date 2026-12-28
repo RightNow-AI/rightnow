@@ -91,8 +91,7 @@ function namesRequest(doc: Doc, workspace?: string, mcp = false): void {
   const login = mcp ? callLine({ tool: "rightnow_login", arguments: args }) : `rightnow login --request${workspace ? ` --workspace ${workspace}` : ""} --json`;
   expect(doc.error?.code).toBe("signed_out");
   expect(doc.error?.hint).toContain(mcp ? "Run " + login + "." : "Run `" + login + "`.");
-  expect(doc.error?.hint).toContain("the latest human.after_they_pressed unchanged");
-  expect(doc.error?.hint).toContain("its arguments for rightnow_login over MCP");
+  expect(doc.error?.hint).toContain("with next, run it unchanged in the same turn. Without next, follow data.next_step");
   expect(doc.error?.hint).not.toContain("--wait");
   expect(doc.error?.hint).not.toContain("rightnow login --json");
   expect(doc.human).toMatchObject({ action: "sign_in", wait_command: login });
@@ -148,9 +147,9 @@ describe("a command that orders, signed out", () => {
     // The person's own withdraw (no --json: under --json it never asks, and hands over the run page without a sign-in).
     const w = await inTerminal(["withdraw", ID, "--human"]);
     expect(w.code).toBe(4);
-    expect(w.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request, then have the workspace owner authorize it. ");
+    expect(w.screen.replace(/\s+/g, " ")).toContain(" Not signed in. Run: rightnow login --request ");
     const pinned = await inTerminal(["withdraw", ID, "--workspace", "acme", "--human"]);
-    expect(pinned.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request --workspace acme, then have the workspace owner authorize it. ");
+    expect(pinned.screen.replace(/\s+/g, " ")).toContain(" Not signed in. Run: rightnow login --request --workspace acme ");
     // Signed out, nothing is asked: the sign-in comes first.
     expect(w.screen).not.toContain("[y/N]");
     const json = await inTerminal(["withdraw", ID, "--json"]);
@@ -197,7 +196,7 @@ describe("a command that orders, signed out", () => {
     const pinned = await inTerminal(["withdraw", ID, "--workspace", "acme", "--human"]);
     expect(pinned.code).toBe(4);
     // A longer line wraps in the terminal: its words are read as one line.
-    expect(pinned.screen.replace(/\s+/g, " ")).toContain(" Run rightnow login --request --workspace acme, then have the workspace owner authorize it. ");
+    expect(pinned.screen.replace(/\s+/g, " ")).toContain(" Not signed in. Run: rightnow login --request --workspace acme ");
   }, 30_000);
 
   test("catalog and runs keep the plain sign-in for CLI and MCP, with no next", async () => {

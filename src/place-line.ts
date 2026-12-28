@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FULL, mayHaveReached, repeatKey, utcTime } from "./api/client.ts";
+import { FULL, mayHaveReached, repeatKey, startStop, utcTime } from "./api/client.ts";
 import { authed, current, isKitKey, type Session } from "./auth/session.ts";
 import type { Command } from "./commands.ts";
 import { bool, only, str, type Parsed } from "./core/args.ts";
@@ -12,6 +12,8 @@ import { CliError, usage } from "./core/errors.ts";
 import { fitHint, nextLine, nextStep, ownLine, type Io, type Next, type Result } from "./core/output.ts";
 import { expectedWorkspace, pinOf } from "./core/read-workspace.ts";
 import { cacheRoot } from "./kit/uk.ts";
+import { lookList } from "./look.ts";
+import { readStartsNow, startsNowSay } from "./open-cards.ts";
 import { ownRoadHere } from "./place.ts";
 import { personHere } from "./profiles/profiles.ts";
 import { modelWorkspace, sendUnlessStopped, untilUtc } from "./remote.ts";
@@ -85,9 +87,30 @@ export function placeSays(l: PlaceLine, now = Date.now()): string[] {
 
 type Scope = Record<string, string | undefined>;
 const tellMe = (scope: Scope, agreed?: string): Next => nextStep(["place"], null, { "tell-me": true, agreed, ...scope });
-const ASK_FIRST = "Show the person data.ask word for word and wait. Never answer it for them: no answer is a no. Only with their yes, run next as it stands.";
+const ASK_FIRST = "Show the person data.ask word for word and wait. Never answer it for them: no answer is a no. Only with their yes, run data.if_yes as it stands.";
 /** The way to a run on their own GPUs, as every other page of this command names it. */
 const startLine = (): string => (ownRoadHere() ? ownLine("optimize", "ORG/NAME", "--gpu", "here") : ownLine("check", "ORG/NAME", "--gpu", "KIND"));
+
+/** Today's list cannot promise a free place or say whether this workspace has a wish. */
+async function shopInstead(e: unknown, session: Session, io: Io, change?: "open" | "end"): Promise<Result> {
+  if (!(e instanceof CliError && e.code === "not_available_yet" && "placeMissing" in e && e.placeMissing)) throw e;
+  const shop = await lookList(session.base, io.signal);
+  if (!shop) throw e;
+  const today = readStartsNow(shop), stop = shop.start_open === false ? startStop(shop.start_stop, shop) : undefined;
+  const full = stop && FULL.has(stop.start_stop) ? stop : undefined;
+  const hour = full?.retry_at && Date.parse(full.retry_at) > Date.now() ? full.retry_at : undefined;
+  const fact = stop?.start_stop === "shop_closed" ? SHUT : full ? full.start_stop_why === "new_today" ? "Today's runs for new customers are taken."
+    : full.start_stop === "engine_full_today" ? TAKEN.day_full : TAKEN.full
+    : shop.start_open === false ? "New runs are paused right now."
+    : today.starts_today_gpus?.theirs.length === 0 ? "RightNow lists no GPUs for runs on your own computer today."
+    : startsNowSay(today, true) ?? (shop.start_open === true ? "RightNow is open for new runs today." : "Today's list does not say whether a place is free.");
+  const gpu = ownRoadHere() ? "here" : "KIND", line = ownLine("check", "ORG/NAME", "--gpu", gpu);
+  const say = [change === "open" ? "RightNow could not take your request for a notice." : change === "end" ? "RightNow could not confirm that you left the queue." : "",
+    fact, hour && `Try again from ${whenHere(hour)}.`, "Check your model on that computer to see whether a place is free."].filter(Boolean).join(" ");
+  return { command: "place", data: { can_wish: false, ...(hour && { opens_at: hour }), say,
+    next_step: `Tell the person data.say word for word. Ask before checking their model on their own computer with rightnow check and --gpu ${gpu}. No place is reserved.` },
+    text: `${fitHint(say, 78)}\nNext: ${line}` };
+}
 
 function answer(l: PlaceLine, scope: Scope, first: readonly string[] = [], left = false): Result {
   const says = [...first, ...placeSays(l)], hour = from(l, Date.now()), offer = !left && offers(l), start = canStart(l), waits = l.wish?.state === "waits";
@@ -117,9 +140,9 @@ function codeFor(workspace: string, wish: "open" | "end"): string {
 
 export const PLACE_COMMAND: Command = {
   words: ["place"],
-  summary: "See if a place is free for a run on your own GPUs. Ask before --tell-me or --leave. Shows how many are ahead. Nothing is charged.",
+  summary: "Check availability for your own GPUs. Ask for a notice with --tell-me where RightNow offers it. Nothing is charged.",
   params: [
-    { name: "tell-me", type: "boolean", description: "Ask for a notice. Show data.ask first, or data.say if nothing changes." },
+    { name: "tell-me", type: "boolean", description: "Ask for a notice where RightNow offers it. Show data.ask first, or data.say if nothing changes." },
     { name: "leave", type: "boolean", description: "Leave the queue. Show data.ask first. Omit --tell-me." },
     { name: "agreed", type: "string", generated: true, description: "After their yes, use data.agreed once for the same action within 24 hours." },
     { name: "workspace", type: "string", description: "Require this workspace slug. A mismatch blocks the request." },
@@ -139,7 +162,7 @@ export const PLACE_COMMAND: Command = {
     const read = async (same?: () => void): Promise<PlaceLine> => readOrStop((await authed<unknown>(session, { method: "GET", path: "/place?gpus=theirs", signal: io.signal, retry: false }, same)).body);
     if (!tell && !leave) {
       if (pin || expected) await modelWorkspace(session, pin, expected, io.signal, undefined, "Nothing was read.");
-      return answer(await read(), typed);
+      return read().then(now => answer(now, typed), e => shopInstead(e, session, io));
     }
     const workspace = await modelWorkspace(session, pin, expected, io.signal, undefined, "Nothing was sent."), signedIn = session.creds;
     // The wish goes for the workspace that was looked at, never for one that this computer was signed in to a moment later.
@@ -151,22 +174,24 @@ export const PLACE_COMMAND: Command = {
     const wish = leave ? "end" : "open", person = agreed === undefined && personHere(io, process.env);
     const key = person ? randomUUID() : agreed !== undefined && agreed === codeFor(workspace.id, wish) ? agreed : null;
     if (key !== null) {
-      const now = await send(wish, key);
+      const now = await send(wish, key).catch(e => shopInstead(e, session, io, wish));
+      if ("command" in now) return now;
       // Leaving also takes back any unused yes to a notice.
       // RightNow has answered. A code that stays here says the same wish once more at the most, and it expires within a day.
       if (!person || leave) try { usedUp(askedFile()); } catch { /* The answer stands. */ }
       return answer(now, typed, leave && !now.wish ? ["You are not waiting for a place."] : [], leave);
     }
-    const now = leave ? null : await read(same);
+    const now = leave ? null : await read(same).catch(e => shopInstead(e, session, io, wish));
     let ask = "Give up your place in the queue?";
     if (now) {
+      if ("command" in now) return now;
       if (!offers(now) || !taken(now)) return answer(now, typed);
       ask = `${TAKEN[now.place]} Shall RightNow tell you when ${now.place === "full" ? "one" : "a place"} is free? Nothing is charged while you wait.`;
     }
     const code = codeFor(workspace.id, wish), scope = { workspace: workspace.slug ?? undefined, "workspace-id": workspace.id };
     const again = leave ? nextStep(["place"], null, { leave: true, agreed: code, ...scope }) : tellMe(scope, code);
     return { command: "place", data: { ...(now && { place: now.place, can_wish: true, told_by: now.told_by }), sent: false, ask, agreed: code, next_step: ASK_FIRST },
-      text: `Nothing was sent. The question for the person:\n${fitHint(ask, 78)}\nOnly after their yes: ${nextLine(again)}`, next: [again] };
+      text: `Nothing was sent. The question for the person:\n${fitHint(ask, 78)}\nOnly after their yes: ${nextLine(again)}`, next: [again], ifYes: again };
   },
 };
 

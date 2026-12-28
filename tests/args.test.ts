@@ -168,7 +168,7 @@ describe("the global flags, help, --version and mcp", () => {
     const args = ["--gpu", "b200", "check", "org/model-7B", "--count", "1", "--json"];
     // Model a local script even when Bun itself is running inside CI.
     const unscoped = await cli(args, { ...signedIn, CI: "false" });
-    expect(unscoped.code).toBe(4);
+    expect(unscoped.code).toBe(3);
     expect(unscoped.doc?.error?.code).toBe("workspace_confirmation_required");
     // A person reads the whole command they typed, with the workspace named, never two loose flags.
     const person = await cli([...args.slice(0, -1), "--human"], { ...signedIn, CI: "false" });

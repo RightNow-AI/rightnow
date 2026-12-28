@@ -93,7 +93,7 @@ describe("the first real run, rehearsed against the fake API", () => {
       expect(offline.doc.next ?? offline.doc.human).toBeUndefined();
       expect(api.seen).toHaveLength(before);
       const first = await cli({ RIGHTNOW_TOKEN: TOKEN, CI: "" }, [...check, "--json"]);
-      expect(first.code).toBe(4);
+      expect(first.code).toBe(3);
       expect(first.doc.error).toMatchObject({ code: "workspace_confirmation_required", data: {
         model_sent: false, workspace: { id: "ws_test01", slug: "studio" },
       } });

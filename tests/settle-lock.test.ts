@@ -29,7 +29,7 @@ describe("a strict hold of the settle lock", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
-  test("only a folder this user may not make files in (EACCES) is named as such; a file in the folder's path or a read-only disk never is", async () => {
+  test("a denied or read-only folder is distinguished from a missing or invalid one without naming it", async () => {
     const dir = join(root, "refusals", "cfg");
     mkdirSync(dir, { recursive: true });
     const lock = join(dir, "settle.lock");
@@ -47,7 +47,7 @@ describe("a strict hold of the settle lock", () => {
         open.mockRestore();
       }
     };
-    for (const code of ["ENOTDIR", "EROFS", "ENOENT"]) {
+    for (const code of ["ENOTDIR", "ENOENT"]) {
       const e = await said(code);
       expect(e.code).toBe("local_write");
       expect(e.data).toEqual({ reason: "not_writable" });
@@ -56,10 +56,14 @@ describe("a strict hold of the settle lock", () => {
       expect(e.hint ?? "").not.toContain(dir);
       expect(e.hint ?? "").not.toContain("Let this user make files");
     }
-    const denied = await said("EACCES");
-    expect(denied.code).toBe("local_write");
-    expect(denied.message).toBe("This user cannot make files in the sign-in's folder, so the sign-in was not changed.");
-    expect(denied.hint).toContain(`Let this user make files in ${dir} again.`);
+    for (const code of ["EACCES", "EROFS", "EPERM"]) {
+      const denied = await said(code);
+      expect(denied.code).toBe("local_write");
+      expect(denied.data).toEqual({ cause: "permission", reason: "not_writable" });
+      expect(denied.message).toBe("This command lacks permission to change RightNow's local files.");
+      expect(denied.hint).toBe("Restore write access to RightNow's private folder.");
+      expect(denied.hint).not.toContain(dir);
+    }
   });
 
   test("a hold that is not strict still goes on without a lock there", async () => {

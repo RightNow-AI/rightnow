@@ -674,22 +674,16 @@ describe("a stalled download, as a person and an agent read it", () => {
     agent.stalled();
     expect(events).toEqual([{ event: "download_stalled", stalls: 1 }, { event: "download_stalled", stalls: 2 }]);
     const errs: string[] = [];
-    const raw: string[] = [];
-    const was = process.env.TERM;
-    process.env.TERM = "xterm";
-    try {
-      const on = downloadEvents({ out: () => {}, err: (s) => errs.push(s), json: false, tty: { out: true, err: true } }, { write: (s) => raw.push(s), columns: () => 120 });
-      on(1_000_000, 3_000_000);
-      on.stalled();
-      on(2_000_000, 3_000_000);
-    } finally {
-      if (was === undefined) delete process.env.TERM;
-      else process.env.TERM = was;
-    }
-    expect(errs).toEqual([`${marks().going} The kit download stalled, so it is tried again.`]);
-    // The line drawn in place ends with its newline before the stall's line, and the next one starts fresh.
-    expect(raw[1]).toBe("\n");
-    expect(raw[2]!.startsWith("\r")).toBe(false);
+    const raw: string[] = [], env = { WT_SESSION: "1", NO_COLOR: "1" };
+    const on = downloadEvents({ out: () => {}, err: (s) => errs.push(s), json: false, tty: { out: true, err: true } }, { write: (s) => raw.push(s), columns: () => 120, tty: () => true }, { env });
+    on(1_000_000, 3_000_000);
+    on.stalled();
+    on(2_000_000, 3_000_000);
+    // What moved is erased and stays as a line of its own above the stall's line, and the next try has one of its own.
+    expect(errs).toEqual([`${marks(env).going} Downloading the kit  33%  1.0 MB of 3.0 MB`, `${marks(env).going} The kit download stalled, so it is tried again.`]);
+    expect(raw[1]).toBe("\r\u001b[2K");
+    expect(raw[2]).toContain("Downloading the kit  66%");
+    on.end();
   });
 
   test("over MCP each stall is a progress notification of its own, and progress only grows", () => {

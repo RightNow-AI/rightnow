@@ -3,7 +3,9 @@ import { delimiter, join } from "node:path";
 import { childEnv, runChild } from "./core/child.ts";
 import { homeFolder } from "./core/files.ts";
 import { commandLine } from "./core/output.ts";
+import { isSystemProgram } from "./core/programs.ts";
 import { enginePythons } from "./machine/doctor.ts";
+import { pythonFiles } from "./machine/python-files.ts";
 
 /**
  * How the line that gets a model (hfLine, core/packages.ts) starts here. RightNow fetches no weights: the person does, with Hugging Face's own
@@ -20,8 +22,13 @@ export const HF_IN = "import importlib.util as u, sys\ntry: found = u.find_spec(
  */
 export async function hfHere(o: { python: string; env: Env; signal?: AbortSignal }): Promise<string | null> {
   const found = await runChild([o.python, "-I", "-B", "-c", HF_IN], { timeoutMs: 20_000, env: childEnv(o.env), signal: o.signal }).then(r => r.code === 0, () => false);
-  return found ? commandLine([o.python, "-I", "-m", "huggingface_hub.cli.hf"]) : null;
+  return found ? hfLineOf(o.python) : null;
 }
+
+/** The same for a look by itself, which starts no Python outside the system's own folders: there the packages of that Python are read. */
+export const hfSeen: typeof hfHere = async o => isSystemProgram(o.python, { env: o.env }) ? hfHere(o)
+  : pythonFiles(o.python).holds("huggingface_hub/cli/hf.py") ? hfLineOf(o.python) : null;
+const hfLineOf = (python: string): string => commandLine([python, "-I", "-m", "huggingface_hub.cli.hf"]);
 
 /** Where the hf command comes from, for a computer that has none yet. */
 export const HF_FROM = `If hf is not here yet: ${process.platform === "win32" ? "py" : "python3"} -m pip install huggingface_hub`;
@@ -47,13 +54,13 @@ export function laidPython(env: Env, home: (env: Env) => string = homeFolder): s
   try { const root = join(home(env), ".rightnow", "python"); return readdirSync(root).toSorted().map(name => join(root, name, "python", "bin", "python3")).findLast(p => existsSync(p)) ?? null; } catch { return null; }
 }
 /** The first Python here that holds the command: the one that a kit's programs start with, then the ones behind the engines on PATH. Where neither does and no `hf` is here by its name, the one that a run of theirs left here. */
-export async function hfStart(env: Env, signal?: AbortSignal): Promise<HfStart> {
+export async function hfStart(env: Env, signal?: AbortSignal, holds: typeof hfHere = hfHere): Promise<HfStart> {
   for (const python of new Set([pythonOf(env), ...enginePythons(env.PATH ?? "")])) {
-    const start = python === null ? null : await hfHere({ python, env, signal });
+    const start = python === null ? null : await holds({ python, env, signal });
     if (start !== null) return { start, help: null };
   }
   if (Bun.which("hf", { PATH: env.PATH ?? "" })) return { start: "hf", help: null };
-  const laid = laidPython(env), start = laid === null ? null : await hfHere({ python: laid, env, signal });
+  const laid = laidPython(env), start = laid === null ? null : await holds({ python: laid, env, signal });
   return start === null ? HF_ELSEWHERE : { start, help: null };
 }
 

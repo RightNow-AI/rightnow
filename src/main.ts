@@ -2,8 +2,8 @@
 import "./core/first-act.ts";
 import { refreshesSettled, signInHere } from "./auth/session.ts";
 import { withOneUser } from "./auth/store.ts";
-import { allHelp, COMMANDS, commandHelp, environmentHelp, find, firstHelp, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
-import { agentShell } from "./core/agent.ts";
+import { allHelp, COMMANDS, commandHelp, environmentHelp, find, firstHelp, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, MCP_HELP, mcpHelpSubject, offerStands, selectedHelp, shellVersion, versionData, withUsage } from "./commands.ts";
+import { jsonByItself } from "./core/agent.ts";
 import { homeHere } from "./home.ts";
 import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
 import { applyProfile, editorTerminal, personalTerminal, personHere, screensHere } from "./profiles/profiles.ts";
@@ -18,6 +18,7 @@ import { withSide } from "./core/whose-side.ts";
 import { emit, emitError, event, fitHint, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, type Io, type McpMode, type Result } from "./core/output.ts";
 import { marks } from "./core/style.ts";
 import { saysWhenSlow } from "./core/slow.ts";
+import { saysWhileWaiting } from "./core/agent-wait.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
 import { ID } from "./kit/manifest.ts";
 import { settleNetwork } from "./core/network-env.ts";
@@ -387,11 +388,12 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   const server = mcpServer(head);
   // Only the executable owns process exit on a closed pipe. Embedded callers and MCP own their streams.
   if (import.meta.main && !server) process.stdout.on("error", closedPipe);
-  // A coding agent's shell (AI_AGENT or CLAUDECODE=1) answers as if --json were given. A person in that shell passes --human.
+  // A coding agent's shell answers as if --json were given, a person's terminal that carries an agent's mark does not
+  // (core/agent.ts jsonByItself). A person in an agent's shell passes --human.
   // The bare --version stays one text line everywhere: the installers read exactly "rightnow X.Y.Z" from it, and an agent
   // runs the installer in its own shell. --json=true asks as --json does (args.ts asked).
   const bareVersion = argv.length === 1 && argv[0] === "--version";
-  const json = asked(head, "json") || (agentShell() && !asked(head, "human") && !bareVersion);
+  const json = asked(head, "json") || (jsonByItself() && !asked(head, "human") && !bareVersion);
   const io = processIo(json);
   if (asked(head, "human")) io.human = true;
   if (argv.length === 1 && argv[0] === "--interactive") return screensOnce(io, interrupts);
@@ -439,7 +441,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       const p = parse(head, new Set(OWN_FLAGS));
       // --version=1 or --json=maybe is refused, never read as given.
       for (const n of OWN_FLAGS) bool(p, n);
-      if (bool(p, "version")) return emit(io, { command: "version", data: versionData(), text: `rightnow ${VERSION}` });
+      if (bool(p, "version")) return emit(io, { command: "version", data: io.json ? shellVersion() : versionData(), text: `rightnow ${VERSION}` });
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
     }
@@ -452,7 +454,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     }
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. The whole list only where help was asked for.
     if (asked(head, "help") || head.includes("-h")) return emit(io, helpResult(COMMANDS, firstHelp()));
-    const plain = firstAnswer();
+    const plain = firstAnswer(io.json && offerStands());
     // Nobody is taken for a person here. Whoever is one reads how to say it, once.
     return emit(io, argv.length === 0 && editorTerminal(io, process.env) && !screensAsked() ? { ...plain, text: `${plain.text}\n\n${fitHint(INTERACTIVE.asks, Math.min(80, process.stdout.columns ?? 80))}` } : plain);
   }
@@ -578,7 +580,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       if (name === "runs" && ID.test(stray)) throw singleRunHelp();
       if (name === "guide" && asked(head, "plan")) throw planningHelp(name, head, usage("The planning prompt takes no extra words."));
       // The word is quoted back only when it reads as a word (args.ts wordShown): a key pasted there never is.
-      const shown = found.cmd.words[0] === "profile" ? null : wordShown(stray);
+      const shown = name === "bench" || found.cmd.words[0] === "profile" ? null : wordShown(stray);
       if ((stray === "list" || stray === "ls") && (name === "runs" || name === "catalog")) {
         throw Object.assign(new CliError("usage", `"${shown}" is not an argument of rightnow ${name}.`, "usage", `Did you mean \`rightnow ${name}\`? It is the list by itself.`, { data: { did_you_mean: name } }),
           { person: personsScreen() ? `It is the list by itself:\n  ${ownLine(name)}` : `It is the list by itself: rightnow ${name}` });
@@ -609,7 +611,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
         };
       }
     }
-    const result = await saysWhenSlow(name, parsed!, io, () => runWithProfile(profile, io, () => found.cmd.run(parsed!, io)));
+    const result = await saysWhenSlow(name, parsed!, io, () => saysWhileWaiting(name, parsed!, io, () => runWithProfile(profile, io, () => found.cmd.run(parsed!, io))));
     if (pipeExit !== undefined) {
       // A stopped watch cannot put its recovery line in the blocked pipe. A closed reader exits quietly.
       const resume = result.next?.[0];
@@ -640,7 +642,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     if (name === "check" && parsed?.flags.has("dry-run") && e instanceof CliError && e.hint?.startsWith("Flags of this command: ")) {
       // Only a parsed preview can recover in place. Earlier parser errors need a fresh command.
       const columns = !io.json && io.tty?.err && io.tty.errColumns;
-      if (columns && agentShell() && Bun.stringWidth(localExample("rightnow check --dry-run --help")) > columns) {
+      if (columns && jsonByItself() && Bun.stringWidth(localExample("rightnow check --dry-run --help")) > columns) {
         const step = parsed.flags.has("help") ? "Replace the help flag with --help."
           : head.length < argv.length ? "Put --help before the final --." : "Add --help to this command.";
         return emitError(io, name, usage(e.message, "Keep --dry-run and --human.\n" + step));

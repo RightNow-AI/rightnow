@@ -68,7 +68,7 @@ export function leftOut(copy: string, given: { revision: boolean; numbers: boole
 /** What a coding agent does with it. `at`: where the question stands. `held`: the line carries the digest of the one check that was agreed to. */
 export const originalStep = (fact: string, at: "data" | "error.data", held: boolean): string =>
   `${fact} Nothing was ordered. RightNow names another model as the original of this copy, in ${at}.packed_of. Show ${at}.ask word for word and wait for the answer. ` +
-  `Only after a yes run next as it is${held ? ": its digest holds that yes to this one check" : ""}. Never take an earlier yes for it and never change the model by yourself. After a no ask which model they want.`;
+  `Only after a yes run ${at}.if_yes as it is${held ? ": its digest holds that yes to this one check" : ""}. Never take an earlier yes for it and never change the model by yourself. After a no ask which model they want.`;
 /** The original does not fit on the person's own computer, so no line leads to it. */
 export const originalTooLarge = (fact: string, facts: readonly string[], at: "data" | "error.data"): string =>
   `${fact} Nothing was ordered. RightNow names another model as the original of this copy, in ${at}.packed_of. ${facts.join(" ")} Tell the person both, and ask which smaller model they want. Never choose one by yourself.`;

@@ -33,14 +33,17 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.36 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.37 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.36" or "v2.6.36".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.37" or "v2.6.37".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
 #                                          RIGHTNOW_ALLOW_OLD=1.
-#   RIGHTNOW_INSTALL_DIR   --install-dir   Default: $HOME/.local/bin
+#   RIGHTNOW_INSTALL_DIR   --install-dir   Default: $HOME/.local/bin. Where another
+#                                          program has the name there, it stays
+#                                          and this one goes into
+#                                          $HOME/.local/share/rightnow-cli/bin.
 #   RIGHTNOW_INSTALL_BASE_URL --base-url   Take the artifacts from this
 #                                          directory URL instead of a release.
 #                                          HTTPS or an explicit file:/// mirror.
@@ -68,7 +71,7 @@
 #                                SHA256SUMS.sshsig
 #                                THIRD-PARTY-NOTICES.txt
 #
-# and, for Linux and Windows, each program once more as <name>.gz: gzip of
+# and each program once more as <name>.gz: gzip of
 # exactly the program. It is taken only from the default release source, only
 # when SHA256SUMS lists it and its signature held, and what it opens to is held
 # to the program's own line. Everything else gets the program whole.
@@ -125,10 +128,10 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.36"
+MIN_RELEASE="2.6.37"
 # The free space an install takes, in MB, for the one sentence that says a disk
 # is full. The release names no sizes, so this is a constant: the largest build
-# of 2.6.36 is 85 MB and most are 80, plus a little room to grow.
+# of 2.6.37 is 85 MB and most are 80, plus a little room to grow.
 NEEDED_MB=90
 # The same with the packed program lying beside the opened one for a moment.
 PACKED_NEEDED_MB=140
@@ -239,6 +242,23 @@ is_older_rightnow() {
 		grep -q '^exec rightnow "\$@"$' "$1"
 }
 
+# True when the file $1 holds two texts that every build of this CLI carries: the
+# name of its trace format and the address of its API. No program is run to find
+# out what it is, and the notices beside it prove nothing: they can be left over.
+holds_our_texts() {
+	[ -f "$1" ] && LC_ALL=C grep -aFq 'rightnow-trace.v1' <"$1" 2>/dev/null &&
+		LC_ALL=C grep -aFq 'rightnowai.co/api/cli/v1' <"$1" 2>/dev/null
+}
+
+# True when the name $1 can be taken: it is free, this CLI stands there, or the
+# old Python launcher, which is set aside. A link is never taken.
+may_take() {
+	[ -e "$1" ] || [ -L "$1" ] || return 0
+	[ ! -L "$1" ] || return 1
+	if holds_our_texts "$1"; then return 0; fi
+	[ -z "$exe_suffix" ] && is_older_rightnow "$1"
+}
+
 cleanup() {
 	trap '' INT TERM HUP
 	set +e
@@ -294,8 +314,10 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.36" or "v2.6.36". Default: newest.
-  --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
+  --version VALUE       Release to install, "2.6.37" or "v2.6.37". Default: newest.
+  --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin, or
+                        $HOME/.local/share/rightnow-cli/bin where another
+                        program named rightnow is in the first.
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, such as linux-x64. Default: detected.
                         It must run on this machine for the --version check.
@@ -344,7 +366,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.36."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.37."
 		version_req="$2"
 		shift
 		;;
@@ -383,11 +405,13 @@ if [ -n "$base_url" ] && [ "$allow_unsigned" = 1 ]; then
 		"Unset RIGHTNOW_ALLOW_UNSIGNED and use a signed release."
 fi
 
+dir_named=yes
 if [ -z "$install_dir" ]; then
 	if [ -z "${HOME:-}" ]; then
 		die "HOME is not set, so there is no default install directory." \
 			"Pass one: --install-dir /usr/local/bin"
 	fi
+	dir_named=no
 	install_dir="$HOME/.local/bin"
 fi
 
@@ -1290,7 +1314,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.36"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.37"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1315,7 +1339,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.36" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.37" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -1367,6 +1391,20 @@ case "$install_dir" in
 esac
 
 destination="${install_dir}/${BINARY_NAME}${exe_suffix}"
+
+# Nobody named a folder. Where another program has the name in the usual one, it
+# stays as it is and this one goes into a folder of its own. A later run finds it
+# there and updates it, also once the usual name is free.
+left_alone=""
+if [ "$dir_named" = no ] && { [ -L "$destination" ] || ! holds_our_texts "$destination"; }; then
+	own_dir="${HOME}/.local/share/rightnow-cli/bin"
+	own_destination="${own_dir}/${BINARY_NAME}${exe_suffix}"
+	may_take "$destination" || left_alone="$destination"
+	if [ -n "$left_alone" ] || { [ ! -L "$own_destination" ] && holds_our_texts "$own_destination"; }; then
+		install_dir="$own_dir"
+		destination="$own_destination"
+	fi
+fi
 
 say ""
 say "RightNow CLI${named_version:+ ${named_version}}"
@@ -1687,6 +1725,13 @@ else
 	fi
 fi
 
+# A program that is not this CLI is never moved and never overwritten, whatever
+# version was asked for. Only a folder that somebody named ends here.
+if ! may_take "$destination" && { [ -L "$destination" ] || [ ! -f "$destination" ] || ! cmp -s "$destination" "$staged_path"; }; then
+	die "The program at ${destination} could not be identified as RightNow, so it stays." \
+		"Nothing has been replaced. Choose another folder with --install-dir."
+fi
+
 # Prefer our existing notices, then the first unused name. A shared bin
 # directory can already have another program's notices.
 replaced=""
@@ -1813,26 +1858,27 @@ if [ -n "$still_running" ]; then
 fi
 if [ -n "$older_kept" ]; then
 	say ""
-	say "An older program also named rightnow (the Python package rightnow-cli 1.x) was set aside, unchanged:"
-	say "  ${older_kept}"
+	say "The old Python package rightnow-cli 1.x was set aside, unchanged:  ${older_kept}"
 fi
 
 # Another rightnow earlier on PATH would run in place of this one when a person
-# types the name. It is never touched; the warning says which one and why.
+# types the name. It is never touched. The end names it, with the line that puts
+# this one first.
 other_first=no
+other="$left_alone"
 first_on_path="$(command -v "${BINARY_NAME}${exe_suffix}" 2>/dev/null || command -v "$BINARY_NAME" 2>/dev/null || true)"
-if [ -n "$first_on_path" ] && [ -e "$first_on_path" ]; then
+if [ -n "$first_on_path" ] && [ -e "$first_on_path" ] && ! [ "$first_on_path" -ef "$destination" ]; then
 	first_dir="$(cd -P "$(dirname "$first_on_path")" 2>/dev/null && pwd)"
 	install_dir_real="$(cd -P "$install_dir" 2>/dev/null && pwd)"
 	if [ -n "$first_dir" ] && [ "$first_dir" != "$install_dir_real" ]; then
 		other_first=yes
-		other_is="Typing ${BINARY_NAME} runs that one, not this one."
-		if is_older_rightnow "$first_on_path"; then other_is="It is an older, unrelated program (the Python package rightnow-cli 1.x)."; fi
-		say ""
-		say "Another ${BINARY_NAME} comes first on your PATH: ${first_on_path}"
-		say "${other_is} Put ${install_dir} before $(dirname "$first_on_path") on your PATH, or use the full path below."
+		if [ -z "$other" ]; then other="$first_on_path"
+		elif ! [ "$first_on_path" -ef "$other" ]; then other="${other}, ${first_on_path}"; fi
 	fi
 fi
+other_is="Another program named ${BINARY_NAME}"
+if is_older_rightnow "$other"; then other_is="The old Python package rightnow-cli 1.x"
+elif holds_our_texts "$other"; then other_is="Another copy of RightNow"; fi
 
 shell_name="$(basename "${SHELL:-sh}")"
 quoted_install_dir="$(printf '%s' "$install_dir" | sed "s/'/'\\\\''/g")"
@@ -1854,7 +1900,11 @@ case ":${PATH:-}:" in
 *":${install_dir}:"*) ;;
 *) on_path=no ;;
 esac
-if [ "$on_path" = no ] && [ -n "$exe_suffix" ]; then
+# A link on the PATH that leads to this copy does as well.
+if [ -n "$first_on_path" ] && [ "$first_on_path" -ef "$destination" ]; then on_path=yes; fi
+tell_other=no
+if [ "$other_first" = yes ] || { [ -n "$left_alone" ] && [ "$on_path" = no ]; }; then tell_other=yes; fi
+if [ "$on_path" = no ] && [ "$tell_other" = no ] && [ -n "$exe_suffix" ]; then
 	# The Windows user PATH reaches Git Bash, cmd and PowerShell alike.
 	windows_dir="$(cygpath -w "$install_dir" 2>/dev/null || printf '%s' "$install_dir")"
 	quoted_windows_dir="$(powershell_path "$windows_dir")"
@@ -1961,7 +2011,7 @@ person_here() {
 		esac
 		(: </dev/tty) 2>/dev/null || return 1
 	fi
-	[ -z "${AI_AGENT+x}${CLAUDECODE+x}${CLINE_ACTIVE+x}${CODEX_SANDBOX+x}${CODEX_SANDBOX_NETWORK_DISABLED+x}${CODEX_THREAD_ID+x}${CURSOR_AGENT+x}${CURSOR_TRACE_ID+x}${GEMINI_CLI+x}${GOOSE_TERMINAL+x}${OPENCODE+x}${VSCODE_PID+x}" ] || return 1
+	[ -z "${AI_AGENT+x}${CLAUDECODE+x}${CLINE_ACTIVE+x}${CODEX_SANDBOX+x}${CODEX_SANDBOX_NETWORK_DISABLED+x}${CODEX_THREAD_ID+x}${COPILOT_AGENT_SESSION_ID+x}${COPILOT_CLI+x}${CURSOR_AGENT+x}${CURSOR_TRACE_ID+x}${GEMINI_CLI+x}${GOOSE_TERMINAL+x}${OPENCODE+x}${VSCODE_PID+x}" ] || return 1
 	[ "${TERM_PROGRAM:-}" != vscode ] || return 1
 	case "${CI:-}" in
 	"" | 0 | [Ff][Aa][Ll][Ss][Ee]) ;;
@@ -2032,11 +2082,11 @@ case "$install_dir" in
 esac
 
 name_in_new=no
-if [ "$on_path" = no ] && [ -z "$exe_suffix" ] && [ -n "$path_line" ]; then
+if [ "$tell_other" = yes ] || { [ "$on_path" = no ] && [ -z "$exe_suffix" ] && [ -n "$path_line" ]; }; then
 	# The file each shell reads when a terminal opens, and the line for it. Only
 	# where both are sure is the file written: bash, and zsh in its usual place.
 	quoted_line="$path_line"
-	if [ -n "$under_home" ]; then path_line="export PATH=\"\$HOME/${under_home}:\$PATH\""; fi
+	if [ -n "$under_home" ] && [ -n "$path_line" ]; then path_line="export PATH=\"\$HOME/${under_home}:\$PATH\""; fi
 	profile_hint="~/.profile"
 	profile_file=""
 	back_again="  Back again: delete that line."
@@ -2069,19 +2119,36 @@ if [ "$on_path" = no ] && [ -z "$exe_suffix" ] && [ -n "$path_line" ]; then
 		# fish keeps the folder on its own, so deleting the line is no way back.
 		# Between its single quotes a backslash and a quote each take a backslash.
 		profile_hint="~/.config/fish/config.fish"
-		path_line="fish_add_path '$(printf '%s' "$install_dir" | sed -e 's/[\\'"'"']/\\&/g')'"
+		if [ -n "$path_line" ]; then
+			path_line="fish_add_path '$(printf '%s' "$install_dir" | sed -e 's/[\\'"'"']/\\&/g')'"
+			if [ "$tell_other" = yes ]; then path_line="fish_add_path --move ${path_line#fish_add_path }"; fi
+		fi
 		back_again=""
 		;;
 	esac
-	if [ -z "$home" ]; then profile_file=""; fi
-	if [ -n "$profile_file" ] && [ -f "$profile_file" ] && grep -qxF -e "$path_line" -e "$quoted_line" "$profile_file" 2>/dev/null; then
+	if [ -z "$home" ] || [ -z "$path_line" ] || [ -n "$exe_suffix" ]; then profile_file=""; fi
+	line_there=no
+	if [ -n "$profile_file" ] && [ -f "$profile_file" ] && grep -qxF -e "$path_line" -e "$quoted_line" "$profile_file" 2>/dev/null; then line_there=yes; fi
+	if [ "$line_there" = yes ] && [ "$on_path" = no ]; then
 		name_in_new=yes
 	else
+		ask=no
+		if [ "$line_there" = no ] && [ -n "$profile_file" ] && person_here && profile_is_ours "$profile_file"; then ask=yes; fi
 		say ""
-		say "  To type only ${BINARY_NAME} in every new terminal, this line goes into ${profile_hint}:"
-		say "  ${path_line}"
+		if [ "$tell_other" = yes ]; then
+			say "  ${other_is} was left alone:  ${other}"
+			say "  RightNow is at:  ${destination}"
+			# fish keeps the folder for its new terminals by itself.
+			also=" and add it to ${profile_hint}"
+			if [ "$shell_name" = fish ]; then also=""; fi
+			if [ -n "$path_line" ]; then say "  To type only ${BINARY_NAME}, run this here${also}:  ${path_line}"; fi
+			if [ "$ask" = no ]; then back_again=""; fi
+		else
+			say "  To type only ${BINARY_NAME} in every new terminal, this line goes into ${profile_hint}:"
+			say "  ${path_line}"
+		fi
 		if [ -n "$back_again" ]; then say "$back_again"; fi
-		if [ -n "$profile_file" ] && person_here && profile_is_ours "$profile_file" && ask_to_write; then
+		if [ "$ask" = yes ] && ask_to_write; then
 			if write_path_line "$profile_file"; then
 				name_in_new=yes
 			else

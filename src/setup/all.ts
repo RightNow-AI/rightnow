@@ -7,7 +7,7 @@ import { commandLine, humanWaitLine, lineShell, mcpEntry, nextLine, nextStep, ty
 import { colourOn, marks, paintLines, rows } from "../core/style.ts";
 import { answeredYes, type Keyboard } from "../core/yes.ts";
 import { personHere } from "../profiles/profiles.ts";
-import { accessOf, checkExample, displayablePath, entryBin, hostsFound, placeSkill, REAL_SETUP, signedIn, signInGuidance, skillDir, skillNewer, type SetupDeps, type SetupSystem } from "./agent.ts";
+import { accessOf, checkExample, displayablePath, entryBin, hostsFound, placeSkill, REAL_SETUP, reportCopy, signedIn, signInGuidance, skillDir, skillNewer, type SetupDeps, type SetupSystem } from "./agent.ts";
 import { AGENT_FILES, agentHere, doEntry, planEntry, type EntryPlan, type Why } from "./entries.ts";
 
 /**
@@ -112,6 +112,10 @@ export const oldStartNote = (mode: McpMode): string => "Tell the person once: th
   (mode === "full" ? "In their own terminal rightnow setup shows it and writes it after their yes. " : "") + "The window goes once the app has started the tools anew. Nothing was changed or ended here.";
 
 export async function setupAll(p: Parsed, io: Io, deps: AllDeps = {}): Promise<Result> {
+  return reportCopy(deps.sys ?? REAL_SETUP, await configureAll(p, io, deps));
+}
+
+async function configureAll(p: Parsed, io: Io, deps: AllDeps): Promise<Result> {
   only(p, ["dry-run", "remove"]);
   // What a coding agent reads changes only by the person's own hand: never from a tool call.
   if (io.entry !== "shell") throw usage("rightnow setup changes what your coding agents read, so it runs only in your own shell.", "Ask the person to run rightnow setup in their terminal.");

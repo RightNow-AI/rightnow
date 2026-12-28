@@ -225,7 +225,7 @@ export function answersStop(said: AnswersOffer, offer: Offer | null, asked: Aske
 export function severalToday(offer: Offer | null, rule?: AnswerRule, asked = false): string[] {
   const most = loadToday(offer, rule), held = ruleToday(offer, rule).trim();
   if (most === undefined) return [];
-  if (most === 1) return ["Several at once cannot be ordered today."];
+  if (most === 1) return ["This setup takes one request at a time today."];
   return ["Several people at once? Say how many, and how soon an answer should be there.",
     ...(asked ? [] : ["The next check takes both: --target-ms MS --at-load LOAD.",
       `MS is milliseconds per token. LOAD is the requests at once${most === null ? "" : `, at most ${most}`}.`]), ...(held ? [held] : [])];
@@ -266,7 +266,7 @@ export function stopToday(word: string | null | undefined, offer: Offer | null, 
     const unknown = asked.gpu !== null && !offer.kinds.includes(asked.gpu) ? unknownGpu(asked.gpu) : null;
     if (!near && (!today || (unknown && !today.length))) return unknown;
     const one = today?.find(g => g.kind === near) ?? (today?.length === 1 ? today[0] : undefined);
-    return { fact: unknown?.fact ?? "This GPU type cannot be ordered today.", step: [near && `Did you mean ${near}?`, orderToday(offer)].filter(Boolean).join(" "),
+    return { fact: unknown?.fact ?? "This GPU type cannot start a run today.", step: [near && `Did you mean ${near}?`, orderToday(offer)].filter(Boolean).join(" "),
       ...(one ? { again: { gpu: one.kind, count: countOf(one.counts, asked.count) } } : near ? { again: { gpu: near, count: asked.count ?? 1 } }
         : today?.length ? { again: { gpu: today[0]!.kind, count: countOf(today[0]!.counts, asked.count) } } : { again: null }) };
   }
@@ -277,7 +277,7 @@ export function stopToday(word: string | null | undefined, offer: Offer | null, 
     if (!split && counts.length < listed.counts.length) return null;
     const fact = split ? "This model does not split across this many GPUs." : "This number of GPUs cannot be ordered today.";
     return counts.length ? { fact, step: `Today you can order ${setup(listed.name, counts)}.`, again: { count: countOf(counts, null) } }
-      : { fact, step: `No other number of ${listed.name} can be ordered today.`, again: null };
+      : { fact, step: `No other number of ${listed.name} can start a run today. Run rightnow catalog to see other GPUs.`, again: null };
   }
   if (word === BY_SIZE) {
     const more = listed.counts.filter(n => n > (asked.count ?? 0)), rest = today.filter(g => g !== listed), fact = "This model's weights do not fit on these GPUs.";

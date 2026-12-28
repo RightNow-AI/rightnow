@@ -160,7 +160,7 @@ describe("a device code a CLI stopped hard used before its save", () => {
       const s = await start(f.url, env, "testbox", undefined, undefined, "device_flag");
       store.writePending({ ...s.pending, user_code: "ZZZZ-ZZZZ" }, env);
       deadMark(env.RIGHTNOW_CONFIG_DIR, s.pending.device_code);
-      const r = await cli(env, "login", "--device", "--json");
+      const r = await cli(env, "login", "--wait", "0", "--device", "--json");
       expect(r.code).toBe(0);
       expect(JSON.parse(r.out).data).toMatchObject({ state: "pending", method: "device", new_code: true, user_code: "BCDF-GHJK" });
     } finally {
@@ -217,7 +217,7 @@ describe("the settle lock", () => {
     expect(Date.now() - began).toBeLessThan(2_000);
   });
 
-  test.if(WIN)("a sign-in folder that refuses new files is said as such in about two seconds, naming the folder, never another command", async () => {
+  test.if(WIN)("a sign-in folder that refuses new files is said as such in about two seconds, never as another command and without its path", async () => {
     const dir = join(root, "lock-deny");
     mkdirSync(dir, { recursive: true });
     const sid = mySid();
@@ -227,8 +227,8 @@ describe("the settle lock", () => {
       const e = await refused(store.lockSettle({ RIGHTNOW_CONFIG_DIR: dir }, { strict: true }));
       expect(e).toBeInstanceOf(CliError);
       expect(e!.code).toBe("local_write");
-      expect(e!.message).toBe("This user cannot make files in the sign-in's folder, so the sign-in was not changed.");
-      expect(e!.hint).toContain(dir);
+      expect(e!.data).toEqual({ cause: "permission", reason: "not_writable" });
+      expect(e!.hint).toBe("Restore write access to RightNow's private folder.");
       expect(Date.now() - began).toBeLessThan(6_000);
     } finally {
       childProcess.spawnSync(join(SYSTEM32, "icacls.exe"), [dir, "/remove:d", `*${sid}`], { windowsHide: true });
@@ -586,7 +586,7 @@ describe("login in a person's terminal", () => {
     expect(lines.indexOf("Asking RightNow")).toBeLessThan(lines.indexOf("Still waiting"));
   }, 20_000);
 
-  test("with a sign-in saved here, says it is checking it with RightNow before that call, and that it still waits when RightNow is slow", async () => {
+  test("with a sign-in saved here, checks it without a word, and says that it still waits when RightNow is slow", async () => {
     const f = front(async (path) => {
       if (path !== "/me") return null;
       await Bun.sleep(3_500);
@@ -615,9 +615,8 @@ describe("login in a person's terminal", () => {
     }
     expect(state).toBe(true);
     const lines = err.join("\n");
-    expect(lines).toContain("Checking this machine's sign-in with RightNow...");
     expect(lines).toContain("Still waiting for RightNow to answer...");
-    expect(lines.indexOf("Checking this machine's sign-in")).toBeLessThan(lines.indexOf("Still waiting"));
+    expect(lines.trim().split("\n")).toHaveLength(1);
   }, 20_000);
 });
 

@@ -18,9 +18,10 @@ export function requireRunSelection(id: string, hint = RUN_SELECTION_HINT): void
 
 /**
  * A run ID of RightNow is a UUID. One with a prefix and an underscore, as in the examples of our docs, is left for the
- * server to judge. A plain word and a UUID that was cut short are neither.
+ * server to judge, while it is short: an ID stands in an address, in the next lines and in a log, and a key has the same
+ * form with more behind its underscore. A plain word and a UUID that was cut short are neither.
  */
-const RUN_ID_FORM = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Za-z0-9]+_[A-Za-z0-9_-]{1,60})$/i;
+const RUN_ID_FORM = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Za-z0-9]+_[A-Za-z0-9_-]{1,20})$/i;
 /** What a person copies from a page or an e-mail is often the first part of a run ID. */
 export const SHORT_RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f-]{0,26})?$/;
 /** Stands where a run's ID goes, for the newest run of this sign-in. */
@@ -247,19 +248,29 @@ export const nearest = (typed: string, names: readonly string[], most: number, l
   names.map(name => ({ name, by: alike(typed, name) })).filter(n => n.by >= least).sort((a, b) => b.by - a.by).slice(0, most).map(n => n.name);
 
 /**
- * The closest name, at least 0.6 alike.
+ * The closest name, at least 0.6 alike, or as much as `least` says.
  * `swapped` takes two neighbouring letters that changed places as the same name.
  */
-export function near(typed: string, names: readonly string[], swapped = false): string | undefined {
+export function near(typed: string, names: readonly string[], swapped = false, least = 0.6): string | undefined {
   const turned = (b: string) => typed.length === b.length &&
     [...typed].some((_, i) => typed !== b && typed.slice(0, i) + (typed[i + 1] ?? "") + typed[i] + typed.slice(i + 2) === b);
   let best: string | undefined;
   let top = 0;
   for (const n of names) {
     const r = swapped && turned(n) ? 1 : alike(typed, n);
-    if (r >= 0.6 && r > top) [best, top] = [n, r];
+    if (r >= least && r > top) [best, top] = [n, r];
   }
   return best;
+}
+
+/** The option that a mistyped one means. Nearer than near() asks: an agent types it again, so another option is worse than none. */
+export const meantOption = (typed: string, names: readonly string[]): string | undefined => near(typed, names, true, 0.65);
+
+/** A mistyped flag, with the one that is meant. core/slip.ts gives it the command's name and its line. */
+export class SlippedFlag extends CliError {
+  constructor(readonly typed: string, readonly meant: string) {
+    super("usage", `--${typed} is not a flag of this command.`, "usage", `Did you mean --${meant}?`, { data: { did_you_mean: `--${meant}` } });
+  }
 }
 
 /** How many flags a person is shown for one that no name is near to. */
@@ -273,10 +284,10 @@ export function only(p: Parsed, allowed: readonly string[], correction?: (name: 
       const hint = allowed.length ? `Flags of this command: ${[...allowed, "json"].map((f) => `--${f}`).join(", ")}.` : "This command takes no flags but --json.";
       const shown = flagShown(`--${name}`);
       const fix = correction?.(name);
-      const e = usage(shown === null ? "A flag given is not one this command reads." : `${shown} is not a flag of this command.`, fix ?? hint);
-      // A person who mistyped one flag reads that flag, never the whole list.
-      const person = personsScreen() && fix === undefined, meant = person && shown !== null ? near(name, allowed, true) : undefined;
-      if (meant !== undefined) throw Object.assign(e, { person: `Did you mean --${meant}?` });
+      // Whoever mistyped one flag reads that flag, never the whole list.
+      const meant = fix === undefined && shown !== null ? meantOption(name, allowed) : undefined;
+      if (meant !== undefined) throw new SlippedFlag(name, meant);
+      const e = usage(shown === null ? "A flag given is not one this command reads." : `${shown} is not a flag of this command.`, fix ?? hint), person = personsScreen() && fix === undefined;
       // Nothing is near: a few flags that it may be, and the command's help has the rest (personWords in output.ts).
       const own = allowed.filter(f => f !== "json");
       throw person && own.length > LIKELY ? Object.assign(e, { likely: nearest(name, own, LIKELY).map(f => `--${f}`) }) : e;

@@ -30,6 +30,7 @@ import { spawnSync } from "node:child_process";
 import { KIT_CACHE_DIR, POD_CACHE, POD_DIR, kubeManifest, kubeRefusal, readyProbe } from "../src/kit/kube.ts";
 import { fakeApi, measured, sha, signKit, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 import { encode, samplePlan, sampleReport, withPlan } from "./verify-sample.ts";
+import { stepsOf } from "./steps.ts";
 
 /**
  * The kit on this machine, in the shape the optimization box writes it: the folder is
@@ -972,28 +973,31 @@ describe("the kit's lock", () => {
   test("pulls in several processes at once, over a lock left by a pull that died: one holds it at a time, and every other is told a pull runs", async () => {
     const child = `
       const { withPullLock } = await import(process.env.RN_LOCAL);
-      const wait = Number(process.env.RN_AT) - Date.now();
-      if (wait > 0) await Bun.sleep(wait);
-      try {
-        const r = await withPullLock(process.env.RN_DIR, "kit_race1", async () => { const enter = Date.now(); await Bun.sleep(300); return { enter, leave: Date.now() }; });
-        console.log(JSON.stringify({ held: true, ...r }));
-      } catch (e) {
-        console.log(JSON.stringify({ held: false, code: e.code ?? null, errno: e.errno ?? null }));
-      }`;
+      const { contend } = await import(process.env.RN_RACE);
+      const [out] = await contend(process.env.RN_DIR, 6, 1, async (_, hold) => {
+        try {
+          const r = await withPullLock(process.env.RN_DIR, "kit_race1", async () => { const enter = Date.now(); await hold(); return { enter, leave: Date.now() }; });
+          return { held: true, ...r };
+        } catch (e) {
+          return { held: false, code: e.code ?? null, errno: e.errno ?? null };
+        }
+      });
+      console.log(JSON.stringify(out));`;
     const local = join(import.meta.dir, "../src/kit/local.ts");
     for (let round = 0; round < 4; round++) {
       const dir = mkdtempSync(join(root, "lock-race-"));
       // Left by a pull that died: its pid is gone.
       writeFileSync(join(dir, ".kit-kit_race1.pull.lock"), "99999999 1");
-      const at = String(Date.now() + 1500);
-      const procs = Array.from({ length: 6 }, () => Bun.spawn([process.execPath, "-e", child], { env: { ...process.env, RN_LOCAL: local, RN_DIR: dir, RN_AT: at }, stdout: "pipe", stderr: "pipe" }));
+      const race = join(import.meta.dir, "lock-contenders.ts");
+      const procs = Array.from({ length: 6 }, () => Bun.spawn([process.execPath, "-e", child], { env: { ...process.env, RN_LOCAL: local, RN_DIR: dir, RN_RACE: race }, stdout: "pipe", stderr: "pipe" }));
       const outs = await Promise.all(procs.map(async (p) => {
         const text = await new Response(p.stdout).text();
-        await p.exited;
+        expect(await p.exited, await new Response(p.stderr).text()).toBe(0);
         return JSON.parse(text.trim().split("\n").at(-1) ?? "{}") as { held: boolean; enter?: number; leave?: number; code?: string | null };
       }));
       const held = outs.filter((o) => o.held);
       expect(held.length).toBeGreaterThanOrEqual(1);
+      expect(held).toHaveLength(1);
       for (const a of held) for (const b of held) if (a !== b) expect(a.leave! <= b.enter! || b.leave! <= a.enter!).toBe(true);
       // Never a raw error of the file system: a lock taken over by another process at that moment is a pull that runs.
       expect(outs.filter((o) => !o.held).map((o) => o.code)).toEqual(outs.filter((o) => !o.held).map(() => "kit_busy"));
@@ -2283,7 +2287,7 @@ describe("the serve line after a verify names the folder that verify measured", 
     expect((r.data as { serve_withheld: null }).serve_withheld).toBeNull();
     expect(r.text).toContain(`Verified with ${a}. Serve with these same weights.`);
     // The send names the same folder.
-    expect(r.next?.find((n) => n.arguments.post === true)?.arguments.model).toBe(a);
+    expect(stepsOf(r).find((n) => n.arguments.post === true)?.arguments.model).toBe(a);
   });
 
   test("check identifies the chosen source and a saved result cannot silently replace an invalid selection", async () => {
@@ -2552,7 +2556,7 @@ describe("RightNow's verdict on the numbers sent is kept beside the result (U4)"
     const ready = await deploy({ id: run, dir: d, io, post: true }, real(), sys);
     expect(ready.data).toMatchObject({ state: "ready", posted: false, server_verdict: null });
     const reviewed = (await verifyKit(d, { model: folder, post: false, last: true }, io, deps())).data as Verified;
-    expect(ready.next?.[0]?.arguments).toEqual({ dir: d, model: folder, last: true, post: true, "report-sha256": reviewed.sha256 });
+    expect(stepsOf(ready)[0]?.arguments).toEqual({ dir: d, model: folder, last: true, post: true, "report-sha256": reviewed.sha256 });
     // The numbers are sent while the person types --start --yes, and RightNow says no: the start's own check refuses.
     api.verifyVerdicts.set(run, "below_our_measure");
     const e = await deploy({ id: run, dir: d, io: shell, start: true, yes: true }, real(() => verifyCommand(d, { post: true, last: true }, io, deps())), sys).catch((x) => x);
@@ -2586,7 +2590,7 @@ describe("RightNow's verdict on the numbers sent is kept beside the result (U4)"
     mkdirSync(b);
     const { d, k, work } = await keptKit("run_sent05", a);
     const r = await verifyKit(d, { post: false, last: true }, io, deps());
-    const send = r.next?.find((n) => n.arguments.post === true);
+    const send = stepsOf(r).find((n) => n.arguments.post === true);
     const digest = (r.data as Verified).sha256;
     expect(send?.arguments).toEqual({ dir: k.dir, model: realpathSync(a), last: true, post: true, "report-sha256": digest });
     expect(r.text).toContain(`rightnow kit verify ${pathWord(k.dir)} --model ${pathWord(realpathSync(a))} --last --post --report-sha256 ${digest}`);
@@ -2656,7 +2660,7 @@ describe("RightNow's verdict on the numbers sent is kept beside the result (U4)"
     const next = refused.next[0].arguments;
     const review = await verifyKit(next.dir, { model: next.model, last: next.last, post: next.post === true }, io, deps());
     expect(review.data).toMatchObject({ posted: false, sha256: preview.sha256 });
-    expect(review.next?.find(n => n.arguments.post === true)?.arguments).toEqual(send);
+    expect(stepsOf(review).find(n => n.arguments.post === true)?.arguments).toEqual(send);
     expect(posts("run_sent_offline")).toBe(0);
   });
 
@@ -3259,38 +3263,54 @@ describe.skipIf(!linux)("a verify that wrote a passing result and then did not f
   // As a real kit does it: the engine runs in a session of its own, with a worker in a third one, and a helper whose
   // parent is gone. The person's own server is the same program, started by somebody else.
   const engine = `import os, signal, subprocess, sys, time
-worker = "import time; time.sleep(600)"
+worker = "import time; open('../orphan-ready', 'w').close(); time.sleep(600)"
 main = "import subprocess, sys, time; w = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True); open('../worker.pid', 'w').write(str(w.pid)); time.sleep(600)"
 p = subprocess.Popen(["sh", "-c", 'exec "$0" -c "$1"', sys.executable, main], start_new_session=True)
 subprocess.run(["sh", "-c", 'setsid "$0" -c "$1" & echo $! > ../orphan.pid', sys.executable, worker])
-while not (os.path.exists("../worker.pid") and open("../worker.pid").read()): time.sleep(0.05)
+while not (os.path.exists("../orphan-ready") and os.path.exists("../worker.pid") and open("../worker.pid").read()): time.sleep(0.02)
 open("../engine.pid", "w").write(str(p.pid))
 `;
+  const armed = 'open("../armed", "w").close()';
   const own = engine + `try:
+    ${armed}
     time.sleep(600)
 finally:
     os.killpg(p.pid, signal.SIGTERM); p.wait(); open("../stopped-by-itself", "w").write("yes")
 `;
+  // Interrupt only after the children exist and this case's signal handlers are in place.
+  async function interrupt(d: string, run: (io: Io) => Promise<unknown>) {
+    const stop = new AbortController();
+    let finished = false;
+    const running = code(run({ ...io, signal: stop.signal })).finally(() => { finished = true; });
+    const until = performance.now() + 10_000;
+    while (!finished && !existsSync(join(d, "../armed")) && performance.now() < until) await Bun.sleep(20);
+    const ready = existsSync(join(d, "../armed"));
+    stop.abort();
+    const result = await running;
+    expect(ready, "the step was ready for the interrupt").toBe(true);
+    return result;
+  }
   const pids = (d: string) => ["engine", "worker", "orphan"].map((n) => Number(readFileSync(join(d, `../${n}.pid`), "utf8")));
   const theirs = () => Bun.spawn(["python3", "-c", "import time; time.sleep(600)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
 
   test("a stopped, timed-out or crashed step leaves nothing it started, in no session, and touches nobody else's", async () => {
     const server = theirs();
     try {
-      const cases: [string, "verify" | "warm", string, { timeoutMs?: number; stopAfterMs?: number }, string, boolean][] = [
+      const cases: [string, "verify" | "warm", string, { timeoutMs?: number }, string, boolean][] = [
         // The check stops its own engine when it is asked by an interrupt.
-        ["run_eng001", "verify", own, { stopAfterMs: 2500 }, "kit_step_stopped", true],
-        ["run_eng002", "warm", own, { stopAfterMs: 2500 }, "kit_step_stopped", true],
+        ["run_eng001", "verify", own, {}, "kit_step_stopped", true],
+        ["run_eng002", "warm", own, {}, "kit_step_stopped", true],
         ["run_eng003", "verify", own, { timeoutMs: 2500 }, "kit_step_timeout", true],
         // One that cannot, and one that dies by itself, leave it to us.
-        ["run_eng004", "verify", engine + "time.sleep(600)", { stopAfterMs: 2500 }, "kit_step_stopped", false],
+        ["run_eng004", "verify", engine + armed + "\ntime.sleep(600)", {}, "kit_step_stopped", false],
         ["run_eng005", "verify", engine + "time.sleep(2.5); os.kill(os.getpid(), signal.SIGKILL)", {}, "kit_step_failed", false],
       ];
       for (const [run, step, program, over, failed, itself] of cases) {
         const d = kitDir(run, { [step]: program });
         const d2 = { ...deps, ...over };
         const at = performance.now();
-        expect(await code(step === "verify" ? verifyCommand(d, { model, post: false, last: false }, io, d2) : stepCommand(d, "warm", { io, model }, d2)), run).toBe(failed);
+        const start = (io: Io) => step === "verify" ? verifyCommand(d, { model, post: false, last: false }, io, d2) : stepCommand(d, "warm", { io, model }, d2);
+        expect(await (failed === "kit_step_stopped" ? interrupt(d, start) : code(start(io))), run).toBe(failed);
         expect(pids(d).map(alive), `${run} engine, worker, orphan`).toEqual([false, false, false]);
         expect(existsSync(join(d, "../stopped-by-itself")), run).toBe(itself);
         expect(performance.now() - at, run).toBeLessThan(20_000);
@@ -3302,9 +3322,9 @@ finally:
   }, 120_000);
 
   test("a step that ignores an interrupt and a termination is killed, and this command returns", async () => {
-    const deaf = engine + "signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN)\nwhile True: time.sleep(1)\n";
+    const deaf = engine + "signal.signal(signal.SIGINT, signal.SIG_IGN); signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + armed + "\nwhile True: time.sleep(1)\n";
     const d = kitDir("run_eng006", { verify: deaf }), kit = await openKit(d, keys), at = performance.now();
-    expect(await code(runStep(kit, "verify", { io, model: realpathSync(model), stopAfterMs: 2000, engineStopMs: 1000 }))).toBe("kit_step_stopped");
+    expect(await interrupt(d, io => runStep(kit, "verify", { io, model: realpathSync(model), engineStopMs: 100, engineKillMs: 100 }))).toBe("kit_step_stopped");
     expect(pids(d).map(alive)).toEqual([false, false, false]);
     expect(performance.now() - at).toBeLessThan(40_000);
   }, 90_000);

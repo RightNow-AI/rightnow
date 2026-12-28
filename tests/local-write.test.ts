@@ -409,10 +409,10 @@ describe("the sign-in's folder is this user's alone", () => {
   test.if(process.platform !== "win32")("on POSIX a folder another user owns saves nothing", () => {
     const config = join(dir, "config-theirs");
     mkdirSync(config, { recursive: true });
-    const real = fs.statSync;
-    const theirs = spyOn(fs, "statSync").mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
+    const real = fs.lstatSync;
+    const theirs = spyOn(fs, "lstatSync").mockImplementation(((path: fs.PathLike, ...rest: unknown[]) => {
       const st = (real as (...a: unknown[]) => fs.Stats)(path, ...rest);
-      return String(path) === config ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: (process.getuid?.() ?? 0) + 1 }) : st;
+      return st && String(path) === config ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: (process.getuid?.() ?? 0) + 1 }) : st;
     }) as never);
     let thrown: unknown;
     try {
@@ -513,7 +513,7 @@ describe("a sign-in kept in the keychain", () => {
     }
     expect(thrown).toBeInstanceOf(CliError);
     expect((thrown as CliError).code).toBe("local_write");
-    expect((thrown as CliError).data).toEqual({ reason: "not_writable" });
+    expect((thrown as CliError).data).toEqual({ cause: "permission", reason: "not_writable" });
     expect(held.size).toBe(0);
     expect(readdirSync(config)).toEqual([]);
   });

@@ -5,11 +5,12 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Command } from "../commands.ts";
 import { bool, only, str, type Parsed } from "../core/args.ts";
 import { CliError, usage } from "../core/errors.ts";
+import { outsideProject } from "../core/programs.ts";
 import { commandLine, event, fmt, nextLine, nextStep, type Io, type Next, type Result } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
 import { markGone, processMark, visibleCards } from "../kit/local.ts";
 import { STEP_MARK, stepMark, StepProcesses } from "../kit/started.ts";
-import { readAddressing, readBeside, readGpus, runLocal, unreadAdvice, unreadData, type GpuUse, type Run } from "./doctor.ts";
+import { readAddressing, readBeside, readGpus, runNamed, unreadAdvice, unreadData, type GpuUse, type Run } from "./doctor.ts";
 import { toolsOfMac } from "./mac-tools.ts";
 import { ANSWERS, LANGUAGES, type Row, type Tool } from "./gpu-languages.ts";
 
@@ -45,10 +46,18 @@ const KEPT_HERE = ["TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME", "CUDA_CACHE_PATH",
 /** The GPUs in the order the GPU's own tool counts them, no memory taken ahead, and no usage report to a maker. */
 const FIXED = { CUDA_DEVICE_ORDER: "PCI_BUS_ID", XLA_PYTHON_CLIENT_PREALLOCATE: "false", PYTHONDONTWRITEBYTECODE: "1", DO_NOT_TRACK: "1" } as const;
 
+/** The person's own folders and the system's, which stay as they are said. */
+const KEPT_AS_SAID: ReadonlySet<string> = new Set(["HOME", "XDG_RUNTIME_DIR", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SystemRoot", "WINDIR", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]);
+
+/** A folder of the project that this is called in is in no name of it: a compiler and a driver look for more programs and libraries there. */
 export function testEnv(env: Env, folder: string, mark: string, libs: readonly string[] = []): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const k of PASSED) if (typeof env[k] === "string") out[k] = env[k]!;
-  out.PATH = pathFolders(env).join(delimiter);
+  for (const k of PASSED) {
+    if (typeof env[k] !== "string") continue;
+    const all = env[k]!.split(delimiter), kept = KEPT_AS_SAID.has(k) ? all : all.filter(at => !isAbsolute(at) || outsideProject(at, { env }));
+    if (kept.length) out[k] = kept.join(delimiter);
+  }
+  out.PATH = pathFolders(env).filter(at => outsideProject(at, { env })).join(delimiter);
   if (libs.length) out.LD_LIBRARY_PATH = [...libs, ...(out.LD_LIBRARY_PATH ? [out.LD_LIBRARY_PATH] : [])].join(delimiter);
   for (const k of KEPT_HERE) out[k] = folder;
   return { ...out, ...FIXED, [STEP_MARK]: mark };
@@ -64,31 +73,42 @@ const placeOf = (path: string, env: Env): string | null => {
   return at && isAbsolute(at) ? join(at, m[2]!) : null;
 };
 
-export function findTool(tool: Tool, env: Env, platform: string = process.platform, exists: (path: string) => boolean = existsSync): string | null {
+/**
+ * A tool of this machine by its whole path: the person's own compilers and Python too, wherever they keep them, and none of
+ * the project that this is called in. `passed`: one is there and was not taken. For a Python that ends the look: its
+ * packages are what is asked for, and another Python says nothing about them.
+ */
+function lookForTool(tool: Tool, env: Env, platform: string, exists: (path: string) => boolean): { file: string | null; passed: boolean } {
+  let passed = false;
   const standIns = platform === "darwin" && !toolsOfMac(env, exists);
   const usual = (tool.folders ?? []).map(f => placeOf(f, env)).filter(f => f !== null), path = pathFolders(env);
   // Windows keeps stand-ins of its own for python in the folder of its store. A real one comes first.
   const ofStore = (f: string): boolean => /[\\/]Microsoft[\\/]WindowsApps[\\/]?$/i.test(f);
   for (const folders of [path.filter(f => !ofStore(f)), usual, path.filter(ofStore)]) {
-    const PATH = folders.filter(f => !(standIns && resolve(f) === "/usr/bin")).join(delimiter);
-    if (PATH === "") continue;
+    const all = folders.filter(f => !(standIns && resolve(f) === "/usr/bin")), taken = all.filter(f => outsideProject(f, { env }));
+    const which = (name: string, some: readonly string[]): string | null => some.length ? Bun.which(name, { PATH: some.join(delimiter) }) : null;
     for (const name of tool.names) {
-      const hit = Bun.which(name, { PATH });
-      if (hit) return hit;
+      const hit = which(name, taken);
+      if (taken.length < all.length && which(name, all) !== hit) {
+        passed = true;
+        if (tool.packages) return { file: null, passed };
+      }
+      if (hit) return { file: hit, passed };
     }
   }
-  return null;
+  return { file: null, passed };
 }
+export const findTool = (tool: Tool, env: Env, platform: string = process.platform, exists: (path: string) => boolean = existsSync): string | null => lookForTool(tool, env, platform, exists).file;
 
-/** A language on this machine: the programs it was found by, or the names of what is missing. */
-interface Plan { row: Row; tools: string[]; root: string; missing: string[] }
+/** A language on this machine: the programs it was found by, or the names of what is missing. `passed`: those of them that lie in the project. */
+interface Plan { row: Row; tools: string[]; root: string; missing: string[]; passed: string[] }
 
 function planOf(row: Row, env: Env, platform: string): Plan {
-  const found = row.tools.map(t => findTool(t, env, platform));
-  const missing = row.tools.filter((_, i) => found[i] === null).map(t => t.names[0]!);
-  const root = row.header?.roots.map(r => placeOf(r, env)).find(r => r !== null && existsSync(join(r, row.header!.file))) ?? "";
+  const looks = row.tools.map(t => lookForTool(t, env, platform, existsSync)), found = looks.map(l => l.file);
+  const missing = row.tools.filter((_, i) => found[i] === null).map(t => t.names[0]!), passed = row.tools.filter((_, i) => found[i] === null && looks[i]!.passed).map(t => t.names[0]!);
+  const root = row.header?.roots.map(r => placeOf(r, env)).find(r => r !== null && existsSync(join(r, row.header!.file)) && outsideProject(r, { env })) ?? "";
   if (row.header && root === "") missing.push(row.header.file.replace(/^include\//, ""));
-  return { row, tools: found.map(f => f ?? ""), root, missing };
+  return { row, tools: found.map(f => f ?? ""), root, missing, passed };
 }
 
 /** A command of a row with this machine's paths in it. `at` is the test's folder. */
@@ -117,6 +137,8 @@ export interface Language {
   new_kernel: boolean;
   /** What is not here, for a language that was not found. */
   missing?: string[];
+  /** What of it lies in the project that this was called in. It was not started. */
+  in_project?: string[];
   /** What the tool reported, in our own words. */
   tool_said?: keyof typeof TOOL;
 }
@@ -336,11 +358,17 @@ function sweepPlaces(): void {
 
 const list = (names: readonly string[]): string => names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 
+/** What lies in the project and was not started, and how the person has it tested. */
+function passedText(plans: readonly Plan[]): string | null {
+  const names = [...new Set(plans.flatMap(p => p.passed))], one = names.length === 1;
+  return names.length ? `${list(names)} ${one ? "lies" : "lie"} in the project that you are in, so this test does not start ${one ? "it" : "them"}. To test with ${one ? "it" : "them"}, run the same command from a folder outside this project.` : null;
+}
+
 /** On Windows the compilers of the chips' makers build with Microsoft's own. */
 const HOST = "On Windows they need Microsoft's C++ compiler too, and this shell finds no cl.exe. Install Visual Studio Build Tools with its C++ part, open its developer prompt and run this test there.";
 
 /** What the whole test says of this chip, from what was seen here and nothing else. `noHost`: Windows, and no compiler of Microsoft's on the path. */
-function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean, site: Pick<Site, "gpu" | "unread">): { chip: "new_kernels" | "ready_made_only" | "none"; says: string } {
+function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean, site: Pick<Site, "gpu" | "unread">, passed: string | null): { chip: "new_kernels" | "ready_made_only" | "none"; says: string } {
   const right = all.filter(l => l.state === "right"), unbuilt = all.filter(l => l.state === "does_not_build"), own = right.filter(l => l.new_kernel), wrong = all.filter(l => l.state === "wrong_answers");
   const names = (some: readonly { language: string }[]): string => list(some.map(l => l.language));
   const chip = own.length ? "new_kernels" : right.length ? "ready_made_only" : "none";
@@ -352,9 +380,11 @@ function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean
     ...(wrong.length ? [`Do not rely on ${names(wrong)} here: answers were wrong.`] : []),
     ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : unbuilt.length ? [`${names(unbuilt)} ${unbuilt.length === 1 ? "is" : "are"} here and could not build a kernel.`, ...(noHost ? [HOST] : [])]
       : site.unread ? [site.unread.join(" ")]
+      : passed ? []
       : !site.gpu ? ["No GPU was read here. If this computer has one, install its driver and the compiler of its maker, then test again."]
       : ["Before another test, install the compiler of the chip's maker."]),
     ...(own.length ? ["That is what an optimization needs from a chip. It says nothing about how much faster a model gets."] : []),
+    ...(passed ? [passed] : []),
     // The languages reach the chip without its maker's tool. A check and a run do not.
     ...(own.length && site.unread ? [`A check and a run read the GPU by its maker's tool, and that named none. ${site.unread.join(" ")}`] : []),
   ].join(" ");
@@ -384,6 +414,7 @@ function planText(plans: readonly Plan[]): string[] {
   return [
     ...here.flatMap(p => [`  ${p.row.language}`, ...commandsOf(p, FOLDER).map(c => `    ${commandLine(c)}`)]),
     ...(gone.length ? [`  Not found here: ${list(gone.map(p => p.row.language))}.`] : []),
+    ...[passedText(plans)].filter(t => t !== null).map(t => `  ${t}`),
     `  ${FOLDER} is a private folder that is taken away at the end. Nothing is sent and nothing is installed.`,
   ];
 }
@@ -405,23 +436,23 @@ export async function runGpuTest(p: Parsed, io: Io, d: GpuTestDeps = {}): Promis
   if (asked?.some(id => !known.some(r => r.id === id))) throw usage("--only names a language that this system has no test for.", `Choose from ${known.map(r => r.id).join(",")}.`);
   const wanted = known.filter(r => !asked || asked.includes(r.id)), plans = wanted.map(r => planOf(r, env, platform));
   const again = (more: Record<string, string | true | undefined> = {}): Next => nextStep(["gpu-test"], null, { only: asked?.join(","), ...more });
-  const began = performance.now(), here = plans.filter(q => !q.missing.length), site = await readSite(d.read ?? runLocal, env, platform);
+  const began = performance.now(), here = plans.filter(q => !q.missing.length), site = await readSite(d.read ?? runNamed, env, platform);
   if (here.length && site.full) throw noRoom(site, again());
 
   if (bool(p, "dry-run")) {
     const languages = plans.map(q => ({ id: q.row.id, language: q.row.language,
       // A framework is known to be there only once its Python has started.
-      state: q.missing.length ? "not_found" : q.row.build.length ? "found" : "known_at_start", ...(q.missing.length ? { missing: q.missing } : {}),
+      state: q.missing.length ? "not_found" : q.row.build.length ? "found" : "known_at_start", ...(q.missing.length ? { missing: q.missing } : {}), ...(q.passed.length ? { in_project: q.passed } : {}),
       commands: q.missing.length ? [] : commandsOf(q, FOLDER) }));
     return { command: "gpu-test", data: { schema: "rightnow-gpu-test.v1", dry_run: true, started: false, ...site.said, gpu_use: site.use, languages, ...(here.length ? { ask: question(here, site.use) } : {}) },
       text: ["Nothing was started. The GPU was only read. The test would start, one after the other:", ...planText(plans), useText(site.use, io.tty?.out)].join("\n"),
-      ...(here.length ? { next: [again()] } : {}) };
+      ...(here.length ? { next: [again()], ifYes: again() } : {}) };
   }
 
-  const none = (row: Row, state: LanguageState, missing?: string[]): Language =>
-    ({ id: row.id, language: row.language, state, why: null, version: null, device: null, seconds: null, answers: 0, wrong: 0, new_kernel: false, ...(missing ? { missing } : {}) });
+  const none = (row: Row, state: LanguageState, missing?: string[], passed: string[] = []): Language =>
+    ({ id: row.id, language: row.language, state, why: null, version: null, device: null, seconds: null, answers: 0, wrong: 0, new_kernel: false, ...(missing ? { missing } : {}), ...(passed.length ? { in_project: passed } : {}) });
   if (!io.json && here.length) io.err(["This starts, one after the other, on this machine:", ...planText(plans), useText(site.use, io.tty?.err)].join("\n"));
-  const all: Language[] = plans.filter(q => q.missing.length).map(q => none(q.row, "not_found", q.missing));
+  const all: Language[] = plans.filter(q => q.missing.length).map(q => none(q.row, "not_found", q.missing, q.passed));
   let later: Row[] = [];
   const running: number[] = [];
   if (here.length) {
@@ -458,7 +489,7 @@ export async function runGpuTest(p: Parsed, io: Io, d: GpuTestDeps = {}): Promis
   }
   const order = (l: Language): number => wanted.findIndex(r => r.id === l.id);
   all.sort((a, b) => order(a) - order(b));
-  const { chip, says } = verdict(all, later, platform === "win32" && findTool({ names: ["cl"] }, env, platform) === null, site), { gpu, use } = site;
+  const { chip, says } = verdict(all, later, platform === "win32" && findTool({ names: ["cl"] }, env, platform) === null, site, passedText(plans)), { gpu, use } = site;
   const data = { schema: "rightnow-gpu-test.v1", dry_run: false, chip, says, gpu: gpu && { vendor: gpu.vendor, name: gpu.name, count: gpu.count, memory_gb: gpu.memory_gb, ...(gpu.addressing_mode && { addressing_mode: gpu.addressing_mode }) }, ...site.said, gpu_use: use,
     languages: all, left: later.map(r => r.id), ...(running.length ? { still_running: running } : {}) };
   const seen = all.filter(l => l.state !== "not_found"), gone = all.filter(l => l.state === "not_found");

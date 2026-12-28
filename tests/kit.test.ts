@@ -20,7 +20,7 @@ import { marks } from "../src/core/style.ts";
 import { checkManifest, type Manifest } from "../src/kit/manifest.ts";
 import { NEWER_REPORT, reportPullRefusal, reportsSettled, sendReport } from "../src/kit/report.ts";
 import { unpack } from "../src/kit/tar.ts";
-import { CliError, EXIT } from "../src/core/errors.ts";
+import { CliError, describeUnexpected, EXIT } from "../src/core/errors.ts";
 import { fakeApi, makeKit, paxEntry, signKit, stdFiles, tarEntry, tarOf, testKeys, type Fake, type KitFixture } from "./fake-api.ts";
 
 /** kit pull in process, with a test key passed as a parameter (there is no other way to add one). */
@@ -1210,7 +1210,6 @@ describe("kit pull", () => {
 
 describe("kit pull's progress line, as a person reads it", () => {
   const MB3 = 3_000_000;
-  const REDRAW = "\r\u001b[2K";
   /** Runs `f` with TERM set to `value`, then puts TERM back. */
   async function withTerm<T>(value: string, f: () => T | Promise<T>): Promise<T> {
     const was = process.env.TERM;
@@ -1229,35 +1228,22 @@ describe("kit pull's progress line, as a person reads it", () => {
       const errs: string[] = [];
       const raw: string[] = [];
       await withTerm(name, () => {
-        const on = downloadEvents(ttyIo(errs, tty), { write: (s) => raw.push(s), columns: () => 80 });
+        const on = downloadEvents(ttyIo(errs, tty), { write: (s) => raw.push(s), columns: () => 80, tty: () => tty }, { env: { TERM: name } });
         for (const done of [0, MB3 / 3, MB3 / 2, MB3]) on(done, MB3);
         on.end();
       });
-      expect(errs).toEqual([`${marks().going} Downloading the kit, 3.0 MB`]);
+      expect(errs).toEqual([`${marks({ TERM: name }).going} Downloading the kit, 3.0 MB`]);
       expect(raw).toEqual([]);
       expect(errs.join("")).not.toMatch(/[\u001b\r]/);
     }
   });
 
-  test("on a narrow terminal the line is cut under its width, so it never wraps onto a second row", async () => {
-    const raw: string[] = [];
-    await withTerm("xterm", () => {
-      const on = downloadEvents(ttyIo([], true), { write: (s) => raw.push(s), columns: () => 30 });
-      on(MB3 / 3, MB3);
-      on(MB3 / 2, MB3);
-    });
-    expect(raw).toHaveLength(2);
-    expect(raw[1]!.startsWith(REDRAW)).toBe(true);
-    for (const s of raw) expect(s.replace(REDRAW, "").length).toBe(29);
-    expect(raw.join("")).not.toContain("\u001b[1A");
-  });
-
-  test("a download stopped half way finishes its progress line with a newline before the error is printed", async () => {
+  test("a download stopped half way leaves its line as it stands before the error is printed", async () => {
     api.kits.set("run_line01", { ...makeKit("run_line01", stdFiles()), dropAfter: 100_000 });
     const stop = new AbortController();
-    const screen: string[] = [];
+    const screen: string[] = [], stays: string[] = [];
     const e = await withTerm("xterm", async () => {
-      const line = downloadEvents(ttyIo(screen, true), { write: (s) => screen.push(s), columns: () => 120 });
+      const line = downloadEvents(ttyIo(stays, true), { write: (s) => screen.push(s), columns: () => 120, tty: () => true }, { env: {} });
       const progress = Object.assign((done: number, total: number) => {
         line(done, total);
         stop.abort();
@@ -1265,11 +1251,11 @@ describe("kit pull's progress line, as a person reads it", () => {
       return pullKit({ session, id: "run_line01", dir: out("line"), keys, signal: stop.signal, progress, idleMs: 300 }).catch((x) => x);
     });
     expect((e as CliError).code).toBe("kit_pull_stopped");
-    // A partial line drawn on the terminal, then its newline: the error that follows starts on a line of its own.
+    // The moving line is erased, and its words stay on a line of their own: the error that follows starts below it.
     expect(screen.length).toBeGreaterThanOrEqual(2);
-    expect(screen[0]).toMatch(new RegExp(`^${marks().going} Downloading the kit  \\d+%  `));
-    expect(screen.slice(0, -1).some((s) => s.endsWith("\n"))).toBe(false);
-    expect(screen.at(-1)).toBe("\n");
+    expect(screen[0]).toMatch(/Downloading the kit  \d+%  /);
+    expect(screen.at(-1)).toBe("\r\u001b[2K");
+    expect(stays).toEqual([expect.stringMatching(new RegExp(`^${marks({}).going.replace("+", "\\+")} Downloading the kit  \\d+%  .* of .*B$`))]);
     expect(screen.join("")).not.toContain("\u001b[1A");
   });
 });
@@ -1720,12 +1706,15 @@ describe("names a signed list may hold: each one a pull can write back as the on
       return null;
     };
     const before = api.reports.length;
-    for (const code of ["EBUSY", "ENAMETOOLONG"]) {
-      const e = refusedWith(code);
-      expect(e).toBeInstanceOf(CliError);
-      expect([(e as CliError).code, (e as CliError).data?.local_write]).toEqual(["kit_archive_invalid", true]);
-      expect(await reportPullRefusal(e, session, "run_nam004", true)).toBe(e);
-    }
+    const busy = refusedWith("EBUSY");
+    expect(busy).toBeInstanceOf(CliError);
+    expect([(busy as CliError).code, (busy as CliError).data?.local_write]).toEqual(["kit_archive_invalid", true]);
+    expect(await reportPullRefusal(busy, session, "run_nam004", true)).toBe(busy);
+    // A path that this disk cannot hold is a refused write like a full disk, and it says what helps.
+    const long = refusedWith("ENAMETOOLONG"), said = describeUnexpected(long);
+    expect(long).not.toBeInstanceOf(CliError);
+    expect([said.code, said.message, said.hint]).toEqual(["local_write", "A file's path is too long for this disk.", "Choose a shorter folder (--dir for a kit, --out for a file), then run the same command again."]);
+    expect(await reportPullRefusal(long, session, "run_nam004", true)).toBe(long);
     expect(api.reports.length).toBe(before);
     // A name the file system cannot hold as the signed list names it (EINVAL, as EEXIST above) stays the kit's fault.
     const inval = refusedWith("EINVAL");

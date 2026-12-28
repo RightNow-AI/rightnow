@@ -6,7 +6,7 @@ import { describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { NPM_PACKAGE, PYPI_PACKAGE } from "../src/core/packages.ts";
-import { packageReadme } from "../scripts/package-readme.ts";
+import { FIRST_LINES, packageReadme } from "../scripts/package-readme.ts";
 
 const ROOT = join(import.meta.dir, "..");
 
@@ -89,4 +89,12 @@ describe("install names", () => {
     const hits = texts.flatMap(([name, text]) => bareLines(text).map((h) => `${name}:${h}`));
     expect(hits).toEqual([]);
   });
+});
+
+it("whoever opens the README or a registry page first reads whose it is, the one line and the sign-in, in the same words", () => {
+  for (const text of [readFileSync(join(ROOT, "README.md"), "utf8"), packageReadme({ version: "0.1.4", pypi: true })]) {
+    const at = text.replace(/\r\n/g, "\n").split("\n").indexOf(FIRST_LINES);
+    expect(at).toBeGreaterThan(2);
+    expect(at).toBeLessThan(9);
+  }
 });

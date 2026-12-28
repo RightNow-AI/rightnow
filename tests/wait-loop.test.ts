@@ -1,3 +1,4 @@
+import { withPollClock } from "./poll-clock.ts";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -195,7 +196,7 @@ describe("only a recognized owner step can prompt the person", () => {
     try {
       const io = ioFor();
       const began = Date.now();
-      const r = (await runIn(f.url, [id, "--wait", "--until", "done", "--timeout", "60"], io)) as Result;
+      const r = (await withPollClock(() => runIn(f.url, [id, "--wait", "--until", "done", "--timeout", "60"], io), elapsed => expect(elapsed).toBeLessThan(40_000))) as Result;
       expect(Date.now() - began).toBeLessThan(40_000);
       expect(r).toMatchObject({ exit: "payment", data: { id, outcome: "review", review_required: true, settled: false } });
       expect(r.next).toBeUndefined();
@@ -210,7 +211,7 @@ describe("only a recognized owner step can prompt the person", () => {
     api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: step("sign_contract", "owner") });
     try {
       const io = ioFor();
-      const r = (await runIn(api.url, [id, "--wait", "--until", "done", "--timeout", "1"], io)) as Result;
+      const r = (await withPollClock(() => runIn(api.url, [id, "--wait", "--until", "done", "--timeout", "1"], io))) as Result;
       expect(r.human).toBeUndefined();
       expect(r.data).toMatchObject({ id, outcome: "timeout", settled: false });
       const settings = waitSettings(r.next?.at(-1));
@@ -224,7 +225,7 @@ describe("only a recognized owner step can prompt the person", () => {
       expect(watched.lines.join("\n")).not.toContain("Your step:");
       api.runAnswers.set(id, { state: "waiting", kit_state: "locked", waiting_on: "payment", step: null });
       const older = ioFor();
-      const missing = (await runIn(api.url, [id, "--wait", "--until", "done", "--timeout", "1"], older)) as Result;
+      const missing = (await withPollClock(() => runIn(api.url, [id, "--wait", "--until", "done", "--timeout", "1"], older))) as Result;
       expect(missing.data).toMatchObject({ id, outcome: "timeout", settled: false });
       expect(missing.human).toBeUndefined();
       expect(older.lines.join("\n")).not.toContain("Your step:");
@@ -349,7 +350,7 @@ describe("a run RightNow says nothing moves any more, in a state this CLI does n
       // Over MCP an agent that calls again while data.settled is false stops here.
       process.env.RIGHTNOW_API_URL = api.url;
       process.env.RIGHTNOW_TOKEN = TOKEN;
-      const m = (await callTool(find(["run"])!.cmd, { id, wait: true, until: "done" }, { waitCapS: 20 })) as any;
+      const m = (await withPollClock(() => callTool(find(["run"])!.cmd, { id, wait: true, until: "done" }, { waitCapS: 20 }))) as any;
       expect(m.structuredContent.data).toMatchObject({ outcome: "still", settled: true });
       expect(m.structuredContent.next).toBeUndefined();
     } finally {
@@ -582,9 +583,9 @@ describe("a later wait reads on where the last one stopped", () => {
     const current = spyOn(auth, "current").mockResolvedValue(saved);
     try {
       const run = find(["run"])!.cmd;
-      await callTool(run, { id, wait: true, until: "done" }, { waitCapS: 20 });
+      await withPollClock(() => callTool(run, { id, wait: true, until: "done" }, { waitCapS: 20 }));
       expect(f.afters).toEqual([null, "c1", "c2", "c3"]);
-      await callTool(run, { id, wait: true, until: "done" }, { waitCapS: 20 });
+      await withPollClock(() => callTool(run, { id, wait: true, until: "done" }, { waitCapS: 20 }));
       // The second call starts at the end the first one reached: one read, from c3.
       expect(f.afters.slice(4)).toEqual(["c3"]);
     } finally {
@@ -603,7 +604,7 @@ describe("a quote that ended before it was paid", () => {
     // An existing sign-in can still report the request scope. This does not
     // establish that a new request can be made with that sign-in.
     const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "cfg-qend"), RIGHTNOW_TOKEN: "" };
-    expect((await cli(["login", "--request", "--json"], cfg)).doc.data?.state).toBe("pending");
+    expect((await cli(["login", "--wait", "0", "--request", "--json"], cfg)).doc.data?.state).toBe("pending");
     api.approve();
     expect((await cli(["login", "--request", "--json"], cfg)).doc.data?.state).toBe("signed_in");
     const w = await cli(["run", id, "--wait", "--until", "done", "--json"], cfg);
@@ -637,7 +638,7 @@ describe("a quote that ended before it was paid", () => {
     const oldSlug = api.meSlug;
     try {
       api.meSlug = "example";
-      const fresh = await cli(["login", "--new", "--request", "--workspace", api.meSlug, "--json"], cfg);
+      const fresh = await cli(["login", "--wait", "0", "--new", "--request", "--workspace", api.meSlug, "--json"], cfg);
       expect(fresh.doc.data).toMatchObject({ state: "pending", new_code: true });
       const wait = personWait(fresh.doc).argv;
       expect(wait).toContain("--request");

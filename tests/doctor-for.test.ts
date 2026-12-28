@@ -34,7 +34,7 @@ const B200: Report = {
   gpus: Array.from({ length: 8 }, (_, index) => ({ index, memory_used_mib: 0, busy: false })),
   free_gpus: [0, 1, 2, 3, 4, 5, 6, 7],
 };
-const roomy = () => ({ bavail: 1024 * 1024 * 1024, bsize: 4096 });
+const roomy = () => ({ bavail: 4096, bsize: 1e9 });
 const full = () => ({ bavail: 0, bsize: 4096 });
 
 /** A model in a cache under `hub`, as the hub's own download lays it out: refs/main, one snapshot, its files. */
@@ -291,6 +291,22 @@ describe("what calls the model", () => {
     expect([ready("org/text", bare, { library }).library, ready("org/speech", B200).ways]).toEqual([undefined, undefined]);
   });
 
+  test("a python3 that is not started and whose files say nothing is not read as one without the library", async () => {
+    const hf = join(dir, "hf-unread"), env = { HF_HOME: hf }, bin = join(dir, "shims"), exe = `python3${process.platform === "win32" ? ".exe" : ""}`;
+    lay(join(hf, "hub"), "org/speech", { "config.json": '{"architectures": ["AnyForSpeechSeq2Seq"]}', "model.safetensors": "w" });
+    // What a manager of Python versions lays on PATH: a small program that starts the real one.
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, exe), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const path = process.env.PATH;
+    process.env.PATH = bin;
+    try { expect(await readLibrary("transformers")).toBeUndefined(); } finally { process.env.PATH = path; }
+    const f = readyFor("org/speech", { ...B200, engine: null }, { env, statfs: roomy, home, library_unread: "transformers" });
+    expect(f).toMatchObject({ verdict: "ready", fix_first: null, library_unread: "transformers" });
+    for (const part of ["did not start the python3 here", "do not say whether it has transformers", "python3 -m pip show transformers"]) expect(readyText(f)).toContain(part);
+    expect(readyText(f)).toContain("python    transformers, not read");
+    expect(readyText(f)).not.toContain("Nothing that calls");
+  });
+
   test("the library is looked up by what its installer wrote, by the name alone, and nothing of it is imported", async () => {
     const seen: string[][] = [], says = (out: string, ok = true) => readLibrary("transformers", argv => { seen.push(argv); return { ok, out }; });
     expect([await says("4.57.1"), await says(""), await says("4.57.1", false), await says("read this now")]).toEqual(["4.57.1", null, null, null]);
@@ -344,7 +360,7 @@ describe("rightnow doctor --for through the binary", () => {
     expect(r.code).toBe(0);
     expect(r.doc.data.for).toBeUndefined();
     // Where runs on a person's own computer are open, a system that cannot be lent says so beside it.
-    expect(Object.keys(r.doc.data).filter(k => !(k === "own_run" && ownRunsOpen())).sort()).toEqual(["checks", "engine", "free_gpus", "gpu", "gpus", "os"]);
+    expect(Object.keys(r.doc.data).filter(k => !(k === "own_run" && ownRunsOpen())).sort()).toEqual(["checks", "engine", "free_gpus", "gpu", "gpus", "os", "signed_in", "today"]);
     // The platform id stays as it is read: only the person's row names the system.
     expect(r.doc.data.os).toBe(process.platform);
     expect(r.doc.data.checks.find((c: { id: string }) => c.id === "os").value).toBe(process.platform);
@@ -369,7 +385,7 @@ describe("rightnow doctor as a person reads it", () => {
     ];
     for (const [gb, state, result, value] of cases) {
       const run: Run = ([command]) => command === "df" && gb !== null
-        ? { ok: true, out: `header\nfixture 0 0 ${Math.floor(gb * 1024 ** 2)} 0% /private-path\n` }
+        ? { ok: true, out: `header\nfixture 0 0 ${Math.floor(gb * 1e9 / 1024)} 0% /private-path\n` }
         : { ok: false, out: "header\nfixture 0 0 999999999 0% /private-path\n" };
       const report = await doctor(run, () => false, undefined, "linux");
       const disk = report.checks.find(c => c.id === "disk")!;
@@ -431,8 +447,8 @@ describe("rightnow doctor as a person reads it", () => {
     };
     expect(doctorText(bare).split("\n")).toEqual([
       "This machine  (read here, nothing sent)",
-      `  ${m.failed} os        macOS          a kit runs on Linux, ordering works here`,
-      `  ${m.failed} gpu       -              no Apple chip read`,
+      `  ${m.going} os        macOS          a kit runs on Linux, ordering works here`,
+      `  ${m.going} gpu       -              no Apple chip read`,
       `  ${m.done} engine    sglang 0.4.10  from the python3 on PATH`,
       `  ${m.done} systemd   -              not needed`,
       `  ${m.wait} disk      12 GB free     home disk only`,
@@ -440,7 +456,7 @@ describe("rightnow doctor as a person reads it", () => {
       "50 GB is a rough guide. Check free space on the drives for your kit and model.",
       "These kit checks do not block a benchmark on a running endpoint.",
       "With permission, inspect it with rightnow detect --url URL.",
-      "2 pass, 2 warn, 2 fail",
+      "2 pass, 2 warn, 0 fail",
     ]);
     for (const l of [...doctorText(linux).split("\n"), ...doctorText(bare).split("\n")]) expect(l.length).toBeLessThanOrEqual(80);
   });
@@ -461,12 +477,28 @@ describe("rightnow doctor as a person reads it", () => {
       free_gpus: null,
     };
     expect(doctorText(laptop).split("\n").slice(1, 4)).toEqual([
-      `  ${m.failed} os     Windows   a kit runs on Linux, ordering works here`,
-      `  ${m.wait} gpu    -         no NVIDIA or AMD GPU read`,
+      `  ${m.going} os     Windows   a kit runs on Linux, ordering works here`,
+      `  ${m.going} gpu    -         no NVIDIA or AMD GPU read`,
       `  ${m.done} user   not root`,
     ]);
     // A platform with no plain name shows as it is read.
-    expect(doctorText({ ...laptop, os: "freebsd", checks: [{ ...laptop.checks[0]!, value: "freebsd" }] }).split("\n")[1]).toBe(`  ${m.failed} os   freebsd  a kit runs on Linux, ordering works here`);
+    expect(doctorText({ ...laptop, os: "freebsd", checks: [{ ...laptop.checks[0]!, value: "freebsd" }] }).split("\n")[1]).toBe(`  ${m.going} os   freebsd  a kit runs on Linux, ordering works here`);
+  });
+
+  test("the red cross is for what is broken and can be mended here: a GPU whose driver does not answer, never another system or no GPU", () => {
+    const m = marks();
+    const gpu = { id: "gpu", state: "false", result: "fail", value: null, why: "No GPU was read." } as const, engine = { id: "engine", state: "unknown", result: "warn", value: null, why: "None." } as const;
+    const python = { id: "python3", state: "false", result: "fail", value: null, why: "python3 --version failed." } as const;
+    const at = (more: Partial<Report>, ...checks: Report["checks"]): string[] => doctorText({ os: "linux", gpu: null, engine: null, gpus: null, free_gpus: null, checks, ...more }).split("\n");
+    // Nothing is broken on a computer without a GPU and an engine: no row is an error, and none is counted as one.
+    const none = at({}, gpu, engine);
+    expect(none.slice(1, 3).map(l => l.trim()[0])).toEqual([m.going, m.going]);
+    expect(none.at(-1)).toBe("0 pass, 0 warn, 0 fail");
+    // The card is there and nothing answers for it, or a program that a kit starts with is missing: that is mended here.
+    expect(at({ gpu_without_driver: { maker: "newmaker", count: 2 } } as unknown as Partial<Report>, gpu)[1]!.trim()[0]).toBe(m.failed);
+    expect(at({}, python)[1]!.trim()[0]).toBe(m.failed);
+    // An engine that is there and did not say its version is a warning, as before.
+    expect(at({}, { ...engine, value: "vllm" })[1]!.trim()[0]).toBe(m.wait);
   });
 
   /** A Linux box of 8 GPUs of one name, `busy` of them serving, the engine not on PATH and root: the widest rows doctor draws. */
@@ -490,7 +522,7 @@ describe("rightnow doctor as a person reads it", () => {
     const m = marks();
     const b200 = doctorText(box("NVIDIA B200", 179, "sm_100", 8)).split("\n");
     expect(b200[2]).toBe(`  ${m.wait} gpu       8x NVIDIA B200  179 GB each, sm_100, all 8 in use`);
-    expect(b200[3]).toBe(`  ${m.wait} engine    -               no vllm or sglang on PATH`);
+    expect(b200[3]).toBe(`  ${m.going} engine    -               no vllm or sglang on PATH`);
     const h100 = doctorText(box("NVIDIA H100 80GB HBM3", 80, "sm_90", 8)).split("\n");
     expect(h100[2]).toBe(`  ${m.wait} gpu       8x NVIDIA H100 80GB HBM3  80 GB each, sm_90, all 8 in use`);
     // More than two busy and not all of them: a count, never the whole list.
@@ -501,7 +533,7 @@ describe("rightnow doctor as a person reads it", () => {
       `  ${m.wait} gpu       8x NVIDIA RTX PRO 6000 Blackwell Server Edition`,
       "              96 GB each, sm_120, all 8 in use",
       // The other rows keep their own short value column: the long name does not push them along.
-      `  ${m.wait} engine    -              no vllm or sglang on PATH`,
+      `  ${m.going} engine    -              no vllm or sglang on PATH`,
     ]);
     // A name at the 64 characters doctor keeps is cut to fit, its end shown as "...". The whole name stays in the data.
     const longest = box("X".repeat(64), 96, "sm_120", 2);
@@ -513,7 +545,7 @@ describe("rightnow doctor as a person reads it", () => {
     laptop.gpu = { ...laptop.gpu!, count: 1 };
     const one = doctorText(laptop).split("\n");
     expect(one[2]).toBe(`  ${m.wait} gpu       1x NVIDIA GeForce RTX 5090 Laptop GPU  24 GB, sm_120, GPU 0 in use`);
-    expect(one[3]).toBe(`  ${m.wait} engine    -                                      no vllm or sglang on PATH`);
+    expect(one[3]).toBe(`  ${m.going} engine    -                                      no vllm or sglang on PATH`);
     for (const l of [...b200, ...h100, ...rtx, ...cut, ...one]) expect([...l].length).toBeLessThanOrEqual(80);
   });
 
@@ -537,7 +569,7 @@ describe("free disk as doctor --for reads it", () => {
     const hf = join(dir, "hf-tiny-disk"), home = join(dir, "tiny-home");
     mkdirSync(home);
     lay(join(hf, "hub"), "org/tiny-disk", { "config.json": "{}", "model.safetensors": "w" });
-    for (const left of [0, 1, 4096, Math.floor(1024 ** 3 / 10), Math.ceil(1024 ** 3 / 10), null]) {
+    for (const left of [0, 1, 4096, 1e8 - 1, 1e8, null]) {
       const f = readyFor("org/tiny-disk", B200, { env: { HF_HOME: hf }, home, statfs(p) {
         if (p !== home) return { bavail: 1, bsize: 4096 };
         if (left === null) throw new Error("unavailable");
@@ -554,7 +586,7 @@ describe("free disk as doctor --for reads it", () => {
         expect(row).toContain("cache under 0.1 GB free, home folder 0 GB free");
       } else {
         expect(f.disk.home_free_gb).toBeGreaterThan(0);
-        expect(row).toContain(left < 1024 ** 3 / 10 ? "under 0.1 GB free for the cache and the home folder" : "home folder 0.1 GB free");
+        expect(row).toContain(left < 1e8 ? "under 0.1 GB free for the cache and the home folder" : "home folder 0.1 GB free");
       }
     }
   });
@@ -564,7 +596,7 @@ describe("free disk as doctor --for reads it", () => {
     const hf = join(dir, "hf-disk");
     lay(join(hf, "hub"), "org/whole", { "config.json": "{}", "model.safetensors": "w" });
     const home = join(import.meta.dir, "..");
-    const free = (gb: number) => () => ({ bavail: Math.floor((gb * 1024 ** 3) / 4096), bsize: 4096 });
+    const free = (gb: number) => () => ({ bavail: Math.floor(gb * 1e6), bsize: 1000 });
     const f = readyFor("org/whole", B200, { env: { HF_HOME: hf }, statfs: free(49.625), home });
     expect(f.disk).toEqual({ rule_gb: 50, cache_free_gb: 49.6, home_free_gb: 49.6, ok: false });
     expect(f.fix_first).toBeNull();
@@ -594,7 +626,7 @@ describe("free disk as doctor --for reads it", () => {
     const hf = join(dir, "hf-separate"), home = join(dir, "small-home"), kit = join(dir, "kit destination");
     for (const folder of [home, kit]) mkdirSync(folder);
     lay(join(hf, "hub"), "org/local", { "config.json": "{}", "model.safetensors": "w" });
-    for (const space of [null, 0, 1, 3 * 1024 ** 3, 1024 ** 4]) {
+    for (const space of [null, 0, 1, 3e9, 1e12]) {
       const seen: string[] = [];
       const f = readyFor("org/local", B200, { env: { HF_HOME: hf }, home, kitDir: kit, statfs(p) {
         seen.push(p);
@@ -602,11 +634,11 @@ describe("free disk as doctor --for reads it", () => {
           if (space === null) throw new Error("unavailable");
           return { bavail: space, bsize: 1 };
         }
-        return p === home ? { bavail: 10, bsize: 1024 ** 3 } : roomy();
+        return p === home ? { bavail: 10, bsize: 1e9 } : roomy();
       } });
       expect(seen.filter(p => p === kit)).toHaveLength(1);
       expect(f.disk).toMatchObject({ home_free_gb: 10, cache_free_gb: 4096, kit_free_bytes: space,
-        kit_free_gb: space === null ? null : space / 1024 ** 3 });
+        kit_free_gb: space === null ? null : space / 1e9 });
       expect(f.fix_first).toBe(space === 0 ? "disk_low" : null);
       expect(readyText(f)).toContain("kit disk");
       if (space === null) expect(readyText(f)).toContain("not read");
@@ -798,7 +830,9 @@ describe("a Mac", () => {
     const said = argv.at(-1) === "machdep.cpu.brand_string" ? chip : argv.at(-1) === "hw.memsize" ? bytes : null;
     return { ok: said !== null, out: said ?? "" };
   };
-  const today = "Checks and orders work from this Mac, but no run starts on its chip today.";
+  const fallback = "Check this computer's GPU with rightnow check ORG/NAME --gpu here.";
+  const elsewhere = "On Linux with an NVIDIA GPU, run rightnow check ORG/NAME --gpu here.";
+  const today = ownRunsOpen() ? `This computer runs macOS, and no run starts on it yet. ${elsewhere}` : fallback;
   const read = (run: Run) => doctor(run, () => false, undefined, "darwin");
   const gpuOf = (r: Report) => r.checks.find(c => c.id === "gpu")!;
 
@@ -813,14 +847,14 @@ describe("a Mac", () => {
     const own = await read(mac("Apple M2 Pro\n", "34359738368\n")), lines = doctorText({ ...own, checks: own.checks.filter(c => ["os", "gpu", "engine", "systemd"].includes(c.id)) }).split("\n");
     expect(lines).toEqual([
       "This machine  (read here, nothing sent)",
-      `  ${m.wait} os        macOS            a kit runs on Linux, ordering works here`,
+      `  ${m.going} os        macOS            a kit runs on Linux, ordering works here`,
       `  ${m.wait} gpu       1x Apple M2 Pro  32 GB shared with the computer`,
-      `  ${m.wait} engine    -                no vllm or sglang on PATH`,
+      `  ${m.going} engine    -                no vllm or sglang on PATH`,
       `  ${m.done} systemd   -                not needed`,
-      today,
+      ...today.split(/(?<=\.) /),
       "These kit checks do not block a benchmark on a running endpoint.",
       "With permission, inspect it with rightnow detect --url URL.",
-      "1 pass, 3 warn, 0 fail",
+      "1 pass, 1 warn, 0 fail",
     ]);
     expect(doctorText(r)).toContain("gpu       1x Apple M2 Pro (Virtual)\n              14 GB shared with the computer\n");
     for (const l of [r, own].flatMap(x => doctorText(x).split("\n"))) expect(l.length, l).toBeLessThanOrEqual(80);
@@ -869,10 +903,10 @@ describe("a Mac", () => {
           expect([r.own_run?.open, gpuOf(r).why]).toEqual([false, `32 GB shared with the computer. ${r.own_run!.says}`]);
           expect(says.join(" ")).toContain(r.own_run!.says.split(". ")[0]!);
         }
-        expect((await at(others)).says).toContain(today);
+        expect((await at(others)).says).toContain(elsewhere);
         // A release that holds no list says what it said before.
         const none = await at(undefined);
-        expect([none.r.own_run, gpuOf(none.r).why, none.says.includes(today)]).toEqual([undefined, `32 GB shared with the computer. ${today}`, true]);
+        expect([none.r.own_run, gpuOf(none.r).why, none.says.includes(fallback)]).toEqual([undefined, `32 GB shared with the computer. ${fallback}`, true]);
       }
     } finally { OWN_ROAD.roads = roads; OWN_ROAD.open = open; }
   });

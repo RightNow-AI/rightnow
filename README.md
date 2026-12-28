@@ -2,6 +2,8 @@
 
 Optimize any AI model on any chip, down to the GPU kernel, from your coding agent: the RightNow command line and MCP server. The command orders kernels generated for your model, pulls them and checks every file. What wins is yours to keep.
 
+This is RightNow AI's own command line, `rightnow`. Install it with one line. On Linux, macOS or Git Bash: `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`. On Windows, in PowerShell: `irm https://www.rightnowai.co/cli/install.ps1 | iex`. The installer checks RightNow's signature on the release before it puts a file in place. Another program on the computer can also be named `rightnow`. The installer never overwrites it, says so and prints the full path of this one. Then sign in with `rightnow login`.
+
 - Work in a terminal or give your coding agent the dashboard prompt. For MCP setup, see [Start here](#start-here).
 - Record timings, token counts and engine details without saving prompts or answers.
 - Verify the kit on your GPUs. Start the service separately.
@@ -32,6 +34,8 @@ npm install -g rightnow-cli
 ```
 
 In PowerShell, type `npm.cmd` in place of `npm` if it lets no script run.
+
+In Linux inside Windows (WSL), use the Linux line above. The `npm` there can be Windows' own: it installs for Windows, and `rightnow` then says `node: not found`.
 
 Both scripts verify SHA256SUMS with the same pinned Ed25519 key before installing.
 PowerShell includes its own RFC 8032 check.
@@ -222,7 +226,7 @@ See the [command reference](docs/commands.md) for flags, error codes and exits.
 - **Server keys** let machines install paid kits unattended. A workspace owner creates the key in the console. Set `RIGHTNOW_TOKEN` from your deployment secret store. Never put the key on a command line. The machine can download, check and verify paid kits. Login reports the key instead of signing in. It cannot order, pay, read runs or send results.
 - For separate workspaces, set `RIGHTNOW_CONFIG_DIR` in each shell to a distinct full path. Each folder holds one sign-in and has its own keychain entry. Logging out of one leaves the others signed in.
 
-**Agent shells** default to JSON with `CLAUDECODE=1` or `AI_AGENT` set. Bare `rightnow --version` prints text. Use `--human` for text, `NO_COLOR=1` to disable colour and `RIGHTNOW_NO_BROWSER=1` for a device code.
+**Agent shells** default to JSON with `CLAUDECODE=1`, `AI_AGENT` or another coding agent's own mark set and stdout not a terminal. In a terminal, an agent passes `--json`. Bare `rightnow --version` prints text. Use `--human` for text, `NO_COLOR=1` to disable colour and `RIGHTNOW_NO_BROWSER=1` for a device code.
 
 **What goes where**
 

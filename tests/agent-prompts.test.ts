@@ -119,7 +119,7 @@ describe("agent_review_prompt and agent_continue_prompt", () => {
     expect(code).toContain("show me the new human.say word for word");
     // The wait is the one the sign-in's own result names: a code shown after a browser that did not start keeps its flags.
     expect(code).toContain("While data.state is pending");
-    expect(code).toContain("run the latest human.after_they_pressed unchanged");
+    expect(code).toContain("with next, run it unchanged in the same turn. Without next, write the person its link or code");
     expect(prompt).not.toMatch(/login --wait/);
   });
 

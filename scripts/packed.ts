@@ -1,6 +1,6 @@
 /**
- * The packed twin of a release's program: `<file>.gz`, gzip of exactly the program, listed in SHA256SUMS beside it from the
- * first release after 2.6.31. install.sh and install.ps1 take it from an official release when its signature holds, so less
+ * The packed twin of a release's program is `<file>.gz`, gzip of exactly the program. SHA256SUMS first listed these for
+ * Linux and Windows in 2.6.32. install.sh and install.ps1 take it from an official release when its signature holds, so less
  * than half has to arrive, and hold what comes out to the program's own line. The programs themselves stay on the host:
  * every installer of an earlier release, a mirror and a machine without gzip read those.
  *

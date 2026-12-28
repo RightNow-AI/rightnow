@@ -21,7 +21,8 @@ import { readStep, STEP_SCHEMA, type StepManifest } from "./step.ts";
 import { RETRY_MOST_S, sleep } from "../core/clock.ts";
 import { beside, liveLine } from "../core/live.ts";
 import { clock } from "./step-time.ts";
-import { gpuUuid, heldOnly, inventoryIncludes, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
+import { sharedGpuFile, systemHere, WSL_ROAD } from "../own/able.ts";
+import { gpuUuid, heldOnly, inventoryIncludes, selectedGpu, toolLeft, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
 import { HOME_FILE, kitFolder, pullBeside, resolveKitDir } from "./home.ts";
 import { LOG_MAX, type KitWatch } from "./on.ts";
@@ -1597,11 +1598,11 @@ export function failedProgram(end: ReturnType<typeof detachedEnd>): boolean {
 export const ALLOW_UNREAD_FLAG = "--allow-unread-gpus";
 
 /** gpu_unread's hint: the step `again` with the flag, as the person types it (an agent runs it only with their yes). */
-export function unreadHint(again: Next): string {
+export function unreadHint(again: Next, tool: readonly string[] | null = null): string {
   const argv = again.argv.at(-1) === "--json" ? again.argv.slice(0, -1) : again.argv;
   // A server runs in the person's own terminal, and there never with --json.
   const serve = argv[1] === "kit" && argv[2] === "serve", anyway = nextLine({ ...again, argv: [...argv, ALLOW_UNREAD_FLAG, "--json"] }, !serve);
-  return `Nothing was started. Check nvidia-smi, amd-smi or rocm-smi. If no engine serves on these GPUs, start it anyway: ${anyway}`;
+  return `Nothing was started. ${tool?.join(" ") ?? "Check nvidia-smi, amd-smi or rocm-smi."} If no engine serves on these GPUs, start it anyway: ${anyway}`;
 }
 
 /** A detached verify of another kit, or one the step itself did not start, is using the GPUs: refused. */
@@ -1711,8 +1712,9 @@ export function markGone(mark: string, space = pidSpace()): boolean {
 }
 
 /** Serialize discovery before a signed link is issued. Keep the existing per-kit
- * lock inside a download, so older clients and updates still share its lock. */
-export async function withRunPullLock<T>(dir: string, id: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+ * lock inside a download, so older clients and updates still share its lock.
+ * Tests can observe a renewal sooner by supplying a shorter pulseMs. */
+export async function withRunPullLock<T>(dir: string, id: string, fn: () => Promise<T>, signal?: AbortSignal, pulseMs = 5_000): Promise<T> {
   if (!ID.test(id)) throw new CliError("usage", "That is not a run id.", "usage");
   const name = createHash("sha256").update("rightnow:pull-run:v1\0").update(id).digest("hex");
   const path = join(dir, `.rightnow-run-${name}.lock`);
@@ -1755,7 +1757,7 @@ export async function withRunPullLock<T>(dir: string, id: string, fn: () => Prom
       const pulse = setInterval(() => {
         const now = new Date();
         try { futimesSync(fd, now, now); } catch { /* No new request on a failed write. */ }
-      }, 5_000);
+      }, pulseMs);
       try { return await fn(); } finally { clearInterval(pulse); }
     } finally {
       closeSync(fd);
@@ -2277,7 +2279,7 @@ export function requireGpuCount(machine: Pick<Report, "gpu" | "gpus">, need: num
  * step in between. A verify started in the background is another process, which gpuSteps cannot count: its record
  * refuses it the same way.
  */
-export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, env: Env, again: Next, allowUnread = false, shared = false): void {
+export function gpuGuard(machine: Pick<Report, "gpu" | "gpus" | "gpu_tool">, need: number, env: Env, again: Next, allowUnread = false, shared = false): void {
   requireGpuCount(machine, need);
   if (gpuSteps > 0) {
     throw new CliError("gpu_busy", "Another kit step this rightnow process started is using the GPUs, so the kit's engine was not started.", "machine", "Wait for that step to end, then run this again. One kit step runs on the GPUs at a time.", { data: { needs: need } });
@@ -2294,7 +2296,7 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
   const gpus = scope ?? machine.gpus;
   if (!gpus) {
     if (allowUnread) return;
-    throw new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine", unreadHint(again), { data: { needs: need } });
+    throw new CliError("gpu_unread", "This machine's GPU use could not be read, so RightNow cannot tell if an engine is serving on them.", "machine", unreadHint(again, machine.gpu ? null : toolLeft(machine.gpu_tool)), { data: { needs: need } });
   }
   const busy = gpus.filter((g) => g.busy).map((g) => g.index);
   if (busy.length === 0) return;
@@ -2307,7 +2309,7 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
   // A screen holds memory all day, and at home nearly every card has one. Nobody but the person can tell it from an engine in
   // a container. A machine with enough other free GPUs is sent to those, as before.
   const held = (chosen?.cards ?? gpus).filter(g => g.busy);
-  if (free.length < need && held.every(heldOnly)) {
+  if (free.length < need && held.every(heldOnly) && !(WSL_ROAD.open && systemHere().inWindows)) {
     if (allowUnread) return;
     const most = held.reduce((a, b) => (b.memory_used_mib > a.memory_used_mib ? b : a));
     throw new CliError("gpu_unread", `GPU ${most.index} already holds ${(most.memory_used_mib / 1024).toFixed(1)} GB, and nothing says what holds it. A screen does that, and so does an engine in a container.`, "machine", unreadHint(again), { data: { free_gpus: free, busy_gpus: busy, needs: need } });
@@ -2316,7 +2318,7 @@ export function gpuGuard(machine: Pick<Report, "gpu" | "gpus">, need: number, en
   // selection can use inside the original ROCR mask.
   const available = scope ? scope.flatMap((g, i) => g.busy ? [] : [i]) : free;
   const gpuWord = (n: number) => `${n} free GPU${n === 1 ? "" : "s"}`;
-  const hint =
+  const hint = sharedGpuFile() ? "Wait until all GPUs are free, then run the kit again." :
     free.length >= need
       ? `Run it on free GPUs: ${name}=${available.slice(0, need).join(",")} ${nextLine(again, true)}`
       : `The kit needs ${gpuWord(need)} and ${free.length} ${free.length === 1 ? "is" : "are"} free. Run it when enough are free, or on another computer with the same GPUs. What runs there may serve people: ask the person before anything stops.`;
@@ -2676,6 +2678,8 @@ export interface StepOptions {
   stopAfterMs?: number;
   /** Tests only: how long a check or a warm-up gets after an interrupt (ENGINE_STOP_MS). */
   engineStopMs?: number;
+  /** Tests only: grace after SIGTERM before the last SIGKILL. */
+  engineKillMs?: number;
   /** verify only: what doctor read of this machine (its GPU driver, engine and GPUs), kept beside the result (VerifyModel). */
   on?: Partial<VerifiedOn>;
   /** Recheck outstanding sends under the measurement lock, before replacing the saved result. */
@@ -2876,7 +2880,7 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       const gentle = o.engineStopMs ?? ENGINE_STOP_MS;
       hard ??= setTimeout(() => group(asked ? "SIGTERM" : "SIGKILL"), asked ? gentle : graceMs);
       // One that ignores both would hold this command and the GPU for good.
-      if (asked) last ??= setTimeout(() => group("SIGKILL"), gentle + 10_000);
+      if (asked) last ??= setTimeout(() => group("SIGKILL"), gentle + (o.engineKillMs ?? 10_000));
     };
     const limit = limitMs === null ? undefined : setTimeout(() => {
       timedOut = true;

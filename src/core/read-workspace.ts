@@ -2,10 +2,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { isModelId } from "../machine/hf.ts";
 import type { Command } from "../commands.ts";
-import { agentShell } from "./agent.ts";
+import { jsonByItself } from "./agent.ts";
 import { bool, str, type Parsed } from "./args.ts";
 import { retrySafe } from "./codes.ts";
-import { blocksRetry, CliError, isRunMismatch, isWorkspaceMismatch, usage } from "./errors.ts";
+import { blockedHere, blocksRetry, CliError, isBlockedHere, isRunMismatch, isWorkspaceMismatch, usage } from "./errors.ts";
 import { checkedRunSettings } from "./run-settings.ts";
 import type { Next } from "./output.ts";
 
@@ -20,9 +20,22 @@ const OTHER_WORKSPACE = "Keep your current sign-in. Check the original workspace
   "rightnow whoami shows the workspace of this sign-in. The same command without --workspace and --workspace-id reads there.";
 const LOCAL_WORKSPACE_HINT = "For a local preview you can omit both --workspace and --workspace-id. Keep --dry-run.";
 
+/** A key that somebody typed in the wrong place. What stands here is printed again in steps and hints, so such a one is refused and never shown. */
+const KEY = /^(?:rnkit|rncli|github_pat)_/i;
+/** A company's name can begin with these letters too ("sk-telecom"), and its workspace is in every step that is named here. So what stands behind them
+ *  tells a key: a capital letter in 16 signs or more (no slug has one), or a digit with 20 letters and digits in one piece, with a UUID, or in 40 signs with a piece of 12 that mixes both. */
+const MIXED_KEY = /^(?:sk|rk|pk|hf|gh[a-z]|xox[a-z])[-_](?:(?=.*[A-Z]).{16}|(?=.*[0-9])(?:.*[A-Za-z0-9]{20}|.*[0-9a-f]{8}-[0-9a-f]{4}-|(?=.*(?=[a-z]*[0-9])(?=[0-9]*[a-z])[a-z0-9]{12}).{40}))/;
+/** Beginnings that a name can have too: only with the length of a key behind them. */
+const LONG_KEY = /^(?:(?:at|rt|npm|r8|whsec)_|(?:nvapi|glpat)-|A[KS]IA(?=[A-Z0-9]{16})|AIza|(?:ops_)?eyJ)[A-Za-z0-9_-]{16}/;
+export const noKey = (flag: "workspace" | "workspace-id" | "expect-kit", v: string): void => {
+  if (KEY.test(v) || MIXED_KEY.test(v) || LONG_KEY.test(v)) throw usage(`--${flag} holds what looks like a key. It is not shown here, and nothing was sent.`,
+    flag === "expect-kit" ? "Use the exact kit ID returned by the run." : "rightnow whoami --json shows the workspace's slug and ID.");
+};
+
 export function pinOf(p: Parsed, mode?: "preview"): string | null {
   const v = str(p, "workspace");
   if (v === undefined) return null;
+  noKey("workspace", v);
   if (!SLUG.test(v)) throw mode === "preview"
     ? usage("--workspace needs a valid lowercase slug.", LOCAL_WORKSPACE_HINT)
     : usage("--workspace takes the workspace's slug: rightnow whoami --json shows it (data.workspace.slug).");
@@ -31,6 +44,7 @@ export function pinOf(p: Parsed, mode?: "preview"): string | null {
 
 export function expectedWorkspace(p: Parsed, mode?: "preview"): string | undefined {
   const expected = str(p, "workspace-id");
+  if (expected !== undefined) noKey("workspace-id", expected);
   if (expected !== undefined && !checkedWorkspaceId(expected)) {
     throw usage("--workspace-id takes the original workspace ID.", mode === "preview" ? LOCAL_WORKSPACE_HINT : undefined);
   }
@@ -208,7 +222,7 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
     }
     const read: RunRead = {
       bindPage, pageHash, revision, modelHash, settings, settingsProvided: settings !== undefined,
-      humanInAgentShell: !io.json && io.entry === "shell" && agentShell(),
+      humanInAgentShell: !io.json && io.entry === "shell" && jsonByItself(),
       run: p.words[idAt] ?? "", slug: pinOf(p) ?? undefined, id: expectedWorkspace(p), checks: new WeakMap(),
     };
     return active.run(read, async () => {
@@ -243,7 +257,8 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
           throw new CliError(e.code, e.message, e.exit, [...advice, first.line].filter(Boolean).join("\n"),
             { data: e.data, next: [first.step] });
         }
-        const lostAccess = e instanceof CliError && (e.code === "token_expired" || e.code === "keychain_unread") &&
+        // What a closed space keeps from this read is no word about the run: its position and workspace stay beside it.
+        const lostAccess = e instanceof CliError && (e.code === "token_expired" || e.code === "keychain_unread" || isBlockedHere(e)) &&
           (read.id || read.slug) && ["run", "runs", "logs"].includes(p.words[0]!);
         if (!isWorkspaceMismatch(e) && !lostAccess) throw e;
         // The existing command validates the run and cursor before any signed-in read.
@@ -253,11 +268,12 @@ export function readCommand(action: Command["run"], idAt: 1 | 2 = 1): Command["r
         const request = { ...(id && { id }), ...(slug && { slug }) };
         const name = [slug, id].filter(Boolean).join(" / ");
         const position = read.cursor ? " Last log cursor: " + read.cursor : "";
-        const message = lostAccess ? e.message : e.code === "other_workspace" ? "The workspace does not match." : "The workspace could not be confirmed.";
+        const lost = e.code === "keychain_unread" && !isBlockedHere(e) ? blockedHere(e.code) : e;
+        const message = lostAccess ? lost.message : e.code === "other_workspace" ? "The workspace does not match." : "The workspace could not be confirmed.";
         const subject = read.run ? "run " + read.run : "the run list";
-        throw new CliError(e.code, message + " Stopped reading " + subject + (name ? " in " + name : "") + "." + position, e.exit, lostAccess ? e.hint : e.code === "other_workspace" ? OTHER_WORKSPACE : undefined, {
-          retry: e.retry,
-          data: { ...e.data, ...(read.run && { id: read.run }), ...(name && { requested_workspace: request }), ...(read.cursor && { next: read.cursor }) },
+        throw new CliError(e.code, message + " Stopped reading " + subject + (name ? " in " + name : "") + "." + position, e.exit, lostAccess ? lost.hint : e.code === "other_workspace" ? OTHER_WORKSPACE : undefined, {
+          retry: lost.retry,
+          data: { ...e.data, ...lost.data, ...(read.run && { id: read.run }), ...(name && { requested_workspace: request }), ...(read.cursor && { next: read.cursor }) },
         });
       }
     });

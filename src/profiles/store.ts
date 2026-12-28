@@ -4,7 +4,7 @@ import {
   openSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { configDir, otherParentWriters, ownerOnlyFolder, ownerOnlyProfilePath, withProfilePathChecks } from "../auth/store.ts";
+import { baseDir, otherParentWriters, ownerOnlyFolder, ownerOnlyProfilePath, withProfilePathChecks } from "../auth/store.ts";
 import { accountName } from "../auth/winsec.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
@@ -91,7 +91,8 @@ function folder(path: string, kind: "parent" | "root" | "child" = "root"): boole
 }
 
 export function privateCollection(env: Env, create: boolean, kind: "profiles" | "resumes"): string | undefined {
-  const config = configDir(env);
+  // By the folder's name, never by the place its records are in now: that one changes once another program's file lies there.
+  const config = baseDir(env);
   if (!isAbsolute(config) || (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(config))) throw unavailable();
   // Keep the sign-in folder free of unrelated files. Distinct config folders,
   // even siblings, get independent profiles. No name is part of a path.
@@ -110,12 +111,11 @@ export function privateCollection(env: Env, create: boolean, kind: "profiles" | 
     if (!folder(parent, "parent")) throw parentShared();
   }
   // Expand Windows short names before choosing the collection. Its sign-in
-  // folder may not exist yet. Never follow a link at that final component.
+  // folder may not exist yet. A link there goes by its own name, as elsewhere: what it leads to can change.
   let namespace = normalized;
   if (process.platform === "win32") {
     const info = lstatSync(normalized, { throwIfNoEntry: false });
-    if (info?.isSymbolicLink()) throw unavailable();
-    namespace = (info ? realpathSync.native(normalized) : join(realpathSync.native(parent), basename(normalized))).toLowerCase();
+    namespace = (info && !info.isSymbolicLink() ? realpathSync.native(normalized) : join(realpathSync.native(parent), basename(normalized))).toLowerCase();
   }
   const path = join(parent, "rightnow-" + kind + "-" + directoryName(namespace).slice(0, 32));
   if (!create && kind === "resumes" && !lstatSync(path, { throwIfNoEntry: false })) return undefined;

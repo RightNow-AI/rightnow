@@ -1,3 +1,5 @@
+import { inlineCli } from "./cli-rows.ts";
+import { withRetrySleep } from "../src/api/client.ts";
 import { withBackground } from "./deploy-background.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -270,7 +272,8 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
         const r = await cli([...args, mode]);
         expect(reached).toEqual([`GET /optimizations/${RUN}/kit`]);
         expect(r.code).toBe(7);
-        for (const word of words) expect(r.text).toContain(word);
+        // A person's screen folds a long line; the words and their order are the same.
+        for (const word of words) expect(r.text.replace(/\n? +/g, " ")).toContain(word);
         expect(r.text).toContain("Wait about 15 minutes, then run the same command again.");
         expect(r.text).not.toMatch(/rightnow (login|kit pull|deploy)|rnkit_|https?:|buy|pay for/i);
         if (mode === "--json") {
@@ -307,7 +310,12 @@ describe("a kit key in RIGHTNOW_TOKEN", () => {
   test("a kit limit without Retry-After never invents a server delay", async () => {
     refuse = { status: 429, code: "rate_limited" };
     try {
-      const r = await cli(["kit", "pull", RUN, "--dir", join(dir, "later"), "--no-send", "--json"]);
+      const args = ["kit", "pull", RUN, "--dir", join(dir, "later"), "--no-send", "--json"];
+      const pauses: number[] = [];
+      reached.length = 0;
+      const { out } = await withRetrySleep(() => inlineCli(args, dir, env()), async ms => { pauses.push(ms); });
+      const r = { doc: JSON.parse(out) };
+      expect(pauses).toEqual([1000, 2000, 4000]);
       expect(r.doc.error).toMatchObject({ code: "rate_limited", exit: 7, retry_safe: true });
       expect(r.doc.error.message).toContain("kit");
       expect(r.doc.error.data?.retry_after_s).toBeUndefined();

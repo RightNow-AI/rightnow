@@ -76,7 +76,7 @@ function followLocal(u: CliError): CliError {
 
 const unread = (cause: NetCause | undefined, waitedMs: number): CliError => followLocal(unreachable(cause, waitedMs));
 
-export async function checkGuide(env: Record<string, string | undefined> = process.env, signal?: AbortSignal): Promise<GuideCheck> {
+export async function checkGuide(env: Record<string, string | undefined> = process.env, signal?: AbortSignal, sleep?: (ms: number, signal: AbortSignal) => Promise<void>): Promise<GuideCheck> {
   const url = guideUrl(env);
   const started = Date.now();
   const timeout = AbortSignal.timeout(GUIDE_BOUND_MS);
@@ -86,7 +86,8 @@ export async function checkGuide(env: Record<string, string | undefined> = proce
   const tryAgain = async (attempt: number, s: number | null): Promise<boolean> => {
     const ms = (s ?? 1) * 1000;
     if (attempt > 0 || stop.aborted || Date.now() - started + ms >= GUIDE_BOUND_MS) return false;
-    await new Promise<void>((done) => {
+    if (sleep) await sleep(ms, stop);
+    else await new Promise<void>((done) => {
       const end = () => {
         clearTimeout(timer);
         stop.removeEventListener("abort", end);

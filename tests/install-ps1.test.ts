@@ -4,7 +4,7 @@
 // on every platform: both installers must trust the same release key.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { type AddressInfo, createServer as createLineServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -130,6 +130,9 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	const keys = generateKeyPairSync("ed25519");
 	const spki = keys.publicKey.export({ format: "der", type: "spki" });
 	const fingerprint = createHash("sha256").update(spki.subarray(12)).digest("hex");
+	// What every build of the CLI carries, and what the installers know a copy of it by.
+	const OURS = "rightnow-trace.v1 https://www.rightnowai.co/api/cli/v1";
+	const oldCli = `an older copy of ours, ${OURS}`;
 	let fakeExe = "";
 	let pinned = "";
 	const ourNotices = (version: string) => Buffer.from(`rightnow ${version}: third-party notices\n\nThe rightnow binary has no runtime dependencies of its own.\n`);
@@ -149,6 +152,8 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			`Add-Type -TypeDefinition '${source}' -OutputAssembly '${exe}' -OutputType ConsoleApplication`,
 		]);
 		expect(built.status).toBe(0);
+		// Behind the end of the program, where Windows does not look.
+		appendFileSync(exe, `\n${OURS}\n`);
 		return exe;
 	};
 
@@ -243,7 +248,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			const m = mirror(), script = path.join(scratch(), "install.ps1");
 			mkdirSync(m.install);
 			const exe = path.join(m.install, "rightnow.exe"), page = path.join(m.install, "THIRD-PARTY-NOTICES.txt");
-			writeFileSync(exe, "old program");
+			writeFileSync(exe, oldCli);
 			writeFileSync(page, "old notices");
 			const beside = path.join(m.install, "rightnow-THIRD-PARTY-NOTICES.txt");
 			writeFileSync(beside, ourNotices("0.9.1"));
@@ -256,7 +261,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 `));
 			const out = run(powershell!, ["-File", script, "-BaseUrl", m.url, "-InstallDir", m.install, "-Version", floor], { RIGHTNOW_VERSION: "", RIGHTNOW_ALLOW_UNSIGNED: "", RIGHTNOW_ALLOW_OLD: "" });
 			expect(out.status, screenOf(out)).toBe(130);
-			expect(readFileSync(exe)).toEqual(after ? readFileSync(fakeExe) : Buffer.from("old program"));
+			expect(readFileSync(exe)).toEqual(after ? readFileSync(fakeExe) : Buffer.from(oldCli));
 			expect(readFileSync(page, "utf8")).toBe("old notices");
 			expect(readFileSync(beside)).toEqual(after ? notices : ourNotices("0.9.1"));
 		}
@@ -409,7 +414,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			}
 			writeFileSync(fixture, text);
 			mkdirSync(m.install, { recursive: true });
-			writeFileSync(path.join(m.install, "rightnow.exe"), "the program that was here before");
+			writeFileSync(path.join(m.install, "rightnow.exe"), oldCli);
 			writeFileSync(log, "");
 			const out = run(powershell!, ["-File", fixture, "-InstallDir", m.install], {
 				RN_TEST_FILES: m.url, RN_TEST_ASKED: log, RIGHTNOW_INSTALL_BASE_URL: "", RIGHTNOW_VERSION: floor, RIGHTNOW_ALLOW_UNSIGNED: "", ...env,
@@ -426,7 +431,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 			expect(out.status, out.stdout).toBe(1);
 			expect(out.stdout).toContain(words);
 			expect(readdirSync(m.install)).toEqual(["rightnow.exe"]);
-			expect(readFileSync(path.join(m.install, "rightnow.exe"), "utf8")).toBe("the program that was here before");
+			expect(readFileSync(path.join(m.install, "rightnow.exe"), "utf8")).toBe(oldCli);
 		};
 
 		itWin("comes instead of the whole one, after the list and its signature", () => {
@@ -560,12 +565,12 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	const withProgram = () => {
 		const m = mirror();
 		mkdirSync(m.install);
-		writeFileSync(path.join(m.install, "rightnow.exe"), "the program that was here before");
+		writeFileSync(path.join(m.install, "rightnow.exe"), oldCli);
 		return m;
 	};
 	const untouched = (m: { install: string }): void => {
 		expect(readdirSync(m.install)).toEqual(["rightnow.exe"]);
-		expect(readFileSync(path.join(m.install, "rightnow.exe"), "utf8")).toBe("the program that was here before");
+		expect(readFileSync(path.join(m.install, "rightnow.exe"), "utf8")).toBe(oldCli);
 	};
 
 	itWin("a line that is cut or stands still broke off, and the program that was there stays", async () => {
@@ -726,6 +731,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const source = 'public static class P { public static void Main() { System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("RN_TEST_MARKER"), "ran"); } }';
 		const built = run(powershell!, ["-Command", `Add-Type -TypeDefinition '${source}' -OutputAssembly '${dest}' -OutputType ConsoleApplication`]);
 		expect(built.status).toBe(0);
+		appendFileSync(dest, `\n${OURS}\n`);
 		const previous = readFileSync(dest);
 		writeFileSync(notes, "previous notices");
 		const env = { RN_TEST_MARKER: marker };
@@ -766,8 +772,8 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(out.status, out.stdout + out.stderr).toBe(0);
 		expect(existsSync(path.join(apps, "rightnow.bat"))).toBe(false);
 		expect(readFileSync(path.join(apps, "rightnow.bat.older"), "utf8")).toBe(OLDER_BAT);
-		expect(screenOf(out)).toContain(`An older program also named rightnow (the Python package rightnow-cli 1.x) was set aside, unchanged:\n  ${path.join(apps, "rightnow.bat.older")}\n`);
-		expect(out.stdout).not.toContain("comes first on your PATH");
+		expect(screenOf(out)).toContain(`\nThe old Python package rightnow-cli 1.x was set aside, unchanged:  ${path.join(apps, "rightnow.bat.older")}\n`);
+		expect(out.stdout).not.toContain("was left alone");
 	});
 
 	itWin("any other rightnow.bat in WindowsApps is left as it is", () => {
@@ -781,28 +787,114 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(out.status, out.stdout + out.stderr).toBe(0);
 		expect(readFileSync(path.join(apps, "rightnow.bat"), "utf8")).toBe(mine);
 		expect(readdirSync(apps)).toEqual(["rightnow.bat"]);
-		expect(out.stdout).not.toContain("older program");
+		expect(out.stdout).not.toMatch(/set aside|left alone/u);
 	});
 
-	itWin("a rightnow earlier on PATH is named with how to select the new copy, without uninstalling either", () => {
-		for (const [body, line] of [
-			[OLDER_BAT, "It is an older, unrelated program (the Python package rightnow-cli 1.x)."],
-			["@echo off\r\necho other\r\n", "Typing rightnow runs that one, not this one."],
+	// The line that puts ours first, here and in new windows. It is only shown: `RN_TEST_USER_PATH` and the file for the
+	// registry are all that a test's user PATH is.
+	const HERE = (folder: string): string => `$env:Path = '${folder.replaceAll("'", "''")};' + $env:Path`;
+	const EVER = (folder: string): string => `${HERE(folder)}; [Environment]::SetEnvironmentVariable('Path', '${folder.replaceAll("'", "''")};' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')`;
+	const three = (what: string, other: string, folder: string): string =>
+		`${DONE}\n  ${what} was left alone:  ${other}\n  RightNow is at:  ${path.join(folder, "rightnow.exe")}\n  To type only rightnow, here and in new windows, run this:  ${EVER(folder)}\n\n  Next, type:  & '${path.join(folder, "rightnow.exe").replaceAll("'", "''")}'\n`;
+	const OTHER_BAT = "@echo off\r\necho other\r\n";
+
+	itWin("a rightnow earlier on PATH is named with the line that puts ours first, and stays as it is", () => {
+		for (const [file, body, what] of [
+			["rightnow.bat", OLDER_BAT, "The old Python package rightnow-cli 1.x"],
+			["rightnow.bat", OTHER_BAT, "Another program named rightnow"],
+			["rightnow.ps1", "'other'\r\n", "Another program named rightnow"],
+			["rightnow.exe", oldCli, "Another copy of RightNow"],
 		] as const) {
 			const m = mirror();
 			const earlier = path.join(scratch(), "earlier");
 			mkdirSync(earlier);
-			writeFileSync(path.join(earlier, "rightnow.bat"), body);
+			writeFileSync(path.join(earlier, file), body);
 			const out = installWith(m, { localAppData: scratch(), earlier });
 			expect(out.status, out.stdout + out.stderr).toBe(0);
-			expect(out.stdout).toContain(`Another rightnow comes first on your PATH: ${path.join(earlier, "rightnow.bat")}`);
-			expect(out.stdout).toContain(`${line} Put ${m.install} before ${earlier} on your PATH, or use the full path below.`);
-			expect(out.stdout).not.toContain("pip uninstall");
 			// The name would run the other one, so the next step is the full path, though the folder is on the PATH.
-			expect(endOf(out)).toBe(`${DONE}\n  Next, type:  & '${path.join(m.install, "rightnow.exe")}'\n`);
-			expect(readFileSync(path.join(earlier, "rightnow.bat"), "utf8")).toBe(body);
+			expect(endOf(out)).toBe(three(what, path.join(earlier, file), m.install));
+			expect(readFileSync(path.join(earlier, file), "utf8")).toBe(body);
 		}
-	});
+	}, 60_000);
+
+	itWin("a folder that was named by hand and holds another program is refused, and nothing changes", () => {
+		const m = mirror(), exe = path.join(m.install, "rightnow.exe"), page = path.join(m.install, "THIRD-PARTY-NOTICES.txt");
+		mkdirSync(m.install);
+		for (const other of ["another program", "another program, rightnow-trace.v1", "another program, https://www.rightnowai.co/api/cli/v1"]) {
+			writeFileSync(exe, other);
+			// Notices of ours beside it are no proof.
+			writeFileSync(page, ourNotices("0.9.1"));
+			const out = install(m, {}, ["-Version", floor]);
+			expect(out.status, screenOf(out)).toBe(1);
+			expect(screenOf(out).replace(/\s+/gu, " ")).toContain("could not be identified as RightNow, so it stays. Nothing has been replaced. Choose another folder with -InstallDir.");
+			expect([readFileSync(exe, "utf8"), readFileSync(page, "utf8")]).toEqual([other, ourNotices("0.9.1").toString()]);
+			expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		}
+	}, 60_000);
+
+	// Nobody names a folder here. $HOME is PowerShell's own and not for a test to move, so a copy of the script gets a
+	// made-up one in its place.
+	const HOMES = "$InstallDir = Join-Path $HOME '.local\\bin'", OWNS = "$ownDir = Join-Path $HOME '.local\\share\\rightnow-cli\\bin'";
+	const unnamed = (seat = false) => {
+		const m = mirror(), home = path.join(scratch(), "it's home"), script = path.join(scratch(), "unnamed.ps1"), key = path.join(home, "key");
+		let text = readFileSync(pinned, "utf8");
+		for (const from of [HOMES, OWNS, LOOK]) {
+			expect(text.split(from)).toHaveLength(2);
+			if (from !== LOOK || seat) text = text.replace(from, () => from === LOOK ? "" : from.replace("$HOME", "$env:RN_TEST_HOME"));
+		}
+		writeFileSync(script, text);
+		mkdirSync(home);
+		writeFileSync(key, STORED);
+		const usual = path.join(home, ".local", "bin"), own = path.join(home, ".local", "share", "rightnow-cli", "bin");
+		mkdirSync(usual, { recursive: true });
+		return {
+			usual, own, home, key,
+			install: (first: string[] = [], env: Record<string, string> = {}) => {
+				const out = spawnSync(powershell!, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-BaseUrl", m.url, "-Version", floor], {
+					encoding: "utf8", windowsHide: true, timeout: 120_000, input: "y\r\n",
+					env: cleaned({ RN_TEST_KEY: key, RN_TEST_HOME: home, RN_TEST_USER_PATH: [...first, "C:\\other"].join(";"), LOCALAPPDATA: home, [pathKey]: [...first, BARE[pathKey]].join(";"), ...env }),
+				});
+				expect(out.status, out.stdout + out.stderr).toBe(0);
+				return endOf(out);
+			},
+		};
+	};
+
+	itWin("another program in the usual folder stays, ours goes beside it, and a second run updates that one", () => {
+		// Also with a person at the terminal: behind another program nothing is asked, the line is only shown.
+		const s = unnamed(true), theirs = path.join(s.usual, "rightnow.exe"), ours = path.join(s.own, "rightnow.exe"), page = path.join(s.usual, "THIRD-PARTY-NOTICES.txt");
+		writeFileSync(theirs, "another program");
+		writeFileSync(page, ourNotices("0.9.1"));
+		for (const first of [[], [s.usual], [s.usual, s.own]]) {
+			expect(s.install(first)).toBe(three("Another program named rightnow", theirs, s.own));
+			expect(readFileSync(ours)).toEqual(readFileSync(fakeExe));
+			writeFileSync(ours, oldCli);
+		}
+		// With its folder first the name is enough, and once the other one is gone the same copy is updated.
+		expect(s.install([s.own, s.usual])).toBe(`${DONE}\n  Next, type:  rightnow\n`);
+		expect([readFileSync(theirs, "utf8"), readFileSync(page, "utf8")]).toEqual(["another program", ourNotices("0.9.1").toString()]);
+		expect(readFileSync(s.key, "utf8")).toBe(STORED);
+		rmSync(theirs);
+		writeFileSync(ours, oldCli);
+		s.install();
+		expect([existsSync(theirs), readFileSync(ours).equals(readFileSync(fakeExe))]).toEqual([false, true]);
+		expect(readdirSync(s.own).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		// Nobody is in front of it now, so the question of every install is asked again, and this person says y.
+		expect(readFileSync(s.key, "utf8")).toBe(STORED + s.own);
+	}, 120_000);
+
+	itWin("ours in the usual folder is updated there, and beside a folder of that name it goes into its own", () => {
+		const s = unnamed(), exe = path.join(s.usual, "rightnow.exe");
+		writeFileSync(exe, oldCli);
+		expect(s.install()).toBe(`${DONE}${block(s.usual)}\n  Next, type:  & '${exe.replaceAll("'", "''")}'\n`);
+		expect(readFileSync(exe)).toEqual(readFileSync(fakeExe));
+		expect(existsSync(s.own)).toBe(false);
+		const beside = unnamed(), folder = path.join(beside.usual, "rightnow.exe");
+		mkdirSync(folder);
+		writeFileSync(path.join(folder, "mine.txt"), "mine\n");
+		expect(beside.install()).toBe(three("Another program named rightnow", folder, beside.own));
+		expect(readFileSync(path.join(folder, "mine.txt"), "utf8")).toBe("mine\n");
+	}, 60_000);
 
 	// The one place that holds the whole screen.
 	itWin("a good run on the PATH says what was checked, where rightnow is and what to type next, and an update what it replaced", () => {

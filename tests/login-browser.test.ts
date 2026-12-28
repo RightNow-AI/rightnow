@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import { find } from "../src/commands.ts";
 import { MCP_CALL_WAIT_S } from "../src/core/output.ts";
 import { callTool } from "../src/mcp.ts";
-import { AUTHORIZE_ORIGIN, AUTH_CODE, browserHere, browserLines, makePkce, openerArgv, openerUrlOk, REQUEST_ID, startBrowser, type StopSignal, type Stops } from "../src/auth/browser.ts";
+import { AUTHORIZE_ORIGIN, AUTH_CODE, browserHere, browserLines, makePkce, openerArgv, openerUrlOk, REQUEST_ID, startBrowser, startOpener, type StopSignal, type Stops } from "../src/auth/browser.ts";
 import { store, type BrowserPending } from "../src/auth/store.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -99,19 +99,29 @@ describe("the link and the opener", () => {
     expect(openerArgv(url, "win32", { SystemRoot: "C:\\Windows" })).toEqual(["C:\\Windows\\System32\\rundll32.exe", "url.dll,FileProtocolHandler", url]);
     expect(openerArgv(url, "darwin")).toEqual(["/usr/bin/open", url]);
     expect(openerArgv(url, "linux", {}, () => "/usr/bin/xdg-open")).toEqual(["/usr/bin/xdg-open", url]);
-    expect(openerArgv(url, "linux", {}, () => null)).toEqual(["xdg-open", url]);
+    // None in the system's own folders: the usual path, never a name that PATH would answer.
+    expect(openerArgv(url, "linux", {}, () => null)).toEqual(["/usr/bin/xdg-open", url]);
+    // In WSL the one that browserHere found starts, never an xdg-open that has no browser behind it.
+    expect(openerArgv(url, "linux", { WSL_DISTRO_NAME: "Ubuntu" }, name => `/usr/bin/${name}`)).toEqual(["/usr/bin/wslview", url]);
+    expect(openerArgv(url, "linux", { WSL_INTEROP: "/run/WSL/1", DISPLAY: ":0" }, name => name === "xdg-open" ? "/usr/bin/xdg-open" : null))
+      .toEqual(["/mnt/c/Windows/System32/rundll32.exe", "url.dll,FileProtocolHandler", url]);
   });
 
-  test("a missing opener's error event is swallowed: the link is printed anyway", () => {
+  test("a missing opener's error event is swallowed: the link is printed anyway", async () => {
     // spawn never throws for a missing binary on Windows at spawn time; the error arrives on the child, where an
     // empty handler sits. The seam check still guards what may be handed to any opener at all.
     const url = "https://www.rightnowai.co/cli/authorize#rncli_q_" + "e".repeat(43);
+    startOpener([join(dir, "missing-opener"), url]);
+    await Bun.sleep(20);
+    const r = await cli({}, join(dir, "opener-unavailable"), "login", "--json", "--wait", "1");
+    expect(r.doc.data).toMatchObject({ state: "pending", method: "browser" });
+    expect(JSON.parse(r.err.trim()).link).toBe(r.doc.data.link);
     expect(openerUrlOk(url, { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(true);
     expect(openerUrlOk("https://evil.example/cli/authorize#rncli_q_" + "e".repeat(43), { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(false);
     expect(openerUrlOk("http://127.0.0.1:9/cli/authorize#rncli_q_" + "f".repeat(43), {})).toBe(false);
     expect(openerUrlOk("http://127.0.0.1:9/cli/authorize#rncli_q_" + "f".repeat(43), { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(true);
     expect(openerUrlOk("http://127.0.0.1:9/cli/authorize#<script>", { RIGHTNOW_TEST_OPENER: "fetch" })).toBe(false);
-  });
+  }, 15_000);
 });
 
 describe("browserHere", () => {
@@ -130,9 +140,15 @@ describe("browserHere", () => {
     expect(browserHere({ DISPLAY: ":0" }, "linux", whichFound, () => ({
       lo: [{ ...desktopInterfaces().fixture![0]!, address: "::1", internal: true, cidr: "::1/128" }],
     }))).toBe(null);
-    // WSL is read before the display rule: a WSL box with a display set but no opener is still no.
+    // WSL is read before the display rule: with an opener a page opens, no display needed. Without one it goes by address and code, a display set or not.
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu" }, "linux", name => name === "wslview" ? "/usr/bin/wslview" : null, desktopInterfaces)).toBe("open");
     expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu" }, "linux", () => null, desktopInterfaces)).toBe(null);
-    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu", WSL_INTEROP: "/run/WSL/1" }, "linux", () => null, desktopInterfaces)).toBe("open");
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu", DISPLAY: ":0" }, "linux", name => name === "xdg-open" ? "/usr/bin/xdg-open" : null, desktopInterfaces)).toBe(null);
+    // Windows' own opener counts where Linux may start Windows' programs, and only once it is found.
+    const windows = (name: string) => name === "rundll32.exe" ? "/mnt/c/Windows/System32/rundll32.exe" : null;
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu", WSL_INTEROP: "/run/WSL/1" }, "linux", windows, desktopInterfaces)).toBe("open");
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu" }, "linux", windows, desktopInterfaces)).toBe(null);
+    expect(browserHere({ WSL_DISTRO_NAME: "Ubuntu", WSL_INTEROP: "/run/WSL/1" }, "linux", () => null, desktopInterfaces)).toBe(null);
     // Linux, not WSL: no display or no opener means no.
     expect(browserHere({}, "linux", whichFound, desktopInterfaces)).toBe(null);
     expect(browserHere({ DISPLAY: ":0" }, "linux", () => null, desktopInterfaces)).toBe(null);
@@ -169,15 +185,15 @@ describe("the loopback listener", () => {
     // The callback arrives at the listener, which exchanges once and saves.
     const res = await fetch(`${bw.redirect_uri}?code=${code}&state=${bw.state}`, { redirect: "manual" });
     expect(res.status).toBe(303);
-    expect(res.headers.get("location")).toBe("/done");
+    expect(res.headers.get("location")).toMatch(/^\/done\?[A-Za-z0-9_-]{22}$/);
     // The browser follows the 303 and lands on the done page, drawn by the same listener; the other two pages are not
     // drawn for a sign-in that succeeded.
-    const done = await fetch(new URL("/done", bw.redirect_uri));
+    const last = new URL(res.headers.get("location")!, bw.redirect_uri);
+    const done = await fetch(last);
     expect(done.status).toBe(200);
     const drawn = await done.text();
     for (const said of ["This terminal is signed in", "Close this tab and go back to your terminal or your coding agent."]) expect(drawn).toContain(said);
-    expect((await fetch(new URL("/denied", bw.redirect_uri))).status).toBe(404);
-    expect((await fetch(new URL("/failed", bw.redirect_uri))).status).toBe(404);
+    for (const other of ["/denied", "/failed"]) expect((await fetch(new URL(other + last.search, bw.redirect_uri))).status).toBe(404);
     const creds = await bw.wait();
     expect(creds.access_token).toBeTruthy();
     expect(store.readPending(env)).toBe(null);
@@ -199,7 +215,7 @@ describe("the loopback listener", () => {
     expect(res.status).toBe(400);
     const rightState = await fetch(`${bw.redirect_uri}?code=${encodeURIComponent("rncli_c_<script>alert(1)</script>".slice(0, 51))}&state=${bw.state}`, { redirect: "manual" });
     expect(rightState.status).toBe(303);
-    expect(rightState.headers.get("location")).toBe("/failed");
+    expect(rightState.headers.get("location")).toMatch(/^\/failed\?[A-Za-z0-9_-]{22}$/);
     await Bun.sleep(2_300);
     expect(existsSync(join(dir, "config-static", "credentials.json"))).toBe(false);
   });
@@ -207,8 +223,8 @@ describe("the loopback listener", () => {
   test("a wrong state (of a different length too), path or Host is ignored and the wait goes on", async () => {
     const env = BROWSER_ENV(join(dir, "config-wrong"));
     const bw = await startBrowser(api.url, env, "optimizations", "testbox", Date.now());
-    // A wrong state of a different length, and of the same length.
-    for (const s of ["short", "x".repeat(bw.state.length)]) {
+    // A wrong state of a different length, of the same length, and of as many signs that are longer as bytes.
+    for (const s of ["short", "x".repeat(bw.state.length), "%C3%A9".repeat(bw.state.length)]) {
       const res = await fetch(`${bw.redirect_uri}?code=${"rncli_c_" + "a".repeat(43)}&state=${s}`, { redirect: "manual" });
       expect(res.status).toBe(400);
     }
@@ -235,8 +251,8 @@ describe("the loopback listener", () => {
     expect(loc1.searchParams.get("error")).toBe("access_denied");
     const res1 = await fetch(loc1, { redirect: "manual" });
     expect(res1.status).toBe(303);
-    expect(res1.headers.get("location")).toBe("/denied");
-    const deniedPage = await fetch(new URL("/denied", loc1));
+    expect(res1.headers.get("location")).toMatch(/^\/denied\?[A-Za-z0-9_-]{22}$/);
+    const deniedPage = await fetch(new URL(res1.headers.get("location")!, loc1));
     expect(deniedPage.status).toBe(200);
     expect(await deniedPage.text()).toContain("Nothing was signed in");
     await expect(denied.wait()).rejects.toMatchObject({ outcome: "access_denied" });
@@ -250,7 +266,7 @@ describe("the loopback listener", () => {
     const loc2 = new URL(r2.headers.get("location")!);
     expect(loc2.searchParams.get("error")).toBe("server_error");
     const res2 = await fetch(loc2, { redirect: "manual" });
-    expect(res2.headers.get("location")).toBe("/failed");
+    expect(res2.headers.get("location")).toMatch(/^\/failed\?[A-Za-z0-9_-]{22}$/);
     await expect(failed.wait()).rejects.toMatchObject({ outcome: "failed" });
     api.authorizeError = null;
     store.clearPending(BROWSER_ENV(join(dir, "config-deny")));
@@ -266,7 +282,7 @@ describe("the loopback listener", () => {
     const loc = new URL(page.headers.get("location")!);
     const code = loc.searchParams.get("code")!;
     const first = await fetch(`${bw.redirect_uri}?code=${code}&state=${bw.state}`, { redirect: "manual" });
-    expect(first.headers.get("location")).toBe("/done");
+    expect(first.headers.get("location")).toMatch(/^\/done\?[A-Za-z0-9_-]{22}$/);
     const second = await fetch(`${bw.redirect_uri}?code=${code}&state=${bw.state}`, { redirect: "manual" });
     expect(second.status).toBe(200);
     expect(await second.text()).toContain("This sign-in is already finished");
@@ -288,7 +304,7 @@ describe("the loopback listener", () => {
   });
 
   test("an Allow whose exchange started before the page expired finishes: the sign-in is saved and the browser lands on done", async () => {
-    // RightNow as the fake answers it, but the pushed request lives 6 s and the code's exchange answers 3 s late.
+    // RightNow as the fake answers it, but the pushed request lives 3 s and the code's exchange answers 3 s late.
     const slow = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -297,7 +313,7 @@ describe("the loopback listener", () => {
         const body = req.method === "GET" ? undefined : await req.text();
         const res = await fetch(api.url + u.pathname + u.search, { method: req.method, headers: { "content-type": "application/json" }, body });
         const text = await res.text();
-        if (u.pathname === "/par" && res.status === 201) return Response.json({ ...(JSON.parse(text) as Record<string, unknown>), expires_in: 6 }, { status: 201 });
+        if (u.pathname === "/par" && res.status === 201) return Response.json({ ...(JSON.parse(text) as Record<string, unknown>), expires_in: 3 }, { status: 201 });
         if (u.pathname === "/token") await Bun.sleep(3_000);
         return new Response(text, { status: res.status, headers: { "content-type": "application/json" } });
       },
@@ -316,7 +332,7 @@ describe("the loopback listener", () => {
       // The browser's callback: the exchange is still under way when the page ends.
       const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
       expect(res.status).toBe(303);
-      expect(res.headers.get("location")).toBe("/done");
+      expect(res.headers.get("location")).toMatch(/^\/done\?[A-Za-z0-9_-]{22}$/);
       const got = await waiting;
       expect(got.ok).toBe(true);
       expect(api.tokenExchanges).toBe(exchanges + 1);
@@ -360,7 +376,7 @@ describe("the loopback listener", () => {
     const called = Date.now();
     // A page reloaded every 0.3 s, or a local process asking for it: each ask may only bring the stop forward.
     while (returned === 0 && Date.now() - called < 4_000) {
-      const status = await fetch(new URL("/done", bw.redirect_uri)).then((x) => x.status, () => 0);
+      const status = await fetch(new URL(res.headers.get("location")!, bw.redirect_uri)).then((x) => x.status, () => 0);
       if (status === 0) break;
       await Bun.sleep(300);
     }
@@ -391,7 +407,7 @@ describe("the loopback listener", () => {
     const before = api.seen.filter((x) => x.path === "/token").length;
     const badCode = "rncli_c_" + "z".repeat(43);
     const res = await fetch(`${bw.redirect_uri}?code=${badCode}&state=${bw.state}`, { redirect: "manual" });
-    expect(res.headers.get("location")).toBe("/failed");
+    expect(res.headers.get("location")).toMatch(/^\/failed\?[A-Za-z0-9_-]{22}$/);
     await expect(bw.wait()).rejects.toMatchObject({ outcome: "failed" });
     expect(api.seen.filter((x) => x.path === "/token").length).toBe(before + 1);
   });
@@ -500,7 +516,7 @@ describe("a stop while the browser sign-in waits", () => {
     const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
     api.authorizeHandle = null;
     const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
-    expect(res.headers.get("location")).toBe("/done");
+    expect(res.headers.get("location")).toMatch(/^\/done\?[A-Za-z0-9_-]{22}$/);
     // The listener would stay up 2 s for the browser's last page: the stop ends that grace, not the sign-in.
     const pressed = Date.now();
     s.press("SIGINT");
@@ -516,13 +532,16 @@ describe("the whole flow, through the binary", () => {
   test("a PAR the server refuses, a throw and a failed bind fall back to the device flow, why fallback", async () => {
     // A 404 from /par: the device flow runs instead, and its record says why.
     api.parAnswer = { status: 404, body: { error: "not_found" } };
-    const r404 = await cli({}, join(dir, "config-fb404"), "login", "--json");
+    const r404 = await cli({}, join(dir, "config-fb404"), "login", "--json", "--wait", "1");
     api.parAnswer = null;
     expect(r404.doc?.data?.method).toBe("device");
     expect(r404.code).toBe(0);
     expect(r404.doc.data.state).toBe("pending");
     expect(r404.doc.data.method).toBe("device");
     expect(r404.doc.data.why).toBe("fallback");
+    // Nobody has seen this code yet, so the call ends with it at once, and the wait that would name it on stderr is the next call's.
+    expect(r404.doc.data).toMatchObject({ new_code: true, user_code: "BCDF-GHJK" });
+    expect(r404.err).toBe("");
     // A refused push with --request and invalid_scope is a closed order gate, not a fallback: the keeper dies with
     // the refusal, the parent raises it, and the device start that would follow is refused the same way.
     api.refuseRequestPar = true;
@@ -565,7 +584,7 @@ describe("the whole flow, through the binary", () => {
     expect(r.doc.data.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
     expect(r.doc.data.user_code).toBe(null);
     expect(r.doc.human.action).toBe("approve_terminal");
-    expect(r.doc.human.say).toContain("A RightNow page opened in your default browser");
+    expect(r.doc.human.say).toContain("Still waiting. If no page opened");
     expect(personWait(r.doc).arguments.wait).toBe(MCP_CALL_WAIT_S);
     expect(r.ms).toBeLessThan(8_000);
     // The keeper's record stands, with the child's pid (never ours).
@@ -591,18 +610,17 @@ describe("the whole flow, through the binary", () => {
     api.authorizeHandle = null;
     expect(page.status).toBe(302);
     const cb = await fetch(page.headers.get("location")!, { redirect: "manual" });
-    expect(cb.headers.get("location")).toBe("/done");
+    expect(cb.headers.get("location")).toMatch(/^\/done\?[A-Za-z0-9_-]{22}$/);
     const waitP = Bun.spawn(["bun", MAIN, "login", "--json", "--wait", "90"], { cwd: dir, env: { ...process.env, ...BROWSER_ENV(config) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const out = await new Response(waitP.stdout).text();
     expect(JSON.parse(out.trim()).data.state).toBe("signed_in");
     expect(store.readPending({ RIGHTNOW_CONFIG_DIR: config })).toBe(null);
   }, 30_000);
 
-  test("--json --wait 90 in a shell is one call: it opens the page, says its link on stderr, and waits for the Allow", async () => {
-    // With no --wait the call answers at once with the page instead (tests/login-browser-first.test.ts).
+  test("the default JSON call flushes the link before the press five seconds later and returns one result", async () => {
     const config = join(dir, "config-onecall");
     mkdirSync(config, { recursive: true });
-    const p = Bun.spawn(["bun", MAIN, "login", "--json", "--wait", "90"], { cwd: dir, env: { ...process.env, ...BROWSER_ENV(config) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const p = Bun.spawn(["bun", MAIN, "login", "--json"], { cwd: dir, env: { ...process.env, ...BROWSER_ENV(config) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     // The keeper's record stands while the same call waits; the console approves it then.
     let rec: BrowserPending | null = null;
     for (let i = 0; i < 100 && rec === null; i++) {
@@ -611,18 +629,27 @@ describe("the whole flow, through the binary", () => {
       else await Bun.sleep(100);
     }
     expect(rec).not.toBe(null);
-    // A person presses Allow seconds later, never within the CLI's first read of the keeper's record (every 100 ms).
-    await Bun.sleep(1_500);
+    const reader = p.stderr.getReader();
+    let live = "";
+    while (!live.includes("\n")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      live += new TextDecoder().decode(chunk.value);
+    }
+    expect(JSON.parse(live.trim())).toEqual({ event: "sign_in_waits", method: "browser", link: rec!.link });
+    expect(p.exitCode).toBeNull();
+    await Bun.sleep(5_000);
     api.authorizeHandle = rec!.link.slice(rec!.link.indexOf("#") + 1);
     const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
     api.authorizeHandle = null;
     await fetch(page.headers.get("location")!, { redirect: "manual" });
-    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    const out = await new Response(p.stdout).text();
     expect(await p.exited).toBe(0);
-    expect(JSON.parse(out.trim()).data.state).toBe("signed_in");
-    const ev = err.trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.event === "sign_in_waits");
-    expect(ev).toMatchObject({ method: "browser" });
-    expect(ev.link).toMatch(/^https:\/\/www\.rightnowai\.co\/cli\/authorize#rncli_q_[A-Za-z0-9_-]{43}$/);
+    expect(out.trim().split("\n")).toHaveLength(1);
+    const result = JSON.parse(out.trim());
+    expect(result.data.state).toBe("signed_in");
+    expect(result.next).toBeUndefined();
+    expect(out).not.toContain(rec!.link);
   }, 30_000);
 
   test("a person's login that waits on an open page with no Allow says the Allow is not pressed yet, never a refusal", async () => {
@@ -636,7 +663,7 @@ describe("the whole flow, through the binary", () => {
     const r = await cli({}, config, "login", "--wait", "1");
     expect(r.code).toBe(0);
     const m = marks();
-    expect(r.out.trimEnd().split("\n")).toEqual([`${m.going} Authorize not pressed yet: the next login picks up the same page`, "Then run: rightnow login --wait 90"]);
+    expect(r.out.trimEnd().split("\n")).toEqual([`${m.going} Still waiting for Authorize on the same page.`, "Then run: rightnow login --wait 90"]);
     expect(r.out).not.toContain("Not allowed");
     // The page's block went to stderr first, with the wait as its last line.
     expect(r.err.trimEnd().split("\n")).toEqual(browserLines(link, 1));
@@ -681,7 +708,8 @@ describe("the whole flow, through the binary", () => {
     const network = spyOn(os, "networkInterfaces").mockImplementation(desktopInterfaces);
     try {
       const started = Date.now();
-      const first = (await callTool(find(["login"])!.cmd, { wait: 50 }, { waitCapS: 50 })) as any;
+      const events: unknown[] = [];
+      const first = (await callTool(find(["login"])!.cmd, { wait: 1 }, { waitCapS: 50, onEvent: e => events.push(e) })) as any;
       expect(Date.now() - started).toBeLessThan(15_000);
       expect(first.isError).toBe(false);
       expect(first.structuredContent.data.method).toBe("browser");
@@ -689,6 +717,7 @@ describe("the whole flow, through the binary", () => {
       expect(personWait(first.structuredContent).arguments.wait).toBe(MCP_CALL_WAIT_S);
       const rec = store.readPending({ RIGHTNOW_CONFIG_DIR: config }) as BrowserPending;
       expect(rec.method).toBe("browser");
+      expect(events).toContainEqual({ event: "sign_in_waits", method: "browser", link: rec.link });
       // The page is approved; the second call (the one next named) reads it signed in. The browser follows the
       // console's 302 to the keeper's listener; so does the test, off the record's port.
       api.authorizeHandle = rec.link.slice(rec.link.indexOf("#") + 1);
@@ -722,7 +751,7 @@ describe("the whole flow, through the binary", () => {
     const configB = join(dir, "config-rec-b");
     mkdirSync(configB, { recursive: true });
     store.writePending({ api: api.url, device_code: "dc_keep001", user_code: "KEEK-WXYZ", verification_uri: `${api.url}/device`, verification_uri_complete: null, interval: 1, expires_utc: expires }, { RIGHTNOW_CONFIG_DIR: configB });
-    const b = await cli({ RIGHTNOW_NO_BROWSER: "1" }, configB, "login", "--json");
+    const b = await cli({ RIGHTNOW_NO_BROWSER: "1" }, configB, "login", "--wait", "0", "--json");
     expect(b.doc.data.method).toBe("device");
     expect(b.doc.data.new_code).toBe(false);
     expect(b.doc.data.user_code).toBe("KEEK-WXYZ");
@@ -730,20 +759,19 @@ describe("the whole flow, through the binary", () => {
     // tests/login-browser-first.test.ts.
   }, 30_000);
 
-  test("human mode without a TTY waits 600 s: the words say so and the flag takes it back", () => {
-    // The default wait of a browser sign-in in a terminal (no --json) is 600 s, clamped 60 to 600.
+  test("the default wait on a browser page says 90 seconds", () => {
     const link = `${AUTHORIZE_ORIGIN}/cli/authorize#${"a".repeat(43)}`;
     const m = marks();
-    expect(browserLines(link, 600)).toEqual([
+    expect(browserLines(link, 90)).toEqual([
       `${m.wait} Press Authorize in your browser to sign in this terminal`,
       `  Link    ${link}`,
       "  Where   this computer, in the browser where you use RightNow",
       "  Who     the workspace owner",
       "  Else    Ctrl-C, then rightnow login --device",
-      `${m.going} Waiting up to 600 s for the owner to press Authorize...`,
+      `${m.going} Waiting up to 90 s for the owner to press Authorize...`,
     ]);
     // --no-browser: nothing opened, so the step starts with opening the link.
-    expect(browserLines(link, 600, false)[0]).toBe(`${m.wait} Open the link and press Authorize to sign in this terminal`);
+    expect(browserLines(link, 90, false)[0]).toBe(`${m.wait} Open the link and press Authorize to sign in this terminal`);
     // Nothing waits: no wait line at all.
     expect(browserLines(link, 0).at(-1)).toBe("  Else    Ctrl-C, then rightnow login --device");
   });

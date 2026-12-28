@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { apiBase, call, type Answer, type Call } from "../api/client.ts";
-import { END_SESSION_URL, ERRORS, SIGN_IN_HINT } from "../core/codes.ts";
-import { CliError, isWorkspaceMismatch, writeLast } from "../core/errors.ts";
+import { END_SESSION_URL, ERRORS, SIGN_IN_ANEW, SIGN_IN_HINT } from "../core/codes.ts";
+import { CliError, isBlockedHere, isWorkspaceMismatch, signedOut, writeLast } from "../core/errors.ts";
 import { checkReadWorkspace } from "../core/read-workspace.ts";
 import { accessRecoveryWords, signIn, signInStep } from "../core/human.ts";
 import { humanLoginLine, nextLine, type Next } from "../core/output.ts";
@@ -53,7 +53,7 @@ export const kitKeyOnly = (): CliError =>
   new CliError("kit_key_only", "RIGHTNOW_TOKEN holds a key for a server, and that key only downloads kits.", "refused", "Nothing was sent. Keep the key for a server in place. Ask a workspace owner about this action.");
 
 /** The hint after a sign-in that failed on the server's side: start again, and update rightnow if it repeats. */
-export const SIGN_IN_AGAIN = writeLast(`${SIGN_IN_HINT} If it repeats, update rightnow with its installer.`);
+export const SIGN_IN_AGAIN = writeLast(`${SIGN_IN_ANEW} If it repeats, update rightnow with its installer.`);
 
 /**
  * Text that somebody else chose never carries a sign into a terminal that nobody sees: no control character (no escape
@@ -104,7 +104,8 @@ export async function current(env: Env = process.env, vault: Vault | null = osVa
   if ("miss" in read) {
     if (read.miss === "keychain_unread") throw keychainUnread(env);
     const message = read.miss === "unreadable" ? "The sign-in saved on this machine could not be read, so it was not used." : "You are not signed in.";
-    throw new CliError("signed_out", message, "auth", SIGN_IN_HINT, { human: signIn() });
+    const e = new CliError("signed_out", message, "auth", SIGN_IN_HINT, { human: signIn() });
+    throw signedOut(e, read.miss === "unreadable" ? e : { title: message });
   }
   const creds = read.creds;
   if (creds.api !== base) {
@@ -327,7 +328,9 @@ async function movedMeanwhile(old: Credentials, env: Env, vault: Vault | null): 
  * over tokens still saved here. A sign-in moved from that entry takes it along too (store.clear with logout). All of
  * it holds the settle lock, so a settle under way in another command ends first and this logout reads what it saved.
  */
-export async function signOut(env: Env, vault: Vault | null = osVault(env)): Promise<SignedOut | "unreadable" | null> {
+export const signOut = (env: Env, vault: Vault | null = osVault(env)): Promise<SignedOut | "unreadable" | null> => store.leaving(() => endHere(env, vault));
+
+async function endHere(env: Env, vault: Vault | null): Promise<SignedOut | "unreadable" | null> {
   // Strict: a sign-out never runs beside a refresh, whose save would bring the sign-in back after the clear. A folder
   // that is not there holds no sign-in to keep apart.
   const release = existsSync(configDir(env)) ? await store.lockSettle(env, { strict: true }) : () => {};
@@ -501,7 +504,7 @@ export function refusedPair(why: Refusal): CliError {
 export function endedSignIn(code: "access_denied" | "code_expired", message: string, retry: Next): CliError {
   // Keep the local executable in argv and the wait command, out of the general error text.
   const example = nextLine({ ...retry, argv: ["rightnow", ...retry.argv.slice(1)] }, true);
-  const hint = SIGN_IN_HINT.replaceAll("rightnow login --json", () => example);
+  const hint = (code === "access_denied" ? SIGN_IN_ANEW : SIGN_IN_HINT).replaceAll("rightnow login --json", () => example);
   const line = humanLoginLine(retry);
   if (code === "access_denied") {
     return Object.assign(new CliError("access_denied", message, "auth", `Ask the person before you start again. ${hint}`, { next: [retry] }),
@@ -524,7 +527,8 @@ export async function saveIssued(base: string, creds: Credentials, env: Env, han
     await store.write(creds, env, vault, handle);
   } catch (e) {
     await revoke(base, creds.refresh_token);
-    const now = await store.read(env, vault).catch(() => null);
+    // A read that failed says nothing of the sign-in saved before: only one that found another, or none, ends it.
+    const now = await store.read(env, vault).catch(() => before);
     if (before !== null && now?.refresh_token !== before.refresh_token) await revokeReplaced(base, before, creds);
     throw e;
   }
@@ -676,7 +680,9 @@ async function within(p: Promise<unknown>, ms: number): Promise<void> {
 
 /**
  * How long a refused refresh looks for the pair another process saved, before it calls the sign-in ended. The server
- * refuses a refresh token spent a moment ago and keeps the session: the process that spent it saves the new pair.
+ * refuses a refresh token spent a moment ago and keeps the session: the process that spent it saves the new pair. That
+ * process holds the settle lock until then, so where no lock stands one look is enough (store.renewalMayRun): a sign-in
+ * that ended is said at once, and no command waits for a pair that nobody saves.
  */
 const ADOPT_WAIT_MS = 2_000;
 const ADOPT_STEP_MS = 100;
@@ -921,7 +927,7 @@ async function rotate(base: string, env: Env, vault: Vault | null, used: string,
       // The new pair is held only in memory until it is saved, so a record another program holds open (a backup, sync
       // or scan tool) is read again for as long as the save itself waits for one (SAVE_HELD_MS): a hold that passes
       // never costs the pair. One still held past that is said as it is, never as a sign-in that changed, and the
-      // rotated pair, held nowhere, is revoked.
+      // rotated pair, held nowhere, is revoked. So is a file or a keychain that this command may no longer read.
       let now: Credentials | null = null;
       const answered = Date.now();
       for (;;) {
@@ -929,8 +935,12 @@ async function rotate(base: string, env: Env, vault: Vault | null, used: string,
           now = await store.read(env, vault);
           break;
         } catch (e) {
-          if (!(e instanceof CliError && e.code === "file_in_use")) break;
-          if (Date.now() - answered < SAVE_HELD_MS) continue;
+          const blocked = isBlockedHere(e);
+          if (!blocked && !(e instanceof CliError && e.code === "file_in_use")) break;
+          if (Date.now() - answered < SAVE_HELD_MS) {
+            if (blocked) await Bun.sleep(ADOPT_STEP_MS);
+            continue;
+          }
           await revoke(base, creds.refresh_token);
           throw e;
         }
@@ -959,12 +969,13 @@ async function rotate(base: string, env: Env, vault: Vault | null, used: string,
   // older CLI wrote beside a moved sign-in is proved at once (savedNow).
   const until = Date.now() + ADOPT_WAIT_MS;
   for (let look = 0; ; look++) {
+    const mayCome = store.renewalMayRun(env);
     const saved = await savedNow(env, vault, look === 0, { refresh: used, current: false });
     const again = theirs(saved);
     if (again !== null) return again;
     if (gone()) throw stopped();
     if (saved !== null && saved.api === base && saved.workspace.id !== workspaceId) throw changedHere(workspace, saved, base);
-    if (Date.now() >= until) break;
+    if (!mayCome || Date.now() >= until) break;
     await Bun.sleep(ADOPT_STEP_MS);
   }
   // Nothing is deleted: a refusal may be another process's refresh still on its way, and a sign-in that did end is
@@ -1004,22 +1015,23 @@ export async function freshen(s: Session, signal?: AbortSignal): Promise<void> {
 /**
  * A 401 that reads as signed out, while the pair this session holds may only have been refreshed by another rightnow
  * process: the server swaps the access token at once, so the one held here stops working a moment before that process
- * saves the new pair (S8). The saved pair is read again, for ADOPT_WAIT_MS at most, and taken once it is of this
- * address and workspace and is not the pair this session held (savedNow: a pair an older CLI still running rotated to
- * is read too, once proved). The refresh token this session held is never sent here, so one already spent is never
- * sent again. False when no such pair lands: the sign-in did end.
+ * saves the new pair (S8). The saved pair is read again, while one may still be under way (store.renewalMayRun) and for
+ * ADOPT_WAIT_MS at most, and taken once it is of this address and workspace and is not the pair this session held
+ * (savedNow: a pair an older CLI still running rotated to is read too, once proved). The refresh token this session held
+ * is never sent here, so one already spent is never sent again. False when no such pair lands: the sign-in did end.
  */
 async function adoptSaved(s: Session, signal?: AbortSignal): Promise<boolean> {
   const until = Date.now() + ADOPT_WAIT_MS;
   // RightNow just refused this session's access token as unknown: its refresh token is not the current one.
   const known: Known = { refresh: s.creds.refresh_token, current: false };
   for (let look = 0; ; look++) {
+    const mayCome = store.renewalMayRun(s.env);
     const saved = await savedNow(s.env, vaultOf(s), look === 0, known).catch(() => null);
     if (saved !== null && saved.api === s.base && saved.workspace.id === s.creds.workspace.id && saved.refresh_token !== s.creds.refresh_token) {
       s.creds = saved;
       return true;
     }
-    if (signal?.aborted || Date.now() >= until) return false;
+    if (!mayCome || signal?.aborted || Date.now() >= until) return false;
     await Bun.sleep(ADOPT_STEP_MS);
   }
 }

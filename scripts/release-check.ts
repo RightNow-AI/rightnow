@@ -125,9 +125,11 @@ export function checkRelease(dist: string, installerText: string, version: strin
   // From 2.6.17 it also lists the bill of materials, which the release scan writes again and compares before signing.
   // From 2.6.26 it lists the two installers, both of them; from 2.6.27 what checks the packages and npm's launcher too.
   // From 2.6.33 it lists what it says of runs on a customer's own computer.
-  // A release after 2.6.31 also lists the packed programs, all of them, and each opens to exactly the program beside it.
+  // The first packed releases listed Linux and Windows together. Either Mac pack requires the full set.
+  const macPacks = Object.keys(TARGETS).filter((t) => t.startsWith("darwin-")).map(binaryName).map(packedName);
+  const packs = macPacks.some((f) => sums.has(f)) ? PACKED_FILES : PACKED_FILES.filter((f) => !macPacks.includes(f));
   const binaries = Object.keys(TARGETS).map(binaryName);
-  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : []), ...[INSTALLER_FILES, TOOL_FILES, ROAD_FILES, PACKED_FILES].flatMap((both) => (both.some((f) => sums.has(f)) ? both : []))];
+  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : []), ...[INSTALLER_FILES, TOOL_FILES, ROAD_FILES, packs].flatMap((both) => (both.some((f) => sums.has(f)) ? both : []))];
   if (sums.size !== files.length || lines.length !== files.length) throw new Error(`SHA256SUMS has ${lines.length} lines for ${sums.size} names, a release has ${files.length} files`);
   const read = (file: string): Buffer => {
     const want = sums.get(file);

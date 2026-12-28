@@ -563,7 +563,7 @@ describe("every call answers within its own deadline (item 48)", () => {
     try {
       await withEnv(env, async () => {
         const login = find(["login"])!.cmd;
-        const first = (await callTool(login, { device: true, workspace: "acme" }, { waitCapS: 8 })) as any;
+        const first = (await callTool(login, { device: true, wait: 0, workspace: "acme" }, { waitCapS: 8 })) as any;
         expect(first.structuredContent.data).toMatchObject({ state: "pending", new_code: true });
         fresh.approve();
         // The call still answers in its own time, with the code pending: the sign-in it saves lands a moment after.
@@ -701,28 +701,37 @@ describe("once the client is gone, a read-only call stops and a changing one fin
 });
 
 describe("a later sign-in call over MCP waits for the Allow (item 64)", () => {
-  test("the call that starts a sign-in answers at once, and the same call again waits for the owner", async () => {
+  test("a new code comes back at once, and its line for after the press waits for the owner", async () => {
     const login = find(["login"])!.cmd;
     const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_TOKEN: undefined, RIGHTNOW_CONFIG_DIR: join(dir, "config-login"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1", AI_AGENT: undefined, CLAUDECODE: undefined };
     await withEnv(env, async () => {
-      const first = (await callTool(login, {}, { waitCapS: 15 })) as any;
-      expect(first.structuredContent.data).toMatchObject({ state: "pending", method: "device", new_code: true });
-      // The owner presses Authorize a moment after the agent called again with the same arguments.
+      // A host shows an answer when its call ends: the person has to have the code before anybody waits for them.
+      let started = Date.now();
+      const progress: unknown[] = [];
+      const onEvent = (event: { event?: unknown }) => { if (event.event === "sign_in_waits") progress.push(event); };
+      const first = await callTool(login, {}, { waitCapS: 15, onEvent }) as any;
+      expect(first.structuredContent.data).toMatchObject({ state: "pending", method: "device", new_code: true, user_code: "BCDF-GHJK" });
+      expect(first.structuredContent.data.next_step).toContain("Write this to your person now and end your turn");
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(first.structuredContent).not.toHaveProperty("next");
+      expect(first.structuredContent.show_first).toEndWith("When they say that they pressed Authorize, call rightnow_login with human.after_they_pressed.arguments.");
+      const step = first.structuredContent.data.resume;
+      expect(step.tool).toBe("rightnow_login");
+      started = Date.now();
       setTimeout(() => api.approve(), 1500);
-      const started = Date.now();
-      const second = (await callTool(login, {}, { waitCapS: 15 })) as any;
+      const second = await callTool(login, step.arguments, { waitCapS: 15, onEvent }) as any;
+      expect(progress.at(-1)).toEqual({ event: "sign_in_waits", method: "device", link: api.url + "/device", code: "BCDF-GHJK" });
       expect(second.structuredContent.data.state).toBe("signed_in");
       expect(Date.now() - started).toBeGreaterThan(1000);
     });
-    expect(INSTRUCTIONS).toContain("While data.state is pending, do show_first and end your turn. Once the person says that they pressed Authorize, call rightnow_login with the latest human.after_they_pressed.arguments unchanged.");
-    expect(INSTRUCTIONS).toContain("up to 50 s for the owner to press Authorize");
+    expect(INSTRUCTIONS).toContain("While data.state is pending: with next, call it in the same turn. Without next, write the person its link or code and end your turn. Once they say that they pressed, call data.resume.");
+    expect(INSTRUCTIONS).toContain("Each call waits up to 50 s.");
     expect(INSTRUCTIONS).not.toContain("rightnow_login again with the same arguments");
     expect(INSTRUCTIONS).not.toContain("waits for the person to press Authorize. Otherwise");
   }, 40_000);
 
   test("a call that asks for the code while a browser page waits here answers at once with that new code", async () => {
     // The page opened where the person cannot see it (a browser on an SSH box), so the agent asks for the code instead.
-    // That call starts a new code nobody has seen yet: it shows it first, and never waits on it.
     const fresh = fakeApi();
     const login = find(["login"])!.cmd;
     const env = { RIGHTNOW_API_URL: fresh.url, RIGHTNOW_TOKEN: undefined, RIGHTNOW_CONFIG_DIR: join(dir, "config-login-device"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1", AI_AGENT: undefined, CLAUDECODE: undefined };
@@ -733,7 +742,7 @@ describe("a later sign-in call over MCP waits for the Allow (item 64)", () => {
           started_utc: new Date(now).toISOString(), expires_utc: new Date(now + 300_000).toISOString() };
         store.writePending(page, process.env);
         const started = Date.now();
-        const r = (await callTool(login, { device: true }, { waitCapS: 15 })) as any;
+        const r = (await callTool(login, { device: true, wait: 0 }, { waitCapS: 15 })) as any;
         expect(r.structuredContent.data).toMatchObject({ state: "pending", method: "device", new_code: true });
         // Under the 15 s a call may wait.
         expect(Date.now() - started).toBeLessThan(10_000);

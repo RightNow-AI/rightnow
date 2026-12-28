@@ -1,24 +1,21 @@
 import { Writable } from "node:stream";
-import { apiBase } from "./api/client.ts";
-import { workspaceSaid } from "./ask-first.ts";
-import { clean, kitKeySet } from "./auth/session.ts";
-import { store } from "./auth/store.ts";
 import { find } from "./commands.ts";
 import { EXIT } from "./core/errors.ts";
 import { liveLine, motionOn, type LiveTerminal } from "./core/live.ts";
 import { fitHint, narrowed, type Io, type Result } from "./core/output.ts";
-import { LENT_AT, LENT_GET } from "./core/packages.ts";
+import { LENT_ELSE, linesThere } from "./core/packages.ts";
 import { lineFor, pick, type Entry, type Picked, type PickList } from "./core/pick.ts";
 import { VERSION } from "./core/version.ts";
 import { typedLine } from "./core/yes.ts";
-import { allWorking, gpuLines, gpuList, NONE_FREE, readGpus } from "./machine/doctor.ts";
+import { allWorking, gpuLines, gpuList, NONE_FREE, readGpus, unreadAdvice } from "./machine/doctor.ts";
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { gpuNote } from "./machine/ready.ts";
 import { gpuName } from "./one-job.ts";
-import { nameOf, needsHere, ownNeeds, rootCanLend, shutHere, systemHere } from "./own/able.ts";
+import { IN_WINDOWS, nameOf, needsHere, ownNeeds, rootCanLend, shutHere, systemHere, WSL_UNREAD } from "./own/able.ts";
 import { lentHere, ownCommand, ownLine as lendLine, ownRefusesToday } from "./own/road.ts";
 import { inProcess, keepOnDisk, keptWords } from "./person-order.ts";
 import { BRANCH_LEFT_OUT, doctorCounts, signInWaits } from "./remote.ts";
+import { whoHere, type Who } from "./today.ts";
 
 /** Every sentence of this screen. What a person's GPU is called and how much of it is in use comes from rightnow doctor. */
 const SAYS = {
@@ -31,9 +28,9 @@ const SAYS = {
   start_page: "Start page", page: (model: string) => `${model}, waits for Start`,
   run_here: "Run here", run_works: "in another window", run_waits: "waits for this computer. No window works on it", run_stopped: "stopped here. RightNow did not confirm it yet", run_unread: "something stands here that cannot be read right now", lent: (until: string) => `, lent until ${until}`,
   offered: "Offered", offer_works: "in another window", offer_waits: "to a run, but no window holds the offer open", until: (at: string) => `, until ${at}`,
-  computer: "Computer", in_windows: "Linux inside Windows (WSL)", gpu: "GPU", reading: "reading", gpu_unread: "not read",
+  computer: "Computer", in_windows: IN_WINDOWS, gpu: "GPU", reading: "reading", gpu_unread: "not read",
   from_here: "From here", works: "check a model, order a run, onboard your agent",
-  can_lend: "Can be lent", can: "yes, as far as can be seen from here", cannot: (why: string) => `no. ${why}`, no_gpu: "No GPU that a run could use was found here.", gpu_closed: "Its GPU could not be read.",
+  can_lend: "Can be lent", can: "yes, as far as can be seen from here", no_gpu: "No GPU that a run could use was found here. Run rightnow doctor to check this computer.",
   // The entries.
   go_on_run: "Go on with the run here", go_on_offer: "Go on lending this computer", follow: "Follow the run here", back: "Go back to your Start page",
   runs: "See your runs", optimize: "Optimize a model", catalog: "See what you can order", lend: "Lend this computer to a run", login: "Sign in", finish: "Finish your sign-in",
@@ -54,7 +51,7 @@ const SAYS = {
 /** What is known of this computer and its sign-in at once: from files alone, with no program started and nothing sent. */
 export interface Facts {
   /** Whose sign-in is saved here. RightNow may no longer take it, and nothing here says that it does. */
-  who: { workspace: string } | "signed_out" | "unread" | "token" | "kit_key";
+  who: Who;
   waits: boolean;
   page: ReturnType<typeof keptWords>;
   here: ReturnType<typeof lentHere>;
@@ -71,14 +68,13 @@ export interface Facts {
 const read = <T, U>(does: () => T, or: U): T | U => { try { return does(); } catch { return or; } };
 
 export function factsHere(env: Record<string, string | undefined> = process.env, now = Date.now(), here = systemHere(undefined, env)): Facts {
-  const saved = read(() => { const s = store.savedWorkspace(env); return s?.api === apiBase(env) ? s : null; }, undefined), line = lendLine(), shut = line === null ? null : shutHere(here);
-  const who: Facts["who"] = env.RIGHTNOW_TOKEN ? (kitKeySet(env) ? "kit_key" : "token") : saved ? { workspace: clean(workspaceSaid(saved.name), 60) } : saved === null ? "signed_out" : "unread";
+  const { who, saved } = whoHere(env), line = lendLine(), shut = line === null ? null : shutHere(here);
   return {
     who, waits: !env.RIGHTNOW_TOKEN && signInWaits(env), page: typeof who === "object" && saved ? read(() => keptWords(keepOnDisk(env).read(), saved.id, now), null) : null,
-    here: read(() => lentHere(env), null), computer: here.system === "wsl" ? SAYS.in_windows : nameOf(here.system),
+    here: read(() => lentHere(env), null), computer: here.inWindows || here.system === "wsl" ? SAYS.in_windows : nameOf(here.system),
     lend: line !== null && shut === null ? line.split(" ").slice(1) : null,
-    shut: shut === null ? null : shut === "no_gpu" ? SAYS.cannot(SAYS.no_gpu) : SAYS.cannot(shut.reason.startsWith("root_") ? shut.says.join(" ") : shut.says[0]!),
-    ...(line !== null && shut === null && here.container && { warning: ownCommand()?.wallWarning(undefined, here) ?? null }), needs: line === null ? null : needsHere(shut),
+    shut: shut === null ? null : shut === "no_gpu" ? SAYS.no_gpu : shut.reason.startsWith("root_") ? shut.says.join(" ") : shut.says[0]!,
+    ...(line !== null && shut === null && here.container && { warning: ownCommand()?.wallWarning(undefined, here) ?? null }), needs: line === null ? null : here.inWindows && shut === "no_gpu" ? WSL_UNREAD : needsHere(shut),
   };
 }
 
@@ -130,7 +126,7 @@ export interface HomeDeps extends Drawn {
   run?: (argv: readonly string[], io: Io) => Promise<Result>;
 }
 /** `name`: "2x" and the chip's own name, or null where none was read. `busy`: something uses one of them, which may be their own server. */
-interface GpuRead { name: string | null; note: string; cards?: string[]; hint?: string; busy?: boolean; /** What rightnow connect refuses this computer for now, with the step. */ refuses?: string }
+interface GpuRead { name: string | null; note: string; cards?: string[]; hint?: string; busy?: boolean; /** What rightnow connect refuses this computer for now, with the step. */ refuses?: string; /** Where none was read: the step that rightnow doctor and rightnow connect give for it. */ step?: string }
 
 /** The GPUs as rightnow doctor names them. */
 async function gpuHere(): Promise<GpuRead> {
@@ -141,7 +137,7 @@ async function gpuHere(): Promise<GpuRead> {
   const why = refuses?.says ?? (gpu && allWorking(gpu, gpus) ? NONE_FREE : undefined);
   const hint = !why ? doctorCounts(gpu, true, gpus).hint : undefined;
   return { name: gpu && (gpu.mixed ? `${gpu.count} GPUs` : `${gpu.count}x ${gpu.name}`), note: gpuNote(r, true),
-    ...(cards && { cards: gpuLines(cards) }), hint, busy: !hint && gpus?.some(g => g.busy) === true, refuses: why };
+    ...(cards && { cards: gpuLines(cards) }), hint, busy: !hint && gpus?.some(g => g.busy) === true, refuses: why, step: gpu ? undefined : unreadAdvice(r)?.[1] };
 }
 /** How long a terminal that draws nothing twice waits for the GPUs, whose row could not be filled in later. */
 const GPU_WAIT_MS = 3_000;
@@ -176,12 +172,12 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
   // A GPU of their own that is not in this computer is lent from the one it is in, so what is typed there is shown. Where no run starts on any GPU of theirs either, that would lead to a no.
   const other: Choice[] = lendLine() !== null && (kinds === null || here.length + ours.length + kinds.theirs.length > 0) ? [{ kind: "here", label: SAYS.other_computer, own: "", there: true }] : [];
   const choices = [...here, ...ours.map((kind): Choice => ({ kind, label: `RightNow's GPU: ${gpuName(kind)}`, part: `--gpu ${kind}` })), ...other];
-  if (kinds && !ours.length) say("", SAYS.none_ours);
+  if (kinds && choices.length === 0) say("", SAYS.none_ours);
   // Nothing to choose from. The model that they typed stays in the line to go on with, and the whole list is not printed over it.
   if (choices.length === 0 && kinds) { say(SAYS.see_kinds(lineFor(["catalog"])), SAYS.ask_one(lineFor(wordsFor("check", "KIND")))); return EXIT.ok; }
   // No list came: the command that reads it says itself what is wrong.
   if (kinds === null && here.length === 0) { say("", SAYS.go_on(lineFor(wordsFor("optimize", "KIND")))); return ["catalog"]; }
-  const at = await pick(io, { ...how, title: SAYS.which_gpu, note: kinds === null ? SAYS.no_kinds : f.needs, entries: choices, signal: io.signal });
+  const at = await pick(io, { ...how, title: SAYS.which_gpu, note: kinds === null ? SAYS.no_kinds : f.needs ?? f.shut, entries: choices, signal: io.signal });
   if (typeof at !== "number") return leaves(at, lineFor(wordsFor("optimize", here.length ? "here" : "KIND")));
   const { kind, own, there } = choices[at]!, words = wordsFor("optimize", kind);
   if (own !== undefined) {
@@ -193,7 +189,7 @@ async function askOrder(io: Io, f: Facts, gpu: GpuRead | null, say: (...lines: s
   // Nothing more happens here: the sign-in, the check, the yes to lend and the Start page are asked for on that computer.
   if (there) {
     const needs = ownNeeds();
-    say("", rootCanLend() ? "On that computer" : SAYS.there, "", `  ${LENT_GET}`, `  ${[LENT_AT, ...words].join(" ")}`, "", ...[needs, SAYS.there_needs].flatMap(s => (s ? [fitHint(s, 78)] : [])));
+    say("", rootCanLend() ? "On that computer" : SAYS.there, "", ...linesThere(...words).map(line => `  ${line}`), "", ...[LENT_ELSE, needs, SAYS.there_needs].flatMap(s => (s ? [fitHint(s, 78)] : [])));
     return EXIT.ok;
   }
   // Their own number before ours. Only offered: the check goes on, and nothing of theirs is looked for or measured here.
@@ -226,7 +222,7 @@ export async function homeHere(io: Io, d: HomeDeps = {}): Promise<readonly strin
   const late = reads().then(read => { gpu = read; }, () => { gpu = { name: null, note: SAYS.gpu_unread }; });
   // Whether it can be lent is said from the files, and from the same read of the GPU that fills its row. A run or an offer that stands here has its own row.
   const lendRows = (says: string): string[] => fitHint(says, 64).split("\n").map((line, i) => row(i ? "" : SAYS.can_lend, line));
-  const lent = (g: GpuRead | null): string[] => (f.lend === null ? (f.shut === null ? [] : lendRows(f.shut)) : f.here !== null ? [] : g?.refuses ? lendRows(SAYS.cannot(g.refuses)) : lendRows(g === null ? SAYS.reading : g.hint ?? (g.name ? f.warning ?? SAYS.can : SAYS.cannot(SAYS.gpu_closed))));
+  const lent = (g: GpuRead | null): string[] => f.lend === null || f.here !== null ? [] : lendRows(g === null ? SAYS.reading : g.refuses ?? (g.name ? g.hint ?? f.warning ?? SAYS.can : g.step ?? "check with rightnow doctor"));
   const cannot = f.lend ? [] : [row(SAYS.from_here, SAYS.works)];
   if (!motionOn(io, how.env, how.term)) await Promise.race([late, Bun.sleep(GPU_WAIT_MS)]);
   const entries = homeEntries(f), gpuRows = (g: GpuRead): string[] => [row(SAYS.gpu, g.name ? `${g.name}, ${g.note}` : g.note), ...(g.cards ?? []).map(line => row("", line))];

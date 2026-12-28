@@ -68,13 +68,19 @@ const HERE: Seat = { platform: process.platform, self: process.pid, tty: isatty,
 export const throughCmd = (s: Seat = HERE): boolean => s.platform === "win32" && !s.tty(0) && above(s.programs(), s.self)?.starter != null;
 
 /**
- * Whether the tool server sits in a window that nobody asked for and hears nobody. A program that starts the old entry without any console
- * gives its pipes to cmd. cmd has no console then either, so Windows opens a new one for what cmd starts, and that program's input and
- * output are the new window instead of the pipes: the agent waits for an answer that never comes, and the window stays. Known by what stands
- * in the window: this program and its starter, while the cmd above them is not in it. A person's own terminal has its shell in it.
+ * Whether the tool server sits in a window that nobody asked for and hears nobody. A program that starts an entry through cmd without any
+ * console (Node's `detached`) gives its pipes to cmd. cmd lets what it starts inherit them and does not name them for it (no
+ * STARTF_USESTDHANDLES), and it has no console to share, so Windows opens a new one for that program, and its input and output are the new
+ * window instead of the pipes: the agent waits for an answer that never comes, and the window stays. Windows has no documented call that
+ * gives the pipes back. Known by what stands in the window: this program and those that led to it, the first of them node (npm's starter,
+ * or npx with a cmd of its own between) or this program itself, under a cmd that is not in it. A person's own terminal has its shell as the first.
  */
 export function deafWindow(s: Seat = HERE): boolean {
   if (s.platform !== "win32" || !s.tty(0) || !s.tty(1)) return false;
-  const inside = s.sharers(), up = inside.length === 0 || inside.length > 2 ? null : above(s.programs(), s.self);
-  return up !== null && inside.every(pid => pid === s.self || pid === up.starter);
+  const others = new Set(s.sharers());
+  if (!others.delete(s.self)) return false;
+  const all = s.programs();
+  let first = s.self;
+  for (let up = all.get(first)?.parent; up !== undefined && others.delete(up); up = all.get(first)?.parent) first = up;
+  return others.size === 0 && (first === s.self || all.get(first)?.name === "node.exe") && above(all, first) !== null;
 }
