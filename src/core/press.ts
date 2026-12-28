@@ -1,7 +1,7 @@
 /**
  * Ctrl-C at a person's own terminal while a run that is paid hangs on this computer. One wrong key ends no such run: the first
- * press says what a second one does, and only a second one within AGAIN_MS is their word. Before Start, and wherever nothing
- * paid hangs on it, a press counts at once, as it always did. A closed window, a kill and `rightnow connect --stop` come by
+ * press says what a second one does, and only a second one within AGAIN_MS is their word. Start can have been pressed since
+ * the last answer about an offer. A closed window, a kill and `rightnow connect --stop` come by
  * other ways and never through here.
  */
 export const AGAIN_MS = 10_000;
@@ -11,9 +11,10 @@ export const AGAIN_MS = 10_000;
  * long (core/live.ts CTRL_C.again), and only where nothing moves does it stand in the line that stays.
  */
 export const PAID_PRESS = { moves: "This run is paid, so one press ends nothing.", still: "This run is paid. Press Ctrl-C again within 10 seconds to end it for good." } as const;
+export const OFFER_PRESS = "Press Ctrl-C again within 10 seconds to take this computer back. If Start went through, that ends the paid run.";
 
 export interface PressDeps {
-  /** Whether a paid run hangs on this computer in this very moment. */
+  /** Whether a paid run may hang on this computer now. */
   paid(): boolean;
   /** The first press was heard: PAID_PRESS, for the screen. */
   says(): void;

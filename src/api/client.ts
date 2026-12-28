@@ -65,6 +65,8 @@ export interface Call {
   method: "GET" | "POST" | "DELETE";
   path: string;
   token?: string;
+  /** A read that can retire a local run needs the server to name it. */
+  requireRunId?: true;
   body?: unknown;
   timeoutMs?: number;
   /**
@@ -281,7 +283,8 @@ function runOf(path: string): string | null {
 function checkRunIdentity(c: Call, body: unknown): void {
   if (c.method !== "GET" || !/^\/optimizations\/[^/?#]+(?:\/(?:detail|events))?(?:\?|$)/.test(c.path)) return;
   const requested = runOf(c.path);
-  if (requested !== null && body && typeof body === "object" && Object.hasOwn(body, "id") && (body as { id: unknown }).id !== requested) {
+  const named = body !== null && typeof body === "object" && Object.hasOwn(body, "id");
+  if (requested !== null && (named ? (body as { id: unknown }).id !== requested : c.requireRunId)) {
     throw new CliError("run_identity_mismatch", "The response did not match this run.", "failed", `Check run ${requested} in the console before continuing.`);
   }
 }

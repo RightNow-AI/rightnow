@@ -81,7 +81,7 @@ export function ownCountWords(counts: readonly number[] | undefined, of: { here?
   const { here, count } = of;
   const fact = `A run starts on ${startsOn(counts)} today.${here === undefined ? "" : ` This computer has ${here}${of.ofKind ? " of this kind" : ""}.`}`;
   if (!of.lendOne || count === undefined || !counts.includes(count) || (here !== undefined && here <= count)) return fact;
-  const how = count === 1 ? "the number of the one to lend, such as --gpus 0" : `the numbers of the ${count} to lend, with a comma between them`;
+  const how = count === 1 ? "the number of a free GPU from rightnow doctor" : `the numbers of the ${count} to lend, with a comma between them`;
   return `${fact} ${here === undefined ? `If that computer has more than ${gpusOf(count)}, add` : "When you lend it, add"} --gpus and ${how}.`;
 }
 

@@ -670,11 +670,11 @@ const originalSettings = (work: AgentWork | undefined, end: LiveSay["settings"])
  */
 export function whyNote(live: RunLive | null | undefined, kept: boolean, end?: LiveSay & { last?: string | null }): string | null {
   const work = live?.agent_work, gain = live?.result === "gain_confirmed";
-  if (!live || (!work && !end) || (gain && !kept)) return null;
+  if (!live || (!work && !end && !live.tried) || (gain && !kept)) return null;
   // The last of them is there to be copied: on a line of its own, no sentence runs into its value.
   const settings = (live.phase === "ended" && live.result !== null ? settingsOf(live, end ?? {}) : []).map((s, i, all) => (all.length > 1 && i === all.length - 1 ? `\n${s}\n` : s)), first = end?.settings === "result";
   const said = live.phase === "ended" ? (live.result === null ? [] : [...(end && live.result === "no_gain" ? [end.nextFirst, whyNone(live, end), ...(end.agentGain ? agentGainRows({ ...end.agentGain, holds_on: undefined }, undefined, !!end.answersHeld).slice(1) : []).flatMap(([k, v]) => (v === null ? [] : [k === "" ? v : `The ${k}: ${v}.`]))] : []), ...(first ? settings : []),
-    ...(work || end?.agentGain?.parts ? whyPairs(work?.why, end?.agentGain?.parts, end?.agentGain?.times_at_least).map(([k, v]) => `${k}: ${v}.`) : []), ...whereMeasured(work?.why, end ?? {}), ...(work ? whySay(workSaid(live, work, end?.agentEnd), gain, end?.agentEnd?.counts, triedSaid(live)?.rows.map(x => x.times)) : []), ...originalSettings(work ?? undefined, end?.settings), ...(first ? [] : settings), end?.last])
+    ...(work || end?.agentGain?.parts ? whyPairs(work?.why, end?.agentGain?.parts, end?.agentGain?.times_at_least).map(([k, v]) => `${k}: ${v}.`) : []), ...whereMeasured(work?.why, end ?? {}), ...whyAtEnd(live, end?.agentEnd, triedSaid(live)), ...originalSettings(work ?? undefined, end?.settings), ...(first ? [] : settings), end?.last])
     : live.phase === "running" && live.stop.requested_at === null ? beyondNow(work?.why, live.stop.can) : [];
   // No blank is laid beside a new line, and the lines of a block keep the blanks that they begin with.
   const text = said.filter(s => typeof s === "string" && s !== "").reduce<string>((all, s) => (all === "" || all.endsWith("\n") || s!.startsWith("\n") ? all + s : `${all} ${s}`), "").trim();
@@ -686,6 +686,12 @@ export const triedSaid = (live: RunLive): RunTried | undefined => {
   const t = live.tried, w = live.agent_work;
   return t && live.result !== null && t.rows.length >= Math.max(w?.why?.tried?.length ?? 0, w?.versions?.length ?? 0, live.tries.length ? 1 : 0) ? t : undefined;
 };
+
+/** The list of tries can stand on its own, without the summary of the work. */
+function whyAtEnd(live: RunLive, end: EndWords | null | undefined, tried: RunTried | undefined): string[] {
+  const counts = end ? !!end.counts : live.result === "no_gain" && live.no_gain_why === null;
+  return whySay(live.agent_work ? workSaid(live, live.agent_work, end) : {}, live.result === "gain_confirmed", counts, tried?.rows.map(x => x.times));
+}
 
 /**
  * The run as a person reads it in a terminal: aligned rows (what it does now or how it ended, when the view was written
@@ -783,7 +789,7 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...(pending ? ["The run has ended. The final amounts are still pending."] : []),
     ...(said.specificFailure ? [] : refused ? ["Our engine could not run this model, so nothing was charged. Everything you paid for this run is back on your balance."]
       : review || none ? [] : said.agentEnd && live.result === "ended_ours" ? [said.agentEnd.line] : live.result !== null && live.result !== "gain_confirmed" && live.result !== "no_gain" ? (said.endName === "before_end" && live.result === "ended_ours" ? [] : [RESULT_SAY[live.result]]) : []),
-    ...(why ? whySay(workSaid(live, why, said.agentEnd), live.result === "gain_confirmed", said.agentEnd?.counts, tried?.rows.map(x => x.times)) : []),
+    ...(ended && !review && live.result !== null ? whyAtEnd(live, said.agentEnd, tried) : []),
     ...(ended && !review && live.result !== null ? originalSettings(live.agent_work ?? undefined, said.settings) : []),
     ...(whole !== null && !none && (!refused || said.specificFailure) ? [whole] : []),
     // Said only beside a stock figure the read holds: a run can end before stock was measured.

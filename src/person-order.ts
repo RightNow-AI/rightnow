@@ -5,7 +5,7 @@ import { HERE_SENDS } from "./ask-first.ts";
 import { nearest, parse, type Parsed } from "./core/args.ts";
 import { CliError, runPage, SIGNED_OUT, usage } from "./core/errors.ts";
 import { FETCHES_MODEL, TEST_DATA } from "./core/human.ts";
-import { hoursRow, kitLengths, lendLonger, lentPressSay, lentShortSay, type CardHours, type LentShort, type Reads } from "./core/own-takes.ts";
+import { AGAIN_SOON, hoursRow, kitLengths, lendLonger, lentPressSay, lentShortSay, type CardHours, type LentShort, type Reads } from "./core/own-takes.ts";
 import { shortTime } from "./core/clock.ts";
 import { beside, liveLine } from "./core/live.ts";
 import { BREAKS, kitMadeFor, NO_KIT_LINES, usd } from "./core/money.ts";
@@ -24,10 +24,10 @@ import { gpuNamed } from "./kit/pull.ts";
 import { kitAfter } from "./kit-after.ts";
 import { gpusToLend, lending, marked, moving, notLent, PAGE_STANDS, SAYS, together, told, type Lend, type Lending, type Shared } from "./lend-here.ts";
 import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
-import { readGpus, typeOf } from "./machine/doctor.ts";
+import { allWorking, NONE_FREE, readGpus, typeOf } from "./machine/doctor.ts";
 import { writesNoText } from "./no-target.ts";
 import { examSays } from "./original-settings.ts";
-import { ownRoadHere, spotOf, type Spot } from "./place.ts";
+import { chooseGpus, gpuForm, ownRoadHere, spotOf, type Spot } from "./place.ts";
 import { cardFacts, type CardFacts } from "./prepared.ts";
 import { namesMore } from "./own-sizes.ts";
 import { cardSays, halfSays, type CardWord, type HalfWord } from "./shared-card.ts";
@@ -133,7 +133,7 @@ async function lacksHere(env: Record<string, string | undefined>, say: (line: st
 }
 /** A line far away: this window goes with its connection. Inside tmux or screen it does not. */
 const farAway = (env: Record<string, string | undefined>): boolean => ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].some(k => !!env[k]) && !env.TMUX && !env.STY;
-const ROOT_NEXT = "Nothing was lent or ordered. Type the same line as that ordinary user.";
+const ROOT_NEXT = "Nothing was lent or ordered. Try the same line as an ordinary user.";
 /** The reasons that a person can take away on this computer, with the step in the same words that name it. */
 const MENDED = ["no_compiler", "driver", "driver_unnamed", "system_release", "disk", "long_path"], MEND_NEXT = "Nothing was lent or ordered. After that, type the same line again.";
 const FAR = "If SSH disconnects, this window closes. Run inside tmux to keep it open.";
@@ -203,7 +203,7 @@ export const HOW_LONG_HERE = "can take some hours. Keep this window open";
 /** After Start, for whoever follows a run that works somewhere else than in this window. */
 const STARTED = {
   ours: ["A run can take some hours. You can close this window, the run goes on.", "RightNow emails you when it ends. Ctrl-C only stops following it here."],
-  theirs: ["A run can take some hours. Keep the computer with the GPUs on, and the", "window open that lends it. If that one closes, run its line again right", "away, and the run goes on.",
+  theirs: ["Keep the computer with the GPUs on, and the window open that lends it.", "If that window closes, go back to that computer.", AGAIN_SOON,
     "RightNow emails you when it ends. Ctrl-C here only stops following it."],
 } as const;
 /** The line that gets a kit this company already has, where the check names one before the new run. */
@@ -327,8 +327,12 @@ export async function orderHere(p: Parsed, io: Io, d: PersonDeps): Promise<Resul
     // Whatever went wrong around it: this computer is never left lent with nobody here, and a run that works on it goes on to its end.
     const on = open.lent;
     if (on && !on.lent.ended()) {
-      if (on.lent.order() === null) on.lent.takeBack(); else beside(() => on.shared.say(told(SAYS.broke)));
-      await moving(on.shared, on.lent, on.lent.order() === null ? SAYS.clearing : SAYS.working, on.lent.over);
+      // Start went through, so a run can be on its way here. It would end with the offer.
+      const waits = on.lent.owed();
+      if (waits) beside(() => on.shared.say(told(SAYS.stillWaits)));
+      else if (on.lent.order() === null) on.lent.takeBack(); else beside(() => on.shared.say(told(SAYS.broke)));
+      if (waits) await moving(on.shared, on.lent, SAYS.waiting, on.lent.moved);
+      if (!on.lent.ended()) await moving(on.shared, on.lent, on.lent.order() === null ? SAYS.clearing : SAYS.working, on.lent.over);
     }
     open.keys();
   }
@@ -355,6 +359,10 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   let who: Result;
   try { who = await during("Signing in", () => d.run(["whoami"], inner)); } catch (e) {
     if (!(e instanceof CliError) || !SIGNED_OUT.includes(e.code)) throw e;
+    if (here && !noLend && ownRoadHere() && !p.flags.has("between") && !await d.lend?.stands()) {
+      const { gpu, gpus } = await readGpus();
+      if (gpu && allWorking(gpu, gpus)) throw new CliError("start_refused", NONE_FREE, "machine", "Nothing was ordered. Try again when a GPU is free.", { data: { reason: "gpu_busy" } });
+    }
     say(`${m.wait} Sign in first.`);
     await d.run(["login"], io);
     who = await d.run(["whoami"], inner);
@@ -403,7 +411,10 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
       const lent = lendNow(lend, SAYS.back, undefined, true);
       await moving(shared, lent, SAYS.getting, lent.shown);
       // A code is for a new Start, so the run is over at RightNow. This window was for that run alone, and nobody waits here for a Start that no page shows.
-      if (!lent.order() && lent.code() !== null) lent.stop();
+      if (!lent.order() && lent.code() !== null) {
+        lent.takeBack();
+        await moving(shared, lent, SAYS.waiting, lent.moved);
+      }
       return lent.order() ? await alongside(lent, lend, lent.order()!.id) : await notLent(shared, lent, lend, async () => {
         const left = await lend.stands().catch(() => null);
         return left?.what === "run" ? left.waits ? SAYS.standsSoon : SAYS.stands : SAYS.runOver;
@@ -416,7 +427,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   }
   // Another run has this computer. That is said before a page is made that could not be used here.
   if (stands?.what === "run" && stands.run !== null) return { command: "optimize", data: { started: false, run_id: stands.run }, exit: "refused",
-    text: [...(stands.works ? [marked(m.wait, SAYS.works(stands.run, stands.away))] : [marked(m.wait, stands.stopped ? SAYS.unsaid(stands.run) : SAYS.waits(stands.run)), "", `  ${ownLine("connect", ...(stands.stopped ? ["--stop"] : []))}`, ""]), told(SAYS.another)].join("\n") };
+    text: [...(stands.works ? [marked(m.wait, SAYS.works(stands.run, stands.away))] : [marked(m.wait, stands.stopped ? SAYS.unsaid(stands.run) : SAYS.waits(stands.run, stands.waits)), "", `  ${ownLine("connect", ...(stands.stopped ? ["--stop"] : []))}`, ""]), told(SAYS.another)].join("\n") };
   const wish = p.flags.get("answers") as AnswerRule | undefined;
   const key = JSON.stringify([w.id, p.words[1], ...typed]), kept = c.start_pending ? d.keep?.read() ?? null : null, same = kept?.key === key && kept.until_ms > now() ? kept : null;
   // The words typed are the same, and still what this check says of the rule for the answers can have changed since. The card names today's, so a page with another one is no page of this order.
@@ -449,7 +460,10 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
     return { command: "optimize", data: { started: false, this_computer: c.this_computer }, exit: "refused",
       text: told(["root_user", "root"].includes(reason) ? ROOT_NEXT : MENDED.includes(reason) ? MEND_NEXT : SAYS.another) };
   }
-  say(card({ ...withTyped(c, p, usualLoad(start, before?.link)), lends_here: road !== null, lacks, ...(noLend && { this_computer: undefined }) }, name, m, kitHere(checked.next)));
+  const display = withTyped(c, p, usualLoad(start, before?.link));
+  const named = checked.next?.find(n => n.argv[1] === "connect")?.arguments.gpus;
+  if (here && checked.cardNote && (c.gpus_here || named) && !display.gpu_says?.includes(checked.cardNote)) display.gpu_says = [display.gpu_says, checked.cardNote].filter(Boolean).join(" ");
+  say(card({ ...display, lends_here: road !== null, lacks, ...(noLend && { this_computer: undefined }) }, name, m, kitHere(checked.next)));
   io.err("");
   if (road) { say(told(SAYS.nothing)); io.err(""); }
   if (road && farAway(env)) { say(marked(m.going, FAR)); quiet("  tmux new -s rightnow"); io.err(""); }
@@ -463,9 +477,11 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   }
   const open = d.open ?? (url => openStart(url, env)), page = link;
   // The page can refuse before anything here is looked at. Now this computer, and only its code makes the page of use.
-  // A number that was typed for this computer goes along, as the GPUs that it means here: without them that line would lend more than this order takes.
-  const few = !road && here && theirs && p.flags.has("count") && typeof c.count === "number" ? await (d.few ?? gpusToLend)(c.count, env).catch(() => null) : null;
-  const connects = ownLine("connect", ...(typeof between === "string" ? ["--between", between] : []), ...(few === null ? [] : ["--gpus", few]), "--fetch-model", p.words[1]!), lent = road && lendNow(road, SAYS.first, c.count), otherComputer = SAYS.page(connects);
+  // The line for another window names the same GPUs as the check.
+  const few = typeof named === "string" ? named : !road && here && theirs && p.flags.has("count") && typeof c.count === "number" ? await (d.few ?? gpusToLend)(c.count, env).catch(() => gpuForm(c.count)) : null;
+  const count = c.gpus_here?.asked ?? c.count, choice = few ?? (c.gpus_here ? gpuForm(count) : null);
+  const choose = choice?.startsWith("N") ? chooseGpus(count) : "";
+  const connects = ownLine("connect", ...(typeof between === "string" ? ["--between", between] : []), ...(choice === null ? [] : ["--gpus", choice]), "--fetch-model", p.words[1]!), lent = road && lendNow(road, SAYS.first, count), otherComputer = [choose, SAYS.page(connects)].filter(Boolean).join(" ");
   if (lent && road) {
     await moving(shared, lent, SAYS.getting, lent.shown);
     // Start was pressed on an offer of before, which this start goes on with.
@@ -476,6 +492,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   } else if (lend) say(marked(m.wait, SAYS.window));
   // The page asks for a computer by its code. In an editor's terminal its agent could type that yes too, so it needs another one.
   else if (theirs) {
+    if (choose) say(told(choose));
     say(`${m.wait} ${here && !sits && editorTerminal(io, env) ? INTERACTIVE.yes : SAYS.there}`);
     quiet(`  ${connects}`);
   }
@@ -587,8 +604,11 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
       return await alongside(lent, road, run);
     }
     if (lent.ended() || lent.stopping()) return await notLent(shared, lent, road, lent.stopping() ? STILL_THERE : otherComputer);
-    // The page is over and nobody pressed Start on it. The offer has no page any more, so it goes too.
+    // Start may have taken the offer since the last poll, even on another page.
     lent.takeBack();
+    await moving(shared, lent, SAYS.waiting, lent.moved);
+    const late = lent.order();
+    if (late) return await alongside(lent, road, late.id);
     return await notLent(shared, lent, road, over || !end?.text ? SAYS.pageOver : end.text);
   }
   if (signal.aborted) return stopped(STILL_THERE);

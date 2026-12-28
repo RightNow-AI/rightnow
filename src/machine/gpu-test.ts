@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Command } from "../commands.ts";
 import { bool, only, str, type Parsed } from "../core/args.ts";
@@ -117,11 +117,11 @@ export interface Language {
   new_kernel: boolean;
   /** What is not here, for a language that was not found. */
   missing?: string[];
-  /** One line of the compiler, the driver or the framework about why. Its own words. */
-  tool_said?: string;
+  /** What the tool reported, in our own words. */
+  tool_said?: keyof typeof TOOL;
 }
 
-interface Ran { code: number | null; late: boolean; refused: boolean; out: string; err: string; left: number[] }
+interface Ran { code: number | null; killed: boolean; late: boolean; refused: boolean; out: string; err: string; left: number[] }
 
 const MOST = 1_000_000;
 function readText(path: string): string {
@@ -169,7 +169,7 @@ async function start(words: readonly string[], at: string, env: Record<string, s
     stop.removeEventListener("abort", end);
     for (const fd of fds) closeSync(fd);
   }
-  return { code, late, refused, out: readText(files[0]), err: readText(files[1]), left };
+  return { code, killed: child?.signalCode === "SIGKILL" || code === 137, late, refused, out: readText(files[0]), err: readText(files[1]), left };
 }
 
 interface Said { absent: string | null; version: string | null; device: { kind: string; name: string } | "none" | null; building: boolean; answers: number[] }
@@ -197,13 +197,22 @@ const versionIn = (text: string): string | null => /\d{1,5}(?:\.\d{1,8}){1,4}/.e
 /** Text from a driver or a compiler as this CLI repeats it: plain characters, one line, cut. */
 const shown = (text: string, most: number): string => text.replace(/[^\x20-\x7e]+/g, " ").replace(/ +/g, " ").trim().slice(0, most);
 
-/** The one line that says why, without this machine's own folders in it. */
-function why(text: string, at: string, pick: "first error" | "last"): string | undefined {
-  const lines = text.split(/\r?\n/).filter(l => l.trim() !== "");
-  const line = (pick === "first error" ? lines.find(l => /\berror\b|\bfatal\b|cannot|unsupported|not found/i.test(l)) : undefined) ?? lines.at(-1);
-  if (line === undefined) return undefined;
-  const plain = (path: string, by: string, s: string): string => path.length > 1 ? s.replaceAll(path, by).replaceAll(path.replaceAll("\\", "/"), by) : s;
-  return shown(plain(homedir(), "~", plain(at, FOLDER, line)), 200) || undefined;
+const TOOL = {
+  no_target: "The compiler does not recognize the target",
+  no_headers: "The compiler could not find a header file",
+  no_space: "There was no space left on the disk",
+  killed: "The program was killed",
+  other: "The tool reported another error",
+};
+
+function toolReason(ran: Ran, build: boolean): Language["tool_said"] {
+  if (ran.late || ran.refused) return undefined;
+  const text = build ? ran.err + "\n" + ran.out : ran.err;
+  if (ran.killed || /\b(?:killed|SIGKILL)\b/i.test(text)) return "killed";
+  if (/\b(?:no space|disk (?:is )?full|disk quota exceeded|ENOSPC)\b/i.test(text)) return "no_space";
+  if (/\b(?:unsupported|unknown|invalid|unrecognized|no such) (?:gpu )?(?:target|architecture|chip|processor)\b|\btarget .{1,80}not supported\b/i.test(text)) return "no_target";
+  if (/\b(?:no headers?|missing headers?|headers? (?:file )?not found|cannot open include file|cannot find (?:a )?header)\b|\.(?:h|hpp|hxx|cuh)\b.{0,80}(?:not found|no such file)/i.test(text)) return "no_headers";
+  return ran.code !== 0 || text.trim() ? "other" : undefined;
 }
 
 export interface Limits { version: number; build: number; start: number }
@@ -226,12 +235,13 @@ async function testLanguage(plan: Plan, t: Test): Promise<Language & { cut: bool
     r.cut = ran.late && room < limit;
     return ran;
   };
-  const end = (state: LanguageState, ran?: Ran, said?: string): typeof r => {
+  const end = (state: LanguageState, ran?: Ran): typeof r => {
     r.state = state;
     r.seconds = Math.round((performance.now() - began) / 100) / 10;
     if (ran && state !== "right") {
       r.why = r.cut ? "call_limit" : ran.late ? "time_limit" : ran.refused ? "not_allowed" : r.why;
-      if (said) r.tool_said = said;
+      const reason = toolReason(ran, state === "does_not_build");
+      if (reason) r.tool_said = reason;
     }
     return r;
   };
@@ -242,16 +252,16 @@ async function testLanguage(plan: Plan, t: Test): Promise<Language & { cut: bool
   }
   for (const words of row.build) {
     const built = await go(words, t.limits.build);
-    if (built.code !== 0) return end("does_not_build", built, why(built.err + "\n" + built.out, at, "first error"));
+    if (built.code !== 0) return end("does_not_build", built);
   }
-  const ran = await go(row.start, t.limits.start), said = readSaid(ran.out), line = why(ran.err, at, "last");
+  const ran = await go(row.start, t.limits.start), said = readSaid(ran.out);
   r.version = said.version ?? r.version;
   if (said.absent !== null) { r.missing = [said.absent]; return end("not_found"); }
   if (said.device === "none") return end("no_device");
   r.device = said.device?.name || null;
   if (ran.code !== 0 || said.answers.length !== ANSWERS) {
     if (ran.code === 0) r.why = "incomplete";
-    return end(said.building ? "does_not_build" : "does_not_start", ran, line);
+    return end(said.building ? "does_not_build" : "does_not_start", ran);
   }
   r.answers = said.answers.length;
   r.wrong = said.answers.filter((y, x) => y !== 2 * x + 1).length;
@@ -340,7 +350,7 @@ function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean
       : all.some(l => l.state !== "not_found") ? "No kernel ran on this chip here with every answer right. Each language says why."
       : "No language for a GPU was found here.",
     ...(wrong.length ? [`Do not rely on ${names(wrong)} here: answers were wrong.`] : []),
-    ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : unbuilt.length ? [`${names(unbuilt)} ${unbuilt.length === 1 ? "is" : "are"} here and could not build a kernel. The compiler's own line says why.`, ...(noHost ? [HOST] : [])]
+    ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : unbuilt.length ? [`${names(unbuilt)} ${unbuilt.length === 1 ? "is" : "are"} here and could not build a kernel.`, ...(noHost ? [HOST] : [])]
       : site.unread ? [site.unread.join(" ")]
       : !site.gpu ? ["No GPU was read here. If this computer has one, install its driver and the compiler of its maker, then test again."]
       : ["Before another test, install the compiler of the chip's maker."]),
@@ -366,7 +376,7 @@ function languageText(l: Language): string {
     not_found: `not found${l.missing ? ` (${l.missing.join(", ")})` : ""}`,
   };
   const more = l.why ? WHY[l.why] : null;
-  return [what[l.state] + (by ? ` (${by})` : ""), more, l.tool_said].filter(Boolean).join(". ");
+  return [what[l.state] + (by ? ` (${by})` : ""), more, l.tool_said && TOOL[l.tool_said]].filter(Boolean).join(". ");
 }
 
 function planText(plans: readonly Plan[]): string[] {

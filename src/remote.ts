@@ -6,7 +6,7 @@ import { settingsCopy } from "./better-settings.ts";
 import { activeProfile } from "./profiles/context.ts";
 import { personalTerminal, personHere, PROFILE_CHOSE } from "./profiles/profiles.ts";
 import { FIRST_THERE, kitLengths, lendLonger, lentNeeds, lentPressSay, lentShortSay, ownTakes, readCardHours, readLentShort, readReads, type CardHours, type LentShort, type Reads } from "./core/own-takes.ts";
-import { asTaken, lendLine, lendsHere, lendsOne, ownStops, linkHours, onTheirSpot, openOnTheirs, OURS, ownRoadHere, saysSpot, spotBody, spotOf, stopFirst, unlistedGuide, type Spot } from "./place.ts";
+import { asTaken, chooseGpus, gpuForm, lendLine, lendsHere, lendsOne, ownStops, linkHours, onTheirSpot, openOnTheirs, OURS, ownRoadHere, saysSpot, spotBody, spotOf, stopFirst, unlistedGuide, type Spot } from "./place.ts";
 import { RESUME_PARAMS, resumableRead, saveConfirmedRun } from "./profiles/run-resume.ts";
 import { spawn } from "node:child_process";
 import { LOGIN_DETAILS } from "./agent/text.ts";
@@ -42,7 +42,7 @@ import { callsOf, holdSizes, measuredForSaid, parseSizes, readSizesMost, SIZES_S
 import { OWN_CARDS_CHECKED, OWN_CARDS_STEP, ownCardsOpen, ownCardsSay, readStartsNow, startsNowSay, type StartsNow } from "./open-cards.ts";
 import { kitAnswers, namesMore, oneNamed, ownCallQuestion, ownSizesMost, sizesHere, sizesLinesOf, sizesTaken, takesText } from "./own-sizes.ts";
 import { CARD_STEP, cardNotTaken, cardSays, HALF_STEP, halfNotTaken, halfSays, halfText, parseHalf, parseSharedCard, readHalf, readSharedCard, type CardWord, type HalfWord } from "./shared-card.ts";
-import { benchFits, callQuestion, oneOnOwn, oneOnOwnStep, PYTHON_ASK, forgetNoTarget, knownNoTarget, knownText, readNoTarget, noTargetLooked, readNoTargetKinds, rememberNoTarget, targetNotTaken, writesNoText } from "./no-target.ts";
+import { benchFits, callQuestion, oneOnOwn, oneOnOwnStep, CALL_MEASURED, PYTHON_ASK, recordedStep, forgetNoTarget, knownNoTarget, knownText, readNoTarget, noTargetLooked, readNoTargetKinds, rememberNoTarget, targetNotTaken, writesNoText } from "./no-target.ts";
 import { modelsParams, mostIn, mostSaid, namesRecord, RECORD, withModels } from "./models/road.ts";
 import { beforeCheck, closedWord, forgetList, refuseUnknown, refuseUnlisted, rememberList, seenList, unknownWord, type Words } from "./known-words.ts";
 import { PREFERENCES } from "./job/job.ts";
@@ -68,7 +68,7 @@ import { aboutStart, approveInBrowser, approveTerminal, FETCHES_MODEL, FIND_PRES
 import { isModelId, modelOfLink } from "./machine/hf.ts";
 import { answersWith, goalSays, MODEL_KINDS, type AnswersWith, type ModelKind } from "./goal-words.ts";
 import { deviceLabel, knownCardAs, otherSpellings, sized, spelledAs, writtenAlike } from "./gpu-spelling.ts";
-import { gpuKinds, gpuLines, gpuList, readGpus, selectedGpu, typeOf, unreadAdvice, unreadData, type Gpu, type GpuUse } from "./machine/doctor.ts";
+import { allWorking, freeNumbers, gpuKinds, gpuLines, gpuList, NONE_FREE, numbersWords, readGpus, selectedGpu, typeOf, unreadAdvice, unreadData, type Gpu, type GpuUse } from "./machine/doctor.ts";
 import { closedToday, systemHere, type Closed } from "./own/able.ts";
 import { lentBeside, keepsRunHere, offerEndsHere, ownRefusesToday, someLook, standsHere, standsRefused } from "./own/road.ts";
 import { approveLines, awayLine, awayStep, beforeStart, event, fitHint, fmt, GPU_MACHINE, humanLines, humanLoginLine, humanWaitLine, MCP_CALL_WAIT_S, NEWS_EXIT, nextLine, nextStep, ownLine, personHint, personsScreen, selfArgv, table, terminalWidth, waitFor, type Human, type Io, type Next, type Result } from "./core/output.ts";
@@ -359,6 +359,8 @@ export interface Catalog {
   modelsMost?: number;
   /** A check takes the record of a real call. Absent where RightNow does not say so. */
   takesRecord?: { days: number; hours: number };
+  /** RightNow's words of the way in by a record, held against the reason of a no. They are never shown. */
+  callWay?: string;
   /** For local matching only. A named but unrecognized vendor cannot match. */
   readonly suppliedVendors?: readonly VendorClaim[];
   /** The kinds of model that take no target, as words. Absent where RightNow names none. */
@@ -367,13 +369,15 @@ export interface Catalog {
   readonly startsNow?: StartsNow;
 }
 
-/** Doctor stays offline. Use the same list and the same whole card name as a check here. */
-export function doctorCounts(gpu: Gpu | null, open: boolean): string {
-  if (!gpu || gpu.mixed || gpu.count < 2 || !ownRoadHere()) return "";
+/** Doctor and the first screen use the same list as a check, without going online. */
+export function doctorCounts(gpu: Gpu | null, open: boolean, use: readonly GpuUse[] | null = null): { text?: string; hint?: string; next?: Next[] } {
+  if (!gpu || gpu.mixed || gpu.count < 2 || !ownRoadHere()) return {};
   const list = listAtHand(undefined, true), counts = startsWith(list, sameCard(gpu.name, gpu.vendor));
-  const count = counts?.filter(n => n < gpu.count).at(-1);
-  if (count === undefined || counts?.includes(gpu.count)) return "";
-  return fitHint(ownCountWords(counts, { here: gpu.count, count, lendOne: open && list?.lendOne === true && lendsOne() }), 80);
+  const some = open && someHere(gpu, use, list);
+  const fact = ownCountWords(counts, { here: gpu.count });
+  if (some && !stopFirst(some.gpus)) return { text: fitHint([fact, some.says].filter(Boolean).join(" "), 80), hint: some.says,
+    ...(some.gpus && { next: [lendStep(some.gpus)] }) };
+  return counts?.some(n => n < gpu.count) && !counts.includes(gpu.count) ? { text: fitHint(fact, 80) } : {};
 }
 
 const gpuCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_GPUS;
@@ -389,10 +393,26 @@ const sameCard = (name: string, maker: string) => {
   return (card: string): boolean => mine !== "" && bare(card) === mine;
 };
 export const listedCard = (cards: ReadonlySet<string>, name: string, maker: string): boolean => [...cards].some(sameCard(name, maker));
+function cardRows(list: unknown) {
+  return objects(list).slice(0, 4096).flatMap(row => {
+    const card = typeof row.chip === "string" && row.chip.length <= 64 ? cardWords(row.chip) : "", counts = ownCounts(row.own_counts);
+    return card ? [{ card, ...(counts && { counts }), row }] : [];
+  });
+}
+function agreedRow<T extends OwnStart>(rows: readonly T[]): T | undefined {
+  const first = rows[0];
+  return first && rows.every(r => r.counts?.join() === first.counts?.join()) ? first : undefined;
+}
+/** A named card with conflicting rows is known, but none of those rows decides the lend. */
+export function ownCardRow(list: unknown, name: string, maker: string) {
+  const same = sameCard(name, maker), rows = cardRows(list).filter(r => same(r.card));
+  if (!rows.length) return null;
+  const match = agreedRow(rows);
+  return { counts: match?.counts, row: match?.row };
+}
 /** With how many GPUs of a card a run on the person's own computer starts today. Entries that do not all say the same are no answer. */
 const startsWith = (c: Catalog | null | undefined, is: (card: string) => boolean): readonly number[] | undefined => {
-  const said = ownRoadHere() ? (c?.ownStarts ?? []).filter(row => is(row.card)) : [], first = said[0]?.counts;
-  return first && said.every(row => row.counts?.join() === first.join()) ? first : undefined;
+  return ownRoadHere() ? agreedRow((c?.ownStarts ?? []).filter(row => is(row.card)))?.counts : undefined;
 };
 
 // A partial list could turn an unknown option into an apparent refusal.
@@ -434,10 +454,7 @@ function readOffered(v: unknown): Catalog {
     gpus.push({ kind, name: gpuName(kind), vendor, counts, ...(places.length && { places }), ...(memory !== null && { memory_gb: memory }), ...(Array.isArray(g.open_counts) && { open_counts: countsOf(g.open_counts) }) });
   }
   const offered = Array.isArray(o.preferences) ? o.preferences : [];
-  const own = objects(o.own_cards).slice(0, 4096).flatMap((c): OwnStart[] => {
-    const card = typeof c.chip === "string" && c.chip.length <= 64 ? cardWords(c.chip) : "", counts = ownCounts(c.own_counts);
-    return card ? [{ card, ...(counts && { counts }) }] : [];
-  }), named = own.map(row => row.card);
+  const own = cardRows(o.own_cards).map(({ row: _row, ...start }) => start), named = own.map(row => row.card);
   return { gpus, preferences: [...new Set(offered.filter((p): p is string => typeof p === "string" && PREFERENCE_WORD.test(p)))].slice(0, 16),
     ...(o.outputs !== undefined && { outputs: outputLimits(o.outputs) }), ...((f => f?.length && { focus: f })(readFocusOffer(o.focus_offered))), ...((most => most !== undefined && { sizesMost: most })(readSizesMost(o.sizes_most))), ...((most => most !== undefined && { ownSizesMost: most })(ownSizesMost(o))), ...mostIn(o), ...(named.length && { ownCards: new Set(named) }), ...(own.some(row => row.counts) && { ownStarts: own }), ...(o.lend_one === true && { lendOne: true as const }),
     ...(o.takes_target === true && { takesTarget: true as const }), ...(o.check_runs_on === true && { checkRunsOn: true as const }), ...(o.start_prepared === true && { startPrepared: true as const }), ...(o.shared_card === true && { sharedCard: true as const }), ...(o.half_precision === true && { halfPrecision: true as const }), ...((now => Object.keys(now).length && { startsNow: now })(readStartsNow(o))), suppliedVendors };
@@ -470,7 +487,7 @@ export async function readCatalogOf(session: Session, signal?: AbortSignal, help
 /** RightNow's list without a word to anybody: the one that this very process read, else what a person read here within the hour, or either within `most` (list-words.ts). Null: none is at hand. */
 function listAtHand(most?: number, own = false): Catalog | null {
   const seen = seenList(Date.now(), most)?.list, names = seen ? null : listNames(most), list = seen ?? (names === null ? null : readOffered(names));
-  return list?.gpus.length || own && list?.ownStarts?.length ? list : null;
+  return list?.gpus.length || own && (list?.ownStarts?.length || list?.lendOne) ? list : null;
 }
 
 /** The list beside a check, or null where it could not be read. One that this command read a moment ago is the answer. */
@@ -515,7 +532,7 @@ async function checkAt(session: Session, spot: Spot, body: Record<string, unknow
   const placed = each ? each.every(rows => rows?.some(place => place.where === "theirs")) : named ? places?.some(place => place.where === "theirs") : places?.every(place => place.where === "theirs");
   if ((raw.kind != null && raw.kind !== spot.kind) || (takes && raw.runs_on != null && raw.runs_on !== "theirs")) throw notOnTheirsYet();
   // No place in the answer, and often why: it is about the very question, so its reason is said.
-  if (!stopped && !unread && raw.why_exact !== TOO_LARGE && !raw.signature && !placed) throw notOnTheirsYet(readBecause(raw.because));
+  if (!stopped && !unread && raw.why_exact !== TOO_LARGE && !raw.signature && !placed) throw notOnTheirsYet(readBecause(raw.because, PLACE_LIST.get(session)?.lendOne));
   return { ...r, ...(places?.some(place => place.where === "ours" && place.open) && { oursOpen: true as const }), ...(places?.some(place => place.where === "ours" && (place.open || place.why === "paused" || place.why === "awaits_first_run")) && { weRent: true as const }), body: named ? onTheirSpot(raw, takes) : { ...raw, kind: undefined, runs_on: undefined } };
 }
 
@@ -585,18 +602,19 @@ export function gpuHere(c: Catalog | null, gpu: Gpu | null, asked?: Parsed): { k
  * for one whole line each, first as a preview, since another kind is another question. The person's own numbers stay out of such a line.
  */
 function differentHere(c: Catalog | null, gpu: Gpu, asked?: Parsed): CliError {
-  const gpus = gpuList(gpu), own = !!asked && (bool(asked, "own") || bool(asked, "personal"));
+  const gpus = gpuList(gpu), local = c?.lendOne && lendsOne() && asked?.words[0] === "check";
+  const own = !!asked && (local || bool(asked, "own") || bool(asked, "personal"));
   const kinds = (gpuKinds(gpu) ?? []).flatMap(({ numbers }) => {
     try {
       const some = selectedGpu(gpu, numbers)!, { kind, count } = gpuHere(c, some), starts = own ? startsWith(c, sameCard(some.name, some.vendor)) : undefined;
-      return kind === NO_KIND ? [] : [{ gpu: kind, count: starts?.filter(n => n <= count).at(-1) ?? count }];
+      return kind === NO_KIND ? [] : [{ gpu: kind, count: local && starts?.includes(1) ? 1 : starts?.filter(n => n <= count).at(-1) ?? count }];
     } catch (e) {
       if (e instanceof CliError) return [];
       throw e;
     }
   });
   const whole = asked?.words[0] === "check" && asked.words[1] !== undefined && !COMPARISON_FLAGS.some(name => asked.flags.has(name));
-  const next = whole ? kinds.map(k => nextStep(["check"], { name: "model", value: asked.words[1]! }, { ...lineAgain(asked), ...k, "dry-run": true })) : [];
+  const next = whole ? kinds.map(k => nextStep(["check"], { name: "model", value: asked.words[1]! }, { ...lineAgain(asked), ...(local && !bool(asked, "personal") && { own: true }), ...k, "dry-run": true })) : [];
   return new CliError("usage", "This computer has GPUs of different kinds, so --gpu here cannot pick one.", "usage", !gpus || !kinds.length ? "Choose the GPU type and count with --gpu KIND --count N."
     : ["It has:", ...gpuLines(gpus), "Name one kind in place of --gpu here:", ...(next.length ? next.map(n => nextLine(n)) : kinds.map(k => `--gpu ${k.gpu} --count ${k.count}`))].join("\n"),
   { ...(gpus && { data: { gpus } }), ...(next.length && { next }) });
@@ -622,9 +640,9 @@ function settledBy(list: Catalog, p: Parsed, here: Pick<NamedHere, "gpu" | "use"
     throw e;
   }
   const listed = found.unlisted ? undefined : list.gpus.find(g => g.kind === found.kind);
-  if (!listed || otherMemory(here.gpu, listed)) return null;
-  const some = bool(p, "own") || bool(p, "personal") ? someHere(p, here.gpu, here.use, startsWith(list, sameCard(here.gpu.name, here.gpu.vendor)), list.lendOne === true, here.typed) : null;
-  return { kind: listed.kind, count: here.typed ? Number(p.flags.get("count")) : some?.asked?.asked ?? found.count, some };
+  const some = someHere(here.gpu, here.use, list, here.typed ? Number(p.flags.get("count")) : undefined, str(p, "between"));
+  if (otherMemory(here.gpu, listed) || !listed && (!some || found.kind === NO_KIND)) return null;
+  return { kind: found.kind, count: here.typed ? Number(p.flags.get("count")) : some?.asked?.asked ?? found.count, some };
 }
 
 /** A PCI address cannot name a GPU for a check or an order. The next step is on this computer. */
@@ -643,16 +661,16 @@ async function readHere() {
 async function nameHere(p: Parsed, io?: Io, shown?: string): Promise<{ says: string; shut: Closed | undefined; settled: boolean }> {
   // Their own computer, as for a check with --gpu here.
   if (ownRoadHere() && !bool(p, "personal")) p.flags.set("own", true);
-  const { gpu, gpus: use } = await readHere(), typed = p.flags.has("count");
+  const { gpu, gpus: use } = await readHere(), typed = p.flags.has("count"), list = listAtHand(undefined, true);
   let found: ReturnType<typeof gpuHere>;
   // A name that is no kind only because it is so long was read all the same. The check knows the card by its parts.
   const long = gpu !== null && gpu.mixed !== true && gpu.name !== "unknown" && deviceLabel(gpu.name) !== "" && kindOf(deviceLabel(gpu.name)) === null;
-  try { found = long ? { kind: NO_KIND, count: gpu.count, device: gpu.name } : gpuHere(null, gpu, p); } catch (e) {
+  try { found = long ? { kind: NO_KIND, count: gpu.count, device: gpu.name } : gpuHere(gpu?.mixed && list?.lendOne ? list : null, gpu, p); } catch (e) {
     if (!(e instanceof CliError) || e.next?.some(n => n.tool === "rightnow_check")) throw e;
     const line = shellLine(nextStep(["check"], { name: "model", value: p.words[1]! }, { ...lineAgain(p), gpu: "KIND", count: "N", "dry-run": true }), io);
     throw new CliError(e.code, e.message, e.exit, `${e.hint}\nWith the GPU named: ${line}`, { data: { ...e.data, sent: false }, ...(e.next && { next: e.next }) });
   }
-  const label = deviceLabel(gpu!.name).slice(0, SHOWN_NAME).replace(/[-_]+$/, ""), list = listAtHand();
+  const label = deviceLabel(gpu!.name).slice(0, SHOWN_NAME).replace(/[-_]+$/, "");
   const named = (kind: string, count: number, settled: boolean): void => {
     NAMED_HERE.set(p, { gpu: gpu!, use, label, settled, typed });
     p.flags.set("gpu", kind);
@@ -666,9 +684,16 @@ async function nameHere(p: Parsed, io?: Io, shown?: string): Promise<{ says: str
     if (shown !== bodyOf(p)) named(found.kind, found.count, false);
   }
   const { settled } = NAMED_HERE.get(p)!, asked = Number(p.flags.get("count")), has = candidateWords([{ gpu_kind: label, gpu_count: found.count }]), few = settled ? by!.some?.asked?.says : undefined;
+  if (settled && by?.some) {
+    SOME_HERE.set(p, by.some);
+    READ_HERE.set(p, gpu!);
+  }
+  // A computer that can lend nothing today gets no line to lend with.
+  const shut = closedToday(systemHere(), gpu?.vendor) ?? undefined;
   const says = [`Read on this computer, nothing sent: ${has}.`, ...(settled && label !== by!.kind ? [`It is ${by!.kind} in RightNow's list.`] : []), ...(few ?? (asked === found.count ? [] : [`This asks about ${asked}.`])),
+    ...(settled && by?.some?.says && !shut ? [by.some.says] : []),
     ...(settled ? [] : [mayTakeFewer(p) ? "The GPU name can change and the check may ask about fewer GPUs." : "The GPU name can change. The count stays the same."])].join(" ");
-  return { says, shut: closedToday(systemHere(), gpu?.vendor) ?? undefined, settled };
+  return { says, shut, settled };
 }
 /** The digest of the check that a line with a named GPU sends, as its preview showed it. */
 const bodyOf = (p: Parsed): string => { const input = orderInput(p, "check"); return bodySha({ ...input.build().body, ...spotBody(input.spot) }); };
@@ -722,7 +747,7 @@ export async function resolveGpuHere(p: Parsed, session: Session, read?: () => P
   if (found.kind === NO_KIND && !OWN_MACHINE.has(p)) throw noType();
   if (gpu) READ_HERE.set(p, gpu);
   const here = p.words[0] === "check" && ownRoadHere(), own = bool(p, "own") || bool(p, "personal");
-  const some = gpu && (own || (here && p.flags.has("count"))) ? someHere(p, gpu, use, startsWith(catalog, sameCard(gpu.name, gpu.vendor)), catalog?.lendOne === true) : null;
+  const some = gpu && (own || here) ? someHere(gpu, use, catalog, p.flags.has("count") ? Number(p.flags.get("count")) : undefined, str(p, "between")) : null;
   if (some) SOME_HERE.set(p, some);
   p.flags.set("gpu", p.flags.has("count") ? found.kind : `${found.kind}:${some?.asked?.asked ?? found.count}`);
   const closed = closedToday(systemHere(), gpu?.vendor), refuses = !closed && gpu && (own || here) ? await ownRefusesToday(process.env, gpu) : [];
@@ -731,23 +756,53 @@ export async function resolveGpuHere(p: Parsed, session: Session, read?: () => P
   return [`This machine: ${found.count}x ${found.device}.`, ...(some?.asked?.says ?? []), ...(shut?.says ?? [])].join("\n");
 }
 /** This computer has more GPUs than the run that is asked about takes. `gpus`: the ones to lend, as --gpus names them. `asked`: nobody named a number, so this one was asked about, and why. */
-interface SomeHere { gpus?: string; asked?: { here: number; asked: number; says: readonly string[] } }
+interface SomeHere { gpus?: string; choose?: number; between?: string; busy: boolean; available: string; says: string; asked?: { here: number; asked: number; says: readonly string[] } }
 const SOME_HERE = new WeakMap<Parsed, SomeHere>();
-/** A run starts on fewer GPUs than this computer has: the largest number of them that it starts on is asked about, and that is said. A number that the person typed stands. */
-function someHere(p: Parsed, gpu: Gpu, use: GpuUse[] | null, starts: readonly number[] | undefined, lends: boolean, typed = p.flags.has("count")): SomeHere | null {
-  // Where RightNow does not say that one of several can be lent, or this release cannot do it, all of them are asked about, and RightNow says what a run needs.
-  if (!starts || !lends || !lendsOne()) return null;
-  const n = typed ? Number(p.flags.get("count")) : ownCountHere(starts, gpu.count);
-  if (n === undefined || n >= gpu.count || !starts.includes(n)) return null;
-  const gpus = lendsHere(n, gpu, use);
-  return { ...(gpus !== null && { gpus }), ...(!typed && { asked: { here: gpu.count, asked: n, says: [ownCountWords(starts, { here: gpu.count }), `This asks about ${n} of them.`, "For another number add --count."] } }) };
+/** The catalog permits a subset. A count the person chose stands. */
+function someHere(gpu: Gpu, use: readonly GpuUse[] | null, list: Catalog | null, typed?: number, between?: string): SomeHere | null {
+  if (gpu.count < 2 || gpu.mixed || !list?.lendOne || !lendsOne()) return null;
+  const starts = startsWith(list, sameCard(gpu.name, gpu.vendor));
+  // Its own row without a clear number is no word on it. A card that no row names is asked about alone.
+  if (typed === undefined && !starts && list.ownCards && listedCard(list.ownCards, gpu.name, gpu.vendor)) return null;
+  const n = typed ?? (!starts || starts.includes(1) ? 1 : ownCountHere(starts, gpu.count));
+  if (n === undefined || n >= gpu.count || !(starts ?? [1]).includes(n)) return null;
+  const free = use ? freeNumbers(use) : [], busy = allWorking(gpu, use);
+  const choice = free.length >= n ? lendsHere(n, gpu, use)?.split(",").map(Number) : undefined;
+  const gpus = choice?.every(i => free.includes(i)) ? choice.join(",") : undefined;
+  const available = free.length && free.length < gpu.count ? `${numbersWords(free)} ${free.length === 1 ? "is" : "are"} free.` : "";
+  const spot = spotOf({ own: true, between });
+  const says = busy ? NONE_FREE : [available, gpus && choice ? `You can lend ${numbersWords(choice)} with ${lendLine(spot, gpus)}.` : chooseGpus(n, lendLine(spot) ?? "")].filter(Boolean).join(" ");
+  const words = [ownCountWords(starts, { here: gpu.count }), `This asks about ${n} of them.`, "For another number add --count."].filter(Boolean);
+  return { gpus, ...(!busy && !gpus && { choose: n }), between: spot.between, busy, available, says, ...(typed === undefined && { asked: { here: gpu.count, asked: n, says: words } }) };
+}
+/** A lend has no MCP tool. This first call asks the person. */
+function lendStep(gpus: string, between?: string, model?: string): Next {
+  return { ...nextStep(["connect"], null, { gpus, between, "fetch-model": model }), tool: null };
+}
+const LEND_FIRST = "Use the connect line in next only for the GPUs the person chose. Follow rightnow guide --own from part 3. Only the person agrees to lend.";
+/** Keep the page and the lend separate. Neither step agrees to the other. */
+function withLend(r: Result, p: Parsed): Result {
+  const some = SOME_HERE.get(p), data = r.data as Record<string, unknown> | null;
+  if (!some?.says || !data || data.dry_run || data.this_computer) return r;
+  const listed = data.startable && r.next?.some(n => n.arguments["start-only"]);
+  const unlisted = OWN_MACHINE.has(p) && data.not_startable === "choice" && data.start_url;
+  const look = data.signed_in === false && data.not_startable === "sign_in" && openOnTheirs(readPlaces(data.places));
+  if (!listed && !unlisted && !look) return r;
+  const stop = stopFirst(some.gpus);
+  const step = !look && !stop && some.gpus ? lendStep(some.gpus, some.between, p.words[1]) : null;
+  const note = stop ? "This computer is offered already. Only the person can end that offer." : some.says;
+  const page = step && listed ? "For the Start page, use only the optimize step in next." : "";
+  const next = some.busy ? [note, unlisted ? "Check again when a GPU is free." : data.next_step] : [page, data.next_step, note, step && LEND_FIRST];
+  return { ...r, data: { ...data, next_step: next.filter(Boolean).join(" ") },
+    ...(!unlisted && { text: (some.busy ? [note, r.text] : [r.text, note]).filter(Boolean).join("\n"), cardNote: [r.cardNote, note].filter(Boolean).join(" ") }),
+    ...(step && { next: [...(r.next ?? []), step] }) };
 }
 /** Why a run on the person's own GPUs cannot happen on this computer now, where this release knows it: the words of rightnow connect (own/able.ts, own/command.ts refusesHere). */
 interface Shut { reason: string; says: readonly string[] }
 const CLOSED_HERE = new WeakMap<Parsed, Shut>();
 export const closedHereOf = (p: Parsed) => CLOSED_HERE.get(p);
-const rootOnly = (shut: Closed | null): Closed | undefined => shut?.reason === "root_user" ? shut : undefined;
-/** A check for the person's own GPUs can name another computer than this one. So this one is spoken of only where it has a GPU itself and nothing but its user stands in the way: root. */
+const rootOnly = (shut: Closed | null): Closed | undefined => shut?.reason.startsWith("root_") ? shut : undefined;
+/** A check can name another computer. Only a refusal for root on this one belongs beside it. */
 async function rootHere(read: () => Promise<Gpu | null> = async () => (await readGpus()).gpu, here = systemHere()): Promise<Closed | undefined> {
   const gpu = here.root ? await read() : null;
   return gpu ? rootOnly(closedToday(here, gpu.vendor)) : undefined;
@@ -905,7 +960,11 @@ function asListed(p: Parsed, list: Catalog | null | undefined, asks: Asks, their
 /** The same for this computer's own GPU, after the yes to a preview that had no list: it goes by the name and with the number that a check of this computer has. */
 function asListedHere(p: Parsed, list: Catalog | null | undefined, asks: Asks): Asks | null {
   const here = NAMED_HERE.get(p);
-  if (!here || here.settled) return null;
+  if (!here) return null;
+  if (here.settled) {
+    if (SOME_HERE.has(p) && !list?.lendOne) SOME_HERE.delete(p);
+    return null;
+  }
   const by = list ? settledBy(list, p, here) : null;
   if (!by) {
     // Its own name makes no kind, so nothing but the whole card can be asked about. That is more than the yes was given to.
@@ -921,8 +980,8 @@ function asListedHere(p: Parsed, list: Catalog | null | undefined, asks: Asks): 
   if (says.length) NAME_SAYS.set(p, says.join(" "));
   return renamed(asks, () => ({ gpu_kind: by.kind, gpu_count: by.count }));
 }
-/** The same for the GPU of a check: this machine's own where it is on no list, else the type that was asked about. */
-const ownStarts = (p: Parsed, c: Catalog | undefined, kind: string | null): readonly number[] | undefined => { const own = OWN_MACHINE.get(p); return own ? startsWith(c, sameCard(own.name, own.maker)) : typeStarts(c, kind); };
+/** Use the whole name wherever the driver supplied one, even when a listed type covers several cards. */
+const ownStarts = (p: Parsed, c: Catalog | undefined, kind: string | null): readonly number[] | undefined => { const gpu = READ_HERE.get(p); return gpu ? startsWith(c, sameCard(gpu.name, gpu.vendor)) : typeStarts(c, kind); };
 /** Asked about one setup that starts on no such computer, a smaller number of its GPUs that does. */
 const fewerOf = (asked: readonly Candidate[], starts: readonly number[] | undefined): number | undefined => {
   const count = asked.length === 1 ? asked[0]!.gpu_count : null;
@@ -952,13 +1011,13 @@ function catalogFirst(c: Catalog): Next | null {
 
 /** The first of them by name and the number of the others: a sentence that names every GPU type is read by nobody. The rows hold each one. */
 const firstFew = (names: readonly string[], most = 8): string => names.length > most ? `${names.slice(0, most).join(", ")} and ${names.length - most} more` : names.join(", ");
-/** What starts now, first and in few words, each place by itself. The rows name every type that a run can be asked about, and a reader takes such a row for an offer. */
+/** What starts now, first and in few words, each place by itself. The rows name every type that a run can be asked about, and a reader takes such a row for an offer. The list knows no full shop: whether there is room, the check says. */
 function startsToday(c: Catalog, whose: "their" | "your" = "their"): string | null {
   const model = whose === "your" ? "your model" : "the model";
   const told = c.gpus.filter(g => g.open_counts), open = told.filter(g => g.open_counts!.length > 0), kinds = onOwnToday(c), own = c.gpus.filter(g => kinds?.has(g.kind));
   // With how many of them in one computer, where RightNow says it of the type.
   const withN = (g: CatalogGpu) => { const n = typeStarts(c, g.kind); return g.name + (n ? ` with ${startsOn(n)} in one computer` : ""); };
-  const theirs = own.length ? `On ${whose} own GPUs a run can start today on: ${firstFew(own.map(withN))}. The check of ${model} says whether it takes ${whose === "your" ? "it" : "that model"}.`
+  const theirs = own.length ? `On ${whose} own GPUs a run can start today on: ${firstFew(own.map(withN))}. The check of ${model} says whether ${whose === "your" ? "it" : "that model"} can start now.`
     : kinds && c.gpus.length ? `On ${whose} own GPUs, none of these types can start a run yet.` : "";
   const unsaid = unsaidToday(c, model);
   if (!told.length) return [theirs || (c.startsNow?.starts_today_gpus && c.gpus.length && !unsaid ? `For ${whose} own GPUs the check of ${model} says it.` : ""), unsaid].filter(Boolean).join(" ") || null;
@@ -1559,11 +1618,12 @@ function checkLine(p: Parsed, flags: Iterable<readonly [string, string | true]>,
 async function previewHere(p: Parsed, io: Io): Promise<Result> {
   orderInput(p, "preview", true);
   const { says, shut, settled } = await nameHere(p, io), r = checkPreview(p, io), data = r.data as Record<string, unknown>;
-  // Without a list the line names "here" once more: the check reads the same GPU and has RightNow's name for it. A number that nobody typed is the check's to settle too.
-  const flags = [...p.flags].filter(([name]) => !["dry-run", "json", "human"].includes(name) && (settled || name !== "count" || NAMED_HERE.get(p)!.typed)).map(([name, value]) => [name, !settled && name === "gpu" ? "here" : value] as const);
+  // A numbered suggestion needs a fresh reading when the check goes out. The count shown stays in the line.
+  const some = SOME_HERE.get(p), local = !settled || !!(some && (some.busy || some.gpus || some.available));
+  const flags = [...p.flags].filter(([name]) => !["dry-run", "json", "human"].includes(name) && (settled || name !== "count" || NAMED_HERE.get(p)!.typed)).map(([name, value]) => [name, local && name === "gpu" ? "here" : value] as const);
   const line = (sha?: string) => checkLine(p, flags, { "body-sha256": sha });
-  return besideHere({ ...r, data: { ...data, gpu_says: says, next_step: `${says} Tell the person. ${namesUnchecked(orderInput(p, "preview").build().ask.target?.at_load, settled ? "listed" : "here")}` },
-    text: `${says}\n${r.text ?? ""}\n\n${settled ? "To send exactly this" : "To check this GPU"}: ${shellLine(line(), io)}`, next: [line(String(data.body_sha256))] }, shut);
+  return besideHere({ ...r, data: { ...data, gpu_says: says, next_step: `${says} Tell the person. ${namesUnchecked(orderInput(p, "preview").build().ask.target?.at_load, local ? "here" : "listed")}` },
+    text: `${says}\n${r.text ?? ""}\n\n${settled && !local ? "To send exactly this" : "To check this GPU"}: ${shellLine(line(), io)}`, next: [line(String(data.body_sha256))] }, shut);
 }
 function checkPreviewOf(p: Parsed, io?: Io): Result {
   const input = orderInput(p, "preview"), { spot, why } = input, { body: typed, ask, preference } = input.build(), personal = spot.kind === "personal", body: Record<string, unknown> = { ...typed, ...spotBody(spot) };
@@ -1910,9 +1970,9 @@ async function checkHereSignedOut(p: Parsed, io: Io): Promise<Result | null> {
   io.err(fitHint(hereSendsLess(p.flags.has("revision"), spot), 78));
   if (!listAtHand()) await lookList(apiBase(process.env), io.signal).then(list => list && rememberList(readCatalog(list))).catch(() => null);
   io.signal?.throwIfAborted();
-  const { shut } = await nameHere(p, io), { settled, ...here } = NAMED_HERE.get(p)!, list = listAtHand(), r = await checkSignedOut(p, io);
+  const { shut } = await nameHere(p, io), here = NAMED_HERE.get(p)!, r = await checkSignedOut(p, io);
   if (!r) return null;
-  const data = r.data as Record<string, unknown>, few = settled && list ? settledBy(list, p, here)?.some?.asked?.says ?? [] : [];
+  const data = r.data as Record<string, unknown>, few = SOME_HERE.get(p)?.asked?.says ?? [];
   const says = [`This machine: ${here.gpu.count}x ${here.gpu.name}.`, ...few].join(" ");
   return besideHere({ ...r, data: { ...data, here_says: says }, text: [says, r.text].filter(Boolean).join("\n") }, data.this_computer ? undefined : shut);
 }
@@ -1954,7 +2014,20 @@ async function checkSignedOut(p: Parsed, io: Io): Promise<Result | null> {
   }
   // The yes was given to one body. What goes out here is less of the same.
   if (shown !== undefined && shown !== bodySha({ ...body, ...spotBody(input.spot) })) throw new CliError("usage", "This check is not the one that was shown to the person.", "usage", "Nothing was sent. Run the same command with --dry-run in place of --body-sha256, show data.ask again and wait for the answer.", { data: { sent: false } });
-  const typed = ask.candidates[0]!, about = (gpu_kind: string, once?: { retry: false; timeoutMs: number }) => look(apiBase(process.env), { hf_repo: model, ...(kept.revision && { hf_revision: kept.revision }), gpu_kind, gpu_count: typed.gpu_count, ...(personal ? { kind: "personal" as const } : input.spot.runs_on === "theirs" && { runs_on: "theirs" as const }) }, io.signal, once);
+  let typed = ask.candidates[0]!;
+  const here = NAMED_HERE.get(p);
+  if (shown && here && !here.settled && here.gpu.count > 1) {
+    const list = await lookList(apiBase(process.env), io.signal).then(v => v && readCatalog(v)).catch(() => null);
+    io.signal?.throwIfAborted();
+    const by = list?.lendOne ? settledBy(list, p, here) : null;
+    if (list && by?.some) {
+      rememberList(list);
+      typed = { gpu_kind: by.kind, gpu_count: by.count };
+      SOME_HERE.set(p, by.some);
+      if (by.some.asked) NAME_SAYS.set(p, by.some.asked.says.join(" "));
+    }
+  }
+  const about = (gpu_kind: string, once?: { retry: false; timeoutMs: number }) => look(apiBase(process.env), { hf_repo: model, ...(kept.revision && { hf_revision: kept.revision }), gpu_kind, gpu_count: typed.gpu_count, ...(personal ? { kind: "personal" as const } : input.spot.runs_on === "theirs" && { runs_on: "theirs" as const }) }, io.signal, once);
   // That a company asks about its own GPUs stays named as not looked at: a RightNow of before takes no member for it.
   const wished = { ...Object.fromEntries([...WISHES, "usual-load"].map(name => [name, name === "preference" ? kept.preference : str(p, name)])), ...(input.spot.runs_on === "theirs" && !personal && { own: "true" }) }, goals = body.focus as Goal[] | undefined;
   // What a run can aim for stands in a list for everybody. It is asked for beside the model, with nothing in it.
@@ -1987,8 +2060,11 @@ async function checkSignedOut(p: Parsed, io: Io): Promise<Result | null> {
     const noText = writesNoText(raw), onOwn = noText && input.spot.runs_on === "theirs", asks: Record<string, string | undefined> = onOwn ? { ...untargeted, "usual-load": undefined } : untargeted;
     const list = await beside.soon(), heard = list && listSays(list, asks, goals, body.sizes as Size[] | undefined, answersWith(raw.answers_with), noText && !onOwn, input.spot.runs_on === "theirs");
     io.signal?.throwIfAborted();
+    // The names that stand on this computer are no whole list. This question too names nothing, and an answer that comes late is none.
+    const record = await RECORD.lacks(raw, async () => list ?? seenList()?.list ?? await lookList(apiBase(process.env), AbortSignal.any([AbortSignal.timeout(2_000), ...(io.signal ? [io.signal] : [])])).then(v => v && rememberList(readCatalog(v))).catch(() => null));
+    io.signal?.throwIfAborted();
     // Without a list the usual load is not named: it is for the Start page alone.
-    const looked = notLooked(lookResult(raw, { ...typed, gpu_kind, model, revision: kept.revision, ...(input.spot.runs_on === "theirs" && !personal && { own: true as const }), ...(personal && { personal, between: input.spot.between }), ...(heard?.heard.some(h => h.word === "can_aim") && { aims: true }) }, typeStarts(list ?? read, gpu_kind), (list ?? read)?.lendOne),
+    const looked = notLooked(lookResult(raw, { ...typed, gpu_kind, model, revision: kept.revision, ...(input.spot.runs_on === "theirs" && !personal && { own: true as const }), ...(personal && { personal, between: input.spot.between }), ...(heard?.heard.some(h => h.word === "can_aim") && { aims: true }) }, typeStarts(list ?? read, gpu_kind), (list ?? read)?.lendOne, record),
       { ...asks, ...(!list && { "usual-load": undefined }) }, goals, heard, noText);
     const told = none ? noTargetLooked(looked, ask.target && shellLine(targetLeft(model, { ...askFlags(ask, undefined), ...kept, ...placeFlags(input.spot) }), io)) : looked, before = told.data as Record<string, unknown>;
     // Asked here already, so that the check after the sign-in is the last one before the Start page.
@@ -2264,7 +2340,7 @@ const orNull = <T extends string>(v: unknown, list: readonly T[]): T | "unknown"
 /** The run's own price in the check's quote, for a check that names no hold: never handed on but as At most. */
 const runPrice = (b: Record<string, unknown>): number | null => cents(obj(b.quote).run_cents);
 
-export function readCheck(b: Record<string, unknown>): CheckData {
+export function readCheck(b: Record<string, unknown>, lendOne = false): CheckData {
   if (b.open_order_id != null && (typeof b.open_order_id !== "string" || !ID.test(b.open_order_id))) {
     throw new CliError("request_open_exists", "The check returned an invalid open run ID.", "refused",
       "Confirm the run ID in the original workspace. Do not submit again.");
@@ -2289,7 +2365,7 @@ export function readCheck(b: Record<string, unknown>): CheckData {
     ...(typeof b.start_open === "boolean" ? { start_open: b.start_open } : {}),
     ...((answers => answers && { answers })(readAnswers(b))),
     ...(b.start_open === false && startStop(b.start_stop, b)),
-    ...(b.start_open === false && b.start_stop == null && ((because) => because && { because })(readBecause(b.because))),
+    ...(b.start_open === false && b.start_stop == null && ((because) => because && { because })(readBecause(b.because, lendOne))),
     ...(b.start_open !== false && b.start_stop == null && readFundsFirst(b)),
     ...(b.start_url !== undefined ? { start_url: startUrlOf(b.start_url) } : {}),
     ...(typeof b.model_public === "boolean" ? { model_public: b.model_public } : {}),
@@ -2331,7 +2407,7 @@ const LEADS = /^(?:Next: |To start a run, sign in)/;
  */
 function saysWhatStarts(run: Command["run"]): Command["run"] {
   return async (p, io) => {
-    const r = await run(p, io), data = r.data as (Partial<CheckData> & { startable?: boolean; not_startable?: CheckReason; next_step?: unknown; signature?: unknown; signed_in?: unknown }) | null, why = data?.not_startable;
+    const r = withLend(await run(p, io), p), data = r.data as (Partial<CheckData> & { startable?: boolean; not_startable?: CheckReason; next_step?: unknown; signature?: unknown; signed_in?: unknown }) | null, why = data?.not_startable;
     if (data?.startable !== false || !why) return r;
     const means = r.exit === "refused" && !r.exitMeans ? { exitMeans: noMeans(why) } : {}, session = CHECKED_BY.get(p), own = data.starts_today_gpus;
     // A model that waits for a signature starts once it is there, so nothing else is held out beside it.
@@ -2370,7 +2446,7 @@ function differentRunLocation(): CliError {
 }
 
 /** A quote or Start may omit echoes. Every identity it does give must describe the original ask. */
-function checkDecision(raw: Record<string, unknown>, model: string, ask: ReturnType<typeof oneJobAsk>, start = false, revision?: string) {
+function checkDecision(raw: Record<string, unknown>, model: string, ask: ReturnType<typeof oneJobAsk>, start = false, revision?: string, lendOne = false) {
   const wanted = ask.candidates;
   const revisionMatches = revisionAgrees(raw, revision);
   // Older replies omit the target. A returned timing must use the requested metric and load.
@@ -2379,7 +2455,7 @@ function checkDecision(raw: Record<string, unknown>, model: string, ask: ReturnT
     echo.metric === ask.target.metric && echo.value === ask.target.value && echo.at_load === ask.target.at_load);
   // A check names catalog kinds, never device display names. Match ASCII case only, never prefixes.
   const kind = (k: unknown) => typeof k === "string" && k.length <= 32 ? k.replace(/[A-Z]/g, ch => ch.toLowerCase()) : k;
-  const read = readCheck({ ...raw, gpu: kind(raw.gpu) });
+  const read = readCheck({ ...raw, gpu: kind(raw.gpu) }, lendOne);
   rememberNoTarget(model, revision, read.no_token_target === true, undefined, read.answers_with === "text");
   // Check before reducing the answer to the fields shown to the user.
   // An open order is still useful for manual review, never a new Start.
@@ -2485,10 +2561,10 @@ const ruleThereCalls = (n: number): string => `The Start page shows the rule for
 /** Many models bring every input to one size of their own before they compute. There another size is no reason against the run (#22, #127), so no sentence says so. */
 const FAST_FOR = "The kit is fast for what is measured. Any other size runs as before, unless your model brings it to that size first.";
 /** A run is measured at the load of its target or of its goals, any other at one request at a time. `calls`: the model writes no text, so the load is how many go in one call. */
-const aboutRun = (candidates: readonly Candidate[], load: number | null, target: boolean, several: readonly string[], kit: KitPayment | undefined, /** Their usual load is above one, and their rule takes it. */ atUsual = false, calls = false, /** On their own GPUs: what is said there of how many go in one call. Null: nothing of its own. */ there: readonly string[] | null = null): string[] => {
+const aboutRun = (candidates: readonly Candidate[], load: number | null, target: boolean, several: readonly string[], kit: KitPayment | undefined, /** Their usual load is above one, and their rule takes it. */ atUsual = false, calls = false, /** On their own GPUs, or with a recorded call: what is said there of how many go in one call. Null: nothing of its own. */ there: readonly string[] | null = null): string[] => {
   const kinds = [...new Set(candidates.map(c => c.gpu_kind))];
   return [...(kit === "none" ? [NO_KIT_BUILD] : kinds.length === 1 ? [`${KIT_IS_FOR} ${gpuName(kinds[0]!)}. Another one is a new order.`] : []),
-    `${WE_MEASURE}${atUsual ? "" : `, ${(load ?? 1) === 1 ? loadWords(1, calls) : calls ? `with ${callLoad(load!)}` : atLoad(load!)}`}.`, ...(there ?? (calls && kit !== "none" ? [FAST_FOR] : [])), ...besideOriginal(),
+    `${WE_MEASURE}${atUsual || there?.[0] === CALL_MEASURED ? "" : `, ${(load ?? 1) === 1 ? loadWords(1, calls) : calls ? `with ${callLoad(load!)}` : atLoad(load!)}`}.`, ...(there ?? (calls && kit !== "none" ? [FAST_FOR] : [])), ...besideOriginal(),
     ...(target ? [] : [...several, "The run ends when our engine has nothing more to try."])];
 };
 
@@ -2525,7 +2601,7 @@ export const COUNTED_STEP = countedStep("data.places[].fact.counted_with");
 function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string; candidates: readonly Candidate[]; /** A card of no list by its own name, as this machine reads it. */ card?: string; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[];
   personal: boolean; /** The answer is about the person's own GPUs alone, in a release that can use them. */ theirs?: { oursOpen: boolean } | null; /** What RightNow's own reason is about, and that reason with its step where it is not the GPUs. */ word: CheckReason | null; said?: Stop | null; /** An engine was asked for, so none is named as the way on. */ noEngine: boolean; fits?: ReturnType<typeof readCandidates>;
   counts?: readonly number[]; here?: number; lendOne?: boolean;
-  instead?: Instead | null; /** What stops new runs now, where RightNow says it. */ stop?: StartStop | null; /** New runs are stopped as well, and that is not the reason: nothing is named as open today by a list that does not know of it. */ stopped?: boolean; /** That stop is a full shop, which passes: the number of GPUs that starts is said beside it. */ full?: boolean; /** The page that a payment is made on, and what it leaves out. */ pay?: PayPage | null; /** The Start page with this very setup, while every place is taken. */ keeps?: string | null }): Result {
+  instead?: Instead | null; /** What stops new runs now, where RightNow says it. */ stop?: StartStop | null; /** New runs are stopped as well, and that is not the reason: nothing is named as open today by a list that does not know of it. */ stopped?: boolean; /** That stop is a full shop, which passes: the number of GPUs that starts is said beside it. */ full?: boolean; /** The page that a payment is made on, and what it leaves out. */ pay?: PayPage | null; /** The Start page with this very setup, while every place is taken. */ keeps?: string | null; /** The model starts by a record of one real call alone, and the way to one. */ record?: Awaited<ReturnType<typeof RECORD.missing>> }): Result {
   const asked = o.candidates[0]!;
   // Whoever named their own GPUs hears of ours only where a run starts on them today.
   const ranked = places.flatMap(p => p.fact?.ways ?? []).filter(w => !o.theirs || w.runs_on === "theirs" || w.open).filter((w, i, all) => all.findIndex(x => x.gpu === w.gpu && x.count === w.count && x.runs_on === w.runs_on) === i)
@@ -2542,7 +2618,9 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   // Where nothing else is named, no other GPU is promised beside a stop: only when to look again.
   const stop = o.stop ? startStopMeaning(o.stop) + (today ? "" : ` ${startStopHint(o.stop.start_stop === "setup_stopped" ? { ...o.stop, start_stop: "model_stopped" } : o.stop)}`) : "";
   const why = o.stop ? "shop" : placesReason(places, { gpu: asked.gpu_kind, count: asked.gpu_count, word: o.word, own: !!o.card, theirs: !!o.theirs, instead: o.instead ?? null });
-  const own = !today && o.said && why === o.word ? o.said : null;
+  // What starts today, and a stop of everything, come before a record that somebody would have to make.
+  const lacks = today || o.stop || o.stopped ? undefined : o.record;
+  const own = !today && !lacks && o.said && why === o.word ? o.said : null;
   // The next check is for a setup that starts today, or for this one without what no run takes. Never for one that this answer refuses.
   const again = o.instead ? insteadAgain(o.instead) : starts?.open ? { gpu: starts.gpu, count: starts.count, ...(whose && { own: true as const }), ...(o.theirs && starts.runs_on === "ours" && { own: undefined, personal: undefined, between: undefined }), ...(o.noEngine && { engine: undefined, "engine-version": undefined }) } : own?.again ?? null;
   // The other place is a way on only where this very answer says that it is open, and it is a check of its own.
@@ -2552,9 +2630,12 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   const rented = !again && !quiet && !o.card && o.theirs?.oursOpen ? { own: undefined, personal: undefined, between: undefined } : null, onward = again ?? (fewer ? { count: fewer } : rented);
   const next = onward ? [nextStep(["check"], { name: "model", value: o.model }, { ...o.again, ...onward } as Record<string, string | number | true | undefined>)] : [];
   // The very ask would start on these GPUs of the person's own. They are named only where the GPU is what stops it, and no other setup leads on. They stand before the same GPUs as rented ones.
-  const cards = !again && !quiet && !own && !fewer && ownRoadHere() && ["gpu", "count", "own_gpus"].includes(why) ? (c.own_cards_open ?? []).filter(kind => kind !== asked.gpu_kind) : [];
+  const record = again || fewer ? undefined : lacks;
+  const cards = !again && !quiet && !own && !fewer && !record && ownRoadHere() && ["gpu", "count", "own_gpus"].includes(why) ? (c.own_cards_open ?? []).filter(kind => kind !== asked.gpu_kind) : [];
   const cardsWhose = cards.length && !o.personal && !o.theirs ? OWN_OR_PERSONAL : "";
   next.unshift(...cards.slice(0, OWN_CARDS_CHECKED).map(kind => nextStep(["check"], { name: "model", value: o.model }, { ...o.again, ...(cardsWhose && { own: true as const }), gpu: kind, count: asked.gpu_count ?? 1 } as Record<string, string | number | true | undefined>)));
+  // Their own GPUs come first, so the record stands before the check of rented ones.
+  if (record) next.unshift(record.next);
   // Which run is going is a read, no way on to a run: what leads on is counted before it.
   const leadsOn = next.length > 0, going = goingAt(o.stop, !!o.theirs);
   if (going) next.push(nextStep(["runs"], null, { workspace: o.again.workspace, "workspace-id": o.again["workspace-id"] }));
@@ -2567,9 +2648,9 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   const setup = { personal: o.personal, tooLarge: large, bench: benchFits(c, why === "kind"), count: asked.gpu_count, on, counts, here: o.here, withOne, places };
   const reason = own ? `${own.fact} ${own.step}`.trim() : "", nothing = today || stop || reason ? "" : fewer
     ? ownCountWords(counts, { here: o.here, count: fewer, lendOne: o.lendOne && lendsOne() }) + oneForAll(o.personal) + (o.stopped ? ` ${FULL_BESIDE}` : "")
-    : [cards.length ? ownCardsSay(cards) : o.theirs ? nothingOnTheirs(why, { ...setup, disk: places.some(p => p.disk) }) : nothingToday(why, setup), rented && "The same GPUs are open today as ones that RightNow rents, with a total of their own."].filter(Boolean).join(" ");
+    : [record ? record.say : cards.length ? ownCardsSay(cards) : o.theirs ? nothingOnTheirs(why, { ...setup, disk: places.some(p => p.disk) }) : nothingToday(why, setup), rented && "The same GPUs are open today as ones that RightNow rents, with a total of their own."].filter(Boolean).join(" ");
   // Its closed name for why, where neither a stop nor a word of the model says it.
-  const because = !o.stop && !own ? c.because : undefined;
+  const because = !o.stop && !own && !record ? c.because : undefined;
   const none = !today && ways.every(w => w.open === false) ? ", and say that none of them can be ordered today" : "";
   // A total is named only where one stands: a closed place has none.
   const total = ways.some(w => w.at_most_cents !== null || w.open !== false) ? " with its total" : "", priced = places.some(p => typeof p.at_most_cents === "number");
@@ -2580,10 +2661,12 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
     : large ? "This model is too large for these GPUs at any count."
     // Where the kind of model is what is shut, the GPU is open, and no word says anything else of it. And where every place is taken or a
     // limit is reached, nothing is wrong with this setup: whoever hears that it does not start today goes away.
-    : `${why === "kind" ? "It is this model that does not start today, not the GPU." : o.stop && takesSetup(places) && !SETUP_STOPS.has(o.stop.start_stop) ? PLACE_STOPS.has(o.stop.start_stop) ? ONLY_FULL[fullIs(o.stop)] : "Neither the model nor the GPU is what stops this run now." : `No run of this model starts on ${o.card ?? candidateWords(o.candidates)} today.`} Show ${places.length > 1 ? "both rows" : "the row"} of data.places as ${places.length > 1 ? "they are" : "it is"}${priced ? ": the total is the most that a run there would cost" : ""}. Nothing was ordered. Never propose a GPU that this answer does not name.`;
+    : `${record ? "Nothing starts without that recording." : why === "kind" ? "It is this model that does not start today, not the GPU." : o.stop && takesSetup(places) && !SETUP_STOPS.has(o.stop.start_stop) ? PLACE_STOPS.has(o.stop.start_stop) ? ONLY_FULL[fullIs(o.stop)] : "Neither the model nor the GPU is what stops this run now." : `No run of this model starts on ${o.card ?? candidateWords(o.candidates)} today.`} Show ${places.length > 1 ? "both rows" : "the row"} of data.places as ${places.length > 1 ? "they are" : "it is"}${priced ? ": the total is the most that a run there would cost" : ""}. Nothing was ordered. Never propose a GPU that this answer does not name.`;
   const unseen = places.some(p => p.open && p.at_most_cents === null) || ways.some(w => w.open !== false && w.at_most_cents === null) ? " A total of null is shown only to someone who may pay in this workspace. Say that, and never guess it." : "";
   // A page is named only with this very setup in it, or for the payment.
   const { reach: _reach, why: _why, step: _step, unquoted: _unquoted, start_url: _url, ...rest } = c;
+  // Its own reason is the record too, and the line beside it speaks of a run without one.
+  if (record) delete rest.because;
   // Whether the model fits is known where no run starts too. Where it does not, the rows below say what holds it.
   const fits = places.some(p => p.fact) ? [] : (o.fits ?? []).filter(row => row.fit.verdict !== "unknown").map((row): [string, string] => [o.card ?? `${row.gpu_count ?? "?"}x ${gpuName(row.gpu_kind)}`, fitWords(row)]);
   const width = terminalWidth(o.io.tty?.out ? o.io.tty.outColumns : undefined);
@@ -2591,7 +2674,7 @@ function placesAnswer(c: CheckData, places: readonly Place[], o: { model: string
   // One payment opens this very run, so no other setup is offered beside it.
   if (paid) return { command: "check", data: { ...rest, ...refused("shop"), ...(o.pay && { start_url: o.pay.link, start_review: o.pay.review }), review_required: true, next_step: payAgent(o.stop!, !!o.pay) + unseen },
     text: [...o.head, `${marks().going} Checked ${o.model} on ${o.card ?? candidateWords(o.candidates)}. No order placed.`, ...rows(fits), ...rows(placeRows(places, o.card ? null : asked.gpu_kind, undefined, asked.gpu_count)), ...kitLine(places, kitPayment(c)), ...payLines(o.stop!, paid, o.pay)].filter(Boolean).join("\n") };
-  return { command: "check", data: { ...rest, ...refused(fewer || several ? "count" : why), ...(o.keeps && { start_url: o.keeps }), next_step: [because && becauseStep(because), step, going ? goingStep(leadsOn) : stop, o.keeps && KEEPS_STEP, checkLater && CHECK_PLACE, today && [today, whose, INSTEAD_STEP].filter(Boolean).join(" "), noGoal, reason, nothing, cards.length > 0 && [OWN_CARDS_STEP, cardsWhose].filter(Boolean).join(" "), (rented || fewer) && (cards.length ? "The last check in next is for the GPUs that RightNow rents: run it only if they want those." : "Ask whether they want that, and only then run next.")].filter(Boolean).join(" ") + unseen }, ...(next.length ? { next } : {}), ...exitOf(why, leadsOn, nothing !== "" && why !== "shop"),
+  return { command: "check", data: { ...rest, ...refused(fewer || several ? "count" : why), ...(o.keeps && { start_url: o.keeps }), next_step: [because && becauseStep(because), step, going ? goingStep(leadsOn) : stop, o.keeps && KEEPS_STEP, checkLater && CHECK_PLACE, today && [today, whose, INSTEAD_STEP].filter(Boolean).join(" "), noGoal, reason, nothing, record?.step, cards.length > 0 && [OWN_CARDS_STEP, cardsWhose].filter(Boolean).join(" "), (rented || fewer) && (cards.length || record ? "The last check in next is for the GPUs that RightNow rents: run it only if they want those." : "Ask whether they want that, and only then run next.")].filter(Boolean).join(" ") + unseen }, ...(next.length ? { next } : {}), ...exitOf(why, leadsOn, nothing !== "" && why !== "shop"),
     text: [...o.head, `${marks().going} Checked ${o.model} on ${o.card ?? candidateWords(o.candidates)}. No order placed.`, ...rows(fits), ...rows(placeRows(places, o.card ? null : asked.gpu_kind, undefined, asked.gpu_count, going ?? (o.stop && PLACE_STOPS.has(o.stop.start_stop) ? fullIs(o.stop) : undefined))), ...kitLine(places, kitPayment(c)), because && fitHint(because.says, width), going ? ERRORS.runs_going.meaning : o.stop?.start_stop === "waits_for_our_look" || o.stop?.start_stop === "limit_reached" ? fitHint(stop, 80) : stop, o.keeps && `${KEEPS_SAY}\n${o.keeps}`,
       ...(ways.length ? [none ? "GPUs that hold it (none can be ordered today):" : "GPUs that hold it:", ...ways.map(w => `  ${wayWords(w)}`)] : []), today || (reason || nothing ? fitHint(reason || nothing, width) : null), (whose || cardsWhose) && fitHint(whose || cardsWhose, width), noGoal && fitHint(noGoal, width), ...next.map(n => `Next: ${shellLine(n, o.io)}`)].filter(Boolean).join("\n") };
 }
@@ -2611,13 +2694,15 @@ const factsSaid = (c: Pick<CheckData, "shared_card" | "half_precision">): string
  * A run starts today on the person's own GPU, and RightNow does not list its type. No page carries such a GPU in its address:
  * it learns of it from the computer that is lent, by its code. So the total, that step and the plain page, and no registered press.
  */
-function ownCardAnswer(c: CheckData, places: readonly Place[], o: { model: string; card: string; count: number; spot: Spot; target: Target | null; usual?: number; sizes?: Size[]; /** So many sizes are taken, with no word of the place. */ most?: number; /** By RightNow's own word for this place. */ own?: number; /** Whether it takes texts, by RightNow's own word. */ texts?: boolean; /** How their program loads the model is still to be asked. */ half?: boolean; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[]; connect: string; some: boolean; /** What ends an offer of before on this computer. */ stop: string | null }): Result {
+function ownCardAnswer(c: CheckData, places: readonly Place[], o: { model: string; card: string; count: number; spot: Spot; target: Target | null; usual?: number; sizes?: Size[]; /** So many sizes are taken, with no word of the place. */ most?: number; /** By RightNow's own word for this place. */ own?: number; /** Whether it takes texts, by RightNow's own word. */ texts?: boolean; /** How their program loads the model is still to be asked. */ half?: boolean; /** RightNow has the record of a call. */ recorded?: boolean; again: Record<string, string | number | true | undefined>; io: Io; head: (string | null)[]; connect: string; some?: SomeHere; /** What ends an offer of before on this computer. */ stop: string | null }): Result {
   const { reach: _reach, why: _why, step: _step, unquoted: _unquoted, start_url: _url, ...rest } = c;
   const noText = writesNoText(c), link = withSizes(startLink(NEW_RUN_PAGE, null, o.target, undefined, noText ? undefined : o.usual, o.spot), o.sizes ?? null);
   const payment = paysAtStart(c);
-  const one = noText && !o.target && !o.sizes, first = `${one ? `${o.own ? ownCallQuestion(o.usual, false, o.texts) : o.most ? callQuestion(o.most) : oneOnOwnStep(o.usual)} ` : ""}${noText ? `${PYTHON_ASK} ${o.half ? `${HALF_STEP} ` : ""}` : ""}`, about = [...ownTakes(c.card_hours, c.lent_press_by), ...(o.some ? [someLook()] : []), ...(c.lent_too_short ? [lentShortSay(c.lent_too_short, o.count), ...lendLonger()] : []), ...kitLengths(c.reads, !c.no_kit), ...lentNeeds(), ...(c.sizes ? [c.sizes.says, ...(c.sizes.kit_says ? [c.sizes.kit_says] : [])] : []), ...factsSaid(c), ...(!one || o.most ? [] : [o.own ? oneNamed() : oneOnOwn()]), ...besideOriginal()];
-  const steps = [o.stop ? `This computer is offered already. Run ${o.stop} on it, then ${o.connect}, and leave that one open. It shows a code.` : `Run ${o.connect} on this computer and leave it open. It shows a code.`, FETCHES_MODEL, TEST_DATA, "The owner of the workspace opens the Start page, names the model and chooses the computer with that code:", link,
+  const one = noText && !o.target && !o.sizes, first = o.recorded ? `${recordedStep} ${o.half ? `${HALF_STEP} ` : ""}` : `${one ? `${o.own ? ownCallQuestion(o.usual, false, o.texts) : o.most ? callQuestion(o.most) : oneOnOwnStep(o.usual)} ` : ""}${noText ? `${PYTHON_ASK} ${o.half ? `${HALF_STEP} ` : ""}` : ""}`, about = [...ownTakes(c.card_hours, c.lent_press_by), ...(o.some ? [someLook()] : []), ...(c.lent_too_short ? [lentShortSay(c.lent_too_short, o.count), ...lendLonger()] : []), ...kitLengths(c.reads, !c.no_kit), ...lentNeeds(), ...(c.sizes ? [c.sizes.says, ...(c.sizes.kit_says ? [c.sizes.kit_says] : [])] : []), ...factsSaid(c), ...(o.recorded ? [CALL_MEASURED] : !one || o.most ? [] : [o.own ? oneNamed() : oneOnOwn()]), ...besideOriginal()];
+  const steps = o.some?.busy ? [NONE_FREE, "Check again when a GPU is free."] : [o.stop ? `This computer is offered already. Run ${o.stop} on it, then ${o.connect}, and leave that one open. It shows a code.` : `Run ${o.connect} on this computer and leave it open. It shows a code.`, FETCHES_MODEL, TEST_DATA, "The owner of the workspace opens the Start page, names the model and chooses the computer with that code:", link,
     "Press Start only if At most there is no more than the total above."];
+  if (o.some?.choose) steps.unshift(chooseGpus(o.some.choose));
+  if (o.some?.available) steps.unshift(o.some.available);
   const width = terminalWidth(o.io.tty?.out ? o.io.tty.outColumns : undefined), find = nextStep(["runs"], null, { workspace: o.again.workspace, "workspace-id": o.again["workspace-id"] });
   const quoted = rows(placeRows(places, null, undefined, o.count));
   // This answer is for their own computer, always the first place shown.
@@ -3923,8 +4008,8 @@ function revisionMismatch(id: string) {
 }
 
 /** GET /optimizations/{id}, read member by member. `signal` cancels the read (a wait that gave up on it). */
-export async function readRun(session: Session, id: string, o: { timeoutMs?: number; signal?: AbortSignal; sameSignIn?: () => void; once?: boolean } = {}): Promise<RunData> {
-  const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${id}`, ...(o.once && { retry: false }), ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(o.signal ? { signal: o.signal } : {}) }, o.sameSignIn);
+export async function readRun(session: Session, id: string, o: { timeoutMs?: number; signal?: AbortSignal; sameSignIn?: () => void; once?: boolean; requireRunId?: true } = {}): Promise<RunData> {
+  const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${id}`, ...(o.once && { retry: false }), ...(o.requireRunId && { requireRunId: true as const }), ...(o.timeoutMs ? { timeoutMs: o.timeoutMs } : {}), ...(o.signal ? { signal: o.signal } : {}) }, o.sameSignIn);
   const b = r.body ?? {};
   // Check before opening the page, producing an owner event, or using this poll.
   // Only a validated, explicitly supplied address can establish a console scope.
@@ -4142,11 +4227,11 @@ function withOneJob(b: Record<string, unknown>): { one_job?: RunOneJob } {
  * so it ends as that end, never as failed. A failed detail can be omitted from a status summary.
  * Before a sale, delivery or explicit GPU selection it has to answer. A 404 is lost access.
  */
-export async function withDetail(session: Session, d: RunData, signal?: AbortSignal, options: { timeoutMs?: number; selectedGpu?: boolean; requireTarget?: boolean; reportDelay?: boolean; retry?: false } = {}): Promise<RunData> {
+export async function withDetail(session: Session, d: RunData, signal?: AbortSignal, options: { timeoutMs?: number; selectedGpu?: boolean; requireTarget?: boolean; reportDelay?: boolean; retry?: false; sameSignIn?: () => void } = {}): Promise<RunData> {
   if (runAccess.get(d)?.detailed) return d;
   try {
     const timeoutMs = Math.min(15_000, options.timeoutMs ?? 15_000);
-    const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${d.id}/detail`, timeoutMs, signal, ...(options.retry === false ? { retry: false } : {}) });
+    const r = await authed<Record<string, unknown>>(session, { method: "GET", path: `/optimizations/${d.id}/detail`, timeoutMs, signal, ...(options.retry === false ? { retry: false } : {}) }, options.sameSignIn);
     const read = detailOf(d, r.body ?? {}, options.requireTarget);
     if (!options.selectedGpu && needsKitDetail(read) && !consistentKitAdvice(d, read)) {
       // An earlier purchase can coexist with a locked replacement. Retain
@@ -6585,6 +6670,8 @@ const ownNeedsStep = (d: RunData): string => {
 };
 /** Beside a gain of our agent, whose figures stand in agent_gain alone, an empty headline or an empty list of rows reads as no result. So neither is sent there. */
 const filled = <T extends { headline?: unknown; rows?: readonly unknown[] }>({ headline, rows, ...rest }: T) => ({ ...rest, ...(headline != null && { headline }), ...(rows?.length && { rows }) });
+/** The same without the missing file's name: its publisher chose it, and an agent takes our sentences as ours. The name stands in own_run, among what is marked as not ours. */
+const unnamed = (text: string, d: RunData): string => { const missing = d.own_run?.end_missing; return missing ? text.replaceAll(missingLine(missing), missingLine(missing, undefined, false)) : text; };
 /** Keep the server's order state and ownership, but do not give a disputed result to an agent. */
 function reportedRun(d: RunData) {
   d = finalReading(d);
@@ -6615,7 +6702,7 @@ function reportedRun(d: RunData) {
   const quiet = stillWord(d) === null && !underReview(d) ? quietNote(data.live, d.agent_events, realClock.now()) : null;
   const wait = reportedLive(d)?.wait, line = lineSays(wait, d.live?.started_again === true).join(" ");
   const time = stepTime(d), may = modelMissing(d), step = d.question ? null : ownNeeds(d) !== null ? ownNeedsStep(d) : may !== null ? `Tell the person data.own_note. ${IF_MISSING} on that computer: ${may}` : time ? stepAdvice(time) : line ? lineAdvice(line, wait?.why) : null;
-  return { ...data, ...(bare && { result: ungraded }), ...(gain && { agent_gain: gain }), ...(answers && { answers_held: answers }), ...(d.may_cancel && d.live && d.live.phase !== "waiting" && { may_cancel: false }), ...ended, ...(why || ownEnd ? { why_note: [ownEnd, why && d.runs_on ? onOwnMachine(why) : why].filter(Boolean).join(" ") } : again ? { why_note: backNote(d) } : {}), ...(goesOn && { own_note: goesOn }), ...(quiet && { quiet_note: quiet }), ...(timeNote(d) && { time_note: timeNote(d) }), ...(time && { step_time: time }), ...(step && { next_step: step }), ...(cancelNote(d) && { cancel_note: cancelNote(d) }), ...(stopNote(d.live) && { stop_note: d.runs_on ? onOwnMachine(stopNote(d.live)!) : stopNote(d.live)! }), ...(reportNote(d) && { report_note: reportNote(d) }), ...((measurement || disputedOffer(d)) && { review_required: true }),
+  return { ...data, ...(bare && { result: ungraded }), ...(gain && { agent_gain: gain }), ...(answers && { answers_held: answers }), ...(d.may_cancel && d.live && d.live.phase !== "waiting" && { may_cancel: false }), ...ended, ...(why || ownEnd ? { why_note: unnamed([ownEnd, why && d.runs_on ? onOwnMachine(why) : why].filter(Boolean).join(" "), d) } : again ? { why_note: backNote(d) } : {}), ...(goesOn && { own_note: goesOn }), ...(quiet && { quiet_note: quiet }), ...(timeNote(d) && { time_note: timeNote(d) }), ...(time && { step_time: time }), ...(step && { next_step: step }), ...(cancelNote(d) && { cancel_note: cancelNote(d) }), ...(stopNote(d.live) && { stop_note: d.runs_on ? onOwnMachine(stopNote(d.live)!) : stopNote(d.live)! }), ...(reportNote(d) && { report_note: reportNote(d) }), ...((measurement || disputedOffer(d)) && { review_required: true }),
     ...(failure ? { failure_note: failure.join(" ") } : explainFailure(d) &&
       { failure_note: "RightNow could not complete this run. " + (endTotals(d) ? FRESH_CHECK : FAILURE_REVIEW) }),
     ...(measurement && { measurement_review: measurement }),
@@ -6930,7 +7017,7 @@ async function startHandoff(o: {
     try {
       if (!checked) await modelWorkspace(o.session, o.again.workspace ?? null, o.workspaceId, signal, o.sameSignIn);
       checked = false;
-      const look = async (body: Record<string, unknown>) => { const r = await checkAt(o.session, o.spot, body, o.sameSignIn, signal); return { r, said: checkDecision(r.body ?? {}, o.model, o.ask, true, o.again.revision) }; };
+  const look = async (body: Record<string, unknown>) => { const r = await checkAt(o.session, o.spot, body, o.sameSignIn, signal); return { r, said: checkDecision(r.body ?? {}, o.model, o.ask, true, o.again.revision, PLACE_LIST.get(o.session)?.lendOne) }; };
       // As in the check: the record goes along only where this very order heard before that it may. Else no page and no registration has it.
       const waits = RECORD.waits(o.body), first = await look(waits ? RECORD.none(o.body) : o.body);
       const { r, said } = waits && RECORD.goes(o.body, first.r.body ?? {}, !first.said.noRun && !first.said.startBlocked, o.again) ? await look(o.body) : first;
@@ -8224,7 +8311,7 @@ function endTold(d: RunData, told: ReturnType<typeof reportedRun>, next: readonl
   const why = told.why_note ?? null, led = first.first && first.next && why?.startsWith(`${first.next} `) ? [why.slice(first.next.length + 1), first.next] : [why];
   const parts: (string | null | undefined)[] = d.our_look ? lookLines(d.our_look)
     // RightNow ended it and nobody cancelled it, so no heading says so.
-    : ours ? ["This run is over.", ...ourEndLines(ours, ownNeverBegan(d.own_run)), money, ...(settledEndLines(d, kind) ?? [])]
+    : ours ? ["This run is over.", ...ourEndLines(ours, ownNeverBegan(d.own_run, false)), money, ...(settledEndLines(d, kind) ?? [])]
     : kind === "stopped" || kind === "cancelled" ? [OWN_END[kind], money ?? plainEnd(d, kind, fixed)]
     : kind === "quote_ended" ? [head, UNPAID_END]
     : kind !== null ? [head, plainEnd(d, kind, fixed), money]
@@ -9160,17 +9247,19 @@ const NO_KIT_ENDS: Readonly<Record<EndedKind, string | null>> = {
  * end yet. `money`: the sentence of the run's own view where it has one, and of a run with a gain the two settled amounts in the
  * same words. Null where nothing is settled yet, where two readings differ, or where the read fails: then its page says it.
  */
-export async function endBeside(session: Session, id: string, io: Pick<Io, "signal">, sameSignIn: () => void): Promise<{ why: string | null; money: string | null; /** RightNow says that it ended without a result. */ over?: true }> {
-  const first = await readBeside(session, id, io, sameSignIn);
+export async function endBeside(session: Session, id: string, io: Pick<Io, "signal">, sameSignIn: () => void): Promise<{ why: string | null; money: string | null; /** RightNow says that this run ended. */ over?: true }> {
+  const limit = AbortSignal.timeout(5_000), signal = io.signal ? AbortSignal.any([io.signal, limit]) : limit;
+  const first = await readRun(session, id, { signal, once: true, requireRunId: true, sameSignIn }).catch(() => null);
   if (first === null) return { why: null, money: null };
   // Only the run's detail has its amounts. One that still goes has no end to tell of, so it is not asked.
-  const d = UNDER_WAY.includes(first.state) || first.money_note !== undefined ? first
-    : await Promise.resolve().then(() => (sameSignIn(), withDetail(session, first, io.signal, { timeoutMs: 5_000, retry: false }))).catch(() => first);
+  const d = signal.aborted || UNDER_WAY.includes(first.state) || first.money_note !== undefined ? first
+    : await withDetail(session, first, signal, { retry: false, sameSignIn }).catch(() => first);
   // This read fills in a stop without a reason on the lent computer. Only its own list can confirm a file there.
   if (d.own_run) delete d.own_run.end_missing;
   const paid = !underReview(d) && !endedWithoutGain(d) && endTotals(d) && d.live?.phase === "ended" ? d.live.money : null;
   const said = paid && paid.charged_cents !== null && paid.returned_cents !== null ? moneyBack({}, { charged: paid.charged_cents, returned: paid.returned_cents }, wholeBack(d.live!), "other") : null;
-  return { ...(brokeOff(d) && !underReview(d) && { over: true as const }), why: readyKit(d) && !underReview(d) && !kitOnHold(d) ? "Your kit is ready." : noKitWhy(d), money: d.money_note ?? (said ? [...said.back, said.charged].filter(x => x !== null).join(" ") || null : null) };
+  const over = brokeOff(first) || first.state === "ended" || first.state === "no_gain" || first.state === "verified" || (first.state === "confirmed" && settled(first));
+  return { ...(over && !underReview(d) && { over: true as const }), why: readyKit(d) && !underReview(d) && !kitOnHold(d) ? "Your kit is ready." : noKitWhy(d), money: d.money_note ?? (said ? [...said.back, said.charged].filter(x => x !== null).join(" ") || null : null) };
 }
 
 /** The refusal of a run that made no kit, with its reason. The read that it names holds the money and what can come next. */
@@ -9188,11 +9277,12 @@ function noKitRefusal(d: RunData): CliError | null {
  * run's detail counts its tries, so it is asked once where the reason would be that nothing passed the checks, and where a
  * run on the customer's own machine names none.
  */
-async function readBeside(session: Session, id: string, io: Pick<Io, "signal">, sameSignIn?: () => void): Promise<RunData | null> {
-  const d = await readRun(session, id, { timeoutMs: 5_000, once: true, ...(io.signal ? { signal: io.signal } : {}), ...(sameSignIn && { sameSignIn }) }).catch(() => null);
+async function readBeside(session: Session, id: string, io: Pick<Io, "signal">): Promise<RunData | null> {
+  const limit = AbortSignal.timeout(5_000), signal = io.signal ? AbortSignal.any([io.signal, limit]) : limit;
+  const d = await readRun(session, id, { signal, once: true }).catch(() => null);
   if (d === null) return null;
   const end = endWords(d), ask = end?.line === NOTHING_PASSED || (end === null && d.runs_on === "theirs" && d.state === "no_gain");
-  return ask ? withDetail(session, d, io.signal, { timeoutMs: 5_000, retry: false }).catch(() => d) : d;
+  return ask && !signal.aborted ? withDetail(session, d, signal, { retry: false }).catch(() => d) : d;
 }
 
 /** A refused pull, with what the run's own read adds: why there is no kit, or, for a person, that the run still goes. */
@@ -10072,7 +10162,7 @@ export const REMOTE_COMMANDS: Command[] = [
         const numbers = ask.yoursToday !== null, waits = RECORD.waits(body);
         if (!waits && (!numbers || knownText(model, kept.revision))) return post();
         const plain = RECORD.none(startPageAsk(body, again)[0]), { gpu_kind: _kind, gpu_count: _count, ...unnamed } = plain;
-        const first = await post(own ? unnamed : plain), { read, noRun, startBlocked } = checkDecision(first.body ?? {}, model, ask, false, kept.revision);
+        const first = await post(own ? unnamed : plain), { read, noRun, startBlocked } = checkDecision(first.body ?? {}, model, ask, false, kept.revision, PLACE_LIST.get(session)?.lendOne);
         const goes = RECORD.goes(body, first.body ?? {}, !noRun && !startBlocked, again, kept, retry);
         // Read from the answer itself: a word for its output that this version does not know is no text either.
         if (numbers && writesNoText(first.body ?? {})) throw noTextMeasured(model, again, io);
@@ -10082,7 +10172,7 @@ export const REMOTE_COMMANDS: Command[] = [
       const revision = kept.revision, card = own ? `${ask.candidates[0]!.gpu_count}x ${ownMachineOf(p)!.name}` : undefined;
       // Where a person has to sign for the model first: both steps, and the check again once they did. Nothing here signs.
       const unsigned = (s: Signature, answered: Record<string, unknown>, more: { waited_s?: number; stopped?: true } = {}): Result => {
-        const read = readCheck(answered), pair = own ? null : ask.candidates[0]!, connect = startLink(read.start_url ?? NEW_RUN_PAGE, read.start_url ? { model, gpu: pair?.gpu_kind ?? null, count: pair?.gpu_count ?? null, model_public: true } : null, read.start_url ? ask.target : null, revision, theirs && writesNoText(read) ? undefined : kept["usual-load"], startSpot);
+        const read = readCheck(answered, PLACE_LIST.get(session)?.lendOne), pair = own ? null : ask.candidates[0]!, connect = startLink(read.start_url ?? NEW_RUN_PAGE, read.start_url ? { model, gpu: pair?.gpu_kind ?? null, count: pair?.gpu_count ?? null, model_public: true } : null, read.start_url ? ask.target : null, revision, theirs && writesNoText(read) ? undefined : kept["usual-load"], startSpot);
         const lines = signatureLines(s, connect), step = nextLook(s, 0) === null ? null : nextStep(["check"], { name: "model", value: model }, { ...again, "body-sha256": shown && yesTo(), wait: true, timeout });
         const byThem = s.step !== "owner_reviews" && s.step !== "owner_refused";
         return { command: "check", data: { ...read, step: null, start_url: undefined, signature: s, ...refused("access"), next_step: signatureStep(s), ...more },
@@ -10137,7 +10227,7 @@ export const REMOTE_COMMANDS: Command[] = [
           }
         }
       }
-      const { read, candidates: cands, noRun, notYet, notYetWord, matches, reviewOnly, startBlocked, packedOf } = checkDecision(r.body ?? {}, model, ask, false, revision);
+      const { read, candidates: cands, noRun, notYet, notYetWord, matches, reviewOnly, startBlocked, packedOf } = checkDecision(r.body ?? {}, model, ask, false, revision, PLACE_LIST.get(session)?.lendOne);
       // What already runs is the whole answer. No place, no pause, no missing price and no other GPU stands beside it.
       if (read.open_order_id) {
         const id = read.open_order_id, same = matches && !revision, one = ask.candidates.length === 1 ? ask.candidates[0]! : null;
@@ -10292,7 +10382,7 @@ export const REMOTE_COMMANDS: Command[] = [
       // The next check is for other GPUs. What the person measured stays with the ones it was measured on.
       const catalog = PLACE_LIST.get(session), counts = theirs ? ownStarts(p, catalog, ask.candidates[0]!.gpu_kind) : undefined, local = READ_HERE.get(p);
       if (byPlace && !payerWaits) return placesAnswer(c, places, { model, candidates: ask.candidates, ...(card && { card }), again: { gpu: again.gpu, count: again.count, ...retry, ...(word === "goal" && { preference: undefined }) }, io, head: [machineLine, workspaceLine, requestLine(revision)],
-        personal, theirs: theirs && ownRoadHere() ? { oursOpen: r.oursOpen === true } : null, counts, here: local?.count, lendOne: catalog?.lendOne, word, said: onGpus ? null : exact ?? (notYetWord !== null && (word === "load" || word === "engine" || word === "choice") ? { fact: notYetSay(notYetWord, read.why), step: asSentence(notYetStep(notYetWord, model, retry)) ?? "" } : null), noEngine: body.engine != null || body.engine_version != null, ...(cands && { fits: cands }), instead, stop, stopped: beside, full: beside && (sent?.start_stop === "shop_full" || sent?.start_stop === "engine_full_today"), pay, keeps });
+        personal, theirs: theirs && ownRoadHere() ? { oursOpen: r.oursOpen === true } : null, counts, here: local?.count, lendOne: catalog?.lendOne, word, said: onGpus ? null : exact ?? (notYetWord !== null && (word === "load" || word === "engine" || word === "choice") ? { fact: notYetSay(notYetWord, read.why), step: asSentence(notYetStep(notYetWord, model, retry)) ?? "" } : null), noEngine: body.engine != null || body.engine_version != null, ...(cands && { fits: cands }), instead, record: await RECORD.missing(body, r.body), stop, stopped: beside, full: beside && (sent?.start_stop === "shop_full" || sent?.start_stop === "engine_full_today"), pay, keeps });
       const cardNote = some?.asked?.says.join(" ") ?? (local && counts && !counts.includes(local.count) && counts.some(n => n < local.count)
         ? ownCountWords(counts, { here: local.count }) : undefined);
       if (cardNote && !some?.asked) machineLine = [machineLine, fitHint(cardNote, 80)].filter(Boolean).join("\n");
@@ -10307,8 +10397,8 @@ export const REMOTE_COMMANDS: Command[] = [
       const pays = eligible && atMost >= 0 && !starting && !instead && !read.add_funds_first ? readPaysAtStart(r.body?.pays_at_start, total) : null;
       if (pays) c.pays_at_start = pays;
       const payment = paysAtStart(c);
-      const lend = own && theirs && !noRun && !closed && openPlace?.where === "theirs" ? lendLine(spot, some?.gpus, model) : null;
-      if (lend !== null && places) return ownCardAnswer({ ...c, ...facts, ...(here.own && { own_sizes_most: here.own, ...(saidSizes && { sizes: saidSizes }) }) }, places, { model, card: card!, count: ask.candidates[0]!.gpu_count ?? 1, spot: startSpot, target: ask.target, usual: kept["usual-load"], ...(here.most && { most: here.most }), ...(here.own && { own: here.own }), ...((texts => texts !== undefined && { texts })(takesText(r.body))), half: halfOpen, ...(body.sizes ? { sizes: body.sizes as Size[] } : {}), again, io, head: [machineLine, workspaceLine, requestLine(revision)], connect: lend, some: !!some, stop: stopFirst(some?.gpus) });
+      const lend = own && theirs && !noRun && !closed && openPlace?.where === "theirs" ? lendLine(spot, some?.choose ? gpuForm(some.choose) : some?.gpus, model) : null;
+      if (lend !== null && places) return ownCardAnswer({ ...c, ...facts, ...(here.own && { own_sizes_most: here.own, ...(saidSizes && { sizes: saidSizes }) }) }, places, { model, card: card!, count: ask.candidates[0]!.gpu_count ?? 1, spot: startSpot, target: ask.target, usual: kept["usual-load"], ...(here.most && { most: here.most }), ...(here.own && { own: here.own }), ...((texts => texts !== undefined && { texts })(takesText(r.body))), half: halfOpen, recorded: RECORD.took(body), ...(body.sizes ? { sizes: body.sizes as Size[] } : {}), again, io, head: [machineLine, workspaceLine, requestLine(revision)], connect: lend, some, stop: stopFirst(some?.gpus) });
       // One word of RightNow's covers an engine too. Where the reason is not the GPU type, or may not be, no answer names it alone.
       if (c.why_exact === "gpu_kind_not_offered" && exact?.again && "engine" in exact.again) delete c.why_exact;
       const another = (flags: Record<string, string | number | undefined>) => shellLine(nextStep(["check"], { name: "model", value: model }, { gpu: again.gpu, count: again.count, ...retry, ...flags }), io);
@@ -10422,7 +10512,7 @@ export const REMOTE_COMMANDS: Command[] = [
       // A number that they named themselves is said already, and RightNow answers here for a check that named none.
       { const says = eligible && !c.sizes && !usual && !asked.heard ? unnamedSaid(r.body?.measured_for) : undefined; if (says) c.measured_says = says; }
       // On their own GPUs, how many go in one call: which calls the kit answers itself, or that the run is measured with one.
-      const oneThere = noText && theirs && !asked.heard && !body.sizes, there = c.sizes?.kit_says ? [c.sizes.kit_says, ...(namesMore(c.sizes.sent) ? [FAST_FOR] : [])]
+      const oneThere = noText && theirs && !asked.heard && !body.sizes, there = RECORD.took(body) ? [CALL_MEASURED] : c.sizes?.kit_says ? [c.sizes.kit_says, ...(namesMore(c.sizes.sent) ? [FAST_FOR] : [])]
         : oneThere && here.own ? (c.measured_says ? null : [oneNamed(kit !== "none")]) : oneThere && !here.most ? [oneOnOwn(kit !== "none")] : null;
       if (eligible) c.about_run = [...before, ...(c.focus ? [c.focus.says] : []), ...(c.sizes ? [c.sizes.says] : c.measured_says ? [c.measured_says] : []), ...factsSaid(c), ...targets, ...held, ...(means.length ? [`${AT_MOST} ${means.join(" ")}`] : []), ...(theirs ? [...ownTakes(c.card_hours, c.lent_press_by), ...(some ? [someLook()] : []), ...lentShort, ...(lentShort.length ? lendLonger() : []), ...lengths, ...lentNeeds(), ...(r.weRent ? [FIRST_THERE] : [])] : []), ...aboutRun(ask.candidates, asked.heard ? asked.load! : callsAt, !!ask.target, several, kit, unsaid || (noText && saysSeveral(c.measured_says)), noText, there), ...(read.answers_with === "text" ? [TEXT_NOT_TESTED] : []), ...licenceLine, ...noGainReturns(r.body?.no_fixed_part === true ? undefined : r.body?.no_gain_returns_fixed)];
       // What is said of this very run alone stands on no public page, so it goes into the question itself: that their own GPUs do nothing else
@@ -10582,7 +10672,7 @@ export const REMOTE_COMMANDS: Command[] = [
       if (closed && ownCheck) c.next_step = `${ownSay} Tell the person, and with their yes run next: it is the check for their company's GPUs. For their own use on their own computer, run it with --personal in place of --own. Each has its own total. On GPUs that RightNow rents: ${c.next_step ?? "no run starts today."}`;
       // How many go in one call is asked once, before any page that a run starts from. On their own GPUs it is one, and that is said.
       if (noText && (pay || link || payerLink || payerNext || (next.length > 0 && !unresolved)))
-        c.next_step = [!body.sizes && asked.load === undefined && (here.own ? ownCallQuestion(kept["usual-load"], false, takesText(r.body)) : theirs && !here.most ? oneOnOwnStep(kept["usual-load"]) : callQuestion(mostSizes)), PYTHON_ASK, halfOpen && HALF_STEP, c.next_step].filter(Boolean).join(" ");
+        c.next_step = [...(RECORD.took(body) ? [recordedStep] : [!body.sizes && asked.load === undefined && (here.own ? ownCallQuestion(kept["usual-load"], false, takesText(r.body)) : theirs && !here.most ? oneOnOwnStep(kept["usual-load"]) : callQuestion(mostSizes)), PYTHON_ASK]), halfOpen && HALF_STEP, c.next_step].filter(Boolean).join(" ");
       if (next.length > 0 && !unresolved && cardWord === "alone") c.next_step = [c.next_step, CARD_STEP].filter(Boolean).join(" ");
       // What the text shows as the next check stands in next too, whole. An order's own next step is never one of these.
       if (keeps) {

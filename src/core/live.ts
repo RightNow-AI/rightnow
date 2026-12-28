@@ -245,7 +245,7 @@ export const BUSY = "RightNow is busy, this goes on by itself";
 /** What Ctrl-C does at each moment of a window that lends this computer or follows a paid run (core/press.ts). The line that moves shows it whole at any width. */
 export const CTRL_C = {
   ready: "Ctrl-C stops, nothing is ordered",
-  offered: "Ctrl-C takes this computer back, not the page",
+  offered: "Ctrl-C twice takes this computer back",
   /** A paid run stands here, and the person has not yet said that it goes on: a press ends this start and nothing of the run. */
   waits: "Ctrl-C stops here, the paid run waits",
   run: "Ctrl-C twice ends this paid run for good",
