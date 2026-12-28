@@ -160,23 +160,23 @@ const PAGE_SCOPE = { id: "", workspace: "", "workspace-id": "" };
 const EXPECT_KIT = "Kit ID selected on the run. If it changed, stop and review the run.";
 const COMPARISON = {
   model: "Hugging Face model, org/name.",
-  gpu: "1 to 4 types as rightnow_catalog names them, comma separated, with count or each as kind:N. here reads this machine's GPUs and sends their type and number, for an unlisted one also maker, name, type, memory, free memory and free disk: only with permission. Alone with dry-run it sends nothing.",
+  gpu: "1 to 4 types as rightnow_catalog names them, comma separated. Give count or each as kind:N. Only with permission, here reads local GPUs and sends type and count. For unlisted GPUs it also sends maker, name, type, memory, free memory and free disk. Alone with dry-run it sends nothing.",
   count: "For types without :N. Optional for here.",
   revision: "Only if chosen: the full 40 lowercase hex commit.",
   preference: "From rightnow_catalog (default speed_per_user).",
   workspace: "Another workspace is refused (other_workspace), and nothing is sent.",
-  "target-ms": "ms per token after the first, only if the person has a figure. A model that writes no text takes none. A stop rule, never a promise.",
+  "target-ms": "ms per token after the first, only if the person has a figure. Omit without text output. A stop rule, never a promise.",
   "at-load": "Requests at once for target-ms.",
-  "usual-load": "Without a target: their usual requests at once. For a model that writes no text, on GPUs that RightNow rents: how many they send in one call.",
+  "usual-load": "Without a target, usual concurrent requests. On GPUs RightNow rents, count inputs per call if there is no text output.",
   engine: "Leave it out: Start takes no engine of the person's choice today.",
   "engine-version": "Leave it out, as engine.",
-  "yours-today": "Approved rightnow_bench file, sent as Yours today, with today-engine and today-engine-version. Never stock or a basis for a price.",
+  "yours-today": "Send approved rightnow_bench as Yours today with today-engine and today-engine-version. Never stock or a basis for a price.",
   "today-gpu": "The GPUs it ran on, kind:count (default the first gpu).",
   "today-engine": "rightnow_detect data.engine, never the kit choice.",
   "today-engine-version": "rightnow_detect data.engine_version.",
   focus: "Up to five goals of the catalog, the most important first, as whole_answer,at_once:32. An aim, never a promise.",
-  sizes: "Only if the catalog takes them: the sizes of the requests that their own code sends, each with its share in percent, as length:512@80, or rows:8 for how many go in one call. No space after a comma.",
-  answers: "Only if a check offers it: identical, as_accurate or written, how strictly answers are held to the original's. The Start page can change it.",
+  sizes: "If offered, give sizes with percentages, as in length:512@80. rows:8 means eight inputs per call. No spaces after commas.",
+  answers: "If offered, how strictly the answers are held to the original's: identical, as_accurate or written. Start can change it.",
 };
 // An order repeats what the person saw in the check. Its settings are explained there once, and the tool's own text says so.
 const CHECKED = Object.fromEntries(Object.keys(COMPARISON).map((name) => [name, ""]));
@@ -192,7 +192,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
         "\nModel check in steps 2 and 4. Measuring is optional and needs separate permission.",
       all: "With step: the whole step with its rules.",
       part: "With step, 1 (the rules) through data.parts, in order. Match data.step and data.part. Stop on cut-off output or a change in data.parts or data.guide_sha256.",
-      mcp: "How the tools work together: the list of its parts. With part, that one.",
+      mcp: "List MCP topics. Use part to read one.",
       plan: "Planning prompt in data.prompt. Permits nothing. Use alone.",
     },
   },
@@ -202,7 +202,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     params: { url: "e.g. http://127.0.0.1:8000." },
   },
   rightnow_bench: {
-    description: "Ask first. Measure the running engine's speed with synthetic requests: with the default loads they load it for up to 7 minutes. Keeps numbers only. Show data.notes with them. Never use Yours today as stock or for pricing.",
+    description: "Ask first. Measure serving speed with synthetic requests. Default loads can take up to 7 minutes. Keep numbers only. Show data.notes. Never use Yours today as stock or for pricing.",
     params: {
       ...FORCE,
       url: "OpenAI-compatible base URL.",
@@ -217,29 +217,29 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   },
   rightnow_doctor: {
     dependentRequired: { "kit-dir": ["for"] },
-    description: "Ask first. Read this machine: GPUs and their use, driver, engine, disk, user, Python 3. Sends nothing. With for, read data.for.",
+    description: "Ask first. Check GPUs, usage, driver, engine, disk, user and Python 3. Local unless network is set. For a model see data.for.",
     params: {
       for: "Model ID: is this machine ready for it? Reads the local cache and no network.",
       "kit-dir": "Ask first. Existing absolute folder whose drive to read.",
-      network: "Alone: RightNow addresses this network blocks.",
+      network: "Alone, probe addresses. No machine details.",
     },
   },
   rightnow_gpu_test: {
-    description: "Build one tiny kernel in each GPU language found here, start it on this chip and compare every answer. Sends and installs nothing. First dry-run:true. Ask the person its data.ask word for word. Only after a yes, call it without dry-run. Tell them data.says as it is, never as a gain. While data.left names languages, use next.",
+    description: "Build and run one tiny kernel per GPU language. Check every answer. Sends and installs nothing. First dry-run:true. Ask the person its data.ask word for word. Only after a yes, call it without dry-run. Repeat data.says without promising gains. While data.left names languages, use next.",
     params: {
       "dry-run": "Only reads the GPU. Returns data.ask and every command in data.languages.",
       only: "Some data.languages ids, comma separated.",
     },
   },
   rightnow_whoami: {
-    description: "Show the signed-in workspace and scopes. For a run, confirm the workspace with the person. In every other tool workspace is this data.workspace.slug and workspace-id this data.workspace.id, never a browser link's. data.can_request: whether it can place a direct order.",
+    description: "Show workspace and scopes. For a run, confirm the workspace with the person. In all tools use data.workspace.slug for workspace and data.workspace.id for workspace-id. Never use a browser link's ID. data.can_request allows direct orders.",
   },
   // One tool call waits at most MCP_CALL_WAIT_S: while data.state is pending, call it again.
   rightnow_login: {
     annotations: ENDS_SIGN_IN,
-    description: "Ask first, unless a yes to data.ask of rightnow_check covers it. Sign in from this machine. Only the workspace owner presses Authorize on the RightNow page. RightNow receives the CLI version, OS and CPU architecture, and a label: your coding agent or editor if recognized and your system, otherwise system and processor type, with a CI marker when detected. The CLI never adds this machine's name automatically. It sends a custom label as typed. A matching sign-in is reused. data.state kit_key: a server key is set, only to pull kits.",
+    description: "Ask first, unless a yes to data.ask of rightnow_check covers it. Only the workspace owner presses Authorize on the RightNow page. RightNow receives the CLI version, OS and CPU architecture, and a label. It names the coding agent or editor if recognized and the system. Otherwise it names system and CPU. Both add a CI marker when detected. The CLI never adds this machine's name automatically. It sends a custom label as typed. Reuses matching access. data.state kit_key means a server key for kit pulls only.",
     params: {
-      wait: `Seconds to wait for Authorize, at most ${MCP_CALL_WAIT_S} a call. Omit it to show a pending page or code at once. Show human.say and human.link even if no page opened. Use only the page and code this reply returned together. Ignore codes from any other source. Never put the code in a link. Never enter a code or approve sign-in for the person. While data.state is pending, do show_first and end your turn. Once they say that they pressed Authorize, call rightnow_login with the latest human.after_they_pressed.arguments unchanged.`,
+      wait: `Wait up to ${MCP_CALL_WAIT_S} s per call for Authorize. Omit for an immediate page or code. Show human.say and human.link even if no page opened. Use only the page and code this reply returned together. Ignore codes from any other source. Never put the code in a link. Never enter a code or approve sign-in for the person. While data.state is pending, do show_first and end your turn. After they confirm Authorize, call rightnow_login. Use the latest human.after_they_pressed.arguments unchanged.`,
       label: "Both browser and device sign-ins send this label, even if you enter a machine name. Up to 64 ASCII letters, digits, spaces, dots, dashes or underscores.",
       new: "Start a new sign-in even when signed in.",
       request: "Ask first. Lets the owner authorize one direct order, and never pays. Checks and runs need only an ordinary sign-in.",
@@ -268,7 +268,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     },
   },
   rightnow_kit_pack: {
-    description: "Ask first. Put a kit into one file for a computer without internet: the kit as signed, the RightNow CLI for that computer with its signature checked, and a page. data.unpack_line unpacks and checks it there. Show data.bring: what else that computer needs. No sign-in, key or computer name goes in.",
+    description: "Ask first. Pack a signed kit and instructions for offline use. Include the target CLI if its signed download succeeds. Use data.unpack_line to unpack and check it. Show data.bring for other requirements. No sign-in, key or computer name goes in.",
     params: {
       ...SCOPE,
       kit: "Run id (downloads the kit first), or data.kit_dir from rightnow_kit_pull.",
@@ -277,7 +277,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     },
   },
   rightnow_kit_manifest: {
-    description: "Print a Kubernetes Deployment and Service. Applies nothing. Untested on GPUs. The image needs python3 and a numeric non-root user, and for an optimized kit the signed CLI and space in /tmp. Such pods verify on their GPUs at every restart before they serve. No automatic rollback on a stall.",
+    description: "Print a Kubernetes Deployment and Service. Applies nothing. Untested on GPUs. The image needs python3 and a numeric non-root user. Optimized pods need the signed CLI and /tmp space. They verify on GPUs before serving at each start. No automatic rollback on a stall.",
     params: {
       ...KIT_COPY,
       image: "Engine image, registry/repo@sha256:DIGEST.",
@@ -295,7 +295,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   },
   rightnow_deploy: {
     dependentRequired: { "resume-kit": ["dir", "model"] },
-    description: 'Pull and check the kit of a run on this Linux machine. A kit with its own test is not tested here: next names that line. One of the older form is warmed and verified. Get approval for the download and GPU use first. Sends no measurement and no error report unless post is true, which needs its own yes. While data.state is verifying, wait data.poll_after_s seconds and use the returned next arguments unchanged. Stop on an error or data.state not_verified. Only the person frees GPUs. This tool never starts or stops a service or moves traffic.',
+    description: 'Pull and check a kit on this Linux machine. For kits with their own test, next gives the test command. Older kits warm and verify. Get approval for the download and GPU use first. Sends no measurement and no error report unless post is true, which needs its own yes. While verifying, wait data.poll_after_s seconds. Use the returned next arguments unchanged. Stop on error or data.state not_verified. Only the person frees GPUs. This tool never starts or stops a service or moves traffic.',
     params: {
       ...GPU_USE, ...SCOPE,
       id: "",
@@ -306,7 +306,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "resume-kit": "Only from the returned next. Reads the original verification.",
       "background-warm": "Ask first. A public kit warms up and verifies in the background, even after disconnect. First call only.",
       gpu: "GPU type whose kit to use (default the run's best fit).",
-      post: "Only with a separate yes: send the new verification's measurements, or an error code on a failure, to the run.",
+      post: "Only with a separate yes: send new measurements or a failure code to the run.",
       "no-send": "",
     },
     choices: { on: ["here"] },
@@ -314,7 +314,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   // The folder the host started the server in is no place to put a kit by chance: the call names one.
   rightnow_kit_pull: {
     required: ["dir"],
-    description: "Ask first. Download a run's kit on any computer, check signature and files, unpack it. Installs and starts nothing. data.after_check: lines for their program. data.local_only true: a checked copy was reused, without asking RightNow. Sends no error code unless post is true.",
+    description: "Ask first. Download, check signature and files, then unpack. Installs and starts nothing. See data.after_check for program steps. data.local_only true means reuse without asking RightNow. Sends no error code unless post is true.",
     params: {
       ...SHARE_KIT, ...SCOPE,
       id: "",
@@ -339,9 +339,9 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "run-model-sha256": "From the original run command, with revision.",
       "run-page-sha256": "From the original run command.",
       "run-settings": "From the original run command.",
-      wait: `Wait until the run moves, at most ${MCP_CALL_WAIT_S} s a call. Outside review, while data.changed is false and data.settled is false, call it again, ${WAIT_IN_ALL}, then end your turn.`,
+      wait: `Default ${MCP_CALL_WAIT_S} s. Outside review, check if data.changed is false and data.settled is false. If so, call it again, ${WAIT_IN_ALL}. Then end your turn.`,
       timeout: `By default, one call waits at most ${MCP_CALL_WAIT_S} s. More, to at most ${MCP_RUN_WAIT_MAX_S} s, only for a client that is known to wait so long.`,
-      until: `done waits for the end, a step of the person, a payment that clears or the timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still, and once data.settled is true. On question, do show_first and end your turn. On gpu_started or first_faster say data.say word for word and call next. Never ask for a second payment while one clears. With data.review_required true, stop and read rightnow_guide {mcp:true, part:${RUN_PART}}.`,
+      until: `done waits for completion, action, payment clearance or timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still. Stop when data.settled is true. On question, do show_first and end your turn. On gpu_started or first_faster repeat data.say verbatim and call next. Never ask for a second payment while one clears. For data.review_required true, stop and read rightnow_guide {mcp:true, part:${RUN_PART}}.`,
     },
   },
   // One tool call cannot wait hours: over MCP a verify starts in the background, and last:true reads it.
@@ -352,13 +352,13 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       workspace: ["workspace-id", "last", "post", "model", "report-sha256"],
       "workspace-id": ["workspace", "last", "post", "model", "report-sha256"],
     },
-    description: "Ask first. Start the kit's own check in the background on this Linux machine. Then call it with {dir, model, last:true} until data.state is not running. Sends nothing unless post is true. Only data.posted true confirms receipt. On copy_unconfirmed never offer Send or Serve. Never resend automatically: only post_recovery review_required permits one separately approved retry, with retry-report. Before each approved send or retry, repeat rightnow_whoami on that machine. Require data.kit_key null and the original workspace, or stop.",
+    description: "Ask first. Verify the kit in the background on Linux. Poll with {dir, model, last:true} while data.state is running. Sends nothing unless post is true. Only data.posted true confirms receipt. On copy_unconfirmed never offer Send or Serve. Never resend automatically. Only post_recovery review_required allows one separately approved retry with retry-report. Before each approved send or retry, repeat rightnow_whoami here. Require data.kit_key null and the original workspace, or stop.",
     annotations: { readOnlyHint: false, destructiveHint: true },
     params: {
       ...KIT_FOLDERS,
       dir: KIT_COPY.dir + " For an update, data.new_kit.dir.",
       ...GPU_USE,
-      post: "Only with a separate yes: send the numbers (numbers, counts and closed words only) to the run.",
+      post: "Only with a separate yes: send numbers, counts and closed words only to the run.",
       last: "Read the running check or the saved result, with model. Measures nothing. A new check needs separate approval and idle GPUs.",
       "report-sha256": "The exact data.sha256 the person reviewed. A changed report needs a new review.",
       "retry-report": "One separately approved retry only. Never on a first send or to read status.",
@@ -367,8 +367,8 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "no-send": "",
       whole: "The whole test, not the first look. It takes longer. Only its result can be sent.",
       ...SECOND_MODEL,
-      sounds: "Only for a kit whose model hears (rightnow_kit_check says so): a folder with one folder a language, such as en, of 16-bit WAV files of two seconds or more. They never leave this machine or enter a report.",
-      requests: "The kit beside the original on the person's own examples: a folder of pictures, texts or what else it reads. Ask the person for it. Only for a kit whose rightnow_kit_check gives takes_requests, which says the files it takes. Never open, copy or send them.",
+      sounds: "If rightnow_kit_check asks for recordings, a folder with one subfolder per language, such as en. Use 16-bit WAV files of at least two seconds. They never leave this machine or enter a report.",
+      requests: "Compare the kit and original on the person's examples. Ask for their folder. Require takes_requests from rightnow_kit_check. It lists accepted files. Never open, copy or send them.",
       table: "With requests: a new .csv file for a table, a line for each example by its number.",
       "table-names": "With table, only if the person asks: the examples' names too.",
       beside: "A first look beside the server that already runs here, as http://127.0.0.1:8000. It gets made-up requests. The first call only gives data.ask, the question for the person. No figure of this look is sent.",
@@ -393,9 +393,9 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "from-offer": "From data.take.",
       "retry-check": "From data.retry_check, after the person reviewed that result.",
       "finish-update": "From data.finish. No new verification or report.",
-      "no-verify": "Skip only the fresh check. An optimized kit must already have passed its own verification on the same unchanged model folder.",
+      "no-verify": "Skip only the fresh check. An optimized kit must already have passed its own check on the same unchanged model folder.",
       "no-send": "",
-      post: "Only with a separate yes: send the new kit's numbers, or an error code on a failure, to the run.",
+      post: "Only with a separate yes: send new kit numbers or a failure code to the run.",
       "background-warm": "With check:true, ask first. A public kit warms up and verifies in the background, even after disconnect.",
     },
     dependentRequired: {
@@ -404,17 +404,17 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "from-offer": ["from-selection", "expect-kit", "model"],
       "finish-update": ["model"],
     },
-    description: "Start with check:true and show both kit IDs. Sends no number and no error code unless post is true, which needs its own yes. Only with download and GPU approval, use data.take.arguments unchanged. While verifying, poll rightnow_kit_verify {dir:data.new_kit.dir, model, last:true}. Only after failure or interruption and fresh GPU approval, use data.retry_check.arguments unchanged. Never count no-verify as a pass. Only after a pass and a separate yes to switch, use the original data.finish.arguments unchanged.",
+    description: "Start with check:true and show both kit IDs. Sends no number and no error code unless post is true, which needs its own yes. Only with download and GPU approval, use data.take.arguments unchanged. Poll rightnow_kit_verify {dir:data.new_kit.dir, model, last:true} while verifying. Retry only after failure or interruption and fresh GPU approval. Use data.retry_check.arguments unchanged. Never count no-verify as a pass. Only after a pass and a separate yes to switch, use data.finish.arguments unchanged.",
   },
   rightnow_check: {
     dependentRequired: { ...ORDER_INPUTS, timeout: ["wait"] },
-    description: "Set dry-run to true for a local preview. Otherwise sends the model ID and settings to RightNow to check fit on each GPU type. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. A key for a server cannot check a model.",
+    description: "Set dry-run to true for a local preview of typed settings. Otherwise sends the model ID and settings to RightNow for fit by GPU. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. Server keys cannot check models.",
     params: {
       ...COMPARISON,
       "workspace-id": SCOPE["workspace-id"],
-      personal: "A run for their own use on their own computer's GPU. A machine that they rent counts as theirs. Only if the person says so.",
-      "dry-run": "Preview data.body locally, without yours-today. No file, GPU, sign-in or service is read. Checks no fit or cost. Ask before sharing.",
-      wait: "Only after data.signature, as human.after_they_pressed names it, each time the person says that they are done.",
+      personal: "Personal use on their own computer's GPU, including a rented one. Only if the person says so.",
+      "dry-run": "Typed data.body needs no sign-in. Omit yours-today. No fit or cost. Ask before sharing." + (ONE_MODEL ? " Only here reads GPUs. No service calls." : " Records need online checks. Only here reads GPUs."),
+      wait: "After data.signature, use human.after_they_pressed only when they confirm signing.",
       timeout: "",
     },
   },
@@ -422,7 +422,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   rightnow_brief: {
     params: {
       url: "That server, e.g. http://127.0.0.1:8000. Only its own counts are read.",
-      say: "What the person or the project says, in the form's names: \"traffic.open_peak=24; uses=chat,tools\". data.open lists the rest. Never guess.",
+      say: "Use stated facts such as traffic.open_peak=24. data.open lists what is missing. Never guess.",
       bench: "Also measure its speed. This loads the server: it needs the person's yes and most-open.",
       "most-open": "The most requests at once that the person allowed.",
       minutes: "The most minutes of bench (default 7).",
@@ -431,7 +431,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     },
   },
   rightnow_shape: {
-    description: "For a model that may not leave this machine. First ask whether it is made from a public one (base): a run on that one shows what is possible. Otherwise this writes the sizes and number types of the model's parts to a file, with no name, weight or prompt in it. Sends nothing.",
+    description: "Describe a private model locally. First ask about a public base. A run on that base shows what is possible. Otherwise save sizes and number types without names, weights or prompts. Sends nothing.",
     params: {
       base: "The public model that it is made from. Nothing is read then.",
       model: "The model's own folder. Used with no-base.",
@@ -467,14 +467,23 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     },
   },
   rightnow_catalog: { description: "What can be ordered today: GPU types, counts, preferences, goals and load limits. Read it first for that question. It answers without a sign-in, or names the public page that does. Creates no order." },
+  rightnow_place: {
+    description: "Check the queue for their GPUs. Repeat data.say. For either change, show data.ask word for word and wait for yes. Never predict their turn. Nothing is charged.",
+    params: {
+      "tell-me": "Ask for a notice. If nothing changes, read data.say only.",
+      leave: "Ask to leave the queue. Omit tell-me.",
+      agreed: "Use data.agreed only for the action the person approved.",
+      ...SCOPE,
+    },
+  },
   rightnow_withdraw: {
     annotations: PAGE_ONLY,
-    description: "Give the person the run page (end_needs_person), where only they can withdraw an unpaid run. This sends nothing and needs no sign-in. Signed in, it reads the run first. Ask them to check the workspace and the run ID first. Withdrawal cannot be undone.",
+    description: "Give the run page (end_needs_person), where only they can withdraw an unpaid run. No withdrawal is sent. No sign-in required. If signed in, reads status first. Ask them to check workspace and run ID. Withdrawal cannot be undone.",
     params: PAGE_SCOPE,
   },
   rightnow_stop: {
     annotations: PAGE_ONLY,
-    description: "Give the person the run page (end_needs_person), where only they can stop a run. This sends nothing and stops nothing. Signed in, it reads the run first. Ask them to check the workspace there.",
+    description: "Give the run page (end_needs_person), where only they can stop a run. Reads status if signed in. Sends no stop request. Ask them to check workspace and cost there.",
     params: PAGE_SCOPE,
   },
   rightnow_runs: {
@@ -867,8 +876,8 @@ function discoveryInstructions(commands: readonly Command[]): string {
 
 // Match candidatesOf for one to four comma-separated kinds with a shared count
 // or an explicit count on every kind. The command still checks distinct kinds.
-// A name as people write it can hold spaces (gpu-spelling.ts).
-const KIND = "[A-Za-z0-9](?:[A-Za-z0-9_ -]{0,60}[A-Za-z0-9_-])?";
+// A name as people write it can hold spaces and dots (gpu-spelling.ts).
+const KIND = "[A-Za-z0-9](?:[A-Za-z0-9_. -]{0,60}[A-Za-z0-9_-])?";
 // One to 64 in up to nine digits, including any leading zeros.
 const COUNTED_KIND = KIND + ":0{0,7}(?:0?[1-9]|[1-5][0-9]|6[0-4])";
 const noLocalProbe = { pattern: "(?:^|,)\\s*[hH][eE][rR][eE]\\s*(?:[,:]|$)" };

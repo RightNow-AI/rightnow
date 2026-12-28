@@ -340,7 +340,7 @@ describe("rightnow deploy", () => {
         // person never typed that line here: their agent runs it again once they say what served is stopped.
         expect(e.human).toEqual({
           action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-deploy`,
-          say: `${message} Stop what serves on this machine's GPUs yourself. Your agent runs the deploy again once you say it is stopped. If people use it, choose another time or another computer with the same GPUs.`, wait_command: same,
+          say: `${message} If people use what serves on this machine's GPUs, leave it on. Choose another time or another computer with the same GPUs. Otherwise stop it yourself. Your agent runs the deploy again once you say it is stopped.`, wait_command: same,
         });
         expect(e.human?.say).not.toContain("run the same deploy line");
         expect(e.next?.map((n) => nextLine(n, true))).toEqual([same]);

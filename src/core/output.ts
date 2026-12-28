@@ -6,6 +6,7 @@ import { blocksRetry, CliError, EXIT, type ExitName } from "./errors.ts";
 import { typedInCode } from "./human.ts";
 import { BREAKS, usd } from "./money.ts";
 import { writeProgress } from "./stderr.ts";
+import { forTerminal, linksOn } from "./link.ts";
 import { colourOn, marks, paintHelp, paintLines, rows } from "./style.ts";
 import { untrustedPaths } from "./untrusted.ts";
 import { checkedRunSettings } from "./run-settings.ts";
@@ -238,10 +239,14 @@ export interface Result {
   data: unknown;
   /** The human text. When absent, the data is printed as indented JSON. */
   text?: string;
+  /** A note from the full text that the short terminal card keeps too. */
+  cardNote?: string;
   /** A step only a person can take, printed beside data under --json (and over MCP), and after the text in a terminal. */
   human?: Human;
   /** The validated page already shown for a run payment or Start covered by the balance. Terminal layout only. */
   shownOrderPage?: string;
+  /** Lines of the text that the command painted itself, by their plain words. For a terminal with colour only. */
+  painted?: ReadonlyMap<string, string>;
   /** What to run next, printed beside data under --json (and over MCP). */
   next?: Next[];
   /** Lines a person reads after the human block, in a terminal only: never in --json or over MCP. */
@@ -268,6 +273,8 @@ export interface Io {
   logPage?: (page: string) => Promise<boolean>;
   err: (s: string) => void;
   json: boolean;
+  /** `--human` was typed. `rightnow version` shows its update steps for that word alone. */
+  human?: true;
   /** Stops a long step from outside (an MCP cancel): it ends as if the person pressed Ctrl-C. */
   signal?: AbortSignal;
   /**
@@ -288,6 +295,8 @@ export interface Io {
   onEvent?: (e: AgentEvent) => void;
   /** The most seconds one call may wait for something to move. Set by the MCP server in code, never by an argument. */
   waitCapS?: number;
+  /** One wait can have many rounds: for how long the ones before this round have waited, in milliseconds. Set by a command of ours in code. */
+  waitedMs?: () => number;
   /** What is left of an agent's own limit while one command watches for the press of Start and then follows the run (watch-press.ts), in seconds. */
   watchS?: number;
   /**
@@ -315,12 +324,16 @@ export function terminalWidth(columns?: number): number {
   return columns && Number.isInteger(columns) && columns > 2 ? Math.min(80, columns) : 80;
 }
 
+/** The last gate before the terminal (link.ts). Only a person's own screen is changed: every other reader gets the text as it is. */
+export const shownOn = (s: string, terminal: boolean, env: Record<string, string | undefined> = process.env): string =>
+  terminal && personsScreen() ? forTerminal(s, linksOn(true, env)) : s;
+
 export function processIo(json: boolean): Io {
   // Help and completion need no device lookup. Check once if a run needs a kit destination.
   let canServe: boolean | undefined;
   return {
-    out: (s) => process.stdout.write(s.endsWith("\n") ? s : s + "\n"),
-    err: (s) => writeProgress(s.endsWith("\n") ? s : s + "\n"),
+    out: (s) => process.stdout.write(shownOn(s.endsWith("\n") ? s : s + "\n", process.stdout.isTTY === true && !json)),
+    err: (s) => writeProgress(shownOn(s.endsWith("\n") ? s : s + "\n", process.stderr.isTTY === true && !json)),
     json,
     entry: "shell",
     tty: {
@@ -338,8 +351,8 @@ export function event(io: Io, e: AgentEvent): void {
   else if (io.json) io.err(JSON.stringify(e));
 }
 
-/** A word left for someone to fill in (<run id>, <model folder>, <folder of revision 0a1b...>): a step that holds one cannot run as it is. */
-const PLACEHOLDER = /^<[a-z][a-z0-9 ]*>$/;
+/** A word left for someone to fill in (<run id>, <model folder>, the <port> of a server that runs here): a step that holds one cannot run as it is. */
+const PLACEHOLDER = /^(?:http:\/\/127\.0\.0\.1:)?<[a-z][a-z0-9 ]*>$/;
 
 /** Whether a step runs as it is: no argv word and no string argument is a placeholder still to fill in. */
 export function runnable(n: Next): boolean {
@@ -522,7 +535,7 @@ export function emit(io: Io, r: Result): number {
     const narrow = owner || ((width < 80 || singleRun) && r.shownOrderPage) ? { width, page: r.shownOrderPage, singleRun } : undefined;
     const text = [r.text ?? JSON.stringify(r.data, null, 2), ...(r.human ? humanLines(r.human, tty, r.next, narrow, io) : []), ...(r.tail ?? [])].join("\n");
     const help = r.command === "help" || (r.command === "mcp" && text.startsWith("Usage:"));
-    io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(personsScreen() && tty ? r.command === "connect" ? folded(text, io.tty?.outColumns) : narrowed(text, io.tty?.outColumns) : text, colourOn(tty)));
+    io.out(help ? paintHelp(text, colourOn(tty)) : paintLines(personsScreen() && tty ? r.command === "connect" ? folded(text, io.tty?.outColumns) : narrowed(text, io.tty?.outColumns) : text, colourOn(tty), marks(), r.painted));
   }
   return resultExit(r);
 }
@@ -822,6 +835,7 @@ export function emitError(io: Io, command: string, e: CliError): number {
     const ends = io.tty?.err === true && (command === "stop" || command === "withdraw");
     const title = end || ends || width < HINT_WIDTH ? fitHint(message, width).replaceAll("\n", "\n  ") : message;
     io.err(paintLines(`${marks().failed} ${title}`, colourOn(io.tty?.err === true)));
+    if (e.code === "kit_busy" && e.data?.reason === "taken_over") return EXIT[e.exit];
     if (end) {
       const press = pressed(e, command);
       const action = press === "stop" ? "To end it now, press Stop run." : press === "withdraw" ? "To prevent it from starting, press Withdraw." : CANCEL_ORDER;
@@ -1094,7 +1108,7 @@ export function narrowed(text: string, columns: number | undefined): string {
   // What is there to copy begins with the name or stands behind a colon. A sentence that names the command breaks like any other.
   const copied = (line: string): boolean => line.includes(`${own} `) || /(?:^|: +)rightnow \S/.test(line.trim());
   return text.split("\n").flatMap(line => {
-    if (line.length < columns || /https?:\/\//.test(line) || copied(line)) return [line];
+    if (line.length < columns || /https?:\/\//.test(line) || copied(line) || HF_LINE.test(line)) return [line];
     const lead = /^ */.exec(line)![0].length, under = " ".repeat(beside(line) ?? lead);
     const out = [" ".repeat(lead)];
     for (const [i, word] of line.slice(lead).split(/(?<=\S)(?<!\bUSD(?= \d)) (?=\S)/).entries()) {

@@ -1,5 +1,6 @@
 import { capped } from "../agent/check.ts";
 import { apiBase } from "../api/client.ts";
+import { whenHere } from "./clock.ts";
 import type { CliError } from "./errors.ts";
 
 /**
@@ -28,8 +29,7 @@ export async function sideNow(o: { ask?: Ask; signal?: AbortSignal; timeoutMs?: 
   } catch { return { fault: null }; }
 }
 
-const at = (utc: string): string => `${utc.slice(0, 10)} ${utc.slice(11, 16)} UTC`;
-export const faultSays = (s: Side): string => `RightNow has a fault${s.since_utc ? ` since ${at(s.since_utc)}` : " right now"}, and nothing is wrong with this computer. ${STATUS_PAGE} says when it is over.`;
+export const faultSays = (s: Side): string => `RightNow has a fault${s.since_utc ? ` since ${whenHere(s.since_utc)}` : " right now"}, and nothing is wrong with this computer. ${STATUS_PAGE} says when it is over.`;
 const NETWORK = "RightNow's status page shows no fault, so look at this network: rightnow doctor --network lists what it blocks.";
 const NEITHER = "The status page did not answer either, so it is most likely this network: rightnow doctor --network lists what it blocks.";
 /** Why nothing came back, where that alone does not say whose side it is on. A certificate, a proxy and another page say it themselves. */

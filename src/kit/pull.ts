@@ -11,7 +11,7 @@ import { event, shellQuote, type Io } from "../core/output.ts";
 import { colourOn, marks, paintLines } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { authed, isKitKey, type Session } from "../auth/session.ts";
-import { ownerOnlyFolder } from "../auth/store.ts";
+import { ownerOnlyFolder, withOneUser } from "../auth/store.ts";
 import { verifyManifest, KIT_KEYS } from "./keys.ts";
 import { ID, isStepList, MANIFEST_STEP, readList, type AnyManifest, type Manifest } from "./manifest.ts";
 import { closeKit, openKitFolders, whileOpen } from "./readonly.ts";
@@ -265,7 +265,7 @@ export interface KitModes {
 export const SHARED_PARAM = {
   name: "shared",
   type: "boolean" as const,
-  description: "Let other users of this machine read the kit files, such as a container that mounts them. kit verify and kit serve still run only as the account that owns the kit, so for a service account pull as that account. Without it the kit is this user's alone: folders 0700 and files 0600, and on Windows folders only this user can open. Ask the person first.",
+  description: "Ask before allowing other local users or containers to read the kit. Only its owner can verify or serve it. For a service, pull as its account. Without it only this user can open the kit: folders 0700 and files 0600, or this user's own rights on Windows.",
 };
 
 /**
@@ -409,12 +409,14 @@ export function archiveUrl(raw: string, base: string, runId: string): URL {
  * A file's sha256, read through node:fs in parts of 1 MB. Never through Bun.file: on Windows it cannot open a path of 260
  * characters or more, which node:fs writes and reads, so a kit in a deep --dir would download, then fail every check.
  */
-export async function sha256File(path: string): Promise<string> {
+export async function sha256File(path: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const h = createHash("sha256");
   const f = await openAsync(path, "r");
   try {
     const part = Buffer.allocUnsafe(1 << 20);
     for (;;) {
+      signal?.throwIfAborted();
       const { bytesRead } = await f.read(part, 0, part.length, null);
       if (bytesRead === 0) break;
       h.update(part.subarray(0, bytesRead));
@@ -1113,7 +1115,7 @@ export async function pullKit(o: PullOptions): Promise<Pulled> {
   checkExpectedKit(o.expectKit);
   if (!ID.test(o.id)) throw new CliError("usage", "That is not a run id.", "usage");
   try {
-    return await pullChecked(o);
+    return await withOneUser(() => pullChecked(o));
   } catch (e) {
     if (o.existingOnly) throw e;
     throw await reportPullRefusal(e, o.session, o.id, o.post, o.signal);

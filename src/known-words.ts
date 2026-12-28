@@ -4,6 +4,7 @@ import { usage, CliError } from "./core/errors.ts";
 import { requestLoad } from "./core/load.ts";
 import { GOALS, holdFocus, holdShape, type Goal } from "./focus.ts";
 import { PREFERENCES } from "./job/job.ts";
+import { dropListWords, keepListWords, type GpuNames } from "./list-words.ts";
 import { countWords, loadToday, offerOf } from "./offer.ts";
 import { gpuName, utcWords, type Candidate } from "./one-job.ts";
 import type { Catalog } from "./remote.ts";
@@ -24,10 +25,20 @@ const listed = (flag: Flag, list: Catalog | null | undefined): readonly string[]
 // minutes, for one sign-in and for the address that gave it, because another workspace or another RightNow can have more.
 const FRESH_MS = 15 * 60_000;
 const address = (): string => process.env.RIGHTNOW_API_URL ?? "";
-let last: { list: Catalog; at: number; from: string } | null = null;
-export const rememberList = (list: Catalog, at = Date.now()): Catalog => ((last = { list, at, from: address() }), list);
-export const forgetList = (): void => void (last = null);
-export const seenList = (now = Date.now()): { list: Catalog; at: number } | null => (last && last.from === address() && now - last.at >= 0 && now - last.at < FRESH_MS ? last : null);
+interface Seen { list: Catalog; at: number; /** Whose list it is, where a sign-in read it and its name can stand in a line. The public one is nobody's. */ workspace?: string }
+let last: Seen & { from: string } | null = null;
+/** A name in quotes: one that could end them, or that moves the cursor, is not said. */
+const NAME = /^[^"\p{C}\p{Zl}\p{Zp}]{1,60}$/u;
+/** How a list calls its GPUs, in the members of RightNow's own answer, for a later command that asks nobody. A maker's word that says nothing stays such a word. */
+function namesIn({ gpus, suppliedVendors, ownCards, ownStarts, lendOne }: Catalog): GpuNames {
+  const rows = gpus.map(({ kind, vendor, counts, places, memory_gb }) => ({ kind, ...(vendor !== null && { vendor }), counts, ...(places && { places }), ...(memory_gb !== undefined && { memory_gb }) }));
+  const cards = ownStarts?.map(({ card, counts }) => ({ chip: card, ...(counts && { own_counts: counts }) })) ?? (ownCards && [...ownCards].map(chip => ({ chip })));
+  return { gpus: [...rows, ...(suppliedVendors ?? []).filter(claim => !rows.some(row => row.kind === claim.kind && row.vendor === claim.vendor)).map(({ kind, vendor }) => ({ kind, vendor: vendor ?? "?" }))], ...(cards && { own_cards: cards }), ...(lendOne && { lend_one: lendOne }) };
+}
+export const rememberList = (list: Catalog, at = Date.now(), workspace?: string): Catalog => (
+  (last = { list, at, from: address(), ...(workspace !== undefined && NAME.test(workspace) && { workspace }) }), keepListWords(list.gpus, at, namesIn(list)), list);
+export const forgetList = (): void => { last = null; dropListWords(); };
+export const seenList = (now = Date.now(), most = FRESH_MS): Seen | null => (last && last.from === address() && now - last.at >= 0 && now - last.at < most ? last : null);
 
 export interface Words { preference: string; focus?: readonly Goal[] | undefined }
 /** The first word of a check that neither this version nor RightNow's list has. */
@@ -101,9 +112,10 @@ export const CATALOG_LISTS = "rightnow catalog lists what can be ordered today."
  */
 export function beforeCheck(ask: Previewed, leftOut: string | null, seen = seenList()): string[] {
   const refused = seen ? notOffered(ask, seen.list) : [];
-  const when = seen && utcWords(new Date(seen.at).toISOString());
+  // A preview reads no sign-in, so it cannot tell whether another one was made since. It says whose list this was.
+  const when = seen && `${seen.workspace === undefined ? "" : `for the workspace "${seen.workspace}" `}of ${utcWords(new Date(seen.at).toISOString())}`;
   return [
-    ...(seen ? [refused.length ? `Refused today by RightNow's list of ${when}: ${refused.join(", ")}.` : `RightNow's list of ${when} refuses nothing here.`] : []),
+    ...(seen ? [refused.length ? `Refused today by RightNow's list ${when}: ${refused.join(", ")}.` : `RightNow's list ${when} refuses nothing here.`] : []),
     ...(leftOut ? [leftOut] : []),
     seen ? "Only the check says if it fits and what it costs." : "Only the check says if it fits, what it costs and what RightNow takes today.",
     ...(seen ? [] : [CATALOG_LISTS]),

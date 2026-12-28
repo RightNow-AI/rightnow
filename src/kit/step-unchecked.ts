@@ -72,7 +72,7 @@ export function agreedForm(v: string | undefined, json: boolean, agent: () => bo
   if (!CODE.test(v)) throw usage("--agreed holds the code of the line that kit serve gave you.", "Nothing was started. Take that line as it stands.");
 }
 
-export const AGREED_PARAM = { name: "agreed", type: "string" as const, mcp: false as const, description: "Only in the line that this command gives a person after their yes, typed in their own terminal: a service then starts the kit's server without its own check on this machine, and says so each time. No coding agent gives it, and with --json it is refused." };
+export const AGREED_PARAM = { name: "agreed", type: "string" as const, mcp: false as const, description: "Use only the service command returned after confirmation in your own terminal. It skips the kit check on this machine and says so at each start. Unavailable to agents and with --json." };
 export const notForThis = () => usage("--agreed is not for this kit: it starts only after its own check passed here.", "Nothing was started. Leave it out.");
 export const UNCHECKED_NEXT = "Better is the kit's own check. Where the person wants to start without it, show them data.ask word for word and give them data.line for their own terminal. It asks them there, and only their own answer starts it. Never run it for them.";
 /** For whoever starts it with nobody at the terminal and no yes in the line. */

@@ -38,6 +38,11 @@ describe("text from outside is named in untrusted, wherever a command nests it",
     expect(untrustedPaths({ data: { workspace: { id: "ws_1", name: null } } })).toEqual([]);
   });
 
+  test("a lend names the workspace twice and a refused Python removal lists local paths", () => {
+    expect(untrustedPaths({ data: { question: "Lend to A Shop?", card: "A Shop", agreed: "code" } })).toEqual(["data.question", "data.card"]);
+    expect(untrustedPaths({ error: { data: { reason: "kits_use_python", kit_folders: ["/one", "/two"] } } })).toEqual(["error.data.kit_folders"]);
+  });
+
   test("closed words, numbers, empty text and null are not named", () => {
     expect(untrustedPaths({ data: { engine: { name: "vllm", version: "" }, program: { verdict: "verified", why: null }, gpu: { count: 8 }, log_tail: [] } })).toEqual([]);
   });

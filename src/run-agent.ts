@@ -23,7 +23,7 @@ export const AGENT_ENDS = ["kept", "settings_only", "no_gain", "different_answer
 export type AgentEnd = (typeof AGENT_ENDS)[number];
 /** Why the work never began, beside cannot_start alone: what the model, the GPU or the run's limit is, never a figure. */
 export const CANNOT_START = ["not_public", "unsafe_weights", "own_code", "bad_files", "chip_not_here", "many_chips", "does_not_fit", "too_short", "too_slow", "no_money",
-  "makers_form", "no_such_length", "not_understood", "one_size"] as const;
+  "makers_form", "no_such_length", "not_understood", "one_size", "first_look", "fastest_settings"] as const;
 export type CannotStart = (typeof CANNOT_START)[number];
 /** `as_it_comes`: the model without any setting. A setting was faster, so nothing is said of settings or of how much is our own work. */
 const BESIDE = ["library", "engine", "as_it_comes"] as const;
@@ -200,14 +200,9 @@ export function agentNow(w: AgentWork): string {
   return w.state === "done" ? "Writing up the result" : "Working";
 }
 
-/** How long that lasts, as our own runs measured it. */
+/** Measured step times come from run-usual.ts. A check's limit is no estimate. */
 export function agentLasts(w: AgentWork): string | null {
-  if (w.kit) return null;
-  if (w.state === "starting") return "This takes a few minutes. A large model can take 20.";
-  if (w.state === "measuring") return "This can take half an hour or more.";
-  if (w.state === "working") return "A new try comes every few minutes.";
-  if (w.state === "judging") return "We measure it beside yours, on a machine of its own." + (w.check_minutes !== null ? ` This takes up to ${n(w.check_minutes)} ${w.check_minutes === 1 ? "minute" : "minutes"}.` : "");
-  return w.state === "packing" && !w.kit ? "This takes a few seconds." : null;
+  return !w.kit && w.state === "judging" ? "We measure it beside yours, on a machine of its own." : null;
 }
 
 /**
@@ -223,7 +218,7 @@ export function agentRows(w: AgentWork, open: number | null): [string, string | 
     ["tries", w.tries === null ? null : n(w.tries)],
     ["work", w.minutes === null ? null : `${n(w.minutes)} min${w.minutes_most !== null ? ` of at most ${n(w.minutes_most)}` : ""}`],
     // The count belongs to the check that runs now, never to an earlier one.
-    ["asked", w.state !== "judging" || w.asked === null ? null : `${n(w.asked)}${w.ask_most !== null ? ` of ${n(w.ask_most)}` : ""} requests`],
+    ["asked", w.kit || w.state !== "judging" || w.asked === null ? null : `${n(w.asked)}${w.ask_most !== null ? ` of ${n(w.ask_most)}` : ""} requests`],
     ["original", originalSays(w.original_ms, open, w.original_load)],
   ];
 }
@@ -231,9 +226,13 @@ export function agentRows(w: AgentWork, open: number | null): [string, string | 
 const OUTCOME_WORDS: Readonly<Record<AgentVersion["outcome"] & string, string>> = {
   kept: "passed the checks", not_faster: "not faster", different_answers: "answers did not pass", cannot_ship: "could not be packed", stopped: "did not run on a fresh machine", not_checked: "could not be checked", checking: "being checked now",
 };
-/** One row for each version: what became of it, and how many requests its check asked. No check runs once the run is over (`ended`). */
-export const versionRows = (w: AgentWork, ended: boolean): [string, string | null][] => (w.versions ?? []).filter(v => !ended || v.outcome !== "checking").map(v => [`version ${v.n}`,
-  `${v.outcome === null ? "checked" : OUTCOME_WORDS[v.outcome]}${v.asked ? `, ${n(v.asked)} requests asked${v.outside ? `, ${n(v.outside)} outside the rule` : ""}` : ""}`]);
+/** The kit's last start checks no new version. Only one open version can be identified with it. */
+export const versionRows = (w: AgentWork, ended: boolean): [string, string | null][] => {
+  const versions = w.versions ?? [], made = !ended && w.kit && versions.filter(v => v.outcome === "checking").length === 1;
+  return versions
+    .filter(v => v.outcome === "checking" ? !ended && (!w.kit || made) : v.outcome !== null || !w.kit).map(v => [`version ${v.n}`,
+      made && v.outcome === "checking" ? "made, its last start runs" : `${v.outcome === null ? "checked" : OUTCOME_WORDS[v.outcome]}${v.asked ? `, ${n(v.asked)} requests asked${v.outside ? `, ${n(v.outside)} outside the rule` : ""}` : ""}`]);
+};
 
 const BESIDE_WORDS: Readonly<Record<NonNullable<AgentGain["beside"]>, string>> = { library: "Checked on a fresh machine, against your model in its own library, with the best settings that we found for it.", engine: "Checked on a fresh machine, against a tuned serving engine.", as_it_comes: "Checked on a fresh machine. Compared with your model as it comes." };
 const besideSays = (beside: AgentGain["beside"]): string => (beside === undefined ? "Checked on a fresh machine. The run's page says what it was measured against." : BESIDE_WORDS[beside]);
@@ -253,7 +252,7 @@ export const agentGainRows = (g: AgentGain, inputs?: readonly KitInput[], counte
 ];
 
 /** How an end without a kept version reads: its short word, why, and what comes next, or null where the reason says that itself. `nextFirst`: next stands before why, as on the run page. */
-export interface EndWords { head: string; line: string; next: string | null; nextFirst?: true }
+export interface EndWords { head: string; line: string; next: string | null; nextFirst?: true; /** Every version was checked and simply not enough: a figure above 1 beside it takes the judge's own rule with it. */ counts?: true }
 /** After a finished comparison that found nothing faster. The same run again would find the same, so it names what can change the answer. */
 export const TRY_ANOTHER = "To go further: another goal, more requests at once, or another GPU type.";
 /** The same on the person's own GPUs, in the words of the run's page. No other goal, load or GPU type starts a run there today, so only the rule that the answers were held to says what is left. */
@@ -271,15 +270,16 @@ const NONE: EndWords = { head: "No faster version found", line: NOTHING_PASSED, 
 /** The same end where nothing was tried: it says nothing of the model, so no other model is offered. */
 export const UNTRIED: EndWords = { head: ENDED, line: "RightNow's engine ended before it tried a faster version. This says nothing about your model.", next: SAME };
 /** A version was faster in the checks, and only its kit could not be made: never read as "nothing was faster". */
-const UNPACKED: EndWords = { head: "No kit this time", line: "A version was faster in our checks, but no kit could be made of it.", next: TRY_ANOTHER, nextFirst: true };
+export const UNPACKED_LINE = "A version was faster in our checks, but no kit of it passed";
+export const UNPACKED: EndWords = { head: "No kit this time", line: `${UNPACKED_LINE} our last check.`, next: TRY_ANOTHER, nextFirst: true };
 /** Only the run's own count of zero says it, with nothing beside it that names a version. A count that was not sent says nothing. */
 export const nothingTried = (live: { tries?: readonly unknown[]; tried?: unknown; agent_work?: AgentWork | null } | null | undefined): boolean => {
   const w = live?.agent_work, why = w?.why;
   return w?.tries === 0 && !w.submissions && !w.versions?.length && !why?.tried?.length && !why?.kinds?.length && !why?.best && !live?.tries?.length && !live?.tried;
 };
 const END_WORDS: Readonly<Record<Exclude<AgentEnd, "kept">, EndWords>> = {
-  settings_only: { head: "Gain from settings", line: "The gain comes from settings alone, so there is no kit. New versions added nothing to it.", next: OTHER },
-  no_gain: NONE,
+  settings_only: { head: "Gain from settings", line: "The gain comes from settings alone, so there is no kit. New versions added nothing to it.", next: OTHER, counts: true },
+  no_gain: { ...NONE, counts: true },
   different_answers: NONE,
   cannot_ship: NONE,
   out_of_money: { head: "Limit reached", line: "This run reached its At most before it could confirm a gain.", next: "To go further, start a new run with a higher At most." },
@@ -323,11 +323,14 @@ const CANNOT_START_WORDS: Readonly<Record<CannotStart, Pick<EndWords, "line" | "
   no_such_length: { line: "We have no test texts as long as your shortest request.", next: "Lower the shortest length, or leave it open." },
   not_understood: { line: "The standard library does not know every part of this model, so a run could not measure it.", next: "Choose another version of the model, or one without its own code." },
   one_size: { line: "This model takes inputs of many sizes, and a kit holds one size.", next: "Try a model that brings every input to one size." },
+  first_look: { line: "Our first look at this model took too long. Nothing ran on your GPU.", next: "Try a smaller model." },
+  // That nobody was charged stands beside the money, from this run's own figures.
+  fastest_settings: { line: "We could not measure this one. The original's fastest settings take too long to start for our test, so we could not have told you what our kernels add.", next: "Try another model." },
 };
 /** Whether a check of the same model on the same GPUs is the way on after each reason. Where the model or the GPU was the reason, that check would end where this run did. */
 const SAME_CHECK: Readonly<Record<CannotStart, boolean>> = {
   not_public: false, unsafe_weights: false, own_code: false, bad_files: false, chip_not_here: false, many_chips: false, does_not_fit: false,
-  too_short: false, too_slow: true, no_money: true, makers_form: false, no_such_length: true, not_understood: false, one_size: false,
+  too_short: false, too_slow: true, no_money: true, makers_form: false, no_such_length: true, not_understood: false, one_size: false, first_look: false, fastest_settings: false,
 };
 /** An end after which only another model, another version of it or another GPU goes on. */
 export const needsAnother = (d: { agent_end?: AgentEnd; agent_end_why?: CannotStart }): boolean =>
@@ -355,10 +358,15 @@ export const endWords = (d: Ended): EndWords | null => {
   // Fewer requests at once are advice only where RightNow says that there was more than one.
   const shared = d.agent_end === "out_of_time" && (d.live?.agent_work?.original_load ?? d.live?.target?.at_load ?? 1) > 1;
   // Whose side it was on stands only where nobody paid for it, and never where the run's own time was over.
-  if (fasterUnpacked(d)) return d.agent_end === "out_of_time" ? { ...UNPACKED, next: shared ? SAME_LIMIT_SHARED : SAME_LIMIT }
-    : chargedNothing(d) ? { ...UNPACKED, line: `${UNPACKED.line} That is on our side.` } : UNPACKED;
+  if (fasterUnpacked(d)) {
+    const work = d.live?.agent_work;
+    const failed = work?.versions?.some(v => v.outcome === "stopped");
+    const line = failed ? `${UNPACKED_LINE} its last start.` : UNPACKED.line;
+    return d.agent_end === "out_of_time" ? { ...UNPACKED, line, next: shared ? SAME_LIMIT_SHARED : SAME_LIMIT }
+      : { ...UNPACKED, line: chargedNothing(d) ? `${line} That is on our side.` : line };
+  }
   if (d.agent_end === "gain_no_kit") return { ...END_WORDS.gain_no_kit, line: `${gainMeasured(d.agent_gain)} ${END_WORDS.gain_no_kit.line}` };
-  if (END_WORDS[d.agent_end] === NONE && (nothingTried(d.live) || (!d.live && d.tries === 0))) return UNTRIED;
+  if (END_WORDS[d.agent_end].line === NOTHING_PASSED && (nothingTried(d.live) || (!d.live && d.tries === 0))) return UNTRIED;
   const needs = d.agent_end_why === "no_money" ? d.live?.agent_work?.needs_cents : undefined;
   return { ...END_WORDS[d.agent_end], ...(shared && { next: SAME_LIMIT_SHARED }), ...(d.agent_end_why && CANNOT_START_WORDS[d.agent_end_why]),
     ...(needs !== undefined && { line: `Your limit is too low for this model on this GPU. It has to be at least ${usd(needs)}.` }) };

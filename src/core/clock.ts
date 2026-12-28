@@ -1,3 +1,5 @@
+import { personsScreen } from "./screen.ts";
+
 /**
  * The clock a wait, a watch and a follow read and sleep on: the real one here, a test's stand-in in the tests. It lives
  * apart from remote.ts and logs/logs.ts so that neither has to load the other first.
@@ -24,6 +26,16 @@ export const RETRY_SLEEP_S = 3600;
 export const spread = { draw: (_asked: boolean): number => Math.random() };
 
 /**
+ * The pause before the next look where RightNow named none: five seconds in the first two minutes, then 15, and after half an
+ * hour 60. A pause that RightNow names comes before it, always. `quietMs`: since the wait began, or since RightNow last named
+ * one. `leftMs`: what is left of the wait. The last look is five seconds before its end, so a longer pause hides nothing there.
+ */
+export function unnamedPause(quietMs: number, leftMs = Infinity): number {
+  const pause = quietMs < 120_000 ? 5_000 : quietMs < 1_800_000 ? 15_000 : 60_000;
+  return leftMs <= pause ? Math.max(5_000, leftMs - 5_000) : pause;
+}
+
+/**
  * A span of whole seconds as a person reads it: 45 s, 10 min, 6 h, 1 min 30 s. Nothing is cut off, so "at most 1 min 30 s"
  * never reads as a shorter wait than the one that runs.
  */
@@ -38,6 +50,16 @@ export function shortTime(at: number, now: number): string {
   const d = new Date(at), time = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   return d.toDateString() === new Date(now).toDateString() ? time : `${d.toLocaleDateString("en-GB", { weekday: "long" })}, ${d.getDate()} ${d.toLocaleDateString("en-GB", { month: "long" })}, ${time}`;
 }
+
+/** A moment for whoever reads it: at a person's own terminal by this computer's clock, everywhere else its date and minute in UTC. One clock on one screen. */
+export function whenHere(utc: string | number, now = Date.now()): string {
+  const at = typeof utc === "number" ? utc : Date.parse(utc);
+  if (Number.isNaN(at)) return String(utc);
+  return personsScreen() ? shortTime(at, now) : `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+/** The same behind "on" or "at": an hour of today takes the second one. */
+export const onWhen = (utc: string, now = Date.now()): string => { const when = whenHere(utc, now); return `${/^\d\d:\d\d$/.test(when) ? "at" : "on"} ${when}`; };
 
 /** The clock a wait counts its own time on: the clock's own forward-only reading, else its `now`. */
 export const monoOf = (c: WaitClock): (() => number) => c.mono ?? c.now;

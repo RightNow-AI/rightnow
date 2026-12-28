@@ -127,7 +127,7 @@ export const NOT_A_PROMISE = "A goal, not a promise.";
 /** Said word for word before anybody opens the Start page. Pressing Start confirms it. */
 export const focusSay = (goals: readonly Goal[]): string =>
   `This is what we will aim for: ${goals.length === 1 ? goalWords(goals[0]!) : goals.map((g, i) => `${i + 1}. ${goalWords(g)}`).join(", ")}. ${NOT_A_PROMISE} How exact the answers are stays as you chose.`;
-export const FOCUS_ASK = "What matters most to you here? Say it in your own words.";
+export const FOCUS_ASK = "What has to be fast? Say it in your own words.";
 /** For a coding agent, beside the goals in the catalog. */
 export const FOCUS_STEP = `Ask the person, unless they have said it already: ${FOCUS_ASK} Turn the answer into the goals in data.focus_offered, the most important first, and add them to rightnow check as --focus GOAL:NUMBER,GOAL. ` +
   "Never send their words. Say plainly which wish has no goal here. If they don't know, leave --focus out.";

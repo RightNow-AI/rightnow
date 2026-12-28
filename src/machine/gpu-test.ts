@@ -9,7 +9,7 @@ import { commandLine, event, fmt, nextLine, nextStep, type Io, type Next, type R
 import { marks, rows } from "../core/style.ts";
 import { markGone, processMark, visibleCards } from "../kit/local.ts";
 import { STEP_MARK, stepMark, StepProcesses } from "../kit/started.ts";
-import { readAddressing, readBeside, readGpus, runLocal, type GpuUse, type Run } from "./doctor.ts";
+import { readAddressing, readBeside, readGpus, runLocal, unreadAdvice, unreadData, type GpuUse, type Run } from "./doctor.ts";
 import { toolsOfMac } from "./mac-tools.ts";
 import { ANSWERS, LANGUAGES, type Row, type Tool } from "./gpu-languages.ts";
 
@@ -275,11 +275,11 @@ const ROOM_MIB = 2048, ROOM = `${fmt(ROOM_MIB)} MB`;
 
 /** `says` holds no name: an agent repeats it word for word, and anybody on this machine can name a program. */
 interface Use { others: boolean | null; count: number | null; programs: string[]; free_memory_mib: number | null; says: string }
-interface Site { gpu: Awaited<ReturnType<typeof readGpus>>["gpu"]; use: Use; full: boolean; /** The first GPU is full, and only a choice in this shell leads past it. */ firstFull: boolean; other: string | null }
+interface Site { gpu: Awaited<ReturnType<typeof readGpus>>["gpu"]; /** Where none was read and something here says why: the sentence and the step, and the same in closed words. */ unread: [string, string] | null; said: object; use: Use; full: boolean; /** The first GPU is full, and only a choice in this shell leads past it. */ firstFull: boolean; other: string | null }
 
 /** This machine's GPU, and what else is on the one that the test will take: the first that this shell shows a program. */
 async function readSite(run: Run, env: Env, platform: string): Promise<Site> {
-  const [machine, addressing] = await Promise.all([readGpus(run, platform), readAddressing(run, platform)]), beside = await readBeside(machine.gpu, run);
+  const [machine, addressing] = await Promise.all([readGpus(run, platform, undefined, undefined, true), readAddressing(run, platform)]), beside = await readBeside(machine.gpu, run);
   if (machine.gpu?.vendor === "nvidia" && addressing) machine.gpu.addressing_mode = addressing;
   const all = [...machine.gpus ?? []].sort((a, b) => a.index - b.index), { name, chosen, unmapped } = visibleCards(machine, env);
   // Its memory can be read where its use was not. -1: this shell chose one that was not read.
@@ -291,7 +291,7 @@ async function readSite(run: Run, env: Env, platform: string): Promise<Site> {
     : !others ? "No other program was seen on this GPU."
     : `${count === 0 ? "Other programs use" : count === 1 ? "1 other program uses" : `${fmt(count)} other programs use`} this GPU. This test adds a few milliseconds of work beside ${count === 1 ? "it" : "them"}.`;
   const free = chosen ? undefined : all.find(g => (beside.get(g.index)?.free_mib ?? 0) >= ROOM_MIB);
-  return { gpu: machine.gpu, use: { others, count: own?.count ?? null, programs, free_memory_mib: own?.free_mib ?? null, says }, full: isFull(index),
+  return { gpu: machine.gpu, unread: machine.gpu ? null : unreadAdvice(machine), said: machine.gpu ? {} : unreadData(machine), use: { others, count: own?.count ?? null, programs, free_memory_mib: own?.free_mib ?? null, says }, full: isFull(index),
     firstFull: chosen !== null && isFull(first), other: free ? `${name}=${free.index}` : null };
 }
 
@@ -330,7 +330,7 @@ const list = (names: readonly string[]): string => names.length < 2 ? names.join
 const HOST = "On Windows they need Microsoft's C++ compiler too, and this shell finds no cl.exe. Install Visual Studio Build Tools with its C++ part, open its developer prompt and run this test there.";
 
 /** What the whole test says of this chip, from what was seen here and nothing else. `noHost`: Windows, and no compiler of Microsoft's on the path. */
-function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean): { chip: "new_kernels" | "ready_made_only" | "none"; says: string } {
+function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean, site: Pick<Site, "gpu" | "unread">): { chip: "new_kernels" | "ready_made_only" | "none"; says: string } {
   const right = all.filter(l => l.state === "right"), unbuilt = all.filter(l => l.state === "does_not_build"), own = right.filter(l => l.new_kernel), wrong = all.filter(l => l.state === "wrong_answers");
   const names = (some: readonly { language: string }[]): string => list(some.map(l => l.language));
   const chip = own.length ? "new_kernels" : right.length ? "ready_made_only" : "none";
@@ -341,8 +341,12 @@ function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean
       : "No language for a GPU was found here.",
     ...(wrong.length ? [`Do not rely on ${names(wrong)} here: answers were wrong.`] : []),
     ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : unbuilt.length ? [`${names(unbuilt)} ${unbuilt.length === 1 ? "is" : "are"} here and could not build a kernel. The compiler's own line says why.`, ...(noHost ? [HOST] : [])]
+      : site.unread ? [site.unread.join(" ")]
+      : !site.gpu ? ["No GPU was read here. If this computer has one, install its driver and the compiler of its maker, then test again."]
       : ["Before another test, install the compiler of the chip's maker."]),
     ...(own.length ? ["That is what an optimization needs from a chip. It says nothing about how much faster a model gets."] : []),
+    // The languages reach the chip without its maker's tool. A check and a run do not.
+    ...(own.length && site.unread ? [`A check and a run read the GPU by its maker's tool, and that named none. ${site.unread.join(" ")}`] : []),
   ].join(" ");
   return { chip, says };
 }
@@ -399,7 +403,7 @@ export async function runGpuTest(p: Parsed, io: Io, d: GpuTestDeps = {}): Promis
       // A framework is known to be there only once its Python has started.
       state: q.missing.length ? "not_found" : q.row.build.length ? "found" : "known_at_start", ...(q.missing.length ? { missing: q.missing } : {}),
       commands: q.missing.length ? [] : commandsOf(q, FOLDER) }));
-    return { command: "gpu-test", data: { schema: "rightnow-gpu-test.v1", dry_run: true, started: false, gpu_use: site.use, languages, ...(here.length ? { ask: question(here, site.use) } : {}) },
+    return { command: "gpu-test", data: { schema: "rightnow-gpu-test.v1", dry_run: true, started: false, ...site.said, gpu_use: site.use, languages, ...(here.length ? { ask: question(here, site.use) } : {}) },
       text: ["Nothing was started. The GPU was only read. The test would start, one after the other:", ...planText(plans), useText(site.use, io.tty?.out)].join("\n"),
       ...(here.length ? { next: [again()] } : {}) };
   }
@@ -444,8 +448,8 @@ export async function runGpuTest(p: Parsed, io: Io, d: GpuTestDeps = {}): Promis
   }
   const order = (l: Language): number => wanted.findIndex(r => r.id === l.id);
   all.sort((a, b) => order(a) - order(b));
-  const { chip, says } = verdict(all, later, platform === "win32" && findTool({ names: ["cl"] }, env, platform) === null), { gpu, use } = site;
-  const data = { schema: "rightnow-gpu-test.v1", dry_run: false, chip, says, gpu: gpu && { vendor: gpu.vendor, name: gpu.name, count: gpu.count, memory_gb: gpu.memory_gb, ...(gpu.addressing_mode && { addressing_mode: gpu.addressing_mode }) }, gpu_use: use,
+  const { chip, says } = verdict(all, later, platform === "win32" && findTool({ names: ["cl"] }, env, platform) === null, site), { gpu, use } = site;
+  const data = { schema: "rightnow-gpu-test.v1", dry_run: false, chip, says, gpu: gpu && { vendor: gpu.vendor, name: gpu.name, count: gpu.count, memory_gb: gpu.memory_gb, ...(gpu.addressing_mode && { addressing_mode: gpu.addressing_mode }) }, ...site.said, gpu_use: use,
     languages: all, left: later.map(r => r.id), ...(running.length ? { still_running: running } : {}) };
   const seen = all.filter(l => l.state !== "not_found"), gone = all.filter(l => l.state === "not_found");
   return { command: "gpu-test", data, ...(later.length ? { next: [again({ only: later.map(r => r.id).join(",") })] } : {}),
@@ -456,9 +460,9 @@ export async function runGpuTest(p: Parsed, io: Io, d: GpuTestDeps = {}): Promis
 
 export const GPU_TEST_COMMAND: Command = {
   words: ["gpu-test"],
-  summary: `Let this machine's own GPU or other accelerator say what it can do. For each GPU language found here it builds one tiny kernel, starts it on the chip and compares ${fmt(ANSWERS)} answers. It starts compilers and small programs, so ask the person first: --dry-run only reads the GPU, as rightnow doctor does, and returns every command and data.ask, the question to ask word for word. Sends nothing and installs nothing. Other programs on the GPU stay as they are, and data.gpu_use counts and names them. It stops only when less than ${ROOM} of the GPU's memory is free. data.says is the answer in words and never promises a gain. Each language in data.languages has a state: right, wrong_answers, does_not_start, does_not_build, no_device, processor (it computed there, not on the GPU), unnamed_device, left_alone or not_found.`,
+  summary: `Test this machine's GPU or accelerator. Build and run one tiny kernel per GPU language. Compare ${fmt(ANSWERS)} answers. Ask before running compilers or programs. --dry-run reads the GPU as rightnow doctor does. It lists commands and gives data.ask. Ask it word for word. Sends nothing and installs nothing. data.gpu_use lists other programs and counts them. They keep running. Stops below ${ROOM} free GPU memory. Report data.says without promising a gain. See data.languages for each state. Results include right, wrong_answers, does_not_start, does_not_build and no_device. Other states are processor (CPU), unnamed_device, left_alone and not_found.`,
   params: [
-    { name: "dry-run", type: "boolean", description: "Print every command that the test would start, and what else uses the GPU. Starts none of them." },
+    { name: "dry-run", type: "boolean", description: "Show planned commands and current GPU use. Start nothing." },
     { name: "only", type: "string", description: `Only these languages, comma separated: ${LANGUAGES.map(r => r.id).join(", ")}.` },
   ],
   booleans: ["dry-run"],

@@ -154,7 +154,7 @@ const STOPPED_WORDS: Readonly<Record<NonNullable<AgentWhy["stopped"]>, string | 
 };
 const KIND_WORDS: Readonly<Record<Kind, string>> = { removed: "work removed", fused: "kernels fused", written: "new kernel", numbers: "number format", serving: "serving", settings: "settings" };
 const RESULT_WORDS: Readonly<Record<WhyResult, string>> = {
-  faster: "faster on our bench", slower: "slower on our bench", differs: "answers outside your rule", broke: "did not run",
+  faster: "faster, not checked", slower: "slower, not checked", differs: "answers outside your rule", broke: "did not run",
   kept: "kept", settings_only: "settings alone give as much", no_gain: "checked, no gain confirmed", answers: "checked, answers did not pass",
   failed: "did not run on a fresh machine", ours: "the check broke off on our side",
 };
@@ -187,13 +187,13 @@ export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number): [
     [parts.kernels ? "New kernels, on top" : "Our own work, on top", least === undefined ? timesWords(parts.ours) : `at least ${timesWords(least)}, beside those settings`],
   ] : [
     // A run can end before any version was judged. Then our own bench alone measured the original, and its figures say so.
-    [o?.by === "bench" ? "Tuned original on our bench, not checked" : "The original, tuned", s === undefined ? null : `${timesWords(s)}${o?.best_ms === undefined ? "" : `, ${timeWords(o.best_ms)}`}`],
-    [b?.by === "judge" ? "Our version, beside the tuned original" : "Our version on our bench, not checked", b ? timesWords(b.times) + loadShort(b.load) : null],
+    [o?.by === "bench" ? "Tuned original, not checked" : "The original, tuned", s === undefined ? null : `${timesWords(s)}${o?.best_ms === undefined ? "" : `, ${timeWords(o.best_ms)}`}`],
+    [b?.by === "judge" ? "Our version, beside the tuned original" : "Our version, not checked", b ? timesWords(b.times) + loadShort(b.load) : null],
   ];
   const pairs: [string, string | null][] = [
     ...two,
     ...(b?.by === "judge" && (w.loads?.length ?? 0) > 1 ? each.map((x): [string, string] => [`Our version ${atLoad(x.load)}`, timesWords(x.times)]) : []),
-    [o?.by === "bench" ? "The original on our bench, not checked" : "The original as it comes", o ? timeWords(o.ms) + at(o.load) : null],
+    [o?.by === "bench" ? "The original, not checked" : "The original as it comes", o ? timeWords(o.ms) + at(o.load) : null],
     ["Your target", w.target === "reached" ? "reached" : w.target === "not_reached" ? "not reached" : null],
     ["One more checked version would cost", w.another_cents === undefined ? null : `about ${usd(w.another_cents)}`],
   ];
@@ -201,25 +201,28 @@ export function whyPairs(w: AgentWhy = {}, parts?: GainParts, least?: number): [
 }
 export const whyRows = (w: AgentWhy | undefined, gain?: { parts?: GainParts; times_at_least: number }): string[] => rows(whyPairs(w, gain?.parts, gain?.times_at_least), "    ");
 
-/** The sentences under an ended run. `gain`: a gain is told, and an engine that is ahead has already made it smaller. */
-export function whySay(d: { why?: AgentWhy; left_out?: LeftOut; ahead?: EngineAhead[] }, gain: boolean): string[] {
+/** The judge's own rule, as the run's page says it. Without it a middle figure above 1 beside "no gain" reads as a contradiction. */
+export const COUNTS = "A version counts when surely faster, with nothing else clearly slower.";
+/** The sentences under an ended run. `gain`: a gain is told, and an engine that is ahead has already made it smaller. `counts`: every version was simply not enough (EndWords). `beside`: the speeds that the longer list of tries shows. */
+export function whySay(d: { why?: AgentWhy; left_out?: LeftOut; ahead?: EngineAhead[] }, gain: boolean, counts = false, beside: readonly (number | undefined)[] = []): string[] {
   const w = d.why ?? {}, apart = w.original?.apart, left = (whose: "ours" | "buyer"): string =>
     LEFT_OUT.flatMap(x => (x !== "other" && d.left_out?.[x] === whose ? [LEFT_OUT_WORDS[x]] : [])).join(", ");
   return [
+    counts && [w.best?.times, ...(w.best?.by === "judge" ? w.loads ?? [] : []).map(x => x.times), ...(w.tried ?? []).map(x => x.times), ...beside].some(x => cutTimes(x ?? 0) > 1) ? COUNTS : null,
     w.stopped ? STOPPED_WORDS[w.stopped] : null,
     w.kinds?.length ? `What our versions changed: ${w.kinds.map(x => KIND_WORDS[x]).join(", ")}.` : null,
     // Said a little too wide and never too narrow: a smaller gain could not be seen.
     apart === undefined ? null : `The original's own repeats lay ${n(Math.ceil(apart * 1_000 - 1e-6) / 10)}% apart.${apart > 0 ? " A gain smaller than this could not be seen." : ""}`,
     w.least_ms === undefined ? null : `The work of this model alone takes about ${timeWords(w.least_ms)} on this GPU. It is a measure and no wall.`,
     w.target === "beyond" ? BEYOND : null,
-    ...(gain ? (d.ahead ?? []).filter(x => cutTimes(x.times) > 1).map(x => `${x.engine} is ${timesWords(x.times)} as ${w.original?.engine ?? "the engine we measured"} ${atLoad(x.load)}, on our bench. The gain is already reduced by that.`) : []),
+    ...(gain ? (d.ahead ?? []).filter(x => cutTimes(x.times) > 1).map(x => `${x.engine} is ${timesWords(x.times)} as ${w.original?.engine ?? "the engine we measured"} ${atLoad(x.load)}, not checked. The gain is already reduced by that.`) : []),
     left("ours") ? `Not tested: ${left("ours")}.` : null,
     d.left_out?.other ? "Something else was not tested, which this CLI has no word for." : null,
     left("buyer") ? `Left out because you do not use it: ${left("buyer")}.` : null,
   ].filter((x): x is string => x !== null);
 }
 
-/** What became of each version. A speed is said where our bench found one, and is never called a gain. */
-export const triedRows = (w: AgentWhy | undefined): string[] => (w?.tried?.length ? ["  What we tried", ...rows(w.tried.map(x => [`version ${x.n}`,
-  x.times !== undefined && (x.result === "faster" || x.result === "slower") ? `${timesWords(x.times)} on our bench`
+/** What became of each version. A speed that no check confirmed says so, and is never called a gain. On a customer's own GPU their machine timed it, so no word says "our bench". */
+export const triedRows = (w: AgentWhy | undefined): string[] => (w?.tried?.length ? ["  What we tried", ...rows(w.tried.map(x => [`try ${x.n}`,
+  x.times !== undefined && (x.result === "faster" || x.result === "slower") ? `${timesWords(x.times)}, not checked`
     : RESULT_WORDS[x.result] + (x.kinds?.length ? `: ${x.kinds.map(k => KIND_WORDS[k]).join(", ")}` : "")] as const), "    ")] : []);

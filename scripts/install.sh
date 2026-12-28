@@ -33,9 +33,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.32 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.35 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.32" or "v2.6.32".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.35" or "v2.6.35".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -125,10 +125,10 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.32"
+MIN_RELEASE="2.6.35"
 # The free space an install takes, in MB, for the one sentence that says a disk
 # is full. The release names no sizes, so this is a constant: the largest build
-# of 2.6.32 is 85 MB and most are 80, plus a little room to grow.
+# of 2.6.35 is 85 MB and most are 80, plus a little room to grow.
 NEEDED_MB=90
 # The same with the packed program lying beside the opened one for a moment.
 PACKED_NEEDED_MB=140
@@ -146,6 +146,9 @@ server_answer=""
 signature_checker=""
 download_headers=""
 staged_path=""
+previous_path=""
+older_kept=""
+move_failed=no
 packed_path=""
 staged_notices_path=""
 staged_dir=""
@@ -237,10 +240,21 @@ is_older_rightnow() {
 }
 
 cleanup() {
-	if [ -n "$download_headers" ]; then rm -f "$download_headers"; fi
+	trap '' INT TERM HUP
+	set +e
+	# Restore the program before a failed removal can leave its name empty.
+	if [ -n "$previous_path" ] && [ -e "$previous_path" ] && [ ! -e "$destination" ]; then
+		mv -f "$previous_path" "$destination" 2>/dev/null ||
+			printf 'rightnow install: there is no rightnow now. The older one is kept at %s\n' "$previous_path" >&2
+	fi
+	if [ -n "$older_kept" ] && [ -e "$older_kept" ] && [ ! -e "$destination" ]; then
+		mv "$older_kept" "$destination" 2>/dev/null ||
+			printf 'rightnow install: the older program named rightnow is kept at %s\n' "$older_kept" >&2
+	fi
 	# The binary rename is the commit point. Until its staged copy disappears,
 	# restore attribution too, including a notices rename that failed midway.
-	if [ "$notices_replaced" = yes ] && [ -n "$staged_path" ] && [ -e "$staged_path" ]; then
+	# A scanner can take that copy away as well, so a move that failed says so itself.
+	if [ "$notices_replaced" = yes ] && { [ "$move_failed" = yes ] || { [ -n "$staged_path" ] && [ -e "$staged_path" ]; }; }; then
 		if [ -n "$notices_backup_path" ] && { [ -e "$notices_backup_path" ] || [ -L "$notices_backup_path" ]; }; then
 			if ! mv -f "$notices_backup_path" "$notices_destination"; then
 				printf 'rightnow install: could not restore previous notices. They remain at %s\n' "$notices_backup_path" >&2
@@ -250,6 +264,7 @@ cleanup() {
 			rm -f "$notices_destination" || printf 'rightnow install: could not remove notices at %s\n' "$notices_destination" >&2
 		fi
 	fi
+	if [ -n "$download_headers" ]; then rm -f "$download_headers"; fi
 	if [ -n "$staged_notices_path" ] && [ -e "$staged_notices_path" ]; then
 		rm -f "$staged_notices_path"
 	fi
@@ -272,14 +287,14 @@ cleanup() {
 }
 
 trap 'cleanup' EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.32" or "v2.6.32". Default: newest.
+  --version VALUE       Release to install, "2.6.35" or "v2.6.35". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, such as linux-x64. Default: detected.
@@ -329,7 +344,7 @@ allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.32."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.35."
 		version_req="$2"
 		shift
 		;;
@@ -1275,7 +1290,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.32"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.35"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1300,7 +1315,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.32" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.35" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -1419,6 +1434,16 @@ staged_dir="$(mktemp -d "${install_dir}/.${BINARY_NAME}.download.XXXXXX")" ||
 staged_path="${staged_dir}/${BINARY_NAME}${exe_suffix}"
 ( set -C; : >"$staged_path" ) || die "could not create ${staged_path}."
 
+# The head of Alpine takes one byte at a time, so dd holds the limit where it
+# knows the switch. An older Mac's does not, and there head is quick.
+at_most_512_mb() {
+	if [ "$(printf rightnow | dd bs=1048576 count=512 iflag=fullblock 2>/dev/null || true)" = rightnow ]; then
+		dd bs=1048576 count=512 iflag=fullblock
+	else
+		head -c 536870912
+	fi
+}
+
 # A release also serves its programs packed, as gzip of exactly the program, and
 # SHA256SUMS lists both. Packed, less than half has to arrive. That road is taken
 # only for an official release, where gzip works here and both fit on the disk.
@@ -1426,7 +1451,7 @@ staged_path="${staged_dir}/${BINARY_NAME}${exe_suffix}"
 can_open_packed() {
 	[ "$source_is_release" = yes ] || return 1
 	# A person's GZIP variable holds switches for gzip, and none belongs here.
-	[ "$( (unset GZIP; printf rightnow | gzip -c | gzip -dc | head -c 8) 2>/dev/null || true)" = rightnow ] || return 1
+	[ "$( (unset GZIP; printf rightnow | gzip -c | gzip -dc | at_most_512_mb) 2>/dev/null || true)" = rightnow ] || return 1
 	room_mb="$(free_mb "$install_dir")"
 	[ "${room_mb:-0}" -ge "$PACKED_NEEDED_MB" ]
 }
@@ -1468,7 +1493,7 @@ if [ -n "$packed_sha" ]; then
 		fi
 		# No more than download lets through comes out, whatever the file says
 		# of itself. What came out is held to the program's own hash below.
-		if (unset GZIP; gzip -dc <"$packed_path" | head -c 536870912) >"$staged_path" 2>/dev/null && [ -s "$staged_path" ]; then opened=yes; fi
+		if (unset GZIP; gzip -dc <"$packed_path" | at_most_512_mb) >"$staged_path" 2>/dev/null && [ -s "$staged_path" ]; then opened=yes; fi
 	else
 		transfer=$?
 		if [ "$transfer" -eq 18 ]; then die_for_transfer "$transfer" "$install_dir" "$PACKED_NEEDED_MB" "pick another folder with --install-dir"; fi
@@ -1662,19 +1687,36 @@ else
 	fi
 fi
 
-# The version that stands here now, from the first line of the notices beside
-# it. An existing program is never run to learn it.
+# Prefer our existing notices, then the first unused name. A shared bin
+# directory can already have another program's notices.
 replaced=""
-if [ -f "$destination" ] && [ -f "${install_dir}/${NOTICES_NAME}" ]; then
-	replaced="$(LC_ALL=C sed -n '1s/^rightnow \([0-9]\{1,6\}\.[0-9]\{1,6\}\.[0-9]\{1,6\}\(-[0-9A-Za-z.]\{1,20\}\)\{0,1\}\): third-party notices$/\1/p' "${install_dir}/${NOTICES_NAME}" 2>/dev/null || true)"
-fi
+our_notices=no
+for name in "$NOTICES_NAME" "rightnow-$NOTICES_NAME"; do
+	candidate="${install_dir}/${name}"
+	[ ! -L "$candidate" ] || continue
+	if [ ! -e "$candidate" ]; then
+		[ -n "$notices_destination" ] || notices_destination="$candidate"
+		continue
+	fi
+	[ -f "$candidate" ] || continue
+	title_version="$(LC_ALL=C awk '
+		{ sub(/\r$/, "") }
+		NR == 1 { if ($0 !~ /^rightnow [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?: third-party notices$/) exit; v=$2; sub(/:$/, "", v) }
+		NR == 2 && length($0) > 0 { exit }
+		NR == 3 { if (index($0, "The rightnow binary has no runtime dependencies of its own.") == 1) print v; exit }
+	' "$candidate" 2>/dev/null || true)"
+	[ -n "$title_version" ] || continue
+	our_notices=yes
+	notices_destination="$candidate"
+	if [ -f "$destination" ] && valid_mirror_version "$title_version"; then replaced="$title_version"; fi
+	break
+done
 
 if [ -n "$staged_notices_path" ]; then
-	notices_destination="${install_dir}/${NOTICES_NAME}"
+	[ -n "$notices_destination" ] || die "Both notices files belong to other programs." "Choose another install folder."
 	if [ -e "$notices_destination" ] || [ -L "$notices_destination" ]; then
-		[ -f "$notices_destination" ] || die "${notices_destination} is not a file." \
-			"Nothing has been replaced. Move it aside and try again."
-		notices_backup_path="${install_dir}/.${NOTICES_NAME}.previous.$$"
+		[ "$our_notices" = yes ] && [ -f "$notices_destination" ] && [ ! -L "$notices_destination" ] || die "The notices file changed. Nothing has been replaced."
+		notices_backup_path="${install_dir}/.${notices_destination##*/}.previous.$$"
 		cp -p -P "$notices_destination" "$notices_backup_path" || die "could not preserve ${notices_destination}." \
 			"Nothing has been replaced."
 	fi
@@ -1684,20 +1726,30 @@ if [ -n "$staged_notices_path" ]; then
 	staged_notices_path=""
 fi
 
+# On Windows a virus scanner can hold a file that was just written for a moment,
+# and then nobody can move it. Five seconds are enough for that.
+move_into_place() {
+	if [ -n "$exe_suffix" ]; then
+		for again in 1 2 3 4 5; do
+			if mv -f "$1" "$2" 2>/dev/null; then return 0; fi
+			sleep 1
+		done
+	fi
+	mv -f "$1" "$2"
+}
+
 # Windows will not overwrite a program that is running (a coding agent's
 # `rightnow mcp`), but it lets one be renamed: the old one steps aside first,
 # and comes back if the new one cannot take its name.
-previous_path=""
 if [ -n "$exe_suffix" ] && [ -e "$destination" ]; then
 	previous_path="${install_dir}/.${BINARY_NAME}.previous.$$${exe_suffix}"
-	mv -f "$destination" "$previous_path" || die \
+	move_into_place "$destination" "$previous_path" || die \
 		"could not move ${destination} aside." \
 		"Nothing has been replaced. Stop any rightnow that is running (an agent's MCP server), then run this again."
 fi
 # An older, unrelated rightnow (the Python package rightnow-cli 1.x) put its
 # launcher at this same path, ~/.local/bin/rightnow. It is set aside beside it,
 # never deleted, so whoever still uses that program keeps it.
-older_kept=""
 if [ -z "$exe_suffix" ] && is_older_rightnow "$destination"; then
 	older_kept="${destination}.older"
 	if [ -e "$older_kept" ]; then older_kept="${destination}.older.$$"; fi
@@ -1705,21 +1757,36 @@ if [ -z "$exe_suffix" ] && is_older_rightnow "$destination"; then
 		"could not move ${destination} aside: it is the launcher of an older program named rightnow." \
 		"Nothing has been replaced."
 fi
-if ! mv -f "$staged_path" "$destination"; then
-	if [ -n "$previous_path" ]; then
-		mv -f "$previous_path" "$destination" 2>/dev/null
-	fi
-	if [ -n "$older_kept" ]; then
-		mv "$older_kept" "$destination" 2>/dev/null
+if ! move_into_place "$staged_path" "$destination"; then
+	move_failed=yes
+	kept_path="${previous_path:-$older_kept}"
+	# Another install at the same moment can have put one there: then nothing is missing.
+	if [ -n "$kept_path" ] && ! move_into_place "$kept_path" "$destination" 2>/dev/null && [ ! -e "$destination" ]; then
+		previous_path="" older_kept=""
+		die "could not move the new binary into ${destination}." \
+			"The older rightnow could not go back there either, so there is no rightnow now. Run the same line again." \
+			"The older one is kept at ${kept_path}."
 	fi
 	die "could not move the new binary into ${destination}." \
-		"Nothing has been replaced."
+		"Nothing has been replaced. Run the same line again."
 fi
 staged_path=""
 notices_replaced=no
+# What an earlier update set aside goes now, if it has stopped. Not before the
+# new one has its place: until then an older copy can be the only one left.
+# That of an install at work at this moment is its way back, so it stays.
+if [ -n "$exe_suffix" ]; then
+	for older_path in "${install_dir}/.${BINARY_NAME}.previous."[0-9]*"${exe_suffix}"; do
+		older_number="${older_path#"${install_dir}/.${BINARY_NAME}.previous."}"
+		older_number="${older_number%"$exe_suffix"}"
+		case "$older_number" in *[!0-9]*) continue ;; esac
+		if kill -0 "$older_number" 2>/dev/null; then continue; fi
+		[ "$older_path" = "$previous_path" ] || rm -f "$older_path" 2>/dev/null || true
+	done
+fi
 still_running=""
 if [ -n "$previous_path" ] && ! rm -f "$previous_path" 2>/dev/null; then
-	still_running="The previous ${BINARY_NAME}${exe_suffix} is still running. It stays at ${previous_path}. Delete it once it stops."
+	still_running="The previous ${BINARY_NAME}${exe_suffix} is still running. It stays at ${previous_path}. Delete it once it stops, or the next update does."
 fi
 
 # ------------------------------------------------------------------- report

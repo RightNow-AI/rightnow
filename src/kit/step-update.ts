@@ -14,8 +14,8 @@ import { answerWords, lastAnswer, passedHere } from "./step-check.ts";
 import { timeData, timeWords, type CheckTime } from "./step-time.ts";
 import { ROWS_ASK, ROWS_SAYS } from "./step-rows.ts";
 import { SOUNDS_ASK, SOUNDS_SAYS } from "./step-sounds.ts";
-import { callWords, everyLength, lengthsData, paperData, type Lengths } from "./step-papers.ts";
-import { OTHER_SIZES, useData, type UseIn } from "./step.ts";
+import { callWords, everyLength, lengthsData, paperData, sizeData, type Lengths, type SizeData } from "./step-papers.ts";
+import { takesSizes, useData, type UseIn } from "./step.ts";
 import { wordLines, wordNotes, wordsOf, type EngineWords } from "./step-engine.ts";
 import { homeFor, newestKit, offerChanged, REASON_WORDS, type UpdateOptions } from "./update.ts";
 import { readRun } from "./verification-post.ts";
@@ -39,7 +39,7 @@ const MODEL_ASK = "<model folder>";
 const OLDER = [["fromSelection", "--from-selection"], ["fromOffer", "--from-offer"], ["retryCheck", "--retry-check"], ["finishUpdate", "--finish-update"], ["backgroundWarm", "--background-warm"], ["post", "--post"]] as const;
 
 /** How the person uses a kit that its own check verified here: a server by its start line, a library call by its folder, their own engine by the word in front. */
-function useOf(k: StepKit, f: Facts, at: string): { data: { serve: string[]; use?: string[]; use_python?: string; use_needs?: string; use_step?: string; way_back?: string; lengths?: Lengths; words?: EngineWords; adds?: string[] }; lines: string[] } {
+function useOf(k: StepKit, f: Facts, at: string): { data: SizeData & { serve: string[]; use?: string[]; use_python?: string; use_needs?: string; use_step?: string; way_back?: string; lengths?: Lengths; words?: EngineWords; adds?: string[] }; lines: string[] } {
   if (!passedHere(f.checked_here)) return { data: { serve: [] }, lines: [] };
   const e = k.step.engine;
   if (e) {
@@ -51,7 +51,8 @@ function useOf(k: StepKit, f: Facts, at: string): { data: { serve: string[]; use
     return { data: { serve }, lines: ["A server that runs now keeps the kit it was started with. To use this one, stop it and start in your own terminal:", `  ${commandLine(serve)}`] };
   }
   const where: UseIn = { ...(f.use_python !== undefined && { use_python: f.use_python }), ...(f.use_needs !== undefined && { use_needs: f.use_needs }) }, its = useData(k.dir, f.model_folder ?? MODEL_ASK, where, k.step.papers.called);
-  return { data: { serve: [], ...its, ...lengthsData(k.step.papers) }, lines: ["Your own code keeps the kit whose folder it names. To use this one:", ...its.use.map(l => `  ${l}`), OTHER_SIZES, its.way_back, ...everyLength(k.step.papers.lengths), ...callWords(paperData(k.step.papers))] };
+  const sizes = sizeData(k.step.papers);
+  return { data: { serve: [], ...its, ...lengthsData(k.step.papers), ...sizes }, lines: ["Your own code keeps the kit whose folder it names. To use this one:", ...its.use.map(l => `  ${l}`), ...takesSizes(sizes).lines, its.way_back, ...everyLength(k.step.papers.lengths), ...callWords(paperData(k.step.papers))] };
 }
 
 export const updateStep = (dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promise<Result> => kitOpensOnce(() => update(dir, o, io, d));
@@ -169,7 +170,7 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
       const finish = nextStep(["update"], { name: "dir", value: cur.dir }, { model: model ?? undefined, "expect-kit": newest.kit_id, "no-send": o.noSend || undefined });
       const free = theirs ? `the server that you run already to compare it with, which runs on and gets made-up requests for about ${timeWords(takes)}` : `its GPU${f.verify_gpus === 1 ? "" : "s"} free for about ${timeWords(takes)}, so a server that uses ${f.verify_gpus === 1 ? "it" : "them"} has to be off meanwhile. If it serves people, choose another time`;
       const ask = model === null ? "Ask the person for the folder with this model's files. Then run kit check on data.new_kit.dir with it."
-        : `Ask the person first: the new kit's own check needs ${free}. ${f.verify_why ? `${f.verify_why}. ` : ""}${f.needs_sounds ? `${SOUNDS_SAYS} ` : ""}${f.needs_rows ? `${ROWS_SAYS} ` : ""}Only once it passed, show its result and ask before data.finish, which switches.`;
+        : `Ask the person first: the new kit's own check needs ${free}. ${f.verify_why ? `${f.verify_why}. ` : ""}${f.needs_sounds ? `${SOUNDS_SAYS} ` : ""}${f.needs_rows ? `${ROWS_SAYS} ` : ""}${theirs ? `The line for it, with that server's port in it: ${nextLine(check)}. ` : ""}Only once it passed, show its result and ask before data.finish, which switches.`;
       return { command: "update", data: { ...base, state: "needs_check", newest, new_kit: ref(next), verify: null, checked_here: f.checked_here, ...timeData("verify", takes), serve: [], finish, next_step: ask }, next: [check],
         text: [`${marks().going} Kit ${newest.kit_id} is here, beside the one in use. ${kept}`, ...(f.verify_why ? [`${f.verify_why}.`] : []), `Its own check needs ${free}:`, `  ${nextLine(check)}`, "Once it passes, this switches:", `  ${nextLine(finish)}`].join("\n") };
     }

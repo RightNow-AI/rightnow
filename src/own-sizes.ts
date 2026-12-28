@@ -48,7 +48,7 @@ export function ownCallQuestion(typed: number | undefined, later = false, texts?
   const kit = ` Then tell them, before they order: "${answers("that number")}"${texts ? ` And: "${longer(LONGEST)}"` : ""}`;
   if ((typed ?? 1) > 1) return `Their ${typed} in one call goes as a size on their own GPUs: ${later ? `add it to that check as sizes rows:${typed} and leave usual-load out.` : `run this same check again with sizes rows:${typed} in place of usual-load and every other setting kept.`}${kit}`;
   return `${later ? "Before that check" : "Before the Start page"} find out one thing, how many go in one call. Look first in the code that the person lets you read, for the number that most calls send. ` +
-    'If it stands there, say it back and wait for their yes: "Your code sends N in one call. Is that right?" Else ask: "How many do you send in one call? One, if you do not know." ' +
+    'If it stands there, say it back and wait for their yes: "Your code puts N inputs into one call. Is that right?" Else ask: "How many inputs go into one call? One, if you do not know." ' +
     `More than one: ${later ? "add it there as sizes rows:N" : "run this same check again with it as sizes rows:N and every other setting kept"}. ` +
     "Where that code sends text and also names the longest that it sends, in tokens, it is rows:N-length:M. Never ask for that. Only these numbers go to RightNow, never code, a path or an input." +
     `${kit}${texts === false ? "" : texts ? " With length:M say M tokens in place of the kit's longest text." : ` With length:M also: "${longer("M tokens")}"`} One, or they do not know: add nothing and go on.`;

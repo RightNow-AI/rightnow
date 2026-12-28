@@ -48,7 +48,8 @@ export interface Row {
 const PC = ["linux", "win32"], ALL = ["linux", "win32", "darwin"];
 const CC: Tool = { names: ["cc", "gcc", "clang"] };
 const PYTHON: Tool = { names: ["python3", "python"], folders: ["$VIRTUAL_ENV/bin", "$CONDA_PREFIX/bin"] };
-const NVIDIA_PICKS = ["CUDA_VISIBLE_DEVICES"], AMD_PICKS = ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"];
+/** What a person sets so that programs see some GPUs alone, by the maker whose programs read it. */
+export const NVIDIA_PICKS = ["CUDA_VISIBLE_DEVICES"], AMD_PICKS = ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"];
 
 /** One C++ source for the two runtimes that share it word for word but for their prefix. */
 const runtimeSource = (api: "cuda" | "hip", header: string, properties: string): string => String.raw`#include <cstdio>

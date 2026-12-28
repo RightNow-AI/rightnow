@@ -174,6 +174,39 @@ async def listens(port):
     return not own
 
 
+def follow(server, tied, installs=False):
+    """installs: the packages' installer, which gets 20 seconds to end. A kit's server ends its requests in its own time."""
+    loop = asyncio.get_running_loop()
+    deadline = None
+
+    def stop(sig=signal.SIGTERM):
+        nonlocal deadline
+        if server.poll() is None:
+            try: os.killpg(server.pid, sig)
+            except OSError: pass
+            # Both loops below collect the child. A second stop does not give it more time.
+            if installs and sig != signal.SIGKILL and deadline is None:
+                deadline = loop.call_later(20, stop, signal.SIGKILL)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        loop.add_signal_handler(sig, stop, sig)
+    if tied:
+        def read():
+            if not os.read(0, 4096):
+                loop.remove_reader(0)
+                stop()
+        loop.add_reader(0, read)
+    return stop
+
+
+async def install(words):
+    """Where a separate network was refused, still stop the offline installer when its caller goes."""
+    child = subprocess.Popen(words, stdin=subprocess.DEVNULL, start_new_session=True)
+    follow(child, True, True)
+    while child.poll() is None:
+        await asyncio.sleep(0.1)
+    return child.returncode
+
+
 async def main(outer, port, words, tied):
     Outer.port, loop = port, asyncio.get_running_loop()
     door = await loop.create_server(Outer, sock=outer)                # from now on no other program can take the port
@@ -183,19 +216,7 @@ async def main(outer, port, words, tied):
                                   preexec_fn=powerless)
     except subprocess.SubprocessError:
         refuse("a program there keeps a right")
-
-    def stop(sig=signal.SIGTERM):
-        if server.poll() is None:
-            try: os.killpg(server.pid, sig)
-            except OSError: pass
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        loop.add_signal_handler(sig, stop, sig)
-    if tied:
-        def read():
-            if not os.read(0, 4096):
-                loop.remove_reader(0)
-                stop()
-        loop.add_reader(0, read)
+    stop = follow(server, tied, tied and words[1:5] == ["-I", "-m", "pip", "install"])
     while server.poll() is None and not await listens(port):
         await asyncio.sleep(0.05)
     if name := in_use(devices()):
@@ -211,6 +232,9 @@ async def main(outer, port, words, tied):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[:8] == ["--tied", "--pip", sys.executable, "-I", "-m", "pip", "install", "--no-index"]:
+        code = asyncio.run(install(args[2:]))
+        os._exit(code if code >= 0 else 128 - code)
     tied = args[0] == "--tied"
     port, words = int(args[tied]), args[tied + 1:]
     outer = socket.socket()                                           # made here, so it stays in this machine's network

@@ -1,4 +1,4 @@
-import { callWords, everyLength, type Called, type Lengths } from "./step-papers.ts";
+import { callWords, everyLength, type Called, type Lengths, type SizeData } from "./step-papers.ts";
 import { useData, useText, type UseIn } from "./step.ts";
 import { passedHere } from "./step-check.ts";
 import { timeData, timeWords, type CheckTime } from "./step-time.ts";
@@ -9,7 +9,7 @@ import { atWork, atWorkWords } from "./step-engine-here.ts";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { bool, KIT_RUN_SELECTION_HINT, num, only, requireRunId, requireRunSelection, str, type Parsed } from "../core/args.ts";
+import { bool, isRunPart, KIT_RUN_SELECTION_HINT, num, only, requireRunId, requireRunSelection, str, type Parsed } from "../core/args.ts";
 import { kitPayHint } from "../api/client.ts";
 import { kitKeySet } from "../auth/session.ts";
 import { CliError, usage } from "../core/errors.ts";
@@ -27,7 +27,7 @@ import { homeKit, readHome, resolveKitDir } from "./home.ts";
 import { checkedWorker, kitOpensOnce, onLinuxHint, openKit, readDetached, requireLinux, unreadHint } from "./local.ts";
 import { ID } from "./manifest.ts";
 import { checkExpectedKit, EXPECT_KIT_PARAM, gpuNamed, kitSelectionChanged, MANIFEST_FILE } from "./pull.ts";
-import { ALLOW_UNREAD_PARAM, OtherKitHistory, RECEIPT_LOST, checkKit, countsVerified, deployWarmRef, engineText, homeModelStatus, lastVerifyNext, loadWords, serverKit, verifyKit, warmKit, type NotVerifiedWhy } from "./run.ts";
+import { ALLOW_UNREAD_PARAM, OtherKitHistory, RECEIPT_LOST, checkKit, countsVerified, deployWarmRef, engineText, homeModelStatus, lastVerifyNext, loadWords, serverKit, sharedLook, verifyKit, verifyLines, warmKit, type NotVerifiedWhy } from "./run.ts";
 import { readRun, uncertainPost, unconfirmedReport } from "./verification-post.ts";
 import { OTHERS_REACH, OTHERS_REACH_LINES } from "./step-serve.ts";
 import { modelFilesMissing, SELECTION_REASONS, selectionDiffers, UNREAD_WHYS, type ModelFiles, type SelectionProblem } from "./weights.ts";
@@ -121,6 +121,12 @@ function stepDeploy({ data, next: after }: Result, kitDir: string, ask: string, 
   // Its own check could not finish here, and the same one ends in the same place: the lines, with that said first.
   const open = typeof c.not_measured === "string" ? c.not_measured : null;
   if (open === null && !passedHere(typeof c.checked_here === "string" ? c.checked_here : null)) {
+    if (record(c.this_machine).fits_beside === true && after?.[0]) {
+      const step = String(c.next_step), takes = typeof c.verify_s === "number" ? timeData("verify", { s: c.verify_s, most_s: c.verify_most_s as CheckTime["most_s"] }) : {};
+      const other = record(c.other_card).says;
+      const words = after[1] ? (typeof other === "string" ? `This kit was ${other}. ` : "") + sharedLook(after[0]) : step;
+      return end("needs_check", { ...kind, ...later, checked_here: c.checked_here, ...takes, next_step: step }, `${m.going} The kit is here and as signed. ${words}\n${verifyLines(after[0], after[1])}`, { next: [...after, same(model)] });
+    }
     if (c.verify_whole_s === null) return end("needs_check", { ...kind, checked_here: c.checked_here, next_step: c.next_step }, `${m.going} The kit is here and as signed. ${String(c.next_step)}${c.serve_by_yes === true ? `\nIt starts only by your own yes, and this asks for it: ${nextLine(own)}` : ""}`, c.serve_by_yes === true ? { next: [own] } : {});
     const takes: CheckTime = { s: Number(whole ? c.verify_whole_s : c.verify_s), most_s: (whole ? c.verify_whole_most_s : c.verify_most_s) as CheckTime["most_s"] }, needs = `${whole ? "the kit was refused here, and its whole test decides. It" : "the kit's own check"} needs its GPUs free for about ${timeWords(takes)}.${typeof c.verify_why === "string" ? ` ${c.verify_why}.` : ""}${hears ? ` ${SOUNDS_SAYS}` : ""}${judged ? ` ${ROWS_SAYS}` : ""}${e ? ` ${e.before_yes}` : ""}`, asks = `Ask the person first: ${needs}`;
     return end("needs_check", { ...kind, ...later, checked_here: c.checked_here, ...timeData("verify", takes), ...(fills !== null && { fills_card: fills }), next_step: fills === null ? asks : `${asks} ${fills}` }, `${m.going} The kit is here and as signed. ${personsScreen() ? `${needs[0]!.toUpperCase()}${needs.slice(1)}` : asks}${fillsLines}\nNext: ${nextLine(check)}${fills !== null && c.serve_by_yes === true ? `\nOr without the check, by your own yes: ${nextLine(own)}` : ""}`, { next: [check, same(model)] });
@@ -132,7 +138,8 @@ function stepDeploy({ data, next: after }: Result, kitDir: string, ask: string, 
   if (c.serve === null) {
     // kit check looked which Python the kit works in here.
     const at: UseIn = { ...(typeof c.use_python === "string" && { use_python: c.use_python }), ...(typeof c.use_needs === "string" && { use_needs: c.use_needs }) }, called = c.called as Called[] | undefined;
-    return end("ready", { ...kind, lines: {}, kit_dir: kitDir, inputs: c.inputs, ...(called && { called }), ...(c.other_rows !== undefined && { other_rows: c.other_rows }), ...(c.lengths !== undefined && { lengths: c.lengths }), ...useData(kitDir, model, at, called), ...(open !== null && { checked_here: c.checked_here, not_measured: open }) }, [...(open !== null ? [`${m.going} The kit is here and as signed. It has no server.`, open.replaceAll(". ", ".\n")] : [`${m.done} The kit is here, and its own check passed on this machine. It has no server.`]), ...useText(kitDir, model, at, called), ...everyLength(c.lengths as Lengths | undefined), ...callWords(c as Parameters<typeof callWords>[0])].join("\n"));
+    const sizes = Object.fromEntries(["sizes", "sizes_say", "sizes_not_judged", "mix"].filter(k => c[k] !== undefined).map(k => [k, c[k]])) as SizeData;
+    return end("ready", { ...kind, lines: {}, kit_dir: kitDir, inputs: c.inputs, ...sizes, ...(called && { called }), ...(c.other_rows !== undefined && { other_rows: c.other_rows }), ...(c.lengths !== undefined && { lengths: c.lengths }), ...useData(kitDir, model, at, called), ...(open !== null && { checked_here: c.checked_here, not_measured: open }) }, [...(open !== null ? [`${m.going} The kit is here and as signed. It has no server.`, open.replaceAll(". ", ".\n")] : [`${m.done} The kit is here, and its own check passed on this machine. It has no server.`]), ...useText(kitDir, model, at, called, sizes), ...everyLength(c.lengths as Lengths | undefined), ...callWords(c as Parameters<typeof callWords>[0])].join("\n"));
   }
   const line = nextStep(["kit", "serve"], dir, { model });
   // It needs the memory of its GPUs, and 8000 is often the port of the server that stands on them.
@@ -147,7 +154,7 @@ function stepDeploy({ data, next: after }: Result, kitDir: string, ask: string, 
  */
 async function lookHere(c: Record<string, unknown>, steps: DeploySteps, person: boolean, kitDir: string, io: Io): Promise<Result | null> {
   const here = record(c.this_machine);
-  if (!person || here.gpu === "false" || here.memory_taken === true || !steps.look || c.runs_here === false || typeof c.model_folder !== "string" || passedHere(typeof c.checked_here === "string" ? c.checked_here : null) ||
+  if (!person || here.gpu === "false" || here.memory_taken === true || here.fits_beside === true || !steps.look || c.runs_here === false || typeof c.model_folder !== "string" || passedHere(typeof c.checked_here === "string" ? c.checked_here : null) ||
       c.verify_whole_s === null || c.not_measured !== undefined || c.whole_needed === true || c.needs_sounds === true || c.needs_rows === true || c.second !== undefined || c.engine !== undefined) return null;
   const order = record(c.order), n = order.gpu_count === 1 ? "the GPU" : `${String(order.gpu_count)} GPUs`;
   io.err([`${marks().going} The kit is here and as signed. Now its own check, a first look beside ${record(c.judged).beside === "library" ? "the original" : "a tuned engine"}.`, `It needs ${n} free for about ${timeWords({ s: Number(c.verify_s), most_s: c.verify_most_s as CheckTime["most_s"] })} and sends nothing.`, ...(typeof c.verify_why === "string" ? [`${c.verify_why}.`] : []),
@@ -1136,26 +1143,28 @@ export function deployModeHint(has: (flag: string) => boolean): string | undefin
   if (has("start") || has("yes")) return "Review the start command for this kit. Use --start only after you approve that launch." + local;
 }
 
+export const DEPLOY_ID = "For a first download, use the full run ID with a server key or the first 8 characters without one.";
+
 export const DEPLOY_COMMAND: Command = {
   words: ["deploy"],
-  summary: "Take a run's kit to ready on this machine, one returned next step at a time: pull, check, then the kit's own test, and last how to start its server or how your own code calls it. A kit with its own test (data.kit_kind step) is not tested by this command, unless a person at this terminal says yes to its first look: next names the line (kit verify), which holds the GPU for minutes and needs the person's yes. A kit of the older form is warmed and verified in the background, a private one verified first, and then comes the line that starts it beside your running server, or in its place when the kit needs every GPU here (data.switch). It sends no measurement and no error report unless you add --post. A machine that cannot serve the kit ends it with exit 8 (kit_os or kit_does_not_fit), and so do fewer free GPUs than the kit needs (needs_free_gpu: the person stops what serves on them). A verify that did not pass ends it with exit 3 (data.state not_verified). It never stops a server, and starts the kit only with --start --yes typed in your own shell. RightNow does not host kits, so --on rightnow is refused.",
+  summary: "Download and check a run's kit on this machine. Follow next for verification, then serving or use in your own code. For data.kit_kind step, run kit verify only with approval. A person here can also approve a first look in this terminal. This occupies the GPU for minutes. Older kits warm and verify in the background. Private kits verify first. It sends no measurement and no error report unless you add --post. Exit 8 is this machine: kit_os, kit_does_not_fit, needs_free_gpu or gpu_unread. Only the person frees GPUs. Exit 3 with data.state not_verified means verification did not pass. An older kit starts only with --start --yes in your own shell. It leaves your server running. If data.switch requires all GPUs, stop that server yourself first. RightNow does not host kits. --on rightnow is refused.",
   params: [
-    { name: "id", type: "string", positional: true, required: true, description: "The run id." },
+    { name: "id", type: "string", positional: true, required: true, description: DEPLOY_ID },
     { name: "dir", type: "string", description: "Where the kit lives (default ~/rightnow/RUN)." },
     { name: "model", type: "string", description: "The model's local folder (default: the one kit check finds). The CLI never downloads weights." },
     EXPECT_KIT_PARAM,
-    { name: "resume-kit", type: "string", description: "Read only the original verification. Copy the returned reference and both absolute folders unchanged." },
-    { name: "background-warm", type: "boolean", description: "Ask first. Let a public kit warm up and verify in one background process, even after disconnect. Use only on the initial check." },
+    { name: "resume-kit", type: "string", description: "Read the original verification with the returned reference and both absolute folders." },
+    { name: "background-warm", type: "boolean", description: "Ask first. Warm and verify a public kit in the background, even after disconnect. Initial check only." },
     { name: "gpu", type: "string", description: "The GPU type whose kit to deploy, one kit per GPU type (default: the run's best fit)." },
     { name: "on", type: "string", enum: [...ON_WORDS], description: "here (this machine, the default). rightnow is refused: RightNow does not host kits." },
-    { name: "start", type: "boolean", mcp: false, description: "Start the verified kit on 127.0.0.1 and its own port, after the kit is checked again: beside your running server, or in its place when the kit needs every GPU here and you stopped what serves on them. Only in your own shell, only with --yes typed with it, never as root. It never stops your server." },
-    { name: "yes", type: "boolean", mcp: false, description: "Goes with --start: the person said yes to starting the kit. Neither flag implies the other." },
-    { name: "port", type: "number", mcp: false, description: "With --start: the port to start the kit on, 1024 to 65535 (default: the kit's own). A taken port is refused." },
-    { name: "post", type: "boolean", description: "Send the new verification's measurements, or an error code when the kit is refused or its check crashes, to the run. Without it nothing is sent. Not with --no-send, --workspace or --workspace-id." },
+    { name: "start", type: "boolean", mcp: false, description: "Recheck and start on 127.0.0.1 and the kit's port. Use --yes in your own shell, never as root. If the kit needs all GPUs, stop your server first. Otherwise it can run alongside. Never stops your server." },
+    { name: "yes", type: "boolean", mcp: false, description: "Confirm --start. Both flags are required." },
+    { name: "port", type: "number", mcp: false, description: "With --start, use a free port from 1024 to 65535. Defaults to the kit's port." },
+    { name: "post", type: "boolean", description: "Send new measurements to the run, or an error code for a refused kit or crashed check. Omit --no-send, --workspace and --workspace-id." },
     { name: "no-send", type: "boolean", description: "The default: measurements and error reports stay here. The kit can still download. A verification already running keeps its original reporting choice." },
     ...DOWNLOAD_WORKSPACE_PARAMS,
     { name: "stop-instance", type: "string", mcp: false, description: "With --stop, require the same launch that printed the Stop command." },
-    { name: "stop", type: "boolean", mcp: false, description: "Stop the local kit that deploy started for this run. Checks the process ID, start time, session and system boot first. Exit 7 means it is still stopping after 30 seconds. Exit 3 means Stop was refused or the launch record changed. Check the process before starting stock." },
+    { name: "stop", type: "boolean", mcp: false, description: "Stop only the local kit launched by deploy. Checks process ID, start time, session and boot. Exit 7 means still stopping after 30 seconds. Exit 3 means refusal or a changed launch record. Check the process before starting stock." },
     ALLOW_UNREAD_PARAM,
   ],
   booleans: ["start", "yes", "stop", "post", "no-send", "background-warm", ALLOW_UNREAD_PARAM.name],
@@ -1163,12 +1172,15 @@ export const DEPLOY_COMMAND: Command = {
   changesMachine: true,
   run: downloadCommand(async (p: Parsed, io: Io): Promise<Result> => {
     only(p, ["dir", "model", "expect-kit", "resume-kit", "background-warm", "on", "gpu", "start", "yes", "stop", "stop-instance", "port", "post", "no-send", "workspace", "workspace-id", ALLOW_UNREAD_PARAM.name]);
-    const id = positional(p, 1, "run id");
+    const typed = positional(p, 1, "run id");
     const hint = kitKeySet(process.env) ? KIT_RUN_SELECTION_HINT : deployModeHint(flag => p.flags.has(flag));
-    requireRunSelection(id, hint);
-    requireRunId(id, hint ?? "Find it with: rightnow runs --json");
+    requireRunSelection(typed, hint);
+    // A printed line that goes on with one launch keeps the whole ID that it was printed with.
+    const part = hint === undefined && isRunPart(typed);
+    if (!part) requireRunId(typed, hint ?? "Find it with: rightnow runs --json");
     const gpu = str(p, "gpu")?.toLowerCase();
     if (gpu !== undefined && !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(gpu)) throw usage("--gpu takes a GPU type as RightNow names it, such as b200.");
+    const id = part ? await (await import("../remote.ts")).wholeRunId(typed, io, true) : typed;
     const asked = deploy({ id, expectKit: str(p, "expect-kit"), backgroundWarm: bool(p, "background-warm"), dir: str(p, "dir"), model: str(p, "model"), resumeKit: str(p, "resume-kit"), on: str(p, "on"), ...(gpu !== undefined ? { gpu } : {}), io,
       start: bool(p, "start"), yes: bool(p, "yes"), stop: bool(p, "stop"), stopInstance: str(p, "stop-instance"), port: num(p, "port", 1024, 65535), allowUnread: bool(p, ALLOW_UNREAD_PARAM.name), post: bool(p, "post"), noSend: bool(p, "no-send") });
     // A run without a kit has none on another machine either. A kit that the line names is there, so nothing is read for it.

@@ -5,7 +5,7 @@
 // It needs Python; where none is found the tests say so and do not run.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
 import { packRelease, tarballName } from "../scripts/npm-pack.ts";
@@ -290,8 +290,18 @@ describe.skipIf(!python)("verify-packages.py", () => {
     refused(check(p, manifest(p)), "dist/pypi has no wheel for windows-x64");
     const q = packed();
     const one = wheelOf(q, "manylinux_2_17_x86_64");
-    writeFileSync(one.replace("manylinux_2_17_x86_64", "manylinux_2_28_x86_64"), readFileSync(one));
+    writeFileSync(one.replace("manylinux_2_17_x86_64.manylinux2014_x86_64", "manylinux_2_28_x86_64"), readFileSync(one));
     refused(check(q, manifest(q)), "a second wheel for linux-x64");
+    // The older name stands beside glibc 2.17 alone, and always beside it.
+    for (const name of ["manylinux_2_28_x86_64.manylinux2014_x86_64", "manylinux_2_17_x86_64"]) {
+      const r = packed(), its = wheelOf(r, "manylinux_2_17_x86_64");
+      renameSync(its, its.replace("manylinux_2_17_x86_64.manylinux2014_x86_64", name));
+      refused(check(r, manifest(r)), "not a wheel name with a tag of one known platform");
+    }
+    // Windows on Arm finds the same wheel by its own name, so neither name is ever missing.
+    const w = packed(), its = wheelOf(w, "win_amd64.win_arm64");
+    renameSync(its, its.replace(".win_arm64", ""));
+    refused(check(w, manifest(w)), "not a wheel name with a tag of one known platform");
   }, 60_000);
 });
 

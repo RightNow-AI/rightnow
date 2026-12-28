@@ -14,12 +14,40 @@ export function deviceLabel(name: string): string {
 }
 
 /**
- * One typed name with spaces in it, as its label. Several words that are each a letter and a number ("b200 h200") are a list
+ * One typed name with spaces or a dot in it, as its label. Several words that are each a letter and a number ("b200 h200") are a list
  * that a shell took apart, never one card, so they stay as they are and are refused. A count behind ":" is kept.
  */
 export function typedKind(part: string): string {
   const [name = "", ...count] = part.split(":"), words = name.trim().split(/\s+/);
-  return words.length === 1 || words[0] === "here" || words.every(w => /^[a-z]+[0-9]+[a-z]?$/.test(w)) ? part : [deviceLabel(name), ...count].join(":");
+  if (!/^[a-z0-9 ._+'()-]+$/.test(name)) return part;
+  return (words.length === 1 && !name.includes(".")) || words[0] === "here" || words.every(w => /^[a-z]+[0-9]+[a-z]?$/.test(w)) ? part : [deviceLabel(name), ...count].join(":");
+}
+
+/** A name without what people write differently and no card differs in: capitals, blanks, dashes, underscores and dots. */
+const bare = (name: string): string => name.toLowerCase().replace(/[-_.\s]+/g, "");
+/** Drop whole words that describe no card, only when comparing with a list. */
+const cardName = (name: string): string => name.toLowerCase().split(/[-_.\s]+/).filter(w => !/^(generation|edition|graphics|gpu)$/.test(w)).join("-");
+/** One that is written exactly so is the only one. */
+export function writtenAlike(typed: string, kinds: readonly string[]): string[] {
+  if (kinds.includes(typed)) return [typed];
+  const whole = bare(typed), name = bare(cardName(typed));
+  return [...new Set(kinds)].filter(kind => bare(kind) === whole || (!!name && !halfNamed(name) && bare(cardName(kind)) === name));
+}
+/**
+ * The listed type of a card that RightNow knows on a person's own computer by a longer name. The typed name is that whole name,
+ * whatever signs stand in it. `type` is the listed type that has all its parts in that name: it is the one where the name says
+ * its memory too. Without a memory the type is the same name but for the maker's line of products in front (spelledAs), and
+ * where another known card reads so as well, neither is taken for it: the words in front can be another card.
+ */
+export function knownCardAs(typed: string, cards: readonly string[], listed: readonly ListedGpu[], type: (name: string) => ListedGpu | undefined): string | undefined {
+  const label = (name: string): string => deviceLabel(name.replace(/[-_.\s]+/g, " ")), mine = label(typed);
+  if (!mine || !cards.some(card => bare(label(card)) === bare(mine))) return undefined;
+  const has = readName(mine).memory, whole = has === null ? undefined : type(mine), gb = whole && (readName(whole.kind).memory ?? whole.memory_gb);
+  if (whole && gb !== undefined && Math.abs(has! / gb - 1) <= 0.1) return whole.kind;
+  const kind = spelledAs(mine, listed).clear, core = kind && readName(kind).name;
+  if (!core) return undefined;
+  const names = new Set(cards.map(label).filter(name => bare(name).includes(core)));
+  return [...names].every(name => bare(name) === bare(mine) || spelledAs(name, listed).clear !== kind) ? kind : undefined;
 }
 
 export interface ListedGpu { kind: string; memory_gb?: number }
@@ -31,7 +59,7 @@ export const sized = (g: ListedGpu): string => (g.memory_gb === undefined ? g.ki
  * were typed and in their order, and nothing behind the number is left out. At most two, since each one is a question to RightNow.
  */
 export const otherSpellings = (typed: string): string[] => [...new Set([typed, ...withoutLine(typed)].reverse()
-  .flatMap(name => [name, name.replace(/^([a-z]+)([0-9])/, "$1_$2")]).map(name => name.replaceAll("-", "_")))].filter(name => name !== typed).slice(0, 2);
+  .flatMap(name => [name, name.replace(/^([a-z]+)([0-9])/, "$1_$2")]).map(name => name.replaceAll("-", "_")))].filter(name => name !== typed && name.length <= 32).slice(0, 2);
 
 interface Read { /** The name without its memory, in one piece. */ name: string; tokens: string[]; memory: number | null }
 function readName(kind: string): Read {
@@ -72,6 +100,9 @@ export function withoutLine(kind: string): string[] {
  * card, so a person says which one it is.
  */
 export function spelledAs(typed: string, listed: readonly ListedGpu[]): { clear?: string; near: string[] } {
+  const alike = writtenAlike(typed, listed.map(g => g.kind));
+  if (alike.length > 1) return { near: alike.slice(0, 4) };
+  if (alike.length === 1 && bare(alike[0]!) !== bare(typed)) return { clear: alike[0]!, near: [] };
   const all = [typed, ...withoutLine(typed)].map(name => readAgainst(name, listed));
   return all.find(r => r.clear !== undefined) ?? all.find(r => r.near.length) ?? { near: [] };
 }

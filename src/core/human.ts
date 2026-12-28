@@ -105,7 +105,11 @@ export const TEST_DATA = "The run also downloads a few GB of test data to your m
 /** Where the line that lends the computer names the model: nobody types a second one. */
 export const FETCHES_MODEL = "The yes there also downloads the model's missing files from Hugging Face.";
 /** The line starts Hugging Face's command from the Python that the lending lays on that computer: before that, a fresh server has none. */
-const GETS_MODEL = "Once that computer shows its code, this line gets the model there:";
+const GETS_MODEL = "Once that computer shows its code, run this line in another terminal there to get the model.";
+const MODELS_THERE = "Before you press Start, the models have to be on the computer with these GPUs.";
+export const lendFirst = (connect: string): string => `On the computer with these GPUs, run ${connect} and leave it open.`;
+export const GETS_MODELS = "Once that computer shows its code, run each line in another terminal there to get the models.";
+const commands = (lines: string): string => "\n\n   ```sh\n   " + lines.replaceAll("\n", "\n   ") + "\n   ```\n";
 /**
  * The same message as an agent writes it on: its chat reads markdown, and an agent that is careful with it puts a backslash
  * before a star or an underscore. A line that was copied from there then names no folder. So every line to type stands in code
@@ -115,38 +119,49 @@ export const typedInCode = (say: string): string => say
   .replace(/ run (rightnow [^`\n]*?) and leave it open\./, " run `$1` and leave it open.")
   .replace(`run ${LENT_GET} there first, then `, `run \`${LENT_GET}\` there first, then `)
   .replace(/, then (~\/\.local\/bin\/rightnow [^`\n]*?)\.$/m, ", then `$1`.")
-  .replace(new RegExp(`${GETS_MODEL} (.+)$`, "m"), (_, line: string) => `${GETS_MODEL}\n\n   \`\`\`sh\n   ${line}\n   \`\`\`\n`);
+  .replace(new RegExp(`${GETS_MODEL} (.+)$`, "m"), (_, line: string) => GETS_MODEL + commands(line))
+  .replace(new RegExp(`${GETS_MODELS}\\n([\\s\\S]+?)(?=\\n\\d+\\. |$)`), (_, lines: string) => GETS_MODELS + commands(lines));
 /** Before anybody presses: what a test can do to the person's own computer, in the words of the question before the lend. */
 const SAVE_FIRST = "Before you press Start, save your work on that computer: a test can freeze its screen, reset every GPU there or restart it.";
 const COME_BACK = "Once you have pressed Start, come back here and write: pressed. This agent cannot look by itself.";
+/** What the bill of a run can hold, each part by its name, as the Start page lists them. No amount: the page has it. `fixed`: whether this run has a fixed part, by RightNow's own word. */
+const BILL = (fixed: boolean | null): string => `You pay for our agent's work${fixed === false ? " and rented GPUs, if any." : fixed ? ", a fixed part and rented GPUs, if any." : ", rented GPUs and a fixed part, if any."}`;
 /**
- * What a person hears before Start, in five short points: what to look at, the page, one press, the money, the kit.
+ * What a person hears before Start, in four short points: what to look at, the page, one press, the money with the kit.
  * `notice` names what the link leaves out. `connect`: the run is on their own GPUs, so the command that lends that computer
  * comes first, because the page asks which computer it is. `get`: the line that gets the model onto it, which a run there waits
  * for. `fewer`: what to add to it on a computer with more GPUs than the run takes. Everything else is for the agent, in `aboutStart`.
  */
-export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false): string => [
-  ...(connect === null ? [] : [`On the computer with these GPUs, run ${connect} and leave it open. It shows a code, and the Start page asks for that computer. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}.`]),
-  ...(get === null ? [] : [connect?.includes(" --fetch-model ") ? `${FETCHES_MODEL} ${TEST_DATA}` : `${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
-  ...(connect === null ? [] : [SAVE_FIRST]),
+export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null): string => [
+  ...(connect === null ? [] : [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}.`]),
+  // What happens on that computer is one point. A line to type ends its own.
+  ...(get === null ? [] : [connect?.includes(" --fetch-model ") ? `${FETCHES_MODEL} ${TEST_DATA} ${SAVE_FIRST}` : get.includes("\n") ? `${MODELS_THERE} ${TEST_DATA} ${GETS_MODELS}\n${get}` : `${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
+  ...(connect === null || get !== null && connect.includes(" --fetch-model ") ? [] : [SAVE_FIRST]),
   "Review the settings, At most and the terms on the Start page" +
     (revision ? `, and select the exact commit ${revision}. Stop if it differs or is missing.` : ".") + (notice ? " " + notice : ""),
   `If you already pressed Start, skip this page. Otherwise open ${registered ? "this private link: " : ""}${link}`,
   "If everything matches, press Start once. If a card payment follows, check the amount and pay there. Once it is paid, the run starts by itself: do not press Start again.",
   // A page that is shown again names no computer to lend, and still the line that gets the model there: each is of their own GPUs alone.
-  connect === null && get === null ? "What is not charged goes back to your balance, not your card, and all of it if RightNow cannot run this model. A run that finds no gain can still be charged."
-    : `What is not charged goes back to your balance, not your card, and all of it if the run ends without a gain before our first compiled version is made available to your machine. ${OWN_CHARGED} A run that finds no gain can still be charged.`,
-  ...(kit === "none" ? [NO_KIT_BUILD] : kit === "included" ? [KIT_IN_PRICE] : kit ? ["A kit, if the run makes one, is a second payment after the result."] : []),
+  (connect === null && get === null ? `${BILL(fixed)} What is not charged goes back to your balance, not your card, and all of it if RightNow cannot run this model. A run that finds no gain can still be charged.`
+    : `${BILL(fixed)} What is not charged goes back to your balance, not your card, and all of it if the run ends without a gain before our first compiled version is made available to your machine. ${OWN_CHARGED} A run that finds no gain can still be charged.`)
+    + (kit === "none" ? ` ${NO_KIT_BUILD}` : kit === "included" ? ` ${KIT_IN_PRICE}` : kit ? " A kit, if the run makes one, is a second payment after the result." : ""),
   ...(back ? [COME_BACK] : []),
 ].map((point, i) => `${i + 1}. ${point}`).join("\n");
 
 export const NO_RETURN = "No automatic return. Confirm the original workspace and exact run ID after Start.";
 /** The same for a run on the person's own GPUs, with the two commands that find it and follow it. */
 export const FIND_PRESS = "RightNow cannot tell this terminal of that press. After Start, rightnow runs shows the run, and rightnow run ID --wait follows it.";
-/** The rest about Start, for the agent: it answers from this when its person asks. A page without a registration names no run by itself. */
-export const aboutStart = (registered: boolean, get: string | null = null, fetches = false): string[] => [
-  ...(get === null ? [] : fetches ? [`Tell them before they press Start: ${FETCHES_MODEL}`, "If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."] : [`Tell them before they press Start: the model has to be on the computer with these GPUs, and once that computer shows its code, this line gets it there: ${get}`, "If you work on that computer, you run both lines there, the one that lends it and this one, each only after their yes. Say that beside the page."]),
+/** The agent gets the same time as its person. A page without a registration names no run by itself. */
+export const aboutStart = (registered: boolean, get: string | null = null, fetches = false, limit = ""): string[] => [
+  ...(get === null ? []
+    : fetches ? [`Tell them before they press Start: ${FETCHES_MODEL}`, "If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."]
+    : get.includes("\n") ? [`Tell them the models have to be on the computer with these GPUs before they press Start. ${GETS_MODELS}\n${get}`, "If you work on that computer, run the line that lends it and the lines above. Get their yes before each one. Say that beside the page."]
+    : [`Tell them the model has to be on the computer with these GPUs before they press Start. ${GETS_MODEL} ${get}`, "If you work on that computer, you run both lines there, the one that lends it and this one, each only after their yes. Say that beside the page."]),
+  // Its own reckoning made "13 or more" of "at most 12 hours", and a careful person lends once more for nothing.
+  ...(get === null ? [] : ["The Start page looks by itself whether their computer is lent for long enough, and says so if it is not. Never reckon the hours for them."]),
+  ...(limit ? [limit] : []),
   beforeStart(get !== null),
+  "Money that goes back to the balance can have a last day. The run's page names it.",
   DASHBOARD_FUNDS,
   ...(registered ? ["Keep the link private."] : [NO_RETURN]),
   "After Start you can find the run, if they allow it. Then tell them its ID.",
@@ -266,13 +281,45 @@ export function accessRecoveryWords(code: "other_workspace" | "workspace_unverif
     "Confirm both the API ID and slug. Keep any run ID and log cursor. Do not submit again."].join("\n");
 }
 
+/** What this computer knows of the sign-in a command used, with no request: its workspace's name, and whether RIGHTNOW_TOKEN stood in for it. */
+export interface SignInHere { workspace?: string; token?: boolean }
+
+/** What each command wanted to read when RightNow said no. */
+const REFUSED_READ: Readonly<Record<string, string>> = {
+  check: "check a model", catalog: "read the list of GPUs", runs: "list runs", run: "read this run", logs: "read this run's log", whoami: "say which workspace it is in",
+};
+
+/** A workspace's name goes on the screen in quotes, so one that could end them, or that moves the cursor, is not shown. */
+const NAME_SHOWN = /^[^"\p{C}\p{Zl}\p{Zp}]{1,60}$/u;
+
+/**
+ * Who can change a refused read, and the one line to go on with. A sign-in keeps the rights it was approved with, and
+ * only an owner approves one (contracts/cli-api.md), so a new one of theirs is the way. An admin's sign-in needs none:
+ * it does what an admin may do, and the rest is an owner's.
+ */
+function refusedWords(code: string, command: string, here: SignInHere): string {
+  const of = here.workspace !== undefined && NAME_SHOWN.test(here.workspace) ? `the workspace "${here.workspace}"` : "the workspace";
+  if (code === "owner_only") return `You are signed in as an admin, and this is for an owner of ${of}. Ask one of them to run it. You can read the runs:\nrightnow runs`;
+  if (here.token) return "This terminal uses the key in RIGHTNOW_TOKEN, and an owner of its workspace decides what it may do. Ask one of them for another key, or use a terminal without it."
+    + (command === "whoami" ? "" : " See whose key it is:\nrightnow whoami");
+  return `An owner of ${of} can change that with a new sign-in on this computer:\nrightnow login --new`;
+}
+
+/** A read that RightNow refused: what was refused, then who can change it. An agent leaves the sign-in alone and tells the person. */
+function readRefused(e: CliError, command: string, here: SignInHere): CliError {
+  const message = `This sign-in may not ${REFUSED_READ[command] ?? "read this"}.`;
+  const hint = e.code === "owner_only" ? e.hint ?? ERRORS.owner_only.next
+    : "Stop. An owner of the workspace can change what this sign-in may read. Check the original workspace with rightnow whoami --json. Leave the current sign-in unchanged.";
+  return Object.assign(new CliError(e.code, message, e.exit, hint, { data: e.data }), { person: (e.data?.profile_selected === true && (e as CliError & { person?: string }).person) || refusedWords(e.code, command, here) });
+}
+
 /**
  * A sign-in error of a command that orders (REQUEST_COMMANDS): its next sign-in is one that may order, so the owner
  * approves once and the same call then goes through. The hint (its start and its wait), the human block and next all
  * name `login --request`, with the call's --workspace when it had one in a slug's shape (login would refuse any other).
  * A locked keychain or expired access does not authorize a new sign-in.
  */
-export function forOrder(e: CliError, words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal = false): CliError {
+export function forOrder(e: CliError, words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal = false, here: SignInHere = {}): CliError {
   // The watch of a Start page has said its error in full, with the run or the same read beside it (watch-press.ts).
   if ("watched" in e) return e;
   // Repeating an order command can change its body or sign-in and lose the original key's protection.
@@ -284,7 +331,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   const prepare = flags?.get("start-only");
   // An order of several models only opens its page too, so its own next steps stay.
   if (words[0] === "optimize" && (prepare === true || prepare === "true" || prepare === "1" || namesSeveral(flags))) {
-    return forOrder(e, ["check"], workspace, flags, terminal);
+    return forOrder(e, ["check"], workspace, flags, terminal, here);
   }
   const wait = flags?.get("wait");
   // A generated Start wait and its optional workspace lookup only read status.
@@ -298,8 +345,9 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
       advice + " Confirm the workspace and review the original request before deciding whether to submit it again. Never resubmit automatically.",
       { data: e.data, retry: false });
   }
-  if (observe && e.code === "insufficient_scope") return new CliError(e.code, "This sign-in cannot list runs.", e.exit,
-    "Confirm the original workspace and run ID before continuing. Do not submit again.", { data: e.data });
+  if (observe && e.code === "insufficient_scope") return Object.assign(new CliError(e.code, "This sign-in cannot list runs.", e.exit,
+    "Confirm the original workspace and run ID before continuing. Do not submit again.", { data: e.data }),
+  status ? {} : { person: refusedWords(e.code, "runs", here) });
   const pin = workspace !== undefined && SLUG.test(workspace) ? workspace : undefined;
   // A refused new submission may already suggest login. Keep its workspace, without adding
   // a sign-in step for a fixed token or treating a previous order as this request.
@@ -332,9 +380,8 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
     return Object.assign(new CliError(e.code, e.message, e.exit, ERRORS[e.code].next, { data: e.data, retry: false }),
       { person: accessRecoveryWords(e.code) });
   }
-  if (lookup && (e.code === "insufficient_scope" || e.code === "forbidden")) {
-    const stop = "Check read access in the original workspace. Leave the current sign-in unchanged.";
-    return Object.assign(new CliError(e.code, "Read access was denied.", e.exit, stop, { data: e.data }), { person: stop });
+  if (lookup && (e.code === "insufficient_scope" || e.code === "forbidden" || e.code === "owner_only")) {
+    return readRefused(e, words[0]!, here);
   }
   // Only a signed-out session gets the browser handoff. Keep the original workspace.
   const namedRead = !observe && lookup && pin !== undefined;

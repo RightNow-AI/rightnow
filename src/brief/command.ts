@@ -5,6 +5,7 @@ import { authed, current, type Session } from "../auth/session.ts";
 import { API_KEY_ENV_PARAM, engineKey } from "../bench/bench.ts";
 import type { Command } from "../commands.ts";
 import { bool, num, only, str, type Parsed } from "../core/args.ts";
+import { whenHere } from "../core/clock.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { outFile, pathArg, writeOutFile } from "../core/files.ts";
 import { nextLine, nextStep, type Io, type Result } from "../core/output.ts";
@@ -324,28 +325,28 @@ async function send(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise<
   const { ref, sha256, waits_until_utc } = r.body ?? {}, until = utcTime(waits_until_utc);
   if (typeof ref !== "string" || !/^[0-9a-f]{32}$/.test(ref) || sha256 !== want || until === null) throw new CliError("server", "RightNow's answer about the file could not be read.", "network", "It may have arrived. Do not send it again before you asked the person.");
   return { command: "brief", data: { state: "sent", sent: true, sha256: want, workspace: to, ref, waits_until_utc: until, next_step: "Keep data.ref private. It is used by the next check and its Start in the same workspace, until data.waits_until_utc. Tell the person that it was sent, and to which workspace." },
-    text: `${marks().done} Sent to the workspace ${nameOf(to)}. It waits for a Start until ${until.slice(0, 16).replace("T", " ")} UTC. Its reference: ${ref}` };
+    text: `${marks().done} Sent to the workspace ${nameOf(to)}. It waits for a Start until ${whenHere(until)}. Its reference: ${ref}` };
 }
 
 /** `rightnow brief`, with what reads and measures a server handed in, so a test needs none. */
 export const briefCommand = (d: BriefDeps, sending = d.sending ?? SENDING_OPEN): Command => ({
   words: ["brief"],
-  summary: "Write what the server that runs a model today does, as one short form of numbers: its engine, how many requests are open at once, how long they are and, with --bench, how fast it answers. Ask the person first (--dry-run gives the question) and show them the whole form. No prompt, answer, address or name is in it. " +
+  summary: "Save server counts locally. Include engine, concurrency, request lengths and optional --bench speed. Ask the person first (--dry-run gives the question) and show them the whole form. No prompt, answer, address or name is in it. " +
     (sending ? "Send exactly that file only after a second yes (--send)." : `Nothing is sent: ${NOT_YET}, so they stay in the file.`),
   params: [
-    { name: "url", type: "string", description: "The server that runs the model today, e.g. http://127.0.0.1:8000. Only its own counts are read." },
-    { name: "say", type: "string", description: "What the person or the project says, in the form's own names: \"traffic.open_peak=24; uses=chat,tools\". data.open lists what is still unknown. Never guess." },
-    { name: "bench", type: "boolean", description: "Also measure how fast it answers. This puts load on the server, so it needs the person's yes and --most-open." },
+    { name: "url", type: "string", description: "Read only the server's own counts at this URL, such as http://127.0.0.1:8000." },
+    { name: "say", type: "string", description: "Use stated facts in the form's fields, such as traffic.open_peak=24. See data.open for gaps. Never guess." },
+    { name: "bench", type: "boolean", description: "Measure speed too. This loads the server. Requires approval and --most-open." },
     { name: "most-open", type: "number", numeric: { integer: true, minimum: 1, maximum: 1024 }, description: "With --bench: the most requests at once that the person allowed." },
     { name: "minutes", type: "number", numeric: { integer: true, minimum: 1, maximum: MINUTES }, description: `With --bench: the most minutes, 1 to ${MINUTES} (default ${MINUTES}).` },
-    { name: "out", type: "string", description: `The file to write. Default: ${FILE} here. What stands in it stays, and each later run adds to it.` },
+    { name: "out", type: "string", description: `Add to the file without removing entries. Default ${FILE} here.` },
     { name: "dry-run", type: "boolean", description: "Give the question for the person in data.ask. Reads and sends nothing." },
     API_KEY_ENV_PARAM,
-    { name: "send", type: "string", description: sending ? "Send this file, exactly as the person read it. Only after their yes to data.ask." : `Not open: ${NOT_YET}, so this only says so and sends nothing.` },
+    { name: "send", type: "string", description: sending ? "Send this file, exactly as the person read it. Only after their yes to data.ask." : `${NOT_YET}. Sends nothing.` },
     { name: "sha256", type: "string", description: "With --send: the digest of the file that the person read (data.sha256)." },
     ...(sending ? [
-      { name: "workspace", type: "string" as const, description: "The slug of the workspace that the numbers are for (data.workspace.slug of rightnow whoami --json). The question names it, and --send goes nowhere else." },
-      { name: "workspace-id", type: "string" as const, description: "Its ID (data.workspace.id of rightnow whoami --json). Without it there is no question about sending, and --send needs it." },
+      { name: "workspace", type: "string" as const, description: "Use data.workspace.slug from rightnow whoami --json. The question names it. Send only there." },
+      { name: "workspace-id", type: "string" as const, description: "Use data.workspace.id from rightnow whoami --json. Required to ask and send." },
     ] : []),
   ],
   booleans: ["bench", "dry-run"],

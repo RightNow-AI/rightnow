@@ -132,7 +132,8 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 	const fingerprint = createHash("sha256").update(spki.subarray(12)).digest("hex");
 	let fakeExe = "";
 	let pinned = "";
-	const notices = Buffer.from("third party notices fixture\n");
+	const ourNotices = (version: string) => Buffer.from(`rightnow ${version}: third-party notices\n\nThe rightnow binary has no runtime dependencies of its own.\n`);
+	const notices = ourNotices(floor);
 	// The user's part of the registry, in a file: the value as it is stored, and the kind it was written as.
 	const KEY = [
 		"(New-Object PSObject | Add-Member -PassThru ScriptMethod GetValue { param($n, $d, $o) if ($n -ne 'Path' -or \"$o\" -ne 'DoNotExpandEnvironmentNames') { throw 'another value' }; [IO.File]::ReadAllText($env:RN_TEST_KEY) }",
@@ -208,10 +209,110 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(screenOf(out)).toContain(` Installed ${floor}   ${path.join(m.install, "rightnow.exe")}\n`);
 		expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
 		// Again over the first: the old binary steps aside and is gone, the notices are replaced, nothing staged is left.
+		// So does what an update before it had to leave, because a session still ran it. A file of another name is not ours.
+		// The copy of an install that is at work at this moment is its way back: this very test's program stands for it.
+		const working = `.rightnow.previous.${process.pid}.exe`;
+		for (const name of [".rightnow.previous.4711.exe", ".rightnow.previous.mine.exe", working]) writeFileSync(path.join(m.install, name), "an older one");
 		const again = install(m);
 		expect(again.status).toBe(0);
-		expect(readdirSync(m.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		expect(readdirSync(m.install).sort()).toEqual([working, ".rightnow.previous.mine.exe", "THIRD-PARTY-NOTICES.txt", "rightnow.exe"].sort());
+		rmSync(path.join(m.install, working));
 	});
+
+	itWin("a shared folder keeps the other program's notices through install and update", () => {
+		const m = mirror(), name = "THIRD-PARTY-NOTICES.txt", theirs = path.join(m.install, name), ours = path.join(m.install, "rightnow-" + name);
+		mkdirSync(m.install);
+		const other = "rightnow 1.2.3: third-party notices\n\nAnother program's notices\n";
+		writeFileSync(theirs, other);
+		for (const update of [false, true]) {
+			if (update) writeFileSync(ours, ourNotices("0.9.1"));
+			const out = install(m);
+			expect(out.status, screenOf(out)).toBe(0);
+			expect(screenOf(out)).not.toContain(name);
+			expect(readFileSync(theirs, "utf8")).toBe(other);
+			expect(readFileSync(ours)).toEqual(notices);
+		}
+		writeFileSync(ours, "another file");
+		expect(install(m).status).toBe(1);
+		expect([readFileSync(theirs, "utf8"), readFileSync(ours, "utf8")]).toEqual([other, "another file"]);
+	}, 60_000);
+
+	itWin("an interruption on either side of the program rename keeps the matching notices", () => {
+		const text = readFileSync(pinned, "utf8"), start = "\t$ProgressPreference = 'SilentlyContinue'\n";
+		for (const after of [false, true]) {
+			const m = mirror(), script = path.join(scratch(), "install.ps1");
+			mkdirSync(m.install);
+			const exe = path.join(m.install, "rightnow.exe"), page = path.join(m.install, "THIRD-PARTY-NOTICES.txt");
+			writeFileSync(exe, "old program");
+			writeFileSync(page, "old notices");
+			const beside = path.join(m.install, "rightnow-THIRD-PARTY-NOTICES.txt");
+			writeFileSync(beside, ourNotices("0.9.1"));
+			const stop = "if ($LiteralPath -like '*.exe.download.*' -and $Destination -like '*\\rightnow.exe') { exit 130 }";
+			writeFileSync(script, text.replace(start, `${start}	function Move-Item([string]$LiteralPath, [string]$Destination, [switch]$Force) {
+		${after ? "" : stop}
+		Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+		${after ? stop : ""}
+	}
+`));
+			const out = run(powershell!, ["-File", script, "-BaseUrl", m.url, "-InstallDir", m.install, "-Version", floor], { RIGHTNOW_VERSION: "", RIGHTNOW_ALLOW_UNSIGNED: "", RIGHTNOW_ALLOW_OLD: "" });
+			expect(out.status, screenOf(out)).toBe(130);
+			expect(readFileSync(exe)).toEqual(after ? readFileSync(fakeExe) : Buffer.from("old program"));
+			expect(readFileSync(page, "utf8")).toBe("old notices");
+			expect(readFileSync(beside)).toEqual(after ? notices : ourNotices("0.9.1"));
+		}
+	}, 60_000);
+
+	itWin("waits for a virus scanner that holds a program which was just written, and gives up after a while", () => {
+		const m = mirror(), text = readFileSync(pinned, "utf8"), start = "\t$ProgressPreference = 'SilentlyContinue'\n";
+		expect(text.split(start)).toHaveLength(2);
+		// The first install moves the new program, the second also the one that is there.
+		for (const [times, status] of [[2, 0], [2, 0], [99, 1]] as const) {
+			const script = path.join(scratch(), "install.ps1");
+			writeFileSync(script, text.replace(start, `${start}\t$scanner = @{}
+	function Start-Sleep { }
+	function Move-Item([string]$LiteralPath, [string]$Destination, [switch]$Force) {
+		$scanner[$LiteralPath] = 1 + [int]$scanner[$LiteralPath]
+		if ($LiteralPath -like '*.exe*' -and $scanner[$LiteralPath] -le ${times}) { throw 'The process cannot access the file.' }
+		Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+	}
+`));
+			// An older copy that an earlier update set aside stays while the new program has no place: it can be the only one that is left.
+			if (status) writeFileSync(path.join(m.install, ".rightnow.previous.4711.exe"), "an older one");
+			const out = run(powershell!, ["-File", script, "-BaseUrl", m.url, "-InstallDir", m.install], { RIGHTNOW_VERSION: "", RIGHTNOW_ALLOW_UNSIGNED: "", RIGHTNOW_ALLOW_OLD: "" });
+			expect(out.status, screenOf(out)).toBe(status);
+			if (status) expect(screenOf(out)).toContain("Nothing has been replaced.");
+			expect(readdirSync(m.install).sort()).toEqual([...(status ? [".rightnow.previous.4711.exe"] : []), "THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
+		}
+		// Nothing can take the program's own name, neither the new one nor the older one on its way back: then nobody says that nothing changed.
+		const script = path.join(scratch(), "install.ps1"), was = readFileSync(path.join(m.install, "rightnow.exe"));
+		writeFileSync(script, text.replace(start, `${start}\tfunction Start-Sleep { }
+	function Move-Item([string]$LiteralPath, [string]$Destination, [switch]$Force) {
+		if ($Destination -like '*\\rightnow.exe') { throw 'The process cannot access the file.' }
+		Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+	}
+`));
+		const out = run(powershell!, ["-File", script, "-BaseUrl", m.url, "-InstallDir", m.install], { RIGHTNOW_VERSION: "", RIGHTNOW_ALLOW_UNSIGNED: "", RIGHTNOW_ALLOW_OLD: "" });
+		expect(out.status, screenOf(out)).toBe(1);
+		expect(screenOf(out)).toContain("so there is no rightnow now. Run the same line again.");
+		expect(screenOf(out)).not.toContain("Nothing has been replaced");
+		const kept = readdirSync(m.install).find((name) => /^\.rightnow\.previous\.\d+\.exe$/.test(name) && name !== ".rightnow.previous.4711.exe");
+		expect(screenOf(out).replace(/\s+/g, "")).toContain(`Theolderoneiskeptat${path.join(m.install, kept!)}.`.replace(/\s+/g, ""));
+		expect(readFileSync(path.join(m.install, kept!)).equals(was)).toBe(true);
+		// Another install at the same moment put one there: then nobody says that there is none.
+		for (const file of readdirSync(m.install)) rmSync(path.join(m.install, file), { recursive: true });
+		writeFileSync(path.join(m.install, "rightnow.exe"), was);
+		writeFileSync(script, text.replace(start, `${start}\tfunction Start-Sleep { }
+	function Move-Item([string]$LiteralPath, [string]$Destination, [switch]$Force) {
+		if ($Destination -like '*\\rightnow.exe') { [IO.File]::WriteAllText($Destination, 'another'); throw 'The process cannot access the file.' }
+		Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+	}
+`));
+		const two = run(powershell!, ["-File", script, "-BaseUrl", m.url, "-InstallDir", m.install], { RIGHTNOW_VERSION: "", RIGHTNOW_ALLOW_UNSIGNED: "", RIGHTNOW_ALLOW_OLD: "" });
+		expect(two.status, screenOf(two)).toBe(1);
+		expect(screenOf(two)).toContain("Nothing has been replaced. Run the same line again.");
+		expect(screenOf(two)).not.toContain("there is no rightnow now");
+		expect(readFileSync(path.join(m.install, "rightnow.exe"), "utf8")).toBe("another");
+	}, 60_000);
 
 	itWin("refuses a SHA256SUMS the pinned key did not sign, and installs nothing", () => {
 		for (const opts of [{ tamperSums: true }, { sign: "other" as const }]) {
@@ -637,7 +738,8 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const exact = install(m, env, ["-Version", floor]);
 		expect(exact.status).toBe(0);
 		expect(readFileSync(dest).equals(readFileSync(fakeExe))).toBe(true);
-		expect(readFileSync(notes).equals(notices)).toBe(true);
+		expect(readFileSync(notes, "utf8")).toBe("previous notices");
+		expect(readFileSync(path.join(m.install, "rightnow-THIRD-PARTY-NOTICES.txt"))).toEqual(notices);
 		expect(existsSync(marker)).toBe(false);
 	});
 
@@ -731,7 +833,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(first.text).toBe(screen(first.mark));
 		// What stood there is read from the notices beside it, and an older one is an update.
 		for (const [version, words] of [["0.9.1", "Updated from 0.9.1"], ["999.0.0-rc.1", "Replaced 999.0.0-rc.1"]]) {
-			writeFileSync(path.join(m.install, "THIRD-PARTY-NOTICES.txt"), `rightnow ${version}: third-party notices\n\nmore\n`);
+			writeFileSync(path.join(m.install, "THIRD-PARTY-NOTICES.txt"), ourNotices(version!));
 			const again = said();
 			expect(again.text).toBe(screen(again.mark, [`    ${words}`]));
 		}

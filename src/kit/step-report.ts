@@ -81,7 +81,7 @@ export function checkSend(o: { last?: boolean; post?: boolean; reportSha256?: st
   if (o.retryReport) throw usage("This kind of kit needs no --retry-report: the same report sent twice counts once.", "Nothing was sent. Leave it out.");
   if (!o.post && o.reportSha256 === undefined && !o.reportWorkspace) return;
   if (!o.last || !o.post || !/^[a-f0-9]{64}$/.test(o.reportSha256 ?? "")) {
-    throw usage("Review this result first. It is sent only with --last, --post and --report-sha256 from data.sha256.", `Nothing was sent. Read it with --last ${whole ? "--whole " : ""}--json, show the person data.body, and send it only with their yes to that exact report.`);
+    throw usage("A result is sent only once the person has seen it, with --last, --post and --report-sha256 from data.sha256.", `Nothing was sent. Run --last ${whole ? "--whole " : ""}--json: it says whether a result is kept here. Where one is, show the person data.body, and send it only with their yes to that exact report.`);
   }
 }
 

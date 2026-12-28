@@ -571,7 +571,7 @@ describe("a ready kit's next, by the machine that reads it", () => {
       expect(laptop.r.next, args.join(" ")).toEqual([deployNext, { argv: expect.any(Array), tool: "rightnow_kit_pull", arguments: { id, dir: `~/rightnow/${id}`, refresh: true, "expect-kit": "kit_current", "no-send": true } }]);
       // Whoever reads only this answer finds both, what each does, and one question.
       const step = (laptop.r.data as { next_step: string }).next_step;
-      for (const part of ["ask once which of the two in next they want, and run only that one", "The first is for the machine with the GPUs", "The second works on this computer, and on any other: it fetches the kit here, starts nothing and shows the lines for their own program (data.after_check), if the kit goes into one."]) expect(step).toContain(part);
+      for (const part of ["ask once which of the two in next they want, and run only that one", "The first is for the machine with the GPUs", "If they type it there themselves, give them the short line, rightnow deploy RUN with this run's ID", "The second works on this computer, and on any other: it fetches the kit here, starts nothing and shows the lines for their own program (data.after_check), if the kit goes into one."]) expect(step).toContain(part);
       expect(step.match(/\bask\b/gi)).toHaveLength(1);
       expect(laptop.out).toContain(`Run this on the Linux machine with the GPUs: rightnow deploy ${id} --expect-kit kit_current --no-send`);
       expect(laptop.out).toContain(`To plan the change on this computer:\nrightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --expect-kit kit_current --no-send\nIt fetches the kit here, starts nothing and shows any lines for your program.`);
@@ -706,8 +706,16 @@ describe("rightnow run --wait on a person's terminal", () => {
       for (then of ["checking", "waiting", "away"]) {
         api.runAnswers.set(id, going({ state: then === "away" ? "working" : then }));
         const gets = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "900"], { out: false, err: true }), line = hfThere("org/a-model", "c".repeat(40));
-        expect(gets.out.includes(`\n  If files of the model are missing there, this line gets them:\n  ${line}\n`), then).toBe(then !== "away");
+        expect(gets.out.split(`\n  If files of the model are missing there, this line gets them:\n  ${line}\n`).length, then).toBe(then === "away" ? 1 : 2);
         expect((gets.r.data as { next_step: string }).next_step.includes(`this line gets them on that computer: ${line} Then run next.`), then).toBe(then !== "away");
+      }
+      // Whoever only reads the run once gets that line too, for a machine that has not taken it.
+      for (const state of ["waiting", "checking"]) {
+        api.runAnswers.set(id, { ...going({ state }), state: "waiting", step: { code: "queued", who: "us" } });
+        const once = await waitHere(["run", id], { out: false, err: true }), there = hfThere("org/a-model", "c".repeat(40));
+        expect(once.out.split(`\n  If files of the model are missing there, this line gets them:\n  ${there}\n`)).toHaveLength(2);
+        expect((once.r.data as { next_step: string }).next_step).toBe(`Tell the person data.own_note. If files of the model are missing there, this line gets them on that computer: ${there}`);
+        expect(once.r.data).toMatchObject({ own_note: expect.stringContaining("Keep its window open: it says what is missing.") });
       }
       // It let go of the run because the model was not there: said so, with that line, for whoever waits and whoever only reads.
       const hour = { away_why: "model_never_came", returns_by_utc: "2027-01-15T09:00:00Z" }, line = hfThere("org/a-model", "c".repeat(40));

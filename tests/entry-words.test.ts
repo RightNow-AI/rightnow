@@ -78,7 +78,7 @@ describe("an everyday word that no command is called", () => {
   test("a price leads to check and to the public price page, and never to profile", async () => {
     for (const word of ["price", "prices", "pricing", "cost", "costs", "quote"]) {
       const { lines, error } = await heard(word);
-      expect(lines, word).toEqual(["What a run costs at most: rightnow check MODEL --gpu KIND", "The public price page: https://www.rightnowai.co/pricing.md"]);
+      expect(lines, word).toEqual(["What a run costs at most: rightnow check ORG/NAME --gpu KIND", "The public price page: https://www.rightnowai.co/pricing.md"]);
       expect([error.hint, error.data], word).toEqual(["Did you mean `rightnow check`? It says what a run costs at most. The public price page: https://www.rightnowai.co/pricing.md", { did_you_mean: "check" }]);
     }
     expect((await cli("help", "price", "--human")).err).toContain("\n  Try: rightnow check --help");
@@ -109,18 +109,28 @@ describe("an everyday word that no command is called", () => {
   });
 
   test("a word that is only spelled like a command for something else gets no wrong neighbour", async () => {
-    for (const word of ["delete", "docs", "contact", "usage", "demo", "trial", "train", "speedup"]) {
+    // verify is spelled like version and share like shape. Both mean something else.
+    for (const [word, means, wrong] of [["verify", "kit verify", "version"], ["share", undefined, "shape"], ["demo", "check", "deploy"]] as const) {
       const { lines, error } = await heard(word);
-      expect([lines, error.hint, error.data], word).toEqual([["Try: rightnow --help"], "Run `rightnow --help` for the list.", undefined]);
+      expect([error.data, lines.join(" ")], word).toEqual([means && { did_you_mean: means }, expect.not.stringContaining("rightnow " + wrong)]);
     }
     // They want the end of a lending, and the nearest command begins one.
     const { lines, error } = await heard("disconnect");
-    expect([lines, error.hint, error.data]).toEqual([["To end the lending of this computer: rightnow connect --stop"], "`rightnow connect --stop` ends the lending of this computer.", undefined]);
+    expect([lines, error.hint, error.data]).toEqual([["To end the lending of this computer: rightnow connect --stop"], "If this computer is lent, `rightnow connect --stop` ends that. A run that works here then ends for good, and what it used can be charged. Only the person decides that.", undefined]);
     // A slip of the finger still finds its command, and no table word is a command.
     expect((await heard("profle")).lines).toEqual(["Did you mean: rightnow profile"]);
     for (const word of ["price", "cost", "cancel", "abort", "refund", "money", "delete", "disconnect"]) expect(find([word]), word).toBeNull();
   }, 60_000);
 });
+
+test("a workspace or a profile that was typed is never lost in the step after a wrong word", async () => {
+  const step = async (...args: string[]) => JSON.parse((await cli(...args, "--json")).out) as { next?: { argv: string[] }[]; error: { data?: unknown } };
+  expect((await step("ls")).next![0]!.argv).toEqual(["rightnow", "runs", "--json"]);
+  for (const flags of [["--workspace", "sample"], ["--workspace=sample"], ["--workspace-id", "api_one"], ["--profile", "work"]]) {
+    const said = await step("ls", ...flags);
+    expect([said.next, said.error.data], flags.join(" ")).toEqual([undefined, { did_you_mean: "runs" }]);
+  }
+}, 60_000);
 
 describe("a flag alone that is no option", () => {
   test("-v says so and points at --version, with no help on stdout", async () => {
@@ -158,12 +168,20 @@ describe("a word a command does not take", () => {
     expect(r.out).toBe("");
     expect(r.err).not.toContain("run_abc123");
     expect(r.err).toContain("\n  Try: rightnow run --help\n");
-    // A word that cannot be a run id is not guessed as one.
-    const list = await cli("runs", "list", "--human");
+    const list = await cli("runs", "ls", "--human");
     expect(list.code).toBe(2);
-    expect(list.err).toContain('"list" is not an argument of rightnow runs.');
-    expect(list.err).toContain("\n  Try: rightnow runs --help\n");
-    expect(list.err).not.toContain("rightnow run list");
+    expect(list.err).toContain('"ls" is not an argument of rightnow runs.');
+    expect(list.err).toContain("\n  It is the list by itself: rightnow runs\n");
+    expect(list.err).not.toContain("rightnow run ls");
+    expect(JSON.parse((await cli("catalog", "ls", "--json")).out).error).toMatchObject({ code: "usage", data: { did_you_mean: "catalog" }, hint: "Did you mean `rightnow catalog`? It is the list by itself." });
+  });
+
+  test("whoever looks for a list of kits is shown the runs, which each name theirs", async () => {
+    for (const words of [["kits"], ["kit", "list"], ["kit", "ls"]]) {
+      expect((await cli(...words, "--human")).err).toContain("\n  Your runs, each with its kit: rightnow runs\n");
+      const told = JSON.parse((await cli(...words, "--json")).out);
+      expect([told.error.data, told.next.map((n: { tool: string }) => n.tool)]).toEqual([{ did_you_mean: "runs" }, ["rightnow_runs"]]);
+    }
   });
 
   test("whoami and version refuse it too, and the agent reads where the command's help is", async () => {

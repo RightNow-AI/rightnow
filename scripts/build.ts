@@ -13,7 +13,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VERSION } from "../src/core/version.ts";
 import { WEB_GUIDE } from "../src/agent/text.ts";
-import { binaryName, BOM_FILE, COMPILE_FLAGS, GUIDE_FILE, INSTALLER_FILES, PACKED, packedName, placeOf, TARGETS, TOOL_FILES } from "./targets.ts";
+import { binaryName, BOM_FILE, COMPILE_FLAGS, GUIDE_FILE, INSTALLER_FILES, PACKED, packedName, placeOf, ROAD_FILES, TARGETS, TOOL_FILES } from "./targets.ts";
 import { LEFT_OUT } from "./left-out.ts";
 import { bomText, headCommit } from "./sbom.ts";
 import { runtimePath, runtimeTable } from "./bun-runtimes.ts";
@@ -57,7 +57,7 @@ sums.push(`${sha(join(dist, GUIDE_FILE))}  ${GUIDE_FILE}`);
 // The bill of materials names every binary built here: a build of one target writes one of one target.
 writeFileSync(join(dist, BOM_FILE), bomText({ version: VERSION, commit: headCommit(root), bunVersion: Bun.version, notices: bunNotices, lock: readFileSync(join(root, "bun.lock"), "utf8"), binaries }));
 sums.push(`${sha(join(dist, BOM_FILE))}  ${BOM_FILE}`);
-for (const f of [...INSTALLER_FILES, ...TOOL_FILES]) {
+for (const f of [...INSTALLER_FILES, ...TOOL_FILES, ...ROAD_FILES]) {
   writeFileSync(join(dist, f), readFileSync(join(import.meta.dir, placeOf(f))));
   sums.push(`${sha(join(dist, f))}  ${f}`);
 }
@@ -67,4 +67,4 @@ for (const f of packed) {
   sums.push(`${sha(join(dist, packedName(f)))}  ${packedName(f)}`);
 }
 writeFileSync(join(dist, "SHA256SUMS"), sums.join("\n") + "\n");
-console.log(`rightnow ${VERSION}: ${names.length} binaries (${packed.length} packed too), ${notices}, ${GUIDE_FILE}, ${BOM_FILE}, ${[...INSTALLER_FILES, ...TOOL_FILES].join(", ")} and SHA256SUMS in dist/`);
+console.log(`rightnow ${VERSION}: ${names.length} binaries (${packed.length} packed too), ${notices}, ${GUIDE_FILE}, ${BOM_FILE}, ${[...INSTALLER_FILES, ...TOOL_FILES, ...ROAD_FILES].join(", ")} and SHA256SUMS in dist/`);

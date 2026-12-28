@@ -1,0 +1,17 @@
+{
+ "schema": "rightnow-own-program.v1",
+ "program": {
+  "version": "0.5.7",
+  "sha256": "3f1eed16994605b3d758861c9f225deab5af2cf0193a22b4e023bb205bb5bc66",
+  "keys": [
+   "work-2027-01-a"
+  ]
+ },
+ "computers": [
+  {
+   "system": "linux",
+   "arch": "x86_64",
+   "maker": "nvidia"
+  }
+ ]
+}

@@ -239,6 +239,9 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
   };
 }
 
+/** RightNow answered that it is busy, and what was asked goes again by itself. */
+export const BUSY = "RightNow is busy, this goes on by itself";
+
 /** What Ctrl-C does at each moment of a window that lends this computer or follows a paid run (core/press.ts). The line that moves shows it whole at any width. */
 export const CTRL_C = {
   ready: "Ctrl-C stops, nothing is ordered",

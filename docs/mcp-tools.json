@@ -1,5 +1,5 @@
 {
-  "version": "2.6.32",
+  "version": "2.6.35",
   "default_list": [
     "rightnow_version",
     "rightnow_doctor",
@@ -33,7 +33,7 @@
     },
     {
       "name": "rightnow_doctor",
-      "description": "Ask first. Read this machine: GPUs and their use, driver, engine, disk, user, Python 3. Sends nothing. With for, read data.for.",
+      "description": "Ask first. Check GPUs, usage, driver, engine, disk, user and Python 3. Local unless network is set. For a model see data.for.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -47,7 +47,7 @@
           },
           "network": {
             "type": "boolean",
-            "description": "Alone: RightNow addresses this network blocks."
+            "description": "Alone, probe addresses. No machine details."
           }
         },
         "dependentRequired": {
@@ -64,7 +64,7 @@
     },
     {
       "name": "rightnow_gpu_test",
-      "description": "Build one tiny kernel in each GPU language found here, start it on this chip and compare every answer. Sends and installs nothing. First dry-run:true. Ask the person its data.ask word for word. Only after a yes, call it without dry-run. Tell them data.says as it is, never as a gain. While data.left names languages, use next.",
+      "description": "Build and run one tiny kernel per GPU language. Check every answer. Sends and installs nothing. First dry-run:true. Ask the person its data.ask word for word. Only after a yes, call it without dry-run. Repeat data.says without promising gains. While data.left names languages, use next.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -86,7 +86,7 @@
     },
     {
       "name": "rightnow_bench",
-      "description": "Ask first. Measure the running engine's speed with synthetic requests: with the default loads they load it for up to 7 minutes. Keeps numbers only. Show data.notes with them. Never use Yours today as stock or for pricing.",
+      "description": "Ask first. Measure serving speed with synthetic requests. Default loads can take up to 7 minutes. Keep numbers only. Show data.notes. Never use Yours today as stock or for pricing.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -171,7 +171,7 @@
     },
     {
       "name": "rightnow_brief",
-      "description": "Write what the server that runs a model today does, as one short form of numbers: its engine, how many requests are open at once, how long they are and, with bench true, how fast it answers. Ask the person first (dry-run true gives the question) and show them the whole form. No prompt, answer, address or name is in it. Nothing is sent: RightNow does not take these numbers today, so they stay in the file.",
+      "description": "Save server counts locally. Include engine, concurrency, request lengths and optional bench true speed. Ask the person first (dry-run true gives the question) and show them the whole form. No prompt, answer, address or name is in it. Nothing is sent: RightNow does not take these numbers today, so they stay in the file.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -181,7 +181,7 @@
           },
           "say": {
             "type": "string",
-            "description": "What the person or the project says, in the form's names: \"traffic.open_peak=24; uses=chat,tools\". data.open lists the rest. Never guess."
+            "description": "Use stated facts such as traffic.open_peak=24. data.open lists what is missing. Never guess."
           },
           "bench": {
             "type": "boolean",
@@ -209,7 +209,7 @@
           },
           "send": {
             "type": "string",
-            "description": "Not open: RightNow does not take these numbers today, so this only says so and sends nothing."
+            "description": "RightNow does not take these numbers today. Sends nothing."
           },
           "sha256": {
             "type": "string",
@@ -225,7 +225,7 @@
     },
     {
       "name": "rightnow_shape",
-      "description": "For a model that may not leave this machine. First ask whether it is made from a public one (base): a run on that one shows what is possible. Otherwise this writes the sizes and number types of the model's parts to a file, with no name, weight or prompt in it. Sends nothing.",
+      "description": "Describe a private model locally. First ask about a public base. A run on that base shows what is possible. Otherwise save sizes and number types without names, weights or prompts. Sends nothing.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -255,21 +255,21 @@
     },
     {
       "name": "rightnow_models",
-      "description": "Record how your program calls one model or several. A check hands it to RightNow for a run, on the days when RightNow takes such a record. Without a flag it says whether that is so today and what it is for. With the names of the models and new it writes one small Python file for your coding agent to read and use beside your program. It sends nothing.",
+      "description": "Record how a program calls one or more models. Checks availability online. Sends no model name or record. With new and program, write a Python file for your agent to review before use.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "model": {
             "type": "string",
-            "description": "With new: each model that the program uses, with its full commit, as rightnow_check answers both: ORG/NAME@COMMIT, or several with a comma between them."
+            "description": "With new, use each model's name and full commit from rightnow_check. Separate ORG/NAME@COMMIT entries with commas."
           },
           "new": {
             "type": "string",
-            "description": "The record to make, such as rightnow-models.json. rightnow_models.py is written beside it, and that file makes the record."
+            "description": "Record path, such as rightnow-models.json. The command writes rightnow_models.py beside it to make the record."
           },
           "program": {
             "type": "string",
-            "description": "With new: theirs for a program of the person's own, example for a small one that you write after the example on the model's page. For an example the model's files have to be on this computer, and a model that brings a program of its own is refused.",
+            "description": "With new, choose theirs for their program or example for code based on the model page. An example requires local model files. It cannot run code supplied by the model.",
             "enum": [
               "theirs",
               "example"
@@ -314,7 +314,7 @@
           },
           "mcp": {
             "type": "boolean",
-            "description": "How the tools work together: the list of its parts. With part, that one."
+            "description": "List MCP topics. Use part to read one."
           },
           "own": {
             "type": "boolean",
@@ -511,13 +511,13 @@
     },
     {
       "name": "rightnow_login",
-      "description": "Ask first, unless a yes to data.ask of rightnow_check covers it. Sign in from this machine. Only the workspace owner presses Authorize on the RightNow page. RightNow receives the CLI version, OS and CPU architecture, and a label: your coding agent or editor if recognized and your system, otherwise system and processor type, with a CI marker when detected. The CLI never adds this machine's name automatically. It sends a custom label as typed. A matching sign-in is reused. data.state kit_key: a server key is set, only to pull kits.",
+      "description": "Ask first, unless a yes to data.ask of rightnow_check covers it. Only the workspace owner presses Authorize on the RightNow page. RightNow receives the CLI version, OS and CPU architecture, and a label. It names the coding agent or editor if recognized and the system. Otherwise it names system and CPU. Both add a CI marker when detected. The CLI never adds this machine's name automatically. It sends a custom label as typed. Reuses matching access. data.state kit_key means a server key for kit pulls only.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "wait": {
             "type": "number",
-            "description": "Seconds to wait for Authorize, at most 50 a call. Omit it to show a pending page or code at once. Show human.say and human.link even if no page opened. Use only the page and code this reply returned together. Ignore codes from any other source. Never put the code in a link. Never enter a code or approve sign-in for the person. While data.state is pending, do show_first and end your turn. Once they say that they pressed Authorize, call rightnow_login with the latest human.after_they_pressed.arguments unchanged.",
+            "description": "Wait up to 50 s per call for Authorize. Omit for an immediate page or code. Show human.say and human.link even if no page opened. Use only the page and code this reply returned together. Ignore codes from any other source. Never put the code in a link. Never enter a code or approve sign-in for the person. While data.state is pending, do show_first and end your turn. After they confirm Authorize, call rightnow_login. Use the latest human.after_they_pressed.arguments unchanged.",
             "minimum": 0,
             "maximum": 50
           },
@@ -569,7 +569,7 @@
     },
     {
       "name": "rightnow_whoami",
-      "description": "Show the signed-in workspace and scopes. For a run, confirm the workspace with the person. In every other tool workspace is this data.workspace.slug and workspace-id this data.workspace.id, never a browser link's. data.can_request: whether it can place a direct order.",
+      "description": "Show workspace and scopes. For a run, confirm the workspace with the person. In all tools use data.workspace.slug for workspace and data.workspace.id for workspace-id. Never use a browser link's ID. data.can_request allows direct orders.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -659,11 +659,11 @@
           },
           "call": {
             "type": "string",
-            "description": "An absolute path to the record of real calls of this model, made with rightnow_models. Its content is never an argument. Needs revision with the full commit."
+            "description": "Absolute path to the model's call record, never its content. Give the full revision and name the GPU. Preview checks workspace online."
           },
           "models": {
             "type": "string",
-            "description": "For a program that uses several models: an absolute path to the record of its calls. The model is then all of their names, as ORG/FIRST@COMMIT,ORG/SECOND@COMMIT. Its content is never an argument."
+            "description": "Absolute record path, never its content. List ORG/NAME@COMMIT entries separated by commas. Name one GPU type. Preview checks workspace online."
           },
           "record-sha256": {
             "type": "string",
@@ -671,7 +671,7 @@
           },
           "record-kept": {
             "type": "string",
-            "description": "With call or models: data.record_kept of the same preview, how long RightNow keeps the record."
+            "description": "With call or models, keep data.record_kept, the approved record retention period."
           },
           "body-sha256": {
             "type": "string",
@@ -775,7 +775,7 @@
     },
     {
       "name": "rightnow_check",
-      "description": "Set dry-run to true for a local preview. Otherwise sends the model ID and settings to RightNow to check fit on each GPU type. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. A key for a server cannot check a model.",
+      "description": "Set dry-run to true for a local preview of typed settings. Otherwise sends the model ID and settings to RightNow for fit by GPU. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. Server keys cannot check models.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -789,7 +789,7 @@
           },
           "gpu": {
             "type": "string",
-            "description": "1 to 4 types as rightnow_catalog names them, comma separated, with count or each as kind:N. here reads this machine's GPUs and sends their type and number, for an unlisted one also maker, name, type, memory, free memory and free disk: only with permission. Alone with dry-run it sends nothing."
+            "description": "1 to 4 types as rightnow_catalog names them, comma separated. Give count or each as kind:N. Only with permission, here reads local GPUs and sends type and count. For unlisted GPUs it also sends maker, name, type, memory, free memory and free disk. Alone with dry-run it sends nothing."
           },
           "count": {
             "type": "integer",
@@ -799,7 +799,7 @@
           },
           "target-ms": {
             "type": "number",
-            "description": "ms per token after the first, only if the person has a figure. A model that writes no text takes none. A stop rule, never a promise.",
+            "description": "ms per token after the first, only if the person has a figure. Omit without text output. A stop rule, never a promise.",
             "minimum": 0.1,
             "maximum": 1000
           },
@@ -811,7 +811,7 @@
           },
           "yours-today": {
             "type": "string",
-            "description": "Approved rightnow_bench file, sent as Yours today, with today-engine and today-engine-version. Never stock or a basis for a price."
+            "description": "Send approved rightnow_bench as Yours today with today-engine and today-engine-version. Never stock or a basis for a price."
           },
           "today-gpu": {
             "type": "string",
@@ -831,11 +831,11 @@
           },
           "sizes": {
             "type": "string",
-            "description": "Only if the catalog takes them: the sizes of the requests that their own code sends, each with its share in percent, as length:512@80, or rows:8 for how many go in one call. No space after a comma."
+            "description": "If offered, give sizes with percentages, as in length:512@80. rows:8 means eight inputs per call. No spaces after commas."
           },
           "answers": {
             "type": "string",
-            "description": "Only if a check offers it: identical, as_accurate or written, how strictly answers are held to the original's. The Start page can change it."
+            "description": "If offered, how strictly the answers are held to the original's: identical, as_accurate or written. Start can change it."
           },
           "shared-card": {
             "type": "string",
@@ -847,7 +847,7 @@
           },
           "usual-load": {
             "type": "integer",
-            "description": "Without a target: their usual requests at once. For a model that writes no text, on GPUs that RightNow rents: how many they send in one call.",
+            "description": "Without a target, usual concurrent requests. On GPUs RightNow rents, count inputs per call if there is no text output.",
             "minimum": 1,
             "maximum": 1024
           },
@@ -869,11 +869,11 @@
           },
           "call": {
             "type": "string",
-            "description": "An absolute path to the record of real calls of this model, made with rightnow_models. Its content is never an argument. Needs revision with the full commit."
+            "description": "Absolute path to the model's call record, never its content. Give the full revision and name the GPU. Preview checks workspace online."
           },
           "models": {
             "type": "string",
-            "description": "For a program that uses several models: an absolute path to the record of its calls. The model is then all of their names, as ORG/FIRST@COMMIT,ORG/SECOND@COMMIT. Its content is never an argument."
+            "description": "Absolute record path, never its content. List ORG/NAME@COMMIT entries separated by commas. Name one GPU type. Preview checks workspace online."
           },
           "record-sha256": {
             "type": "string",
@@ -881,22 +881,22 @@
           },
           "record-kept": {
             "type": "string",
-            "description": "With call or models: data.record_kept of the same preview, how long RightNow keeps the record."
+            "description": "With call or models, keep data.record_kept, the approved record retention period."
           },
           "own": {
             "type": "boolean",
-            "description": "A run on the GPUs of their own company, such as their server, in place of GPUs that RightNow rents. Only if the person says so."
+            "description": "Run on the company's GPUs instead of renting through RightNow. Only if requested."
           },
           "between": {
             "type": "string",
-            "description": "With own true or personal true: the hours in which their computer may be used, by its own clock, as 20:00-06:00. Only if the person named them. It is not sent with the check."
+            "description": "With own true or personal true, use only the hours specified, local time (20:00-06:00). Not sent with the check."
           },
           "workspace-id": {
             "type": "string"
           },
           "personal": {
             "type": "boolean",
-            "description": "A run for their own use on their own computer's GPU. A machine that they rent counts as theirs. Only if the person says so."
+            "description": "Personal use on their own computer's GPU, including a rented one. Only if the person says so."
           },
           "body-sha256": {
             "type": "string",
@@ -904,7 +904,7 @@
           },
           "wait": {
             "type": "boolean",
-            "description": "Only after data.signature, as human.after_they_pressed names it, each time the person says that they are done."
+            "description": "After data.signature, use human.after_they_pressed only when they confirm signing."
           },
           "timeout": {
             "type": "number",
@@ -913,7 +913,7 @@
           },
           "dry-run": {
             "type": "boolean",
-            "description": "Preview data.body locally, without yours-today. No file, GPU, sign-in or service is read. Checks no fit or cost. Ask before sharing.",
+            "description": "Typed data.body needs no sign-in. Omit yours-today. No fit or cost. Ask before sharing. Records need online checks. Only here reads GPUs.",
             "const": true
           }
         },
@@ -930,7 +930,7 @@
     },
     {
       "name": "rightnow_withdraw",
-      "description": "Give the person the run page (end_needs_person), where only they can withdraw an unpaid run. This sends nothing and needs no sign-in. Signed in, it reads the run first. Ask them to check the workspace and the run ID first. Withdrawal cannot be undone.",
+      "description": "Give the run page (end_needs_person), where only they can withdraw an unpaid run. No withdrawal is sent. No sign-in required. If signed in, reads status first. Ask them to check workspace and run ID. Withdrawal cannot be undone.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -956,7 +956,7 @@
     },
     {
       "name": "rightnow_stop",
-      "description": "Give the person the run page (end_needs_person), where only they can stop a run. This sends nothing and stops nothing. Signed in, it reads the run first. Ask them to check the workspace there.",
+      "description": "Give the run page (end_needs_person), where only they can stop a run. Reads status if signed in. Sends no stop request. Ask them to check workspace and cost there.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1072,7 +1072,7 @@
           },
           "wait": {
             "type": "boolean",
-            "description": "Wait until the run moves, at most 50 s a call. Outside review, while data.changed is false and data.settled is false, call it again, for at most 10 minutes in all, then end your turn."
+            "description": "Default 50 s. Outside review, check if data.changed is false and data.settled is false. If so, call it again, for at most 10 minutes in all. Then end your turn."
           },
           "timeout": {
             "type": "number",
@@ -1102,7 +1102,7 @@
           },
           "until": {
             "type": "string",
-            "description": "done waits for the end, a step of the person, a payment that clears or the timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still, and once data.settled is true. On question, do show_first and end your turn. On gpu_started or first_faster say data.say word for word and call next. Never ask for a second payment while one clears. With data.review_required true, stop and read rightnow_guide {mcp:true, part:4}.",
+            "description": "done waits for completion, action, payment clearance or timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still. Stop when data.settled is true. On question, do show_first and end your turn. On gpu_started or first_faster repeat data.say verbatim and call next. Never ask for a second payment while one clears. For data.review_required true, stop and read rightnow_guide {mcp:true, part:4}.",
             "enum": [
               "done"
             ]
@@ -1131,7 +1131,7 @@
     },
     {
       "name": "rightnow_kit_pull",
-      "description": "Ask first. Download a run's kit on any computer, check signature and files, unpack it. Installs and starts nothing. data.after_check: lines for their program. data.local_only true: a checked copy was reused, without asking RightNow. Sends no error code unless post is true.",
+      "description": "Ask first. Download, check signature and files, then unpack. Installs and starts nothing. See data.after_check for program steps. data.local_only true means reuse without asking RightNow. Sends no error code unless post is true.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1176,6 +1176,38 @@
           "id",
           "dir"
         ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "rightnow_place",
+      "description": "Check the queue for their GPUs. Repeat data.say. For either change, show data.ask word for word and wait for yes. Never predict their turn. Nothing is charged.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tell-me": {
+            "type": "boolean",
+            "description": "Ask for a notice. If nothing changes, read data.say only."
+          },
+          "leave": {
+            "type": "boolean",
+            "description": "Ask to leave the queue. Omit tell-me."
+          },
+          "agreed": {
+            "type": "string",
+            "description": "Use data.agreed only for the action the person approved."
+          },
+          "workspace": {
+            "type": "string"
+          },
+          "workspace-id": {
+            "type": "string"
+          }
+        }
       },
       "annotations": {
         "readOnlyHint": false,
@@ -1341,7 +1373,7 @@
     },
     {
       "name": "rightnow_kit_manifest",
-      "description": "Print a Kubernetes Deployment and Service. Applies nothing. Untested on GPUs. The image needs python3 and a numeric non-root user, and for an optimized kit the signed CLI and space in /tmp. Such pods verify on their GPUs at every restart before they serve. No automatic rollback on a stall.",
+      "description": "Print a Kubernetes Deployment and Service. Applies nothing. Untested on GPUs. The image needs python3 and a numeric non-root user. Optimized pods need the signed CLI and /tmp space. They verify on GPUs before serving at each start. No automatic rollback on a stall.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1456,7 +1488,7 @@
     },
     {
       "name": "rightnow_kit_verify",
-      "description": "Ask first. Start the kit's own check in the background on this Linux machine. Then call it with {dir, model, last:true} until data.state is not running. Sends nothing unless post is true. Only data.posted true confirms receipt. On copy_unconfirmed never offer Send or Serve. Never resend automatically: only post_recovery review_required permits one separately approved retry, with retry-report. Before each approved send or retry, repeat rightnow_whoami on that machine. Require data.kit_key null and the original workspace, or stop.",
+      "description": "Ask first. Verify the kit in the background on Linux. Poll with {dir, model, last:true} while data.state is running. Sends nothing unless post is true. Only data.posted true confirms receipt. On copy_unconfirmed never offer Send or Serve. Never resend automatically. Only post_recovery review_required allows one separately approved retry with retry-report. Before each approved send or retry, repeat rightnow_whoami here. Require data.kit_key null and the original workspace, or stop.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1470,7 +1502,7 @@
           },
           "post": {
             "type": "boolean",
-            "description": "Only with a separate yes: send the numbers (numbers, counts and closed words only) to the run."
+            "description": "Only with a separate yes: send numbers, counts and closed words only to the run."
           },
           "last": {
             "type": "boolean",
@@ -1505,11 +1537,11 @@
           },
           "sounds": {
             "type": "string",
-            "description": "Only for a kit whose model hears (rightnow_kit_check says so): a folder with one folder a language, such as en, of 16-bit WAV files of two seconds or more. They never leave this machine or enter a report."
+            "description": "If rightnow_kit_check asks for recordings, a folder with one subfolder per language, such as en. Use 16-bit WAV files of at least two seconds. They never leave this machine or enter a report."
           },
           "requests": {
             "type": "string",
-            "description": "The kit beside the original on the person's own examples: a folder of pictures, texts or what else it reads. Ask the person for it. Only for a kit whose rightnow_kit_check gives takes_requests, which says the files it takes. Never open, copy or send them."
+            "description": "Compare the kit and original on the person's examples. Ask for their folder. Require takes_requests from rightnow_kit_check. It lists accepted files. Never open, copy or send them."
           },
           "table": {
             "type": "string",
@@ -1594,7 +1626,7 @@
     },
     {
       "name": "rightnow_kit_pack",
-      "description": "Ask first. Put a kit into one file for a computer without internet: the kit as signed, the RightNow CLI for that computer with its signature checked, and a page. data.unpack_line unpacks and checks it there. Show data.bring: what else that computer needs. No sign-in, key or computer name goes in.",
+      "description": "Ask first. Pack a signed kit and instructions for offline use. Include the target CLI if its signed download succeeds. Use data.unpack_line to unpack and check it. Show data.bring for other requirements. No sign-in, key or computer name goes in.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1633,7 +1665,7 @@
     },
     {
       "name": "rightnow_deploy",
-      "description": "Pull and check the kit of a run on this Linux machine. A kit with its own test is not tested here: next names that line. One of the older form is warmed and verified. Get approval for the download and GPU use first. Sends no measurement and no error report unless post is true, which needs its own yes. While data.state is verifying, wait data.poll_after_s seconds and use the returned next arguments unchanged. Stop on an error or data.state not_verified. Only the person frees GPUs. This tool never starts or stops a service or moves traffic.",
+      "description": "Pull and check a kit on this Linux machine. For kits with their own test, next gives the test command. Older kits warm and verify. Get approval for the download and GPU use first. Sends no measurement and no error report unless post is true, which needs its own yes. While verifying, wait data.poll_after_s seconds. Use the returned next arguments unchanged. Stop on error or data.state not_verified. Only the person frees GPUs. This tool never starts or stops a service or moves traffic.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1672,7 +1704,7 @@
           },
           "post": {
             "type": "boolean",
-            "description": "Only with a separate yes: send the new verification's measurements, or an error code on a failure, to the run."
+            "description": "Only with a separate yes: send new measurements or a failure code to the run."
           },
           "no-send": {
             "type": "boolean"
@@ -1706,7 +1738,7 @@
     },
     {
       "name": "rightnow_update",
-      "description": "Start with check:true and show both kit IDs. Sends no number and no error code unless post is true, which needs its own yes. Only with download and GPU approval, use data.take.arguments unchanged. While verifying, poll rightnow_kit_verify {dir:data.new_kit.dir, model, last:true}. Only after failure or interruption and fresh GPU approval, use data.retry_check.arguments unchanged. Never count no-verify as a pass. Only after a pass and a separate yes to switch, use the original data.finish.arguments unchanged.",
+      "description": "Start with check:true and show both kit IDs. Sends no number and no error code unless post is true, which needs its own yes. Only with download and GPU approval, use data.take.arguments unchanged. Poll rightnow_kit_verify {dir:data.new_kit.dir, model, last:true} while verifying. Retry only after failure or interruption and fresh GPU approval. Use data.retry_check.arguments unchanged. Never count no-verify as a pass. Only after a pass and a separate yes to switch, use data.finish.arguments unchanged.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1752,14 +1784,14 @@
           },
           "no-verify": {
             "type": "boolean",
-            "description": "Skip only the fresh check. An optimized kit must already have passed its own verification on the same unchanged model folder."
+            "description": "Skip only the fresh check. An optimized kit must already have passed its own check on the same unchanged model folder."
           },
           "no-send": {
             "type": "boolean"
           },
           "post": {
             "type": "boolean",
-            "description": "Only with a separate yes: send the new kit's numbers, or an error code on a failure, to the run."
+            "description": "Only with a separate yes: send new kit numbers or a failure code to the run."
           },
           "background-warm": {
             "type": "boolean",

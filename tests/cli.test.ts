@@ -38,7 +38,7 @@ describe("the command line", () => {
     const r = run("kit", "pull", "--help", "--human");
     expect(r.code).toBe(0);
     const words = r.out.replace(/\s+/g, " ");
-    expect(words).toContain("HTTPS on port 443 to www.rightnowai.co for access, and to kits.rightnowai.co and storage.googleapis.com for the kit");
+    expect(words).toContain("HTTPS on port 443 to www.rightnowai.co for access. Downloads use kits.rightnowai.co and storage.googleapis.com.");
     expect(words).toContain("Keep the download link private.");
     expect(words).not.toMatch(/\*\.|[?&]X-Goog-/i);
   });
@@ -70,17 +70,19 @@ describe("the command line", () => {
     }
   });
 
-  test("version tells a person how to update rightnow itself; the bare --version stays the one line installers read", () => {
-    const plain = run("version");
-    expect(plain.code).toBe(0);
+  test("version names the command that updates, --human says how, and the bare --version stays the one line installers read", () => {
+    const plain = run("version"), { target } = versionData();
+    expect([plain.code, plain.out]).toEqual([0, `rightnow ${VERSION}\n${target ? `Built for ${target}.\n` : ""}To update: rightnow version --human\n`]);
+    const asked = run("version", "--human");
+    expect(asked.code).toBe(0);
     // The child runs the same bun with the same environment as this test, so its install line is this one.
     const { line, shell } = installExample();
-    expect(plain.out).toBe(`rightnow ${VERSION}\nFor Python, upgrade rightnow-cli with the same tool and environment.\nFor a standalone copy, run this${shell ? ` in ${shell}` : ""}.\n${line}\n`);
+    expect(asked.out).toBe(`rightnow ${VERSION}\nFor Python, upgrade rightnow-cli with the same tool and environment.\nFor a standalone copy, run this${shell ? ` in ${shell}` : ""}.\n${line}\n`);
     expect(run("--version").out).toBe(`rightnow ${VERSION}\n`);
   });
 
-  test("help: Usage, named groups with one short line each, every command's first word listed once", async () => {
-    const r = run("--help");
+  test("help all: Usage, named groups with one short line each, every command's first word listed once", async () => {
+    const r = run("help", "all");
     expect(r.code).toBe(0);
     const lines = r.out.trimEnd().split("\n");
     // Usage first, the one line under it, no version line above it and no footer under the options.
@@ -106,8 +108,8 @@ describe("the command line", () => {
     ]);
     // What the first screen no longer explains stands on the page of its command.
     const said = (...words: string[]) => run(...words, "--help").out.replace(/\s+/g, " ");
-    for (const line of ["--gpu here reads this machine's GPU type and count.", "The target, with --at-load:", "can it start, and its At most figure.", "Each preview starts fresh."]) expect(said("check")).toContain(line);
-    expect(said("version")).toContain("rightnow --version prints the same.");
+    for (const line of ["--gpu here reads this machine's GPU type and count.", "With --at-load, target ms per token after the first", "Check if a run can start and see At most.", "Each preview starts fresh."]) expect(said("check")).toContain(line);
+    expect(said("version")).toContain("rightnow --version prints just the version. The example includes upgrade steps.");
     expect(r.out).not.toContain(VERSION);
     expect(r.out).not.toContain("Add --json");
     const group = (title: string) => {
@@ -118,22 +120,26 @@ describe("the command line", () => {
     };
     // The check comes before the ask it checks. Its line names At most and the reason, never a fit check as a gate.
     expect(group("Commands:")).toEqual(["check", "optimize", "catalog", "deploy"]);
-    const commandWidth = Math.max(...lines.slice(lines.indexOf("Commands:") + 1, lines.indexOf("More:"))
+    const commandWidth = Math.max(...lines.slice(lines.indexOf("Commands:") + 1, lines.indexOf("Environment:"))
       .filter((line) => line.startsWith("  ")).map((line) => line.trim().split(/\s{2,}/)[0]!.length));
-    expect(lines).toContain("  " + "check".padEnd(commandWidth + 2) + "Check a model: can it start, and its At most figure.");
+    expect(lines).toContain("  " + "check".padEnd(commandWidth + 2) + "Check if a run can start and see At most.");
     expect(r.out).not.toMatch(/fit check|orders nothing/i);
-    expect(lines).toContain("  " + "setup".padEnd(commandWidth + 2) + "Set up the coding agents on this computer, and sign in.");
-    expect(group("Runs:")).toEqual(["runs", "run", "logs", "withdraw", "stop", ...(ownRunsOpen() ? ["connect"] : [])]);
+    expect(lines).toContain("  " + "setup".padEnd(commandWidth + 2) + "Set up coding agents on this computer, and sign in.");
+    expect(said("setup", "agent")).toContain("Claude Code setup checks your sign-in with RightNow, even in a dry run.");
+    expect(said("doctor")).toContain("Checks stay local unless you use --network.");
+    expect(said("doctor")).toContain("Use alone to list blocked service addresses. Sends no machine details.");
+    expect(said("detect")).toContain("Queries the engine. Sends nothing to RightNow.");
+    expect(said("detect")).toContain("Variable holding the key. Sends its value only to --url.");
+    expect(group("Runs:")).toEqual(["runs", "run", "logs", "withdraw", "place", "stop", ...(ownRunsOpen() ? ["connect"] : [])]);
     expect(group("Kits:")).toEqual(["kit", "update"]);
     expect(group("Onboarding:")).toEqual(["setup"]);
     expect(group("Measure:")).toEqual(["doctor", "bench"]);
     expect(group("Configuration:")).toEqual(["login", "whoami", "logout", "guide", "mcp"]);
-    expect(lines.slice(lines.indexOf("More:"), lines.indexOf("Options:") - 1)).toEqual([
-      "More:",
-      "  gpu-test, detect, brief, shape, models, trace, profile, completion, version",
-      "  Help on one: rightnow COMMAND --help",
-      "  Environment: rightnow help environment",
-    ]);
+    // What the page of one command and the page of the environment say stands here once more, so this page leaves out nothing.
+    expect(group("Also:").filter(name => /^[a-z]/.test(name!))).toEqual(expect.arrayContaining(["gpu-test", "detect", "brief", "shape", "models", "trace", "profile", "completion", "version"]));
+    const variables = run("help", "environment").out.trimEnd().split("\n");
+    expect(r.out).toContain(variables.slice(variables.indexOf("Environment:")).join("\n"));
+    expect(lines.slice(lines.indexOf("More:"), lines.indexOf("Options:") - 1)).toEqual(["More:", "  Help on one: rightnow COMMAND --help"]);
     // --human is the way back to text in a coding agent's shell.
     expect(lines.slice(lines.indexOf("Options:"))).toEqual([
       "Options:",
@@ -187,8 +193,10 @@ describe("the command line", () => {
 
   test("deploy help separates interactive start from a verified kit under a process manager", () => {
     const deploy = find(["deploy"])!.cmd;
+    const id = "For a first download, use the full run ID with a server key or the first 8 characters without one.";
     for (const columns of [32, 40, 80]) {
       const text = commandHelp(deploy, columns).replace(/\s+/g, " ");
+      expect(text).toContain(id);
       expect(text).toContain("--start requires your own terminal, even with --yes.");
       expect(text).toContain("process manager");
       expect(text).toContain("verified kit and model folders");
@@ -198,6 +206,7 @@ describe("the command line", () => {
     const json = JSON.parse(run("deploy", "--help", "--json").out);
     expect(json.command).toBe("help");
     expect(json.data.commands[0].words).toEqual(["deploy"]);
+    expect(json.data.commands[0].params.find((p: { name: string }) => p.name === "id").description).toBe(id);
     expect(json.data.commands[0].params.some((p: { name: string }) => p.name === "run")).toBe(false);
   });
 
@@ -212,13 +221,13 @@ describe("the command line", () => {
       "Commands:",
       "  pull      Download a kit and check its signature and every file.",
       "  status    Show the current and previous kits in a local kit home.",
-      "  check     Check a pulled kit, and whether it fits this machine.",
+      "  check     Check the kit's files and compatibility.",
       "  warm      Run the kit's warm step once, before traffic.",
-      "  verify    Test on your own GPUs that the kit is faster and its answers hold.",
-      "  serve     Run the engine with the kit, in the foreground.",
-      "  rollback  Go back from the kit to your own engine.",
+      "  verify    Compare answers and speed on your GPUs with and without the kit.",
+      "  serve     Serve the kit in the foreground.",
+      "  rollback  Return to your own engine.",
       "  manifest  Print a Kubernetes Deployment and Service for the kit.",
-      "  pack      Put a kit into one file for a computer without internet.",
+      "  pack      Pack a kit for offline use.",
       "",
       "Help on one: rightnow kit pull --help",
     ]);
@@ -283,29 +292,30 @@ describe("the command line", () => {
     expect(r.out.trimEnd().split("\n")).toEqual([
       "Usage: rightnow run [OPTIONS] RUN_ID",
       "",
-      "  Show one run: its state, result, kit and page.",
+      "  Show a run's state, result, kit and page.",
+      "  RUN_ID can be an ID's first eight characters, or last for the newest run.",
       "  To resume, use the same run ID, workspace slug and workspace ID.",
       "",
       "Options:",
-      "  --watch                    Follow the run and its kit.",
-      "                             The kit is in the run's price.",
+      "  --watch                    Follow the run and its kit, included in the price.",
       "                             Use separately from --wait, --until and --timeout.",
-      "                             Ctrl-C stops local updates.",
-      "  --wait                     Wait until the run moves, then print it.",
-      "  --until done               With --wait, follow the run to the end.",
-      "                             Returns early for a new Start or payment step",
-      "                             or when the time limit is reached.",
-      "  --timeout SECONDS          Default wait is 10 minutes for one change",
-      "                             or 24 hours with --until done.",
+      "                             Ctrl-C stops updates, leaving the run active.",
+      "  -w, --wait                 Print the run when it changes.",
+      "  --until done               With --wait, follow until completion, Start,",
+      "                             payment or timeout.",
+      "  --timeout SECONDS          Default 10 minutes per change or 24 hours with",
+      "                             --until done in your terminal.",
       "  --status-only              Review the state without links or actions.",
       "                             Use without --watch, --wait, --until,",
       "                             --timeout or --open.",
       "  --open                     Open the run's page in this computer's browser.",
+      "Workspace:",
       "  --workspace SLUG           The workspace this must run in, by its slug.",
       "  --workspace-id ID          Match the ID under workspace from",
       "                               rightnow whoami --json",
       "                             The browser link can use a different ID.",
       "                             With --workspace, both must match.",
+      "Resume:",
       "  --save-resume NAME         Save this read for 30 days or until sign-out.",
       "                             Keep both workspace values and all checks.",
       "                             Use your own terminal without --wait or --watch.",
@@ -314,6 +324,7 @@ describe("the command line", () => {
       "  --agent-config             With --resume, print one MCP entry for status.",
       "                             Keep it private. It includes the run ID, workspace",
       "                             ID, slug and checks. No settings are written.",
+      "Original checks:",
       "  --revision COMMIT          Check the original model commit on this run.",
       "                             Use all 40 lowercase hexadecimal characters.",
       "                             Keep this option when resuming.",
@@ -321,16 +332,17 @@ describe("the command line", () => {
       "                             Checks the selected model locally on this run.",
       "  --run-page-sha256 SHA256   Keep this value from the original run command.",
       "                             A changed or missing run page stops this read.",
-      "  --run-settings VALUE       Keep this value when you resume. It checks the",
-      "                             settings already seen on this run.",
+      "  --run-settings VALUE       Keep this check of the original run settings.",
+      "Wait progress:",
       "  --question-shown ID        With --wait, keep this value from the line that",
-      "                             named it. That question was shown already.",
-      "  --told WORD                With --wait --until done, keep this value from the",
-      "                             line that named it. That news was told already.",
-      "  --heard NUMBER             With --wait --until done, keep this value from the",
-      "                             line that named it. News up to it was told.",
-      "  --news-exit 0              With --wait --until done, end with 0 at news of a",
-      "                             run that goes on.",
+      "                             named it.",
+      "  --told WORD                With --wait --until done, keep this value",
+      "                             from the line that named it.",
+      "  --heard NUMBER             With --wait --until done, keep this value",
+      "                             from the line that named it.",
+      "  --news-exit 0              With --wait --until done, end with 0 at news",
+      "                             of a run that goes on.",
+      "Output and profile:",
       "  --profile PROFILE          Match the name set in RIGHTNOW_PROFILE.",
       "  --json                     One JSON document on stdout, for agents.",
       "  -h, --help                 Show this message and exit.",
@@ -348,7 +360,7 @@ describe("the command line", () => {
     expect(run("bench", "--help").out.split("\n")[0]).toBe("Usage: rightnow bench [OPTIONS] --url URL --model NAME");
     expect(run("kit", "serve", "--help").out.split("\n")[0]).toBe("Usage: rightnow kit serve [OPTIONS] KIT_DIR [-- ENGINE_ARGS]...");
     // The flag that skips the serving-GPU check keeps its caveat, and MODEL there is the variable, not a model id.
-    for (const words of [["kit", "warm"], ["kit", "verify"], ["update"]]) {
+    for (const words of [["kit", "warm"], ["kit", "verify"], ["kit", "serve"], ["update"]]) {
       const out = run(...words, "--help").out;
       expect(out, words.join(" ")).toContain("Pass it only when no engine serves on these GPUs.");
       expect(out, words.join(" ")).toContain("(else the MODEL environment variable)");
@@ -359,18 +371,20 @@ describe("the command line", () => {
     expect(update).toContain("  For Python, upgrade rightnow-cli with the same tool and environment.");
     const heading = `  For a standalone copy, run this${inShell ? ` in ${inShell}` : ""}.`;
     expect(update.slice(update.indexOf(heading), update.indexOf(heading) + 2)).toEqual([heading, `  ${installer}`]);
-    // An order needs --count unless each --gpu entry carries its own: its Usage line names it, and so does its help under --count.
+    // An order needs --count unless --gpu here reads it or each entry carries its own: its Usage line names it, and so does its help under --count.
     for (const word of ["optimize", "check"]) {
       const lines = run(word, "--help").out.split("\n");
       expect(lines[0], word).toBe(`Usage: rightnow ${word} [OPTIONS] MODEL --gpu KIND --count N`);
       // On the machine with the GPUs, here reads this machine's own.
       expect(lines.find((l) => l.startsWith("  --gpu KIND ")), word).toContain("or here for this machine's");
+      const gpu = lines.join(" ").replace(/\s+/g, " ");
+      expect(gpu, word).toContain("--gpu here reads this machine's GPU type and count.");
+      expect(gpu, word).toContain("For an unlisted GPU a check also sends maker, name, type, memory, free memory and free disk.");
       const at = lines.findIndex((l) => l.startsWith("  --count N "));
-      const column = lines[at]!.indexOf("How");
-      expect(lines.slice(at, at + 3).map((l) => l.slice(column)), word).toEqual([
-        "How many GPUs of that type.",
-        "Needed unless each --gpu entry has its own,",
-        "such as --gpu b200:1,h200:2.",
+      const column = lines[at]!.indexOf("GPUs per type.");
+      expect(lines.slice(at, at + 2).map((l) => l.slice(column)), word).toEqual([
+        "GPUs per type. Required unless you use here",
+        "or give each count, as in --gpu KIND:1,OTHER:2.",
       ]);
       expect(lines[at + 1]!.slice(0, column).trim(), word).toBe("");
     }
@@ -380,6 +394,11 @@ describe("the command line", () => {
       const lines = commandHelp(c, 80).split("\n");
       const name = c.words.join(" ");
       expect(lines[0]!.startsWith(`Usage: rightnow ${name} [OPTIONS]`), name).toBe(true);
+      if (name === "check") {
+        const page = lines.join(" ").replace(/\s+/g, " ");
+        expect(page).toContain("For gpu: named_by_person, least_that_fits, their_own.");
+        expect(page).toContain("Typed settings need no sign-in or file. Nothing is sent.");
+      }
       if (name === "stop" || name === "withdraw") {
         expect(lines.filter(l => l.trim() === "rightnow whoami --json"), name).toHaveLength(1);
         expect(lines.some(l => l.trim() === "Match the ID under workspace from"), name).toBe(true);
@@ -395,7 +414,7 @@ describe("the command line", () => {
         } else expect(l.length, `${name}: ${l}`).toBeLessThanOrEqual(80);
         expect(l, name).not.toMatch(/[;–—`]|\bdata\.|\bhuman\.|\bthe person\b/u);
         if (l.trim() === "rightnow whoami --json") {
-          expect(["check", "optimize", "run", "runs", "logs", "stop", "withdraw", "kit pull", "kit pack", "deploy", "profile save"]).toContain(name);
+          expect(["check", "optimize", "run", "runs", "logs", "stop", "withdraw", "place", "kit pull", "kit pack", "deploy", "profile save"]).toContain(name);
           expect(lines.some((row) => row.trimStart().startsWith("--workspace-id ID ")), name).toBe(true);
         } else if (name === "withdraw" && l.includes("--json") && l !== json) {
           expect(l).toContain("Agents, pipes and --json only return the run page.");
@@ -516,10 +535,9 @@ describe("the command line", () => {
     expect(h.out.trimEnd().split("\n")).toEqual([
       "Usage: rightnow mcp [OPTIONS]",
       "",
-      "  Serve commands to a coding agent over MCP.",
-      "  Your host starts it over stdio. The tool list comes in one reply.",
-      "  It names the tools from the check to the kit. Add --all for every tool.",
-      "  Look for guide steps in your host's resources.",
+      "  Serve CLI tools over MCP.",
+      "  Your host starts it over stdio. One reply lists tools from check to kit.",
+      "  Find guide steps in host resources.",
       "  Prompts include rightnow_plan, rightnow_continue and rightnow_review_kit.",
       "  Choosing a prompt grants no permission to act.",
       "  Multiple installs? Use this CLI's full path in place of rightnow.",
@@ -531,27 +549,22 @@ describe("the command line", () => {
       "  rightnow setup agent --target codex",
       "",
       "Options:",
-      "  --config           Print the MCP entry for an agent's host, then exit. Starts",
-      "                     no server. It names this binary by its full path, or from",
-      "                     npm the rightnow command (on Windows through cmd). Use",
-      "                     --human to put mcpServers at the top level. With --json or",
-      "                     automatic JSON output in an agent shell, read",
-      "                     data.mcpServers. Codex config.toml needs TOML. Do not paste",
-      "                     this JSON there.",
-      "  --all              List every command as a tool, those for the log, separate",
-      "                     kit steps and traces too. Without it, a tool that is not",
-      "                     listed answers only if it just reads.",
+      "  --config           Print the host entry and exit without starting a server. It",
+      "                     uses this CLI's full path, or rightnow for npm (via cmd on",
+      "                     Windows). With --human, read mcpServers at the top level.",
+      "                     For --json or automatic JSON, read data.mcpServers. Codex",
+      "                     config.toml needs TOML. Never paste JSON there.",
+      "  --all              List all tools, including logs, kit steps and traces. By",
+      "                     default, only read-only calls work for unlisted tools.",
       "  --version-only     Offer only rightnow_version. Use it to check the connection",
       "                     without signing in.",
-      "  --plan-only        Offer only rightnow_version and rightnow_check_preview.",
-      "                     Preview locally. No sign-in, file or GPU lookup. In Codex,",
-      "                     keep --plan-only in args and list only these two tools in",
-      "                     enabled_tools.",
-      "  --read-only        Offer only the tools that read. None signs in, orders,",
-      "                     downloads, measures, starts or changes anything. An",
-      "                     existing sign-in is used to read runs and kits.",
-      "  --run-only RUN_ID  Read one run with your sign-in. For the required workspace",
-      "                     and optional checks, use --run-only --help.",
+      "  --plan-only        Offer only rightnow_version and rightnow_check_preview. No",
+      "                     sign-in, file or GPU lookup. In Codex, keep --plan-only in",
+      "                     args and only these tools in enabled_tools.",
+      "  --read-only        Use the current sign-in to read runs and kits. No sign-in,",
+      "                     orders, downloads, measurements, starts or changes.",
+      "  --run-only RUN_ID  Read one run with your sign-in. See --run-only --help for",
+      "                     workspace requirements and checks.",
       "  --json             One JSON document on stdout, for agents.",
       "  -h, --help         Show this message and exit.",
       "",
@@ -567,13 +580,13 @@ describe("the command line", () => {
       exit: 0,
       data: {
         name: "mcp",
-        summary: "Serve commands as tools to a coding agent over MCP (stdio): those of the way from the check to the kit, or with --all every one. Both offer guide steps and prompts to plan, check a run or review a saved kit result.",
+        summary: "Serve CLI tools over MCP (stdio). The default list covers checks through kits. Use --all for all tools. Both include guide steps and prompts for plans, runs and saved kit results.",
         flags: [
-          { name: "config", description: "Print the MCP entry for an agent's host, then exit. Starts no server. It names this binary by its full path, or from npm the rightnow command (on Windows through cmd). Use --human to put mcpServers at the top level. With --json or automatic JSON output in an agent shell, read data.mcpServers. Codex config.toml needs TOML. Do not paste this JSON there." },
-          { name: "all", description: "List every command as a tool, those for the log, separate kit steps and traces too. Without it, a tool that is not listed answers only if it just reads." },
+          { name: "config", description: "Print the host entry and exit without starting a server. It uses this CLI's full path, or rightnow for npm (via cmd on Windows). With --human, read mcpServers at the top level. For --json or automatic JSON, read data.mcpServers. Codex config.toml needs TOML. Never paste JSON there." },
+          { name: "all", description: "List all tools, including logs, kit steps and traces. By default, only read-only calls work for unlisted tools." },
           { name: "version-only", description: "Offer only rightnow_version. Use it to check the connection without signing in." },
-          { name: "plan-only", description: "Offer only rightnow_version and rightnow_check_preview. Preview locally. No sign-in, file or GPU lookup. In Codex, keep --plan-only in args and list only these two tools in enabled_tools." },
-          { name: "read-only", description: "Offer only the tools that read. None signs in, orders, downloads, measures, starts or changes anything. An existing sign-in is used to read runs and kits." },
+          { name: "plan-only", description: "Offer only rightnow_version and rightnow_check_preview. No sign-in, file or GPU lookup. In Codex, keep --plan-only in args and only these tools in enabled_tools." },
+          { name: "read-only", description: "Use the current sign-in to read runs and kits. No sign-in, orders, downloads, measurements, starts or changes." },
           { name: "run-only", description: expect.stringContaining("rightnow_run_status") },
           ...["workspace", "workspace-id", "revision", "run-model-sha256", "run-page-sha256", "run-settings"].map(name =>
             ({ name, description: expect.stringContaining("--run-only") })),

@@ -76,10 +76,10 @@ describe("the CLI in an agent's shell", () => {
     expect(JSON.parse(r.out).error.message).toBe("--human and --json do not go together.");
   });
 
-  test("with neither variable set, version prints the plain text: the version, then how to update rightnow itself", () => {
-    const r = run(["version"]);
+  test("with neither variable set, version prints the version, what it is built for and the command that says how to update", () => {
+    const r = run(["version"]), { target } = versionData();
     expect(r.code).toBe(0);
-    expect(r.out).toBe(versionText);
+    expect(r.out).toBe(`rightnow ${VERSION}\n${target ? `Built for ${target}.\n` : ""}To update: rightnow version --human\n`);
     expect(() => JSON.parse(r.out)).toThrow();
   });
 });

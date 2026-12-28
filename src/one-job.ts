@@ -7,6 +7,7 @@ import { atLoad } from "./core/load.ts";
 import { KIT_IN_PRICE, NO_KIT_LINES, usd, type KitPayment } from "./core/money.ts";
 import type { Next } from "./core/output.ts";
 import { diskShort, diskShortSay, type DiskShort } from "./disk.ts";
+import { whenHere } from "./core/clock.ts";
 import { halfNamed, sized, typedKind, type ListedGpu } from "./gpu-spelling.ts";
 import { countWords, insteadFor, insteadWords, readInstead } from "./offer.ts";
 import { GATED } from "./signature.ts";
@@ -46,16 +47,28 @@ export interface Target {
 /** The N of kind:N, read as --count is read: whole digits only, so 0x10, 1e1, 0b11, +2 and 2.0 are no count. */
 const COUNT_DIGITS = /^[0-9]{1,9}$/;
 
+function gpuParts(gpuArg: string): string[] {
+  // PowerShell can hand an unquoted comma list to an npm launcher as one word with spaces.
+  const spaced = gpuArg.trim().split(/\s+/);
+  return (spaced.length > 1 && spaced.every(x => /^[^\s,:]+:[0-9]+$/.test(x)) ? spaced : gpuArg.split(",")).map(x => typedKind(x.trim().toLowerCase()));
+}
+
+const longLabel = (kind: string): boolean => kind.length > 32 && /^[a-z0-9][a-z0-9_-]*$/.test(kind);
+
+/** Keep each whole driver label and its count for the catalog lookup before validating the outgoing kinds. */
+export function longGpuChoices(arg: string): { parts: string[]; names: string[] } | null {
+  if (arg.length <= 32) return null;
+  const parts = gpuParts(arg), names = parts.map(part => part.split(":")[0]!).filter(longLabel);
+  return names.length && parts.length <= MAX_REQUEST_CHOICES ? { parts, names } : null;
+}
+
 /**
  * --gpu as one kind or several: "b200", "b200,h200" (each with --count), or "b200:1,h200:2". Each kind once, at most
  * four. One kind with no target and no Yours today is today's order, sent as gpu_kind and gpu_count. A count is given
  * one way: --count, or kind:N, never both, so no count typed is ever dropped.
  */
 export function candidatesOf(gpuArg: string, count: number | undefined): Candidate[] {
-  // PowerShell hands an unquoted comma list to an npm launcher as one word with spaces. Only pairs with their own
-  // counts are read back: a name with a space in it is a device name, never two GPU types.
-  const spaced = gpuArg.trim().split(/\s+/);
-  const parts = (spaced.length > 1 && spaced.every((x) => /^[^\s,:]+:[0-9]+$/.test(x)) ? spaced : gpuArg.split(",")).map((x) => typedKind(x.trim().toLowerCase()));
+  const parts = gpuParts(gpuArg);
   if (parts.includes("")) throw usage("Empty GPU choice.", "Fill in the missing GPU type or remove the extra comma.");
   if (parts.length > MAX_REQUEST_CHOICES) throw usage(`--gpu takes one to ${MAX_REQUEST_CHOICES} GPU types, comma separated, such as b200,h200.`);
   if (count !== undefined && parts.some((x) => x.includes(":"))) {
@@ -68,6 +81,9 @@ export function candidatesOf(gpuArg: string, count: number | undefined): Candida
     const fields = part.split(":");
     if (fields.length > 2) throw usage("--gpu takes each GPU type as kind or kind:N, such as b200 or b200:2.");
     const [kind, c] = fields;
+    // A computer's own whole name for its GPU can be longer than any type. Nothing of it is dropped here: a word behind a number can be another card.
+    if (kind && longLabel(kind)) throw usage("RightNow has a shorter name for that GPU, and --gpu takes that one.",
+      "rightnow catalog lists each one. On the computer that has the GPU, --gpu here reads it by itself.");
     if (!kind || !GPU_KIND.test(kind)) throw usage("--gpu takes GPU types as RightNow names them, such as b200, or b200:2 with its count.",
       "Use a short name without spaces. With a sign-in, rightnow catalog lists each one. In PowerShell, quote a comma list.");
     const n = c === undefined ? count : COUNT_DIGITS.test(c) ? Number(c) : undefined;
@@ -407,11 +423,8 @@ export function readQuote(v: unknown): Quote | null {
   return quote.hold_cents === null && quote.unpriced === null && quote.ends_by === null ? null : quote;
 }
 
-/** A time as a person reads it: its date and minute in UTC. */
-export const utcWords = (t: string): string => {
-  const d = new Date(t);
-  return Number.isNaN(d.getTime()) ? t : `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC`;
-};
+/** A time as a person reads it (core/clock.ts whenHere). */
+export const utcWords = (t: string): string => whenHere(t);
 
 /** A fit verdict as a person reads it. */
 const FIT_WORDS: Readonly<Record<CandidateAnswer["fit"]["verdict"], string>> = {
@@ -477,7 +490,8 @@ export function atMostRows(quote: Quote | null, runCents: number | null = null, 
  * word, but not behind letters that cannot be (an RTX PRO 6000). The JSON keeps RightNow's own word.
  */
 export const gpuName = (kind: string | null): string => (kind === null ? "?" : kind.split("_").map((part, _, all) =>
-  all.length > 1 && /^[a-z]*[aeiou][a-z]*$/.test(part) && !/^[b-df-hj-np-tv-z]+$/.test(all[0]!) ? part[0]!.toUpperCase() + part.slice(1) : part.toUpperCase()).join(" "));
+  all.length > 1 && /^[a-z]*[aeiou][a-z]*$/.test(part) && !/^[b-df-hj-np-tv-z]+$/.test(all[0]!) ? part[0]!.toUpperCase() + part.slice(1) : part.toUpperCase()).join(" ")
+  .replace(/\bpcie\b/gi, "PCIe").replace(/\blaptop\b/gi, "Laptop"));
 
 export { usd };
 
@@ -544,7 +558,7 @@ const PLACE_NAME: Readonly<Record<Place["where"], string>> = { ours: "our GPUs",
 const CLOSED_WORDS: Readonly<Record<NonNullable<Place["why"]>, string>> = {
   not_rented: "RightNow has no GPU of this type to rent",
   in_development: "No run of this setup starts on your own GPUs today",
-  kind_in_development: "No run of this model starts there today. Another model can start on these GPUs",
+  kind_in_development: "No run of this model, or of one like it, starts there today. A quite different model can start on these GPUs",
   awaits_first_run: "This GPU has its price. It waits for its first proven run on our side, so no run starts there today",
   paused: "New runs there are paused",
   unknown: "No run starts there now",
@@ -579,7 +593,7 @@ export function placeWords(p: Place, hidden = NOT_SHOWN, asked?: string | null, 
     return `This model needs ${count}x ${gpuName(gpu)}${over(way)}${there}${total}${shut(way)}`;
   }
   // A closed place without a total has none for anybody, so none is called hidden there.
-  const total = p.at_most_cents === undefined || !p.open && p.at_most_cents === null ? null : p.at_most_cents === null ? hidden : `at most ${usd(p.at_most_cents)}${over(p)}${p.where === "theirs" ? ", no GPU charge" : ""}`;
+  const total = p.at_most_cents === undefined || !p.open && p.at_most_cents === null ? null : p.at_most_cents === null ? hidden : `at most ${usd(p.at_most_cents)}${over(p)}${p.where === "theirs" ? ", your GPU time is free" : ""}`;
   return [total, p.may_fit ? `It may not fit on ${asked && count ? `${count}x ${gpuName(asked)}` : "these GPUs"}${p.fits_from === undefined ? "" : `. ${p.fits_from} are enough`}` : null, p.open ? null : closedWords(p, asked, count, going),
     // Behind the no, so that nobody reads it as an offer.
     p.would_be_cents === undefined ? null : `It would cost at most ${usd(p.would_be_cents)}`].filter(x => x !== null).join(". ");
@@ -618,9 +632,9 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   gpus_unproven: "this run needs another GPU type",
   multi_gpu: "this run does not split the model across these GPUs",
   compare: "this run does not compare GPU types",
-  // One fact true of every cause RightNow names not_text or speech for (words, 21 Dec), with no kind named.
-  not_text: "its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time",
-  speech: "its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time",
+  // One fact true of every cause RightNow names not_text or speech for, with no kind named: runs of every kind start.
+  not_text: "no run can start from these model files",
+  speech: "no run can start from these model files",
   architecture: "this run could not use this model's configuration",
   quantized: fileFact("quantized"),
   // Either category can describe more than one failure in the model files.

@@ -9,14 +9,22 @@
  *   dim     next labels   "Next:" and "Then run:", leaving the command plain
  *   bold    help          headings, action labels and row names
  *
+ * A person's list of runs (runs-list.ts) paints the sign and the word of a state alone, with two colours more, so that
+ * every state has its own: cyan for a run that works, magenta for one that was stopped. See RUN_COLOURS.
+ *
  * Commands write plain text with the marks below; emit paints it (output.ts). The old Windows console cannot draw the
- * marks, so it gets plain characters instead.
+ * marks, so it gets plain characters instead, and so does a terminal whose locale names another character set than UTF-8.
  */
 
 export interface Marks { done: string; wait: string; failed: string; going: string }
 
+/** The first of these that is set decides, as every program there reads it. None set says nothing of the terminal, and most containers set none. */
+const otherLetters = (env: Record<string, string | undefined>): boolean => {
+  const locale = env.LC_ALL || env.LC_CTYPE || env.LANG;
+  return !!locale && !/utf-?8/i.test(locale);
+};
 export function marks(env: Record<string, string | undefined> = process.env, platform: string = process.platform): Marks {
-  return platform === "win32" && !env.WT_SESSION
+  return (platform === "win32" ? !env.WT_SESSION : otherLetters(env))
     ? { done: "+", wait: "*", failed: "x", going: "-" }
     : { done: "✓", wait: "●", failed: "✗", going: "○" };
 }
@@ -24,6 +32,25 @@ export function marks(env: Record<string, string | undefined> = process.env, pla
 /** Colour only on a real terminal: not in a pipe, not with NO_COLOR, not on TERM=dumb. */
 export function colourOn(tty: boolean, env: Record<string, string | undefined> = process.env): boolean {
   return tty && (env.NO_COLOR === undefined || env.NO_COLOR === "") && env.TERM !== "dumb";
+}
+
+/**
+ * How a run stands, at one look: it works, it waits for its owner, it waits for us or its turn, and how it ended. The sign says
+ * it alone, for a terminal without colour. One word of a state has one sign.
+ */
+export type RunSign = "works" | "yours" | "waits" | "gain" | "without" | "stopped" | "failed";
+export const runSigns = (m: Marks): Readonly<Record<RunSign, string>> => {
+  const plain = m.done === "+";
+  return { works: plain ? ">" : "◐", yours: m.wait, waits: plain ? "." : "·", gain: m.done, without: m.going, stopped: plain ? "#" : "■", failed: m.failed };
+};
+/** The colour of each. A run that ended without a gain has none: that is an outcome, and nothing that somebody has to look at. */
+const RUN_COLOURS: Readonly<Record<RunSign, string | null>> = { works: "36", yours: "33", waits: "2", gain: "32", without: null, stopped: "35", failed: "31" };
+/** Its sign, which begins the line, and the word of its state, where it stands. The ID and the model stay plain to read and to copy. */
+export function paintSign(line: string, sign: RunSign, word?: { at: number; length: number }): string {
+  const code = RUN_COLOURS[sign];
+  if (code === null) return line;
+  const rest = word ? line.slice(1, word.at) + wrap(code, line.slice(word.at, word.at + word.length)) + line.slice(word.at + word.length) : line.slice(1);
+  return wrap(code, line.slice(0, 1)) + rest;
 }
 
 const SGR = { done: "32", person: "33", failed: "31", dim: "2", bold: "1" } as const;
@@ -41,7 +68,7 @@ export function paintHelp(text: string, on: boolean): string {
     }
     if (rows) {
       // Keys start two spaces in. A command is followed by the column gap, a flag may take an argument.
-      return line.replace(/^  ((?:-h, )?--[a-z][\w-]*(?= |$)|[a-z][\w-]*(?=  |$)|[A-Z][A-Z_0-9]*(?==)|\d+(?=  |$))/, (_, key) => "  " + wrap(SGR.bold, key));
+      return line.replace(/^  ((?:-[a-z], )?--[a-z][\w-]*(?= |$)|[a-z][\w-]*(?=  |$)|[A-Z][A-Z_0-9]*(?==)|\d+(?=  |$))/, (_, key) => "  " + wrap(SGR.bold, key));
     }
     return line.replace(/^(  )?(Usage:|Set up:|Today:|Guide:|Plan:|Account:|Preview:|Sign in:|Check:|Agent:|Resume:|Help on one:|Environment:)(?= |$)/, (_, indent, label) => (indent ?? "") + wrap(SGR.bold, label));
   }).join("\n");
@@ -62,13 +89,15 @@ export function boldLine(s: string, on: boolean): string {
 
 /**
  * Paints the lines a command wrote, by what each one starts with. Nothing else is coloured, so a colour always means
- * the same thing.
+ * the same thing. `own`: lines that the command painted itself, by their plain words.
  */
-export function paintLines(text: string, on: boolean, m: Marks = marks()): string {
+export function paintLines(text: string, on: boolean, m: Marks = marks(), own?: ReadonlyMap<string, string>): string {
   if (!on) return text;
   return text
     .split("\n")
     .map((line) => {
+      const painted = own?.get(line);
+      if (painted !== undefined) return painted;
       const t = line.trimStart();
       if (t.startsWith(`${m.done} `)) return wrap(SGR.done, line);
       if (t.startsWith(`${m.failed} `)) return wrap(SGR.failed, line);

@@ -11,7 +11,7 @@
  * `build` writes over the version and the pinned key of the checkout it runs in, so it asks for DRY_RELEASE=1.
  */
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { SSH_SIG_FILE, sshSign } from "./ssh-signature.ts";
@@ -58,47 +58,59 @@ function build(): void {
   writeFileSync(join(dist, "..", "tmp-dry-release.json"), JSON.stringify({ from, next }) + "\n");
 }
 
+/** The packages of a release: what npm and pip read of each one, and which file it is. */
+export interface Shelf {
+  tarballs: { file: string; pkg: { name: string } & Record<string, unknown>; shasum: string; integrity: string }[];
+  wheels: { file: string; sha256: string }[];
+}
+
+export function shelfOf(folder: string): Shelf {
+  const files = (kind: string, end: string) => readdirSync(join(folder, kind)).filter((f) => f.endsWith(end));
+  return {
+    tarballs: files("npm", ".tgz").map((file) => {
+      const p = Bun.spawnSync(["tar", "-xzOf", join(folder, "npm", file), "package/package.json"]);
+      if (p.exitCode !== 0) throw new Error(`${file} holds no package.json`);
+      const bytes = readFileSync(join(folder, "npm", file));
+      return { file, pkg: JSON.parse(p.stdout.toString()), shasum: hash("sha1", bytes), integrity: `sha512-${hash("sha512", bytes, "base64")}` };
+    }),
+    wheels: files("pypi", ".whl").map((file) => ({ file, sha256: hash("sha256", readFileSync(join(folder, "pypi", file))) })),
+  };
+}
+
 /** What npm asks a registry for a package: the public one's answer, with this version in front. */
-export async function packument(name: string, next: string, tarballs: Map<string, { file: string; pkg: Record<string, unknown> }>, at: string): Promise<unknown> {
-  const mine = tarballs.get(name);
+export async function packument(name: string, next: string, shelf: Shelf, at: string): Promise<unknown> {
+  const mine = shelf.tarballs.find((t) => t.pkg.name === name);
   if (!mine) return null;
   const answer = await fetch(`https://registry.npmjs.org/${name.replace("/", "%2f")}`);
   if (!answer.ok) throw new Error(`registry.npmjs.org says ${answer.status} for ${name}`);
   const known = (await answer.json()) as { "dist-tags": Record<string, string>; versions: Record<string, unknown>; time?: Record<string, string> };
-  const bytes = readFileSync(join(dist, "npm", mine.file));
   known["dist-tags"].latest = next;
-  known.versions[next] = { ...mine.pkg, dist: { tarball: `${at}/tarballs/${mine.file}`, shasum: hash("sha1", bytes), integrity: `sha512-${hash("sha512", bytes, "base64")}` } };
+  known.versions[next] = { ...mine.pkg, dist: { tarball: `${at}/tarballs/${mine.file}`, shasum: mine.shasum, integrity: mine.integrity } };
   if (known.time) known.time[next] = new Date().toISOString();
   return known;
+}
+
+/** An npm registry and a PyPI index at once, for the packages in `folder` (npm/ and pypi/). every-system.ts serves with it too. */
+export function shop(folder: string, next: string, shelf: Shelf, at: () => string): (request: Request) => Promise<Response> {
+  const file = (kind: string, name: string, known: string[]) =>
+    known.includes(name) && existsSync(join(folder, kind, basename(name))) ? new Response(Bun.file(join(folder, kind, basename(name)))) : new Response("no such file", { status: 404 });
+  return async (request) => {
+    const path = decodeURIComponent(new URL(request.url).pathname);
+    if (path.startsWith("/tarballs/")) return file("npm", path.slice(10), shelf.tarballs.map((t) => t.file));
+    if (path.startsWith("/wheels/")) return file("pypi", path.slice(8), shelf.wheels.map((w) => w.file));
+    if (path === "/simple/rightnow-cli/") {
+      const links = shelf.wheels.map((w) => `<a href="${at()}/wheels/${w.file}#sha256=${w.sha256}">${w.file}</a>`);
+      return new Response(`<!DOCTYPE html><html><body>${links.join("\n")}</body></html>`, { headers: { "content-type": "text/html" } });
+    }
+    const known = await packument(path.slice(1), next, shelf, at());
+    return known ? Response.json(known) : new Response("{}", { status: 404 });
+  };
 }
 
 function serve(port: number): void {
   const next = version();
   const at = `http://127.0.0.1:${port}`;
-  const tarballs = new Map(readdirSync(join(dist, "npm")).filter((f) => f.endsWith(".tgz")).map((file) => {
-    const p = Bun.spawnSync(["tar", "-xzOf", join(dist, "npm", file), "package/package.json"]);
-    if (p.exitCode !== 0) throw new Error(`${file} holds no package.json`);
-    const pkg = JSON.parse(p.stdout.toString()) as { name: string } & Record<string, unknown>;
-    return [pkg.name, { file, pkg }] as const;
-  }));
-  const wheels = readdirSync(join(dist, "pypi")).filter((f) => f.endsWith(".whl"));
-  const file = (folder: string, name: string, known: string[]) =>
-    known.includes(name) ? new Response(Bun.file(join(dist, folder, basename(name)))) : new Response("no such file", { status: 404 });
-  Bun.serve({
-    hostname: "127.0.0.1",
-    port,
-    async fetch(request) {
-      const path = decodeURIComponent(new URL(request.url).pathname);
-      if (path.startsWith("/tarballs/")) return file("npm", path.slice(10), [...tarballs.values()].map((t) => t.file));
-      if (path.startsWith("/wheels/")) return file("pypi", path.slice(8), wheels);
-      if (path === "/simple/rightnow-cli/") {
-        const links = wheels.map((w) => `<a href="${at}/wheels/${w}#sha256=${hash("sha256", readFileSync(join(dist, "pypi", w)))}">${w}</a>`);
-        return new Response(`<!DOCTYPE html><html><body>${links.join("\n")}</body></html>`, { headers: { "content-type": "text/html" } });
-      }
-      const known = await packument(path.slice(1), next, tarballs, at);
-      return known ? Response.json(known) : new Response("{}", { status: 404 });
-    },
-  });
+  Bun.serve({ hostname: "127.0.0.1", port, fetch: shop(dist, next, shelfOf(dist), () => at) });
   console.log(`rightnow ${next} is the newest at ${at}`);
 }
 

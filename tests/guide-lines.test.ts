@@ -249,7 +249,10 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
 
   test("Yours today names the engine it was measured on with its own flags, and the kit's engine only when the person names it (U22)", () => {
     expect(GUIDE).toContain("--today-engine ENGINE --today-engine-version VERSION` when you measured");
-    expect(GUIDE).toContain("Leave `--engine` and `--preference` out: RightNow picks the engine, the goal is speed for each user, and Start cannot carry another choice today, in the console neither. Never ask about them.");
+    expect(GUIDE).toContain("Leave `--engine` and `--preference` out: RightNow picks the engine, and Start cannot carry another one today, in the console neither. Never ask about it.");
+    // The goal is one plain question, and only where RightNow's own list has goals to choose from. No text of an agent names one for every model.
+    for (const line of ["What a run makes faster is data.goal_says of the check. Only where `rightnow catalog --json` has data.focus_offered, ask one question, unless they said it already: \"What has to be fast?\"", "Where it has none, never ask about a goal."]) expect(GUIDE).toContain(line);
+    for (const [name, text] of Object.entries(TEXTS)) expect(text, name).not.toMatch(/the goal is speed (?:for each|per) user/i);
     expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured and have explicit permission to share the measurements. Give engine only when the person names the engine the kit is for.");
     for (const [name, text] of Object.entries(TEXTS)) {
       if (/yours-today/.test(text)) expect(text, name).toMatch(/today-engine/);

@@ -16,7 +16,29 @@ export interface PayWays { pass_by: PayWay[]; pay_cents: number }
 
 /** The stops that a payment can open. Every other one stands whatever anybody pays. */
 const OPENED: readonly unknown[] = ["faults_today", "shop_full", "limit_reached"];
-const amount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= 1e10;
+const amount = (v: unknown, min = 1): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= 1e10;
+
+export interface PaysAtStart { balance_cents: number; card_cents: number }
+
+/** A balance can exceed the total. Never fill in a missing amount from the other one. */
+export function readPaysAtStart(value: unknown, total: number | null): PaysAtStart | null {
+  if (total === null || !value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { balance_cents, card_cents } = value as Record<string, unknown>;
+  if (!amount(balance_cents, 0) || !amount(card_cents, 0) || balance_cents + card_cents < total) return null;
+  return { balance_cents, card_cents };
+}
+
+export function paysAtStart({ pays_at_start, at_most_cents: total }: { pays_at_start?: PaysAtStart; at_most_cents?: number | null }): string | undefined {
+  if (!pays_at_start || total == null) return;
+  const { balance_cents, card_cents } = pays_at_start;
+  if (card_cents === 0) return "Your balance covers it.";
+  // A card pays a least amount, so both together can be more than the total.
+  if (balance_cents + card_cents > total) return balance_cents === 0
+    ? `You pay ${usd(card_cents)} by card at Start. What is over this total stays on your balance.`
+    : `Your balance pays ${usd(balance_cents)}, and you pay ${usd(card_cents)} by card at Start. What is over this total stays on your balance.`;
+  if (balance_cents === 0) return "You pay this by card at Start.";
+  return `Your balance pays ${usd(balance_cents)}. The rest, ${usd(card_cents)}, you pay by card at Start.`;
+}
 
 /**
  * Beside a time there is none: RightNow names a time only where no way is left, so both together are no answer.

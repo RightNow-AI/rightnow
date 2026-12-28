@@ -33,10 +33,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.32'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.32
+#   $env:RIGHTNOW_VERSION = '2.6.35'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.35
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.32" or "v2.6.32".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.35" or "v2.6.35".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -153,7 +153,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
 	# The free space an install takes, in MB, for the one sentence that says a disk is full. The release names no
-	# sizes, so this is a constant: the Windows build of 2.6.32 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
+	# sizes, so this is a constant: the Windows build of 2.6.35 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
 	$NEEDED_MB = 90
 	# The same with the packed program lying beside the opened one for a moment.
 	$PACKED_NEEDED_MB = 140
@@ -164,7 +164,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.32'
+	$MIN_RELEASE = '2.6.35'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -226,6 +226,16 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if ($env:TERM_PROGRAM -eq 'vscode') { return $false }
 		if (([string]$env:CI).Trim() -notmatch '\A(0|false)?\z') { return $false }
 		return -not (@($env:GITHUB_ACTIONS, $env:GITLAB_CI, $env:BUILDKITE) -contains 'true')
+	}
+
+	# A virus scanner can hold a file that was just written for a moment, and then
+	# Windows lets nobody move it. Five seconds are enough for that.
+	function Move-IntoPlace([string]$From, [string]$To) {
+		for ($try = 1; ; $try++) {
+			try { Move-Item -LiteralPath $From -Destination $To -Force; return }
+			catch { if ($try -ge 20) { throw } }
+			Start-Sleep -Milliseconds 250
+		}
 	}
 
 	# The folder at the end of the user PATH: the stored value, %VARS% unexpanded,
@@ -702,11 +712,13 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# --------------------------------------------------------------- the run
 
 	$staged = ''
+	$previous = ''
 	$packed = ''
 	$stagedNotices = ''
 	$noticesBackup = ''
 	$noticesDestination = ''
 	$noticesReplaced = $false
+	$placing = $false
 	$tempDir = ''
 	$oldProtocols = $null
 	$oldCertCallback = $null
@@ -797,14 +809,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.32'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.35'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.32.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.35.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -981,27 +993,40 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 		}
 
-		# The version that stands here now, from the first line of the notices
-		# beside it. An existing program is never run to learn it.
+		# Prefer our existing notices, then the first unused name in a shared folder.
 		$replaced = ''
-		try {
-			if (Test-Path -LiteralPath $destination -PathType Leaf) {
-				$titleLine = [string](Get-Content -LiteralPath (Join-Path $InstallDir $NOTICES) -TotalCount 1 -ErrorAction Stop)
-				$title = [regex]::Match($titleLine, '\Arightnow ([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:-[0-9A-Za-z.]{1,20})?): third-party notices\z')
-				if ($title.Success) { $replaced = $title.Groups[1].Value }
-			}
-		} catch { $replaced = '' }
+		$ourNotices = $false
+		foreach ($name in @($NOTICES, "rightnow-$NOTICES")) {
+			$candidate = Join-Path $InstallDir $name
+			try {
+				if (-not (Test-Path -LiteralPath $candidate)) {
+					if (-not $noticesDestination) { $noticesDestination = $candidate }
+					continue
+				}
+				$item = Get-Item -LiteralPath $candidate -Force -ErrorAction Stop
+				if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+				$lines = @(Get-Content -LiteralPath $candidate -TotalCount 3 -ErrorAction Stop)
+				if ($lines.Count -ne 3 -or $lines[1] -cne '' -or -not $lines[2].StartsWith('The rightnow binary has no runtime dependencies of its own.')) { continue }
+				$title = [regex]::Match($lines[0], '\Arightnow ([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?): third-party notices\z')
+				if (-not $title.Success) { continue }
+				$ourNotices = $true
+				$noticesDestination = $candidate
+				if ($title.Groups[1].Value -cmatch '\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(?:-[0-9A-Za-z.]{1,20})?\z' -and (Test-Path -LiteralPath $destination -PathType Leaf)) { $replaced = $title.Groups[1].Value }
+				break
+			} catch { continue }
+		}
 
 		# ------------------------------------------------------ into place
 		if ($stagedNotices) {
-			$noticesDestination = Join-Path $InstallDir $NOTICES
+			if (-not $noticesDestination) { Fail 'Both notices files belong to other programs.' @('Choose another install folder.') }
 			if (Test-Path -LiteralPath $noticesDestination) {
-				if (-not (Test-Path -LiteralPath $noticesDestination -PathType Leaf)) { Fail "$noticesDestination is not a file." @('Nothing has been replaced. Move it aside and try again.') }
-				$noticesBackup = Join-Path $InstallDir (".$NOTICES.previous.$PID")
+				$item = Get-Item -LiteralPath $noticesDestination -Force
+				if (-not $ourNotices -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Fail 'The notices file changed. Nothing has been replaced.' }
+				$noticesBackup = Join-Path $InstallDir (".$($item.Name).previous.$PID")
 				Copy-Item -LiteralPath $noticesDestination -Destination $noticesBackup
 			}
 			$noticesReplaced = $true
-			Move-Item -LiteralPath $stagedNotices -Destination $noticesDestination -Force
+			Move-IntoPlace $stagedNotices $noticesDestination
 			$stagedNotices = ''
 		}
 
@@ -1011,21 +1036,39 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		$previous = ''
 		if (Test-Path -LiteralPath $destination) {
 			$previous = Join-Path $InstallDir (".rightnow.previous.$PID.exe")
-			try { Move-Item -LiteralPath $destination -Destination $previous }
+			try { Move-IntoPlace $destination $previous }
 			catch { Fail "could not move $destination aside." @('Nothing has been replaced. Stop any rightnow that is running (an agent''s MCP server), then run this again.') }
 		}
-		try { Move-Item -LiteralPath $staged -Destination $destination }
+		$placing = $true
+		try { Move-IntoPlace $staged $destination }
 		catch {
-			if ($previous) { try { Move-Item -LiteralPath $previous -Destination $destination } catch { } }
-			Fail "could not move the new binary into $destination." @('Nothing has been replaced.')
+			$placing = $false
+			if ($previous) {
+				try { Move-IntoPlace $previous $destination }
+				catch {
+					# Another install at the same moment can have put one there: then nothing is missing.
+					if (-not (Test-Path -LiteralPath $destination)) {
+						$kept = $previous
+						$previous = ''
+						Fail "could not move the new binary into $destination." @('The older rightnow could not go back there either, so there is no rightnow now. Run the same line again.', "The older one is kept at $kept.")
+					}
+				}
+			}
+			Fail "could not move the new binary into $destination." @('Nothing has been replaced. Run the same line again.')
 		}
-		$staged = ''
 		$noticesReplaced = $false
+		$staged = ''
+		# What an earlier update set aside goes now, if it has stopped. Not before the new
+		# one has its place: until then an older copy can be the only one that is left.
+		# That of an install at work at this moment is its way back, so it stays.
+		foreach ($older in @(Get-ChildItem -LiteralPath $InstallDir -Filter '.rightnow.previous.*.exe' -File -Force -ErrorAction SilentlyContinue)) {
+			if ($older.Name -match '\A\.rightnow\.previous\.([0-9]{1,9})\.exe\z' -and $Matches[1] -ne "$PID" -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) { try { Remove-Item -LiteralPath $older.FullName -Force } catch { } }
+		}
 		if ($noticesBackup) { Remove-Item -LiteralPath $noticesBackup -Force -ErrorAction SilentlyContinue; $noticesBackup = '' }
 		$stillRunning = ''
 		if ($previous) {
 			try { Remove-Item -LiteralPath $previous -Force }
-			catch { $stillRunning = "The previous rightnow.exe is still running. It stays at $previous; delete it once it stops." }
+			catch { $stillRunning = "The previous rightnow.exe is still running. It stays at $previous. Delete it once it stops, or the next update does." }
 		}
 
 		# An older, unrelated program also named rightnow (the Python package
@@ -1201,15 +1244,27 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		# pipeline, so stray output can never turn a success into a failure.
 		Set-Variable -Name rightnowInstallFailed -Value $true -Scope 1
 	} finally {
-		if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
-		if ($packed) { Remove-Item -LiteralPath $packed -Force -ErrorAction SilentlyContinue }
-		if ($stagedNotices) { Remove-Item -LiteralPath $stagedNotices -Force -ErrorAction SilentlyContinue }
+		# An interruption can follow the rename before the next statement runs.
+		# Decide which notices belong here before restoring or removing any file.
+		if ($noticesReplaced -and $placing -and -not [IO.File]::Exists($staged) -and [IO.File]::Exists($destination)) {
+			$noticesReplaced = $false
+		}
+		# Stopped between setting the older program aside and placing the new one: the older one goes back.
+		if ($previous -and (Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $destination)) {
+			try { Move-Item -LiteralPath $previous -Destination $destination }
+			catch { Write-Host "rightnow install: there is no rightnow now. The older one is kept at $previous" -ForegroundColor Red }
+		}
 		if ($noticesReplaced -and $noticesBackup -and $noticesDestination) {
 			try { Move-Item -LiteralPath $noticesBackup -Destination $noticesDestination -Force }
 			catch { Write-Host "rightnow install: could not restore the previous notices. They remain at $noticesBackup" -ForegroundColor Red }
 		} elseif ($noticesReplaced -and -not $noticesBackup -and $noticesDestination) {
 			Remove-Item -LiteralPath $noticesDestination -Force -ErrorAction SilentlyContinue
+		} elseif ($placing -and $noticesBackup) {
+			Remove-Item -LiteralPath $noticesBackup -Force -ErrorAction SilentlyContinue
 		}
+		if ($staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+		if ($packed) { Remove-Item -LiteralPath $packed -Force -ErrorAction SilentlyContinue }
+		if ($stagedNotices) { Remove-Item -LiteralPath $stagedNotices -Force -ErrorAction SilentlyContinue }
 		if ($tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
 		if ($null -ne $state.Client) { $state.Client.Dispose() }
 		if ($null -ne $oldProtocols) { try { [Net.ServicePointManager]::SecurityProtocol = $oldProtocols } catch { } }

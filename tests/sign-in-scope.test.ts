@@ -286,7 +286,7 @@ test("a read-only session gets the same catalog through CLI and MCP and a refusa
       expect(human.code).toBe(4);
       expect(denied.code).toBe(4);
       expect(mcp.isError).toBe(true);
-      expect(human.err).toContain("read access");
+      expect(human.err).toContain("may not read the list of GPUs");
       expect(human.err).not.toMatch(/login|--request/);
       for (const doc of [denied.doc, mcp]) {
         expect(doc.error?.code).toBe(code);
@@ -304,6 +304,6 @@ test("a read-only session gets the same catalog through CLI and MCP and a refusa
 }, 30_000);
 
 test("the commands that need a sign-in made with login --request are exactly REQUEST_COMMANDS", () => {
-  const need = COMMANDS.filter((c) => c.summary.includes("a sign-in made with rightnow login --request")).map((c) => c.words.join(" "));
+  const need = COMMANDS.filter((c) => c.summary.includes("rightnow login --request")).map((c) => c.words.join(" "));
   expect([...need].sort()).toEqual([...REQUEST_COMMANDS].sort());
 });

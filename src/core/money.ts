@@ -41,6 +41,8 @@ export const atMostMeans = (share: unknown, theirs = false, none: unknown = unde
   const [held, stop, reached] = theirs ? AT_MOST_MEANS_THEIRS : AT_MOST_MEANS, more = SHARE.has(share) ? [SHARE.get(share)!] : [];
   return theirs ? [held, stop, ...more, reached] : [held, ...more, stop, reached];
 };
+/** Whether a run has a fixed part, by the same two words of RightNow. Null: neither came, or not in a form that this release reads. */
+export const fixedPart = (share: unknown, none: unknown): boolean | null => none === true ? false : SHARE.has(share) ? true : null;
 /** What one kit is made for, in the words of the Start page. The person reads it before they pay. */
 export const kitMadeFor = (gpu: string | null): string => `For this version of the model on ${gpu ?? "one GPU type"}. Another one is a new order.`;
 /** A gain that comes from settings alone makes no kit, so a kit is never said to follow from a gain. */

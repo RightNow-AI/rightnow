@@ -730,7 +730,7 @@ describe("kit pull makes its folder the kit home", () => {
     const r = await pullCommand({ session, id: "run_copy01", dir: d, io, keys });
     const kitDir = (r.data as PulledHere).kit_dir;
     const help = commandHelp(find(["kit", "pull"])!.cmd, 80).replace(/\s+/g, " ");
-    expect(help).toContain("A copy works on your other Linux machines with the same GPU type and engine version. Copy the exact kit folder whole, with its hidden files and file modes.");
+    expect(help).toContain("A copy works on your other Linux machines with the same GPU type and engine version. Copy the kit folder whole, with hidden files and file modes.");
     expect(help).toContain("need no sign-in there.");
     expect(`${r.text}\n${help}`).not.toMatch(/[;\u2013\u2014]/);
     // What the sentence says, done: no sign-in, no reachable API, and kit check and a verify read still answer.

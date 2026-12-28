@@ -21,8 +21,12 @@ export function requireRunSelection(id: string, hint = RUN_SELECTION_HINT): void
  * server to judge. A plain word and a UUID that was cut short are neither.
  */
 const RUN_ID_FORM = /^(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Za-z0-9]+_[A-Za-z0-9_-]{1,60})$/i;
-/** What a person copies from a page or an e-mail is often the first part of a run ID. Only at their own terminal it is looked up (remote.ts wholeRunId). */
+/** What a person copies from a page or an e-mail is often the first part of a run ID. */
 export const SHORT_RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f-]{0,26})?$/;
+/** Stands where a run's ID goes, for the newest run of this sign-in. */
+export const LAST_RUN = "last";
+/** A run named without its whole ID. It is looked up among the runs of this sign-in (remote.ts wholeRunId). */
+export const isRunPart = (typed: string): boolean => typed === LAST_RUN || SHORT_RUN_ID.test(typed);
 /** A word or a cut ID is said here, before anything is sent: no other workspace holds a run of that name either. */
 export function requireRunId(id: string, hint: string): void {
   if (!RUN_ID_FORM.test(id)) throw usage("That is not a run id.", `A run ID has 36 characters in five groups, with hyphens between them. ${hint}`);
@@ -30,6 +34,16 @@ export function requireRunId(id: string, hint: string): void {
 
 /** The page of a run on our own site, in the default workspace or a named one, with whatever tab or place stands behind it. */
 const RUN_PAGE = /^https:\/\/www\.rightnowai\.co\/dashboard\/(?:[A-Za-z0-9_-]{1,64}\/)?optimizations\/([A-Za-z0-9_-]{6,64})\/?(?:[?#].*)?$/;
+
+/** What a hand types for a long flag of this command: -f for --follow. By the letter, the flag's name. */
+export type ShortForms = Readonly<Record<string, string>>;
+
+/** One dash and a letter that this command has no short form for. Its long flags are named for it (commands.ts withUsage). */
+export class UnknownShort extends CliError {
+  constructor(arg: string) {
+    super("usage", `${notAFlag(arg).message} Flags start with two dashes.`, "usage");
+  }
+}
 
 /** Parsed command line: the command words, the flags, and the rest after `--`. */
 export interface Parsed {
@@ -58,9 +72,9 @@ export function wordShown(word: string): string | null {
 }
 
 /** The refusal of a flag this parser cannot read: its name when it reads as one, never its value. */
-function notAFlag(arg: string, more = ""): CliError {
+function notAFlag(arg: string): CliError {
   const shown = flagShown(arg);
-  return usage(`${shown === null ? "A flag given is not one this command reads." : `"${shown}" is not a flag this command reads.`}${more}`);
+  return usage(`${shown === null ? "A flag given is not one this command reads." : `"${shown}" is not a flag this command reads.`}`);
 }
 
 /** Keep help available after an unfinished option. Write a literal `-h` as `--name=-h`. */
@@ -82,7 +96,7 @@ export class RepeatedFlag extends CliError {
  * A small, strict parser: `--name value`, `--name=value` and bare `--name` (true). A flag given twice is refused, so a
  * copied prompt that repeats a flag never runs with the wrong one silently. `--` ends the flags.
  */
-export function parse(argv: readonly string[], booleans: ReadonlySet<string> = new Set()): Parsed {
+export function parse(argv: readonly string[], booleans: ReadonlySet<string> = new Set(), short: ShortForms = {}): Parsed {
   const words: string[] = [];
   const flags = new Map<string, string | true>();
   const rest: string[] = [];
@@ -117,7 +131,18 @@ export function parse(argv: readonly string[], booleans: ReadonlySet<string> = n
         flags.set("help", true);
         continue;
       }
-      throw notAFlag(a, " Flags start with two dashes.");
+      // -f, -n 5, -n5 and -n=5. A letter for a switch stands alone, so -fx is none of them.
+      const name = Object.hasOwn(short, a[1]!) ? short[a[1]!]! : undefined, joined = a.slice(2);
+      if (name === undefined || (joined !== "" && joined[0] !== "=" && booleans.has(name))) throw new UnknownShort(a);
+      if (flags.has(name)) throw new RepeatedFlag(`--${name}`);
+      const next = argv[i + 1];
+      if (joined !== "") flags.set(name, joined.replace(/^=/, ""));
+      else if (booleans.has(name) || !takesValue(next)) flags.set(name, true);
+      else {
+        flags.set(name, next);
+        i++;
+      }
+      continue;
     }
     // The link of a run's page names the run as well as its ID does. The sign-in still decides which workspace is asked.
     words.push(RUN_PAGE.exec(a)?.[1] ?? a);
@@ -151,7 +176,7 @@ export function wordsPast(head: readonly string[], booleans: ReadonlySet<string>
     if (a.startsWith("--")) {
       const next = head[i + 1];
       if (!a.includes("=") && !booleans.has(a.slice(2)) && takesValue(next)) i++;
-    } else if (a === "-" || !a.startsWith("-")) words.push(a);
+    } else if (a === "-" || !a.startsWith("-")) words.push(RUN_PAGE.exec(a)?.[1] ?? a);
   }
   return words;
 }

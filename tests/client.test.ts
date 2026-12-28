@@ -238,6 +238,8 @@ describe("why RightNow could not be reached (error.data.cause)", () => {
       [{ code: "ERR_TLS_CERT_ALTNAME_INVALID" }, undefined, "tls"],
       [{ code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" }, undefined, "tls"],
       [{ code: "CERT_HAS_EXPIRED" }, undefined, "tls"],
+      // A handshake that was cut has the word certificate in its name, and none was looked at.
+      [{ name: "TypeError", code: "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR" }, undefined, "reset"],
       [{ name: "TimeoutError", code: 23 }, undefined, "timeout"],
       // The call's own timer ran out, whatever the error says.
       [{ name: "TypeError", code: "ECONNRESET" }, ended, "timeout"],

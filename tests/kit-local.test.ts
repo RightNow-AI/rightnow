@@ -1067,6 +1067,26 @@ describe.skipIf(!linux)("the kit's programs on this machine", () => {
     expect(await code(stepCommand(d, "rollback", { io: terminal, model }, { keys, machine: () => B200 }))).toBe("kit_step_failed");
   });
 
+  test("a quiet verify shows elapsed time on a terminal and one update in a pipe", async () => {
+    const frames: string[] = [], lines: string[] = [];
+    const live = { env: { TERM: "xterm", NO_COLOR: "1" }, term: { write: (s: string) => void frames.push(s), columns: () => 80, tty: () => true } };
+    const verify = (tty: boolean) => verifyCommand(kitDir(tty ? "run_clock01" : "run_clock02", {
+      verify: 'import shutil, time\ntime.sleep(1.3)\nshutil.copy("verify/out.json", "uk-verify-out.v1")',
+    }), { model, post: false, last: false }, { ...terminal, tty: { out: tty, err: tty }, err: s => void lines.push(s) }, { keys, machine: () => B200, live });
+    await verify(true);
+    expect(frames.join("")).toMatch(/Checking the kit +0:00[\s\S]*Checking the kit +0:01/);
+    expect(frames.at(-1)).toBe("\r\u001b[2K");
+    frames.length = 0;
+    const start = globalThis.setTimeout;
+    globalThis.setTimeout = ((fn: () => void, ms: number, ...args: unknown[]) => {
+      if (ms === 30_000) return start(fn, 1);
+      return start(fn, ms, ...args);
+    }) as typeof setTimeout;
+    try { await verify(false); } finally { globalThis.setTimeout = start; }
+    expect(lines.filter(s => s.includes("Still checking the kit."))).toHaveLength(1);
+    expect(frames).toEqual([]);
+  }, 15_000);
+
   test("under --json a step says it started on stderr, one JSON line each, and stdout holds none of it", async () => {
     const d = kitDir("run_step15", { verify: 'import shutil, time\ntime.sleep(2)\nshutil.copy("verify/out.json", "uk-verify-out.v1")' });
     const outs: string[] = [];

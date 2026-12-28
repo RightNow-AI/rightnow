@@ -451,9 +451,9 @@ describe("rightnow stop", () => {
     expect(Object.keys(tool!.inputSchema.properties)).toEqual(expect.arrayContaining(["id", "workspace"]));
     expect(Object.keys(tool!.inputSchema.properties)).not.toContain("yes");
     expect(tool!.inputSchema.required).toContain("id");
-    // The host is told a run is stopped on its page only, by the person, and that this sends nothing.
+    // Reading status with an existing sign-in never sends a stop request.
     expect(tool!.description).toContain("run page (end_needs_person), where only they can stop a run");
-    expect(tool!.description).toContain("This sends nothing and stops nothing.");
+    expect(tool!.description).toContain("Reads status if signed in. Sends no stop request. Ask them to check workspace and cost there.");
   });
 });
 

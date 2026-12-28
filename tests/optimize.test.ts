@@ -476,13 +476,13 @@ describe("rightnow optimize", () => {
     expect(text.out).toMatch(/Fit unconfirmed\s+1x B200/);
     // A check names no price word: it asks nothing and stores nothing, as its help says.
     expect(text.out).not.toMatch(/\bFree\b/);
-    expect(text.out).toContain("  reach          can be ordered today. Review GPU fit before Start\n");
+    expect(text.out).toContain("  start          can be ordered today. Review GPU fit before Start\n");
     expect(text.out).not.toContain("ready to start");
     expect(text.out).toContain("--workspace-id ws_test01");
     const scoped = await inWorkspace(preview);
-    expect(scoped.out).toContain("  reach          can be ordered today. Review GPU fit before Start\n");
+    expect(scoped.out).toContain("  start          can be ordered today. Review GPU fit before Start\n");
     expect(scoped.out).not.toContain("ready to start");
-    expect(scoped.out).toContain("Workspace: studio");
+    expect(scoped.out).toMatch(/^Workspace: "Test Workspace" \([a-z0-9-]+\)$/m);
     expect(scoped.out).toContain("Next: rightnow optimize");
     expect(api.orders).toEqual([]);
     // The step after the order, for an order that does not exist yet: what follows once ordered, never this check's next step.
@@ -518,7 +518,7 @@ describe("rightnow optimize", () => {
     api.checkAnswer = { status: 200, body: { reach: "cannot_run", why: "weights_do_not_fit", quote: null, unquoted: "engine_cannot_run", gain_state: null, step: "cannot_run" } };
     const fit = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["check", "org/big-model", "--gpu", "b200", "--count", "1"]);
     expect(fit.code).toBe(0);
-    expect(fit.out).toContain("  reach   needs a change (this model's weights do not fit on these GPUs)\n");
+    expect(fit.out).toContain("  start   needs a change (this model's weights do not fit on these GPUs)\n");
     expect(fit.out).toContain("Try another count: rightnow check org/big-model --gpu b200 --count 2 --workspace-id ws_test01\n");
     expect(fit.out).not.toContain("once ordered");
     expect(fit.out).toContain("Next: Choose more GPU memory or a smaller model. Today you can order B200 with 2, 4 or 8 GPUs.\n");
@@ -555,7 +555,7 @@ describe("rightnow optimize", () => {
     // in words that claim no person.
     expect(bare.doc.next).toBeUndefined();
     const byHand = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["check", "org/model", "--gpu", "b200", "--count", "1"]);
-    expect(byHand.out).toContain("  reach   its price is set on its run page\n");
+    expect(byHand.out).toContain("  start   its price is set on its run page\n");
     expect(byHand.out).not.toContain("rightnow optimize");
     expect(byHand.out).not.toMatch(/a request|by hand/);
     expect(byHand.out).not.toMatch(/https:|Next:/);
@@ -602,7 +602,7 @@ describe("rightnow optimize", () => {
       expect(lines.at(-1), word).toBe(line ?? said);
       if (line !== null) expect(lines.at(-2), word).toBe(said);
       expect(notYet.out.match(/^Next:/gm)?.length ?? 0, word).toBe(line === null ? 0 : 1);
-      expect(notYet.out, word).toMatch(/^ {2}reach {3}does not start \(reason below\)$/m);
+      expect(notYet.out, word).toMatch(/^ {2}start {3}does not start \(reason below\)$/m);
       expect(notYet.out, word).not.toMatch(/we will tell you|tell me when|contact|not yet\b|not open yet|check a public model|check its name|check again|every model starts|continue this run|console|rightnow optimize|\btoday\b|\byet\b/i);
       // RightNow's answer, not a failure of the check.
       expect(notYet.out, word).toContain(`${marks().going} Check for org/model with 1x B200.`);
@@ -1152,7 +1152,8 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
       // --json carries that figure and the time the run ends by, and no line of the quote: not one other amount RightNow sent.
       expect(r.doc.data?.ends_by).toBe("2026-12-06T10:00:00.000Z");
       for (const gone of ["quote", "quote_lines", "quote_v2"]) expect(gone in (r.doc.data as object), gone).toBe(false);
-      expect(r.out).not.toMatch(/1301|1353|\b902\b|1777|1888|work_fee|gpu_time|cents_cap|bands/);
+      // A digest is made anew each time and can hold any four digits by chance.
+      expect(r.out.replace(/[0-9a-f]{64}/g, "")).not.toMatch(/1301|1353|\b902\b|1777|1888|work_fee|gpu_time|cents_cap|bands/);
       expect(text.out).toMatch(/^ {2}at most {3}USD 26\.54$/m);
       expect(text.out.match(/USD [0-9,.]+/g)).toEqual(["USD 26.54"]);
       expect(text.out).not.toMatch(/work fee|GPU time|scout|by the measured gain|held at Pay/);
@@ -1434,9 +1435,9 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
     expect(notYetWords("over_size")).toBe("the model is too large for this run on these GPUs");
     expect(notYetWords("over_size")).not.toMatch(/fit/);
     expect(notYetWords("gpus_unproven")).toBe("this run needs another GPU type");
-    // No kind is named: the fact is the repository's config, true of every cause RightNow names not_text or speech for.
+    // No kind is named: runs of every kind start, and the fact is these files.
     for (const word of ["not_text", "speech"]) {
-      expect(notYetWords(word), word).toBe("its config.json at the repository's root is missing, or it describes a model that does not generate its output one token at a time");
+      expect(notYetWords(word), word).toBe("no run can start from these model files");
       expect(notYetWords(word), word).not.toMatch(/text model|speech model/);
     }
     expect(notYetWords("listing_extras")).toBe("this repository includes files the run does not load");
@@ -1614,7 +1615,7 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
       expect(j.doc.next).toBeUndefined();
       const t = await cli({ RIGHTNOW_TOKEN: TOKEN }, ["check", "org/model-7B", "--gpu", "b200", "--count", "2"]);
       expect(t.out).toContain(`${marks().going} Check for org/model-7B with 2x B200. No order placed.`);
-      expect(t.out).toMatch(/ {2}reach +does not start \(reason below\)\n/);
+      expect(t.out).toMatch(/ {2}start +does not start \(reason below\)\n/);
       expect(t.out).not.toContain("held back");
       // The road's own why stays out of a reach RightNow does not start. A reason about the GPUs names the check with
       // another type, for a person: never the same order.
@@ -1672,7 +1673,7 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
       expect(oddsJ.code).toBe(0);
       expect(oddsJ.doc.next).toBeUndefined();
       const oddsT = await cli({ RIGHTNOW_TOKEN: TOKEN }, odds);
-      expect(oddsT.out).toMatch(/ {2}reach +does not start \(reason below\)\n/);
+      expect(oddsT.out).toMatch(/ {2}start +does not start \(reason below\)\n/);
       expect(oddsT.out).not.toContain("ready to start");
       expect(oddsT.out.trimEnd().split("\n").at(-1)).toBe("Next: check more GPUs or a GPU with more memory if rightnow catalog lists one, or a smaller size of the model.");
       expect(oddsT.out).not.toContain("rightnow optimize");

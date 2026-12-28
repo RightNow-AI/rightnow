@@ -21,7 +21,7 @@ import { withPlan } from "./verify-sample.ts";
  */
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
-const PLACEHOLDER = /^<[a-z][a-z0-9 ]*>$/;
+const PLACEHOLDER = /^(?:http:\/\/127\.0\.0\.1:)?<[a-z][a-z0-9 ]*>$/;
 const keys = testKeys.keys;
 const linux = process.platform === "linux";
 const io: Io = { out: () => {}, err: () => {}, json: true };
@@ -128,6 +128,15 @@ describe("next holds only steps an agent runs as they are", () => {
     const actual = nextStep(["deploy"], { name: "id", value: "run_sample1" }, { model: "models/a", port: 8181, "no-send": true });
     expect(nextLine(actual)).toEndWith("--model models/a --port 8181 --no-send");
     expect(resultBody({ command: "deploy", data: {}, next: [actual] }).next).toEqual([actual]);
+  });
+
+  test("a real folder whose name ends in <a word> keeps its step, and the port of a server that runs here does not", () => {
+    const kept = (step: ReturnType<typeof nextStep>) => resultBody({ command: "x", data: {}, next: [step] }).next !== undefined;
+    for (const model of ["/models/<draft>", "models/<draft>", "D:/models/<draft>"]) {
+      expect(kept(nextStep(["kit", "verify"], { name: "dir", value: "kits/a" }, { model }))).toBe(true);
+    }
+    expect(kept(nextStep(["trace", "show"], { name: "file", value: "/tmp/<draft>" }))).toBe(true);
+    expect(kept(nextStep(["kit", "verify"], { name: "dir", value: "kits/a" }, { beside: "http://127.0.0.1:<port>" }))).toBe(false);
   });
 
   test("trace import --json: next is trace show only, and the person's text ends on the same line", async () => {

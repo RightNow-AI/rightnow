@@ -50,13 +50,13 @@ MAX_KEYWORDS = 20
 
 # Every platform a release ships: the npm package's os, cpu and libc, and the wheel tags that fit it.
 PLATFORMS = {
-    "linux-x64": {"os": ["linux"], "cpu": ["x64"], "libc": ["glibc"], "tag": r"manylinux_2_\d+_x86_64"},
-    "linux-arm64": {"os": ["linux"], "cpu": ["arm64"], "libc": ["glibc"], "tag": r"manylinux_2_\d+_aarch64"},
+    "linux-x64": {"os": ["linux"], "cpu": ["x64"], "libc": ["glibc"], "tag": r"manylinux_2_17_x86_64\.manylinux2014_x86_64|manylinux_2_(?!17_)\d+_x86_64"},
+    "linux-arm64": {"os": ["linux"], "cpu": ["arm64"], "libc": ["glibc"], "tag": r"manylinux_2_17_aarch64\.manylinux2014_aarch64|manylinux_2_(?!17_)\d+_aarch64"},
     "linux-x64-musl": {"os": ["linux"], "cpu": ["x64"], "libc": ["musl"], "tag": r"musllinux_1_2_x86_64"},
     "linux-arm64-musl": {"os": ["linux"], "cpu": ["arm64"], "libc": ["musl"], "tag": r"musllinux_1_2_aarch64"},
     "darwin-arm64": {"os": ["darwin"], "cpu": ["arm64"], "tag": r"macosx_\d+_\d+_arm64"},
     "darwin-x64": {"os": ["darwin"], "cpu": ["x64"], "tag": r"macosx_\d+_\d+_x86_64"},
-    "windows-x64": {"os": ["win32"], "cpu": ["x64", "arm64"], "tag": r"win_amd64"},
+    "windows-x64": {"os": ["win32"], "cpu": ["x64", "arm64"], "tag": r"win_amd64\.win_arm64"},
 }
 FILES = ["bin/", "THIRD-PARTY-NOTICES.txt"]
 METADATA_FIELDS = {
@@ -94,9 +94,10 @@ def tarball_name(name, version):
 INSTALLERS = {"install.sh", "install.ps1"}
 # This checker and the launcher of npm's package (from 2.6.27, both or neither).
 TOOLS = {"verify-packages.py", "launcher.cjs"}
+ROAD = {"own-program.json"}
 # The programs packed for the installers (from the release after 2.6.31, all or none). A Mac's is not packed.
 PACKED = {binary_name(p) + ".gz" for p in PLATFORMS if not p.startswith("darwin-")}
-LISTED_WHEN_SENT = {"agent-guide.md", "rightnow-cli.cdx.json"} | INSTALLERS | TOOLS | PACKED
+LISTED_WHEN_SENT = {"agent-guide.md", "rightnow-cli.cdx.json"} | INSTALLERS | TOOLS | ROAD | PACKED
 
 
 def read_sums(sums_bytes):
@@ -368,7 +369,7 @@ def check_wheel(platform, file, data, version, sums, notices):
         raise Refused(file + ": its binary is not the one SHA256SUMS signs for " + platform)
     if sha256(files[info + "/licenses/THIRD-PARTY-NOTICES.txt"]) != notices:
         raise Refused(file + ": its notices are not the signed ones")
-    want_wheel = "Wheel-Version: 1.0\nGenerator: rightnow pypi-pack\nRoot-Is-Purelib: false\nTag: py3-none-" + tag + "\n"
+    want_wheel = "Wheel-Version: 1.0\nGenerator: rightnow pypi-pack\nRoot-Is-Purelib: false\n" + "".join("Tag: py3-none-" + t + "\n" for t in tag.split("."))
     if files[info + "/WHEEL"] != want_wheel.encode():
         raise Refused(file + ": its WHEEL is not the packer's")
     record = "".join(n + ",sha256=" + b64(hashlib.sha256(files[n]).digest()) + "," + str(len(files[n])) + "\n" for n in order[:-1]) + info + "/RECORD,,\n"
@@ -497,7 +498,7 @@ def check(dist, version, digest, sums_path, sig_path, installer_path, launcher_p
     seen = {}
     for rel in sorted(wheels):
         file = rel[len("pypi/"):]
-        m = re.fullmatch(re.escape(WHEEL_DIST + "-" + version) + r"-py3-none-([a-z0-9_]+)\.whl", file)
+        m = re.fullmatch(re.escape(WHEEL_DIST + "-" + version) + r"-py3-none-([a-z0-9_.]+)\.whl", file)
         platform = None
         if m:
             fits = [p for p, spec in PLATFORMS.items() if re.fullmatch(spec["tag"], m.group(1))]

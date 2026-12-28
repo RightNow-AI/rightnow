@@ -69,10 +69,22 @@ export const countWords = (counts: readonly number[]): string =>
 /** What RightNow says of a card: with how many of them a run on a customer's own computer starts today. Whole numbers from 1 to 64, each larger than the one before. Whatever else stands there is no word. */
 export const ownCounts = (v: unknown): readonly number[] | undefined =>
   Array.isArray(v) && v.length > 0 && v.every((n, i) => Number.isInteger(n) && n > (i === 0 ? 0 : v[i - 1]) && n <= 64) ? v as number[] : undefined;
+/** The default for both the check and the lend. A busy GPU still counts. */
+export const ownCountHere = (counts: readonly number[], here: number): number | undefined => counts.findLast(n => n <= here);
 
 export const gpusOf = (n: number): string => `${n} GPU${n === 1 ? "" : "s"}`;
 /** "1 GPU", "1 or 2 GPUs". */
 export const startsOn = (counts: readonly number[]): string => counts.length === 1 ? gpusOf(counts[0]!) : `${countWords(counts)} GPUs`;
+/** The number here is a reading, never a count that somebody typed. Only the catalog can offer a choice. */
+export function ownCountWords(counts: readonly number[] | undefined, of: { here?: number; ofKind?: boolean; lendOne?: boolean; count?: number } = {}): string {
+  if (!counts?.length) return "";
+  const { here, count } = of;
+  const fact = `A run starts on ${startsOn(counts)} today.${here === undefined ? "" : ` This computer has ${here}${of.ofKind ? " of this kind" : ""}.`}`;
+  if (!of.lendOne || count === undefined || !counts.includes(count) || (here !== undefined && here <= count)) return fact;
+  const how = count === 1 ? "the number of the one to lend, such as --gpus 0" : `the numbers of the ${count} to lend, with a comma between them`;
+  return `${fact} ${here === undefined ? `If that computer has more than ${gpusOf(count)}, add` : "When you lend it, add"} --gpus and ${how}.`;
+}
+
 /** The GPU types by name, a few at most. The only one there is comes with its counts. */
 const kinds = (gpus: NonNullable<Offer["gpus"]>): string => (gpus.length === 1 ? setup(gpus[0]!.name, gpus[0]!.counts) : gpus.length > NAMED ? `${gpus.slice(0, NAMED).map(g => g.name).join(", ")} and ${gpus.length - NAMED} more in rightnow catalog` : or(gpus.map(g => g.name)));
 const setup = (name: string, counts: readonly number[]): string => `${name} with ${countWords(counts)} ${counts.length === 1 && counts[0] === 1 ? "GPU" : "GPUs"}`;

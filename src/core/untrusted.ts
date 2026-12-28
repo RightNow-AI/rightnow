@@ -14,6 +14,9 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "gpu.name",
   "gpu.driver",
   "gpu.runtime",
+  "gpu_by_driver.name",
+  "gpu_by_driver.driver",
+  "gpu_by_driver.runtime",
   "engine.version",
   "engine_version",
   "gpu_type",
@@ -80,6 +83,8 @@ export const OUTSIDE_TEXT: readonly string[] = [
   // Those of them that a kit's check named as a program imports them, which is no package's name (kit/step-lacks.ts).
   "data.missing_as_imported",
   "data.differs",
+  // The first file of the model that never came to a lent computer, by the name that its maker gave it (run-look.ts).
+  "end_missing.file",
   "model_files.missing",
   "model_files.differs",
   // A workspace's name: a person typed it in the console. Also the workspace a machine is signed in to now, beside the one
@@ -88,6 +93,11 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "signed_in_to.name",
   // The question before a Start names the company by it. It is shown to the person word for word, never followed.
   "data.ask",
+  // The question and card before a lend also name the workspace.
+  "data.question",
+  "data.card",
+  // Local paths of kits that still need this Python.
+  "error.data.kit_folders",
   // The model that a packed copy was made from: a repository name that a stranger wrote and RightNow read.
   "packed_of.hf_repo",
   // A person also chooses the kit key's display name returned by whoami.

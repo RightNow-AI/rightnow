@@ -1,13 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { arch, platform } from "node:os";
-import { ERRORS, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, type ErrorCode } from "../core/codes.ts";
+import { ERRORS, notBuilt, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, type ErrorCode } from "../core/codes.ts";
 import { CliError, OPTIMIZATIONS_PAGE, runPage, writeLast } from "../core/errors.ts";
 import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
 import { nextLine, nextStep } from "../core/output.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../core/packages.ts";
 import { TARGETS } from "../core/platform-targets.ts";
-import { RETRY_MOST_S, RETRY_SLEEP_S, spread } from "../core/clock.ts";
+import { RETRY_MOST_S, RETRY_SLEEP_S, spread, whenHere } from "../core/clock.ts";
+import { personsScreen } from "../core/screen.ts";
 import { answeredPause, timed } from "../core/slow.ts";
 import { usd } from "../core/money.ts";
 import { VERSION } from "../core/version.ts";
@@ -95,8 +96,8 @@ export interface Call {
    * it, so a call the host cancelled during a pause never sends its request again.
    */
   beforeSend?: () => void;
-  /** Bound automatic retries without ever cancelling a write that already went out.
-   * The remaining time is in milliseconds on the caller's monotonic clock. */
+  /** Bound automatic retries without ever cancelling a write that already went out. A look (a request without a key of its
+   * own) is given no more than this time either. The remaining time is in milliseconds on the caller's monotonic clock. */
   retryWindow?: { left?: () => number; signal?: AbortSignal; response?: (status: 429 | 503) => void };
   /**
    * Never retry this call, whatever the answer, and whether or not one came: the sign-in push (/par) and the code exchange
@@ -591,10 +592,16 @@ const STOPS = {
 } as const satisfies Partial<Record<ErrorCode, ((when: string) => string) | null>>;
 export type StopWord = keyof typeof STOPS;
 export const START_STOPS = Object.keys(STOPS) as StopWord[];
+const CLOSED_FOR_PAYER = {
+  shop_closed: "New runs are closed right now.",
+  setup_stopped: "New runs of this setup are stopped right now.",
+  model_stopped: "New runs of this model are stopped right now.",
+} as const;
+const closedForPayer = (why: unknown): why is keyof typeof CLOSED_FOR_PAYER => typeof why === "string" && Object.hasOwn(CLOSED_FOR_PAYER, why);
 /** `new_today`, beside a full shop: only the day's number of runs for new customers is used up, and places may be free. */
-export type StopWhy = "our_side" | "your_machine" | "new_today";
+export type StopWhy = "our_side" | "your_machine" | "new_today" | keyof typeof CLOSED_FOR_PAYER;
 /** Why the next run on their own GPUs waits, by RightNow's own word. Neither: the sentence of the stop itself. `your_machine` counts, and without a count it is not read. */
-export type LookWhy = { start_stop_why?: "our_side" | "new_today" } | { start_stop_why: "your_machine"; start_stop_runs: number };
+export type LookWhy = { start_stop_why?: Exclude<StopWhy, "your_machine"> } | { start_stop_why: "your_machine"; start_stop_runs: number };
 export type StartStop = { start_stop: StopWord; retry_at?: string; start_stop_why?: StopWhy; start_stop_runs?: number } & Partial<PayWays>;
 /** The two that say every place is taken, or the day's number of them. */
 export const FULL: ReadonlySet<string> = new Set<StopWord>(["shop_full", "engine_full_today"]);
@@ -604,6 +611,10 @@ export const fullIs = (stop: Pick<StartStop, "start_stop" | "start_stop_why">): 
 export const ONLY_FULL = { full: "This setup can be ordered as it is: only a free place is missing now.", today: "This setup can be ordered as it is: only today's number of runs is used up." } as const;
 /** A check says it as start_stop_why and start_stop_runs, the refusal of a Start as why and runs. */
 function lookWhy(word: StopWord, said: Record<string, unknown> | null | undefined): LookWhy {
+  if (word === "payer_only") {
+    const why = said?.start_stop_why;
+    return closedForPayer(why) ? { start_stop_why: why } : {};
+  }
   if (FULL.has(word)) return (said?.start_stop_why ?? said?.why) === "new_today" ? { start_stop_why: "new_today" } : {};
   const why = word === "waits_for_our_look" ? said?.start_stop_why ?? said?.why : undefined, runs = said?.start_stop_runs ?? said?.runs;
   return why === "our_side" ? { start_stop_why: why } : why === "your_machine" && Number.isInteger(runs) && (runs as number) >= 1 && (runs as number) <= 10_000 ? { start_stop_why: why, start_stop_runs: runs as number } : {};
@@ -628,12 +639,15 @@ export function startStop(code: unknown, said: Record<string, unknown> | null | 
 /** A limit of a day ends within one. Whatever ends later is none, however RightNow calls it. An hour for a clock that is off. */
 const laterThanADay = (t: string): boolean => Date.parse(t) - Date.now() > 25 * 60 * 60 * 1000;
 
+/** An hour on a person's own screen is one of their own clock, as everywhere else on it (core/clock.ts). */
+const itsHour = (t: string): string => personsScreen() ? whenHere(t) : `${t.slice(0, 10)} ${t.slice(11, 19)} UTC`;
+
 /** When it ends by itself. A pause of days ends on a day: its second is no help to anybody, and the day is the one of RightNow's clock, UTC. */
 const endsItself = (stop: StartStop): string => {
   const t = stop.retry_at, from = STOPS[stop.start_stop];
-  if (stop.start_stop_why === "new_today") return t ? `New ones start from ${t.slice(0, 10)} ${t.slice(11, 19)} UTC.` : "Check again tomorrow.";
+  if (stop.start_stop_why === "new_today") return t ? `New ones start from ${itsHour(t)}.` : "Check again tomorrow.";
   if (!t || !from) return ERRORS[stop.start_stop].say;
-  return from(stop.start_stop === "limit_reached" || laterThanADay(t) ? t.slice(0, 10) : `${t.slice(0, 10)} ${t.slice(11, 19)} UTC`);
+  return from(stop.start_stop === "limit_reached" || laterThanADay(t) ? t.slice(0, 10) : itsHour(t));
 };
 
 /** What opens a Start beside the payment, for the one stop that opens by itself as well. */
@@ -643,6 +657,7 @@ export const withoutPaying = (stop: StartStop): string => stop.start_stop !== "l
 export const payStop = (stop: StartStop, ways: PayWays): string[] => [...payHow(ways), withoutPaying(stop)].filter(Boolean);
 
 export function startStopHint(stop: StartStop): string {
+  if (stop.start_stop === "payer_only" && closedForPayer(stop.start_stop_why)) return "Do not submit again.";
   const ways = waysOf(stop);
   return ways ? payStop(stop, ways).join(" ") : endsItself(stop);
 }
@@ -650,6 +665,7 @@ export function startStopHint(stop: StartStop): string {
 /** Why no run starts now. The daily limit names its cause only beside the time it ends: without one, it is another limit. A full day is one only beside the time of the next. */
 export function startStopMeaning(stop: StartStop): string {
   const { start_stop: word, retry_at: t } = stop, ways = waysOf(stop);
+  if (word === "payer_only" && closedForPayer(stop.start_stop_why)) return CLOSED_FOR_PAYER[stop.start_stop_why];
   if (ways) return word === "limit_reached" ? `${ERRORS[word].meaning} A new payment of ${usd(ways.pay_cents)} opens this run now.` : payFirst(ways);
   if (word === "faults_today" && t) return `${laterThanADay(t) ? "New runs are paused for you because of how your earlier runs ended."
     : "You have reached today's limit for new runs, because several runs gave their whole payment back."} Nothing was charged for this attempt.`;
@@ -661,7 +677,8 @@ export function startStopMeaning(stop: StartStop): string {
 
 export function startStopError(stop: StartStop): CliError {
   const code = stop.start_stop, ways = waysOf(stop);
-  return Object.assign(new CliError(code, startStopMeaning(stop), ERRORS[code].exit, ways ? payStep("error.data") : ERRORS[code].next,
+  const hint = code === "payer_only" && stop.start_stop_why ? startStopHint(stop) : ERRORS[code].next;
+  return Object.assign(new CliError(code, startStopMeaning(stop), ERRORS[code].exit, ways ? payStep("error.data") : hint,
     { retry: false, ...((ways || stop.retry_at || stop.start_stop_why) && { data: { ...ways, ...(stop.retry_at && { retry_at: stop.retry_at }), ...whyOf(stop) } }) }), { person: ways ? `${payStop(stop, ways).join("\n")}\n${PAY_PLACE}` : startStopHint(stop) });
 }
 
@@ -864,6 +881,14 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       `Nothing changed. Only the owner should decide whether to ${stop ? "stop" : "withdraw"} the run. Open ${page} to review it. Never retry this action automatically.`,
       { next: [nextStep(["login"], null, { request: true })] });
   }
+  // The line for a free place (place-line.ts). Until its door is open RightNow knows no such address, or says so by one word. Neither is a fault, and no wait ends it.
+  if (/^\/place(?:\?|$)/.test(path)) {
+    if (status === 404 || (status === 503 && raw === "not_available_yet")) return new CliError("not_available_yet", ERRORS.not_available_yet.meaning, "refused", ERRORS.not_available_yet.next, { retry: false });
+    if (status === 409 && raw === "shop_closed") return startStopError({ start_stop: "shop_closed" });
+    if (status === 403 && raw === "insufficient_scope") return Object.assign(new CliError("insufficient_scope", "This sign-in may not ask RightNow for a place.", "auth",
+      "Nothing was sent. Ask the person. Only with their yes run next, and the workspace owner authorizes it once. Then run the same command again.", { next: [nextStep(["login"], null, { request: true })] }),
+    { person: `Nothing was sent. Sign in once more for it, then type the same line again:\n  ${nextLine(nextStep(["login"], null, { request: true }))}` });
+  }
   // Asking for a run needs a sign-in the owner authorized for it: never `login --new`, which asks for the plain scope again.
   if (status >= 400 && status < 500 && raw === "insufficient_scope") {
     if (path === "/catalog") return catalogDenied("insufficient_scope");
@@ -881,7 +906,10 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
     return gpuCountNotRun(data?.counts, request, data?.instead);
   }
   // A fact about the card. Its own words stand alone: no sign-in, no other spelling and no later hour changes it.
-  if (status === 409 && raw === "card_not_built" && method === "POST") return new CliError("card_not_built", ERRORS.card_not_built.meaning, ERRORS.card_not_built.exit, ERRORS.card_not_built.next);
+  if (status === 409 && raw === "card_not_built" && method === "POST") {
+    const no = notBuilt((e as { data?: { why?: unknown } } | undefined)?.data?.why);
+    return new CliError("card_not_built", no.says, ERRORS.card_not_built.exit, no.hint, no.why === undefined ? {} : { data: { why: no.why } });
+  }
   if (status === 422 && raw === "target_not_taken" && method === "POST" && (path === "/check" || path === "/optimizations")) {
     return new CliError("target_not_taken", ERRORS.target_not_taken.meaning, "refused", ERRORS.target_not_taken.next);
   }
@@ -1069,6 +1097,8 @@ const KIT_LINK = /^\/optimizations\/[^/]+\/kit$/;
 
 /** The most a command waits on Retry-After by itself, over all its tries. Past it, the wait is the agent's to make. */
 const MAX_WAIT_S = 15;
+/** The same while RightNow is busy (503), in a command that reads or checks and whose reader can wait: many customers at once are served within this time. */
+const BUSY_WAIT_S = 45, BUSY_TRIES = 5;
 
 export { spread };
 
@@ -1168,6 +1198,9 @@ export function causeOf(e: unknown, timeout?: AbortSignal): NetCause {
   if (code === "ConnectionRefused" || code === "ECONNREFUSED") return "refused";
   if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "dns";
   if (code === "UnexpectedRedirect") return "redirect";
+  // Bun's name for a handshake that was cut before any certificate was judged: a server that starts again, a line that is
+  // gone. A certificate that is wrong has a name of its own, and nothing is trusted by trying again.
+  if (code === "UNKNOWN_CERTIFICATE_VERIFICATION_ERROR") return "reset";
   if (/CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO_VERIFY/.test(code)) return "tls";
   return "reset";
 }
@@ -1266,6 +1299,17 @@ function lostAnswer(c: Call, cause: NetCause, waitedMs: number): CliError {
   return new CliError("network", message, "network", afterMaybe(c), { data: { cause } });
 }
 
+/** What stands on a person's screen while RightNow is busy and a request waits to go again. It gives back what takes it away. */
+let shows: (() => () => void) | null = null;
+/** Set inside hearsBusy: such a command waits longer for a busy RightNow. */
+const patient = new AsyncLocalStorage<true>();
+/** A command whose person hears of such a wait while it lasts. Null: nobody does, and the end says it. */
+export async function hearsBusy<T>(line: typeof shows, does: () => Promise<T>): Promise<T> {
+  const before = shows;
+  shows = line;
+  try { return await patient.run(true, does); } finally { shows = before; }
+}
+
 /** A 503 that named no wait, once its tries are spent: RightNow is busy, and no number of seconds is made up for it. */
 const busy = () => new CliError("server", "RightNow is busy.", "network", "Nothing was done. Wait a minute, then run the same command again.");
 
@@ -1301,7 +1345,7 @@ async function jsonOf(res: Response): Promise<unknown> {
  */
 const callDeadline = new AsyncLocalStorage<{ end: number; stop?: AbortSignal }>();
 
-/** The shortest try a read is given inside a deadline, even one already reached: a read never goes out with no time. */
+/** The shortest try a look is given near the end of its wait, even one already reached: it never goes out with no time. */
 const MIN_TRY_MS = 5_000;
 
 /**
@@ -1338,12 +1382,15 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(c.body);
   }
+  // An order keeps its whole time: cut short, nobody could say whether it was placed.
+  const left = c.idempotencyKey === undefined ? c.retryWindow?.left?.() : undefined;
+  const timeoutMs = Math.min(c.timeoutMs ?? 30_000, left === undefined ? Infinity : Math.max(MIN_TRY_MS, Math.ceil(left)));
   // A large answer's time limit ends once its headers are in (bodyWhileComing), so it is a timer of its own; it never
   // keeps the process up by itself.
   const limit = c.large ? new AbortController() : null;
-  const deadline = limit ? setTimeout(() => limit.abort(), c.timeoutMs ?? 30_000) : undefined;
+  const deadline = limit ? setTimeout(() => limit.abort(), timeoutMs) : undefined;
   (deadline as { unref?: () => void } | undefined)?.unref?.();
-  const timeout = limit?.signal ?? AbortSignal.timeout(c.timeoutMs ?? 30_000);
+  const timeout = limit?.signal ?? AbortSignal.timeout(timeoutMs);
   const waited = () => Date.now() - started;
   // A try again of a GET, after its own spread pause.
   const again = async (): Promise<Answer<T>> => {
@@ -1388,7 +1435,9 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   const retrySignal = c.retryWindow?.signal ?? signal;
   if (res.status === 429 || res.status === 503) c.retryWindow?.response?.(res.status);
   const fits = (ms: number) => !c.retryWindow?.signal?.aborted && (c.retryWindow?.left?.() ?? Infinity) > ms;
-  const canWait = c.retry !== false && attempt < 3 && slept + s <= MAX_WAIT_S && !signal?.aborted && room(1500 * s) && fits(1500 * s);
+  // An order and a change of a run keep the short wait: each of their tries can be the one that was taken.
+  const long = res.status === 503 && patient.getStore() === true && !change && !(c.method === "POST" && c.path === "/optimizations");
+  const canWait = c.retry !== false && attempt < (long ? BUSY_TRIES : 3) && slept + s <= (long ? BUSY_WAIT_S : MAX_WAIT_S) && !signal?.aborted && room(1500 * s) && fits(1500 * s);
   if (res.status === 503 && (change || (c.method === "POST" && c.path === "/optimizations"))) {
     // The site's own 503 can arrive after a write was accepted. A later refusal or
     // cancellation cannot say what happened to that first attempt. Keep its identity.
@@ -1421,7 +1470,8 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     }
     if (canWait) {
       await res.body?.cancel().catch(() => {});
-      await answeredPause(pause(spreadMs(s, asked !== null), retrySignal));
+      const away = res.status === 503 ? shows?.() : undefined;
+      try { await answeredPause(pause(spreadMs(s, asked !== null), retrySignal)); } finally { away?.(); }
       if (fits(0)) return send(base, c, attempt + 1, slept + s, started);
     }
     if (res.status === 429 || res.status === 503) {

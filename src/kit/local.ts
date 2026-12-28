@@ -19,6 +19,8 @@ import { ID, isStepList, readList, type AnyManifest, type Manifest, type StepLis
 import { STEP_MARK, StepProcesses, stepMark } from "./started.ts";
 import { readStep, STEP_SCHEMA, type StepManifest } from "./step.ts";
 import { RETRY_MOST_S, sleep } from "../core/clock.ts";
+import { beside, liveLine } from "../core/live.ts";
+import { clock } from "./step-time.ts";
 import { gpuUuid, heldOnly, inventoryIncludes, selectedGpu, type GpuUse, type Report } from "../machine/doctor.ts";
 import { hfRoots } from "../machine/hf.ts";
 import { HOME_FILE, kitFolder, pullBeside, resolveKitDir } from "./home.ts";
@@ -2001,12 +2003,13 @@ function lockOnce(path: string, line: string, key: string, busy: () => CliError)
 }
 
 /** Hold the claim while fn runs. Briefly retry passing filesystem refusals. */
-export async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError): Promise<T> {
+export async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: () => CliError, lost?: AbortSignal): Promise<T> {
   const busy = refused ?? (() => new CliError("kit_busy", "Another rightnow command is running a step of this kit.", "refused", `Wait for it to finish, then run this again. If none is running, remove ${path}.`));
   const line = ownerLine();
   const key = heldKey(path);
   const until = Date.now() + LOCK_PASSING_MS;
   for (;;) {
+    lost?.throwIfAborted();
     const made = lockOnce(path, line, key, busy);
     if (made === "made") break;
     if (Date.now() >= until) throw busy();
@@ -2018,7 +2021,7 @@ export async function lockAt<T>(path: string, fn: () => Promise<T>, refused?: ()
   try {
     return await fn();
   } finally {
-    await letGo(path, line);
+    await letGo(path, line, lost);
     heldHere.delete(key);
   }
 }
@@ -2038,9 +2041,10 @@ function releaseOnce(path: string, line: string): boolean {
  * Windows refuse the remove, so it is tried again for a moment. One that still does not go is left: its pid is gone once
  * this process ends, and the next run takes it over. Never throws: the step's own answer is what the person reads.
  */
-async function letGo(path: string, line: string): Promise<void> {
+async function letGo(path: string, line: string, lost?: AbortSignal): Promise<void> {
   const until = Date.now() + LOCK_PASSING_MS;
-  while (!releaseOnce(path, line) && Date.now() < until) {
+  // Another computer can have the same process number and start.
+  while (!lost?.aborted && !releaseOnce(path, line) && Date.now() < until) {
     await Bun.sleep(25);
   }
 }
@@ -2659,6 +2663,7 @@ export function logTail(env: Env = process.env): { add(chunk: Buffer, pipe?: "ou
 
 export interface StepOptions {
   io: Io;
+  live?: Parameters<typeof liveLine>[1];
   model: string;
   /** Tell this start's readiness watch if the log loses output. */
   lostLog?: () => void;
@@ -2782,6 +2787,10 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       throw e;
     }
     if (child.pid) lockGroup([join(kit.dir, LOCK), ...(root === null ? [] : [join(root, LOCK)])], child.pid);
+    const line = name === "verify" && !o.io.json ? liveLine(o.io, { env: o.env, ...o.live }) : null;
+    const began = performance.now(), elapsed = () => clock((performance.now() - began) / 1000);
+    line?.set(sign => `${sign} Checking the kit   ${elapsed()}`);
+    const notice = line && !line.on ? setTimeout(() => o.io.err(`Still checking the kit. ${elapsed()} so far.`), 30_000) : undefined;
     // What the program starts can leave its group: a check and a warm-up run their engine in a session of its own.
     const processes = process.platform === "linux" && child.pid ? StepProcesses.of(child.pid, mark) : null;
     const watching = processes === null ? undefined : setInterval(() => processes.look(), 2_000);
@@ -2807,8 +2816,10 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     const screen = { out: shownOutput(), err: shownOutput() };
     const tell = (text: Buffer) => {
       if (o.io.json || text.length === 0) return;
-      if (server) writeProgress(text);
-      else o.io.err(text.toString("utf8").replace(/\n$/, ""));
+      if (server) return writeProgress(text);
+      const print = () => o.io.err(text.toString("utf8").replace(/\n$/, ""));
+      if (line?.on) beside(print, o.live?.term);
+      else print();
     };
     const take = (chunk: Buffer, pipe: "out" | "err") => {
       if (finished || unlogged !== null) return;
@@ -2853,6 +2864,8 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
     let hard: ReturnType<typeof setTimeout> | undefined;
     let last: ReturnType<typeof setTimeout> | undefined;
     const stop = (graceMs: number) => {
+      clearTimeout(notice);
+      line?.stop();
       privateWatch?.stop();
       // The last look while the program lives: once it is gone, nothing says whose child its engine was.
       processes?.look(true);
@@ -2876,8 +2889,8 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       if (stopped || timedOut || failedExit !== undefined) return;
       stopped = true;
       clearTimeout(limit);
-      if (processes !== null && !server && !o.io.json) o.io.err("Stopping. The engine that this step started has to free the GPU first. That can take a minute.");
       stop(server ? 30_000 : 10_000); // an engine may take a while to free the GPU
+      if (processes !== null && !server && !o.io.json) o.io.err("Stopping. The engine that this step started has to free the GPU first. That can take a minute.");
     };
     // A stop from outside (the MCP client cancelling the call) is passed on the same way.
     o.io.signal?.addEventListener("abort", onSignal);
@@ -2904,6 +2917,8 @@ export async function runStep(kit: LocalKit, name: ProgramName, o: StepOptions):
       clearTimeout(limit);
       clearTimeout(testStop);
       clearInterval(beat);
+      clearTimeout(notice);
+      line?.stop();
       clearTimeout(hard);
       clearTimeout(last);
       for (const s of SIGNALS) process.off(s, pressed);

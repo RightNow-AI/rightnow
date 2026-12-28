@@ -51,9 +51,13 @@ export const besideInput = (b: Beside): string | null => (b.key === null ? null 
  * it (`how.beside`). The check counts them and stops there. A kit that the person's own Python calls has no such number
  * and no such look.
  */
-export function besideMost(check: unknown): number {
+export function besideLimit(check: unknown): number | null {
   const how = Object(Object(check).how) as Record<string, unknown>, n = Object.hasOwn(how, "beside") ? how.beside : null;
-  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > 1_000_000) throw usage("This kit has no look beside a server that already runs.", "Nothing was started. Leave --beside out: rightnow kit verify then compares it with the original.");
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= 1_000_000 ? n : null;
+}
+export function besideMost(check: unknown): number {
+  const n = besideLimit(check);
+  if (n === null) throw usage("This kit has no look beside a server that already runs.", "Nothing was started. Leave --beside out: rightnow kit verify then compares it with the original.");
   return n;
 }
 

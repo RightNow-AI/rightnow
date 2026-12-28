@@ -43,6 +43,7 @@ const roots: string[] = [];
 // repository root).
 const shippedScript = path.resolve("scripts/install.sh");
 const floor = /^MIN_RELEASE="([^"]+)"$/mu.exec(readFileSync(shippedScript, "utf8"))![1]!;
+const ourNotices = (version: string) => `rightnow ${version}: third-party notices\n\nThe rightnow binary has no runtime dependencies of its own.\n`;
 const program = (version: string): string => "#!/bin/sh\nprintf 'rightnow " + version + "\\n'\n";
 const shellPath = (value: string): string =>
 	value.replaceAll("\\", "/").replace(/^([A-Za-z]):/u, (_, drive: string) => `/${drive.toLowerCase()}`);
@@ -187,6 +188,8 @@ itSigns("the Windows build installs as rightnow.exe, and an upgrade swaps it in 
 	expect(readFileSync(path.join(f.install, "rightnow.exe"), "utf8")).toBe(f.bytes);
 	expect(existsSync(path.join(f.install, "rightnow"))).toBe(false);
 
+	// An agent's session ran on through the update before this one, so that program was set aside and stayed.
+	writeFileSync(path.join(f.install, ".rightnow.previous.999999999.exe"), "an older one");
 	const newer = program("999.0.0");
 	writeMirror(f, "rightnow-windows-x64.exe", newer);
 	const second = runInstall(signSums(f), f, ["--target", "windows-x64", "--version", "999.0.0"]);
@@ -194,7 +197,64 @@ itSigns("the Windows build installs as rightnow.exe, and an upgrade swaps it in 
 	expect(output(second)).toContain("RightNow CLI 999.0.0\n");
 	expect(readFileSync(path.join(f.install, "rightnow.exe"), "utf8")).toBe(newer);
 	expect(readdirSync(f.install).filter((name) => name.startsWith("."))).toEqual([]);
-});
+
+	// A virus scanner holds each program for a moment after it was written: the first two moves of it fail.
+	const held = signSums(f), text = readFileSync(held, "utf8");
+	const scanner = (times: number): string => `mv() { case "$2" in *rightnow*exe) held=$((\${held-0} + 1)); [ "$held" -gt ${times} ] || return 1 ;; esac; command mv "$@"; }\nsleep() { :; }\n`;
+	for (const [times, status] of [[2, 0], [99, 1]] as const) {
+		writeFileSync(held, text.replace("\n", `\n${scanner(times)}`));
+		// An older copy that was set aside stays while the new program has no place: it can be the only one that is left.
+		const older = path.join(f.install, ".rightnow.previous.999999999.exe"), strange = path.join(f.install, ".rightnow.previous.4x.exe");
+		for (const file of [older, strange]) writeFileSync(file, "an older one");
+		const third = runInstall(held, f, ["--target", "windows-x64", "--version", "999.0.0"]);
+		expect(third.status, output(third)).toBe(status);
+		expect([existsSync(older), existsSync(strange)]).toEqual([status !== 0, true]);
+		if (status) expect(output(third)).toContain("Nothing has been replaced.");
+		expect(readFileSync(path.join(f.install, "rightnow.exe"), "utf8")).toBe(newer);
+	}
+	// Nothing can take the program's own name, neither the new one nor the older one on its way back: then nobody says that nothing changed.
+	writeFileSync(held, text.replace("\n", `\nmv() { case "$3" in */rightnow.exe) return 1 ;; esac; command mv "$@"; }\nsleep() { :; }\n`));
+	// The copy of an install that is at work at this moment is its way back: this very test's program stands for it.
+	const working = path.join(f.install, `.rightnow.previous.${process.pid}.exe`);
+	writeFileSync(working, "an install at work");
+	writeFileSync(held, text);
+	if (process.platform !== "win32") {
+		expect(runInstall(held, f, ["--target", "windows-x64", "--version", "999.0.0"]).status).toBe(0);
+		expect(existsSync(working)).toBe(true);
+	}
+	rmSync(working);
+	writeFileSync(held, text.replace("\n", `\nmv() { case "$3" in */rightnow.exe) return 1 ;; esac; command mv "$@"; }\nsleep() { :; }\n`));
+	const last = runInstall(held, f, ["--target", "windows-x64", "--version", "999.0.0"]);
+	expect(last.status, output(last)).toBe(1);
+	expect(output(last)).toContain("so there is no rightnow now. Run the same line again.");
+	expect(output(last)).not.toContain("Nothing has been replaced");
+	const kept = /The older one is kept at .*\/(\.rightnow\.previous\.\d+\.exe)\./.exec(output(last))![1]!;
+	expect(readFileSync(path.join(f.install, kept), "utf8")).toBe(newer);
+
+	// The new one cannot take its place, in three ways. Each time a program of that name stands there afterwards.
+	const exe = path.join(f.install, "rightnow.exe"), page = path.join(f.install, "THIRD-PARTY-NOTICES.txt"), digest = (text: string): string => createHash("sha256").update(text).digest("hex");
+	writeMirror(f, "rightnow-windows-x64.exe", newer, `${digest(newer)}  rightnow-windows-x64.exe\n${digest("new notices")}  THIRD-PARTY-NOTICES.txt\n`);
+	writeFileSync(path.join(f.mirror, "THIRD-PARTY-NOTICES.txt"), "new notices");
+	const signed = signSums(f), shipped = readFileSync(signed, "utf8");
+	for (const [name, act, status, stands] of [
+		["Ctrl-C while it waits", "kill -INT $$; return 1", 130, "the older one"],
+		["another install put one there first", `printf another >"$3"; return 1`, 1, "another"],
+		["a scanner took the new one away", `rm -f "$2"; return 1`, 1, "the older one"],
+	] as const) {
+		for (const file of readdirSync(f.install)) rmSync(path.join(f.install, file), { recursive: true });
+		writeFileSync(exe, "the older one");
+		writeFileSync(page, "old notices");
+		const beside = path.join(f.install, "rightnow-THIRD-PARTY-NOTICES.txt");
+		writeFileSync(beside, ourNotices("0.9.1"));
+		writeFileSync(signed, shipped.replace("\n", () => `\nmv() { case "$3" in */rightnow.exe) case "$2" in *previous*) [ ! -e "$3" ] || return 1 ;; *) ${act} ;; esac ;; esac; command mv "$@"; }\nsleep() { :; }\n`));
+		const stopped = runInstall(signed, f, ["--target", "windows-x64", "--version", "999.0.0"]);
+		expect(stopped.status, `${name}: ${output(stopped)}`).toBe(status);
+		expect(output(stopped), name).not.toContain("there is no rightnow now");
+		if (status === 1) expect(output(stopped), name).toContain("Nothing has been replaced. Run the same line again.");
+		expect([readFileSync(exe, "utf8"), readFileSync(page, "utf8")], name).toEqual([stands, "old notices"]);
+		expect(readFileSync(beside, "utf8")).toBe(ourNotices("0.9.1"));
+	}
+}, 60_000);
 
 itSigns("as shipped, the installer refuses a release signed by any other key", () => {
 	const f = fixture();
@@ -297,6 +357,12 @@ itNoVerifier("only the default release source can use the deliberate exception o
 });
 
 // A new Mac: its openssl is LibreSSL and its ssh-keygen can check the same key's signature in ssh's form.
+// BusyBox's awk, on Alpine, takes no `length` without brackets before a block. The whole program then says nothing.
+it("the installer's awk names what it measures", () => {
+	const script = readFileSync(path.resolve(import.meta.dir, "../scripts/install.sh"), "utf8");
+	expect(script.match(/\blength\b(?!\()/g)).toBeNull();
+});
+
 describe("a machine whose ssh-keygen checks the release", () => {
 	const hasSsh = spawnSync(shell, ["-c", "command -v ssh-keygen"], { encoding: "utf8", windowsHide: true }).status === 0;
 	const itSsh = it.skipIf(homebrewOpenssl || !hasSsh);
@@ -373,17 +439,17 @@ describe("mirror release selection", () => {
 	const old = "#!/bin/sh\nprintf 'old launcher ran' >old-ran\nexit 1\n";
 	const prepare = (f: Fixture, body = f.bytes) => {
 		const sum = (text: string, name: string) => createHash("sha256").update(text).digest("hex") + "  " + name + "\n";
-		writeMirror(f, artifact, body, sum(body, artifact) + sum("new notices", notices));
-		writeFileSync(path.join(f.mirror, notices), "new notices");
+		writeMirror(f, artifact, body, sum(body, artifact) + sum(ourNotices(floor), notices));
+		writeFileSync(path.join(f.mirror, notices), ourNotices(floor));
 		return signSums(f);
 	};
 	const previous = (f: Fixture) => {
 		writeFileSync(path.join(f.install, "rightnow"), old, { mode: 0o755 });
-		writeFileSync(path.join(f.install, notices), "old notices");
+		writeFileSync(path.join(f.install, notices), ourNotices("0.9.1"));
 	};
 	const unchanged = (f: Fixture) => {
 		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(old);
-		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe("old notices");
+		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe(ourNotices("0.9.1"));
 		expect(existsSync(path.join(f.root, "old-ran"))).toBe(false);
 		expect(readdirSync(f.install).sort()).toEqual([notices, "rightnow"].sort());
 	};
@@ -416,6 +482,23 @@ describe("mirror release selection", () => {
 		expect(readdirSync(f.install)).toEqual([]);
 	}, 30_000);
 
+	itSigns("a shared folder keeps the other program's notices through install and update", () => {
+		const f = fixture(), script = prepare(f), theirs = path.join(f.install, notices), ours = path.join(f.install, "rightnow-" + notices);
+		const other = "rightnow 1.2.3: third-party notices\n\nAnother program's notices\n";
+		writeFileSync(theirs, other);
+		for (const update of [false, true]) {
+			if (update) writeFileSync(ours, ourNotices("0.9.1"));
+			const result = runInstall(script, f, ["--version", floor]);
+			expect(result.status, output(result)).toBe(0);
+			expect(output(result)).not.toContain(notices);
+			expect(readFileSync(theirs, "utf8")).toBe(other);
+			expect(readFileSync(ours, "utf8")).toBe(ourNotices(floor));
+		}
+		writeFileSync(ours, "another file");
+		expect(runInstall(script, f, ["--version", floor]).status).toBe(1);
+		expect([readFileSync(theirs, "utf8"), readFileSync(ours, "utf8")]).toEqual([other, "another file"]);
+	}, 30_000);
+
 	itSigns("the default signed latest still upgrades in one step and preserves the official version policy", () => {
 		const f = fixture();
 		previous(f);
@@ -425,7 +508,7 @@ describe("mirror release selection", () => {
 		expect(readFileSync(path.join(f.root, "fetched"), "utf8")).toStartWith("https://releases.rightnowai.co/rightnow-cli/latest\n");
 		expect(output(result)).toContain(`RightNow CLI ${floor}\n`);
 		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
-		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe("new notices");
+		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe(ourNotices(floor));
 		expect(existsSync(path.join(f.root, "old-ran"))).toBe(false);
 		for (const pin of [floor + "-rc.1", "0999.0.0"]) {
 			const pinned = runHttpsInstall(f, {}, { official: true, script: prepare(f, program(pin)), args: ["--version", "v" + pin] });
@@ -451,7 +534,7 @@ describe("mirror release selection", () => {
 		const exact = runHttpsInstall(f, { RIGHTNOW_VERSION: "v" + floor }, { script });
 		expect(exact.status, output(exact)).toBe(0);
 		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
-		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe("new notices");
+		expect(readFileSync(path.join(f.install, notices), "utf8")).toBe(ourNotices(floor));
 		expect(existsSync(path.join(f.root, "old-ran"))).toBe(false);
 	}, 40_000);
 
@@ -623,7 +706,7 @@ itSigns("a good run on the PATH says what was checked, where rightnow is and wha
 	expect(said("C")).toBe(screen("+"));
 	// The check mark only where the locale is UTF-8. What stood there is read from the notices beside it.
 	for (const [version, words] of [["0.9.1", "Updated from 0.9.1"], ["999.0.0-rc.1", "Replaced 999.0.0-rc.1"]]) {
-		writeFileSync(path.join(f.install, "THIRD-PARTY-NOTICES.txt"), `rightnow ${version}: third-party notices\n\nmore\n`);
+		writeFileSync(path.join(f.install, "THIRD-PARTY-NOTICES.txt"), ourNotices(version!));
 		expect(said("C.UTF-8")).toBe(screen("\u2713", [`    ${words}`]));
 	}
 	for (const none of [`rightnow ${floor}: third-party notices\n`, "rightnow 1.2.3 of somebody else\n"]) {
@@ -948,6 +1031,24 @@ describe("another program named rightnow", () => {
 			expect(output(result)).not.toContain("comes first on your PATH");
 		});
 	}
+
+	itSigns("a failed removal during an interrupted install still leaves the older program in place", () => {
+		const f = fixture();
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		const at = path.join(f.install, "rightnow");
+		writeFileSync(at, OLDER_WRAPPER);
+		const installer = signSums(f), text = readFileSync(installer, "utf8");
+		// The signal comes right behind the move that set it aside.
+		writeFileSync(installer, text.replace("\n", () => `
+interrupted=no
+mv() { command mv "$@" || return 1; case "$2" in *.older) interrupted=yes; kill -TERM $$ ;; esac; }
+rm() { if [ "$interrupted" = yes ] && [ "$1" = -rf ]; then return 1; fi; command rm "$@"; }
+`));
+		const result = runInstall(installer, f, ["--version", floor], pathEnv(f));
+		expect(result.status, output(result)).toBe(143);
+		expect(readFileSync(at, "utf8")).toBe(OLDER_WRAPPER);
+		expect(readdirSync(f.install)).toEqual(["rightnow"]);
+	});
 
 	itSigns("a second install keeps the first set-aside copy and names a new one", () => {
 		const f = fixture();
@@ -1592,7 +1693,20 @@ describe("the packed program of an official release", () => {
 		whole(release(), ["gzip() { return 127; }"], false);
 		whole(release(), [roomy.replace("5120700", String(120 * 1024))], false);
 		whole(release(), ["df() { return 127; }"], false);
+		// Neither way to hold the limit: that shows before anything packed is fetched.
+		whole(release(), ["dd() { return 1; }", "head() { return 1; }"], false);
 	}, 90_000);
+
+	itSigns("opens it with dd alone and with head alone: Alpine's head took four seconds for one program", () => {
+		for (const without of ['head() { [ "$1" != -c ] || return 1; command head "$@"; }', "dd() { return 1; }"]) {
+			const r = release();
+			const result = run(r, [without]);
+			expect(result.status, output(result)).toBe(0);
+			expect(now(r.f)).toBe(r.bytes);
+			expect(asked(r.f)).toContain(`${NAME}.gz`);
+			expect(asked(r.f)).not.toContain(NAME);
+		}
+	}, 60_000);
 
 	itSigns("a mirror serves the whole one as ever, and is not asked for another", () => {
 		const r = release();
@@ -1635,8 +1749,11 @@ describe("the packed program of an official release", () => {
 		refused(release({ listed: other }), NAME);
 		const swells = release({ bytes: big });
 		const text = readFileSync(swells.script, "utf8");
-		expect(text).toContain("| head -c 536870912)");
-		writeFileSync(swells.script, text.replace("| head -c 536870912)", "| head -c 1000)"));
+		// Both ways to hold the limit, each made a thousand bytes.
+		const small = text.replaceAll("dd bs=1048576 count=512 iflag", "dd bs=1000 count=1 iflag").replace("head -c 536870912", "head -c 1000");
+		expect(small.split("dd bs=1000 count=1 iflag=fullblock")).toHaveLength(3);
+		expect(small).toContain("head -c 1000");
+		writeFileSync(swells.script, small);
 		refused(swells, NAME);
 	}, 60_000);
 

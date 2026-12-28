@@ -14,7 +14,7 @@ import { OPENING } from "../src/opening.ts";
 import type { OldKey } from "./release-changes.ts";
 import { packHit } from "./packed.ts";
 import { sshPublicKey } from "./ssh-signature.ts";
-import { binaryName, BOM_FILE, GUIDE_FILE, INSTALLER_FILES, PACKED, PACKED_FILES, packedName, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
+import { binaryName, BOM_FILE, GUIDE_FILE, INSTALLER_FILES, PACKED, PACKED_FILES, packedName, ROAD_FILES, TARGETS, TOOL_FILES, versionArg } from "./targets.ts";
 
 /** Signing and publishing check the same pins. Rotate this list and src/kit/keys.ts together. */
 export const RELEASE_KIT_KEYS: Readonly<Record<string, string>> = Object.freeze({
@@ -124,9 +124,10 @@ export function checkRelease(dist: string, installerText: string, version: strin
   // it to the binaries' own before anything is signed (scan-build.ts), so a listed guide is a scanned one.
   // From 2.6.17 it also lists the bill of materials, which the release scan writes again and compares before signing.
   // From 2.6.26 it lists the two installers, both of them; from 2.6.27 what checks the packages and npm's launcher too.
+  // From 2.6.33 it lists what it says of runs on a customer's own computer.
   // A release after 2.6.31 also lists the packed programs, all of them, and each opens to exactly the program beside it.
   const binaries = Object.keys(TARGETS).map(binaryName);
-  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : []), ...[INSTALLER_FILES, TOOL_FILES, PACKED_FILES].flatMap((both) => (both.some((f) => sums.has(f)) ? both : []))];
+  const files = [...binaries, "THIRD-PARTY-NOTICES.txt", ...(sums.has(GUIDE_FILE) ? [GUIDE_FILE] : []), ...(sums.has(BOM_FILE) ? [BOM_FILE] : []), ...[INSTALLER_FILES, TOOL_FILES, ROAD_FILES, PACKED_FILES].flatMap((both) => (both.some((f) => sums.has(f)) ? both : []))];
   if (sums.size !== files.length || lines.length !== files.length) throw new Error(`SHA256SUMS has ${lines.length} lines for ${sums.size} names, a release has ${files.length} files`);
   const read = (file: string): Buffer => {
     const want = sums.get(file);
