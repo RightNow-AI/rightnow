@@ -1,9 +1,11 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync } from "node:fs";
+import { closeSync, existsSync, opendirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statfsSync } from "node:fs";
 import { pathForPython } from "./mac-tools.ts";
+import { chipSaid, chipWord } from "./chip-word.ts";
 import { cliChecks, CLI_CHECK_IDS } from "./cli-checks.ts";
 import { homedir } from "node:os";
 import { runChild } from "../core/child.ts";
-import { closedToday, MAC_TODAY, systemHere, type Closed } from "../own/able.ts";
+import { closedToday, MAC_TODAY, macToday, systemHere } from "../own/able.ts";
+import { AMD_PICKS, NVIDIA_PICKS } from "./gpu-languages.ts";
 import { readDriverFiles, runtimeSays, sureName, type FilesRead } from "./driver-files.ts";
 
 /**
@@ -76,6 +78,13 @@ export interface Gpu {
    * need a part of. By what the driver says and never by a name. Not there: not known, or a memory of its own. It stays on this machine.
    */
   shared?: true;
+  /**
+   * The word that the driver of a Mac's own chip has for it, as a compiler for that chip is told it (chip-word.ts). Not there: it
+   * said none. It stays on this machine, and no kit and no run is picked by it.
+   */
+  chip_word?: string;
+  /** true when that driver names no chip: it says the language that it takes, as on a Mac that is a virtual one. */
+  virtual?: true;
   /** true when the GPUs differ in name, compute capability or capacity. Never infer all cards from the first. */
   mixed?: boolean;
 }
@@ -101,15 +110,37 @@ const HELD = new WeakSet<GpuUse>();
 export const heldOnly = (g: GpuUse): boolean => HELD.has(g);
 const held = (g: GpuUse, active: boolean): GpuUse => { if (g.busy && !active) HELD.add(g); return g; };
 
+/** A PCI sighting is local evidence only. No GPU can be selected or lent by it. */
+export interface GpuWithoutDriver { maker: "nvidia" | "amd"; count: number }
+
+/** Only where a maker's own tool is here and named no GPU: what it said, as a word of ours. Its own text stays in this file. */
+export interface DriverSays { maker: "nvidia"; state: "versions_differ" | "not_running" | "no_right" | "gpu_lost" | "no_answer" }
+/** What NVIDIA's tool ends with, and what it prints, for each state that has a known way out. Anything else is `no_answer`: no reason is guessed. */
+const TOOL_SAYS: readonly { state: DriverSays["state"]; code: number; words: RegExp }[] = [
+  { state: "versions_differ", code: 18, words: /driver\/library version mismatch/i },
+  { state: "not_running", code: 9, words: /couldn't communicate with the NVIDIA driver|driver not loaded/i },
+  { state: "no_right", code: 4, words: /insufficient permissions/i },
+  { state: "gpu_lost", code: 15, words: /GPU is lost/i },
+];
+/** Undefined: the tool did not start, so it is not here. Its number is read first: it is that of NVIDIA's own list of errors, and older tools print the words with another one. */
+function stateSaid(q: RunOut): DriverSays["state"] | undefined {
+  if (q.timedOut !== true && q.ok === false && typeof q.code !== "number") return undefined;
+  return (TOOL_SAYS.find(s => s.code === q.code) ?? TOOL_SAYS.find(s => s.words.test(q.out)))?.state ?? "no_answer";
+}
+
 export interface Report {
   os: string;
   gpu: Gpu | null;
   /** Only where no tool of a maker answered and a driver's files name GPUs: what stands there. This computer may be a container that can use none of them, so nothing starts on it. */
   gpu_by_driver?: Gpu;
+  gpu_without_driver?: GpuWithoutDriver;
+  gpu_driver?: DriverSays;
+  /** Only where a setting that hides GPUs from programs may hide some of these: its name, never its value. */
+  gpu_setting?: string;
   engine: { name: "vllm" | "sglang"; version: string } | null;
   checks: Check[];
   /** Only where a run on the person's own GPUs cannot happen on this computer, and this release knows it: the word and the sentences of rightnow connect. */
-  own_run?: { open: false; reason: Closed["reason"] | "no_compiler"; says: string };
+  own_run?: { open: false; /** An own word of this release for it: Closed["reason"], or one that rightnow connect gives (own/command.ts refusesHere). */ reason: string; says: string };
   /** Only where a run on the person's own GPUs is open, and their framework is not what it says or their Python has no headers: the word and the sentences of rightnow connect. */
   own_python?: { reason: "own_build" | "no_headers"; says: string };
   /** Each GPU's use. null when it was not read: then warm and verify refuse (gpu_unread) unless --allow-unread-gpus. */
@@ -122,10 +153,11 @@ export interface Report {
   gpu_list?: (OneGpu & { busy: boolean | null })[];
 }
 
-/** What one of the vendor's tools answered: ok when it exited 0. timedOut: it ran past its time limit and was stopped. */
+/** What one of the vendor's tools answered: ok when it exited 0. timedOut: it ran past its time limit and was stopped. code: what it exited with, null when it did not start or was stopped. */
 export interface RunOut {
   ok: boolean;
   out: string;
+  code?: number | null;
   timedOut?: boolean;
 }
 
@@ -151,7 +183,7 @@ export async function runLocal(argv: string[], timeoutMs: number): Promise<RunOu
   }
   if (argv[0] === "python3") env.PATH = pathForPython(env.PATH!, process.env);
   const p = await runChild(argv, { timeoutMs, env });
-  return { ok: p.code === 0, out: p.out, timedOut: p.timedOut };
+  return { ok: p.code === 0, out: p.out, code: p.code, timedOut: p.timedOut };
 }
 
 /** A tool that could not be asked (one that throws) reads as one that answered nothing. */
@@ -169,8 +201,8 @@ export function smOf(cap: string | undefined): string | null {
   return m ? `sm_${Number(m[1])}${m[2]}` : null;
 }
 
-/** A type as a compiler takes it: one short word. Anything else that a tool prints there is not repeated. */
-const TYPE = /^[a-z][a-z0-9_]{0,31}$/;
+/** A type as a compiler takes it: one short word, as its maker writes it, dots and hyphens too. A bound and no list. Anything else that a tool prints there is not repeated. */
+const TYPE = /^[a-z][a-z0-9_.-]{0,31}$/;
 const typed = (said: unknown): { type?: string } => { const word = typeof said === "string" ? said.trim().toLowerCase() : ""; return TYPE.test(word) ? { type: word } : {}; };
 /** What a compiler builds for on this GPU, by its driver's own word and never by its name. Null: the driver does not say it, and then nobody guesses. */
 export const typeOf = (gpu: Pick<Gpu, "sm" | "type">): string | null => { const said = gpu.sm ?? gpu.type; return said !== undefined && TYPE.test(said) ? said : null; };
@@ -261,15 +293,14 @@ export function selectedGpu(gpu: Gpu, indexes: readonly number[]): Gpu | null {
  * every GPU has the same one. Conflicting device identities cannot establish a GPU count. The use is null when
  * a line's index, uuid or memory used does not read, as it was when they were asked apart.
  */
-async function readNvidiaAll(run: Run, platform: string): Promise<{ gpu: Gpu; gpus: GpuUse[] | null; available_mib?: number } | null> {
+async function readNvidiaAll(run: Run, platform: string, unread?: (q: RunOut) => void): Promise<{ gpu: Gpu; gpus: GpuUse[] | null; available_mib?: number } | null> {
   const query = (fields: string) => ask(run, ["nvidia-smi", `--query-gpu=${fields}`, "--format=csv,noheader,nounits"], 20_000);
   const head = ask(run, ["nvidia-smi"], 20_000);
   const apps = ask(run, ["nvidia-smi", `--query-compute-apps=gpu_uuid,pid${platform === "win32" ? ",used_memory" : ""}`, "--format=csv,noheader"], 20_000);
   let q = await query(`${NV_FIELDS},compute_cap`);
   if (!q.ok && q.timedOut !== true) q = await query(NV_FIELDS);
-  if (!q.ok) return null;
-  const lines = rows(q.out).map((l) => l.split(",").map((s) => s.trim()));
-  if (lines.length === 0) return null;
+  const lines = q.ok ? rows(q.out).map((l) => l.split(",").map((s) => s.trim())) : [];
+  if (lines.length === 0) { unread?.(q); return null; }
   const indexes = new Set<number>(), ids = new Set<string>();
   const cards: Card[] = [];
   // Several chips on one memory would each be said to have all of it, so only a single one is read so.
@@ -478,18 +509,95 @@ function filledIn(gpu: Gpu, read: FilesRead | null): Gpu {
     ...c, ...(c.name === "unknown" && { name: all.name }), ...(!c.memory_gb && { memory_gb: all.memory_gb }), ...(!c.sm && c.type === undefined && typed(all.type)) })));
 }
 
+/** Linux PCI attributes are short hex numbers. Never report a partial count after an error or an oversized directory. */
+export function gpuWithoutDriver(folder: string): GpuWithoutDriver | undefined {
+  const bytes = Buffer.alloc(16), count = { nvidia: 0, amd: 0 };
+  const read = (path: string): string => {
+    const fd = openSync(path, "r");
+    try { return bytes.toString("utf8", 0, readSync(fd, bytes, 0, bytes.length, 0)).trim().toLowerCase(); }
+    finally { closeSync(fd); }
+  };
+  try {
+    const devices = opendirSync(folder);
+    try {
+      for (let i = 0; ; i++) {
+        const device = devices.readSync();
+        if (!device) break;
+        if (i >= 1024) return;
+        if (!/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i.test(device.name)) continue;
+        const at = `${folder}/${device.name}`, vendor = read(`${at}/vendor`);
+        if (vendor !== "0x10de" && vendor !== "0x1002") continue;
+        const kind = read(`${at}/class`);
+        if (!/^0x[0-9a-f]{4,6}$/.test(kind)) continue;
+        const code = kind.slice(2, 6);
+        if (vendor === "0x10de") {
+          if (code === "0300" || code === "0302") count.nvidia++;
+        } else if (["0302", "0380", "1200"].includes(code) || (code === "0300" && !device.name.startsWith("0000:00:"))) count.amd++;
+      }
+    } finally { devices.closeSync(); }
+  } catch { return; }
+  // As with the tools, report one maker and never add another maker's cards to its count.
+  const maker = count.nvidia ? "nvidia" : "amd";
+  if (count[maker]) return { maker, count: count[maker] };
+}
+
+export function driverAdvice(gpu: GpuWithoutDriver, container = !!systemHere().container, path = process.env.PATH): [string, string] {
+  if (container) return ["This container cannot see the GPU of its computer.", "Start it with the GPU, such as docker run --gpus all."];
+  const nvidia = gpu.maker === "nvidia";
+  const install = !nvidia ? "Install its driver" : path && Bun.which("ubuntu-drivers", { PATH: path }) ? "Run sudo ubuntu-drivers install" : "Install NVIDIA's driver";
+  return [`An ${nvidia ? "NVIDIA" : "AMD"} GPU is in this computer, but its driver does not answer.`, `${install}, restart this computer, then run rightnow doctor again.`];
+}
+
+/** What the maker's tool said, and the one step that usually mends it. */
+function driverSays(s: DriverSays, container: boolean): [string, string] {
+  const again = "then run rightnow doctor again.", restart = `Restart ${container ? "the computer that runs this container" : "this computer"}, ${again}`;
+  const given: [string, string] = ["NVIDIA's tool is in this container, but the container may not use the GPU.", "Start it with the GPU, such as docker run --gpus all."];
+  switch (s.state) {
+    case "versions_differ": return ["Two parts of NVIDIA's driver have different versions here, as after an update.", restart];
+    case "gpu_lost": return ["NVIDIA's driver has lost a GPU of this computer.", restart];
+    case "not_running": return container ? given : ["An NVIDIA GPU is in this computer, but its driver does not run. Its tool does not say why.", `${restart} If it says the same, install NVIDIA's driver again.`];
+    case "no_right": return container ? given : ["NVIDIA's driver does not let this user use the GPU.", `Ask whoever runs this computer for access to it, ${again}`];
+    case "no_answer": return ["NVIDIA's tool is here, but it names no GPU. The reason is not known.", `Read what nvidia-smi says, ${again}`];
+  }
+}
+/** Why this computer has no GPU that rightnow can use, and the next step: a sentence of ours for each. Null: nothing here says why. `named`: with the GPUs that the driver's files name. */
+export function unreadAdvice(r: Pick<Report, "gpu_driver" | "gpu_without_driver" | "gpu_by_driver">, named = false, container = !!systemHere().container, path = process.env.PATH): [string, string] | null {
+  return r.gpu_driver ? driverSays(r.gpu_driver, container) : r.gpu_without_driver ? driverAdvice(r.gpu_without_driver, container, path) : r.gpu_by_driver ? toolAdvice(named ? r.gpu_by_driver : undefined) : null;
+}
+/** The setting that may hide some of these GPUs from other programs. The makers' tools don't look at it. One GPU that it names is no news. */
+export function hidesGpus(gpu: Gpu | null, env: Readonly<Record<string, string | undefined>> = process.env): string | undefined {
+  const picks = gpu?.vendor === "nvidia" ? NVIDIA_PICKS : gpu?.vendor === "amd" ? AMD_PICKS : [];
+  return picks.find(name => env[name] !== undefined && (gpu!.count > 1 || /^\s*(?:-\d+)?\s*(?:,|$)/.test(env[name]!)));
+}
+export const hidesSays = (name: string): string => `${name} is set. This count takes in every GPU, also hidden ones.`;
+/** The same for a program: closed words and a number, nothing that a tool printed. */
+export const unreadData = (r: Pick<Report, "gpu_driver" | "gpu_without_driver">): object => ({ ...(r.gpu_without_driver && { gpu_without_driver: r.gpu_without_driver }), ...(r.gpu_driver && { gpu_driver: r.gpu_driver }) });
+
+/** Only doctor's marked check names the GPUs. A refusal keeps the driver's text out of its message. */
+export function toolAdvice(gpu?: Gpu): [string, string] {
+  const cards = !gpu ? "GPUs" : gpu.mixed ? `${gpu.count} GPUs` : `${gpu.count}x ${gpu.name}`;
+  return [`The driver's files name ${cards}, and no tool of their maker answered.`, "In a container these can be GPUs that it may not use, so no run and no kit starts here. Install nvidia-smi, amd-smi or rocm-smi, or give the container its GPUs."];
+}
+
 /**
  * This machine's GPUs and which of them are in use, read with the vendor's own tool, and with the files of its driver for a
  * word that the tool left open. The files alone are no GPU here (byDriverAlone): what `check --gpu here` and the GPU guard of a kit start need. A GPU's UUID and the process ids are read to put a process on its GPU,
  * and the UUID is kept beside its GpuUse for the kit's GPU guard (gpuUuid), in memory only: neither reaches the report.
  * gpu null when no GPU was read, gpus null when their use was not.
  */
-export async function readGpus(run: Run = runLocal, platform: string = process.platform, files: string | null = run === runLocal ? "" : null): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number }> {
+export async function readGpus(run: Run = runLocal, platform: string = process.platform, files: string | null = run === runLocal ? "" : null, word: () => string | null = run === runLocal ? chipWord : () => null, explain = false): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number; gpu_without_driver?: GpuWithoutDriver; gpu_driver?: DriverSays; gpu_by_driver?: Gpu }> {
   // A Mac's own GPU shares the machine's memory. macOS does not say what uses it.
-  if (platform === "darwin") return { gpu: await readApple(run), gpus: null };
-  const said = await readTools(run, platform), root = platform === "linux" ? files : null;
-  if (root === null) return said;
-  return said.gpu ? { ...said, gpu: filledIn(said.gpu, readDriverFiles(root, said.gpu.vendor)) } : said;
+  if (platform === "darwin") return { gpu: await readApple(run, word), gpus: null };
+  let state: DriverSays["state"] | undefined;
+  const said = await readTools(run, platform, q => { state = stateSaid(q); }), root = platform === "linux" ? files : null;
+  // Only a driver that is here has two versions, a right to ask for or a GPU to lose. The other two words need a GPU of this maker that something else here names.
+  const why = (seen: boolean): { gpu_driver?: DriverSays } => explain && !said.gpu && state && (seen || (state !== "not_running" && state !== "no_answer")) ? { gpu_driver: { maker: "nvidia", state } } : {};
+  if (root === null) return { ...said, ...why(false) };
+  if (said.gpu) return { ...said, gpu: filledIn(said.gpu, readDriverFiles(root, said.gpu.vendor)) };
+  const alone = explain && byDriverAlone(platform, root);
+  if (alone) return { ...said, ...why(alone.gpu.vendor === "nvidia"), gpu_by_driver: alone.gpu };
+  const gpu_without_driver = gpuWithoutDriver(`${root}/sys/bus/pci/devices`);
+  return { ...said, ...why(gpu_without_driver?.maker === "nvidia"), ...(gpu_without_driver && { gpu_without_driver }) };
 }
 /**
  * The GPUs that a driver's files name where no tool of their maker answered. A container shows the files of the whole computer,
@@ -501,8 +609,8 @@ export function byDriverAlone(platform: string = process.platform, files: string
   return read && ofFiles(read);
 }
 /** The same by the makers' tools alone. */
-async function readTools(run: Run, platform: string): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number }> {
-  const nvidia = await readNvidiaAll(run, platform);
+async function readTools(run: Run, platform: string, unread?: (q: RunOut) => void): Promise<{ gpu: Gpu | null; gpus: GpuUse[] | null; available_mib?: number }> {
+  const nvidia = await readNvidiaAll(run, platform, unread);
   if (nvidia) return nvidia;
   const amd = await readAmdSmi(run, true);
   if (amd) return amd;
@@ -631,12 +739,13 @@ export async function readBeside(gpu: Gpu | null, run: Run = runLocal): Promise<
 const APPLE_CHIP = /^Apple [A-Za-z0-9][A-Za-z0-9 ._()+-]{0,57}$/;
 
 /** The GPU is a part of that chip and has no memory of its own, so two facts of the machine say all of it. No screen and no program is read. */
-async function readApple(run: Run): Promise<Gpu | null> {
+async function readApple(run: Run, word: () => string | null): Promise<Gpu | null> {
   const fact = async (key: string): Promise<string> => { const said = await ask(run, ["/usr/sbin/sysctl", "-n", key], 5_000); return said.ok ? said.out.trim() : ""; };
   const [name, bytes] = await Promise.all([fact("machdep.cpu.brand_string"), fact("hw.memsize")]);
   if (!APPLE_CHIP.test(name)) return null;
   const memory_gb = /^[0-9]{1,15}$/.test(bytes) ? capacity(bytes, 1024 ** 3) : 0;
-  return summarize({ vendor: "apple", driver: "unknown", runtime: null }, [{ index: 0, name, memory_gb, ...(memory_gb > 0 && { shared: true as const }) }]);
+  const gpu = summarize({ vendor: "apple", driver: "unknown", runtime: null }, [{ index: 0, name, memory_gb, ...(memory_gb > 0 && { shared: true as const }) }]);
+  return Object.assign(gpu, chipSaid(word()));
 }
 
 /** A Mac whose own chip was read. */
@@ -726,8 +835,11 @@ export async function readEngineFrom(run: Run, preferred?: EngineName, late: Eng
     if (started.late) late.push(name);
   }
   // A command that is there and did not answer may be another build than the python3 has: that one says nothing about it.
-  for (const name of names.filter(n => !late.includes(n))) {
-    const { v } = await said(["python3", "-I", "-c", PAPERS + "sys.stdout.write(d and d.version or __import__(sys.argv[1]).__version__)", name]);
+  // For a kit one engine is meant, so it is asked first and alone. Otherwise the two questions need nothing of each other and go at the same time.
+  const ofPython = (name: EngineName) => said(["python3", "-I", "-c", PAPERS + "sys.stdout.write(d and d.version or __import__(sys.argv[1]).__version__)", name]);
+  const left = names.filter(n => !late.includes(n)), both = preferred === undefined ? await Promise.all(left.map(ofPython)) : null;
+  for (const [i, name] of left.entries()) {
+    const { v } = both ? both[i]! : await ofPython(name);
     if (v) return { engine: { name, version: v }, from: "python" };
   }
   return null;
@@ -758,35 +870,44 @@ function pythonCheck(reply: RunOut): Omit<Check, "result"> {
   return { id, state: "true", value: v, why: "Python 3 runs on PATH." };
 }
 
+/** The free space of the home folder's drive, in KB. NaN when the system does not say it. */
+function homeDriveKb(): number {
+  try { const s = statfsSync(homedir()); return Math.floor(s.bavail * s.bsize / 1024); } catch { return NaN; }
+}
+
 /**
  * The whole report. Its reads stand alone (the GPUs, the engine, systemd, the disk, Python), so they run at the same time: it
  * takes as long as the slowest one, not their sum.
  */
 export async function doctor(run: Run = runLocal, booted: () => boolean = systemdRunning, preferred?: EngineName,
-  platform = process.platform, files: string | null = run === runLocal ? "" : null): Promise<Report> {
+  platform = process.platform, files: string | null = run === runLocal ? "" : null, word?: () => string | null, env: Readonly<Record<string, string | undefined>> = process.env): Promise<Report> {
   const checks: Omit<Check, "result">[] = [];
   const linux = platform === "linux", late: EngineName[] = [];
-  const [{ gpu, gpus, available_mib }, addressing, found, sd, df, python] = await Promise.all([
-    readGpus(run, platform, files),
+  const [{ gpu, gpus, available_mib, ...unread }, addressing, found, sd, df, python] = await Promise.all([
+    readGpus(run, platform, files, word, true),
     readAddressing(run, platform),
     readEngineFrom(run, preferred, late),
     ask(run, ["systemctl", "--version"], 5_000),
-    ask(run, ["df", "-Pk", homedir()], 5_000),
+    // Windows has no df: there the drive is read directly.
+    platform === "win32" ? null : ask(run, ["df", "-Pk", homedir()], 5_000),
     // A named engine means a kit is inspecting its own runtime. Keep restarts and rollback unchanged.
     linux && preferred === undefined ? ask(run, ["python3", "--version"], 5_000) : null,
   ]);
   if (gpu?.vendor === "nvidia" && addressing) gpu.addressing_mode = addressing;
   checks.push({ id: "os", state: linux ? "true" : "false", value: platform, why: linux ? "Linux." : "Serving a kit needs Linux. Traces and status work here." });
-  const alone = gpu ? null : byDriverAlone(platform, files)?.gpu ?? null;
   const busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
-  const closed = closedToday(systemHere(platform), gpu?.vendor), said = closed ? closed.says.join(" ") : "", also = closed && closed.reason !== "root_user" ? ` ${said}` : "";
-  const use = !gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use.";
-  const memory = gpu?.memory_gb ? `${gpu.memory_gb} GB ${gpu.shared ? "shared with the computer" : "each"}` : "Memory unread";
-  checks.push(alone ? { id: "gpu", state: "false", value: null, why: `The driver's files name ${alone.mixed ? `${alone.count} GPUs` : `${alone.count}x ${alone.name}`}, and no tool of their maker answered. In a container these can be GPUs that it may not use, so no run and no kit starts here. Install nvidia-smi, amd-smi or rocm-smi, or give the container its GPUs.` }
-    : !gpu ? { id: "gpu", state: "false", value: null, why: `${platform === "darwin" ? "No Apple chip was read on this Mac. Checks and orders work from it." : `No GPU was read, neither by its maker's tool${linux ? " nor in the files of its driver" : ""}. Check that its driver is installed. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi.`} This kit check does not block a benchmark on a running endpoint.` }
+  const system = systemHere(platform), closed = closedToday(system, gpu?.vendor), said = closed ? closed.says.join(" ") : "", also = closed && closed.reason !== "root_user" ? ` ${said}` : "";
+  const setting = hidesGpus(gpu, env);
+  const use = `${!gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use."}${setting ? ` ${hidesSays(setting)}` : ""}`;
+  const memory = `${gpu?.memory_gb ? `${gpu.memory_gb} GB ${gpu.shared ? "shared with the computer" : "each"}` : "Memory unread"}${gpu?.virtual ? ", a virtual chip" : gpu?.chip_word ? `, type ${gpu.chip_word}` : ""}`;
+  const advice = gpu ? null : unreadAdvice(unread, true, !!system.container);
+  checks.push(advice ? { id: "gpu", state: "false", value: null, why: advice.join(" ") }
+    : !gpu ? { id: "gpu", state: "false", value: null, why: `${platform === "darwin" ? "No Apple chip was read on this Mac. Checks and orders work from it." : `No GPU was read${linux ? ", neither by its maker's tool nor in the files of its driver" : " by its maker's tool"}. Check that its driver is installed. On Linux and Windows, check nvidia-smi, amd-smi or rocm-smi.`} This kit check does not block a benchmark on a running endpoint.` }
     : onMacChip({ os: platform, gpu }) ? { id: "gpu", state: "true", value: `${gpu.count}x ${gpu.name}`, why: `${memory}. ${said || MAC_TODAY}` }
     : gpu.mixed ? { id: "gpu", state: "true", value: `${gpu.count} GPUs`, why: `GPU types or memory differ. Check the GPUs selected for the kit.${use}${also}` }
     : { id: "gpu", state: "true", value: `${gpu.count}x ${gpu.name}`, why: `${memory}, driver ${gpu.driver}${gpu.runtime ? `, ${runtimeSays(gpu.vendor) ?? "runtime"} ${gpu.runtime}` : ""}${typeOf(gpu) ? `, type ${typeOf(gpu)}` : ""}.${use}${also}` });
+  // A row of this release opened this Mac's own chip, so nothing speaks against it behind what was read.
+  if (onMacChip({ os: platform, gpu }) && !said && !macToday()) checks.at(-1)!.why = `${memory}.`;
   const engine = found?.engine ?? null;
   checks.push(
     found
@@ -804,8 +925,8 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
       ? { id: "systemd", state: "true", value: sd.ok && sdv ? Number(sdv) : null, why: "systemd runs this machine. Serve can run without it. " + service }
       : { id: "systemd", state: "false", value: null, why: `systemd does not run this machine${sd.ok && sdv ? " (it is installed, as in most containers)" : ""}. Not needed to serve a kit. ${service}` },
   );
-  const free = Number(df.out.split(/\r?\n/)[1]?.trim().split(/\s+/)[3] ?? NaN);
-  checks.push(df.ok && Number.isSafeInteger(free)
+  const free = df ? df.ok ? Number(df.out.split(/\r?\n/)[1]?.trim().split(/\s+/)[3] ?? NaN) : NaN : homeDriveKb();
+  checks.push(Number.isSafeInteger(free)
     ? { id: "disk", state: free >= DISK_RULE_GB * 1024 ** 2 ? "true" : "false", value: Math.round(free / 1024 ** 2),
         why: `Free GB on the home disk only, rounded to whole GB. ${DISK_GUIDE}` }
     : { id: "disk", state: "unknown", value: null, why: `Could not read free space on the home disk. ${DISK_GUIDE}` });
@@ -815,7 +936,7 @@ export async function doctor(run: Run = runLocal, booted: () => boolean = system
   checks.push(...cliChecks());
   const graded = checks.map((c) => ({ ...c, result: gradeOf(c, gpus !== null, busy.length) }));
   const list = gpu && gpu.count > 1 ? gpuList(gpu) : undefined;
-  return { os: platform, gpu, ...(alone && { gpu_by_driver: alone }), engine, checks: graded, ...(closed && { own_run: { open: false as const, reason: closed.reason, says: said } }), gpus, ...(available_mib !== undefined && { available_mib }), free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null,
+  return { os: platform, gpu, ...unread, ...(setting && { gpu_setting: setting }), engine, checks: graded, ...(closed && { own_run: { open: false as const, reason: closed.reason, says: said } }), gpus, ...(available_mib !== undefined && { available_mib }), free_gpus: gpus ? gpus.filter((g) => !g.busy).map((g) => g.index) : null,
     ...(list && { gpu_list: list.map(g => ({ ...g, busy: gpus?.find(u => u.index === g.index)?.busy ?? null })) }) };
 }
 

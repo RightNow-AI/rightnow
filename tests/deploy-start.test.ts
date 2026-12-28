@@ -9,7 +9,8 @@ import { CliError } from "../src/core/errors.ts";
 import { RESULT_SCHEMA, emit, emitError, errorBody, type Io, type Result } from "../src/core/output.ts";
 import { pathWord } from "./path-word.ts";
 import { DEPLOY_COMMAND, deploy, type DeploySteps } from "../src/kit/deploy.ts";
-import { containerFacts, DEPLOY_RECORD, deployRecord, observeDeploy, openServeLog, REAL_SYSTEM, selectionOf, SERVE_LOG, type StartSystem } from "../src/kit/deploy-start.ts";
+import { containerFacts } from "../src/core/container.ts";
+import { DEPLOY_RECORD, deployRecord, observeDeploy, openServeLog, REAL_SYSTEM, selectionOf, SERVE_LOG, type StartSystem } from "../src/kit/deploy-start.ts";
 import { writeHome } from "../src/kit/home.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { toolList } from "../src/mcp.ts";
@@ -1093,7 +1094,7 @@ describe("from verified to serving: root inside a container, the health address,
     expect(e.data).toEqual({ free_gpus: [], busy_gpus: [0], needs: 1, run: RUN });
     // The person typed the start in their own terminal: the line to run again is that same start, and no agent gets a step.
     expect(e.human).toMatchObject({ action: "free_gpus", run: RUN, link: `https://www.rightnowai.co/dashboard/optimizations/${RUN}?tab=kit#run-deploy`, wait_command: line });
-    expect(e.human?.say).toBe("The kit needs 1 free GPU here, and none is free. Stop what serves on this machine's GPUs yourself, then run the same deploy line again. If people use it, choose another time or another computer with the same GPUs.");
+    expect(e.human?.say).toBe("The kit needs 1 free GPU here, and none is free. If people use what serves on this machine's GPUs, leave it on. Choose another time or another computer with the same GPUs. Otherwise stop it yourself, then run the same deploy line again.");
     expect(e.next).toBeUndefined();
     expect(busy.calls.spawn).toEqual([]);
     expect(busy.calls.reserved).toEqual([]);
@@ -1103,7 +1104,7 @@ describe("from verified to serving: root inside a container, the health address,
     expect(emitError({ out: () => {}, err: (x) => void err.push(x), json: false }, "deploy", e)).toBe(8);
     // Read as one text: the sentence wraps within 80 columns.
     const said = err.join("\n").replace(/\s+/g, " ");
-    expect(said).toContain("Stop what serves on this machine's GPUs yourself, then run the same deploy line again.");
+    expect(said).toContain("Otherwise stop it yourself, then run the same deploy line again.");
     expect(said).toContain(`Then run: ${line}`);
     expect(said).not.toMatch(/the person|--stop|kill/);
   });

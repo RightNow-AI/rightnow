@@ -1,9 +1,14 @@
-# Dot-source in PowerShell. This completer uses only the command line and built-in options.
+# Dot-source in PowerShell. This completer uses only the command line and built-in options. For a GPU type alone it asks
+# the rightnow on your PATH, which reads one file here.
 # Windows PowerShell 5.1 may suggest local files when the completer has no matches.
 Register-ArgumentCompleter -Native -CommandName rightnow,rightnow.exe -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $tree = @{
 # TABLE
+    }
+    # What a command keeps to itself, and the values that its flags take from a closed list.
+    $more = @{
+# MORE
     }
     # PowerShell 7 accepts a null result to suppress its fallback to filenames.
     # Windows PowerShell 5.1 throws on a null result.
@@ -14,6 +19,7 @@ Register-ArgumentCompleter -Native -CommandName rightnow,rightnow.exe -ScriptBlo
     $active = @()
     $codex = $false
     $waiting = $false
+    $valueOf = ''
     $elements = $commandAst.CommandElements
     for ($i = 1; $i -lt $elements.Count; ++$i) {
         $extent = $elements[$i].Extent
@@ -23,8 +29,11 @@ Register-ArgumentCompleter -Native -CommandName rightnow,rightnow.exe -ScriptBlo
             if (!$wordToComplete) {
                 # Keep command menus local. A word to the right cannot fill a missing value on the left.
                 if ($tree[$node] -and !$tree[$node].StartsWith('-')) { break }
-                if ($waiting -and $elements[$i - 1].Extent.EndOffset -lt $cursorPosition) { return }
-            } elseif (!$wordToComplete.StartsWith('-')) { break }
+                if ($waiting -and $elements[$i - 1].Extent.EndOffset -lt $cursorPosition) { $valueOf = $name; break }
+            } elseif (!$wordToComplete.StartsWith('-')) {
+                if ($waiting) { $valueOf = $name }
+                break
+            }
             if ($extent.StartOffset -le $cursorPosition) {
                 if ($waiting) { return }
                 continue
@@ -68,11 +77,40 @@ Register-ArgumentCompleter -Native -CommandName rightnow,rightnow.exe -ScriptBlo
             if ($node -eq '@') { $node = $prior } else { $node += ' ' + $prior }
         }
     }
-    if ($waiting) { return }
-    $current = $tree[$node]
-    if ($wordToComplete.StartsWith('-') -and $node -ne '@' -and $current -and !$current.Contains(' ') -and !$current.StartsWith('-')) {
-        $current = $tree["$node $current"]
+    # A group with one command accepts its flags directly.
+    $leaf = $node
+    if ($wordToComplete.StartsWith('-') -and $node -ne '@' -and $tree[$node] -and !$tree[$node].Contains(' ') -and !$tree[$node].StartsWith('-')) { $leaf = $node + ' ' + $tree[$node] }
+    $part = ''
+    $typed = $wordToComplete
+    if ($waiting -and !$valueOf -and !$wordToComplete -and $elements[$elements.Count - 1].Extent.EndOffset -lt $cursorPosition) { $valueOf = $name }
+    if (!$waiting -and $wordToComplete -cmatch '^(--[a-z0-9-]+)=(.*)$') {
+        $valueOf = $Matches[1]
+        $part = $valueOf + '='
+        $typed = $Matches[2]
     }
+    if ($valueOf -and $more[$leaf]) {
+        foreach ($offer in $more[$leaf][1].Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $pair = $offer.Split(':')
+            if ($pair[0] -cne $valueOf) { continue }
+            $values = $pair[1].Split(',')
+            if ($values -ccontains '@gpu') {
+                # The GPU types come from the program: those of the list that it read a short while ago. Nothing is sent for it.
+                $program = Get-Command -Name rightnow -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                # The exit code of what one ran last stays the one that one reads.
+                $exit = $global:LASTEXITCODE
+                $said = if ($program) { & $program completion --values-of gpu --human 2>$null }
+                $global:LASTEXITCODE = $exit
+                $values = @($values -cne '@gpu') + @("$said".Split(' '))
+            }
+            foreach ($value in $values) {
+                if ($value -cnotmatch '^[a-z0-9][a-z0-9._-]*$' -or !$value.StartsWith($typed, [System.StringComparison]::Ordinal)) { continue }
+                [System.Management.Automation.CompletionResult]::new($part + $value, $value, 'ParameterValue', $value)
+            }
+        }
+    }
+    if ($waiting -or $valueOf) { return }
+    $current = $tree[$node]
+    if ($leaf -cne $node) { $current = $tree[$leaf] }
     if ($wordToComplete.StartsWith('-') -or !$current -or $current.StartsWith('-')) {
         if (!$current.StartsWith('-')) { $current = '' }
         $current += ' --json --human --help -h'
@@ -112,6 +150,7 @@ Register-ArgumentCompleter -Native -CommandName rightnow,rightnow.exe -ScriptBlo
         if ($active -ccontains '--last') { $seen += '--detach' }
         if ($active -ccontains '--detach') { $seen += '--last' }
     }
+    if ($more[$leaf]) { $seen += $more[$leaf][0].Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) }
     foreach ($entry in $current.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) {
         $choice = $entry.TrimEnd('=')
         if (!$choice.StartsWith($wordToComplete, [System.StringComparison]::Ordinal) -or $seen -ccontains $choice) { continue }

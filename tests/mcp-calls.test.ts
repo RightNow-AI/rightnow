@@ -781,7 +781,7 @@ describe("arguments speak in the tool's own words (item 67)", () => {
     expect(deploy.description).toContain("never starts or stops a service");
     for (const name of ["start", "stop", "yes", "port"]) expect(deploy.inputSchema.properties).not.toHaveProperty(name);
     expect(by.rightnow_run!["status-only"]!.description).toContain("data.review_required true. No outcome, wait, link, payment or kit action.");
-    expect(by.rightnow_update!["no-verify"]!.description).toContain("must already have passed its own verification on the same unchanged model folder");
+    expect(by.rightnow_update!["no-verify"]!.description).toContain("Skip only the fresh check. An optimized kit must already have passed its own check on the same unchanged model folder.");
     for (const name of ["rightnow_update", "rightnow_deploy", "rightnow_kit_warm", "rightnow_kit_verify"]) {
       expect(by[name]!.allow_unread_gpus!.description, name).toMatch(/Only after gpu_unread, on a clear yes .* If unsure, stop\./);
     }

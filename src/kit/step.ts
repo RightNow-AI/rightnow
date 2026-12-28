@@ -13,7 +13,7 @@ import { jsonProblem, theirSettings } from "./step-how.ts";
 import { LONG, longOf, type StepLong } from "./step-long.ts";
 import { modelOf, ownModel, type StepModel } from "./step-model.ts";
 import { useFromOwnPython, useLikeOwnPython } from "../own/road.ts";
-import { callOf, IN_INPUT, judgedIn, MOST_GAIN, needsNewer, padsAway, PAPERS, papersOf, restartOf, sameInCertificate, saysMore, type Called, type JudgedIn, type Restart, type StepPapers } from "./step-papers.ts";
+import { callOf, foldSizes, inputsOf, MOST_GAIN, needsNewer, padsAway, PAPERS, papersOf, restartOf, sameInCertificate, saysMore, type Called, type JudgedIn, type Restart, type SizeData, type StepPapers } from "./step-papers.ts";
 import { needsRows } from "./step-rows.ts";
 import { needsSounds } from "./step-sounds.ts";
 import { slowestOf, slowestSays, type Slowest } from "./step-slowest.ts";
@@ -272,6 +272,8 @@ function read(dir: string, manifest: StepList): StepManifest {
   const chip = obj(m.chip, "chip", ["maker", "name", "target", "count"]);
   const runtime = obj(m.runtime, "runtime", ["name", "version", "image", "packages"]), answers = obj(m.answers, "answers", ["grade"], ["sets"]);
   const seen = seenName(Object(m.judged)), judged = obj(m.judged, "judged", ["word", "beside", "gain_at_least", seen, "settings_gain", "asked", "outside", "load", "measured"], ["rival", "by", "stock_is", "stock_without", "slowest"], ["inputs_in", "gain_seen", "gain_middle"]), check = obj(m.check, "check", ["full_s", "quick_s", "memory_bytes", "chip_alone"]);
+  const inputs = m.inputs === null ? null : inputsOf(m.inputs);
+  if (form.inputs !== (inputs !== null)) throw bad("inputs");
   const out: StepManifest = {
     kind,
     model: modelOf(m.model, manifest.files),
@@ -283,11 +285,7 @@ function read(dir: string, manifest: StepList): StepManifest {
       }) },
     systems: list(m.systems, "systems", 1, 16).map(s => { const x = obj(s, "systems", ["os", "arch"]); return { os: text(x.os, "systems", NAME), arch: text(x.arch, "systems", NAME) }; }),
     needs: list(m.needs, "needs", 0, 16).map(n => text(n, "needs", /^[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}$/)),
-    inputs: m.inputs === null ? null : list(m.inputs, "inputs", 1, 64).map(i => {
-      const x = obj(i, "inputs", ["name", "dtype", "least", "most"], IN_INPUT), dtype = text(x.dtype, "inputs", DTYPE), side = (v: unknown, from: number) => list(v, "inputs", 0, 8).map(n => whole(n, "inputs", from, 2 ** 31 - 1)), least = side(x.least, 0), most = side(x.most, 1);
-      if (least.length !== most.length || least.some((n, at) => n > most[at]!)) throw bad("inputs");
-      return { name: text(x.name, "inputs", /^[A-Za-z_][A-Za-z0-9_.]{0,63}$/), dtype, least, most, ...judgedIn(x, dtype) };
-    }),
+    inputs,
     answers: { grade: one(answers.grade, "answers.grade", GRADES), ...(answers.sets !== undefined && { sets: whole(answers.sets, "answers.sets", 2, 1024) }) },
     judged: { word: one(judged.word, "judged.word", ["kernel_gain"] as const), beside: one(judged.beside, "judged.beside", BESIDE), gain_at_least: won(judged.gain_at_least, "judged"), gain_middle: won(judged[seen], "judged"), settings_gain: judged.settings_gain === null ? null : gain(judged.settings_gain, "judged"),
       asked: whole(judged.asked, "judged", 1, 1e9), outside: whole(judged.outside, "judged", 0, 1e9), load: whole(judged.load, "judged", 1, 4096), measured: one(judged.measured, "judged.measured", MEASURED), ...(judged.rival !== undefined && { rival: rivalOf(judged.rival, form.beside) }), ...(Object.hasOwn(judged, "by") && { by: one(judged.by, "judged.by", PARTS) }), inputs_in: form.given, theirs: false, ...(judged.slowest !== undefined && { slowest: slowestOf(judged.slowest) }) },
@@ -296,7 +294,7 @@ function read(dir: string, manifest: StepList): StepManifest {
     made_from: m.made_from === null ? null : madeFrom(m.made_from, manifest.files),
     check: { full_s: check.full_s === null ? null : whole(check.full_s, "check", 1, 86_400), quick_s: whole(check.quick_s, "check", 1, 86_400), memory_bytes: check.memory_bytes === null ? null : whole(check.memory_bytes, "check", 0, 2 ** 50),
       chip_alone: check.chip_alone === null || typeof check.chip_alone === "boolean" ? check.chip_alone : (() => { throw bad("check"); })(), sounds: false, rows: false },
-    serve: null, engine: null, second: readSecond(m.second) ?? null, papers: papersOf(m, kind === "call", () => padsAway(dir, manifest.files, m.inputs as { name: string }[] | null)),
+    serve: null, engine: null, second: readSecond(m.second) ?? null, papers: papersOf(m, inputs, () => padsAway(dir, manifest.files, inputs)),
   };
   if (m.second != null && out.second === null) throw bad("second");
   out.serve = serveOf(m.serve, out.kind, out.runtime.name, dir, manifest.files, out.second !== null);
@@ -318,8 +316,6 @@ function read(dir: string, manifest: StepList): StepManifest {
   if (!form.made && out.made_from !== null) throw bad("made_from");
   if ((out.made_from !== null) !== manifest.files.some(f => GUESSER.test(f.path))) throw bad("made_from");
   if (m.guesser !== undefined && m.guesser !== (out.made_from !== null)) throw bad("guesser");
-  // A library call says what it was judged with, and brings the file that holds a buyer's own code to it.
-  if (form.inputs !== (out.inputs !== null) || new Set(out.inputs?.map(i => i.name)).size !== (out.inputs?.length ?? 0)) throw bad("inputs");
   for (const need of form.needs) if (!manifest.files.some(f => f.path === need)) throw bad(`the kit has no ${need}`);
   const no = jsonProblem(dir, manifest.files, out.check.full_s !== null);
   if (no !== null) throw bad(no);
@@ -371,8 +367,18 @@ export const useLines = (dir: string, model: string, at: UseIn = {}, called?: re
 export const useHead = (at: UseIn): string => at.use_python !== undefined ? useFromOwnPython() : at.use_needs !== undefined ? useLikeOwnPython() : "Use it from your own program, in the Python that its check ran in:";
 export const OTHER_SIZES = "Any other type or size goes to the original: right, no faster.";
 
+/** A measured request takes all of its inputs together. The bounds over several requests are never a size. */
+export function takesSizes({ sizes, sizes_say }: SizeData, inputs?: StepInput[] | null) {
+  if (!sizes && sizes_say) return { lines: [sizes_say], fast_for: sizes_say };
+  const rows = sizes ? sizes.flatMap(s => s.inputs ? [inputsWords(s.inputs)] : []) : inputs ? [inputsWords(inputs)] : [];
+  const after = [...(sizes_say ? [sizes_say] : []), OTHER_SIZES];
+  const fast = rows.length ? [`Fast for ${rows.join(" or ")}.`] : [];
+  return { lines: [...(sizes ? foldSizes(rows, inputs ? 62 : 80) : rows), ...after], fast_for: [...fast, ...after].join(" ") };
+}
+
 /** The same for a person, and the way back with it. The kit's check ran in one Python: another one may lack what it needs. */
-export const useText = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]): string[] => [useHead(at), ...useLines(dir, model, at, called).map(l => `  ${l}`), OTHER_SIZES, BACK.call];
+export const useText = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[], sizes: SizeData | null = {}): string[] =>
+  [useHead(at), ...useLines(dir, model, at, called).map(l => `  ${l}`), ...(sizes ? takesSizes(sizes).lines : []), BACK.call];
 
 /** Beside the same lines before the kit's own check passed here: whoever plans the change can read them, and nobody makes it yet. */
 export const AFTER_CHECK = "These are the lines for the person's own program, and the kit's README.md and the run's Kit page have them too. Show them to whoever plans the change. Make it only once the kit's check passed on this machine: the answer then has them as data.use, for the right Python.";

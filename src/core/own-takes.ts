@@ -1,6 +1,6 @@
 import { ownNeeds } from "../own/able.ts";
 import { ownLine } from "../own/road.ts";
-import { shortTime, span } from "./clock.ts";
+import { shortTime, span, whenHere } from "./clock.ts";
 
 /**
  * Where a new version starts first. Said only where RightNow's own answer shows that it rents this kind of GPU: on any other
@@ -19,8 +19,17 @@ const hours = (n: number): string => `${n} ${n === 1 ? "hour" : "hours"}`;
 /** The same in a row of a card. */
 export const hoursRow = (h: CardHours): string => h.usual === undefined || h.usual === h.longest ? `at most ${hours(h.longest)}` : `usually about ${hours(h.usual)}, at most ${h.longest}`;
 /** What a run on their own GPUs takes from them, a sentence a line. Said before Start, not only once their computer is lent. */
-export const ownTakes = (h: CardHours | null | undefined): string[] => ["While the run works, nothing else can use the GPUs you lend, and a model served on them is offline.",
-  h ? `${h.usual === undefined || h.usual === h.longest ? `At most ${hours(h.longest)}` : `Usually about ${hours(h.usual)}, at most ${h.longest}`}. Fetching the model and your pauses come on top.` : "That can take some hours."];
+export const ownTakes = (h: CardHours | null | undefined, by?: string): string[] => ["While the run works, nothing else can use the GPUs you lend, and a model served on them is offline.",
+  h ? `${h.usual === undefined || h.usual === h.longest ? `At most ${hours(h.longest)}` : `Usually about ${hours(h.usual)}, at most ${h.longest}`}. Fetching the model and your pauses come on top.` : "That can take some hours.", ...(by ? [lentPressSay(by)] : [])];
+export const lentPressSay = (by: string): string => `Press Start by ${whenHere(by)} to use this computer.`;
+/** What the model takes in, where it writes no text itself: RightNow names it for a run on the person's own GPUs alone. */
+export type Reads = "text" | "pictures";
+/** Read whole or not at all: one or two of the words, each once. */
+export const readReads = (v: unknown): Reads[] | null => Array.isArray(v) && v.length > 0 && new Set(v).size === v.length && v.every(one => one === "text" || one === "pictures") ? v as Reads[] : null;
+/** A kit is fast for the lengths it was made for. Said in the open before Pay, with the run's other facts. */
+export const KIT_LENGTHS = "Your kit names the text lengths it makes faster. Any other length, and a call that mixes lengths, is answered by your original model: right, but not faster.";
+export const kitLengths = (reads: readonly Reads[] | null | undefined, hasKit: boolean): string[] =>
+  hasKit && reads?.includes("text") ? [KIT_LENGTHS] : [];
 /**
  * Their computer is lent already, and for less time than this run can take. Start would refuse it, so it is said before. It closes nothing.
  * `left_s`: what the lend leaves for the run. Without it no free time of its hours holds the longest piece. `lend_until_utc`: the earliest end that is enough, where an end alone mends it.

@@ -21,14 +21,15 @@ export const LOOKING = "We are checking why this run ended.";
 export const LOOK_HEAD = "being checked";
 export const lookLines = (look: OurLook): string[] => [LOOKING, `What is due comes back to your balance by ${utcWords(look.back_by)}.`];
 
-export const OWN_NO_RESULT = ["answers_alike", "nothing_measured"] as const;
+export const OWN_NO_RESULT = ["answers_alike", "nothing_measured", "inputs_not_offered"] as const;
 export type OwnNoResult = (typeof OWN_NO_RESULT)[number];
 /** Only of a run that ended without a gain, and beside that name of its end. */
 export const readOwnNoResult = (b: Record<string, unknown>, state: string): OwnNoResult | null =>
   (state === "no_gain" && b.end_name === "no_gain" ? OWN_NO_RESULT.find(why => why === b.own_end_why) ?? null : null);
-export const OWN_NO_RESULT_SAID: Readonly<Record<OwnNoResult, { line: string; next: string }>> = {
+export const OWN_NO_RESULT_SAID: Readonly<Record<OwnNoResult, { line: string; next: string | null }>> = {
   answers_alike: { line: "Your model gave nearly the same answer to every test, so no version could be proven.", next: OTHER },
   nothing_measured: { line: "Your machine gave us nothing that could be measured.", next: OTHER },
+  inputs_not_offered: { line: "This model needs a kind of input that this order did not cover.", next: null },
 };
 
 /**
@@ -38,6 +39,31 @@ export const OWN_NO_RESULT_SAID: Readonly<Record<OwnNoResult, { line: string; ne
 export const OUR_END = ["waited_too_long", "machine_gone"] as const;
 export type OurEnd = (typeof OUR_END)[number];
 export const readOurEnd = (v: unknown): OurEnd | null => OUR_END.find(why => why === v) ?? null;
+
+const DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+/** The same relative file names in the order's list and the run's report, on every system. */
+export function plainPath(path: unknown): path is string {
+  return typeof path === "string" && path.length <= 255 &&
+    path.split("/").every(part => /^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(part) && !part.endsWith(".") && !DEVICE_NAME.test(part));
+}
+
+/** A stop on the lent computer needs a match in the order's list. A run read has no list and only displays the path. */
+export interface EndMissing { file: string; count: number }
+export function readEndMissing(why: unknown, v: unknown, files?: readonly { path: string }[]): EndMissing | undefined {
+  if (why !== "check_too_long" && why !== "model_never_came") return;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return;
+  const { file, count } = v as Record<string, unknown>;
+  // An order may hold a name with two dots inside. The end's word never shows one (contracts/cli-api.md).
+  if (!plainPath(file) || file.includes("..") || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) return;
+  if (files) {
+    const first = files.findIndex(f => f.path === file);
+    if (first < 0 || count > files.length - first) return;
+  }
+  return { file, count };
+}
+export const missingLine = (missing?: EndMissing, where: "here" | "to the lent computer" = "to the lent computer"): string =>
+  `The model's files did not all come ${where}.` + (missing ? ` Missing: \`${missing.file}\`${missing.count > 1 ? ` and ${missing.count - 1} more` : ""}.` : "");
+
 /** The order's own name of each one, in its answer, and the word of it in a block, a list and a wait: never "cancelled", which reads as the buyer's own act. */
 export const OUR_END_NAME: Readonly<Record<OurEnd, "ours" | "before_end">> = { waited_too_long: "ours", machine_gone: "before_end" };
 export const OUR_END_HEAD: Readonly<Record<OurEnd, string>> = { waited_too_long: "stopped on our side", machine_gone: "stopped before the end" };

@@ -8,7 +8,7 @@ import { timesOnTop } from "../core/times.ts";
 import { VERSION as THIS } from "../core/version.ts";
 import { asideFits, asideSays, foldSays, readConsidered, readSetAside, readSettingsJudged, type Considered, type SetAside, type SettingsJudged } from "../original-settings.ts";
 import { laterForm, type StepList } from "./manifest.ts";
-import { bad, DTYPE, list, obj, one, pctOf, text, whole } from "./step.ts";
+import { bad, DTYPE, list, obj, one, pctOf, text, whole, type StepInput } from "./step.ts";
 
 /**
  * What a kit's own manifest.json says beyond what it cannot do without: how its original is called, what its answer is made
@@ -16,7 +16,7 @@ import { bad, DTYPE, list, obj, one, pctOf, text, whole } from "./step.ts";
  * said. Everything about them stands in this file: the names, their form and the lines for a person. `unseen_loaders` is
  * held to its form and said nowhere: the kit's own page tells it.
  */
-export const PAPERS = ["outputs", "called", "unseen_loaders", "took_ms", "set_aside", "considered", "own_code", "lengths", "batches", "sizes", "sizes_left_out", "reads"] as const;
+export const PAPERS = ["outputs", "called", "unseen_loaders", "took_ms", "set_aside", "considered", "own_code", "lengths", "batches", "sizes", "sizes_left_out", "mix", "reads"] as const;
 /** Milliseconds from the asking to the whole answer, over the judged requests. `p99` is null where fewer than 100 were timed. */
 interface Took { middle: number; p99: number | null; slowest: number }
 /** How the original's own words call it. Null: each call brings its own. A number: it was judged at this value alone, and another one is refused. */
@@ -38,13 +38,16 @@ export interface StepPapers {
   reads?: number[];
   /** A request with another number of rows is split into judged ones and put together again. What that gained, for some numbers of rows. */
   batches?: { rows: number; gain: number }[];
-  /** The sizes that the person named, each judged by itself, and the ones that were not. */
-  sizes?: NamedSize[];
-  sizes_left_out?: (NamedSize & { why: (typeof WHY)[number] })[];
+  /** Null means a row could not be read. The bounds over all requests then say nothing about which ones gain. */
+  sizes?: (Size & { sort: string; inputs: StepInput[] | null })[] | null;
+  sizes_left_out?: (Size & { why: (typeof WHY)[number] })[];
+  mix?: { share: number; gain: number | null };
 }
-/** `share`: of all requests, in percent. `says`: what the person named of it. */
-interface NamedSize { share: number; says: Partial<Record<(typeof SAYS)[number], number>> }
-const SAYS = ["rows", "length", "high", "wide", "seconds", "steps"] as const, WHY = ["does_not_fit", "does_not_run", "no_time", "other_form"] as const;
+interface ToldBy { input: number; sides?: number[]; number?: number }
+type Named = Partial<Record<(typeof SAYS)[number], number>>;
+interface Size { share: number; says: Named | { told_by: ToldBy[] } }
+const SAYS = ["rows", "length", "high", "wide", "seconds", "steps"] as const;
+const WHY = ["does_not_fit", "does_not_run", "no_time", "other_form", "original_answers", "same_request"] as const;
 /** What the judged requests had in one input: every number, or the smallest and the largest, and the end of a row at which its filled places lay. */
 export interface JudgedIn { values?: number[]; low?: number; high?: number; zeros?: "end" | "start" }
 export const IN_INPUT = ["values", "low", "high", "zeros"] as const;
@@ -67,9 +70,9 @@ function took(v: unknown): Took {
 export const padsAway = (dir: string, files: StepList["files"], inputs: readonly { name: string }[] | null): boolean =>
   (inputs ?? []).some(i => i.name.endsWith("attention_mask")) && files.some(f => f.path === "check.json") && later(() => Object(Object(JSON.parse(readFileSync(join(dir, "check.json"), "utf8"))).how).filled !== true) === true;
 
-/** `m`: the kit's own manifest.json. `call`: whether it is one that a program of the person's calls. `pads`: see `padsAway`. */
-export function papersOf(m: Record<string, unknown>, call: boolean, pads: () => boolean = () => false): StepPapers {
-  const has = (k: (typeof PAPERS)[number]): boolean => Object.hasOwn(m, k), out: StepPapers = {};
+/** Only a kit called by the person's own program has inputs. `pads`: see `padsAway`. */
+export function papersOf(m: Record<string, unknown>, inputs: StepInput[] | null, pads: () => boolean = () => false): StepPapers {
+  const call = inputs !== null, has = (k: (typeof PAPERS)[number]): boolean => Object.hasOwn(m, k), out: StepPapers = {};
   for (const k of ["outputs", "called", "unseen_loaders", "own_code", "lengths", "reads"] as const) if (has(k) && !call) throw bad(k);
   if (has("outputs")) out.outputs = list(m.outputs, "outputs", 1, 64).map(o => {
     const x = obj(o, "outputs", ["name", "dtype", "least", "most"]);
@@ -103,8 +106,15 @@ export function papersOf(m: Record<string, unknown>, call: boolean, pads: () => 
     const x = obj(m.lengths, "lengths", ["from", "to", "different", "shorter"]), from = whole(x.from, "lengths", 1, 2 ** 31 - 1), to = whole(x.to, "lengths", 1, 2 ** 31 - 1);
     out.lengths = { from, to, different: whole(x.different, "lengths", 2, Math.min(1e9, to - from + 1)), shorter: number(x.shorter, "lengths", 0, 1), ...(pads() && { padding: "to_the_original" as const }) };
   }
-  const batches = call ? later(() => batchesOf(m.batches)) : undefined, sizes = later(() => list(m.sizes, "sizes", 2, 6).map(sizeOf)), without = later(() => list(m.sizes_left_out, "sizes", 1, 5).map(s => ({ ...sizeOf(s), why: one((s as { why: unknown }).why, "sizes", WHY) })));
-  return { ...out, ...(batches && { batches }), ...(sizes && { sizes }), ...(without && { sizes_left_out: without }) };
+  const batches = call ? later(() => batchesOf(m.batches)) : undefined;
+  if (batches) out.batches = batches;
+  // One unread row can change which requests gain. Never tell just the rows we know.
+  if (has("sizes") || has("sizes_left_out")) Object.assign(out, later(() => sizesOf(m, inputs)) ?? { sizes: null });
+  if (has("mix") && out.sizes !== null) {
+    const mix = later(() => mixOf(m.mix));
+    if (mix) out.mix = mix;
+  }
+  return out;
 }
 
 const wrong = (at: string): never => { throw bad(at); };
@@ -129,10 +139,54 @@ function batchesOf(v: unknown): StepPapers["batches"] {
   if (seen.some((s, at) => at > 0 && s.rows <= seen[at - 1]!.rows)) throw bad("batches");
   return seen;
 }
-function sizeOf(v: unknown): NamedSize {
-  const { share, says } = v as { share: unknown; says: Record<string, unknown> }, named = SAYS.filter(k => Object.hasOwn(says, k));
+function mixOf(v: unknown) {
+  const { share, gain } = obj(v, "mix", ["share", "gain"]);
+  if (gain !== null && (typeof gain !== "number" || !Number.isFinite(pctOf(gain)))) throw bad("mix");
+  return { share: whole(share, "mix", 1, 100), gain };
+}
+function sizesOf(m: Record<string, unknown>, inputs: StepInput[] | null): StepPapers {
+  const out: StepPapers = {}, types = new Map(inputs?.map(i => [i.name, i.dtype] as const));
+  if (Object.hasOwn(m, "sizes")) out.sizes = list(m.sizes, "sizes", 2, 6).map(row => {
+    const x = obj(row, "sizes", ["sort", "share", "says", "inputs"]), own = x.inputs === null ? null : inputsOf(x.inputs);
+    if (own?.length !== inputs?.length || own?.some(i => types.get(i.name) !== i.dtype)) throw bad("sizes");
+    return { sort: text(x.sort, "sizes", /^size [1-6]$/), ...sizeOf(x, inputs), inputs: own };
+  });
+  if (Object.hasOwn(m, "sizes_left_out")) out.sizes_left_out = list(m.sizes_left_out, "sizes_left_out", 1, 5).map(row => {
+    const x = obj(row, "sizes_left_out", ["share", "says", "why"]);
+    return { ...sizeOf(x, inputs), why: one(x.why, "sizes_left_out", WHY) };
+  });
+  const rows = [...(out.sizes ?? []), ...(out.sizes_left_out ?? [])];
+  if (new Set(rows.map(r => "told_by" in r.says)).size > 1) throw bad("sizes");
+  return out;
+}
+function sizeOf(x: Record<string, unknown>, inputs: StepInput[] | null): Size {
+  const share = whole(x.share, "sizes", 1, 100), says = obj(x.says, "sizes", [], [...SAYS, "told_by"]);
+  const named = SAYS.filter(k => Object.hasOwn(says, k));
+  if (Object.hasOwn(says, "told_by")) {
+    if (named.length || !inputs) throw bad("sizes");
+    let last = 0;
+    const told_by = list(says.told_by, "told_by", 1, 5).map(row => {
+      const t = obj(row, "told_by", ["input"], ["sides", "number"]), input = whole(t.input, "told_by", last + 1, inputs.length);
+      last = input;
+      if (!Object.hasOwn(t, "sides") && !Object.hasOwn(t, "number")) throw bad("told_by");
+      return { input, ...(t.sides !== undefined && { sides: list(t.sides, "told_by", 1, 8).map(n => whole(n, "told_by", 1, Number.MAX_SAFE_INTEGER)) }),
+        ...(t.number !== undefined && { number: whole(t.number, "told_by", Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER) }) };
+    });
+    return { share, says: { told_by } };
+  }
   if (named.length === 0) throw bad("sizes");
-  return { share: whole(share, "sizes", 1, 100), says: Object.fromEntries(named.map(k => [k, whole(says[k], "sizes", 1, 2 ** 20)])) };
+  return { share, says: Object.fromEntries(named.map(k => [k, whole(says[k], "sizes", 1, 2 ** 20)])) };
+}
+
+/** The same bounds hold for the kit's inputs and for each judged request. */
+export function inputsOf(v: unknown): StepInput[] {
+  const inputs = list(v, "inputs", 1, 64).map(i => {
+    const x = obj(i, "inputs", ["name", "dtype", "least", "most"], IN_INPUT), dtype = text(x.dtype, "inputs", DTYPE), side = (v: unknown, from: number) => list(v, "inputs", 0, 8).map(n => whole(n, "inputs", from, 2 ** 31 - 1)), least = side(x.least, 0), most = side(x.most, 1);
+    if (least.length !== most.length || least.some((n, at) => n > most[at]!)) throw bad("inputs");
+    return { name: text(x.name, "inputs", /^[A-Za-z_][A-Za-z0-9_.]{0,63}$/), dtype, least, most, ...judgedIn(x, dtype) };
+  });
+  if (new Set(inputs.map(i => i.name)).size !== inputs.length) throw bad("inputs");
+  return inputs;
 }
 
 /** `x`: one row of the kit's inputs. Every number is said of whole ones alone. One with a fraction stands as it was, with no bound on its digits. */
@@ -192,18 +246,34 @@ const partsSaid = (at: readonly number[]): string => at.length === 1 ? `part ${a
 export const paperData = (p: StepPapers) => ({ ...(p.outputs && { outputs: p.outputs }), ...(p.called && { called: p.called }), ...(p.took_ms && { took_ms: p.took_ms }),
   ...(p.set_aside && { not_compared: p.set_aside }), ...(saysWhy(p.set_aside) && { not_compared_says: asideSays(p.set_aside, "kit").join(" ") }),
   ...(p.considered && { considered: p.considered }), ...(p.settings_judged && { settings_judged: p.settings_judged }), ...(p.own_code && { own_code: p.own_code }), ...lengthsData(p),
-  ...(p.batches && { other_rows: p.batches.map(b => ({ rows: b.rows, gain_pct: pctOf(b.gain) })) }), ...(p.sizes && { sizes: p.sizes }), ...(p.sizes_left_out && { sizes_not_judged: p.sizes_left_out }), ...(p.reads && { answer_parts: p.reads }) });
-/** The sizes that the person named, one a line, and beneath them the ones that were not judged. */
-export const sizeWords = (p: StepPapers): string[] => [...(p.sizes ?? []).map(sizeSaid), ...(p.sizes_left_out ?? []).map(s => `not judged: ${sizeSaid(s)}`)];
-const sizeSaid = ({ share, says: s }: NamedSize): string => `${share}% of requests: ${[...(s.rows ? [`${said(s.rows)} ${s.rows === 1 ? "row" : "rows"}`] : []), ...(s.length ? [`length ${said(s.length)}`] : []),
-  ...(s.high && s.wide ? [`${s.high} high and ${s.wide} wide`] : s.high ? [`${s.high} high`] : s.wide ? [`${s.wide} wide`] : []), ...(s.seconds ? [`${said(s.seconds)} s`] : []), ...(s.steps ? [`${said(s.steps)} steps`] : [])].join(", ")}`;
+  ...(p.batches && { other_rows: p.batches.map(b => ({ rows: b.rows, gain_pct: pctOf(b.gain) })) }), ...sizeData(p), ...(p.reads && { answer_parts: p.reads }) });
+export const sizeData = (p: StepPapers) => ({
+  ...(p.sizes && { sizes: p.sizes }),
+  ...(p.sizes !== undefined && { sizes_say: p.sizes === null ? "This version cannot tell this kit's sizes. Its README names them." : "None between two of them." }),
+  ...(p.sizes_left_out && { sizes_not_judged: p.sizes_left_out }),
+  ...(p.mix && { mix: { share: p.mix.share, gain_pct: p.mix.gain === null ? null : pctOf(p.mix.gain) } }),
+});
+export type SizeData = ReturnType<typeof sizeData>;
+/** When a size itself is too long, break between sides so no number is split. */
+export function foldSizes(lines: string[], width = 62): string[] {
+  return foldSays(lines, width).flatMap(l => l.length > width && /^\d+x/.test(l) ? foldSays([l.replaceAll("x", " x ")], width) : [l]);
+}
+/** The places in a recording count from one in the kit's own list, even for a request left out. */
+export function sizeWords(p: StepPapers, inputs: StepInput[] | null): string[] {
+  const sizeSaid = ({ share, says }: Size) => `${share}% of requests: ${"told_by" in says ? says.told_by.map(t =>
+    [inputs![t.input - 1]!.name, ...(t.sides ? [t.sides.join("x")] : []), ...(t.number !== undefined ? [`number ${t.number}`] : [])].join(" ")).join(", ") : namedWords(says)}`;
+  return foldSizes([...(p.sizes ?? []).map(sizeSaid), ...(p.sizes_left_out ?? []).flatMap(s => [`not judged: ${sizeSaid(s)}`,
+    ...(s.why === "original_answers" ? ["the original answers it"] : s.why === "same_request" ? ["the same request as a judged one, so it gains with it"] : [])])]);
+}
+const namedWords = (s: Named): string => [...(s.rows ? [`${said(s.rows)} ${s.rows === 1 ? "row" : "rows"}`] : []), ...(s.length ? [`length ${said(s.length)}`] : []),
+  ...(s.high && s.wide ? [`${s.high} high and ${s.wide} wide`] : s.high ? [`${s.high} high`] : s.wide ? [`${s.wide} wide`] : []), ...(s.seconds ? [`${said(s.seconds)} s`] : []), ...(s.steps ? [`${said(s.steps)} steps`] : [])].join(", ");
 /** How a program gives its texts to a kit that takes every length: said where the kit is looked at, and beside the lines for the person's own program. */
 export const everyLength = (l: Lengths | undefined): string[] => l ? [`Texts of every length from ${said(l.from)} to ${said(l.to)} tokens.`, ...(l.padding ? ["Put one length in a call and do not pad.", "With padding the original answers: right, no faster."] : ["Put one length in a call."])] : [];
 const TOGETHER = "The gain is that of all these lengths together.";
 /** The same for an agent, with the numbers. */
 export const lengthsData = (p: StepPapers): { lengths?: Lengths & { says: string } } => p.lengths ? { lengths: { ...p.lengths, says: [...everyLength(p.lengths), TOGETHER].join(" ") } } : {};
 /** What of the numbers and the lengths it was judged with. The share of shorter texts is in whole percent, rounded up. */
-export const lengthWords = (p: StepPapers, inputs: readonly JudgedIn[]): string[] => { const l = p.lengths; return [...(inputs.some(i => i.values || i.low !== undefined) ? ["So does a number outside of those we judged it with."] : []),
+export const lengthWords = (p: StepPapers, inputs: readonly JudgedIn[]): string[] => { const l = p.lengths; return [...(p.sizes !== null && inputs.some(i => i.values || i.low !== undefined) ? ["So does a number outside of those we judged it with."] : []),
   ...(l ? [...everyLength(l), TOGETHER, `judged with ${said(l.different)} different lengths, drawn by lot`, ...(l.shorter > 0 ? [`${Math.ceil(Math.round(l.shorter * 1000) / 10)}% of our mix were shorter: the original answers those`] : [])] : [])]; };
 /** The names of the parts of an answer, as the original gives them. Nothing where it names none. */
 export const givesWords = (p: StepPapers): string[] => { const names = (p.outputs ?? []).flatMap(o => o.name === null ? [] : [o.name]); return names.length === 0 ? [] : [names.length > 4 ? `${names.slice(0, 4).join(", ")} and ${names.length - 4} more` : names.join(", ")]; };

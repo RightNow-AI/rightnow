@@ -26,7 +26,7 @@ interface CheckedSetup {
 interface PlaceSaid { where: string; open?: boolean; at_most_cents?: number | null }
 export interface CardFacts {
   fit: "fits" | "not_sure"; at_most_cents: { ours?: number; theirs?: number }; open: (typeof PLACES)[number][]; kit_included: boolean;
-  /** Null: this check named no rule. */
+  /** Null: this check named no rule, and nobody asked for one. */
   answers: AnswerRule | null;
   usual_load: number | null; target: { value_tenths_ms: number; at_load: number } | null; goals: readonly Goal[]; sizes: readonly Size[];
   /** Whether other programs share the card. Absent where the check said nothing of it, so that no line stood anywhere. */
@@ -44,7 +44,8 @@ export function cardFacts(c: CheckedSetup, place: (typeof PLACES)[number] = "our
     at_most_cents: { ...(place === "ours" && typeof c.at_most_cents === "number" && { ours: c.at_most_cents }), ...(typeof theirs === "number" && { theirs }) },
     open: PLACES.filter(place => ways.some(w => w.where === place && w.open === true)),
     kit_included: c.compiled_kit_included === true && !c.no_kit,
-    answers: c.answers ? answersFor(c.answers, c.wish) ?? c.answers.stands : null,
+    // The rule that was asked for stands in the next command too, also where RightNow names none beside its answer.
+    answers: c.answers ? answersFor(c.answers, c.wish) ?? c.answers.stands : c.wish ?? null,
     usual_load: c.usual_load ?? null,
     target: c.target ? { value_tenths_ms: Math.round(c.target.value * 10), at_load: c.target.at_load } : null,
     goals: c.focus?.goals ?? [], sizes: c.sizes?.sent ?? [],

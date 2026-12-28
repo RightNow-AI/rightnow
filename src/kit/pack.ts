@@ -3,7 +3,7 @@ import { closeSync, existsSync, fsyncSync, openSync, readSync, renameSync, rmSyn
 import { basename, dirname, join, resolve } from "node:path";
 import type { Command, Param } from "../commands.ts";
 import { hfLine } from "../core/packages.ts";
-import { only, str, type Parsed } from "../core/args.ts";
+import { isRunPart, only, str, type Parsed } from "../core/args.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { HF_FROM } from "../hf-line.ts";
 import { homeFolder, outFile, pathArg, positional } from "../core/files.ts";
@@ -214,11 +214,11 @@ function readWhole(path: string): Buffer {
 }
 
 const ARCH = ["x64", "arm64"] as const;
-const OUT: Param = { name: "out", type: "string", description: "The file to write (default: rightnow-kit-ID.tar in the current folder). A file that is there is never replaced." };
+const OUT: Param = { name: "out", type: "string", description: "Output file, default rightnow-kit-ID.tar here. Never replaces an existing file." };
 export function kitPackCommand(d: PackDeps = {}): Command {
   return {
     words: ["kit", "pack"],
-    summary: "Put a kit into one file for a computer without internet. In it: the kit exactly as signed, the rightnow program for that computer with its signature checked, and a page with the one line that unpacks and checks it there and what else to bring (the engine, the model). Run permissions hold, also when it is packed on Windows. No sign-in, key or computer name goes in. With a run ID the kit is downloaded first. The program is fetched from releases.rightnowai.co.",
+    summary: "Pack a signed kit for offline use. A run ID downloads the kit first. The archive includes instructions to unpack, check and bring the engine and model. It preserves run permissions even on Windows. No sign-in, key or computer name goes in. Fetch the CLI from releases.rightnowai.co and verify its signature. If unavailable, pack without it and explain how to bring it.",
     params: [
       { name: "kit", type: "string", positional: true, required: true, description: "The run id, or the kit folder or kit home that rightnow kit pull made." },
       OUT,
@@ -230,7 +230,10 @@ export function kitPackCommand(d: PackDeps = {}): Command {
       only(p, ["out", "arch", "workspace", "workspace-id"]);
       const arch = str(p, "arch");
       if (arch !== undefined && !(ARCH as readonly string[]).includes(arch)) throw usage("--arch takes x64 or arm64.");
-      return packKit({ named: positional(p, 2, "run id or kit folder"), out: str(p, "out"), arch, io }, d);
+      const typed = positional(p, 2, "run id or kit folder");
+      // A folder of that name is the folder.
+      const named = isRunPart(typed) && !existsSync(resolve(pathArg(typed))) ? await (await import("../remote.ts")).wholeRunId(typed, io, true) : typed;
+      return packKit({ named, out: str(p, "out"), arch, io }, d);
     }, 2),
   };
 }

@@ -451,11 +451,13 @@ export async function startCheck<T>(kit: StepKit, model: string, o: CheckOptions
     const what = theirs ? "on your examples" : heldTo(kit, beside !== null);
     const line = liveLine(io, { env, ...o.live }), say = (text: string) => above(() => io.err(text), o.live?.term);
     line.set(sign => movingWords(sign, (performance.now() - started) / 1000, about, what, why !== null), () => why === null ? CTRL_C_CHECK : "");
+    let notified = false;
     const beat = setInterval(() => {
       if (io.json) event(io, { event: "running", step: "verify", seconds: seconds(), ...ends, limit_s: Math.round(limitMs / 1000) });
       else if (why === null) {
-        const words = beatWords(seconds(), about, what, beside && besideLate(seconds(), about.most_s ?? about.s, log), line.on);
-        if (words !== null) say(words);
+        // One update in a pipe. A warning about the person's server still stands on its own.
+        const words = beatWords(seconds(), about, what, beside && besideLate(seconds(), about.most_s ?? about.s, log), line.on || notified);
+        if (words !== null) { say(words); notified = true; }
       }
     }, BEAT_S * 1000);
     let child: ReturnType<typeof spawn> | undefined, kill: ReturnType<typeof setTimeout> | undefined;

@@ -204,12 +204,12 @@ const LONE = "No kit home names this kit folder, so it has no kit before it.";
 export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Command {
   return {
     words: ["kit", "status"],
-    summary: "Ask before reading current and previous kits and model metadata. saved_check is historical. Null means absent, unknown means unconfirmed. No service or hardware probe, sign-in, download or switch.",
+    summary: "Read local kits and model metadata with permission. saved_check is historical. Null means absent, unknown means unconfirmed. No service or hardware probe, sign-in, download or switch.",
     params: [
-      { name: "dir", type: "string", required: true, positional: true, description: "The kit home, or a kit folder in it. With progress, use the exact kit_dir from the download." },
+      { name: "dir", type: "string", required: true, positional: true, description: "Kit home or folder. For progress use the exact downloaded kit_dir." },
       { name: "progress", type: "boolean", description: "Ask separately. Check the Linux verification process for this exact kit. Omit history and process. This cannot confirm results, sharing or permission to retry." },
       { name: "history", type: "boolean", description: "With permission, list signed copies by creation time. Check history.partial for omissions. Other copies lack confirmed selection history." },
-      { name: "process", type: "boolean", description: "Ask separately to compare Linux deploy records and process identity with both saved checks. Cannot confirm service, traffic or loaded files." },
+      { name: "process", type: "boolean", description: "Ask separately before comparing Linux deploy records and processes with the saved checks. Cannot confirm service, traffic or loaded files." },
       { name: "poll-after", type: "number", generated: true, numeric: { minimum: 1, maximum: 30 }, description: "Seconds to wait before one local status read. Use progress or process without history. Keep the same folder." },
     ],
     booleans: ["history", "process", "progress"],

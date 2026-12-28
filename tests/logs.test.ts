@@ -1028,6 +1028,22 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
     }
   });
 
+  test("a run without a line and without a view yet says what it waits for, and --json holds the log alone", async () => {
+    const run = { id: RUN, order: { gpu_vendor: "nvidia", gpu_name: "", gpu_count: 1, engine: "", engine_version: "" }, state: "waiting", kit_state: "locked", waiting_on: "none", step: { code: "queued", who: "us" }, result: null, trace: null, kit: null };
+    const api = eventsApi({ "": page([]) }, undefined, run);
+    try {
+      for (const json of [false, true]) {
+        const { io, outs } = testIo({ json });
+        const r = await followLogs({ session: sessionFor(api.url), id: RUN, io, follow: false, tail: null, after: null, clock: testClock() });
+        expect(outs).toEqual(json ? [] : ["The run waits for its GPUs (nothing for you to do)."]);
+        expect(r.data).toMatchObject({ run: RUN, events: [] });
+        if (!json) expect(r.text).toStartWith("No events yet.\n");
+      }
+    } finally {
+      api.stop();
+    }
+  });
+
   test("a line whose UTC day is not the day before it carries its date: an overnight log never reads as one day", async () => {
     const at = (t: string, n: number) => ev(n, { at_utc: t });
     const api = eventsApi({ "": page([at("2026-12-05T23:59:58Z", 1), at("2026-12-05T23:59:59Z", 2), at("2026-12-06T00:00:01Z", 3), { ...ev(4), at_utc: "late" }, at("2026-12-06T00:00:02Z", 5)]) });

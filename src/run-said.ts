@@ -6,12 +6,12 @@
  * The sentences are the run page's own, word for word. A word that this version does not know is dropped, and never a
  * figure is said: what a version is worth is the judge's to say, at the end.
  */
-import { shortTime } from "./core/clock.ts";
+import { realClock, shortTime } from "./core/clock.ts";
 import { utcWords } from "./one-job.ts";
 
 const SAID = {
   original_measured: "The original was measured.",
-  version_faster: "A new version beat every earlier one on our bench, and its answers hold. Not yet judged.",
+  version_faster: "A new version beat every earlier one, and its answers hold. Not yet judged.",
   version_slower: "A version was not faster and was put aside.",
   version_differs: "A version gave answers outside your rule and was dropped.",
   version_broke: "A version did not run and was dropped.",
@@ -53,6 +53,14 @@ export function readSign(v: unknown): RunSign | null {
   return o === null || last_at === null || (o.still !== undefined && o.still !== true) ? null : { last_at, ...(o.still === true && { still: true as const }) };
 }
 
+/** A timestamp alone never says that a run has fallen silent. Reject dates that Date.parse rolls into another day. */
+export function readLastSign(v: unknown): string | undefined {
+  const at = timeOf(v);
+  if (!at) return;
+  const ms = Date.parse(at);
+  return ms <= realClock.now() && new Date(ms).toISOString().startsWith(at.slice(0, 16)) ? at : undefined;
+}
+
 /** What does not come from a try: the original's own time, and the kit. */
 const NO_TRY: readonly SaidWord[] = ["original_measured", "packed"];
 const MINUTE = 60_000;
@@ -61,6 +69,8 @@ const TRY_IS_OLD = 5 * MINUTE, HEARD_LATELY = 10 * MINUTE;
 
 const ago = (ms: number): string => {
   const minutes = Math.floor(ms / MINUTE), hours = Math.floor(minutes / 60);
+  if (minutes < 1) return "less than a minute ago";
+  if (minutes === 1) return "1 minute ago";
   return hours > 0 ? `${hours} ${hours === 1 ? "hour" : "hours"} ago` : `${minutes} minutes ago`;
 };
 
@@ -71,7 +81,15 @@ export function silentLines(sign: RunSign | undefined, now: number, hour: "here"
 /** The same as one text, or null. */
 export const silentSays = (sign: RunSign | undefined, now: number, hour: "here" | "utc" = "here"): string | null => silentLines(sign, now, hour).join(" ") || null;
 
-/** While the agent is at work and its last try is some minutes old: that it thinks, and how old. The minutes are those of the try, never of the sign of life. */
+/** A fresh sign counts only while the last event is a try that has stood for five minutes. */
+export function workingSays(lastSign: string | undefined, last: RunSaid | undefined, now: number): string | null {
+  if (!lastSign || !last || NO_TRY.includes(last.word) || last.word === "measures_again") return null;
+  const since = now - Date.parse(lastSign);
+  return now - Date.parse(last.at) >= TRY_IS_OLD && since >= 0 && since < HEARD_LATELY
+    ? `The agent is working on its next version. Last sign ${ago(since)}.` : null;
+}
+
+/** Older replies with only sign keep the age of the try. */
 export function thinksSays(sign: RunSign | undefined, said: readonly RunSaid[] | undefined, now: number): string | null {
   const last = said?.findLast(e => !NO_TRY.includes(e.word));
   // While it measures once more it does not think, and that is no try of its own.

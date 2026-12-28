@@ -89,7 +89,37 @@ function __rightnow_candidates
             end
         end
     end
+    # What this command keeps to itself, and the values that its flags take from a closed list.
+    set -l hidden
+    set -l offers
+    switch "$node"
+# MORE
+    end
+    set -l part ''
+    if test -z "$waiting"; and string match -qr -- '^--[a-z0-9-]+=' "$cur"
+        set -l pair (string split -m 1 -- '=' "$cur")
+        set waiting "$pair[1]"
+        set part "$waiting="
+    end
     if test -n "$waiting"
+        for entry in $offers
+            set -l pair (string split -m 1 -- ':' "$entry")
+            if test "$pair[1]" != "$waiting"
+                continue
+            end
+            for choice in (string split -- ',' "$pair[2]")
+                # The GPU types come from the program: those of the list that it read a short while ago. Nothing is sent for it.
+                if test "$choice" = '@gpu'
+                    for kind in (command rightnow completion --values-of gpu --human 2>/dev/null </dev/null | string split -- ' ')
+                        if string match -qr -- '^[a-z0-9][a-z0-9._-]*$' "$kind"
+                            printf '%s\n' "$part$kind"
+                        end
+                    end
+                else
+                    printf '%s\n' "$part$choice"
+                end
+            end
+        end
         return 0
     end
     if string match -q -- '-*' "$cur"; or not set -q items[1]; or string match -q -- '-*' "$items[1]"
@@ -170,6 +200,7 @@ function __rightnow_candidates
             set -a -- seen --last
         end
     end
+    set -a -- seen $hidden
     for entry in $items
         set -l choice (string replace -r -- '=$' '' "$entry")
         if contains -- "$choice" $seen

@@ -61,7 +61,7 @@ const label = (x: TriedRow): string => x.changes?.map(c => CHANGE_WORDS[c]).join
 /** What became of it. A speed is said only where it goes with the word beside it. */
 function came(x: TriedRow): string {
   if (x.kept) return "kept, this is your result";
-  const t = x.times, on = x.by === "judge" ? "in our check" : "on our bench", speed = t === undefined ? "" : `${timesWords(t)} ${on}`;
+  const t = x.times, on = x.by === "judge" ? " in our check" : ", not checked", speed = t === undefined ? "" : `${timesWords(t)}${on}`;
   if (x.why === "slower") return t !== undefined && t < 1 ? speed : "slower";
   if (x.why === "not_faster") return t === 1 ? speed : "not clearly faster" + (t !== undefined && t > 1 ? ` (${speed})` : "");
   if (x.why === "out_of_time") return "looked faster and was not checked in time";

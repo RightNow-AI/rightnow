@@ -78,8 +78,8 @@ function single(p: Profile, io: Io, save: boolean, env: Env): Result {
 export const profileCommands = (env: Env): Command[] => [
   {
     ...MANAGE, words: ["profile", "save"], readOnly: false, changesMachine: true,
-    summary: "Save a local workspace profile under a new name. This does not sign in or change the current workspace. " + ENV_HELP,
-    params: [PROFILE_NAME, SCOPE, ID, { name: "environment", type: "string", description: "Optional local label, such as production. It never selects a service address. Use the same format as the profile name." }],
+    summary: "Save a new local profile. No sign-in or workspace change. " + ENV_HELP,
+    params: [PROFILE_NAME, SCOPE, ID, { name: "environment", type: "string", description: "Optional local label in the profile name format. Never selects a service address." }],
     async run(p, io) {
       requireShell(io);
       only(p, ["workspace", "workspace-id", "environment"]);
@@ -93,7 +93,7 @@ export const profileCommands = (env: Env): Command[] => [
   },
   {
     ...MANAGE, words: ["profile", "list"], readOnly: true,
-    summary: "List local profiles in your terminal. Names and environment labels stay out of JSON and redirected output.",
+    summary: "List profiles locally. JSON and redirected output omit names and environment labels.",
     params: [],
     async run(p, io) {
       requireShell(io);
@@ -109,7 +109,7 @@ export const profileCommands = (env: Env): Command[] => [
   },
   {
     ...MANAGE, words: ["profile", "show"], readOnly: true,
-    summary: "Read the workspace saved in a local profile without checking access. " + ENV_HELP,
+    summary: "Show the saved workspace without checking access. " + ENV_HELP,
     params: [PROFILE_NAME],
     async run(p, io) {
       requireShell(io);
@@ -121,7 +121,7 @@ export const profileCommands = (env: Env): Command[] => [
 
 export const PROFILE_COMMANDS = profileCommands(process.env);
 
-const SUPPORTED = new Set(["login", "whoami", "logout", "catalog", "check", "runs", "run", "logs", "optimize"]);
+const SUPPORTED = new Set(["login", "whoami", "logout", "catalog", "check", "runs", "run", "logs", "optimize", "place"]);
 const LOCAL = new Set(["version", "completion", "guide", "gpu-test", "trace import", "trace check", "trace show"]);
 
 export function withProfileOption(cmd: Command): Command {
@@ -133,6 +133,8 @@ export function withProfileOption(cmd: Command): Command {
   return { ...cmd, params: [...cmd.params, { name: "profile", type: "string", mcp: false, description: help }] };
 }
 
+/** Whose workspace a profile gave alone: nobody typed it for this very call, so it is no yes to share anything with it. */
+export const PROFILE_CHOSE = new WeakSet<Parsed>();
 /** Main calls this after help and before launching the command. An assertion about
  * a workspace is never evidence of login, server identity or a reviewed order. */
 export function applyProfile(p: Parsed, cmd: Command, env: Env = process.env): ProfileContext | undefined {
@@ -176,6 +178,7 @@ export function applyProfile(p: Parsed, cmd: Command, env: Env = process.env): P
   }
   p.flags.delete("profile");
   if (key !== "whoami" && key !== "logout" && key !== "optimize" && key !== "catalog") {
+    if (id === undefined) PROFILE_CHOSE.add(p);
     p.flags.set("workspace", context.workspace);
     if (key !== "login") p.flags.set("workspace-id", context.workspaceId);
   }

@@ -12,7 +12,7 @@
  *
  * The platform tag comes from the binary's own bytes, never from a table: the highest GLIBC_2.N the ELF needs (its
  * version-needs section), musllinux_1_2 for a musl build (its interpreter is ld-musl), the minimum macOS version of the
- * Mach-O (LC_BUILD_VERSION), plain win_amd64 for the PE. A binary of the wrong machine, or one whose floor cannot be
+ * Mach-O (LC_BUILD_VERSION), the two Windows names for the PE. A binary of the wrong machine, or one whose floor cannot be
  * read, refuses the pack. pip checks no signature at install: what binds a wheel to the release is this check at pack
  * time, PyPI's attestation of the publishing workflow, and verify-packages.py before upload.
  */
@@ -128,12 +128,17 @@ export function floorOf(platform: string, b: Buffer): Floor {
   return { kind: "glibc", machine: e.machine, glibcMinor: e.glibcMinor };
 }
 
-/** The wheel platform tag for a floor. pip reads macOS 11 and later as major versions only, so a minor rounds up. */
+/**
+ * The wheel platform tag for a floor. pip reads macOS 11 and later as major versions only, so a minor rounds up. glibc 2.17
+ * has a second, older name: the pip that Ubuntu 20.04 and Amazon Linux 2 come with reads that one alone, and says "from
+ * versions: none" without it. Windows on Arm runs the x64 program, and a Python built for Arm looks for a wheel of its own
+ * name there.
+ */
 export function platformTag(f: Floor): string {
   switch (f.kind) {
-    case "glibc": return `manylinux_2_${f.glibcMinor}_${f.machine}`;
+    case "glibc": return `manylinux_2_${f.glibcMinor}_${f.machine}${f.glibcMinor === 17 ? `.manylinux2014_${f.machine}` : ""}`;
     case "musl": return `musllinux_1_2_${f.machine}`;
-    case "windows": return "win_amd64";
+    case "windows": return "win_amd64.win_arm64";
     case "macos": {
       const [major, minor] = f.major >= 11 ? (f.minor > 0 ? [f.major + 1, 0] : [f.major, 0]) : [f.major, f.minor];
       return `macosx_${major}_${minor}_${f.machine}`;
@@ -177,7 +182,7 @@ export function wheelFor(name: string, version: string, platform: string, binary
   const entries: ZipEntry[] = [
     { path: `${dist}.data/scripts/${platform.startsWith("windows") ? "rightnow.exe" : "rightnow"}`, bytes: binary, mode: 0o755 },
     { path: `${info}/METADATA`, bytes: Buffer.from(wheelMetadata(name, version)), mode: 0o644 },
-    { path: `${info}/WHEEL`, bytes: Buffer.from(`Wheel-Version: 1.0\nGenerator: rightnow pypi-pack\nRoot-Is-Purelib: false\nTag: py3-none-${tag}\n`), mode: 0o644 },
+    { path: `${info}/WHEEL`, bytes: Buffer.from(`Wheel-Version: 1.0\nGenerator: rightnow pypi-pack\nRoot-Is-Purelib: false\n${tag.split(".").map((t) => `Tag: py3-none-${t}\n`).join("")}`), mode: 0o644 },
     { path: `${info}/licenses/THIRD-PARTY-NOTICES.txt`, bytes: notices, mode: 0o644 },
   ];
   const record = entries.map((e) => `${e.path},sha256=${b64sha(e.bytes)},${e.bytes.length}`).concat(`${info}/RECORD,,`).join("\n") + "\n";

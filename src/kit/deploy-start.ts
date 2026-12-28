@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import type { ErrorCode } from "../core/codes.ts";
+import { containerFacts } from "../core/container.ts";
 import { CliError, localWriteReason, runPage, usage } from "../core/errors.ts";
 import { nextLine, nextStep, type Human, type Io, type Next, type Result } from "../core/output.ts";
 import { servesKits } from "../core/agent.ts";
@@ -112,9 +113,6 @@ export interface StartSystem {
   guardGpus?: (need: number, again: Next, allowUnread: boolean) => void | Promise<void>;
 }
 
-/** A cgroup line of a container's runtime. */
-const CONTAINER_CGROUP = /docker|containerd|kubepods|libpod|crio|lxc/;
-
 /** Never through a link, where the system has the flag (Linux, macOS). Windows has none. */
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 /** Never wait on a pipe put where a record goes. It changes nothing for a regular file. Windows has none. */
@@ -122,26 +120,6 @@ const NO_WAIT = constants.O_NONBLOCK ?? 0;
 /** What writePrivate throws when the record no longer holds this start's reservation. */
 const NOT_RESERVED = "ENOTRESERVED";
 const notReserved = (): Error => Object.assign(new Error("The record no longer holds this start's reservation."), { code: NOT_RESERVED });
-
-function readOr(path: string): string {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-/** The machine's own facts say this process runs inside a container. */
-export function containerFacts(read: (path: string) => string = readOr, exists: (path: string) => boolean = existsSync): boolean {
-  if (exists("/.dockerenv") || exists("/run/.containerenv")) return true;
-  if (CONTAINER_CGROUP.test(read("/proc/1/cgroup"))) return true;
-  // mountinfo: "<id> <parent> <dev> <root> <mount point> <options> ... - <fs type> <source> <super options>"
-  return read("/proc/self/mountinfo").split("\n").some((l) => {
-    const f = l.split(" ");
-    const sep = f.indexOf("-");
-    return f[4] === "/" && sep > 0 && f[sep + 1] === "overlay";
-  });
-}
 
 /** Check the log and set its permissions on the same descriptor the child will inherit. */
 export function openServeLog(path: string): number {
@@ -348,7 +326,7 @@ export function needsFreeGpu(e: unknown, o: { id: string; line: string; next?: N
   const message = `The kit needs ${needs} free GPU${needs === 1 ? "" : "s"} here, and ${n === 0 ? "none is" : `only ${n} ${n === 1 ? "is" : "are"}`} free.`;
   const human: Human = {
     action: "free_gpus", run: o.id, link: `${runPage(o.id)}?tab=kit#run-deploy`,
-    say: `${message} Stop what serves on this machine's GPUs yourself${o.next ? ". Your agent runs the deploy again once you say it is stopped." : ", then run the same deploy line again."} If people use it, choose another time or another computer with the same GPUs.`,
+    say: `${message} If people use what serves on this machine's GPUs, leave it on. Choose another time or another computer with the same GPUs. Otherwise stop it yourself${o.next ? ". Your agent runs the deploy again once you say it is stopped." : ", then run the same deploy line again."}`,
     wait_command: o.line,
   };
   return new CliError("needs_free_gpu", message, "machine",

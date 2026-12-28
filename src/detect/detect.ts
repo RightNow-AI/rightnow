@@ -340,9 +340,9 @@ export async function runDetect(p: Parsed, io: Io, doctorFn: GpuRead = readGpus)
 
 export const DETECT_COMMAND: Command = {
   words: ["detect"],
-  summary: "Read the running engine and version, model, context window, live load and this machine's GPUs. Use data.served_name only for bench. For check, confirm the Hugging Face ID (data.hf_repo when reported) and revision with the person. Never infer them or an unknown engine from a served name. Reads only, and sends nothing to RightNow.",
+  summary: "Read the serving engine, version, model, context window, load and local GPUs. Use data.served_name only for bench. Before check, confirm the Hugging Face ID and revision with the person. Use data.hf_repo if reported. Never infer either or an unknown engine from the served name. Reads only, and sends nothing to RightNow.",
   params: [
-    { name: "url", type: "string", required: true, description: "The engine to read, e.g. http://127.0.0.1:8000 (an OpenAI-compatible engine, such as vLLM, SGLang or TGI)." },
+    { name: "url", type: "string", required: true, description: "OpenAI-compatible engine URL, such as http://127.0.0.1:8000." },
     API_KEY_ENV_PARAM,
   ],
   readOnly: true,

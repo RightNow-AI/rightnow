@@ -287,6 +287,12 @@ export function readFlags(run: string, includePage = false) {
   } : {};
 }
 
+/** The run that the first part of an ID, or the word for the newest one, turned out to be. From here on this read is about that run, with every check that came along. */
+export function nameRun(typed: string, id: string): void {
+  const read = active.getStore();
+  if (read?.run === typed) read.run = id;
+}
+
 export function scopedRead(): boolean {
   const read = active.getStore();
   // Learning settings on an unscoped read must not remove its workspace recovery guidance.

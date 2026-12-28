@@ -1,4 +1,4 @@
-# Source in Bash. Completion uses shell builtins and constant strings only.
+# Source in Bash. Completion uses shell builtins and constant strings. For a GPU type alone it asks the rightnow on your PATH, which reads one file here.
 # SCANNER
 _rightnow_complete() {
     local cur=${COMP_WORDS[COMP_CWORD]-} index=$COMP_CWORD i
@@ -6,6 +6,11 @@ _rightnow_complete() {
     if [[ $cur == '=' && ${2-} == --* && ${COMP_WORDS[index-1]-} == "${2-}" ]]; then
         cur=$2
         index=$((index - 1))
+    fi
+    # Just behind '=' the value begins, and $2 is empty.
+    if [[ $cur == '=' && -z ${2-} && ${COMP_WORDS[index-1]-} == --* ]]; then
+        cur=''
+        index=$((index + 1))
     fi
     # Readline replaces only the prefix. Leave a word with a suffix intact.
     if [[ ${2-$cur} != "$cur" && $cur == "${2-}"?* ]]; then COMPREPLY=(); return 0; fi

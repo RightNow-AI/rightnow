@@ -5,7 +5,7 @@ Normal path. <<Use the selected CLI's full path from the first command on (sever
 Is it here? `rightnow version --json`. Then skip this step. If not, ask on its own: "May I install the RightNow CLI on this machine? Its signature is checked before it first runs." With a no, stop and give them https://www.rightnowai.co/dashboard/optimizations/new: there they can do the same without an agent.{{once}} Only after a yes, use the line for this system and no other:
 
 - macOS or Linux: `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`
-- Windows: `npm install -g rightnow-cli`. Without npm, in PowerShell: `irm https://www.rightnowai.co/cli/install.ps1 | iex`
+- Windows, in PowerShell: `irm https://www.rightnowai.co/cli/install.ps1 | iex`. Or with npm: `npm.cmd install -g rightnow-cli`
 
 The installer prints the full path of rightnow after "Installed". After npm it is `rightnow`.
 
@@ -66,7 +66,7 @@ They said kit (data.earlier.kit ready): no Start page. Go to steps 7 and 8, and 
 
 ## 6. Wait for the end
 
-<<No watch from step 5: run next, or `rightnow run RUN --workspace-id ID --wait --until done --news-exit 0 --json`.||{{mcp_wait}}>> First tell the person: the run goes on without you, and on RightNow's GPUs without this computer too, it can take more than an hour, data.run_url shows each stage as it happens. <<With a background task: "I tell you when GPU work begins, at a first faster version, and at the end." Without one: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." Wait twice with `--timeout 300`, give them RUN and data.run_url, end your turn.||Then: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." When an answer names another stage, tell them.>> Only they can stop it, on its page. Never advise that because nothing moves. If RightNow's records show that its side failed, the payment comes back to their balance by itself. A Stop costs them. If there, say data.own_note, data.time_note and once data.cancel_note word for word.
+<<No watch from step 5: run next, or `rightnow run RUN --workspace-id ID --wait --until done --news-exit 0 --json`.||{{mcp_wait}}>> First tell the person: the run goes on without you, and on RightNow's GPUs without this computer too, it can take more than an hour, data.run_url shows each stage as it happens. <<With a background task: "I tell you when GPU work begins, at a first faster version, and at the end." Without one: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." Wait twice with `--timeout 300`, give them RUN and data.run_url, end your turn.||Then: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." When an answer names another stage, tell them.>> Only they can stop it, on its page. Never advise that because nothing moves. If RightNow's records show that its side failed, the payment comes back to their balance by itself. A Stop can cost them. If there, say data.own_note, data.time_note and once data.cancel_note word for word.
 
 data.outcome is about your wait, data.state about the run. stopped: your wait was cut, the run goes on.
 

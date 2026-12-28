@@ -1,4 +1,4 @@
-import { bool, KIT_RUN_SELECTION_HINT, num, only, requireRunId, requireRunSelection, RUN_SELECTION_HINT, SHORT_RUN_ID, str, type Parsed } from "../core/args.ts";
+import { bool, KIT_RUN_SELECTION_HINT, num, only, requireRunId, requireRunSelection, RUN_SELECTION_HINT, isRunPart, str, type Parsed } from "../core/args.ts";
 import { positional } from "../core/files.ts";
 import { blocksRetry, CliError, isRunMismatch, usage } from "../core/errors.ts";
 import { LogSignOut } from "../core/human.ts";
@@ -9,7 +9,7 @@ import { personsScreen } from "../core/screen.ts";
 import { colourOn, dimLine, marks } from "../core/style.ts";
 import { quietKeys } from "../core/yes.ts";
 import { answeredNo, pauseAfter, unreadable4xx, utcTime } from "../api/client.ts";
-import { monoOf, realClock, span, type WaitClock } from "../core/clock.ts";
+import { monoOf, realClock, span, unnamedPause, type WaitClock } from "../core/clock.ts";
 import { authed, clean, current, kitKeySet, type Session } from "../auth/session.ts";
 import { LIVE_STAGES, liveNow, readRunLive, runLiveLines, stagePhrase, type RunLive } from "../run-live.ts";
 import { workSays, workStep } from "../run-agent.ts";
@@ -110,8 +110,9 @@ export const PAGE_MAX = 200;
 export const RECONNECT_FIRST_MS = 1_000;
 export const RECONNECT_MAX_MS = 60_000;
 
-/** A UTC clock time, as HH:MM:SS. */
-const clockUtc = (ms: number): string => new Date(ms).toISOString().slice(11, 19);
+/** A moment as its day and its time to the second: by this computer's clock at a person's own terminal, everywhere else in UTC. */
+const dayAndTime = (at: number): string => new Date(personsScreen() ? at - new Date(at).getTimezoneOffset() * 60_000 : at).toISOString();
+const clockWords = (ms: number): string => `${dayAndTime(ms).slice(11, 19)}${personsScreen() ? "" : " UTC"}`;
 
 /**
  * The one line a follow says when it lost RightNow: when (`at`, left out where the line already carries its time),
@@ -119,10 +120,10 @@ const clockUtc = (ms: number): string => new Date(ms).toISOString().slice(11, 19
  * that is more than the end of this look (Io.holds).
  */
 export const lostLine = (at: number | null, endless: boolean, ctrlC = "Ctrl-C stops following, not the run"): string =>
-  `Lost RightNow${at === null ? "" : ` at ${clockUtc(at)} UTC`}, trying again${endless ? "" : ` for up to ${RECONNECT_GIVE_UP_MS / 60_000} min`}. ${ctrlC}.`;
+  `Lost RightNow${at === null ? "" : ` at ${clockWords(at)}`}, trying again${endless ? "" : ` for up to ${RECONNECT_GIVE_UP_MS / 60_000} min`}. ${ctrlC}.`;
 
 /** The one line a follow says once RightNow answers again. */
-export const backLine = (at: number | null): string => `Back${at === null ? "" : ` at ${clockUtc(at)} UTC`}, following again.`;
+export const backLine = (at: number | null): string => `Back${at === null ? "" : ` at ${clockWords(at)}`}, following again.`;
 export const RECONNECT_GIVE_UP_MS = 600_000;
 
 /** A word field as the API sends it, else "unknown": a field that fails its check never blocks the other members. */
@@ -281,12 +282,12 @@ async function readDetail(session: Session, id: string, signal?: AbortSignal): P
  */
 async function liveStatus(session: Session, id: string, signal?: AbortSignal) {
   try {
-    const { readRun, kitOnHold, liveInLine, matchesLiveState, detailOf, awaitingSettlement, moneyOpen, hideComparison, logEnd, ownLogLine, ourEnd, stepTime, stillWord } = await import("../remote.ts");
+    const { readRun, kitOnHold, liveInLine, matchesLiveState, detailOf, awaitingSettlement, moneyOpen, hideComparison, logEnd, ownLogLine, ourEnd, stepTime, stillWord, waitsFor } = await import("../remote.ts");
     const d = await readRun(session, id, { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
     // The detail alone brings the amounts, so its reading decides whether they are still open.
     let settling = moneyOpen(d);
     let end: ReturnType<typeof logEnd> = {};
-    return { review: kitOnHold(d), settling: () => settling, own: d.runs_on !== undefined, began: ownNeverBegan(d.own_run), still: d.own_run ? stillWord(d) : null, ownLine: ownLogLine, end: () => end, time: (body: Record<string, unknown>) => stepTime(detailOf(d, body)), current: (body: Record<string, unknown>): RunLive | null => {
+    return { review: kitOnHold(d), settling: () => settling, own: d.runs_on !== undefined, began: ownNeverBegan(d.own_run), still: d.own_run ? stillWord(d) : null, waits: waitsFor(d), lastEvent: d.agent_events?.at(-1), ownLine: ownLogLine, end: () => end, time: (body: Record<string, unknown>) => stepTime(detailOf(d, body)), current: (body: Record<string, unknown>): RunLive | null => {
       // Use the same two reads as run. The last event does not settle the order.
       const read = detailOf(d, body);
       settling = moneyOpen(read);
@@ -358,13 +359,23 @@ function requestedStage(p: Parsed): LogStage | undefined {
   return stage;
 }
 
+const AGO_MS: Readonly<Record<string, number>> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+/** 30m, 2h or 3d is that long before now. It becomes a time once, so every line that goes on from here means the same events. */
+function timeTyped(p: Parsed, flag: "since" | "until", now = Date.now()): string | undefined {
+  const value = str(p, flag), ago = /^([1-9]\d{0,3})([mhd])$/.exec(value ?? "");
+  if (!ago) return value;
+  const at = new Date(now - Number(ago[1]) * AGO_MS[ago[2]!]!).toISOString().slice(0, 19) + "Z";
+  p.flags.set(flag, at);
+  return at;
+}
+
 /** The log's wire times are UTC. Accept fractions to millisecond precision on the
  * local limits, without rounding a caller's finer timestamp to another instant. */
 function timeLimit(value: string | undefined, flag: "since" | "until"): number | undefined {
   if (value === undefined) return;
   if (value.length > 24 || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value) ||
       !utcTime(value.slice(0, 19) + "Z")) {
-    throw usage("--" + flag + " needs a UTC time such as 2026-01-01T12:00:00Z.");
+    throw usage("--" + flag + " needs a UTC time such as 2026-01-01T12:00:00Z, or how long ago, such as 30m, 2h or 3d.");
   }
   return Date.parse(value);
 }
@@ -375,7 +386,7 @@ function timeLimit(value: string | undefined, flag: "since" | "until"): number |
 function requestedFilter(p: Parsed) {
   const source = str(p, "source");
   if (source !== undefined && !knownSource(source)) throw usage("--source must be " + LOG_SOURCES.join(" or ") + ".");
-  const since = str(p, "since"), until = str(p, "until"), search = str(p, "search");
+  const now = Date.now(), since = timeTyped(p, "since", now), until = timeTyped(p, "until", now), search = str(p, "search");
   const start = timeLimit(since, "since"), end = timeLimit(until, "until");
   if (start !== undefined && end !== undefined && start >= end) throw usage("--since must be earlier than --until.");
   if (search !== undefined && (search.length > 64 || !/^[A-Za-z0-9_ ]+$/.test(search) || !/[A-Za-z0-9]/.test(search))) {
@@ -401,8 +412,11 @@ function requestedFilter(p: Parsed) {
 type LogFilter = ReturnType<typeof requestedFilter>;
 
 /** A search stays with the caller. Never generate a broader, executable follow-up. */
-function repeatSearch(cursor: string | null, io?: Io): string {
-  const instruction = "Repeat the same log search in the original workspace." + (cursor ? "\nUse this cursor\n--after=" + cursor : "");
+function repeatSearch(cursor: string | null, filter: LogFilter | undefined, io?: Io): string {
+  // 2h counts from the moment it is typed, so typed again it means another time. The next page needs the one of this page.
+  const times = [filter?.since && "--since=" + filter.since, filter?.until && "--until=" + filter.until].filter(Boolean);
+  const instruction = ["Repeat the same log search in the original workspace.", ...(cursor ? ["Use this cursor", "--after=" + cursor] : []),
+    ...(times.length ? [cursor ? `and ${times.length > 1 ? "these times" : "this time"}` : `Use ${times.length > 1 ? "these times" : "this time"}`, ...times] : [])].join("\n");
   return io?.tty?.out && !io.json ? fitHint(instruction, terminalWidth(io.tty.outColumns)) : instruction;
 }
 
@@ -448,7 +462,7 @@ const STATUS_W = widest(RUN_STATUSES);
 
 /** The clock time of at_utc, as HH:MM:SS, or the placeholder when the time did not read. */
 function clockTime(at_utc: string | null): string {
-  return at_utc === null ? "--:--:--" : at_utc.slice(11, 19);
+  return at_utc === null ? "--:--:--" : dayAndTime(Date.parse(at_utc)).slice(11, 19);
 }
 
 /**
@@ -457,6 +471,8 @@ function clockTime(at_utc: string | null): string {
  * over theirs. The date is its own line when the day changes.
  */
 export const LOG_HEAD = `UTC time  ${"Stage".padEnd(PHRASE_W)}  Status`;
+/** The same row for whoever reads it: a person's own terminal shows this computer's clock, and names no zone. */
+export const logHead = (): string => (personsScreen() ? LOG_HEAD.replace("UTC time", "Time    ") : LOG_HEAD);
 /** Where a line's own words end: the time, the stage and the status. */
 const LOG_LINE_W = 12 + PHRASE_W + STATUS_W;
 
@@ -492,9 +508,9 @@ export function eventLine(e: RunEvent): string {
   return under === null ? line : `${line}\n          ${under}`;
 }
 
-/** The line that names a new UTC day above the first line of that day, and nothing else: MM-DD. */
+/** The line that names a new day above the first line of that day, and nothing else: MM-DD, by the clock of the lines under it. */
 export function dayLine(at_utc: string): string {
-  return at_utc.slice(5, 10);
+  return dayAndTime(Date.parse(at_utc)).slice(5, 10);
 }
 
 /**
@@ -532,23 +548,24 @@ export function logsStep(id: string, follow: boolean, tail?: number | null, afte
 /** One reader for terminal logs and MCP. Filters apply locally to the selected window. */
 export const LOGS_COMMAND: Command = {
   words: ["logs"],
-  summary: "What a run is doing. A person first reads it as its run page shows it (what it does now, each try kept or dropped, the best beside stock, the money), then its log, one line an event with its stage, status and how long is left. --json and MCP return the log's events alone, each with its step. With filters, data.filtered_failures counts hidden failed events in this window. Check the run for its outcome. Reads only.",
+  summary: "Show run progress and events. A person first reads it as its run page shows it. See current work, kept and dropped attempts, best versus stock and cost. Then read each event's stage, status and time left. --json and MCP return the log's events alone, each with its step. With filters, data.filtered_failures counts hidden failures in this window. Check the run for its outcome. Reads only.",
   params: [
-    { name: "id", type: "string", positional: true, required: true, description: "The run id (rightnow runs --json, data.items[].id)." },
+    { name: "id", type: "string", positional: true, required: true, description: "Use data.items[].id from rightnow runs --json, its first 8 characters or last for newest." },
     ...READ_WORKSPACE_PARAMS,
     FOLLOW_PARAM,
     { name: "poll-after", type: "number", generated: true, numeric: { minimum: AGENT_PACE_MIN_S, maximum: LOCAL_PAUSE_MAX_S },
-      description: "Wait locally for 1 to 30 seconds before one read. Use the previous data.poll_after_s once and keep the original --workspace-id, cursor and filters. For longer pauses wait outside the CLI. Do not combine with --follow." },
-    { name: "stage", type: "string", enum: RUN_STAGES, description: "Filter locally after --tail or --limit, keeping failures, skips, events with a code and unknown stages or statuses. Keep the same stage on each read. The cursor covers every event. In this window, data.stage_filter names the stage and data.filtered_out counts hidden events." },
-    { name: "source", type: "string", enum: LOG_SOURCES, description: "Choose box for the run itself or host for setup and delivery. Filters locally after --tail or --limit. Keeps unknown sources. Can hide failures from the other source. The cursor covers every event. Keep the same source on each read." },
-    { name: "since", type: "string", description: "Keep events at or after a UTC time like 2026-01-01T12:00:00Z. Filters locally after --tail or --limit. Up to three fractional digits. data.missing_time counts excluded events without a valid time." },
-    { name: "until", type: "string", description: "Keep events before a UTC time like 2026-01-01T13:00:00Z. Filters locally after --tail or --limit. A time filter never ends a follow. Up to three fractional digits. data.missing_time counts excluded events without a valid time." },
-    { name: "search", type: "string", description: "Search event words locally after --tail or --limit, ignoring case. Use up to 64 ASCII letters, digits, spaces or underscores. Matches stage, step, status, source, code, class or action. Can hide failures. The search text stays out of responses. To continue, keep the same arguments and set after to data.next after waiting data.poll_after_s seconds." },
+      description: "Wait locally 1 to 30 seconds for one read. Use the previous data.poll_after_s once. Keep --workspace-id, cursor and filters. Wait longer outside the CLI. Omit --follow." },
+    { name: "stage", type: "string", enum: RUN_STAGES, description: "Filter locally after --tail or --limit. Keep failures, skips, coded events and unknown stages or statuses. Keep the stage on each read. The cursor covers every event. See data.stage_filter and data.filtered_out for the stage and hidden count." },
+    { name: "source", type: "string", enum: LOG_SOURCES, description: "Use box for the run or host for setup and delivery. Filter locally after --tail or --limit. Unknown sources stay. Other failures can be hidden. The cursor covers every event. Keep the same source." },
+    { name: "since", type: "string", description: "Include events from a UTC time (2026-01-01T12:00:00Z) or duration ago (30m, 2h, 3d). Filter locally after --tail or --limit. Up to three fractional digits. data.missing_time counts events excluded for invalid times." },
+    { name: "until", type: "string", description: "Keep events before a UTC time (2026-01-01T13:00:00Z) or duration ago (30m, 2h, 3d). Filter locally after --tail or --limit. Follow continues. Up to three fractional digits. data.missing_time counts events excluded for invalid times." },
+    { name: "search", type: "string", description: "Search locally after --tail or --limit, ignoring case. Use up to 64 ASCII letters, digits, spaces or underscores. Matches stage, step, status, source, code, class or action. Can hide failures. Responses omit search text. Keep the same arguments, using data.since_utc and data.until_utc for times. Wait data.poll_after_s seconds, then set after to data.next." },
     { name: "tail", type: "number", numeric: { integer: true, minimum: 1, maximum: TAIL_MAX }, description: "Show the last N events, 1 to 1000. The initial view defaults to 100. A follow reads all new events. In JSON, data.left_out counts earlier events omitted from the first read." },
-    { name: "limit", type: "number", numeric: { integer: true, minimum: 1, maximum: PAGE_MAX }, description: "Read one page of up to N events (1 to 200) before filters, from the start of the latest attempt or after the cursor. Use without --tail or --follow. When data.more is true, keep the limit and use data.next after waiting data.poll_after_s seconds." },
-    { name: "after", type: "string", description: "Start after a cursor an earlier call gave back (data.next), data.poll_after_s seconds after that call. The cursor is opaque. Without --tail or --limit, a single read returns up to 1000 consecutive events. Use data.next to continue." },
+    { name: "limit", type: "number", numeric: { integer: true, minimum: 1, maximum: PAGE_MAX }, description: "Read one page, 1 to 200 events before filters, from the latest attempt's start or after the cursor. Omit --tail and --follow. If data.more is true, keep the limit. Wait data.poll_after_s seconds before using data.next." },
+    { name: "after", type: "string", description: "Use the opaque data.next cursor after waiting data.poll_after_s seconds. Without --tail or --limit, read up to 1000 consecutive events. Continue with data.next." },
   ],
   booleans: ["follow"],
+  short: { f: "follow", n: "tail" },
   readOnly: true,
   run: readCommand(async (p: Parsed, io: Io): Promise<Result> => {
     only(p, ["follow", "tail", "limit", "after", "poll-after", "stage", "source", "since", "until", "search", "workspace", "workspace-id"]);
@@ -556,7 +573,7 @@ export const LOGS_COMMAND: Command = {
     const hint = kitKeySet(process.env) ? KIT_RUN_SELECTION_HINT : undefined;
     requireRunSelection(typed, hint);
     // A key for a server lists no runs, so there the whole ID is needed.
-    const short = hint === undefined && personsScreen() && SHORT_RUN_ID.test(typed);
+    const short = hint === undefined && isRunPart(typed);
     if (!short) requireRunId(typed, hint ?? (scopedRead() ? RUN_SELECTION_HINT : "Find it with: rightnow runs --json"));
     const stage = requestedStage(p);
     const filter = requestedFilter(p);
@@ -616,10 +633,10 @@ export const LOGS_COMMAND: Command = {
       }
       if (isRunMismatch(e)) throw e;
       const next = readPosition() ?? null;
-      if (io.signal?.aborted) return { command: "logs", exit: "stopped", text: "Stopped reading. No stop request was sent.\n" + repeatSearch(next, io),
+      if (io.signal?.aborted) return { command: "logs", exit: "stopped", text: "Stopped reading. No stop request was sent.\n" + repeatSearch(next, filter, io),
         data: { run: id, stopped: true, following: false, search_applied: true, next } };
       if (!(e instanceof CliError) || e.exit !== "network") throw e;
-      throw searchError(e, id, next);
+      throw searchError(e, id, next, filter);
     }
   }),
 };
@@ -630,13 +647,13 @@ function stoppedRead(e: CliError, id: string, cursor: string | null, searching: 
     { person: personHint(e, "logs") });
 }
 
-function searchError(e: CliError, id: string, cursor: string | null): CliError {
+function searchError(e: CliError, id: string, cursor: string | null, filter: LogFilter): CliError {
   if (blocksRetry(e)) return stoppedRead(e, id, cursor, true);
   const seconds = e.data?.retry_after_s;
   const wait = typeof seconds === "number" && (e.code === "rate_limited" || e.code === "server")
     ? `Wait ${seconds} s before retrying.` : undefined;
   const data = { ...e.data, run: id, next: cursor, search_applied: true };
-  const hint = [wait ?? e.hint, repeatSearch(cursor)].filter(Boolean).join("\n");
+  const hint = [wait ?? e.hint, repeatSearch(cursor, filter)].filter(Boolean).join("\n");
   return new CliError(e.code, e.message, e.exit, hint, { data, human: e.human });
 }
 
@@ -907,7 +924,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       // Whose act the end was, and why, stand before the run's other lines, as in its own block.
       const ours = status && !status.review ? readOurEnd(current.end_why) : null, time = status?.time(detail!);
       if (ours) for (const line of ourEndLines(ours, status?.began)) out(fitHint(`  ${line}`, 80));
-      for (const line of runLiveLines(current, { snapshot: o.follow, review: status?.review ?? true, settling: status?.settling() === true, still: status?.still ?? null, ...(time && { stepTime: stepSays(time) }),
+      for (const line of runLiveLines(current, { snapshot: o.follow, review: status?.review ?? true, settling: status?.settling() === true, still: status?.still ?? null, lastEvent: status?.lastEvent, now: clock.now(), ...(time && { stepTime: stepSays(time) }),
         ...(ours ? { specificFailure: true, agentEnd: ourEndWords(ours, status?.began) } : status?.end()) })) out(status?.own ? status.ownLine(line, status.end().agentEnd?.line) : line);
       await flush();
       liveSaid = true;
@@ -915,6 +932,12 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       if (Number.isFinite(said)) movedAt -= Math.max(0, clock.now() - said);
       stands = !!status?.still || live.phase === "waiting";
       standing = (status?.still || liveNow(live) || standing).split(".")[0]!;
+    } else if (status && status.waits.length > 0 && shown.length === 0) {
+      // Before the first line and without a view of the run, the log says what the run waits for.
+      for (const line of status.waits) out(line);
+      await flush();
+      stands = true;
+      standing = status.waits[0]!.split(".")[0]!;
     }
   }
   const waiting = (frame: string): string => {
@@ -953,10 +976,10 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       if (!headed) {
         // One empty line between the run's view and its log.
         if (liveSaid) out("");
-        out(LOG_HEAD);
+        out(logHead());
       }
       headed = true;
-      const day = at === null ? null : at.slice(0, 10), nextDay = day !== null && day !== lastDay;
+      const day = at === null ? null : dayAndTime(Date.parse(at)).slice(0, 10), nextDay = day !== null && day !== lastDay;
       const line = eventLine({ ...e, at_utc: at }) + (filter?.source && !knownSource(e.source) ? "  (unknown source)" : "");
       if (same !== null && !nextDay && same.words === `${day !== null}${line.slice(8)}`) {
         same.times++;
@@ -1046,7 +1069,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   const stopped = (beforeFirst = false): Result => {
     following = false;
     const resume = searching ? null : readOn(true);
-    const instruction = resume ? "Next: " + nextLine(resume) : repeatSearch(next);
+    const instruction = resume ? "Next: " + nextLine(resume) : repeatSearch(next, filter);
     // A blocked pipe cannot carry its own recovery instruction. A consumer that
     // deliberately closed the pipe still exits quietly.
     if (pipeEnded && io.signal?.aborted) {
@@ -1106,7 +1129,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       if (e.code === "signed_out" && e.human?.action === "sign_in" && answeredNo(e, reading) &&
           !session.fixed && original === session.creds && confirmed && confirmed === original.workspace.id &&
           next && next === delivered && resume.arguments["workspace-id"] === confirmed) {
-        return new LogSignOut(e, { id, next, line: searching ? repeatSearch(next) : nextLine(resume) });
+        return new LogSignOut(e, { id, next, line: searching ? repeatSearch(next, filter) : nextLine(resume) });
       }
       // A bare run ID or a rejected fixed token must not invite a replay either.
       if (e.exit === "auth") return e;
@@ -1153,11 +1176,12 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       }
     };
     moving?.set(waiting);
+    let unnamedFrom = mono();
     for (;;) {
       if (io.signal?.aborted) break;
       // RightNow says how long to wait before the next read (by who moves the order next): a person still sees a
-      // move within a minute. A server that does not say is read every FOLLOW_SLEEP_MS.
-      if (!immediate) await clock.sleep(typeof pace === "number" ? Math.min(FOLLOW_MAX_MS, Math.max(FOLLOW_MIN_MS, pace * 1000)) : FOLLOW_SLEEP_MS, io.signal);
+      // move within a minute. A server that does not say is read in the pauses of unnamedPause.
+      if (!immediate) await clock.sleep(typeof pace === "number" ? Math.min(FOLLOW_MAX_MS, Math.max(FOLLOW_MIN_MS, pace * 1000)) : unnamedPause(mono() - unnamedFrom), io.signal);
       if (io.signal?.aborted) break;
       let fresh: RunEvent[];
       try {
@@ -1171,6 +1195,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
       }
       lastOk = clock.now();
       lastOkTick = mono();
+      if (typeof pace === "number") unnamedFrom = lastOkTick;
       if (pipeEnded) return stopped();
       if (!stream) sayRound(fresh);
       // Nothing posts any more: RightNow said so in either word.
@@ -1193,6 +1218,6 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   const notice = o.limit === undefined ? none : [...none, more
     ? `More events available. Wait ${pause} s before reading the next page.`
     : `Wait ${pause} s before checking for new events.`];
-  if (searching) return { command: "logs", data: data(), text: [...notice, repeatSearch(next, io)].join("\n") };
+  if (searching) return { command: "logs", data: data(), text: [...notice, repeatSearch(next, filter, io)].join("\n") };
   return { command: "logs", data: data(), text: [...notice, `Next: ${nextLine(readOn(moreExpected && !pagesLeft))}`].join("\n"), next: [readOn(false)] };
 }

@@ -276,11 +276,22 @@ function refusedWrite(e: unknown): unknown {
 
 const system32 = (): string => join(process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows", "System32");
 
-/** This user's SID, from whoami (null when it cannot be read: nothing is then saved). */
-function currentUserSid(): string | null {
-  const r = spawnSync(join(system32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true, timeout: 15_000, env: childEnv() });
+const askWhoami = (program: string): string | null => {
+  const r = spawnSync(program, ["/user", "/fo", "csv", "/nh"], { encoding: "utf8", windowsHide: true, timeout: 15_000, env: childEnv() });
   const m = r.status === 0 && typeof r.stdout === "string" ? /"(S-1-[0-9]+(?:-[0-9]+)+)"/.exec(r.stdout) : null;
   return m ? m[1]! : null;
+};
+const oneUser = new AsyncLocalStorage<{ sid?: string }>();
+/** One piece of work that looks at several folders, such as a kit pull, asks Windows once who runs it. The user of a running
+ * program never changes. Owners and access lists are read anew each time, and where whoami did not answer it is asked again. */
+export const withOneUser = <T>(work: () => T): T => (oneUser.getStore() ? work() : oneUser.run({}, work));
+/** This user's SID, from whoami (null when it cannot be read: nothing is then saved). */
+export function currentUserSid(ask: (program: string) => string | null = askWhoami): string | null {
+  const held = oneUser.getStore();
+  if (held?.sid) return held.sid;
+  const sid = ask(join(system32(), "whoami.exe"));
+  if (held && sid !== null) held.sid = sid;
+  return sid;
 }
 
 /** One icacls call on the folder; true when it ended with exit 0. */
@@ -1020,9 +1031,10 @@ type Loaded = { saved: Saved; creds: Credentials; entry: Redeemed | null };
  * The tokens of a sign-in the OS keychain holds, which this session could not read (locked, or none here, such as over
  * SSH): nothing is sent, saved or deleted over them. A separate sign-in must use its own folder.
  */
-export const keychainUnread = (): CliError =>
+export const keychainUnread = (env: Env = process.env, system = `${process.platform}-${process.arch}`): CliError =>
   new CliError("keychain_unread", "This session could not read the OS keychain. The saved sign-in is unchanged.", "auth",
-    ERRORS.keychain_unread.next);
+    // Up to 2.6.31 the keychain of a Mac with an Intel processor took a sign-in and never gave it back. Only the person's own hand ends that.
+    system === "darwin-x64" ? `${ERRORS.keychain_unread.next} If the keychain is open and this stays, an older rightnow saved the sign-in where this Mac does not give it back. Then the person deletes ${credentialsPath(env)}, runs rightnow login, and ends the old sign-in on that page.` : ERRORS.keychain_unread.next);
 
 async function load(env: Env, vault: Vault | null): Promise<Loaded | null> {
   const r = await loadOr(env, vault);
@@ -1279,7 +1291,7 @@ export const store = {
     }
     // The file never goes over a record that names a keychain entry this session could not write: that entry's tokens
     // would stay live with nothing that names them.
-    if (was?.keychain === true) throw keychainUnread();
+    if (was?.keychain === true) throw keychainUnread(env);
     writePrivate(path, { ...meta, keychain: false, access_token: c.access_token, refresh_token: c.refresh_token }, env);
     return "file";
   },

@@ -761,14 +761,14 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     }
     // Reading available hardware never requires authority to submit an order.
     expect(t.rightnow_catalog.description).toContain("It answers without a sign-in, or names the public page that does.");
-    expect(t.rightnow_withdraw.description).toContain("sends nothing and needs no sign-in");
+    expect(t.rightnow_withdraw.description).toContain("No withdrawal is sent. No sign-in required. If signed in, reads status first.");
     expect(t.rightnow_withdraw.description).not.toContain("rightnow_login");
     // The one step that places an order without the page is not offered here: the owner presses Start.
     expect(t.rightnow_optimize.description).not.toMatch(/direct order|request true/);
     expect(MCP_PARTS[START_PART - 1]!.text).toContain("Keep it for the catalog, a generated start-only review and the Start wait, even when data.can_request is false.");
-    // A stop needs no sign-in: it sends nothing, and the run page is where a run is stopped.
+    // A signed-in status read cannot stop a run. Only the person can stop it on the page.
     expect(t.rightnow_stop.description).not.toContain("Needs a sign-in");
-    expect(t.rightnow_stop.description).toContain("This sends nothing and stops nothing.");
+    expect(t.rightnow_stop.description).toContain("Reads status if signed in. Sends no stop request.");
     expect(t.rightnow_catalog.description).not.toMatch(/request true|rightnow_optimize/);
     // A wait for the end says how it ended in data.outcome, which the until argument names.
     expect(t.rightnow_run.description).toContain("data.outcome");
@@ -923,7 +923,7 @@ describe("help an agent can read (item 37)", () => {
       expect(r.out).not.toContain('"params"');
     }
     // A person still gets the page.
-    expect((await cli({ CLAUDECODE: "1" }, "--human")).out).toStartWith("Usage: rightnow [OPTIONS] COMMAND");
+    expect((await cli({ CLAUDECODE: "1" }, "--human")).out).toStartWith("Usage: rightnow COMMAND [OPTIONS]");
   });
 
   test("each line of the first steps is one this CLI takes", () => {
@@ -956,7 +956,10 @@ describe("help an agent can read (item 37)", () => {
     expect(added.every(Boolean)).toBe(true);
     const road = added.reduce((n: number, part: object) => n + JSON.stringify(part).length, 0);
     expect(road).toBeLessThan(1_600);
-    expect(r.out.length - road).toBeLessThan(20_500);
+    // The line for a free place is one command more, with a bound of its own. It takes a profile as the other reads do.
+    const line = JSON.stringify(doc.data.commands.find((c: any) => c.words.join(" ") === "place")).length;
+    expect(line).toBeLessThan(350);
+    expect(r.out.length - road - line).toBeLessThan(20_500);
     // A flag that is offered nowhere stands in its command's own help alone.
     const check = (d: any) => d.data.commands.find((c: any) => c.words.join(" ") === "check").params.map((p: any) => p.name);
     const alone = JSON.parse((await cli({}, "check", "--help", "--json")).out);

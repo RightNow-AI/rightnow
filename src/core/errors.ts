@@ -41,6 +41,9 @@ export interface ErrorOpts {
   human?: Human;
 }
 
+/** The sign-in is not there or has ended: a person signs in on the way, and goes on. */
+export const SIGNED_OUT: readonly string[] = ["signed_out", "session_expired", "invalid_token"];
+
 export class CliError extends Error {
   readonly retry?: false;
   readonly code: ErrorCode;

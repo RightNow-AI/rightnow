@@ -20,4 +20,4 @@ export interface Opening {
   keys: Readonly<Record<string, string>>;
   terms: string;
 }
-export const OPENING: Opening | null = {"program":{"version":"0.5.4","sha256":"d7d29857bc461694cb3f1f4eb43826311fd458ed3881416c0483b3859ed6c288"},"keys":{"work-2027-01-a":"89DsNBLoHBIVAFFUcfJ2UAh3TYP4PH8Ba7pnngmvKSQ="},"terms":"2026-12-25.1"};
+export const OPENING: Opening | null = {"program":{"version":"0.5.7","sha256":"3f1eed16994605b3d758861c9f225deab5af2cf0193a22b4e023bb205bb5bc66"},"keys":{"work-2027-01-a":"89DsNBLoHBIVAFFUcfJ2UAh3TYP4PH8Ba7pnngmvKSQ="},"terms":"2026-12-25.1"};

@@ -19,7 +19,7 @@ const WORDS = {
   gated_model: GATED.exact,
   private_or_missing: { fact: "This model may be missing or restricted.", step: "Check its name and revision." },
   no_root_config: { fact: "This repository has no config.json file at its top level.", step: "Choose the repository with the whole model if there is one, or another model." },
-  kind_not_run: { fact: "A run needs a model that generates its output one token at a time.", step: "Choose another model." },
+  kind_not_run: { fact: "No run of this model can start today.", step: "Choose another model." },
   custom_code: { fact: "This model needs its own Python code, and a run loads no code from a repository.", step: "Choose another model." },
   second_model: { fact: "The configuration refers to another model or folder.", step: "Choose another revision or model." },
   config_path: { fact: "The configuration points outside the model repository.", step: "Choose another revision or model." },

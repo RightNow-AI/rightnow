@@ -102,7 +102,7 @@ export async function current(env: Env = process.env, vault: Vault | null = osVa
   // told as no sign-in at all.
   const read = await store.readOr(env, vault);
   if ("miss" in read) {
-    if (read.miss === "keychain_unread") throw keychainUnread();
+    if (read.miss === "keychain_unread") throw keychainUnread(env);
     const message = read.miss === "unreadable" ? "The sign-in saved on this machine could not be read, so it was not used." : "You are not signed in.";
     throw new CliError("signed_out", message, "auth", SIGN_IN_HINT, { human: signIn() });
   }
@@ -342,7 +342,7 @@ export async function signOut(env: Env, vault: Vault | null = osVault(env)): Pro
     // One read decides: a keychain that refuses this read is never read again and then cleared as if it were none.
     const read = await store.readOr(env, vault);
     if ("miss" in read) {
-      if (read.miss === "keychain_unread") throw keychainUnread();
+      if (read.miss === "keychain_unread") throw keychainUnread(env);
       // A record that no longer reads may still have left its tokens in the keychain, named for this folder there
       // (store.orphan). Ask RightNow to end that sign-in too.
       const orphan = read.miss === "unreadable" ? await store.orphan(env, vault).catch(() => null) : null;
@@ -601,6 +601,15 @@ export async function saveIfOurs(base: string, creds: Credentials, env: Env, han
   } finally {
     unlock();
   }
+}
+
+/** What a refused read can say of the sign-in it used, from this computer alone: nothing is sent and no keychain is asked. */
+export function signInHere(env: Env = process.env): { workspace?: string; token?: boolean } {
+  if (env.RIGHTNOW_TOKEN) return { token: true };
+  try {
+    const saved = store.savedWorkspace(env);
+    return saved && saved.api === apiBase(env) ? { workspace: saved.name } : {};
+  } catch { return {}; }
 }
 
 /** A refused RIGHTNOW_TOKEN: a sign-in here would not replace it, so the hint never sends the agent to `rightnow login`. */

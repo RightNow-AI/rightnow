@@ -44,13 +44,13 @@ describe("zip", () => {
 describe("platform tags from the binaries' bytes", () => {
   it("reads every release platform's floor", () => {
     expect(Object.fromEntries(Object.keys(TARGETS).map((p) => [p, platformTag(floorOf(p, BINARIES[p]!))]))).toEqual({
-      "linux-x64": "manylinux_2_17_x86_64",
-      "linux-arm64": "manylinux_2_17_aarch64",
+      "linux-x64": "manylinux_2_17_x86_64.manylinux2014_x86_64",
+      "linux-arm64": "manylinux_2_17_aarch64.manylinux2014_aarch64",
       "linux-x64-musl": "musllinux_1_2_x86_64",
       "linux-arm64-musl": "musllinux_1_2_aarch64",
       "darwin-arm64": "macosx_13_0_arm64",
       "darwin-x64": "macosx_13_0_x86_64",
-      "windows-x64": "win_amd64",
+      "windows-x64": "win_amd64.win_arm64",
     });
   });
 
@@ -77,7 +77,7 @@ describe("one wheel", () => {
   const w = wheelFor("rightnow-cli", "0.1.4", "linux-x64", BINARIES["linux-x64"]!, notices);
 
   it("is named and tagged for its platform, the binary unchanged under .data/scripts, mode 0755", () => {
-    expect(w.file).toBe("rightnow_cli-0.1.4-py3-none-manylinux_2_17_x86_64.whl");
+    expect(w.file).toBe("rightnow_cli-0.1.4-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl");
     expect(w.entries.map((e) => [e.path, e.mode])).toEqual([
       ["rightnow_cli-0.1.4.data/scripts/rightnow", 0o755],
       ["rightnow_cli-0.1.4.dist-info/METADATA", 0o644],
@@ -99,7 +99,7 @@ describe("one wheel", () => {
 
   it("says what it is in WHEEL and METADATA", () => {
     const text = (i: number) => Buffer.from(w.entries[i]!.bytes).toString("utf8");
-    expect(text(2)).toBe("Wheel-Version: 1.0\nGenerator: rightnow pypi-pack\nRoot-Is-Purelib: false\nTag: py3-none-manylinux_2_17_x86_64\n");
+    expect(text(2)).toBe("Wheel-Version: 1.0\nGenerator: rightnow pypi-pack\nRoot-Is-Purelib: false\nTag: py3-none-manylinux_2_17_x86_64\nTag: py3-none-manylinux2014_x86_64\n");
     const meta = wheelMetadata("rightnow-cli", "0.1.4");
     expect(text(1)).toBe(meta);
     for (const line of ["Metadata-Version: 2.4", "Name: rightnow-cli", "Version: 0.1.4", "License-File: THIRD-PARTY-NOTICES.txt",

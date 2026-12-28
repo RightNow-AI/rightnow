@@ -1,19 +1,18 @@
 #!/usr/bin/env bun
 import "./core/first-act.ts";
-import { upgradeAdvice } from "./api/client.ts";
-import { RULES_PAGE } from "./ask-first.ts";
-import { refreshesSettled } from "./auth/session.ts";
-import { COMMANDS, commandHelp, environmentHelp, find, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, helpText, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
+import { refreshesSettled, signInHere } from "./auth/session.ts";
+import { withOneUser } from "./auth/store.ts";
+import { allHelp, COMMANDS, commandHelp, environmentHelp, find, firstHelp, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, MCP_HELP, mcpHelpSubject, selectedHelp, versionData, withUsage } from "./commands.ts";
 import { agentShell } from "./core/agent.ts";
 import { homeHere } from "./home.ts";
 import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
 import { applyProfile, editorTerminal, personalTerminal, personHere, screensHere } from "./profiles/profiles.ts";
 import { checkResumeTerminal } from "./profiles/run-resume.ts";
+import { withProfile, type ProfileContext } from "./profiles/context.ts";
 import { runWithProfile } from "./profiles/invoke.ts";
 import { asked, beforeEnd, bool, flagShown, near, only, parse, RepeatedFlag, wordShown, wordsPast, type Parsed } from "./core/args.ts";
-import { BILLING_URL } from "./core/codes.ts";
-import { endLending } from "./place.ts";
-import { CliError, describeUnexpected, EXIT, isRunMismatch, PRICING_TEXT, usage } from "./core/errors.ts";
+import { otherWord, type OtherWord } from "./other-words.ts";
+import { CliError, describeUnexpected, EXIT, isRunMismatch, usage } from "./core/errors.ts";
 import { forOrder, lostStart } from "./core/human.ts";
 import { withSide } from "./core/whose-side.ts";
 import { emit, emitError, event, fitHint, helpExample, humanWaitLine, LEFT, mcpEntry, nextLine, nextStep, onPersonsScreen, ownLine, personsScreen, processIo, type Io, type McpMode, type Result } from "./core/output.ts";
@@ -39,48 +38,16 @@ function mcpHelp(mcpMode: McpMode = "full"): Result {
   return { command: "mcp", data: { name: "mcp", summary, flags: params.map(({ name, description }) => ({ name, description })) }, text };
 }
 
-/** Help for `rightnow help <words>`: everything, one command, mcp, or the commands under `kit` or `trace`. null when the words name none. */
+/** Help for `rightnow help <words>`: the first screen, everything (all), one command, mcp, or the commands under `kit` or `trace`. null when the words name none. */
 function helpOf(words: readonly string[]): Result | null {
-  if (words.length === 0 || (words.length === 1 && words[0] === "help")) return helpResult(COMMANDS, helpText());
+  if (words.length === 0 || (words.length === 1 && words[0] === "help")) return helpResult(COMMANDS, firstHelp());
+  if (words.length === 1 && words[0] === "all") return allHelp();
   if (words.length === 1 && words[0] === "mcp") return mcpHelp();
   if (words.length === 1 && words[0] === "environment") return environmentHelp();
   const hit = find(words);
   if (hit && hit.used === words.length) return helpResult([hit.cmd], commandHelp(hit.cmd));
   const group = words.length === 1 ? groupOf(words[0]!) : [];
   return group.length ? helpResult(group, groupHelp(words[0]!)) : null;
-}
-
-/**
- * Words a person types for a command that has another name here. Spelling alone would point them elsewhere (upgrade is
- * near update, which takes a newer kit, and ls is near logs), so these are read first.
- */
-function otherName(word: string): { person: string; command?: string; hint?: string } | undefined {
-  if (word === "upgrade" || word === "self-update") {
-    const example = localExample("rightnow version --human");
-    const steps = example === "rightnow version --human" ? upgradeAdvice() : "For CLI upgrade instructions on this copy, run\n" + example;
-    return { person: steps + "\nrightnow update takes a newer kit." };
-  }
-  if (["ls", "list", "status", "ps"].includes(word)) return { person: "Did you mean: " + localExample("rightnow runs"), command: "runs" };
-  if (["auth", "signin", "sign-in"].includes(word)) return { person: "Did you mean: rightnow login", command: "login" };
-  if (["look", "gpus", "offer", "today"].includes(word)) return { person: "Did you mean: " + localExample("rightnow catalog"), command: "catalog" };
-  // A person looking for profiles can read the local help before making an account call.
-  if (["profiles", "context", "contexts"].includes(word)) return { person: "Try " + localExample("rightnow profile --help") };
-  if (["config", "workspace", "workspaces"].includes(word)) return { person: "Try " + localExample("rightnow whoami --help") };
-  if (["price", "prices", "pricing", "cost", "costs", "quote"].includes(word)) return { command: "check", hint: `It says what a run costs at most. The public price page: ${PRICING_TEXT}`,
-    person: `What a run costs at most: ${localExample("rightnow check MODEL --gpu KIND")}\nThe public price page: ${PRICING_TEXT}` };
-  // Two commands end a run, each at its own time, so neither is named alone.
-  if (["cancel", "abort", "kill"].includes(word)) return { hint: "Before payment, `rightnow withdraw RUN_ID` takes a run back. Later, `rightnow stop RUN_ID` names the page where the person ends it.",
-    person: `Before payment, this takes a run back: ${localExample("rightnow withdraw RUN_ID")}\nLater, this names the page where you end it: ${localExample("rightnow stop RUN_ID")}` };
-  if (["refund", "refunds", "money", "money back", "money-back", "moneyback"].includes(word)) return { hint: `What a run may charge and what comes back: ${RULES_PAGE}`,
-    person: `What a run may charge and what comes back:\n${RULES_PAGE}` };
-  if (["invoice", "invoices", "receipt", "receipts", "bill", "bills", "billing", "balance", "credit", "credits", "topup", "top-up", "top", "add-funds", "funds", "pay", "payment", "payments"].includes(word)) return {
-    hint: `The balance, the payments and the invoices are in the console, under Settings, Billing: ${BILLING_URL}`, person: `Balance, payments and invoices are in the console, under Settings, Billing:\n${BILLING_URL}` };
-  // Near in spelling to the command that lends this computer, and they want the end of that.
-  const ends = word === "disconnect" ? endLending() : null;
-  if (ends) return { hint: `\`${ends}\` ends the lending of this computer.`, person: `To end the lending of this computer: ${localExample(ends)}` };
-  // Near in spelling to a command for something else (detect, doctor, connect, shape, deploy, trace, setup), and none does what they say.
-  if (["delete", "docs", "contact", "usage", "demo", "trial", "train", "speedup"].includes(word)) return { person: "Try: rightnow --help" };
-  return undefined;
 }
 
 const localExample = (example: string) => helpExample(example, process.stderr.isTTY === true);
@@ -109,6 +76,13 @@ function planningHelp(name: string, head: readonly string[], error: CliError): C
     { person: localHelp(selected) });
 }
 
+/** The one command under a group's word that ends in this word: warm is kit warm. */
+function underGroup(word: string): OtherWord | undefined {
+  const under = COMMANDS.filter(c => c.words.length === 2 && c.words[1] === word);
+  const name = under.length === 1 ? under[0]!.words.join(" ") : undefined;
+  return name === undefined ? undefined : { person: personsScreen() ? `Did you mean:\n  ${ownLine(...name.split(" "))}` : `Did you mean: rightnow ${name}`, command: name };
+}
+
 /** A mistyped lookup never repeats the ID or drops the original workspace. */
 function singleRunHelp(): CliError {
   const hint = "Try: rightnow run --help";
@@ -116,14 +90,17 @@ function singleRunHelp(): CliError {
     hint, { data: { did_you_mean: "run" } }), { person: localHelp("run") });
 }
 
+/** What a wrong word was typed with decides where its command would read. The step to run would lose that, so there is none. */
+const scoped = (options: readonly string[]): boolean => options.some(a => /^--(?:workspace|workspace-id|profile)(?:=|$)/.test(a));
+
 /**
  * Words that name no command. Under `kit` or `trace` the hint lists that word's commands. That hint is the agent's, under
  * --json. A person reads one short line instead, the error's own `person` member (core/output.ts personHint prints it,
- * errorBody never does): the command a known other name stands for (otherName), else the nearest command when one is
+ * errorBody never does): the command a known other name stands for (other-words.ts), else the nearest command when one is
  * close, else the group's words and where its help is. The command meant, when there is one, is the agent's too: first
- * in the hint, and as error.data.did_you_mean, command words only.
+ * in the hint, and as error.data.did_you_mean, command words only. `own`: a person sits at their own terminal (personHere).
  */
-function notACommand(words: readonly string[], helpRequest = false, options: readonly string[] = []): CliError {
+function notACommand(words: readonly string[], own: boolean, helpRequest = false, options: readonly string[] = []): CliError {
   const [head, second] = words;
   if ((head === "status" || head === "runs") && second && ID.test(second)) return singleRunHelp();
   if (helpRequest) {
@@ -136,16 +113,16 @@ function notACommand(words: readonly string[], helpRequest = false, options: rea
   }
   const group = groupOf(head ?? "");
   // The command meant, as the agent reads it: first in the hint, and as error.data.did_you_mean.
-  const meant = (command: string | undefined, hint: string, message: string, person: string): CliError =>
+  const meant = (command: string | undefined, hint: string, message: string, person: string, next?: OtherWord["next"]): CliError =>
     Object.assign(
       command === undefined ? usage(message, hint) : new CliError("usage", message, "usage",
         helpRequest ? `Try: rightnow ${command} --help` : `Did you mean \`rightnow ${command}\`? ${hint}`, { data: { did_you_mean: command } }),
-      { person: helpRequest && command ? localHelp(command) : person },
+      { person: helpRequest && command ? localHelp(command) : person, ...(next && !helpRequest ? { next } : {}) },
     );
   if (group.length === 0) {
     const other = helpRequest && (head === "upgrade" || head === "self-update")
       ? { command: "version", person: "Try: rightnow version --help" }
-      : otherName(head ?? "");
+      : otherWord(head ?? "", second, own, localExample) ?? underGroup(head ?? "");
     const heads = [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])];
     const close = near(head ?? "", heads);
     // A command reaches here only through `rightnow help` (help run extra): it points at its own help, never at itself.
@@ -157,12 +134,14 @@ function notACommand(words: readonly string[], helpRequest = false, options: rea
     // The word is quoted back only when it reads as one (args.ts wordShown): a key pasted there never is.
     const shown = wordShown(head ?? "");
     const command = other === undefined ? guess : other.command;
-    return planningHelp(command ?? "", options, meant(command, other?.hint ?? "Run `rightnow --help` for the list.", shown === null ? "A word given is not a rightnow command." : `"${shown}" is not a rightnow command.`, person));
+    return planningHelp(command ?? "", options, meant(command, other?.hint ?? "Run `rightnow --help` for the list.", shown === null ? "A word given is not a rightnow command." : `"${shown}" is not a rightnow command.`, person, scoped(options) ? undefined : other?.next));
   }
   const list = group.map((c) => `rightnow ${c.words.join(" ")}`).join(", ");
   const subs = groupInOrder(head!).map((c) => c.words.slice(1).join(" "));
   const close = second === undefined ? undefined : near(second, subs);
   const shown = second === undefined || head === "profile" ? null : wordShown(second);
+  const kits = head === "kit" && (second === "list" || second === "ls") ? otherWord("kits", undefined, own, localExample) : undefined;
+  if (kits) return meant(kits.command, kits.hint ?? "Run `rightnow runs`.", `"${shown}" is not a kit command.`, kits.person, scoped(options) ? undefined : kits.next);
   const person = close ? `Did you mean: rightnow ${head} ${close}` : `Commands: ${subs.join(", ")}\n${localHelp(head!)}`;
   return meant(close === undefined ? undefined : `${head} ${close}`, `The ${head} commands: ${list}. Help on one: ${list.split(", ")[0]} --help`,
     second === undefined ? `rightnow ${head} needs one more word.` : shown === null ? `A word given is not a ${head} command.` : `"${shown}" is not a ${head} command.`, person);
@@ -414,6 +393,7 @@ export async function main(argv: readonly string[], interrupts: Interrupts = PRO
   const bareVersion = argv.length === 1 && argv[0] === "--version";
   const json = asked(head, "json") || (agentShell() && !asked(head, "human") && !bareVersion);
   const io = processIo(json);
+  if (asked(head, "human")) io.human = true;
   if (argv.length === 1 && argv[0] === "--interactive") return screensOnce(io, interrupts);
   const does = () => answer(argv, head, afterEnd, server, bareVersion, json, io, interrupts);
   return !server && screensHere(io, process.env) ? onPersonsScreen(flagsIn(head), does) : does();
@@ -471,7 +451,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       return typeof next === "number" ? next : onPersonsScreen(flagsIn(next), () => answer(next, next, false, false, false, json, io, interrupts));
     }
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. The whole list only where help was asked for.
-    if (asked(head, "help") || head.includes("-h")) return emit(io, helpResult(COMMANDS, helpText()));
+    if (asked(head, "help") || head.includes("-h")) return emit(io, helpResult(COMMANDS, firstHelp()));
     const plain = firstAnswer();
     // Nobody is taken for a person here. Whoever is one reads how to say it, once.
     return emit(io, argv.length === 0 && editorTerminal(io, process.env) && !screensAsked() ? { ...plain, text: `${plain.text}\n\n${fitHint(INTERACTIVE.asks, Math.min(80, process.stdout.columns ?? 80))}` } : plain);
@@ -487,7 +467,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       only(p, []);
       if (p.rest.length) throw nothingAfterEnd("rightnow help", "Run `rightnow --help` for the list.");
       const r = helpOf(p.words.slice(1));
-      return r ? emit(io, r) : emitError(io, "help", notACommand(p.words.slice(1), true));
+      return r ? emit(io, r) : emitError(io, "help", notACommand(p.words.slice(1), personHere(io, process.env), true));
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
     }
@@ -569,7 +549,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       }
     }
     // The command member is a group's own word (kit, trace, setup) or help: never a word as typed.
-    return emitError(io, group.length ? first : "help", notACommand(words, asked(head, "help") || head.includes("-h"), head));
+    return emitError(io, group.length ? first : "help", notACommand(words, personHere(io, process.env), asked(head, "help") || head.includes("-h"), head));
   }
   const name = found.cmd.words.join(" ");
   if (name === "run" && head.some(w => w === "--agent-config" || w.startsWith("--agent-config=")) &&
@@ -580,9 +560,9 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     return EXIT.usage;
   }
   let stop: ReturnType<typeof ctrlC> = null;
-  let parsed: Parsed | undefined;
+  let parsed: Parsed | undefined, profile: ProfileContext | undefined;
   try {
-    parsed = parse(argv, new Set(["json", "human", "help", ...(found.cmd.booleans ?? [])]));
+    parsed = parse(argv, new Set(["json", "human", "help", ...(found.cmd.booleans ?? [])]), found.cmd.short);
     // --json=maybe is refused, in the form asked (args.ts asked), never read as text.
     bool(parsed, "json");
     bool(parsed, "human");
@@ -590,6 +570,8 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     parsed.flags.delete("human");
     if (parsed.rest.length && found.cmd.engineArgs !== true) throw nothingAfterEnd(`rightnow ${name}`);
     if (bool(parsed, "help")) return emit(io, focusedHelp(found.cmd, selectedHelp(found.cmd, head, parsed)));
+    // Normalize the alias after parsing so a flag value of "list" stays a value.
+    if (name === "runs" && parsed.words[found.used] === "list") parsed.words.splice(found.used, 1);
     // A word a command does not take is refused, never ignored. The parser's words leave flag values out (login --wait 5).
     const stray = found.cmd.params.some((x) => x.positional) ? undefined : parsed.words[found.used];
     if (stray !== undefined) {
@@ -597,12 +579,16 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       if (name === "guide" && asked(head, "plan")) throw planningHelp(name, head, usage("The planning prompt takes no extra words."));
       // The word is quoted back only when it reads as a word (args.ts wordShown): a key pasted there never is.
       const shown = found.cmd.words[0] === "profile" ? null : wordShown(stray);
+      if ((stray === "list" || stray === "ls") && (name === "runs" || name === "catalog")) {
+        throw Object.assign(new CliError("usage", `"${shown}" is not an argument of rightnow ${name}.`, "usage", `Did you mean \`rightnow ${name}\`? It is the list by itself.`, { data: { did_you_mean: name } }),
+          { person: personsScreen() ? `It is the list by itself:\n  ${ownLine(name)}` : `It is the list by itself: rightnow ${name}` });
+      }
       throw Object.assign(usage(shown === null ? `A word given is not an argument of rightnow ${name}.` : `"${shown}" is not an argument of rightnow ${name}.`, `Run \`rightnow ${name} --help\` for what it takes.`), {
         person: localHelp(name),
       });
     }
     if (name === "run") checkResumeTerminal(parsed, io);
-    const profile = applyProfile(parsed, found.cmd);
+    profile = applyProfile(parsed, found.cmd);
     stop = ctrlC(io, found.cmd.words, parsed.flags, interrupts);
     let pipeExit: number | undefined;
     if (redirected && !json) {
@@ -677,7 +663,7 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     const terminal = !io.json && io.tty?.out === true && io.tty.err === true;
     if (e instanceof CliError) await withSide(e, { signal: io.signal });
     return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed) : describeUnexpected(e),
-      found.cmd.words, typeof workspace === "string" ? workspace : undefined, parsed?.flags, terminal));
+      found.cmd.words, typeof workspace === "string" ? workspace : undefined, parsed?.flags, terminal, io.json ? {} : withProfile(profile, () => signInHere())));
   } finally {
     // A full pipe can still hold the only reply. Keep the original handlers through cleanup
     // and the bounded write. Also protect completed kit operations in a terminal.
@@ -697,5 +683,6 @@ if (import.meta.main) {
   // A token refresh under way is let finish before the process ends (kit/report.ts, auth/session.ts): its answer was
   // already printed, and the rotated refresh token is saved.
   const end = (code: number) => settled().then(() => finish(code));
-  main(Bun.argv.slice(2)).then(end, () => end(EXIT.failed));
+  // Windows is asked once who runs this program (auth/store.ts), in place of once for each folder that is looked at.
+  withOneUser(() => main(Bun.argv.slice(2))).then(end, () => end(EXIT.failed));
 }

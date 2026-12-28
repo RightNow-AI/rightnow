@@ -1,9 +1,10 @@
-import { ownRunsOpen } from "../src/own/ship.ts";
+import { systemHere } from "../src/own/able.ts";
+import { OWN_ROAD, ownRunsOpen } from "../src/own/ship.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnvSet, cliChecks } from "../src/machine/cli-checks.ts";
-import { doctor, gradeOf, heldOnly, libraryOf, readGpus, readLibrary, selectedGpu, type Check, type Report, type Run, type RunOut } from "../src/machine/doctor.ts";
+import { doctor, gradeOf, heldOnly, libraryOf, readGpus, readLibrary, selectedGpu, typeOf, type Check, type Report, type Run, type RunOut } from "../src/machine/doctor.ts";
 import { HF_FROM } from "../src/hf-line.ts";
 import { freeBytes, hfLocal, hfRoots, isModelId } from "../src/machine/hf.ts";
 import { gpuFit } from "../src/kit/run.ts";
@@ -825,6 +826,55 @@ describe("a Mac", () => {
     for (const l of [r, own].flatMap(x => doctorText(x).split("\n"))) expect(l.length, l).toBeLessThanOrEqual(80);
     // By its full path, and no list of the screens.
     expect(asked.filter(a => a[0]!.startsWith("/"))).toEqual([["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], ["/usr/sbin/sysctl", "-n", "hw.memsize"]]);
+  });
+
+  test("says its driver's own word for the chip, or that the chip is a virtual one, and nothing else that it was told", async () => {
+    const at = async (word: string | null) => { const r = await doctor(mac("Apple X77 Max\n", "137438953472\n"), () => false, undefined, "darwin", null, () => word); return { r, note: doctorText(r).split("\n").map(l => l.trim()).join(" ") }; };
+    for (const word of ["newgpu_z9q", "chip9"]) {
+      const { r, note } = await at(word);
+      expect([r.gpu!.chip_word, r.gpu!.virtual, gpuOf(r).why]).toEqual([word, undefined, `128 GB shared with the computer, type ${word}. ${today}`]);
+      expect(note).toContain(`128 GB shared with the computer, type ${word}`);
+      // What is sent of a GPU's type is no word of this one: it stays on this machine.
+      expect([r.gpu!.sm, r.gpu!.type, typeOf(r.gpu!)]).toEqual([undefined, undefined, null]);
+    }
+    for (const word of ["air64_v27", "air64-apple-macosx15.0.0", "air"]) {
+      const { r, note } = await at(word);
+      expect([r.gpu!.chip_word, r.gpu!.virtual, gpuOf(r).why]).toEqual([undefined, true, `128 GB shared with the computer, a virtual chip. ${today}`]);
+      expect(note).toContain("128 GB shared with the computer, a virtual chip");
+      expect(JSON.stringify(r) + note).not.toContain(word === "air" ? "type air" : word);
+    }
+    for (const word of [null, "", "two words", "x\u001b[31m", "x\ny", "X9", "9x", "x".repeat(25)]) {
+      const { r, note } = await at(word);
+      expect([word, r.gpu!.chip_word, r.gpu!.virtual, gpuOf(r).why]).toEqual([word, undefined, undefined, `128 GB shared with the computer. ${today}`]);
+      expect(note).not.toContain("type");
+    }
+    for (const word of ["newgpu_z9q", "air64_v27", "x".repeat(24)]) for (const l of doctorText((await at(word)).r).split("\n")) expect(l.length, l).toBeLessThanOrEqual(80);
+    // Also where the memory was not read.
+    expect(gpuOf(await doctor(mac("Apple X77\n", null), () => false, undefined, "darwin", null, () => "newgpu_z9q")).why).toBe(`Memory unread, type newgpu_z9q. ${today}`);
+    // A stand-in for this computer's programs is never answered by this computer's own chip.
+    expect((await read(mac("Apple X77\n"))).gpu).not.toHaveProperty("chip_word");
+  });
+
+  test("a row for it alone takes today's sentence away, and a row for another computer leaves it", async () => {
+    const here = systemHere("darwin"), roads = OWN_ROAD.roads, open = OWN_ROAD.open, mine = { system: here.system, arch: here.arch, maker: "apple" }, others = [{ system: "linux", arch: "x86_64", maker: "nvidia" }];
+    const at = async (rows: unknown) => { OWN_ROAD.roads = rows; const r = await read(mac("Apple X77\n", "34359738368\n")); return { r, says: doctorText(r).split("\n") }; };
+    try {
+      for (const on of [false, true]) {
+        OWN_ROAD.open = on;
+        const yes = await at([...others, mine]);
+        expect([yes.r.own_run, gpuOf(yes.r).why]).toEqual([undefined, "32 GB shared with the computer."]);
+        expect(yes.says.join("\n") + JSON.stringify(yes.r)).not.toContain("no run starts");
+        for (const no of [others, [...others, { ...mine, maker: "newmaker" }], [...others, { ...mine, arch: "riscv" }], [...others, { ...mine, kernel: "999.0", since: "macOS 99" }]]) {
+          const { r, says } = await at(no);
+          expect([r.own_run?.open, gpuOf(r).why]).toEqual([false, `32 GB shared with the computer. ${r.own_run!.says}`]);
+          expect(says.join(" ")).toContain(r.own_run!.says.split(". ")[0]!);
+        }
+        expect((await at(others)).says).toContain(today);
+        // A release that holds no list says what it said before.
+        const none = await at(undefined);
+        expect([none.r.own_run, gpuOf(none.r).why, none.says.includes(today)]).toEqual([undefined, `32 GB shared with the computer. ${today}`, true]);
+      }
+    } finally { OWN_ROAD.roads = roads; OWN_ROAD.open = open; }
   });
 
   test("any chip of the maker is read the same way, and memory that was not read is never a number", async () => {

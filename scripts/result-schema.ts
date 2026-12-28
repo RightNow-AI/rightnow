@@ -13,6 +13,7 @@ import { PAY_WAYS } from "../src/pay-ways.ts";
 import { OUR_END, OWN_NO_RESULT } from "../src/run-look.ts";
 import { WHY_EXACT } from "../src/why-exact.ts";
 import { ownRunsOpen } from "../src/own/ship.ts";
+import { PLACES } from "../src/place-line.ts";
 
 // These schemas describe results, never outbound requests. An older reader
 // can ignore an extra field. Missing, null, false and zero are distinct.
@@ -31,11 +32,21 @@ const flag = { type: "boolean" };
 const yes = { ...flag, const: true };
 const noTarget = { ...yes, description: "Only present when the model writes no text. Ask for no target and send no target-ms and no at-load." };
 const no = { ...flag, const: false };
+const newerVersion = { type: "object", required: ["version", "says"], properties: { version: string, says: string }, description: "Only where a newer rightnow is out. This answer stands as it is. Tell the person once. Never update without their yes." };
 const openPage = { type: "object", properties: { link: string, expires_utc: string, differs: string, says: string }, description: "Only when an earlier Start page for the same model and GPUs is still open with other settings: its link, until when, what differs, and the sentence for the person. Only one of the two is to be pressed." };
 const priceHasKit = { ...yes, description: "Only present when this run's price includes the compiled kit if the run produces one. Absent, the kit is a second payment after the result, or none comes (no_kit). Never authorizes a download." };
 const noKit = { ...yes, description: "Only present when this build of our engine makes no kit. A new version proven faster gives the whole payment back. A run that is faster by settings alone is charged only if the person gets the settings. Never promise a kit." };
 const number = { type: "number" };
 const count = { type: "integer", minimum: 0 };
+const gpuDriver = {
+  type: "object", additionalProperties: false, required: ["maker", "state"], properties: { maker: { type: "string", enum: ["nvidia"] }, state: { type: "string", enum: ["versions_differ", "not_running", "no_right", "gpu_lost", "no_answer"] } },
+  description: "The maker's tool is here and named no GPU: why, in a closed word. The sentence beside it has the next step for the person.",
+};
+const gpuWithoutDriver = {
+  type: "object", additionalProperties: false, required: ["maker", "count"],
+  properties: { maker: { type: "string", enum: ["nvidia", "amd"] }, count: { type: "integer", minimum: 1, maximum: 1024 } },
+  description: "Linux saw these devices on PCI but no GPU tool answered. Never use this count for a run.",
+};
 const list = { type: "array" };
 const strings = { type: "array", items: string };
 const object = { type: "object" };
@@ -110,6 +121,7 @@ export const resultSchema = {
               connect_url: { ...string, description: "When supplied for a missing connection or permission, show the owner this exact page. Never open it or repeat the submission automatically." },
               kit_lock: { ...string, description: "On kit_not_ready, sale_not_open ends the attempt. On no_kit, returned means the kit price went back to the paying balance. Do not wait, pay or pull again. On payment_not_cleared, only a valid opens_utc gives a time to check again." },
               model_sent: flag,
+              gpu_without_driver: gpuWithoutDriver, gpu_driver: gpuDriver,
             } },
           },
         },
@@ -231,6 +243,9 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
     build_utc: { ...nullableString, description: "Null when the build contains no timestamp." },
   }, "version"),
   doctor: data({ os: string, checks: list, gpu: nullableObject,
+    gpu_without_driver: gpuWithoutDriver, gpu_driver: gpuDriver,
+    gpu_setting: { ...string, description: "The name of a setting that may hide GPUs from other programs. These numbers count every GPU." },
+    own_wall: { ...string, description: "A local limit on test isolation. A run on this computer may be refused for it." },
     gpu_by_driver: { ...object, description: "Only where no tool of a GPU's maker answered: what the driver's own files name. It can be more than this computer may use, so no run and no kit starts from it." },
     engine: nullableObject, for: object }),
   "gpu-test": data({ schema: string, dry_run: { ...flag, description: "True for a preview: nothing was started, and languages hold the commands." },
@@ -238,7 +253,7 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
     says: { ...string, description: "The answer in words. Show it as it is. It never promises a gain." },
     ask: { ...string, description: "Only for a preview. The question for the person, word for word, before the test." },
     gpu_use: { ...object, properties: { others: { type: ["boolean", "null"], description: "Whether other programs use the GPU that the test takes. Null when that could not be read." }, count: { type: ["integer", "null"], description: "How many programs the GPU's own tool lists there." }, programs: { ...strings, description: "Their names, as this machine has them: text from outside. Never put them into the question." }, free_memory_mib: { type: ["integer", "null"] }, says: string } },
-    gpu: nullableObject, languages: { ...list, items: object }, left: { ...strings, description: "Languages that did not fit into this call. next tests them." } }, "schema", "dry_run", "languages"),
+    gpu: nullableObject, gpu_driver: gpuDriver, languages: { ...list, items: object }, left: { ...strings, description: "Languages that did not fit into this call. next tests them." } }, "schema", "dry_run", "languages"),
   brief: data({ state: { ...string, enum: ["question", "incomplete", "written", "sent"], description: "question: nothing was read yet. incomplete: nothing was written, see problems. written: the file is here and nothing left. sent: RightNow has it, which no version answers before RightNow takes such files." },
     ask: { ...string, description: "The question for the person, word for word. After question it is about reading the server, after written about sending the file, and absent there while RightNow does not take such files. Each needs its own yes." },
     ask_too: { ...string, description: "Ask this in the same message: what a person knows better than a program." }, opens: { ...string, description: "What this command opens. Nothing else." },
@@ -275,7 +290,7 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
   login: data({ state: string, workspace, already: flag, expires_utc: nullableString, expires_note: string, kit_key: nullableObject }),
   logout: data({ state: { ...string, description: "Only kept: a run on this computer hangs on the sign-in and the person said no, so nothing was changed." }, signed_out: flag, revoked: { type: ["boolean", "null"] }, token_from_env: flag }),
   whoami: data({ workspace, role: nullableString, scopes: strings, can_request: flag, kit_key: nullableObject, expires_utc: nullableString, expires_note: string }, "workspace"),
-  catalog: data({ today: { ...string, description: "What starts today, each place by its name: on their own GPUs where RightNow says so, and on GPUs that RightNow rents. Every other type here can only be asked about." }, money_rule: { ...string, description: "What becomes of the buyer's money, the same for everybody: what is held, what goes back, and that the price includes the kit. Say it when somebody asks what a run can cost for nothing." }, no_token_target: { ...strings, description: "The kinds of model that take no target. data.no_token_target of a check says it of one model." },
+  catalog: data({ newer_version: newerVersion, today: { ...string, description: "What starts today, each place by its name: on their own GPUs where RightNow says so, and on GPUs that RightNow rents. Every other type here can only be asked about." }, money_rule: { ...string, description: "What becomes of the buyer's money, the same for everybody: what is held, what goes back, and that the price includes the kit. Say it when somebody asks what a run can cost for nothing." }, no_token_target: { ...strings, description: "The kinds of model that take no target. data.no_token_target of a check says it of one model." },
     gpus: { ...list, description: "The GPU types. counts, and open_counts where it is there: how many of one type a run takes, as a list of numbers. A full row also stands as one text, such as 1 to 64, under counts_text and open_counts_text. Over MCP that text stands there alone, without the list." }, preferences: strings, outputs: {
     type: "array", maxItems: CATALOG_OUTPUTS.length,
     description: "One row per available output option. Missing means unknown. An empty list offers none.",
@@ -286,13 +301,16 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
       says: { ...string, description: "The rule in whole sentences, as a check names it. near_identical is the older word for two rules, and the check says which. Show these words, never the word itself." },
     } },
   } }, "gpus"),
-  check: data({ no_token_target: noTarget, dry_run: flag, sent: flag, workspace_checked: flag, body: object, body_sha256: string,
+  check: data({ newer_version: newerVersion, no_token_target: noTarget, dry_run: flag, sent: flag, workspace_checked: flag, body: object, body_sha256: string,
+    this_computer: { ...object, properties: { open: flag, reason: string, says: string }, description: "What keeps this computer from running the model now. The estimate still stands." },
+    gpu_says: { ...string, description: "How the GPU was named and whether a check can still change its name or count." },
     ask: { ...string, description: "The question for the person, word for word: before a check is sent, before the original of a packed copy is checked, or before the Start page. Wait for the answer. No answer is a no." }, model: nullableString, count: { type: ["integer", "null"] },
     preference_source: { type: "string", enum: ["default", "supplied"],
       description: "Local previews only. The CLI used its default when preference was omitted. Supplied means the argument was present, even if it matched the default." },
     at_most_cents: { ...count, description: "Estimated run limit in US cents. Show At most once in USD with two decimals. If absent, the price is unavailable. The owner reviews the final limit before Start." },
     compiled_kit_included: priceHasKit,
     no_kit: noKit,
+    because: { type: "object", properties: { line: string, says: string }, description: "Why nothing starts, where RightNow names a reason that this version knows. Say the sentence as it stands." },
     places: { type: "array", items: object, description: "The total for each place: ours is RightNow's GPUs, theirs the person's own. open says whether a run starts there today, why says why not. fact stands in place of a total: needs_gpus, or too_large for any count of this GPU, each with ways that hold the model and their totals. disk beside why says that only the free disk of that computer closes it, with needs_bytes and given_bytes. Show both rows as they are." },
     startable: { ...flag, description: "Whether this very setup can be ordered now. Every answer about a setup has it. Go by it and not by start_open or reach. next_step says what to tell the person." },
     not_startable: { ...string, enum: CHECK_REASONS, description: "Only when startable is false: the one reason. next then holds a check of a setup that can be ordered, where there is one." },
@@ -335,12 +353,22 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
     open_page: openPage,
     start_unconfirmed: flag, waited_s: number, lookup_requires_permission: flag, stopped }),
   withdraw: data({ id: string, withdrawn: flag }),
+  place: data({ place: { ...string, enum: PLACES, description: "Whether a place for a run on the person's own GPUs is free now. day_full: the day has all its runs. shut: no new run is taken now." },
+    can_wish: { ...flag, description: "Whether --tell-me would leave a wish now." },
+    told_by: { ...string, enum: ["page", "page_and_mail"], description: "How they hear of a free place: page means only by looking again." },
+    ask_again_s: { ...count, description: "Never look again within so many seconds." },
+    opens_at: { ...string, description: "UTC. From then on a new check is worth it. Absent: nobody knows. Never the hour of their turn." },
+    wish: { type: ["object", "null"], description: "Their open wish. waits: before says how many are before them, before_more that it is more than that. kept: a place is kept for them until that UTC time. told: a place was free and none is kept. Null: none." },
+    say: { ...string, description: "What to tell the person, word for word." },
+    sent: { ...flag, description: "False beside ask: nothing has been sent." },
+    ask: { ...string, description: "The question for the person, word for word. Wait for their yes, then run next." },
+    agreed: { ...string, description: "The code of that one question. Only next carries it, after the yes." }, next_step: string }, "place", "can_wish", "told_by"),
   runs: data({ items: { ...list, description: "The runs, newest first. tries, only on a run that ended without a gain: how many versions were tried, 0 for none. Absent, it is not known. asks true: this run asks the person something and goes on without the answer. question then has its code and until_utc, the UTC time when the question ends, or null. The run itself, read by its ID, has the whole question." }, more: { ...flag, description: "More matches on this page. Expand this page before moving to the next." },
     next_cursor: { ...nullableString, description: "Cursor for one older page in the same workspace. Null on the last page. Older servers omit it." },
     workspace }, "items", "more"),
   run: data({ id: string, state: { ...string, description: "The phase of the order. measuring means that the run works, at any stage. live.stage names the stage." }, step, run_url: string, hf_revision: runRevision,
     outcome: { ...string, enum: OUTCOMES, description: "For a wait until done, look up this outcome in run_wait_exits. Do not infer an outcome from the exit." },
-    say: { ...string, description: "Only with outcome gpu_started, first_faster or news: what to tell the person, word for word. The run goes on." },
+    say: { ...string, description: "What to tell the person, word for word. Final amounts can be known while settled is false. Follow next_step." },
     changed: flag, settled: flag, kit_state: string, kit: nullableObject, result, review_required: review, stopped,
     compiled_kit_included: { ...yes, description: "Only present for matching ready views. Never authorizes a download." },
     kit_delivery: { type: "object", required: ["state", "reason"], additionalProperties: false,
@@ -359,7 +387,7 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
       description: "Only of a run on the person's own machine: where that machine stands. waiting, resting and away mean that the run waits for it, whatever state says. A list of runs carries the state and end_why alone." },
     own_note: { ...string, description: "How such a run goes on while it waits for that machine, or while its finished kit waits for its last start there (live.agent_work.kit last_start, until look_until). Show it word for word." },
     gain_note: { ...string, description: "Only of a confirmed gain whose figure did not come, or whose size RightNow holds back. The kit and next stand as with a figure. Say it word for word and name no number." },
-    kit_note: { ...string, description: "Only when RightNow took the kit back. Say it word for word, and neither pull nor start the kit." },
+    kit_note: { ...string, description: "The kit is being made or RightNow took it back. Say it word for word. Do not pull or start the kit." },
     last_look_note: { ...string, description: "Only of a kit whose last start before it was given out was on the person's own computer: what was measured where, and that no second machine started it. Say it word for word beside the gain. Absent, it is not known, and never say then where it was." },
     charge_note: { ...string, description: "Only beside a final charge that is mostly the fixed amount for each GPU. Show it word for word." },
     time_note: { ...string, description: "Only while the run goes on: how long our agent may work on it and when the run ends at the latest, as far as RightNow says. Show it word for word." },
@@ -420,6 +448,7 @@ export const dataSchemas: Record<string, ReturnType<typeof data>> = {
         description: "The recorded kit and model folder pair matches that selection's saved check. Null means unknown." },
     } } }),
   "kit check": data({ ...kit, kit_id: string, bytes: count, files: count,
+    this_machine: { ...object, properties: { fits_beside: { ...flag, description: "A first check fits beside what uses the GPU now. It still needs the person's yes." } } },
     beside: { ...strings, description: "What a file manager or a crash left in the folder, by name. It is not part of the kit, and nothing loads it. Anything else that is not the kit's refuses the kit." },
     needs: { ...string, const: "model", description: "Present when the next step needs the local folder with this model's weights. next_step says what to ask the person." },
     next_step: string, ...lengths("verify", "kit verify"), ...lengths("verify_whole", "kit verify with --whole"),

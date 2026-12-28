@@ -9,8 +9,8 @@ import { marks, rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfConfig, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
-import { MAC_TODAY } from "../own/able.ts";
-import { DISK_GUIDE, DISK_RULE_GB, gpuNamed, onMacChip, type Check, type Report } from "./doctor.ts";
+import { macToday } from "../own/able.ts";
+import { DISK_GUIDE, DISK_RULE_GB, gpuNamed, hidesSays, onMacChip, type Check, type Report } from "./doctor.ts";
 
 /**
  * `rightnow doctor --for <org/name>`: is this machine ready to run a kit of that model, read here alone. No network:
@@ -107,6 +107,7 @@ function freeGb(bytes: number | null): number | null {
   return value < 0.1 ? value : Math.floor(value * 10) / 10;
 }
 
+const SEE_GPU = "Follow the GPU check above.";
 function sayFor(fix: Fix, id: string, hf: HfStart): string {
   switch (fix) {
     case "not_linux":
@@ -160,7 +161,7 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
     model: id,
     verdict: fix ? "fix_first" : "ready",
     fix_first: fix,
-    say: fix ? sayFor(fix, id, hf) : null,
+    say: fix === "no_gpu" && (r.gpu_without_driver || r.gpu_driver) ? SEE_GPU : fix ? sayFor(fix, id, hf) : null,
     ...(gets && { download_line: hfLine(id, null, hf.start), ...(hf.help !== null && { download_help: hf.help }) }),
     weights: { found: w.found, cache: w.from, revision: w.revision, config: w.config, safetensors: w.safetensors, missing_shards: w.missing_shards, dangling: w.dangling, incomplete: w.incomplete, gb: gb(w.bytes) ?? 0 },
     disk: { rule_gb: DISK_RULE_GB, cache_free_gb: freeGb(cache), home_free_gb: freeGb(home), ok: diskOk,
@@ -236,14 +237,15 @@ export function readyText(f: ReadyFor): string {
         : `cache ${cache === null ? "not read" : `${gbText(cache)} GB free`}, home folder ${home === null ? "not read" : `${gbText(home)} GB free`} (${DISK_RULE_GB} GB guide)`;
   const kit = f.disk.kit_free_gb;
   const kitSpace = kit == null ? "not read" : `${gbText(kit)} GB free`;
-  const fix = f.fix_first === null ? null : fixWords(f.fix_first, f.model, f.download_line);
+  const unavailable = f.fix_first === "no_gpu" && f.say === SEE_GPU;
+  const fix = f.fix_first === null ? null : unavailable ? { why: "the GPU is unavailable", next: SEE_GPU } : fixWords(f.fix_first, f.model, f.download_line);
   return [
     fix === null ? `${m.done} Ready for ${f.model}` : `${m.wait} Not ready for ${f.model}: ${fix.why}.`,
     ...rows([
       ["weights", weights],
       ["disk", disk],
       ...(kit === undefined ? [] : [["kit disk", kitSpace] as [string, string]]),
-      ["GPUs", f.gpus.name ? `${f.gpus.count}x ${f.gpus.name}${f.gpus.free === null ? "" : `, ${f.gpus.free} free`}` : "none read"],
+      ["GPUs", f.gpus.name ? `${f.gpus.count}x ${f.gpus.name}${f.gpus.free === null ? "" : `, ${f.gpus.free} free`}` : unavailable ? "none available" : "none read"],
       ["engine", f.engine ? `${f.engine.name} ${f.engine.version}` : f.engine_unread ? `${f.engine_unread}, version not read` : "none found"],
       ...(f.library ? [["python", `${f.library.name} ${f.library.version}`] as [string, string]] : []),
     ]),
@@ -254,10 +256,17 @@ export function readyText(f: ReadyFor): string {
   ].join("\n");
 }
 
+/** The same in one row: where the maker's tool is here and named no GPU. The sentence with its next step stands under the rows. */
+const DRIVER_NOTE: Record<NonNullable<Report["gpu_driver"]>["state"], string> = {
+  versions_differ: "driver versions differ", not_running: "its driver does not run", no_right: "this user may not use it", gpu_lost: "the driver lost a GPU", no_answer: "the driver's tool names none",
+};
+
 /** What a person reads of this machine's GPUs behind their name, or that none was read. `rightnow doctor` and `rightnow` alone (home.ts) say the same. */
 /** `row`: for one row of the first screen, where a long name of a card stands before it. */
-export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver">, row = false): string {
-  if (!r.gpu && r.gpu_by_driver) return "a driver, but no tool of its maker";
+export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" | "gpu_without_driver" | "gpu_driver">, row = false): string {
+  if (!r.gpu && r.gpu_driver) return DRIVER_NOTE[r.gpu_driver.state];
+  if (r.gpu_without_driver) return `${r.gpu_without_driver.count}x ${r.gpu_without_driver.maker.toUpperCase()} on PCI`;
+  if (!r.gpu && r.gpu_by_driver) return "a driver, but no tool of its maker answers";
   if (!r.gpu) return r.os === "darwin" ? "no Apple chip read" : "no NVIDIA or AMD GPU read";
   // A short list names the GPUs in use. More than two read as a count, so 8 busy GPUs stay one short row.
   const all = r.gpus ?? [];
@@ -273,7 +282,7 @@ export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver">
           : row && all.length === 1 ? "in use" : `GPU ${busy.join(", ")} in use`;
   const memory = r.gpu.mixed ? "of different kinds" : r.gpu.shared ? `${r.gpu.memory_gb} GB shared with the computer` : `${r.gpu.memory_gb} GB${r.gpu.count > 1 ? " each" : ""}`;
   // macOS has no word for what uses its chip, so nothing is missing where none is said.
-  if (onMacChip(r)) return r.gpu.memory_gb ? memory : "memory not read";
+  if (onMacChip(r)) return [r.gpu.memory_gb ? memory : "memory not read", ...(row ? [] : r.gpu.virtual ? ["a virtual chip"] : r.gpu.chip_word ? [`type ${r.gpu.chip_word}`] : [])].join(", ");
   return [memory, ...(r.gpu.sm && !row ? [r.gpu.sm] : []), use].join(", ");
 }
 
@@ -382,6 +391,7 @@ export function doctorText(r: Report): string {
     "These kit checks do not block a benchmark on a running endpoint.",
     "With permission, inspect it with rightnow detect --url URL.",
   ] : [];
-  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(r.own_run ? inLines(r.own_run.says) : mac ? [MAC_TODAY] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
+  const driver = (r.gpu_without_driver || r.gpu_driver) && r.checks.find(c => c.id === "gpu");
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : []), ...(r.gpu_setting ? [hidesSays(r.gpu_setting)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
     `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

@@ -1,5 +1,5 @@
 import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { childEnv, runChild } from "./core/child.ts";
 import { homeFolder } from "./core/files.ts";
 import { commandLine } from "./core/output.ts";
@@ -24,15 +24,24 @@ export async function hfHere(o: { python: string; env: Env; signal?: AbortSignal
 }
 
 /** Where the hf command comes from, for a computer that has none yet. */
-export const HF_FROM = "If hf is not here yet: python3 -m pip install huggingface_hub";
+export const HF_FROM = `If hf is not here yet: ${process.platform === "win32" ? "py" : "python3"} -m pip install huggingface_hub`;
 
 /** How a line starts Hugging Face's command, and the one sentence that stands beside it where nobody knows that it is there. */
 export interface HfStart { start: string; help: string | null }
 /** For a line that goes to another computer, or where nothing was looked for. */
 export const HF_ELSEWHERE: HfStart = { start: "hf", help: HF_FROM };
 
-/** The machine's Python, as a kit's check and its server start it. */
-export const pythonOf = (env: Env): string | null => { const path = { PATH: env.PATH ?? "" }; return Bun.which("python3", path) ?? Bun.which("python", path); };
+/** Windows keeps stand-ins of its own for python in the folder of its store: they open the store and are no Python. */
+const ofStore = (folder: string): boolean => /[\\/]Microsoft[\\/]WindowsApps[\\/]?$/i.test(folder);
+/** The machine's Python, as a kit's check and its server start it. A real one comes before the store's, by whichever of the two names it goes. */
+export function pythonOf(env: Env): string | null {
+  const folders = (env.PATH ?? "").split(delimiter);
+  for (const some of [folders.filter(f => !ofStore(f)), folders.filter(ofStore)]) {
+    const path = { PATH: some.join(delimiter) }, found = path.PATH === "" ? null : Bun.which("python3", path) ?? Bun.which("python", path);
+    if (found !== null) return found;
+  }
+  return null;
+}
 /** The Python that rightnow connect laid here last: the one that hfThere starts too. A computer without a home has none. */
 export function laidPython(env: Env, home: (env: Env) => string = homeFolder): string | null {
   try { const root = join(home(env), ".rightnow", "python"); return readdirSync(root).toSorted().map(name => join(root, name, "python", "bin", "python3")).findLast(p => existsSync(p)) ?? null; } catch { return null; }

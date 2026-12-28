@@ -58,6 +58,13 @@ export const INSTALLER_FILES: readonly string[] = ["install.sh", "install.ps1"];
  * is moved by anyone who may push: the signed list says which bytes are ours. A release lists both or neither.
  */
 export const TOOL_FILES: readonly string[] = ["verify-packages.py", "launcher.cjs"];
+/**
+ * What a release says of runs on a customer's own computer, listed from 2.6.33: the measuring program by its number and its
+ * digest, the ids of the keys whose work it takes, and the kinds of computer that such a run goes to its end on.
+ * RightNow takes its own rows out of this file of a signed release, so that no list there names a computer that the program
+ * does not.
+ */
+export const ROAD_FILES: readonly string[] = ["own-program.json"];
 /** Where such a file lies in this repository, under scripts/. */
 export const placeOf = (file: string): string => (file === "launcher.cjs" ? "npm/launcher.cjs" : file);
 
@@ -70,7 +77,7 @@ export const packedName = (file: string): string => `${file}.gz`;
 export const PACKED: readonly string[] = Object.keys(TARGETS).filter((t) => !t.startsWith("darwin-")).map(binaryName);
 export const PACKED_FILES: readonly string[] = PACKED.map(packedName);
 /** Every file a build's SHA256SUMS lists, in the order the origin check is given them. */
-export const RELEASE_NAMES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", GUIDE_FILE, BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES, ...PACKED_FILES];
+export const RELEASE_NAMES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", GUIDE_FILE, BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES, ...ROAD_FILES, ...PACKED_FILES];
 
 /** The release a release script works on: `--version <x.y.z>`, else this checkout's own (src/core/version.ts). */
 export function versionArg(argv: readonly string[] = process.argv.slice(2)): string {

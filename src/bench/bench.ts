@@ -144,7 +144,7 @@ export const API_KEY_ENV_PARAM: Param = {
   name: "api-key-env",
   type: "string",
   mcp: false,
-  description: "The NAME of an environment variable that holds the engine's key, never a RIGHTNOW_ one. Its value is sent as the bearer token to --url only, and is never printed. A terminal flag: no tool call takes it.",
+  description: "Name of the engine key variable. Never use a RIGHTNOW_ variable. Its value goes only to --url as a bearer token and is never printed. Terminal only.",
 };
 
 interface LoadResult {
@@ -603,19 +603,19 @@ function intArg(p: Parsed, name: string, min: number, max: number, dflt: number)
   return n;
 }
 
-export const BENCH_REQUESTS = "Count exactly this many requests per load, 1 to 10000. By default each load counts at least 60, or 4 times the load when that is more, for at least 20 seconds. The CLI sends one extra probe first, and before each load requests that only warm the engine.";
-export const BENCH_SECONDS = "The most seconds for one load with its warming, 10 to 3600. By default all loads share 140 seconds each, 7 minutes for three. Requests in progress get as long as the longest answer took.";
+export const BENCH_REQUESTS = "Count 1 to 10000 requests per load. By default, count for at least 20 seconds. Minimum 60 or four times the load, whichever is higher. The CLI sends one extra probe first, then warmup requests before each load.";
+export const BENCH_SECONDS = "Allow 10 to 3600 seconds per load including warmup. By default, loads share 140 seconds each, 7 minutes for three. Requests in progress get as long as the longest answer took.";
 const BENCH_FAILED = "No request produced a usable measurement.";
 
 /** Called right before the first request: what is asked from then on stands in the engine's own counts. */
 export type BeforeAsking = (base: string, o: { apiKey?: string; signal?: AbortSignal }) => Promise<void>;
 export const BENCH_COMMAND: Omit<Command, "run"> & { run(p: Parsed, io: Io, before?: BeforeAsking): Promise<Result> } = {
   words: ["bench"],
-  summary: "Measure the serving speed your engine delivers as it runs now, shown as Yours today: several loads of concurrent requests, numbers only, no text kept. It measures only a server that answers texts over an OpenAI-style completions address, no embeddings, speech or picture server. It loads your engine for up to 7 minutes with the default loads, so ask the person first. Each load is warmed until it is steady, and then counted. data.notes says what stands against a number: show it with the numbers. Never called stock and never used for a price.",
+  summary: "Measure serving speed at several loads with synthetic requests. Only OpenAI-style text completions are supported. Excludes embeddings, speech and pictures. Ask first. Default loads can occupy the engine for up to 7 minutes. Each load warms until steady. Keeps numbers only. Show data.notes with the results under Yours today. Never called stock and never used for a price.",
   params: [
-    { name: "url", type: "string", required: true, description: "The engine to measure, e.g. http://127.0.0.1:8000 (an OpenAI-compatible completions engine, such as vLLM, SGLang or TGI)." },
+    { name: "url", type: "string", required: true, description: "OpenAI-compatible completions engine URL, such as http://127.0.0.1:8000." },
     { name: "model", type: "string", required: true, description: "The name the engine serves the model under (sent in the request only)." },
-    { name: "loads", type: "string", description: "Comma list of concurrencies to measure, 1 to 256 each, at most 6 (default 1,8,32)." },
+    { name: "loads", type: "string", description: "Up to six comma-separated loads of 1 to 256 concurrent requests (default 1,8,32)." },
     { name: "input-tokens", type: "number", numeric: { integer: true, minimum: 16, maximum: 32_768, default: 512 }, description: "Words of synthetic input per request, 16 to 32768 (default 512)." },
     { name: "output-tokens", type: "number", numeric: { integer: true, minimum: 8, maximum: 8_192, default: 256 }, description: "Requested output tokens per reply, 8 to 8192 (default 256). A fixed length is unconfirmed when data.exact_length is false." },
     { name: "requests", type: "number", numeric: { integer: true, minimum: 1, maximum: 10_000 }, description: BENCH_REQUESTS },

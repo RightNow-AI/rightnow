@@ -63,8 +63,8 @@ export function takenNow(kit: Kit, m: Pick<Report, "gpu" | "gpus" | "available_m
  * people and grow meanwhile, so it fits only where a tenth of the card stays free on top.
  */
 export interface RoomBeside { used: number; free: number; needs: number; fits: boolean }
-export function roomBeside(kit: Kit, m: Pick<Report, "gpu" | "gpus">, env: Env): RoomBeside | null {
-  const needs = kit.step.check.memory_bytes, card = cardBytes(m), { chosen, unmapped } = visibleCards(m, env), cards = chosen?.cards ?? m.gpus ?? [];
+export function roomBeside(kit: Kit, m: Pick<Report, "gpu" | "gpus">, env: Env, needs = kit.step.check.memory_bytes): RoomBeside | null {
+  const card = cardBytes(m), { chosen, unmapped } = visibleCards(m, env), cards = chosen?.cards ?? m.gpus ?? [];
   if (!needs || card === null || m.gpu!.shared || unmapped || cards.length === 0 || (chosen?.unknown ?? 0) > 0) return null;
   const used = Math.max(...cards.map(g => g.memory_used_mib)) * MIB, free = Math.max(0, card - used);
   return { used, free, needs, fits: needs + card * KEPT_FREE.share <= free };

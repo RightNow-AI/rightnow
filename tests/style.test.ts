@@ -38,6 +38,9 @@ describe("one colour, one meaning, only on a real terminal", () => {
   test("the old Windows console gets plain marks; Windows Terminal, macOS and Linux get the drawn ones", () => {
     expect(marks({}, "win32")).toEqual({ done: "+", wait: "*", failed: "x", going: "-" });
     expect(marks({ WT_SESSION: "1" }, "win32").done).toBe("✓");
+    // A locale that names another character set gets the plain ones. The first that is set decides, and none set says nothing.
+    for (const env of [{ LC_ALL: "C" }, { LANG: "de_DE.ISO-8859-1" }, { LC_CTYPE: "POSIX", LANG: "en_US.UTF-8" }]) expect([env, marks(env, "linux").done]).toEqual([env, "+"]);
+    for (const env of [{}, { LANG: "" }, { LANG: "en_US.UTF-8" }, { LANG: "C.utf8" }, { LC_ALL: "C.UTF-8", LANG: "C" }]) expect([env, marks(env, "linux").done]).toEqual([env, "✓"]);
     expect(marks({}, "darwin").going).toBe("○");
   });
 });

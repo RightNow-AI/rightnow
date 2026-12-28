@@ -1,6 +1,6 @@
 import { usage } from "./core/errors.ts";
 import { offeredOther, ownGuide, ownLine, ownSpan } from "./own/road.ts";
-export { endLending, lendsHere, lendsOne, ownStops } from "./own/road.ts";
+export { endLending, lendingLines, lendsHere, lendsOne, ownStops } from "./own/road.ts";
 import { readPlaces, type Place } from "./one-job.ts";
 
 /**
@@ -50,7 +50,7 @@ export function asTaken(body: Record<string, unknown>, takes: boolean): Record<s
 }
 
 /** What an answer says of a Start on GPUs that RightNow rents. None of it is ever read as a word about the person's own. */
-const OF_OURS = ["start_stop", "retry_at", "pass_by", "pay_cents", "instead", "add_funds_first", "missing_cents", "start_pending", "no_gain_returns_fixed", "quote", "quote_v2", "start_return"] as const;
+const OF_OURS = ["start_stop", "retry_at", "pass_by", "pay_cents", "pays_at_start", "instead", "add_funds_first", "missing_cents", "start_pending", "no_gain_returns_fixed", "quote", "quote_v2", "start_return"] as const;
 /** The stops that hold on their own GPUs too: they are about the person or the company, and the last one is about their own GPUs alone. */
 const OF_THE_PERSON = ["payer_only", "payment_disputed", "faults_today", "limit_reached", "waits_for_our_look"] as const;
 /**

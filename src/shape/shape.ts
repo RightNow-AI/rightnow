@@ -111,7 +111,7 @@ export async function runShape(p: Parsed, io: Io, o: { env?: Env; classes?: stri
 
 export const SHAPE_COMMAND: Command = {
   words: ["shape"],
-  summary: "For a model that may not leave this machine. It first asks whether the model is made from a public one: a run on that one shows what is possible, and its kit runs only with that model's own files. Otherwise it writes the sizes and number types of the model's parts to a file, with no name, weight or prompt in it. It reads config.json and the headers of the safetensors files with this machine's Python. Sends nothing.",
+  summary: "Describe a private model locally. Ask first about a public base. A run on that base shows what is possible. Its kit requires the base's own files. Otherwise local Python reads config.json and safetensors headers. Save the sizes and number types of its parts, with no name, weight or prompt. Sends nothing.",
   params: [
     { name: "base", type: "string", description: "The public Hugging Face model that this one is made from. Nothing is read then." },
     { name: "no-base", type: "boolean", description: "Only if the person says that it is made from no public model." },

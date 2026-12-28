@@ -4,10 +4,12 @@
  * wheel's own list. Of that list the digest is written that src/own/publisher.ts compares a computer with. No digest here
  * is typed by hand.
  *
- *   bun --no-env-file scripts/publisher-builds.ts --index https://PLACE/PACKAGE/ --id PACKAGE --build VERSION
+ *   bun --no-env-file scripts/publisher-builds.ts --index https://PLACE/PACKAGE/ --id PACKAGE --build VERSION [--system TAG]
  *   bun --no-env-file scripts/publisher-builds.ts            every wheel of the list, read again
  *
- * The first one finds the wheels of a build on the publisher's index page and lays them beside it in the list. The second
+ * The first one finds the wheels of a build on the publisher's index page and lays them beside it in the list. One page can
+ * hold several builds under one number, a build for each system: --system takes those alone whose name has that system's
+ * word where a wheel's name says its system, like macosx. The second
  * one ends with an error where a digest of the list is not what its wheel has.
  */
 import { createHash } from "node:crypto";
@@ -74,11 +76,11 @@ export async function librariesIn(wheel: string, id: string, build: string): Pro
 }
 
 /** The wheels of one build on the publisher's index page, each with the sha256 that stands there. */
-export function wheelsOn(page: string, index: string, id: string, build: string): readonly Omit<Wheel, "libraries">[] {
+export function wheelsOn(page: string, index: string, id: string, build: string, system = ""): readonly Omit<Wheel, "libraries">[] {
   const out: Omit<Wheel, "libraries">[] = [], start = `${id.replaceAll("-", "_")}-${build}-`;
   for (const m of page.matchAll(/href="([^"#]+)#sha256=([0-9a-f]{64})"/g)) {
     const url = new URL(m[1]!, index).href, name = decodeURIComponent(basename(new URL(url).pathname));
-    if (name.startsWith(start) && name.endsWith(".whl")) out.push({ build, url, sha256: m[2]! });
+    if (name.startsWith(start) && name.endsWith(".whl") && name.split("-").at(-1)!.startsWith(system)) out.push({ build, url, sha256: m[2]! });
   }
   return out.sort((a, b) => a.url < b.url ? -1 : 1);
 }
@@ -99,12 +101,12 @@ async function read(w: Omit<Wheel, "libraries">, id: string): Promise<Wheel> {
 }
 
 if (import.meta.main) {
-  const { index, id, build } = parseArgs({ options: { index: { type: "string" }, id: { type: "string" }, build: { type: "string" } } }).values;
+  const { index, id, build, system } = parseArgs({ options: { index: { type: "string" }, id: { type: "string" }, build: { type: "string" }, system: { type: "string" } } }).values;
   const list = JSON.parse(readFileSync(LIST, "utf8")) as Listed[], named = [index, id, build].filter(v => v !== undefined).length;
-  if (named !== 0 && named !== 3) throw new Error("--index, --id and --build go together");
+  if ((named !== 0 && named !== 3) || (system !== undefined && named === 0)) throw new Error("--index, --id and --build go together");
   const one = list.find(l => l.id === id);
   if (index !== undefined && (!one || !one.builds.includes(build!))) throw new Error(`${id} ${build} is not on the list. A new build goes onto RightNow's one public list first, then onto this one.`);
-  const page = index === undefined ? "" : await (await fetch(index, { signal: AbortSignal.timeout(60_000) })).text(), found = index === undefined ? [] : wheelsOn(page, index, id!, build!);
+  const page = index === undefined ? "" : await (await fetch(index, { signal: AbortSignal.timeout(60_000) })).text(), found = index === undefined ? [] : wheelsOn(page, index, id!, build!, system);
   if (index !== undefined && found.length === 0) throw new Error(`${index} names no wheel of ${id} ${build}`);
   const other: string[] = [], next: Listed[] = [];
   for (const l of list) {

@@ -23,7 +23,7 @@ export const benchFits = (v: { no_token_target?: unknown; answers_with?: unknown
  */
 export const callQuestion = (most: number | undefined, later = false): string => {
   const as = (flag: string): string => later ? `add it there as ${flag}` : `run this same check again with it as ${flag} and every other setting kept`;
-  return `${later ? "Before that check" : "Before the Start page"} ask the person one thing: "How many do you send in one call? One, if you do not know." ` +
+  return `${later ? "Before that check" : "Before the Start page"} ask the person one thing: "How many inputs go into one call? One, if you do not know." ` +
     `More than one: ${as(most ? "sizes rows:N" : "usual-load")}. One, or they do not know: add nothing and go on.${most ? "" : " If they name a size too, say that a run does not take it, and that it does not matter where their model resizes every input to one size first."}`;
 };
 

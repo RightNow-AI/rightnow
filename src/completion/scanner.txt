@@ -67,7 +67,35 @@ _rightnow_scan() {
             if [[ $node == '@' ]]; then node="$prior"; else node="$node $prior"; fi
         fi
     done
-    ((waiting == 0)) || return 0
+    # What this command keeps to itself, and the values that its flags take from a closed list.
+    local hidden='' offers='' part=''
+    case "$node" in
+# MORE
+        *) ;;
+    esac
+    if ((waiting == 0)) && [[ $cur == --*=* ]]; then
+        name=${cur%%=*}
+        part="$name="
+        cur=${cur#*=}
+        waiting=1
+    fi
+    if ((waiting)); then
+        items=''
+        for entry in $offers; do
+            if [[ ${entry%%:*} == "$name" ]]; then items=${entry#*:}; fi
+        done
+        # The GPU types come from the program: those of the list that it read a short while ago. Nothing is sent for it.
+        if [[ $items == *'@gpu' ]]; then
+            entry=$(command rightnow completion --values-of gpu --human 2>/dev/null </dev/null) || entry=''
+            # Whatever is no part of a plain word becomes a sign that no word may hold, so nothing here can name a file.
+            items="${items%@gpu}${entry//[!a-z0-9 ._-]/#}"
+        fi
+        for choice in ${items//,/ }; do
+            case "$choice" in [!a-z0-9]* | *[!a-z0-9._-]*) continue ;; esac
+            if [[ $choice == "$cur"* ]]; then COMPREPLY+=("$part$choice"); fi
+        done
+        return 0
+    fi
     if [[ $cur == -* || -z $items || $items == -* ]]; then
         [[ $items == -* ]] || items=''
         items="$items --json --human --help -h"
@@ -109,6 +137,7 @@ _rightnow_scan() {
         if [[ $active == *' --last '* ]]; then seen="$seen--detach "; fi
         if [[ $active == *' --detach '* ]]; then seen="$seen--last "; fi
     fi
+    seen="$seen$hidden"
     for entry in $items; do
         choice=${entry%=}
         [[ $choice == "$cur"* && $seen != *" $choice "* ]] || continue

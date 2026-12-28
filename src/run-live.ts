@@ -10,16 +10,16 @@ import { asideSays, examSays } from "./original-settings.ts";
 import { reachedRows, type Reached } from "./focus.ts";
 import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
 import { triesSaid } from "./run-tries.ts";
-import { agentGainRows, agentLasts, agentNow, agentRows, nothingTried, readAgentWork, UNTRIED, versionRows, withoutExam, withoutOriginal, type AgentGain, type AgentWork, type EndWords } from "./run-agent.ts";
+import { agentGainRows, agentLasts, agentNow, agentRows, nothingTried, readAgentWork, UNPACKED_LINE, UNTRIED, versionRows, withoutExam, withoutOriginal, type AgentGain, type AgentWork, type EndWords } from "./run-agent.ts";
 import { readUsual, type UsualMinutes } from "./run-usual.ts";
 import { lineSays, readLine, type RunLine } from "./run-line.ts";
 import { answersHeldRows, type AnswersHeld } from "./answers.ts";
 import { readTried, triedLines, type RunTried } from "./run-tried.ts";
 import { readOurEnd, type OurEnd } from "./run-look.ts";
-import { beyondNow, triedRows, whyPairs, whyRows, whySay } from "./run-why.ts";
-import { shortTime } from "./core/clock.ts";
+import { beyondNow, timeWords, triedRows, whyPairs, whyRows, whySay, type AgentWhy } from "./run-why.ts";
+import { realClock, shortTime } from "./core/clock.ts";
 import { fitHint } from "./core/output.ts";
-import { readSign, silentLines, silentSays, thinksSays, type RunSaid, type RunSign } from "./run-said.ts";
+import { readLastSign, readSign, silentLines, silentSays, thinksSays, workingSays, type RunSaid, type RunSign } from "./run-said.ts";
 
 /**
  * A run as its buyer watches it (optimization-run-live.v1, the `live` member of GET /optimizations/{id}/detail): what the
@@ -126,6 +126,7 @@ export interface RunLive {
   tried?: RunTried;
   /** Only while it runs: the last sign of life of what works on it, and whether RightNow has not heard from it for too long (run-said.ts). */
   sign?: RunSign;
+  last_sign_at?: string;
 }
 
 /** What becomes of the payment if our own side fails, in the run page's sentences. */
@@ -224,7 +225,7 @@ export function stopNote(live: RunLive | null | undefined): string | null {
 }
 
 /** The run's live view, member by member, or null when it is not optimization-run-live.v1 or names no phase this CLI reads. */
-export function readRunLive(v: unknown, runId?: string): RunLive | null {
+export function readRunLive(v: unknown, runId?: string, runSign?: string): RunLive | null {
   const o = obj(v);
   if (o === null || o.schema !== RUN_LIVE_SCHEMA) return null;
   // Older views omit the nested ID. A supplied ID must identify the same run.
@@ -260,6 +261,8 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
   const work = readAgentWork(o.agent_work), usual = phase === "ended" ? undefined : readUsual(o.usual_minutes);
   const line = phase === "waiting" ? readLine(o.wait) : undefined, tried = result === null ? undefined : readTried(o.tried, result === "gain_confirmed");
   const sign = phase === "running" ? readSign(o.sign) : null, stops = stop?.can === true && stop.requested_at == null && phase !== "ended";
+  const last_sign_at = phase === "running" && work?.state === "working" && !work.kit && stop?.requested_at == null
+    ? readLastSign(o.last_sign_at === undefined ? runSign : o.last_sign_at) : undefined;
   const fails = stops && typeof stop.if_ours_fails === "string" && Object.hasOwn(IF_OURS_FAILS, stop.if_ours_fails) ? (stop.if_ours_fails as OursFails) : null;
   // Settings that made it faster are a result, so nothing says them before there is one.
   if (work && (phase !== "ended" || result === null)) delete work.settings, delete work.settings_withheld, withoutOriginal(work);
@@ -300,6 +303,7 @@ export function readRunLive(v: unknown, runId?: string): RunLive | null {
     ...(line ? { wait: line } : {}),
     ...(tried ? { tried } : {}),
     ...(sign ? { sign } : {}),
+    ...(last_sign_at && { last_sign_at }),
   };
 }
 
@@ -426,6 +430,7 @@ export function liveNow(live: RunLive): string | null {
   if (live.phase === "ended") return null;
   if (live.stop.requested_at !== null) return live.agent_work?.stopping ? "Packing your result" : "Stopping";
   if (live.agent_work && (live.phase === "running" || live.agent_work.kit)) return agentNow(live.agent_work);
+  if (live.wait?.why === "shop_closed") return "Queued.";
   // Setup can still be underway once the run has left the queue.
   if (live.phase === "running" && (live.now === "waiting_for_gpu" || (live.now === null && live.stage === "queued"))) return "Getting a GPU ready";
   const now = live.now !== null ? NOW_WORDS[live.now] : undefined;
@@ -528,6 +533,17 @@ export function bestRows(b: LiveBest | null, rated: boolean, ended: boolean, age
   return b.best_ms_per_token === null ? [stock] : [];
 }
 
+/**
+ * What the page of a run at work knows, in the few words that fit behind the line that moves while a person waits: the
+ * tries, then the best one so far beside the original, or the original's own time where our agent writes the versions. A
+ * figure of a version is the judge's to say there, so none stands here.
+ */
+export function atWorkFigures(live: RunLive | undefined): string[] {
+  if (live?.phase !== "running") return [];
+  const work = live.agent_work, tries = work ? work.tries ?? 0 : live.tries.length, gain = work ? null : live.best?.gain_pct ?? null, own = work?.original_ms ?? null;
+  return [...(tries > 0 ? [triesSaid(tries)] : []), ...(gain !== null && gain > 0 ? [`best so far ${gainWords(gain, false)}`] : []), ...(own !== null ? [`the original takes ${timeWords(own)}`] : [])];
+}
+
 /** What the run read adds to its live view's lines. */
 export interface LiveSay {
   /** An agreed order failure has a more precise explanation than this feed. */
@@ -576,8 +592,12 @@ export interface LiveSay {
   nextFirst?: string | null;
   /** What the settings that made it faster are: the result itself, or a fact beside a kit or beside another end. */
   settings?: "result" | "kit" | "other";
+  /** The run was on the customer's own machine: no judge of ours held a clock there. */
+  theirClock?: boolean;
   /** What happened last in the run (run-said.ts), the oldest first. Only the newest is said here. */
   events?: readonly RunSaid[] | undefined;
+  /** The log has its own event lines. Only the age of the last try is needed above them. */
+  lastEvent?: RunSaid;
   /** This computer's clock, for how long ago something was. */
   now?: number;
 }
@@ -587,18 +607,23 @@ export interface LiveSay {
  * heard from says that alone. `over`: then no sentence says how long a step or a try usually takes. Nothing of it stands
  * beside a run that rests, waits, is held or was told to stop.
  */
-function heardLines(live: RunLive, said: LiveSay): { says: string[]; over: boolean } {
+function heardLines(live: RunLive, said: LiveSay): { says: string[]; over: boolean; now?: string } {
   if (live.phase !== "running" || said.still || said.review === true || live.stop.requested_at !== null) return { says: [], over: false };
-  const now = said.now ?? Date.now(), silent = silentLines(live.sign, now), last = said.events?.at(-1);
+  const now = said.now ?? realClock.now(), silent = silentLines(live.sign, now), last = said.events?.at(-1);
   if (silent.length) return { says: silent, over: true };
-  // A followed log goes on below this view, so a count of minutes in it would grow old on the screen.
-  const thinks = live.agent_work?.state === "working" && !said.snapshot ? thinksSays(live.sign, said.events, now) : null;
-  return { says: [...(last ? fitHint(`  ${shortTime(Date.parse(last.at), now)}: ${last.says}`, 80).split("\n").map(l => l.slice(2)) : []), ...(thinks ? [thinks] : [])], over: thinks !== null };
+  const says = last ? fitHint(`  ${shortTime(Date.parse(last.at), now)}: ${last.says}`, 80).split("\n").map(l => l.slice(2)) : [];
+  if (live.agent_work?.state !== "working") return { says, over: false };
+  const fresh = workingSays(live.last_sign_at, last ?? said.lastEvent, now);
+  if (fresh) return { says, over: true, now: fresh };
+  const thinks = said.snapshot ? null : thinksSays(live.sign, said.events, now);
+  if (thinks) says.push(thinks);
+  return { says, over: thinks !== null };
 }
 /** The same for an agent's data: that we have not heard from the run, with the hour in UTC, or that our agent thinks. */
 export function quietNote(live: RunLive | null | undefined, events: readonly RunSaid[] | undefined, now: number): string | null {
   if (live?.phase !== "running" || live.stop.requested_at !== null) return null;
-  return silentSays(live.sign, now, "utc") ?? (live.agent_work?.state === "working" ? thinksSays(live.sign, events, now) : null);
+  return silentSays(live.sign, now, "utc") ?? (live.agent_work?.state === "working"
+    ? workingSays(live.last_sign_at, events?.at(-1), now) ?? thinksSays(live.sign, events, now) : null);
 }
 
 /** Behind the end's own word. A list of single tries counts itself. A zero is said only where the whole record agrees, and "Nothing tested" says it already. */
@@ -618,11 +643,19 @@ export const freeSettings = (live: RunLive | null | undefined, charged = live?.m
 
 /** A run without a gain whose record names no reason and counts no try. A reason that RightNow names is said as it is. */
 export const untriedEnd = (live: RunLive | null | undefined, why: string | null | undefined): boolean => live?.result === "no_gain" && (why == null || why === "unknown") && nothingTried(live);
-/** Work that was never tried cannot have run out of what promised more. */
-const workSaid = (live: RunLive, work: AgentWork): AgentWork => (live.result === "no_gain" && work.why?.stopped === "done" && nothingTried(live) ? { ...work, why: { ...work.why, stopped: undefined } } : work);
+/** Work that was never tried cannot have run out of what promised more, and where a faster version got no kit, that is the reason. */
+const workSaid = (live: RunLive, work: AgentWork, end?: EndWords | null): AgentWork => (live.result === "no_gain" && work.why?.stopped === "done" && (nothingTried(live) || end?.line.startsWith(UNPACKED_LINE)) ? { ...work, why: { ...work.why, stopped: undefined } } : work);
 /** The reason of a run without a gain. */
 const whyNone = (live: RunLive, said: LiveSay): string => said.agentEnd?.line ?? (untriedEnd(live, live.no_gain_why) ? UNTRIED.line : null) ?? noGainWords(live.no_gain_why, live.no_faster_version, live.end_why === "our_fault");
-const settingsOf = (live: RunLive, said: LiveSay): string[] => (live.agent_work ? settingsSay(live.agent_work, said.settings ?? (live.result === "gain_confirmed" ? "kit" : "other")) : []);
+/** Where a run's own speeds were measured, said once beside them. A gain says it already, with what it was measured beside. */
+const whereMeasured = (why: AgentWhy | undefined, said: LiveSay): string[] => said.theirClock && !said.agentGain && why && (why.original || why.best || why.settings_times !== undefined || why.tried?.some(x => x.times !== undefined)) ? ["Measured on your machine."] : [];
+const settingsOf = ({ agent_work: work, result }: RunLive, said: LiveSay): string[] => {
+  if (!work) return [];
+  const unsaid = said.settings === "result" && work.settings && work.settings.times === undefined && work.why?.settings_times === undefined;
+  return [...(!unsaid ? [] : said.theirClock ? ["Your machine measured these settings with its own clock, so we give no figure for them.", "Measure them yourself: once with, once without."]
+    : work.why?.original?.by === "bench" ? ["Our bench measured the settings with its own clock, so we give no figure."] : []),
+    ...settingsSay(work, said.settings ?? (result === "gain_confirmed" ? "kit" : "other"))];
+};
 
 /** What the original's own settings did, each fact a sentence of its own. */
 const originalSettings = (work: AgentWork | undefined, end: LiveSay["settings"]): string[] => !work ? [] : [
@@ -641,7 +674,7 @@ export function whyNote(live: RunLive | null | undefined, kept: boolean, end?: L
   // The last of them is there to be copied: on a line of its own, no sentence runs into its value.
   const settings = (live.phase === "ended" && live.result !== null ? settingsOf(live, end ?? {}) : []).map((s, i, all) => (all.length > 1 && i === all.length - 1 ? `\n${s}\n` : s)), first = end?.settings === "result";
   const said = live.phase === "ended" ? (live.result === null ? [] : [...(end && live.result === "no_gain" ? [end.nextFirst, whyNone(live, end), ...(end.agentGain ? agentGainRows({ ...end.agentGain, holds_on: undefined }, undefined, !!end.answersHeld).slice(1) : []).flatMap(([k, v]) => (v === null ? [] : [k === "" ? v : `The ${k}: ${v}.`]))] : []), ...(first ? settings : []),
-    ...(work || end?.agentGain?.parts ? whyPairs(work?.why, end?.agentGain?.parts, end?.agentGain?.times_at_least).map(([k, v]) => `${k}: ${v}.`) : []), ...(work ? whySay(workSaid(live, work), gain) : []), ...originalSettings(work ?? undefined, end?.settings), ...(first ? [] : settings), end?.last])
+    ...(work || end?.agentGain?.parts ? whyPairs(work?.why, end?.agentGain?.parts, end?.agentGain?.times_at_least).map(([k, v]) => `${k}: ${v}.`) : []), ...whereMeasured(work?.why, end ?? {}), ...(work ? whySay(workSaid(live, work, end?.agentEnd), gain, end?.agentEnd?.counts, triedSaid(live)?.rows.map(x => x.times)) : []), ...originalSettings(work ?? undefined, end?.settings), ...(first ? [] : settings), end?.last])
     : live.phase === "running" && live.stop.requested_at === null ? beyondNow(work?.why, live.stop.can) : [];
   // No blank is laid beside a new line, and the lines of a block keep the blanks that they begin with.
   const text = said.filter(s => typeof s === "string" && s !== "").reduce<string>((all, s) => (all === "" || all.endsWith("\n") || s!.startsWith("\n") ? all + s : `${all} ${s}`), "").trim();
@@ -689,10 +722,11 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   const name = said.endName !== undefined && (said.endName !== "gain" || live.result === "gain_confirmed") ? END_NAMES[said.endName] : null;
   // What a charge without a gain was for stands on its own row, the same for every such end.
   const chargeSaid = !review && ended && settled && !said.costConflict && m.charged_cents! > 0 && live.result !== null && live.result !== "gain_confirmed";
+  const heard = heardLines(live, said);
   const pairs: [string, string | null][] = [
     said.review ? ["result", null] : ungraded ? ["result", "This run finished. The result is unconfirmed here."]
       : ended ? ["result", live.result !== null ? (name ?? said.agentEnd?.head ?? (untested ? END_NAMES.nothing_tested : RESULT_HEAD[live.result])) + triesBeside(live, said)
-      : settling ? "Settling" : "Not reported"] : [said.snapshot ? "snapshot" : "now", said.still ?? liveNow(live)],
+      : settling ? "Settling" : "Not reported"] : [said.snapshot ? "snapshot" : "now", said.still ?? heard.now ?? liveNow(live)],
     // When RightNow wrote this view, while the run goes on: a view read once (logs reads it before the log, and a follow
     // does not read it again) never passes for what the run does later.
     ["as of", !ended && !review && live.updated_at !== null ? utcWords(live.updated_at) : null],
@@ -728,13 +762,13 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
   // Every other end without a gain says what is back in the same place and the same words.
   const lead = (none ? [said.moneyNote ?? whole, said.nextFirst, whyNone(live, said)] : ended && !review && !fullReturn ? [said.moneyNote] : []).filter(x => typeof x === "string").flatMap(s => (s === UNTRIED.line || s === said.nextFirst || (said.agentGain && s === said.agentEnd?.line) ? s.split(/(?<=\.) /) : [s])).map(s => `  ${s}`);
   // A followed log goes on below this view, so a figure in it would grow old on the screen.
-  const stopNow = said.snapshot ? null : stopSays(live), heard = heardLines(live, said);
+  const stopNow = said.snapshot ? null : stopSays(live);
   const say: string[] = [
     ...(!ended && live.stop.requested_at !== null && live.agent_work?.stopping ? [PACKS_NOW] : []),
     ...(settled && !review && !said.costConflict && m!.charged_cents! > 0 && said.chargeNote ? [said.chargeNote] : []),
     ...(ended && !review && said.figureUnread ? [said.figureUnread] : []),
     // A kit that waits for its last start lost nothing and stands in no line.
-    ...(!ended && live.started_again && !live.agent_work?.kit ? live.phase === "waiting" ? [ATTEMPT_LOST, IN_LINE_AGAIN]
+    ...(!ended && live.started_again && !live.agent_work?.kit ? live.phase === "waiting" ? [ATTEMPT_LOST, ...(live.wait?.why === "shop_closed" ? [] : [IN_LINE_AGAIN])]
       : [live.started_at === null ? ATTEMPT_LOST : "Started again on our side. The lost time is not charged."] : []),
     ...(live.wait && !review ? lineSays(live.wait, live.started_again) : []),
     ...heard.says,
@@ -749,7 +783,7 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...(pending ? ["The run has ended. The final amounts are still pending."] : []),
     ...(said.specificFailure ? [] : refused ? ["Our engine could not run this model, so nothing was charged. Everything you paid for this run is back on your balance."]
       : review || none ? [] : said.agentEnd && live.result === "ended_ours" ? [said.agentEnd.line] : live.result !== null && live.result !== "gain_confirmed" && live.result !== "no_gain" ? (said.endName === "before_end" && live.result === "ended_ours" ? [] : [RESULT_SAY[live.result]]) : []),
-    ...(why ? whySay(workSaid(live, why), live.result === "gain_confirmed") : []),
+    ...(why ? whySay(workSaid(live, why, said.agentEnd), live.result === "gain_confirmed", said.agentEnd?.counts, tried?.rows.map(x => x.times)) : []),
     ...(ended && !review && live.result !== null ? originalSettings(live.agent_work ?? undefined, said.settings) : []),
     ...(whole !== null && !none && (!refused || said.specificFailure) ? [whole] : []),
     // Said only beside a stock figure the read holds: a run can end before stock was measured.
@@ -764,9 +798,10 @@ export function runLiveLines(live: RunLive, said: LiveSay = {}): string[] {
     ...rows(shown.map((t) => [`try ${t.n}`, tryWord(t, live, review)] as const), "    "),
   ];
   // How close it came stands right under the result, ahead of the gain that the check is sure of.
-  const [head, ...rest] = rows(pairs);
+  const [first, ...rest] = rows(pairs);
+  const head = heard.now && first ? fitHint(first, 80) : first;
   const result = said.settings === "result";
-  return withIdenticalMeans([...(head === undefined ? [] : [head]), ...lead, ...(result ? shownSettings : []), ...(ended && !review && live.result !== null ? whyRows(why?.why, said.agentGain ?? undefined) : []), ...rest, ...say.map((s) => `  ${s}`), ...(result ? [] : shownSettings), 
+  return withIdenticalMeans([...(head === undefined ? [] : [head]), ...lead, ...(result ? shownSettings : []), ...(ended && !review && live.result !== null ? [...whyRows(why?.why, said.agentGain ?? undefined), ...whereMeasured(why?.why, said).map(s => `    ${s}`)] : []), ...rest, ...say.map((s) => `  ${s}`), ...(result ? [] : shownSettings), 
     // A lone count is on the result's row already, where the order says one.
     ...(tried ? tried.rows.length || said.tries === undefined ? triedLines(tried) : [] : [...triedRows(why?.why), ...tries])], rated);
 }

@@ -64,8 +64,8 @@ describe("install names", () => {
       const blocks = [...install.matchAll(/^```(sh|powershell)\n([\s\S]*?)\n```$/gm)];
       expect(blocks.map(([, shell, command]) => [shell, command])).toEqual([
         ["sh", "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh"],
-        ["sh", "npm install -g rightnow-cli"],
         ["powershell", "irm https://www.rightnowai.co/cli/install.ps1 | iex"],
+        ["sh", "npm install -g rightnow-cli"],
         ...(pypi ? [["sh", "uv tool install rightnow-cli"], ["sh", "pipx install rightnow-cli"]] : []),
         ["sh", "npx -y rightnow-cli --help"],
       ]);

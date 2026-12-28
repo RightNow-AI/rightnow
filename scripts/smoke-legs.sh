@@ -80,7 +80,9 @@ installer)
   echo
   if [ -n "${GLIBC_IMAGE:-}" ]; then
     echo "== the binary on the oldest glibc its wheel tag names"
-    docker run --rm --network none "$GLIBC_IMAGE" ldd --version | head -1
+    # Whole into a variable first: a reader that closes the pipe early makes this fail by chance.
+    ldd_said=$(docker run --rm --network none "$GLIBC_IMAGE" ldd --version) || fail "that image did not say its glibc"
+    printf '%s\n' "${ldd_said%%$'\n'*}"
     got=$(docker run --rm --network none -v "$T/bin:/b:ro" "$GLIBC_IMAGE" /b/rightnow --version) || fail "the binary did not start on that glibc"
     echo "$got"
     [ "$got" = "rightnow $V" ] || fail "on that glibc it says '$got'"
