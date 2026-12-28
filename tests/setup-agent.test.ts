@@ -9,13 +9,21 @@ import { CliError } from "../src/core/errors.ts";
 import { humanLines, nextStep, personHint, type Io, type Result } from "../src/core/output.ts";
 import { marks, paintLines } from "../src/core/style.ts";
 import { VERSION } from "../src/core/version.ts";
-import { CLI_PATH, NEVER, START_PROMPT } from "../src/agent/text.ts";
+import { CLI_PATH, NEVER } from "../src/agent/text.ts";
 import { toolList } from "../src/mcp.ts";
-import { placeSkill, REAL_SETUP, renameInto, setupAgent, setupHome, signInHere, signInLines, skillBody, skillInPlace, skillOlder, type SetupDeps, type SetupSystem } from "../src/setup/agent.ts";
+import { pathNotice, placeSkill, REAL_SETUP, renameInto, setupAgent, setupHome, signInHere, signInLines, skillBody, skillInPlace, skillOlder, type SetupDeps, type SetupSystem } from "../src/setup/agent.ts";
 import { fakeApi } from "./fake-api.ts";
 
-// `rightnow setup agent`: only the skill, only the host it runs in, the prompt's Never lines word
-// for word, nothing over a file the person wrote or a link, --dry-run and --remove, and twice changes nothing.
+test("setup names the earlier copy and quotes the one line to prefer ours", () => {
+  const sys = { ...REAL_SETUP, platform: "linux" as const, env: {}, bin: "/opt/my tools/rightnow", which: () => "/usr/bin/rightnow" };
+  const notice = pathNotice(sys);
+  expect(notice[0]).toContain("/usr/bin/rightnow");
+  expect(notice.at(-1)).toBe("export PATH='/opt/my tools':\"$PATH\"");
+  expect(pathNotice({ ...sys, which: () => sys.bin })).toEqual([]);
+  expect(pathNotice({ ...sys, platform: "win32", bin: "C:\\Sam's tools\\rightnow.exe" }).at(-1)).toBe("$env:Path = 'C:\\Sam''s tools;' + $env:Path");
+});
+
+// Setup only changes the selected skill, and repeats safely.
 
 const HOME = "/srv/test-home";
 const DIR = join(HOME, ".claude", "skills", "rightnow");
@@ -195,8 +203,7 @@ const older = (version: string): string => skillBody().replace(STAMP_LINE, `<!--
 const OLD = older("2.4.0");
 
 describe("the skill", () => {
-  test("it carries the pasted prompt's Never lines word for word, from the same constant, and the CLI's version", () => {
-    expect(START_PROMPT).toContain(NEVER);
+  test("it carries the guide's Never lines word for word, from the same constant, and the CLI's version", () => {
     expect(skillBody()).toContain(NEVER);
     // An ended run, a result without a kit and an unknown ending can share exit 9.
     for (const outcome of ["0 kit_ready or verified", "3 no_gain", "1 failed", "9 ended or still", "data.kit_not_taken", "6 payment", "7 timeout", "130 stopped"]) {
@@ -533,6 +540,14 @@ describe("the command", () => {
     expect(here.removed).toEqual([FILE]);
   });
 
+  test("a write in a terminal that carries any agent's mark is refused, and nothing changes", async () => {
+    for (const env of [{ CLAUDECODE: "1" }, { AI_AGENT: "x" }, { CURSOR_AGENT: "1" }, { CODEX_THREAD_ID: "0199-ab" }] as Record<string, string>[]) {
+      const { sys, placed } = fakeSystem({ env, dirs: [".claude"] });
+      await expect(setupAgent(parse(["--target", "claude"], new Set()), io(), { sys, me: signedIn })).rejects.toMatchObject({ code: "setup_needs_terminal" });
+      expect(placed).toEqual([]);
+    }
+  });
+
   test("no skill to set up here: nothing was installed on a plain line, the person's step yellow, the line for Claude Code, each within 80 columns", async () => {
     const tag = (text: string) => paintLines(text, true, m).split("\n").map((l) => /^\u001b\[(\d+)m/.exec(l)?.[1] ?? "plain");
     const bare = await setupAgent(parse([]), io(), { sys: fakeSystem({ env: { TERM_PROGRAM: "vscode" }, onPath: ["code"] }).sys, me: signedIn });
@@ -783,7 +798,7 @@ describe("the sign-in it starts shows the person where to approve it", () => {
     expect(signInLines({ command: "login", data: { state: "signed_in", already: false }, text: "Signed in to Acme." })).toEqual([]);
   });
 
-  test("no browser here and stdin not a terminal (login waits 0 s): the code and the next login still reach stderr", async () => {
+  test("even with piped input the real login shows the code on stderr and waits in setup", async () => {
     const api = fakeApi();
     const dir = mkdtempSync(join(import.meta.dir, "../tmp-test-setup-"));
     const keys = ["RIGHTNOW_API_URL", "RIGHTNOW_TOKEN", "RIGHTNOW_CONFIG_DIR", "RIGHTNOW_KEYCHAIN", "RIGHTNOW_NO_BROWSER"] as const;
@@ -793,8 +808,11 @@ describe("the sign-in it starts shows the person where to approve it", () => {
     Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
     const err: string[] = [];
     try {
-      // stdout is a terminal, so setup starts the sign-in (the real login), and stdin is not one, so login waits 0 s.
-      const r = await setupAgent(parse([]), io({ err: (s) => void err.push(s), tty: { out: true, err: false } }), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null });
+      const stop = new AbortController();
+      const r = await setupAgent(parse([]), io({ signal: stop.signal, err(s) {
+        err.push(s);
+        if (s.includes("BCDF-GHJK")) stop.abort();
+      }, tty: { out: true, err: false } }), { sys: fakeSystem({ dirs: [".claude"] }).sys, me: async () => null });
       const shown = err.join("\n");
       expect(shown).toContain("BCDF-GHJK");
       expect(shown).toContain(`${api.url}/device`);
@@ -946,7 +964,6 @@ describe("the skill is reported even when the sign-in is not read", () => {
     const was = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
     const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
     Object.assign(process.env, { RIGHTNOW_API_URL: api.url, RIGHTNOW_TOKEN: "", RIGHTNOW_CONFIG_DIR: join(dir, "config"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_NO_BROWSER: "1" });
-    // A terminal on stdin: login waits up to 10 minutes for the owner's Authorize.
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
     let press: (() => void) | null = null;
     const exits: number[] = [];

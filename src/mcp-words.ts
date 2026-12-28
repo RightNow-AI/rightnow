@@ -26,6 +26,8 @@ export interface ToolForm {
   unlisted?: string;
   /** By the flag's name, without its dashes. */
   flags: ReadonlyMap<string, ToolArgument>;
+  /** The flags with a value of a command that has no tool: such a line stays whole. */
+  valued?: ReadonlySet<string>;
   /** The argument that a shell takes without a flag. */
   positional?: string;
 }
@@ -109,7 +111,16 @@ function lineAt(text: string, at: number, forms: readonly ToolForm[]): { call: s
         } else args.push([p.name]);
       } else if (flag[1] === "json") asked = true;
       else if (flag[1] === "news-exit" && / 0(?![^ `.,;:)])/.test(text.slice(end, end + 3))) end += 2; // A shell's exit code, and a tool call has none.
-      else own = false;
+      else {
+        own = false;
+        // A flag of a command for the person's own shell: its value belongs to the line, and the flags behind it do too.
+        const after = !stop && flag[2] === undefined && form?.valued?.has(flag[1]!) ? wordAt(text, end) : null;
+        if (after && !after.word.startsWith("--")) {
+          const cut = SENTENCE.exec(after.word)?.[0].length ?? 0;
+          end = after.end - cut;
+          if (cut) break;
+        }
+      }
     } else if (/^[<[$>|]/.test(word) || word === "&&") {
       own = false;
       end = next.end - stop;

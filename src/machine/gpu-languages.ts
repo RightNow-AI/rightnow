@@ -19,6 +19,8 @@ export interface Tool {
   names: readonly string[];
   /** Then in these folders. $NAME is the folder that environment variable holds. */
   folders?: readonly string[];
+  /** What it can do lies in packages of its own, so another program of the same name says nothing about them. */
+  packages?: true;
 }
 
 export interface Row {
@@ -47,7 +49,7 @@ export interface Row {
 
 const PC = ["linux", "win32"], ALL = ["linux", "win32", "darwin"];
 const CC: Tool = { names: ["cc", "gcc", "clang"] };
-const PYTHON: Tool = { names: ["python3", "python"], folders: ["$VIRTUAL_ENV/bin", "$CONDA_PREFIX/bin"] };
+const PYTHON: Tool = { names: ["python3", "python"], folders: ["$VIRTUAL_ENV/bin", "$CONDA_PREFIX/bin"], packages: true };
 /** What a person sets so that programs see some GPUs alone, by the maker whose programs read it. */
 export const NVIDIA_PICKS = ["CUDA_VISIBLE_DEVICES"], AMD_PICKS = ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"];
 

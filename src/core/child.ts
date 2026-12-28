@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { firstOnPath, outsideProject, systemProgram } from "./programs.ts";
 /**
  * A program this CLI runs to read this machine (the GPU vendor's tool, an engine's --version, Windows' access list
  * tools), and what it printed.
@@ -21,15 +22,30 @@ export const childEnv = (env: Record<string, string | undefined> = process.env):
   Object.fromEntries(Object.entries(env).filter(([name]) => name.toUpperCase() !== "RIGHTNOW_TOKEN"));
 
 /**
+ * What is started for a program that is named and not placed: its whole path, or null. A system may look for a bare name in the
+ * folder that somebody works in, before or without PATH, so none is ever handed on. The system's own comes first, then the
+ * one of PATH that lies outside the project.
+ */
+export function placed(name: string): string | null {
+  if (/[\\/]/.test(name)) return name;
+  const own = systemProgram(name);
+  if (own !== null) return own;
+  const found = firstOnPath(name.replace(/\.exe$/i, ""));
+  return found !== null && (process.platform !== "win32" || /\.exe$/i.test(found.file)) && outsideProject(dirname(found.file)) ? found.file : null;
+}
+
+/**
  * Run one program and read what it prints, for at most `timeoutMs`, without holding this process: the MCP server answers
  * a ping, a cancel or another call meanwhile, and a recording keeps forwarding the person's traffic. At the time limit
  * the program is stopped and its output is no longer read, so a program it left running that still holds that output
  * never keeps the CLI waiting. Never throws: a program that cannot start answers code null.
  */
-export async function runChild(argv: readonly string[], o: { timeoutMs: number; env?: Record<string, string | undefined>; /** Ends it as the time limit does. */ signal?: AbortSignal }): Promise<ChildOut> {
+export async function runChild(argv: readonly string[], o: { timeoutMs: number; env?: Record<string, string | undefined>; /** The folder it starts in. */ cwd?: string; /** Ends it as the time limit does. */ signal?: AbortSignal }): Promise<ChildOut> {
   let p: Bun.Subprocess<"ignore", "pipe", "ignore">;
+  const first = placed(argv[0] ?? "");
+  if (!first) return { code: null, out: "", timedOut: false };
   try {
-    p = Bun.spawn([...argv], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true, env: o.env ?? childEnv() });
+    p = Bun.spawn([first, ...argv.slice(1)], { stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true, env: o.env ?? childEnv(), ...(o.cwd !== undefined && { cwd: o.cwd }) });
   } catch {
     return { code: null, out: "", timedOut: false };
   }

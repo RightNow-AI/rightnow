@@ -24,7 +24,18 @@ async function steps() {
   }
   going = false;
 }
+let bytes;
 const server = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, async fetch(req) {
+  if (bytes !== undefined) {
+    if (req.body) for await (const _ of req.body) {}
+    let left = bytes;
+    return new Response(new ReadableStream({ pull(to) {
+      if (!left) return to.close();
+      const size = Math.min(left, 65536);
+      to.enqueue(new Uint8Array(size));
+      left -= size;
+    } }));
+  }
   const { max_tokens: of } = await req.json();
   return new Response(new ReadableStream({ type: "direct", pull(to) {
     return new Promise(done => {
@@ -35,7 +46,7 @@ const server = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, async
     });
   } }), { headers: { "content-type": "text/event-stream" } });
 } });
-onmessage = e => { seen = e.data; postMessage(server.port); };
+onmessage = e => { seen = e.data.seen; bytes = e.data.bytes; postMessage(server.port); };
 `;
 
 export interface Echo {
@@ -46,7 +57,7 @@ export interface Echo {
 }
 
 /** Null where this machine gives no thread or no port: the asker's limit is then unknown, and nothing else changes. */
-export async function startEcho(): Promise<Echo | null> {
+export async function startEcho(bytes?: number): Promise<Echo | null> {
   const url = URL.createObjectURL(new Blob([ENGINE], { type: "application/javascript" }));
   let thread: Worker | undefined;
   try {
@@ -55,7 +66,7 @@ export async function startEcho(): Promise<Echo | null> {
       const late = setTimeout(() => fail(new Error("late")), 5_000);
       own.onmessage = (e: MessageEvent<number>) => { clearTimeout(late); done(e.data); };
       own.onerror = () => { clearTimeout(late); fail(new Error("no echo")); };
-      own.postMessage(seen);
+      own.postMessage({ seen, bytes });
     });
     return { base: `http://127.0.0.1:${port}`, read: () => void Atomics.add(seen, 0, 1), stop: () => own.terminate() };
   } catch {

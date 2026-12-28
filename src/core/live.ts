@@ -1,4 +1,4 @@
-import { agentShell } from "./agent.ts";
+import { agentsOwn } from "./agent.ts";
 import type { Io } from "./output.ts";
 import { colourOn, marks, paintLines } from "./style.ts";
 
@@ -9,8 +9,8 @@ import { colourOn, marks, paintLines } from "./style.ts";
  * the result print as before, and the line goes when the wait ends, however it ends (a return, an error, Ctrl-C or the
  * process's exit). No link is ever put in it: it is cut to the terminal's width, and a cut link would open the wrong page.
  *
- * It is drawn only where a person watches: stderr is a terminal, --json is off, TERM is not dumb, and the CLI is not in
- * a coding agent's shell or sandbox, whose terminal would keep every frame. Colour is not its gate: NO_COLOR keeps the
+ * It is drawn only where a person watches: stderr is a terminal, --json is off, TERM is not dumb, and no coding agent
+ * opened this shell or sandbox, whose terminal would keep every frame. Colour is not its gate: NO_COLOR keeps the
  * motion and drops the dim.
  *
  * A window has one bottom row. Where two halves of one command each have such a line (a run that is followed while a piece of
@@ -65,8 +65,15 @@ const realTicker: Ticker = (tick, ms) => {
 /** Four frames a second, as the reference CLI draws its spinners. */
 export const FRAME_MS = 250;
 
-/** Back to the start of the line and erase it: the line is drawn again where it is. Never a row up. */
+/** Back to the start of the line and erase it: the line is drawn again where it is. */
 const ERASE = "\r\u001b[2K";
+/** These cut a row that no longer fits in place of folding it. Going a row up there would erase a line that stays. */
+const cutsRows = (env: Record<string, string | undefined>): boolean => !!env.XTERM_VERSION || !!env.STY || /^rxvt/.test(env.TERM ?? "");
+/** The same for a line of `cells`. A window that became narrower since has folded it, so its first rows are erased too. */
+function eraseOf(cells: number, columns: number | undefined, folds: boolean): string {
+  const rows = folds && columns !== undefined && columns > 1 ? Math.ceil(cells / columns) : 1;
+  return rows > 1 ? `\r\u001b[${rows - 1}A\u001b[J` : ERASE;
+}
 
 /** The spinner's frames: dots where the terminal draws the check mark, else the plain line frames the old Windows console draws. */
 const DOTS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -79,9 +86,7 @@ export function motionOn(io: Io, env: Record<string, string | undefined> = proce
     io.tty?.err === true &&
     term.tty() &&
     env.TERM !== "dumb" &&
-    !agentShell(env) &&
-    env.CODEX_SANDBOX === undefined &&
-    env.CODEX_SANDBOX_NETWORK_DISABLED === undefined
+    !agentsOwn(env)
   );
 }
 
@@ -169,7 +174,8 @@ function fitted(line: string, end: string, columns: number | undefined): string 
 /**
  * The live line for `io`, ticking every FRAME_MS. A line that names the person's step (it starts with the person's
  * mark) is painted as theirs, any other is dim. Cut to one character under the terminal's width, so it never wraps:
- * a wrapped line would leave its first row behind on every frame.
+ * a wrapped line would leave its first row behind on every frame. A window made narrower folds the line that stands in it:
+ * the next frame erases all of its rows.
  */
 export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; platform?: string; term?: LiveTerminal; ticker?: Ticker } = {}): LiveLine {
   const env = o.env ?? process.env;
@@ -185,9 +191,10 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
   let drawn = false;
   let prior = "";
   let stopped = false;
+  const folds = !cutsRows(env), erase = (): string => eraseOf(drawn ? Bun.stringWidth(prior) : 0, term.columns(), folds);
   const clear = (): void => {
     if (!drawn) return;
-    term.write(ERASE);
+    term.write(erase());
     drawn = false;
     prior = "";
   };
@@ -198,8 +205,9 @@ export function liveLine(io: Io, o: { env?: Record<string, string | undefined>; 
     if (width !== undefined && width < 2) return clear();
     const fit = fitted(oneLine(text(frames[frame % frames.length]!)), oneLine(end?.() ?? ""), width === undefined ? undefined : width - 1);
     if (drawn && prior === fit) return;
+    const before = erase();
     prior = fit;
-    term.write(`${ERASE}${paint(fit)}`);
+    term.write(`${before}${paint(fit)}`);
     drawn = true;
   };
   const me = { term, says: () => text !== null, clear, draw };
@@ -251,6 +259,8 @@ export const CTRL_C = {
   run: "Ctrl-C twice ends this paid run for good",
   /** For AGAIN_MS after the first press, and then the usual words come back. */
   again: "Ctrl-C again within 10 s ends it for good",
-  /** A sign-in by itself, with no order behind it. */
+  /** A read by itself, with no order behind it. */
   login: "Ctrl-C stops",
+  /** A sign-in that waits for Authorize: the page has a life of its own, and a press on it still counts. */
+  signs: "Ctrl-C ends the wait, not the page",
 } as const;

@@ -3,15 +3,15 @@ import { accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkd
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { bool, only, parse, str, type Parsed } from "../core/args.ts";
-import { agentHost, agentShell } from "../core/agent.ts";
+import { agentHost, agentShell, jsonByItself } from "../core/agent.ts";
 import { CliError, describeUnexpected, EXIT, isWorkspaceMismatch, usage } from "../core/errors.ts";
 import { homeFolder, pathArg } from "../core/files.ts";
 import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
-import { CLAUDE_PLAN_PREVIEW, commandLine, humanLines, humanWaitLine, lineShell, isNpmProgram, mcpEntry, nextLine, nextStep, personHint, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
+import { CLAUDE_PLAN_PREVIEW, commandLine, humanLines, humanWaitLine, lineShell, isNpmProgram, mcpEntry, named, nextLine, nextStep, personHint, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
 import { heldToNpm } from "../core/npm-program.ts";
 import { colourOn, marks, paintLines, rows, type Marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
-import { ACCESS_RECOVERY, CHECK_ACCESS, CHECK_CONSENT, CLI_PATH, forReader, KIT_CONSENT, LOCAL_GUIDE, MEASURE_CONSENT, NEVER, READ_CONSENT, READ_SCOPE, RUN_CONSENT, RUN_STATUS, SERVICE_CONSENT, START_REVIEW, START_STEPS } from "../agent/text.ts";
+import { ACCESS_RECOVERY, CHECK_ACCESS, CHECK_CONSENT, CLI_PATH, forReader, KIT_CONSENT, LOCAL_GUIDE, MEASURE_CONSENT, NEVER, NEXT_LINES, READ_CONSENT, READ_SCOPE, RUN_CONSENT, RUN_STATUS, SERVICE_CONSENT, START_REVIEW, START_STEPS } from "../agent/text.ts";
 import type { Command } from "../commands.ts";
 
 /**
@@ -298,7 +298,7 @@ export function skillBody(version: string = VERSION, bin: string = selfBin()): s
     const bash = windows ? commandLine([bin], "git-bash") : shellQuote(bin);
     const powershell = windows ? commandLine([bin], "windows") : bash;
     const use = powershell === bash ? `\`${bash}\`` : `\`${bash}\` in Bash or \`${powershell}\` in PowerShell`;
-    byPath = `Call rightnow by its full path, ${use}, for every command, even when rightnow is found on PATH: an older rightnow may come first there.`;
+    byPath = `Call rightnow by its full path, ${use}, for every command, even when rightnow is found on PATH: an older rightnow may come first there. ${NEXT_LINES}`;
   }
   const head = [
     "---",
@@ -311,10 +311,10 @@ export function skillBody(version: string = VERSION, bin: string = selfBin()): s
     "",
     "# RightNow",
     "",
-    `Use the rightnow CLI with --json on every command. ${byPath}`,
+    `Use the rightnow CLI with --json on every command. ${byPath} For a sign-in request alone, skip the optimization questions. Check \`rightnow whoami --json\` and use the sign-in rule below.`,
     "",
-    "1. " + LOCAL_GUIDE + " " + READ_CONSENT + " For what needs a sign-in, with permission, run `rightnow whoami --json` first. Check the workspace and reuse a matching sign-in. " + CHECK_ACCESS + " Ask for extra access only for a direct submission the person approved, never for browser review. " + MEASURE_CONSENT + " " + CHECK_CONSENT + " " + RUN_CONSENT + " " + forReader(START_STEPS + " " + START_REVIEW, false),
-    "2. " + READ_SCOPE + " Once the run ID and workspace are confirmed, run `rightnow run RUN --workspace-id WORKSPACE_ID --wait --until done --news-exit 0 --json` as a background task. When ok is false, read error.code and its hint first: an exit code names an outcome only when data.outcome is set. Match data.outcome to this wait, gpu_started or first_faster (0 too: the run goes on, so say data.say word for word and run next), 0 kit_ready or verified, 3 no_gain, 1 failed, 9 ended or still (report the result without a kit for data.kit_not_taken and show the run page for still, then stop), 6 payment (show the human block once per step. Only the person presses Start or pays. For payment_pending or kit_clearing, wait without requesting a second payment), 130 stopped means the wait stopped. The run can continue, 7 timeout or network trouble. Resume only the same confirmed run. Wait error.data.retry_after_s seconds first when it is set, else sleep 60 first if it ended in under 60 seconds. " + ACCESS_RECOVERY + " With no background task, wait at most 10 minutes in all: run `rightnow run RUN --workspace-id WORKSPACE_ID --wait --until done --timeout 300 --news-exit 0 --json` at most twice, then end your turn with the run page link.",
+    "1. " + LOCAL_GUIDE + "\n\nFor a separate check, measurement or older reviewed command only. " + READ_CONSENT + " For what needs a sign-in, run `rightnow whoami --json` first. Check the workspace and reuse a matching sign-in silently. " + CHECK_ACCESS + " Ask for extra access only for a direct submission the person approved, never for browser review. " + MEASURE_CONSENT + " " + CHECK_CONSENT + " " + RUN_CONSENT + " " + forReader(START_STEPS + " " + START_REVIEW, false),
+    "2. " + READ_SCOPE + " Once the run ID and workspace are confirmed, run `rightnow run RUN --workspace-id WORKSPACE_ID --wait --until done --news-exit 0 --json` as a background task. When ok is false, read error.code and its hint first: an exit code names an outcome only when data.outcome is set. Match data.outcome to this wait, gpu_started or first_faster (0 too: the run goes on, so say data.say word for word and run next), 0 kit_ready or verified, 3 no_gain, 1 failed, 9 ended or still (report the result without a kit for data.kit_not_taken and show the run page for still, then stop), 6 payment (show the human block once per step. Only the person presses Start or pays. For payment_pending or kit_clearing, wait without requesting a second payment), 130 stopped means the wait stopped. The run can continue, 7 timeout or network trouble. Resume only the same confirmed run. Wait error.data.retry_after_s seconds first when it is set, else sleep 60 first if it ended in under 60 seconds. " + ACCESS_RECOVERY + " With no background task, wait at most 10 minutes in all: run `rightnow run RUN --workspace-id WORKSPACE_ID --wait --until done --timeout 240 --news-exit 0 --json` at most twice, then end your turn with the run page link.",
     RUN_STATUS,
     "3. Tell the person the outcome in one line, and the run page link. Only when the kit is ready, follow the guide from step 7. " + KIT_CONSENT + " " + SERVICE_CONSENT,
     "",
@@ -754,7 +754,7 @@ export function checkExample(sys: SetupSystem, who: Me, existing: boolean): stri
     return reminder + "Confirm the workspace ID and slug before checking a model.\nNext: " + commandLine([sys.bin, "whoami", "--json"], shell);
   }
   const args = [sys.bin, "check", "ORG/NAME", "--gpu", "KIND", "--count", "N", "--workspace-id", id];
-  const human = agentShell(sys.env);
+  const human = jsonByItself(sys.env);
   if (human) args.push("--human");
   if (existing) return reminder + [...resumeLines(sys.bin, shell, human), "Check a new model. This sends its ID and settings to RightNow.", "  " + commandLine(args, shell)].join("\n");
   return reminder + "Next: " + commandLine(args, shell);
@@ -810,7 +810,35 @@ export function accessOf(who: Me | null, reused: boolean): string | null {
     : who.can_request ? `${source}. Can request a run.` : `Signed in${fixed ? " with RIGHTNOW_TOKEN" : ""}. A person starts each run in the browser.`;
 }
 
+/** Never run a program found on PATH to identify it or change the user's environment. */
+export function pathNotice(sys: SetupSystem): string[] {
+  const bin = sys.bin;
+  if (bin === "rightnow" || !displayablePath(bin)) return [];
+  const first = sys.which("rightnow");
+  if (!first || first === bin || named(bin, first)) return [];
+  const windows = sys.platform === "win32", paths = windows ? win32 : posix, dir = paths.dirname(bin);
+  const lines = [`Another rightnow comes first on your PATH${displayablePath(first) ? " at " + first : ""}.`, `This copy is ${bin}`];
+  if (!paths.isAbsolute(dir) || dir.includes(windows ? ";" : ":") ||
+      !(windows ? /^rightnow\.exe$/i : /^rightnow$/).test(paths.basename(bin))) return lines;
+  const command = windows ? `$env:Path = '${dir.replace(/['\u2018-\u201b]/g, "$&$&")};' + $env:Path`
+    : sys.env.SHELL?.endsWith("/fish") ? `set -gx PATH '${dir.replace(/[\\']/g, "\\$&")}' $PATH`
+    : `export PATH=${shellQuote(dir)}:"$PATH"`;
+  return [...lines, `To put this copy first in ${windows ? "PowerShell" : "this shell"}, run`, command];
+}
+
+export function reportCopy(sys: SetupSystem, result: Result): Result {
+  const notice = pathNotice(sys);
+  if (!notice.length) return result;
+  const comment = (result.data as { target?: string })?.target === "codex";
+  return { ...result, data: { ...result.data as object, path_notice: notice },
+    text: [...notice.map(line => comment ? "# " + line : line), "", result.text].join("\n") };
+}
+
 export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promise<Result> {
+  return reportCopy(deps.sys ?? REAL_SETUP, await setupTarget(p, io, deps));
+}
+
+async function setupTarget(p: Parsed, io: Io, deps: SetupDeps): Promise<Result> {
   only(p, ["target", "dry-run", "plan-only", "remove", "workspace", "force", "project"]);
   // What a coding agent reads changes only by the person's own hand: never from a tool call.
   if (io.entry !== "shell") {
@@ -863,7 +891,9 @@ export async function setupAgent(p: Parsed, io: Io, deps: SetupDeps = {}): Promi
   // What the person's coding agent reads in every later session changes only at their own terminal: a coding agent's
   // shell tool and a pipe give this process no terminal on stdin, and a coding agent's shell that has one (a pty
   // wrapper, a tmux it started) still carries that agent's variables. A dry run changes nothing, so it answers anywhere.
-  if (!plan && (!sys.stdinTty() || agentShell(sys.env))) {
+  // Taking the skill away again asks the two oldest marks alone: a Codex shell with a terminal of its own may do that.
+  const marked = agentShell(remove ? { CLAUDECODE: sys.env.CLAUDECODE, AI_AGENT: sys.env.AI_AGENT } : sys.env);
+  if (!plan && (!sys.stdinTty() || marked)) {
     const scoped = project !== null || workspace !== null || p.flags.has("target") || force;
     const review = "Review the original command in the same folder. Keep the target, project, workspace and other options.";
     const hint = remove

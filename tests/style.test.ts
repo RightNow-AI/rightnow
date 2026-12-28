@@ -42,6 +42,15 @@ describe("one colour, one meaning, only on a real terminal", () => {
     for (const env of [{ LC_ALL: "C" }, { LANG: "de_DE.ISO-8859-1" }, { LC_CTYPE: "POSIX", LANG: "en_US.UTF-8" }]) expect([env, marks(env, "linux").done]).toEqual([env, "+"]);
     for (const env of [{}, { LANG: "" }, { LANG: "en_US.UTF-8" }, { LANG: "C.utf8" }, { LC_ALL: "C.UTF-8", LANG: "C" }]) expect([env, marks(env, "linux").done]).toEqual([env, "✓"]);
     expect(marks({}, "darwin").going).toBe("○");
+    // Linux's own console has no such letters in its font.
+    expect(marks({ TERM: "linux", LANG: "en_US.UTF-8" }, "linux").done).toBe("+");
+  });
+
+  test("on Windows each terminal that draws the marks gets them, by what it leaves in its shell", () => {
+    for (const env of [{ TERM_PROGRAM: "vscode" }, { TERM_PROGRAM: "WezTerm" }, { TERM_PROGRAM: "mintty", TERM: "xterm" }, { TERMINUS_SUBLIME: "1" }, { ConEmuTask: "{cmd::Cmder}" },
+      { TERMINAL_EMULATOR: "JetBrains-JediTerm" }, { TERM: "xterm-256color" }, { TERM: "alacritty" }, { WT_SESSION: "1", LANG: "C" }]) expect([env, marks(env, "win32").done]).toEqual([env, "✓"]);
+    // What nobody knows is taken for the old console, and so is a shell whose letters are of another set.
+    for (const env of [{ TERM_PROGRAM: "something" }, { TERM: "cygwin" }, { TERM: "dumb" }, { ConEmuTask: "{cmd}" }, { TERM: "xterm-256color", LANG: "de_DE.ISO-8859-1" }]) expect([env, marks(env, "win32").done]).toEqual([env, "+"]);
   });
 });
 

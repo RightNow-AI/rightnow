@@ -22,7 +22,10 @@ export const chooseGpus = (count: number, line = ""): string => {
   return line ? `When you lend, choose ${which} ${how}` : `Choose ${which} ${how}`;
 };
 /** The line that lends a computer to a run, with the hours that its person named. `gpus`: the numbers of the only ones to lend. Null where this release has no such command. */
-export const lendLine = (spot: Spot, gpus?: string, model?: string): string | null => { const line = ownLine(); return line && `${line}${gpus === undefined ? "" : ` --gpus ${gpus}`}${spot.between === undefined ? "" : ` --between ${spot.between}`}${model === undefined ? "" : ` --fetch-model ${model}`}`; };
+export const lendLine = (spot: Spot, gpus?: string, model?: string, revision?: string): string | null => {
+  const line = ownLine(), fetch = model === undefined ? "" : ` --fetch-model ${model}${revision ? ` --revision ${revision}` : ""}`;
+  return line && `${line}${gpus === undefined ? "" : ` --gpus ${gpus}`}${spot.between === undefined ? "" : ` --between ${spot.between}`}${fetch}`;
+};
 /** What is typed on this computer before that line: it is offered with other GPUs already, and an offer never changes. Null: nothing. */
 export const stopFirst = (gpus: string | undefined): string | null => (gpus !== undefined && offeredOther(process.env, gpus) ? `${ownLine()} --stop` : null);
 /** Those hours as the Start page reads them: 2000-0600. */

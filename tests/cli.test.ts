@@ -55,12 +55,12 @@ describe("the command line", () => {
     expect(new URL(DEFAULT_API).pathname).toBe("/api/cli/" + versionData().api_contract);
   });
 
-  test("version --json prints one document shared by --version and all MCP modes", async () => {
+  test("version explains shell resolution and keeps local paths out of every MCP mode", async () => {
     const r = run("version", "--json");
     expect(r.code).toBe(0);
     expect(r.err).toBe("");
-    const receipt = JSON.parse(r.out);
-    expect(receipt).toEqual({ ok: true, command: "version", schema: RESULT_SCHEMA, exit: 0, data: versionData() });
+    const receipt = { ok: true, command: "version", schema: RESULT_SCHEMA, exit: 0, data: versionData() };
+    expect(JSON.parse(r.out)).toMatchObject({ ...receipt, data: { ...receipt.data, executable: process.execPath, script: MAIN, plain_rightnow: expect.any(Boolean) } });
     expect(run("--version", "--json")).toEqual(r);
     for (const registry of [COMMANDS, [find(["version"])!.cmd], planView()]) {
       const msg = await handle({ jsonrpc: "2.0", id: 1, method: "tools/call",
@@ -68,6 +68,18 @@ describe("the command line", () => {
       expect(msg).toMatchObject({ result: { isError: false, structuredContent: receipt,
         content: [{ type: "text", text: JSON.stringify(receipt) }] } });
     }
+  });
+
+  test("version names the earlier program without running it", () => {
+    const earlier = join(dir, "earlier");
+    mkdirSync(earlier);
+    const other = join(earlier, process.platform === "win32" ? "rightnow.exe" : "rightnow");
+    writeFileSync(other, "another program", { mode: 0o755 });
+    const p = Bun.spawnSync([process.execPath, "--no-env-file", MAIN, "version", "--json"], {
+      cwd: dir, env: { ...process.env, PATH: earlier }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(p.exitCode).toBe(0);
+    expect(JSON.parse(p.stdout.toString()).data).toMatchObject({ executable: process.execPath, script: MAIN, path_first: other, plain_rightnow: false });
   });
 
   test("version names the command that updates, --human says how, and the bare --version stays the one line installers read", () => {
@@ -87,7 +99,7 @@ describe("the command line", () => {
     const lines = r.out.trimEnd().split("\n");
     // Usage first, the one line under it, no version line above it and no footer under the options.
     // Reuse the current sign-in when possible. Explain the scope needed before signing in.
-    expect(lines.slice(0, 17)).toEqual([
+    expect(lines.slice(0, 18)).toEqual([
       "Usage: rightnow [OPTIONS] COMMAND [ARGS]...",
       "",
       "  RightNow generates kernels for your model and your GPU.",
@@ -99,7 +111,8 @@ describe("the command line", () => {
       "  Sign in: rightnow login",
       "  Check:   rightnow check ORG/NAME --gpu KIND --count N",
       "           Sends your model ID and settings to RightNow. Creates no order.",
-      "  Then run the line it prints. The workspace owner presses Start in the browser.",
+      "  For this computer use --gpu here. Then run the line it prints. The workspace",
+      "  owner presses Start in the browser.",
       "  Guide:   rightnow guide --help",
       "  Plan:    rightnow guide --plan",
       "  Account: rightnow whoami",
@@ -119,7 +132,7 @@ describe("the command line", () => {
       return lines.slice(at + 1, end === -1 ? undefined : end).map((l) => l.trim().split(/\s{2,}/)[0]);
     };
     // The check comes before the ask it checks. Its line names At most and the reason, never a fit check as a gate.
-    expect(group("Commands:")).toEqual(["check", "optimize", "catalog", "deploy"]);
+    expect(group("Commands:")).toEqual(["check", "prepare", "optimize", "catalog", "deploy"]);
     const commandWidth = Math.max(...lines.slice(lines.indexOf("Commands:") + 1, lines.indexOf("Environment:"))
       .filter((line) => line.startsWith("  ")).map((line) => line.trim().split(/\s{2,}/)[0]!.length));
     expect(lines).toContain("  " + "check".padEnd(commandWidth + 2) + "Check if a run can start and see At most.");
@@ -342,8 +355,11 @@ describe("the command line", () => {
       "                             from the line that named it.",
       "  --heard NUMBER             With --wait --until done, keep this value",
       "                             from the line that named it.",
+      "  --news-cursor VALUE        With --wait --until done, keep this value",
+      "                             from the line that named it.",
       "  --news-exit 0              With --wait --until done, end with 0 at news",
       "                             of a run that goes on.",
+      "  --all                      Leave nothing out of a long JSON answer.",
       "Output and profile:",
       "  --profile PROFILE          Match the name set in RIGHTNOW_PROFILE.",
       "  --json                     One JSON document on stdout, for agents.",
@@ -359,7 +375,7 @@ describe("the command line", () => {
     expect(logs.code).toBe(0);
     expect(logs.out).toContain("--workspace SLUG");
     expect(logs.out).toContain("--workspace-id ID  Match the ID under workspace from");
-    expect(run("bench", "--help").out.split("\n")[0]).toBe("Usage: rightnow bench [OPTIONS] --url URL --model NAME");
+    expect(run("bench", "--help").out.split("\n")[0]).toBe("Usage: rightnow bench [OPTIONS] --url URL (--model NAME | --request FILE)");
     expect(run("kit", "serve", "--help").out.split("\n")[0]).toBe("Usage: rightnow kit serve [OPTIONS] KIT_DIR [-- ENGINE_ARGS]...");
     // The flag that skips the serving-GPU check keeps its caveat, and MODEL there is the variable, not a model id.
     for (const words of [["kit", "warm"], ["kit", "verify"], ["kit", "serve"], ["update"]]) {

@@ -19,15 +19,17 @@ export const onReaderGone = (then: (() => void) | null): void => { told = then; 
 /** For the program's own watch on stdout: whether such a command is at work. It was told. */
 export const readerGone = (): boolean => { told?.(); return told !== null; };
 
-export function writeProgress(data: string | Buffer): void {
-  if (lost) return;
+export function writeProgress(data: string | Buffer, done?: () => void): void {
+  if (lost) return done?.();
   if (!listening) {
     process.stderr.on("error", failed);
     listening = true;
   }
   try {
-    process.stderr.write(data);
+    if (done) process.stderr.write(data, done);
+    else process.stderr.write(data);
   } catch (e) {
     failed(e);
+    done?.();
   }
 }

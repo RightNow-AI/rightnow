@@ -246,7 +246,7 @@ describe("a word a command does not take", () => {
   });
 
   test("a flag's value is not a stray word: login --wait 5 still runs", async () => {
-    const start = await cli("login", "--json");
+    const start = await cli("login", "--wait", "0", "--json");
     expect(JSON.parse(start.out).data).toMatchObject({ state: "pending" });
     api.approve();
     const done = await cli("login", "--wait", "5", "--json");

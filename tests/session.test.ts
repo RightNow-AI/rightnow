@@ -1,11 +1,14 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
 import { createServer, type Socket } from "node:net";
 import { poll, start } from "../src/auth/login.ts";
 import { authed, current, ISSUE, refreshesSettled, revokeReplaced, saveIssued, setRefreshStops, settleLegacy, signOut, toCredentials, type HeldSignal } from "../src/auth/session.ts";
 import { store, type BrowserPending, type Credentials, type Vault } from "../src/auth/store.ts";
+import { ERRORS } from "../src/core/codes.ts";
 import { CliError } from "../src/core/errors.ts";
+import { forOrder } from "../src/core/human.ts";
 import { emitError, errorBody, resultBody } from "../src/core/output.ts";
 import { marks } from "../src/core/style.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
@@ -850,6 +853,105 @@ describe("a save that fails after the keychain took the new pair", () => {
   });
 });
 
+describe("a command in a closed space says what stopped it, and the saved sign-in stays byte for byte", () => {
+  const SAY = { local_read: "Restore read access to RightNow's private folder.", local_write: "Restore write access to RightNow's private folder.", keychain_unread: ERRORS.keychain_unread.say } as const;
+  /** The error as an agent and as a person read it: the closed word, the step, and never a word of a new sign-in, a path or a value. */
+  async function stopped(does: Promise<unknown>, code: keyof typeof SAY, cause: string, agent: boolean) {
+    const e = await does.then(() => null, (x: unknown) => x);
+    expect(e).toBeInstanceOf(CliError);
+    const shown = forOrder(e as CliError, ["whoami"]), body = errorBody("whoami", shown), lines: string[] = [];
+    const hint = agent ? `Run this same line outside your agent's sandbox. If the answer stays the same, show the person this: ${SAY[code]}` : SAY[code];
+    expect(body).toMatchObject({ error: { code, hint, retry_safe: false, data: { cause } } });
+    expect(body).not.toHaveProperty("human");
+    expect(body).not.toHaveProperty("next");
+    emitError({ json: false, out: () => {}, err: line => lines.push(line) }, "whoami", shown);
+    expect(JSON.stringify(body) + lines.join(" ")).not.toMatch(/[Ll]ogin|[Ss]ign[ -]in|[Ss]igned out|RIGHTNOW_|PRIVATE|credentials\.json/);
+  }
+  const refuses = (name: "readFileSync" | "openSync" | "statSync", path: string, code: string) => {
+    const real = fs[name] as (...a: unknown[]) => unknown;
+    return spyOn(fs, name).mockImplementation(((p: unknown, ...rest: unknown[]) => {
+      if (p === path) throw Object.assign(new Error("PRIVATE " + path), { code });
+      return real(p, ...rest);
+    }) as never);
+  };
+
+  for (const agent of [false, true]) {
+    const who = agent ? "an agent" : "a person", marks: Record<string, string> = agent ? { CODEX_THREAD_ID: "PRIVATE" } : {};
+    const inside = async (does: () => Promise<void>) => {
+      Object.assign(process.env, marks);
+      try { await does(); } finally { for (const name of Object.keys(marks)) delete process.env[name]; }
+    };
+
+    test(`${who}: a record it may not read is no signed-out answer, and logout ends nothing`, () => inside(async () => {
+      const { env } = await ending("closed-read-" + agent), path = store.credentialsPath(env), bytes = readFileSync(path), revoked = api.revoked.length;
+      // EROFS is a refusal on every system. On Windows EACCES can be another program too, and has words of its own.
+      for (const name of ["readFileSync", "statSync"] as const) {
+        const shut = refuses(name, path, process.platform === "win32" ? "EROFS" : "EACCES");
+        try {
+          await stopped(current({ ...env, ...marks }, null), "local_read", "permission", agent);
+          await stopped(signOut({ ...env, ...marks }, null), "local_read", "permission", agent);
+        } finally { shut.mockRestore(); }
+      }
+      expect(readFileSync(path).equals(bytes)).toBe(true);
+      expect(api.revoked.length).toBe(revoked);
+    }), 30_000);
+
+    test(`${who}: a folder it may not write stops the refresh before anything is sent`, () => inside(async () => {
+      const { env } = await ending("closed-write-" + agent), path = store.credentialsPath(env), bytes = readFileSync(path), sent = api.refreshes;
+      const session = await current({ ...env, ...marks }, null);
+      const shut = refuses("openSync", join(env.RIGHTNOW_CONFIG_DIR!, "settle.lock"), "EROFS");
+      try { await stopped(authed(session, { method: "GET", path: "/me" }), "local_write", "permission", agent); } finally { shut.mockRestore(); }
+      expect(api.refreshes).toBe(sent);
+      expect(readFileSync(path).equals(bytes)).toBe(true);
+    }), 30_000);
+
+    test(`${who}: a keychain that does not answer stops the read and the refresh, and nothing is sent`, () => inside(async () => {
+      const { vault, box } = standInVault(), { env, creds } = await ending("closed-keychain-" + agent);
+      await store.write(creds, env, vault);
+      const path = store.credentialsPath(env), bytes = readFileSync(path), entries = [...box], sent = api.refreshes;
+      const locked: Vault = { ...vault, get: async () => { throw new Error("PRIVATE"); } };
+      const session = await current({ ...env, ...marks }, vault);
+      await stopped(current({ ...env, ...marks }, locked), "keychain_unread", "keychain", agent);
+      await stopped(authed({ ...session, vault: locked }, { method: "GET", path: "/me" }), "keychain_unread", "keychain", agent);
+      expect(api.refreshes).toBe(sent);
+      expect(readFileSync(path).equals(bytes)).toBe(true);
+      expect([...box]).toEqual(entries);
+    }), 30_000);
+
+    test(`${who}: no sign-in at all still gets the sign-in it had`, async () => {
+      const e = await current({ ...marks, RIGHTNOW_CONFIG_DIR: join(dir, "closed-none-" + agent), RIGHTNOW_API_URL: api.url }, null).then(() => null, (x: unknown) => x as CliError);
+      expect(errorBody("whoami", forOrder(e!, ["whoami"]))).toMatchObject({ exit: 4, error: { code: "signed_out", message: "You are not signed in." }, human: { action: "sign_in" } });
+    });
+  }
+
+  test("a keychain that shuts for a moment after RightNow renewed the sign-in does not cost the new pair", async () => {
+    const { vault } = standInVault(), { env, creds } = await ending("closed-moment");
+    await store.write(creds, env, vault);
+    const sent = api.refreshes, revoked = api.revoked.length;
+    let shut = 3;
+    const blinks: Vault = { ...vault, get: async name => { if (api.refreshes > sent && shut-- > 0) throw new Error("PRIVATE"); return vault.get(name); } };
+    const session = await current(env, vault);
+    expect((await authed({ ...session, vault: blinks }, { method: "GET", path: "/me" })).status).toBe(200);
+    expect(shut).toBeLessThanOrEqual(0);
+    expect(api.refreshes).toBe(sent + 1);
+    expect(api.revoked.length).toBe(revoked);
+    const now = await store.read(env, vault);
+    expect(now?.refresh_token).toBeDefined();
+    expect(now?.refresh_token).not.toBe(creds.refresh_token);
+  }, 30_000);
+
+  test("a save that fails and a keychain that then shuts end the new pair alone, never the sign-in saved before", async () => {
+    const { vault } = standInVault(), { env, creds } = await ending("closed-save");
+    await store.write(creds, env, vault);
+    const revoked = api.revoked.length, next = { ...creds, refresh_token: "rt_" + "z".repeat(40) };
+    let tried = false;
+    const shuts: Vault = { ...vault, get: async name => { if (tried) throw new Error("PRIVATE"); return vault.get(name); }, set: async () => { tried = true; throw new Error("PRIVATE"); } };
+    await expect(saveIssued(api.url, next, env, undefined, shuts)).rejects.toBeInstanceOf(CliError);
+    expect(api.revoked.slice(revoked)).toEqual([next.refresh_token]);
+    expect((await store.read(env, vault))?.refresh_token).toBe(creds.refresh_token);
+  });
+});
+
 describe("RIGHTNOW_TOKEN", () => {
   test("a value that is not a token says to unset it, and nothing is sent", async () => {
     const env = { RIGHTNOW_API_URL: api.url, RIGHTNOW_CONFIG_DIR: join(dir, "config-bad-token"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_TOKEN: "at_nope" };
@@ -1526,9 +1628,7 @@ describe("a sign-in file that does not read, or a keychain this session cannot r
     for (const e of [err, none, cur]) {
       expect(e?.human).toBeUndefined();
       expect(e?.next).toBeUndefined();
-      expect(e?.hint).toContain("Signed-in terminals (https://www.rightnowai.co/dashboard/settings/cli#terminals)");
-      expect(e?.hint).toContain("RIGHTNOW_CONFIG_DIR");
-      expect(e?.hint).toContain("owner approval");
+      expect(e?.hint).toBe(ERRORS.keychain_unread.say);
       expect(e?.hint).not.toMatch(/end the old session|rightnow login|rightnow logout|--request/);
     }
   });
@@ -1583,7 +1683,7 @@ describe("a sign-in file that does not read, or a keychain this session cannot r
       expect(read.error?.code).toBe("keychain_unread");
       expect(read.human).toBeUndefined();
       expect(read.next).toBeUndefined();
-      expect(read.error?.hint).toContain("Signed-in terminals");
+      expect(read.error?.hint).toBe(ERRORS.keychain_unread.say);
       expect(read.error?.hint).not.toMatch(/rightnow login|rightnow logout|--request/);
     }
     expect(existsSync(store.credentialsPath(env))).toBe(true);

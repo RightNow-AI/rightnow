@@ -113,7 +113,7 @@ export function unnamedGpu(half: readonly string[], near: readonly ListedGpu[] =
 }
 
 /** Beside a refused count or load: what this command can write is no word about what RightNow takes. */
-export const RANGE_ONLY = "What can be ordered today is in the catalog. The range here is only what this command can write, never what a run takes today.";
+export const RANGE_ONLY = "Run rightnow catalog to see the available counts and loads. The command's range can be wider.";
 
 /**
  * The most ms per token a target names: the bound Start and the run's lease hold too, so an ask never names a target the
@@ -182,13 +182,9 @@ export function comparisonLoads(rows: readonly unknown[]) {
 export const BENCH_ENGINES = ["vllm", "sglang", "tensorrt_llm"] as const;
 const ENGINE_VERSION = /^[0-9A-Za-z._+-]{1,40}$/;
 
-export function yoursTodayOf(file: string, today: Candidate, engine: string | undefined, engineVersion: string | undefined): Record<string, unknown> {
-  // RightNow keeps Yours today with the engine and its version it was measured on (both required): what detect reads.
-  // They are flags of their own, never the order's engine: the kit's engine is only the one the person names.
-  if (engine === undefined || engineVersion === undefined || !ENGINE_VERSION.test(engineVersion)) {
-    throw usage("--yours-today needs the engine it was measured on: --today-engine and --today-engine-version, as rightnow detect reads them.",
-      "Read both with rightnow detect --url ENGINE --json: data.engine and data.engine_version.");
-  }
+export const CALL_LOCAL = "RightNow does not take these numbers yet, so they stay here for comparison after the run.";
+
+function comparisonFile(file: string) {
   const notBench = () => usage("--yours-today takes the file rightnow bench wrote with --out.", "Measure first, with the person's yes: rightnow bench --url ENGINE --model SERVED_NAME --out yours-today.json");
   const path = pathArg(file);
   // A plain file of a bench file's size only: a console (CON), a pipe or a device is never read, as a read of one could
@@ -207,7 +203,27 @@ export function yoursTodayOf(file: string, today: Candidate, engine: string | un
   } catch {
     throw notBench();
   }
+  if (doc?.schema === "rightnow-bench-call.v1") throw usage(CALL_LOCAL);
   if (!doc || doc.schema !== "rightnow-bench.v1" || !Array.isArray(doc.loads)) throw notBench();
+  return { loads: doc.loads as unknown[], started_utc: doc.started_utc };
+}
+
+/** Only the local schema takes priority over missing engine flags or resolving --gpu here.
+ * Leave all other file errors to the normal comparison read, in their original order. */
+export function refuseLocalBench(file: string): void {
+  try { comparisonFile(file); }
+  catch (e) { if (e instanceof CliError && e.message === CALL_LOCAL) throw e; }
+}
+
+export function yoursTodayOf(file: string, today: Candidate, engine: string | undefined, engineVersion: string | undefined): Record<string, unknown> {
+  // RightNow keeps Yours today with the engine and its version it was measured on (both required): what detect reads.
+  // They are flags of their own, never the order's engine: the kit's engine is only the one the person names.
+  if (engine === undefined || engineVersion === undefined || !ENGINE_VERSION.test(engineVersion)) {
+    refuseLocalBench(file);
+    throw usage("--yours-today needs the engine it was measured on: --today-engine and --today-engine-version, as rightnow detect reads them.",
+      "Read both with rightnow detect --url ENGINE --json: data.engine and data.engine_version.");
+  }
+  const doc = comparisonFile(file);
   const loads = comparisonLoads(doc.loads);
   if (!loads) throw usage("This benchmark has an incomplete or unusable load.",
     "Review requests, successes and errors in the saved file. To continue without a comparison, omit --yours-today and its --today-* flags, or measure again with permission.");
@@ -456,15 +472,15 @@ export type KitFitCandidate = { gpu_kind: string | null; level?: string; not_yet
 
 /**
  * Where the kit runs, said before anything is paid: Linux, with the GPU type the run is asked on (several types: the one
- * somebody starts with), and on a computer that is not Linux, that it is not this one. A type RightNow named a reason for
- * cannot be started, so only the others count. Every word comes from the ask and this machine: no GPU type and no
+ * somebody starts with). A type RightNow named a reason for
+ * cannot be started, so only the others count. Every word comes from the ask: no GPU type and no
  * engine is named here of its own. The engine build is said once RightNow sends it.
  */
-export function kitFitWords(cands: readonly KitFitCandidate[] | null, platform: string = process.platform): string {
+export function kitFitWords(cands: readonly KitFitCandidate[] | null): string {
   const runs = (cands ?? []).filter((c) => c.level !== "not_yet" && (c.not_yet ?? null) === null);
   const kinds = [...new Set(runs.map((c) => c.gpu_kind).filter((k): k is string => k !== null))];
   const gpus = kinds.length === 1 ? `${gpuName(kinds[0]!)} GPUs` : kinds.length > 1 ? "the GPU type you start with" : "the GPU type of this run";
-  return `It runs on Linux with ${gpus}${platform === "darwin" || platform === "win32" ? " (not on this computer)" : ""}`;
+  return `It runs on Linux with ${gpus}`;
 }
 
 /**
@@ -475,13 +491,13 @@ export function kitFitWords(cands: readonly KitFitCandidate[] | null, platform: 
  * own reason is said already.
  */
 export function atMostRows(quote: Quote | null, runCents: number | null = null, cands: readonly KitFitCandidate[] | null = null,
-  platform: string = process.platform, kit?: KitPayment): [string, string][] {
+  kit?: KitPayment): [string, string][] {
   const most = atMostCents(quote, runCents);
   if (most === null) return quote?.unpriced && quote.unpriced !== "engine_cannot_run" ? [["at most", quote.unpriced === "gpu_unlisted" ? "not set. RightNow has no GPU of this type to rent" : `not set (${quote.unpriced.replace(/_/g, " ")})`]] : [];
   if (kit === "none") return [["at most", usd(most)], ...NO_KIT_LINES.map((line, i): [string, string] => [i === 0 ? "kit" : "", line])];
   // RightNow named no payment for a kit: where one runs is known all the same.
   const paid = kit === "included" ? `${KIT_IN_PRICE} ` : kit === "second_payment" ? "A second payment, after the result. " : "";
-  return [["at most", usd(most)], ["kit", paid + kitFitWords(cands, platform)]];
+  return [["at most", usd(most)], ["kit", paid + kitFitWords(cands)]];
 }
 
 /**
@@ -688,7 +704,7 @@ export const NOT_YET_REPOSITORY: Readonly<Record<string, string>> = {
   pickle_weights: "another revision or model",
   listing_extras: "another revision or model",
   architecture: "another revision or model",
-  unreadable: "another revision or model, or this one again later",
+  unreadable: "another revision or model",
   listing_unread: "the model's files on Hugging Face, then this model again",
 };
 
@@ -736,7 +752,7 @@ export function oneJobRows(cands: CandidateAnswer[] | null, quote: Quote | null,
   const confirmed = cands?.length === requestedCount && possible?.every(c => c.fit.verdict !== "unknown");
   // Several types, each with a total of its own beside its name: one more figure under them would belong to none.
   const each = (cands?.length ?? 0) > 1 && cands!.some(c => c.places?.some(p => typeof p.at_most_cents === "number"));
-  const most = atMostRows(quote, runCents, confirmed ? possible : null, process.platform, kit);
+  const most = atMostRows(quote, runCents, confirmed ? possible : null, kit);
   rows.push(...(each ? most.filter(([name]) => name !== "at most") : most));
   if (quote?.ends_by) rows.push(["ends by", utcWords(quote.ends_by)]);
   return rows;

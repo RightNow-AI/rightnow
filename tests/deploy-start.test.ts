@@ -14,6 +14,7 @@ import { DEPLOY_RECORD, deployRecord, observeDeploy, openServeLog, REAL_SYSTEM, 
 import { writeHome } from "../src/kit/home.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { toolList } from "../src/mcp.ts";
+import { stepsOf } from "./steps.ts";
 
 // deploy --start --yes and --stop under its conditions: a start only from the person's own shell (the entry
 // point says so in code), Linux, not root, the kit checked again right before, a free integer port, argv never a shell
@@ -1304,7 +1305,7 @@ describe("--no-send holds through every line deploy hands on", () => {
     expect(first.data).toMatchObject({ state: "started" });
     const r = await deploy({ id: RUN, dir, io: shell, post: true }, st, s.sys);
     expect(r.data).toMatchObject({ state: "ready", started: { pid: 4242 }, posted: false });
-    expect(r.next?.[0]?.arguments).toEqual({ dir, model: "/models/m", last: true, post: true, "report-sha256": sha256 });
+    expect(stepsOf(r)[0]?.arguments).toEqual({ dir, model: "/models/m", last: true, post: true, "report-sha256": sha256 });
     expect(r.text).toContain(`--last --post --report-sha256 ${sha256}`);
     const local = await deploy({ id: RUN, dir, io: shell, noSend: true }, st, s.sys);
     expect(local.next).toBeUndefined();

@@ -1,12 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync, type Stats } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { childEnv } from "../core/child.ts";
-import { ERRORS } from "../core/codes.ts";
-import { CliError, localWriteReason } from "../core/errors.ts";
+import { agentShell } from "../core/agent.ts";
+import { blockedHere, CliError, isBlockedHere, localWriteReason, pastSandbox, windowsNameTooLong } from "../core/errors.ts";
 import { heldAnswer, whileHeld } from "../core/held.ts";
 import { writeProgress } from "../core/stderr.ts";
 import { activeProfile } from "../profiles/context.ts";
@@ -161,13 +161,15 @@ function profileFolder(v: string | undefined, leaf: "Local" | "Roaming"): string
 /** Whether RIGHTNOW_CONFIG_DIR names the sign-in's folder: then the CLI never picks or moves one itself. */
 const named = (env: Env): boolean => Boolean(activeProfile() || env.RIGHTNOW_CONFIG_DIR);
 
-export function configDir(env: Env = process.env): string {
+/** The folder named for the sign-in, whatever it holds and wherever a link there leads. What is found by its name goes by this. */
+export function baseDir(env: Env): string {
   const profile = activeProfile();
   if (profile) return profile.configDir;
   const dir = env.RIGHTNOW_CONFIG_DIR;
   if (dir) {
     // Never relative: the folder the command runs in is often a git repo, where the sign-in could be committed.
     if (!fullPath(dir)) throw notSaved("RIGHTNOW_CONFIG_DIR is not a full path, so the CLI did not use it.");
+    if (windowsNameTooLong(dir)) throw notSaved("The sign-in folder name is too long.");
     return dir;
   }
   // On Windows a folder only the CLI uses: the older default, %APPDATA%\rightnow, is also where the old RightNow editor
@@ -176,6 +178,137 @@ export function configDir(env: Env = process.env): string {
   // An empty or relative XDG path must never put a sign-in in the working directory.
   const xdg = env.XDG_CONFIG_HOME;
   return join(xdg && fullPath(xdg) ? xdg : join(homedir(), ".config"), "rightnow");
+}
+
+/** Folders whose access list this process read and found right, each with what Windows changes when that list changes. */
+const readRight = new Map<string, string>();
+
+/**
+ * Whether another user may change what stands at `path`, or its access list does not read. On Windows a list costs a
+ * program of its own, and a sign-in that waits asks ten times a second: it is read again only once the item changed.
+ */
+function othersChange(path: string, st: Stats): boolean {
+  if (process.platform !== "win32") return st.uid !== process.getuid?.() || (st.mode & 0o022) !== 0;
+  const at = `${st.ino} ${st.ctimeMs} ${st.birthtimeMs}`;
+  if (readRight.get(path) === at) return false;
+  if (otherParentWriters(path)?.length !== 0) return true;
+  readRight.set(path, at);
+  return false;
+}
+
+/** Set while a sign-out runs. */
+const leaving = new AsyncLocalStorage<true>();
+
+/**
+ * The folder a link in the sign-in's place leads to: a rented machine keeps its settings on the disk that lasts. Only a link
+ * of this user, to a folder of this user that nobody else can write to. Its real path is used from here on, and all that
+ * goes for a plain folder goes for it. A sign-out asks only whose link it is: a sign-in must always be able to end.
+ */
+function behindLink(at: string): string {
+  let link: Stats | undefined;
+  try {
+    link = lstatSync(at, { throwIfNoEntry: false });
+  } catch {
+    // The step that needs the folder says what is wrong with it.
+  }
+  if (!link?.isSymbolicLink()) return at;
+  const again = "then run the same command again.";
+  let real: string, target: Stats;
+  try {
+    real = realpathSync.native(at);
+    target = lstatSync(real);
+  } catch (e) {
+    if (leaving.getStore()) return at;
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes(String((e as NodeJS.ErrnoException).code))) {
+      throw folderRefused("The sign-in's folder is a link, and the folder behind it is not there.", `Connect the disk it lies on or make that folder again, or remove the link ${at}, ${again}`);
+    }
+    throw refusedWrite(e);
+  }
+  if (!linkOfThisUser(at, link)) {
+    throw folderRefused("The sign-in's folder is a link that another user of this computer made, so the CLI did not use it.", `Set RIGHTNOW_CONFIG_DIR to the full path of the folder behind it, ${again}`);
+  }
+  if (leaving.getStore()) return real;
+  if (!target.isDirectory()) throw folderRefused("The sign-in's folder is a link to something that is not a folder.", `Remove the link ${at}, ${again}`);
+  if (process.platform !== "win32" && target.uid !== process.getuid?.()) {
+    throw folderRefused("The folder behind the sign-in's link belongs to another user, so the CLI did not use it.", privateFolderHint());
+  }
+  if (othersChange(real, target)) throw othersCanChange(real);
+  return real;
+}
+
+/** Whether this user made the link itself, or the system did: a container's build and a set-up script lay it as root. Windows names the owner of a link, not of what it leads to. */
+function linkOfThisUser(at: string, link: Stats): boolean {
+  if (process.platform !== "win32") return link.uid === process.getuid?.() || link.uid === 0;
+  const seen = `link ${link.ino} ${link.ctimeMs} ${link.birthtimeMs}`;
+  if (readRight.get(at) === seen) return true;
+  const sid = currentUserSid(), owner = folderOwner(at);
+  if (sid === null || owner === null || (!userNames(sid).has(owner) && !MACHINE_OWNERS.has(owner))) return false;
+  readRight.set(at, seen);
+  return true;
+}
+
+const othersCanChange = (dir: string): CliError =>
+  folderRefused("Other users of this computer can change the sign-in's folder, so the CLI did not use it.",
+    process.platform === "win32" ? privateFolderHint() : `Run chmod go-w '${dir.replaceAll("'", "'\\''")}', then run the same command again.`);
+
+export const configDir = (env: Env = process.env): string => folders(env).dir;
+
+/**
+ * Where the records lie (`dir`), and the folder an earlier version kept them in (`base`): the same one, unless that folder
+ * also holds another program's files. The parent can be readable, but another user must never be able to replace our private folder.
+ */
+function folders(env: Env): { base: string; dir: string } {
+  const at = baseDir(env);
+  if (activeProfile()) return { base: at, dir: at };
+  const base = behindLink(at);
+  return { base, dir: named(env) ? base : ownDir(base) };
+}
+
+function ownDir(base: string): string {
+  try {
+    const parent = lstatSync(base, { throwIfNoEntry: false });
+    // For a sign-out, a link that is still one here leads nowhere: no sign-in lies there.
+    if (!parent || (leaving.getStore() && parent.isSymbolicLink())) return base;
+    if (!parent.isDirectory() || parent.isSymbolicLink()) throw notSaved("The sign-in's folder is not a plain directory, so the sign-in was not saved.");
+    if (process.platform !== "win32" && parent.uid !== process.getuid?.() && !leaving.getStore()) throw notSaved("The sign-in's folder belongs to another user, so the sign-in was not saved.");
+    if (onlyRecords(base, true)) return base;
+    if (othersChange(base, parent)) throw othersCanChange(base);
+    // Its presence keeps the choice stable even after the other program removes all its files.
+    const dir = join(base, "cli-sign-in");
+    const child = lstatSync(dir, { throwIfNoEntry: false });
+    if (child && (!child.isDirectory() || child.isSymbolicLink() || !onlyRecords(dir, true) || othersChange(dir, child))) {
+      throw folderRefused("Something else stands where the CLI keeps its own private sign-in folder, so the CLI did not use it.",
+        `Move ${dir} out of the way, then run the same command again.`);
+    }
+    return dir;
+  } catch (e) {
+    if (e instanceof CliError) throw e;
+    throw refusedWrite(e);
+  }
+}
+
+/** The default folder will not do. Every command that needs a sign-in says so, with the one step that ends it. */
+const folderRefused = (message: string, hint: string): CliError => new CliError("local_write", message, "machine", hint, { data: { reason: "not_writable" } });
+
+/**
+ * Whether the CLI may not use its folder and no record of a sign-in stands in any place it reads. A command that
+ * only looks then goes on signed out, as it did in such a folder before, and the first save says what to do.
+ */
+function nothingHere(env: Env): boolean {
+  if (activeProfile()) return false;
+  // A name that is no full path is said as that, never read as signed out.
+  const base = baseDir(env);
+  try {
+    configDir(env);
+    return false;
+  } catch {
+    const places = [base, join(base, "cli-sign-in"), ...(process.platform === "win32" && !named(env) ? [join(profileFolder(env.APPDATA, "Roaming"), "rightnow")] : [])];
+    try {
+      return !places.some(place => [...RECORDS].some(name => lstatSync(join(place, name), { throwIfNoEntry: false }) !== undefined));
+    } catch {
+      return false;
+    }
+  }
 }
 
 /**
@@ -193,16 +326,19 @@ function privateFolderHint(): string {
 const notSaved = (message: string): CliError => new CliError("local_write", message, "machine", privateFolderHint(), { data: { reason: "not_writable" } });
 
 /**
- * A strict hold whose lock file this machine refused: local_write, never a hold without the lock. `dir`, when given, is
- * the sign-in's folder that refused it, named in the hint so the person knows which folder to fix.
+ * Whether the system refused this command a file for its rights alone: an access list, another user's folder, a disk that
+ * is read-only here, or the closed space a coding agent put it in. Such a refusal says nothing of the sign-in.
  */
-function lockRefused(e: unknown, dir?: string): CliError {
+const denied = (e: unknown): boolean => ["EACCES", "EPERM", "EROFS"].includes(String((e as NodeJS.ErrnoException | null)?.code));
+
+/** A strict hold whose lock file this machine refused: local_write, never a hold without the lock. */
+function lockRefused(e: unknown): CliError {
+  if (isBlockedHere(e)) return e as CliError;
+  if (denied(e)) return blockedHere("local_write");
   if (activeProfile()) return profileUnavailable();
   const code = (e as NodeJS.ErrnoException | null)?.code;
   if (code === "ENOSPC" || code === "EDQUOT") return new CliError("local_write", "The disk is full, so the sign-in could not be changed.", "machine", "Free disk space, then run the same command again.", { data: { reason: "disk_full" } });
-  if (dir === undefined) return notSaved("This user cannot write to the sign-in's folder, so the sign-in was not changed.");
-  return new CliError("local_write", "This user cannot make files in the sign-in's folder, so the sign-in was not changed.", "machine",
-    `Nothing was sent or deleted. Let this user make files in ${dir} again. Or: ${privateFolderHint()}`, { data: { reason: "not_writable" } });
+  return notSaved("This user cannot write to the sign-in's folder, so the sign-in was not changed.");
 }
 
 /** The longest a read of a sign-in record waits while another program holds it open (Windows), before it says so. */
@@ -224,12 +360,14 @@ function recordInUse(path: string, what: "read" | "saved" | "deleted", step = "N
 /**
  * A sign-in record Windows refused to open for reading past the wait with EPERM or EACCES, never EBUSY: a holder that
  * shares nothing answers EBUSY, while this answer is a deny for this user, or a record another program deleted and
- * still holds open. Both are said, as the CLI cannot tell them apart. file_in_use, nothing deleted.
+ * still holds open. Both are said, as the CLI cannot tell them apart. file_in_use, nothing deleted. A coding agent's
+ * closed space answers the same, so an agent goes out of it first.
  */
 function recordUnread(path: string): CliError {
   if (activeProfile()) path = "the selected profile's sign-in record";
-  return new CliError("file_in_use", "The sign-in's record could not be read: this user may not read it, or another program on this machine holds it open.", "machine",
-    `Nothing was deleted. Run the same command again in a few seconds. If it repeats, give this user back the right to read ${path}, or close the program that holds it (a backup, sync or scan tool).`);
+  return new CliError("file_in_use", "The sign-in's record could not be read: this user may not read it, or another program on this machine holds it open.", "machine", agentShell()
+    ? `Nothing was deleted. ${pastSandbox("Give your user back the right to read RightNow's sign-in record, or close the program that holds it (a backup, sync or scan tool).")}`
+    : `Nothing was deleted. Run the same command again in a few seconds. If it repeats, give this user back the right to read ${path}, or close the program that holds it (a backup, sync or scan tool).`);
 }
 
 /** A sign-in record Windows keeps read-only: it cannot be replaced, so the sign-in could not be renewed or saved. */
@@ -271,6 +409,7 @@ function refusedWrite(e: unknown): unknown {
   if (reason === null) return e;
   // A full disk asks for space: a folder elsewhere would take the sign-in off this user's own profile.
   if (reason === "disk_full") return new CliError("local_write", "The disk is full, so the sign-in could not be saved.", "machine", "Free disk space, then run rightnow login again.", { data: { reason } });
+  if (denied(e)) return blockedHere("local_write");
   return notSaved("This user cannot write to the sign-in's folder, so it could not be saved.");
 }
 
@@ -464,6 +603,8 @@ export function otherParentWriters(path: string): string[] | null {
   const owner = folderOwner(path);
   if (!owner) return null;
   if (!trusted.has(owner)) return [owner];
+  // OWNER RIGHTS is an entry for whoever owns the folder, and that is one of these.
+  for (const name of ["OW", "S-1-3-4"]) trusted.add(name);
   const permissions = readDacl(path);
   if (!permissions?.aces.length) return null;
   const others = new Set<string>();
@@ -571,7 +712,7 @@ const NO_REMOVE_HERE = new Set(["EACCES", "EROFS", ...(process.platform === "win
  */
 const STRICT_LOCK_WAIT_MS = 60_000;
 /** Refusals to make the lock file that no wait changes: a strict hold ends the call as local_write. */
-const NO_LOCK_HERE = new Set(["ENOENT", "ENOTDIR", "EACCES", "EROFS", "ENOSPC", "EDQUOT"]);
+const NO_LOCK_HERE = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG", "EACCES", "EROFS", "ENOSPC", "EDQUOT", ...(process.platform === "win32" ? [] : ["EPERM"])]);
 /**
  * How long Windows' EPERM may refuse a new lock file while none is there, before the folder is called one that refuses
  * new files (a deny on making files in it). EPERM also answers while a lock file another call removed is still being
@@ -590,6 +731,45 @@ const TMP = /^(?:credentials|pending-sign-in|start-page)\.json\.([0-9]+)\.tmp$/;
  * an empty file made before the poll is sent and removed once its save ends. Never the code: its hash's head only.
  */
 const POLL_MARK = /^poll-([0-9a-f]{16})\.([0-9]+)\.([0-9a-f]{8})\.mark$/;
+/** The folder of what `rightnow prepare` keeps between its calls. It never lies in the sign-in's own: an older rightnow saves no sign-in beside a folder. */
+const PREPARATIONS = "prepare";
+
+/**
+ * A folder that only this user can open, made at `dir` or standing there already. False: something else stands there, and it
+ * is left as it is.
+ */
+function privatePlace(dir: string): boolean {
+  const made = mkdirSync(dir, { recursive: true, mode: 0o700 }) !== undefined;
+  const st = lstatSync(dir);
+  if (!st.isDirectory()) return false;
+  if (process.platform !== "win32") return st.uid === process.getuid?.() && (st.mode & 0o077) === 0;
+  if (!made) {
+    if (ownerOnlyProfilePath(dir, true, !activeProfile())) return true;
+    // One that another call made a moment ago, or whose call ended before it was private, holds nothing yet.
+    const sid = currentUserSid(), owner = folderOwner(dir);
+    if (sid === null || owner === null || (!userNames(sid).has(owner) && !MACHINE_OWNERS.has(owner)) || readdirSync(dir).length > 0) return false;
+  }
+  return ownerOnlyFolder(dir);
+}
+
+/**
+ * What a test version kept in the sign-in's folder goes on from its new place. It stays while a command works with it, and
+ * where it cannot be moved: the sign-in is saved beside it all the same (onlyRecords).
+ */
+function movePreparations(from: string, to: string): void {
+  try {
+    if (!lstatSync(from, { throwIfNoEntry: false })?.isDirectory()) return;
+    const lock = readLock(join(from, SETTLE_LOCK));
+    if (typeof lock?.pid === "number" && aliveAs(lock.pid, lock.start)) return;
+    for (const name of readdirSync(from)) {
+      if (name === SETTLE_LOCK || existsSync(join(to, name))) rmSync(join(from, name));
+      else renameSync(join(from, name), join(to, name));
+    }
+    rmdirSync(from);
+  } catch {
+    // the next call tries again
+  }
+}
 
 /**
  * Remove the temporary files a write of the sign-in left when its process died half way (a kill, a crash, a power cut):
@@ -622,9 +802,22 @@ function sweepStale(dir: string): void {
  * Whether the folder holds nothing but the sign-in's own records and lock (files, never a folder or a link): the only folder,
  * besides one the CLI just made, whose access list it may change. On Windows a new list spreads to all a folder holds.
  */
-function onlyRecords(dir: string): boolean {
+function onlyRecords(dir: string, defaults = false): boolean {
   try {
-    return readdirSync(dir).every((name) => (OWN_FILES.has(name) || TMP.test(name) || POLL_MARK.test(name)) && lstatSync(join(dir, name)).isFile());
+    return readdirSync(dir).every(name => {
+      // A test version kept its started preparations here (movePreparations). Nothing else in here is a folder.
+      if (name === PREPARATIONS) {
+        const kept = lstatSync(join(dir, name), { throwIfNoEntry: false });
+        return !kept || kept.isDirectory();
+      }
+      // The list of GPU types, which list-words.ts keeps beside the sign-in in every folder that one can have.
+      if (!OWN_FILES.has(name) && !TMP.test(name) && !POLL_MARK.test(name) && !/^list-words\.json(?:\.\d+\.tmp)?$/.test(name) &&
+          !(defaults && /^start-pages\.json\.\d+\.tmp$/.test(name))) return false;
+      // A concurrent rename or unlock can remove an entry after readdir.
+      const st = lstatSync(join(dir, name), { throwIfNoEntry: false });
+      if (defaults && st?.isFile() && notOurs(join(dir, name), name, st.size)) return false;
+      return !st || (st.isFile() && st.nlink === 1 && (process.platform === "win32" || st.uid === process.getuid?.()));
+    });
   } catch {
     return false;
   }
@@ -654,10 +847,11 @@ function ensureDir(dir: string, named: boolean): void {
     throw refusedWrite(e);
   }
   if (process.platform === "win32") {
-    if (!made && !onlyRecords(dir)) throw notSaved("The sign-in's folder holds other files, so the CLI left it as it is and did not save the sign-in.");
+    if (!lstatSync(dir).isDirectory()) throw notSaved("The sign-in's folder is not a plain directory, so the sign-in was not saved.");
+    if (!made && !onlyRecords(dir, !named)) throw notSaved("The sign-in's folder holds other files, so the CLI left it as it is and did not save the sign-in.");
     const sid = currentUserSid();
     if (sid === null) throw notSaved("The sign-in's folder could not be made private to this user, so the sign-in was not saved.");
-    if (named) {
+    if (!made || named) {
       const owner = folderOwner(resolve(dir));
       if (owner === null) throw notSaved("The CLI could not read who owns the sign-in's folder, so the sign-in was not saved.");
       if (!userNames(sid).has(owner) && !MACHINE_OWNERS.has(owner)) throw notSaved("The sign-in's folder belongs to another user, so the sign-in was not saved.");
@@ -667,11 +861,11 @@ function ensureDir(dir: string, named: boolean): void {
     // Do not close a shared project folder to its other users. A private folder already in use needs no chmod.
     let fd: number | undefined;
     try {
-      const st = statSync(dir);
+      const st = lstatSync(dir);
+      if (!st.isDirectory()) throw notSaved("The sign-in's folder is not a plain directory, so the sign-in was not saved.");
       if (st.uid !== process.getuid?.()) throw notSaved("The sign-in's folder belongs to another user, so the sign-in was not saved.");
       if ((st.mode & 0o777) !== 0o700) {
-        if (!lstatSync(dir).isDirectory()) throw notSaved("The sign-in's folder is not a plain directory, so the sign-in was not saved.");
-        if (!made && !onlyRecords(dir)) throw notSaved("The sign-in's folder holds other files, so the CLI left it as it is and did not save the sign-in.");
+        if (!made && !onlyRecords(dir, !named)) throw notSaved("The sign-in's folder holds other files, so the CLI left it as it is and did not save the sign-in.");
         // Bind the change to the directory we checked, even if a different entry takes its place.
         fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
         const opened = fstatSync(fd);
@@ -793,6 +987,35 @@ function removeRecord(path: string, step?: string): void {
 const RECORD_MAX_BYTES = 64 * 1024;
 
 /**
+ * Whether another program's file has the name of a sign-in record: it reads as JSON and names no RightNow address. One
+ * that does not read may be ours after a power cut, so it stays with the CLI.
+ */
+function notOurs(path: string, name: string, size: number): boolean {
+  if (name !== "credentials.json" && name !== "pending-sign-in.json") return false;
+  if (size > RECORD_MAX_BYTES) return true;
+  try {
+    return typeof (JSON.parse(readFileSync(path, "utf8")) as { api?: unknown } | null)?.api !== "string";
+  } catch {
+    return false;
+  }
+}
+
+/** A name alone does not identify our records in another program's folder. */
+function defaultRecord(name: string, body: Buffer): boolean {
+  let record;
+  try { record = JSON.parse(body.toString()); } catch { return false; }
+  if (name === "start-page.json") return typeof record?.key === "string" && Array.isArray(record.wait?.argv);
+  if (name === "start-pages.json") return Array.isArray(record) && record.length > 0 &&
+    record.every(r => typeof r?.attempt === "string" && typeof r.link === "string");
+  if (typeof record?.api !== "string" || typeof record.expires_utc !== "string") return false;
+  if (name === "credentials.json") return (typeof record.workspace?.id === "string" || record.workspace?.id === null) &&
+    (record.keychain === true || (typeof record.access_token === "string" && typeof record.refresh_token === "string"));
+  return name === "pending-sign-in.json" && (record.method === "browser"
+    ? typeof record.link === "string" && typeof record.pid === "number"
+    : typeof record.device_code === "string" && typeof record.user_code === "string" && typeof record.verification_uri === "string");
+}
+
+/**
  * On Windows, the sign-in's two records an older version saved in its default folder, %APPDATA%\rightnow, move to the
  * folder the CLI uses now, once: only while the new folder holds neither record, and never when RIGHTNOW_CONFIG_DIR names
  * the folder. Each is saved in the new folder as any record is (private, a new file), then removed from the old folder;
@@ -802,20 +1025,34 @@ const RECORD_MAX_BYTES = 64 * 1024;
  * after the move. Any failure
  * leaves the old record in place, and the next read or save tries again.
  */
-function moveOldRecords(env: Env): void {
+function moveOldRecords(env: Env, dir: string, logout = false): void {
   if (process.platform !== "win32" || named(env)) return;
-  const dir = configDir(env);
   const old = join(profileFolder(env.APPDATA, "Roaming"), "rightnow");
-  if ([...RECORDS].some((name) => existsSync(join(dir, name)))) return;
+  if (!logout && [...RECORDS].some(name => existsSync(join(dir, name)))) return;
+  try {
+    const parent = lstatSync(old, { throwIfNoEntry: false });
+    if (!parent?.isDirectory() || parent.isSymbolicLink()) return;
+  } catch (e) {
+    if (logout) throw refusedWrite(e);
+    return;
+  }
   for (const name of RECORDS) {
     const from = join(old, name);
     const to = join(dir, name);
     let body: Buffer;
     try {
-      const st = lstatSync(from);
-      if (!st.isFile() || st.size > RECORD_MAX_BYTES) continue;
+      const st = lstatSync(from, { throwIfNoEntry: false });
+      if (!st?.isFile() || st.nlink !== 1 || st.size > RECORD_MAX_BYTES) continue;
       body = readFileSync(from);
-    } catch {
+      if (!defaultRecord(name, body)) continue;
+    } catch (e) {
+      if (logout) throw refusedWrite(e);
+      continue;
+    }
+    if (logout) {
+      // A dormant roaming record must not be picked up after clearing the local one.
+      if (otherParentWriters(old)?.length !== 0 || otherParentWriters(from)?.length !== 0) throw notAFile(from);
+      removeRecord(from);
       continue;
     }
     try {
@@ -837,11 +1074,71 @@ function moveOldRecords(env: Env): void {
   }
 }
 
+/** Never merge an earlier pending approval into a newer sign-in. If both places have a
+ * record, the private one wins. Retire the old one before any clear can expose it again. */
+function moveDefaultRecords(base: string, dir: string): void {
+  const already = existsSync(join(dir, "credentials.json"));
+  for (const name of RECORDS) {
+    const from = join(base, name), to = join(dir, name);
+    try {
+      const st = lstatSync(from, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isSymbolicLink()) throw notAFile(from);
+      if (!st.isFile() || st.size > RECORD_MAX_BYTES) continue;
+      // A coincidentally named file of the other application is not ours to change, whatever its rights are.
+      const body = readFileSync(from);
+      if (!defaultRecord(name, body)) continue;
+      if (st.nlink !== 1 || othersChange(from, st)) {
+        throw folderRefused("Other users of this computer can change the sign-in saved here, so the CLI did not use it.", `Delete ${from}, then run rightnow login again.`);
+      }
+      if (!existsSync(to) && !(already && name === "pending-sign-in.json")) {
+        if (process.platform !== "win32") {
+          ensureDir(dir, false);
+          if ((st.mode & 0o777) !== 0o600) chmodSync(from, 0o600);
+          renameSync(from, to);
+          syncDir(dir);
+          syncDir(base);
+          continue;
+        }
+        // A rename on Windows would retain the parent's access list.
+        savePrivate(to, body, false, true);
+      }
+      removeRecord(from);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(from)) continue;
+      const why = refusedWrite(e);
+      throw why instanceof CliError ? why : notSaved("The CLI could not move the old sign-in into its private folder.");
+    }
+  }
+}
+
+/** Whether a record stands at `path`. A place this command may not look into is said as that, never as nothing there. */
+function standsAt(path: string): boolean {
+  try {
+    return whileHeld(() => statSync(path, { throwIfNoEntry: false }), READ_HELD_MS) !== undefined;
+  } catch (e) {
+    if (heldAnswer(e)) throw recordUnread(path);
+    if (denied(e)) throw blockedHere("local_read");
+    return false;
+  }
+}
+
+/** A record other users may read is closed to them before it is used. Where this command may not do that, it says so. */
+function closeToOthers(path: string): void {
+  if (process.platform === "win32" || !lstatSync(path).isFile() || (statSync(path).mode & 0o077) === 0) return;
+  try {
+    chmodSync(path, 0o600);
+  } catch (e) {
+    throw denied(e) ? blockedHere("local_write") : e;
+  }
+}
+
 /**
  * A sign-in record: null when there is none, or when what is there does not read as JSON (zero-filled, cut short, a
  * folder in its place). A record another program holds open (Windows) is read again for a moment, then said as it is
  * (file_in_use): it is never read as no sign-in, so a held record never sends anyone to sign in again over it. Only
- * EBUSY is said as a holder for sure; EPERM or EACCES names this user's right to read it too (recordUnread).
+ * EBUSY is said as a holder for sure; EPERM or EACCES names this user's right to read it too (recordUnread). One that
+ * this command may not read is said as that (local_read), for the same reason.
  */
 function readPrivate<T>(path: string): T | null {
   const profile = activeProfile();
@@ -851,13 +1148,15 @@ function readPrivate<T>(path: string): T | null {
     try { present = !!lstatSync(path, { throwIfNoEntry: false }); } catch { throw profileUnavailable(); }
     if (!present) return null;
     if (!ownerOnlyProfilePath(path, false)) throw profileUnavailable();
-  } else if (!existsSync(path)) return null;
+  } else if (!standsAt(path)) return null;
   let text: string;
   try {
-    if (!profile && process.platform !== "win32" && lstatSync(path).isFile() && (statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600); // close it before use
+    if (!profile) closeToOthers(path);
     text = whileHeld(() => readFileSync(path, "utf8"), READ_HELD_MS);
   } catch (e) {
     if (heldAnswer(e)) throw (e as NodeJS.ErrnoException).code === "EBUSY" ? recordInUse(path, "read") : recordUnread(path);
+    if (e instanceof CliError) throw e;
+    if (denied(e)) throw blockedHere("local_read");
     return null;
   }
   let value: T;
@@ -995,14 +1294,17 @@ const lastOwn = new Map<string, { name: string; refresh_token: string }>();
 
 /** A device code or a request id as the saved sign-in names it: its SHA-256, never the value. */
 const handleHash = (handle: string): string => createHash("sha256").update(handle).digest("hex");
+const shortName = (hash: string): string => hash.slice(0, 16);
 
 /**
  * A record's path. Every read and save of a record asks for it first, so the records an older version left in its
  * Windows default folder have moved by then (moveOldRecords).
  */
 function recordPath(env: Env, name: string): string {
-  moveOldRecords(env);
-  return join(configDir(env), name);
+  const { base, dir } = folders(env);
+  if (dir !== base) moveDefaultRecords(base, dir);
+  moveOldRecords(env, dir);
+  return join(dir, name);
 }
 
 const credentialsPath = (env: Env) => recordPath(env, "credentials.json");
@@ -1031,10 +1333,13 @@ type Loaded = { saved: Saved; creds: Credentials; entry: Redeemed | null };
  * The tokens of a sign-in the OS keychain holds, which this session could not read (locked, or none here, such as over
  * SSH): nothing is sent, saved or deleted over them. A separate sign-in must use its own folder.
  */
-export const keychainUnread = (env: Env = process.env, system = `${process.platform}-${process.arch}`): CliError =>
-  new CliError("keychain_unread", "This session could not read the OS keychain. The saved sign-in is unchanged.", "auth",
-    // Up to 2.6.31 the keychain of a Mac with an Intel processor took a sign-in and never gave it back. Only the person's own hand ends that.
-    system === "darwin-x64" ? `${ERRORS.keychain_unread.next} If the keychain is open and this stays, an older rightnow saved the sign-in where this Mac does not give it back. Then the person deletes ${credentialsPath(env)}, runs rightnow login, and ends the old sign-in on that page.` : ERRORS.keychain_unread.next);
+export const keychainUnread = (env: Env = process.env, system = `${process.platform}-${process.arch}`): CliError => {
+  const e = blockedHere("keychain_unread", env);
+  // Up to 2.6.31 the keychain of a Mac with an Intel processor took a sign-in and never gave it back. Only the person's own hand ends that.
+  return system !== "darwin-x64" ? e : new CliError(e.code, e.message, e.exit,
+    `${e.hint} If the keychain is open and this stays, an older rightnow saved the sign-in where this Mac does not give it back. Then the person deletes the file credentials.json in the folder where rightnow keeps its sign-in, runs rightnow login, and ends the old sign-in on that page.`,
+    { retry: e.retry, data: e.data });
+};
 
 async function load(env: Env, vault: Vault | null): Promise<Loaded | null> {
   const r = await loadOr(env, vault);
@@ -1042,6 +1347,7 @@ async function load(env: Env, vault: Vault | null): Promise<Loaded | null> {
 }
 
 async function loadOr(env: Env, vault: Vault | null): Promise<Loaded | { miss: Miss }> {
+  if (nothingHere(env)) return { miss: "none" };
   const path = credentialsPath(env);
   const s = readPrivate<Saved>(path);
   if (!s || typeof s.api !== "string") return { miss: existsSync(path) ? "unreadable" : "none" };
@@ -1065,6 +1371,7 @@ async function loadOr(env: Env, vault: Vault | null): Promise<Loaded | { miss: M
     if (typeof tokens.workspace_id !== "string" || tokens.workspace_id !== s.workspace?.id) return { miss: "unreadable" };
   }
   if (typeof tokens.access_token !== "string" || typeof tokens.refresh_token !== "string") return { miss: "unreadable" };
+  if (typeof s.workspace?.id !== "string" || typeof s.expires_utc !== "string" || Number.isNaN(Date.parse(s.expires_utc))) return { miss: "unreadable" };
   if (at?.own) lastOwn.set(path, { name: at.name, refresh_token: tokens.refresh_token });
   noteHeld(path, tokens.refresh_token);
   const own: Credentials = { api: s.api, access_token: tokens.access_token, refresh_token: tokens.refresh_token, expires_utc: s.expires_utc, workspace: s.workspace };
@@ -1113,7 +1420,8 @@ async function putBack(vault: Vault, name: string, prior: string | null, env: En
  */
 const folderEntry = (env: Env): string => {
   const profile = activeProfile();
-  const namespace = profile ? profile.storeNamespace : resolve(configDir(env));
+  // Keep the same keychain note when the default records move into cli-sign-in.
+  const namespace = profile ? profile.storeNamespace : resolve(baseDir(env));
   return `folder#${createHash("sha256").update(namespace).digest("hex").slice(0, 32)}`;
 };
 
@@ -1130,10 +1438,54 @@ async function noted(env: Env, vault: Vault | null): Promise<{ api: string; id: 
 }
 
 export const store = {
+  /** Only a local question and its lifetime live here. Keep them in the same private folder as the selected workspace. */
+  askingDir(env: Env = process.env): string {
+    const dir = configDir(env);
+    ensureDir(dir, named(env));
+    return dir;
+  },
+  /**
+   * Where `rightnow prepare` keeps its place: a private folder beside the sign-in's, named after it. With a named profile it is
+   * that profile's own, as its sign-in is. Where no folder can be made beside it, Windows takes the user's own Local folder.
+   * Elsewhere the sign-in's folder does: it is 0700 by now, and there any version saves beside whatever it holds.
+   */
+  preparationsDir(env: Env = process.env): string {
+    const inside = join(store.askingDir(env), PREPARATIONS);
+    const profile = activeProfile(), base = resolve(baseDir(env));
+    const places = profile ? [join(dirname(profile.configDir), PREPARATIONS)] : [
+      join(dirname(base), `${basename(base)}-${PREPARATIONS}`),
+      process.platform === "win32"
+        ? join(profileFolder(env.LOCALAPPDATA, "Local"), `rightnow-${PREPARATIONS}-${createHash("sha256").update(base.toLowerCase()).digest("hex").slice(0, 32)}`)
+        : inside,
+    ];
+    let why: unknown;
+    for (const dir of places) {
+      try {
+        if (!privatePlace(dir)) continue;
+        if (dir !== inside) movePreparations(inside, dir);
+        return dir;
+      } catch (e) {
+        why ??= e;
+      }
+    }
+    if (why instanceof CliError) throw why;
+    throw why !== undefined ? refusedWrite(why) : profile ? profileUnavailable() : notSaved("No private folder could be made for what rightnow prepare keeps.");
+  },
+  /** A sign-out, for as long as `work` runs: it goes through a link that a save would refuse (behindLink). */
+  leaving: <T>(work: () => T): T => leaving.run(true, work),
+  /** Match a later sign-in to this particular Authorize step without copying a page or device code into the question. */
+  pendingName(human: { link?: string; code?: string }, env: Env = process.env): string | null {
+    if (!human.code) {
+      const page = human.link?.split("#")[1];
+      return page ? shortName(handleHash(page)) : null;
+    }
+    const p = store.readPending(env);
+    return p && "device_code" in p && p.user_code === human.code && p.verification_uri === human.link ? shortName(handleHash(p.device_code)) : null;
+  },
   /** A short name of the sign-in that is saved here, the same through all its refreshes. Null: nothing is saved, or an older CLI saved it. */
   signInName(env: Env = process.env): string | null {
     const s = readPrivate<Saved>(credentialsPath(env)), name = s?.sign_in ?? s?.redeemed_sha256;
-    return typeof name === "string" && /^[0-9a-f]{64}$/.test(name) ? name.slice(0, 16) : null;
+    return typeof name === "string" && /^[0-9a-f]{64}$/.test(name) ? shortName(name) : null;
   },
   /**
    * The workspace of the sign-in that is saved here, read from its file alone: no keychain is asked and nothing is sent. It is
@@ -1150,8 +1502,11 @@ export const store = {
     const s = readPrivate<Saved>(credentialsPath(env));
     return s ? (s.keychain ? "keychain" : "file") : null;
   },
+  /** The saved sign-in, or null. A keychain that refused the read is thrown as that: it is no sign-in that is gone. */
   async read(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<Credentials | null> {
-    return (await load(env, vault))?.creds ?? null;
+    const r = await loadOr(env, vault);
+    if ("miss" in r && r.miss === "keychain_unread") throw keychainUnread(env);
+    return "miss" in r ? null : r.creds;
   },
   /** The saved sign-in, or why there is none, from one read: a keychain that refused it is told by that same read. */
   async readOr(env: Env = process.env, vault: Vault | null = osVault(env)): Promise<{ creds: Credentials } | { miss: Miss }> {
@@ -1301,6 +1656,7 @@ export const store = {
    */
   async clear(env: Env = process.env, vault: Vault | null = osVault(env), logout = false): Promise<void> {
     const had = existsSync(credentialsPath(env));
+    if (logout && process.platform === "win32" && !named(env)) moveOldRecords(env, configDir(env), true);
     await store.clearCredentials(env, vault, logout);
     removeRecord(pendingPath(env), had ? "The saved sign-in was deleted." : "Nothing was deleted.");
     for (const page of [startPath(env), pagesPath(env)]) if (existsSync(page)) removeRecord(page, "The saved sign-in was deleted.");
@@ -1523,8 +1879,8 @@ export const store = {
    * another call is removing). `giveUp`: asked before each wait, and true ends the wait at once (lockBusy), as the CLI's
    * end does for a refresh not sent yet.
    */
-  async lockSettle(env: Env = process.env, o: { strict?: boolean; giveUp?: () => boolean } = {}): Promise<() => void> {
-    const path = join(configDir(env), SETTLE_LOCK);
+  async lockSettle(env: Env = process.env, o: { strict?: boolean; giveUp?: () => boolean; dir?: string } = {}): Promise<() => void> {
+    const path = join(o.dir ?? configDir(env), SETTLE_LOCK);
     const mine = randomBytes(8).toString("hex");
     const until = Date.now() + (o.strict ? STRICT_LOCK_WAIT_MS : SETTLE_LOCK_WAIT_MS);
     const late = (): boolean => Date.now() >= until || o.giveUp?.() === true;
@@ -1584,18 +1940,16 @@ export const store = {
             }
             continue;
           }
-          // Only EACCES is this user's right to make files there. ENOTDIR, EROFS and a folder still missing are not: a file
-          // stands in the folder's path, or the disk is read-only, so the folder is never named as the cause.
-          if (NO_LOCK_HERE.has(code ?? "")) throw lockRefused(e, code === "EACCES" ? dirname(path) : undefined);
+          if (NO_LOCK_HERE.has(code ?? "")) throw lockRefused(e);
           // Windows' EPERM while no lock file is there: a removal still under way passes in a moment, a folder that
-          // refuses new files does not. Past a short wait it is the folder, named as such, never another command.
+          // refuses new files does not. Past a short wait it is the folder, said as such, never another command.
           if (code === "EPERM" && !existsSync(path)) {
             refusedSince ??= Date.now();
-            if (Date.now() - refusedSince >= NO_FILE_REFUSAL_MS) throw lockRefused(e, dirname(path));
+            if (Date.now() - refusedSince >= NO_FILE_REFUSAL_MS) throw lockRefused(e);
           } else {
             refusedSince = null;
           }
-          if (late()) throw refusedSince !== null ? lockRefused(e, dirname(path)) : lockBusy();
+          if (late()) throw refusedSince !== null ? lockRefused(e) : lockBusy();
           await new Promise((done) => setTimeout(done, 100));
           continue;
         }
@@ -1637,8 +1991,25 @@ export const store = {
       await new Promise((done) => setTimeout(done, 100));
     }
   },
+  /**
+   * Whether another rightnow process may still be renewing the sign-in saved here. Asked right BEFORE its pair is read.
+   * Every rightnow since 2.6.12 holds this folder's settle lock from before it spends the refresh token until the new
+   * pair is saved. So where no lock stands no renewal is under way, and the pair read after this look is the last one.
+   * Always true where the lock does not tell: a sign-in without a name was saved by an older rightnow, which holds no
+   * lock, and one moved from an older one's keychain entry (migrated_from_legacy) is renewed from other folders too. Only
+   * a lock file that is surely not there counts as none. Nothing is written, and nothing is locked.
+   */
+  renewalMayRun(env: Env = process.env): boolean {
+    try {
+      if (store.signInName(env) === null || readPrivate<Saved>(credentialsPath(env))?.migrated_from_legacy === true) return true;
+      lstatSync(join(configDir(env), SETTLE_LOCK));
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  },
   readPending(env: Env = process.env): Pending | null {
-    return readPrivate<Pending>(pendingPath(env));
+    return nothingHere(env) ? null : readPrivate<Pending>(pendingPath(env));
   },
   /**
    * Mark a poll of the code `handle` as in flight here, before it is sent: another terminal the server answers second
@@ -1703,9 +2074,9 @@ export const store = {
   clearPending(env: Env = process.env): void {
     removeRecord(pendingPath(env));
   },
-  readPages: (env: Env = process.env): unknown => readPrivate<unknown>(pagesPath(env)),
+  readPages: (env: Env = process.env): unknown => nothingHere(env) ? null : readPrivate<unknown>(pagesPath(env)),
   writePages: (pages: readonly object[], env: Env = process.env): void => writePrivate(pagesPath(env), pages, env),
-  readStart: (env: Env = process.env): unknown => readPrivate<unknown>(startPath(env)),
+  readStart: (env: Env = process.env): unknown => nothingHere(env) ? null : readPrivate<unknown>(startPath(env)),
   writeStart(page: object | null, env: Env = process.env): void {
     if (page !== null) writePrivate(startPath(env), page, env);
     else if (existsSync(startPath(env))) removeRecord(startPath(env));

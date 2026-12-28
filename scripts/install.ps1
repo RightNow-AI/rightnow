@@ -33,10 +33,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.36'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.36
+#   $env:RIGHTNOW_VERSION = '2.6.37'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.37
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.36" or "v2.6.36".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.37" or "v2.6.37".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -44,6 +44,9 @@
 #   RIGHTNOW_INSTALL_DIR      -InstallDir   Default: %USERPROFILE%\.local\bin
 #                                           (where install.sh puts it under Git
 #                                           Bash, so both installers agree).
+#                                           Where another program has the name
+#                                           there, it stays and this one goes to
+#                                           %USERPROFILE%\.local\share\rightnow-cli\bin.
 #   RIGHTNOW_INSTALL_BASE_URL -BaseUrl      Take the files from this directory
 #                                           URL instead of a release: HTTPS, or
 #                                           an explicit file:/// mirror. Skips
@@ -134,7 +137,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		'Say', 'SayDim', 'SayDone', 'SayDownloading', 'Fail', 'Get-Sha256Hex', 'Get-BytesSha256Hex', 'EdMod', 'EdInv', 'EdInt', 'EdAdd', 'EdMul', 'EdEqual', 'EdDecode',
 		'Test-Ed25519', 'ConvertFrom-Hex', 'Test-Ed25519Works', 'Get-ReleaseKey', 'Assert-HttpsUri', 'Get-MirrorFolder', 'Get-Reason',
 		'Get-HttpClient', 'Get-FreeMb', 'Fail-Write', 'Remove-LeftOver', 'Save-RnFile', 'Get-ManifestHash', 'Read-Signature', 'Assert-MirrorFloor', 'Invoke-Version',
-		'Test-PersonHere', 'Add-ToUserPath') } | ForEach-Object { $_.Name })
+		'Test-PersonHere', 'Test-HasText', 'Test-OurProgram', 'Add-ToUserPath') } | ForEach-Object { $_.Name })
 	if ($shadowed.Count -gt 0) {
 		Write-Host ('rightnow install: this window has an alias named like a step of this installer (' + ($shadowed -join ', ') + '), so it would not run as written. Nothing has been installed.') -ForegroundColor Red
 		Write-Host '  Run it in a new terminal window.' -ForegroundColor Red
@@ -153,7 +156,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
 	# The free space an install takes, in MB, for the one sentence that says a disk is full. The release names no
-	# sizes, so this is a constant: the Windows build of 2.6.36 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
+	# sizes, so this is a constant: the Windows build of 2.6.37 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
 	$NEEDED_MB = 90
 	# The same with the packed program lying beside the opened one for a moment.
 	$PACKED_NEEDED_MB = 140
@@ -164,7 +167,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.36'
+	$MIN_RELEASE = '2.6.37'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -219,7 +222,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if ($Host.Name -ne 'ConsoleHost') { return $false }
 		try { if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) { return $false } } catch { return $false }
 		if (@([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^[-/]noni[a-z]*$' }).Count -gt 0) { return $false }
-		foreach ($name in @('AI_AGENT', 'CLAUDECODE', 'CLINE_ACTIVE', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID', 'CURSOR_AGENT',
+		foreach ($name in @('AI_AGENT', 'CLAUDECODE', 'CLINE_ACTIVE', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID', 'COPILOT_AGENT_SESSION_ID', 'COPILOT_CLI', 'CURSOR_AGENT',
 			'CURSOR_TRACE_ID', 'GEMINI_CLI', 'GOOSE_TERMINAL', 'OPENCODE', 'VSCODE_PID')) {
 			if (Test-Path -LiteralPath "Env:$name") { return $false }
 		}
@@ -236,6 +239,36 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			catch { if ($try -ge 20) { throw } }
 			Start-Sleep -Milliseconds 250
 		}
+	}
+
+	# True when the file holds every one of these texts. It is read in pieces that
+	# overlap, so a text on the edge of two is found, and it is never run.
+	function Test-HasText([string]$Path, [string[]]$Texts) {
+		$stream = $null
+		try {
+			if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+			$stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+			$buffer = New-Object byte[] 1048576
+			$left = @($Texts)
+			$tail = ''
+			while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+				$piece = $tail + [Text.Encoding]::ASCII.GetString($buffer, 0, $count)
+				$left = @($left | Where-Object { -not $piece.Contains($_) })
+				if ($left.Count -eq 0) { return $true }
+				$tail = $piece.Substring([Math]::Max(0, $piece.Length - 64))
+			}
+			return $false
+		} catch { return $false }
+		finally { if ($stream) { $stream.Dispose() } }
+	}
+
+	# True when this is the CLI: every build carries the name of its trace format
+	# and the address of its API. The notices beside it prove nothing, they can be
+	# left over. A link is never ours to replace.
+	function Test-OurProgram([string]$Path) {
+		$item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+		if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+		return (Test-HasText $Path @('rightnow-trace.v1', 'rightnowai.co/api/cli/v1'))
 	}
 
 	# The folder at the end of the user PATH: the stored value, %VARS% unexpanded,
@@ -768,7 +801,19 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if (-not $BaseUrl) { $BaseUrl = [string]$env:RIGHTNOW_INSTALL_BASE_URL }
 		if (-not $AddToPath) { $AddToPath = ($env:RIGHTNOW_ADD_TO_PATH -eq '1') }
 		$allowUnsigned = ($env:RIGHTNOW_ALLOW_UNSIGNED -eq '1')
-		if (-not $InstallDir) { $InstallDir = Join-Path $HOME '.local\bin' }
+		# Nobody named a folder. Where another program has the name in the usual
+		# one, it stays as it is and this one goes into a folder of its own. A later
+		# run finds it there and updates it, also once the usual name is free.
+		$leftAlone = ''
+		if (-not $InstallDir) {
+			$InstallDir = Join-Path $HOME '.local\bin'
+			$usual = Join-Path $InstallDir $BINARY
+			$ownDir = Join-Path $HOME '.local\share\rightnow-cli\bin'
+			if (-not (Test-OurProgram $usual)) {
+				if (Get-Item -LiteralPath $usual -Force -ErrorAction SilentlyContinue) { $leftAlone = $usual }
+				if ($leftAlone -or (Test-OurProgram (Join-Path $ownDir $BINARY))) { $InstallDir = $ownDir }
+			}
+		}
 		$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 		# A folder (or a junction) under the program's name would be moved aside
 		# and deleted with everything in it: refuse before anything is fetched.
@@ -809,14 +854,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.36'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.37'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.36.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.37.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -993,6 +1038,15 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			}
 		}
 
+		# A program that is not this CLI is never moved and never overwritten, whatever
+		# version was asked for. Only a folder that somebody named ends here.
+		if ((Test-Path -LiteralPath $destination) -and -not (Test-OurProgram $destination)) {
+			$linked = (Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint
+			if ($linked -or (Get-Sha256Hex $destination) -ne $expected) {
+				Fail "the program at $destination could not be identified as RightNow, so it stays." @('Nothing has been replaced. Choose another folder with -InstallDir.')
+			}
+		}
+
 		# Prefer our existing notices, then the first unused name in a shared folder.
 		$replaced = ''
 		$ourNotices = $false
@@ -1103,8 +1157,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if ($stillRunning) { Say ''; Say $stillRunning }
 		if ($olderKept) {
 			Say ''
-			Say 'An older program also named rightnow (the Python package rightnow-cli 1.x) was set aside, unchanged:'
-			Say "  $olderKept"
+			Say "The old Python package rightnow-cli 1.x was set aside, unchanged:  $olderKept"
 		}
 		$userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
 		$machinePath = [string][Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -1131,32 +1184,23 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		}
 		# Another rightnow earlier on this window's PATH (a new terminal gets
 		# the same order: machine, then user) would run in place of this one
-		# when a person types the name. It is never touched; the warning says
-		# which one and why.
+		# when a person types the name. It is never touched. The end names it, with
+		# the line that puts this one first.
 		$firstOther = ''
 		try {
 			$exts = @(([string]$env:PATHEXT) -split ';' | Where-Object { $_ })
 			if ($exts.Count -eq 0) { $exts = @('.COM', '.EXE', '.BAT', '.CMD') }
 			foreach ($dir in @(([string]$env:Path) -split ';' |ForEach-Object { $_.Trim().TrimEnd('\') } | Where-Object { $_ })) {
 				if ($dir -ieq $InstallDir.TrimEnd('\')) { break }
-				foreach ($ext in $exts) {
+				# PowerShell takes a script of that name first.
+				foreach ($ext in @('.ps1') + $exts) {
 					$candidate = Join-Path $dir ('rightnow' + $ext.ToLowerInvariant())
 					if (Test-Path -LiteralPath $candidate -PathType Leaf) { $firstOther = $candidate; break }
 				}
 				if ($firstOther) { break }
 			}
 		} catch { }
-		if ($firstOther) {
-			$isOlder = $false
-			try {
-				$otherItem = Get-Item -LiteralPath $firstOther -Force
-				$isOlder = ($otherItem.Length -le 1MB) -and ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($firstOther)) -match 'rightnow_cli')
-			} catch { }
-			Say ''
-			Say "Another rightnow comes first on your PATH: $firstOther"
-			Say ($(if ($isOlder) { 'It is an older, unrelated program (the Python package rightnow-cli 1.x).' } else { 'Typing rightnow runs that one, not this one.' }) +
-				" Put $InstallDir before $(Split-Path -Parent $firstOther) on your PATH, or use the full path below.")
-		}
+		$tellOther = $firstOther -or ($leftAlone -and (-not $onUserPath -or $pathAdded))
 		if ($pathAdded) {
 			Say ''
 			Say "Added $InstallDir to your user PATH."
@@ -1217,8 +1261,23 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 		if ($colour) { Write-Host $mark -ForegroundColor Green -NoNewline } else { Write-Host $mark -NoNewline }
 		Say (" RightNow $newVersion is installed." + $(if ($signatureChecked) { ' Its signature was checked.' } else { '' }))
 		# Behind another rightnow this folder would not be the one that is found, so
-		# the line above says what to do and nothing is offered.
-		if (-not $onUserPath -and $pathFits -and -not $firstOther) {
+		# the line that puts it first is shown and nothing is offered.
+		if ($tellOther) {
+			$other = if (-not $firstOther) { $leftAlone } elseif ($leftAlone -and $leftAlone -ine $firstOther) { "$leftAlone, $firstOther" } else { $firstOther }
+			$otherIs = if ((Test-HasText $other @('rightnow_cli')) -and (Get-Item -LiteralPath $other -Force).Length -le 1MB) { 'The old Python package rightnow-cli 1.x' } elseif (Test-OurProgram $other) { 'Another copy of RightNow' } else { 'Another program named rightnow' }
+			Say ''
+			Say "  $otherIs was left alone:  $other"
+			Say "  RightNow is at:  $destination"
+			if ($pathFits -and ($firstOther -or -not $onUserPath)) {
+				$quotedDir = $InstallDir -replace "['\u2018\u2019\u201A\u201B]", '$&$&'
+				$firstLine = "`$env:Path = '$quotedDir;' + `$env:Path"
+				# Windows puts the machine PATH before the user's, so a program there
+				# stays first in new windows.
+				$machineFirst = $firstOther -and @($machinePath -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq (Split-Path -Parent $firstOther).TrimEnd('\')) }).Count -gt 0
+				if ($machineFirst) { Say "  To type only rightnow in this window, run this:  $firstLine" }
+				else { Say ("  To type only rightnow, here and in new windows, run this:  $firstLine; " + ("[Environment]::SetEnvironmentVariable('Path', '{0};' + [Environment]::GetEnvironmentVariable('Path', {1}), {1})" -f $quotedDir, "'User'")) }
+			}
+		} elseif (-not $onUserPath -and $pathFits) {
 			Say ''
 			Say '  To type only rightnow in every new terminal, this line goes into your user PATH:'
 			Say "  $InstallDir"

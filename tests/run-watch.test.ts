@@ -11,6 +11,7 @@ import { onPersonsScreen } from "../src/core/screen.ts";
 import { colourOn, marks } from "../src/core/style.ts";
 import { lostLine, readEvent, RECONNECT_GIVE_UP_MS } from "../src/logs/logs.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
+import { Glass } from "./glass.ts";
 import { measuredOffer } from "./measured-offer.ts";
 
 // The words of a release without the road to a person's own computer. With it: same-as-the-page.test.ts.
@@ -83,11 +84,11 @@ describe("rightnow run RUN --watch", () => {
     expect(r.exit).toBe("ok");
     expect((r.data as { outcome: string }).outcome).toBe("kit_ready");
     // Nothing went to stdout before the result, and the result does not say the end a second time. It ends with the
-    // run's page, then the pull as the one Next line: a watch of hours scrolls its first line away.
+    // run's page and the one step: a watch of hours scrolls its first line away.
     expect(io.outs).toEqual([]);
     expect(r.text).not.toContain("Done after");
     const tail = r.text!.split("\n").slice(-2);
-    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow kit pull ${id} --dir ~/rightnow/${id} --refresh --expect-kit kit_${id} --no-send`]);
+    expect(tail).toEqual([`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, `Next: rightnow deploy ${id} --expect-kit kit_${id} --no-send`]);
     expect(r.text!.match(/View the run at/g)).toHaveLength(1);
   });
 
@@ -304,7 +305,7 @@ describe("rightnow run RUN --watch", () => {
         } else expect(report).not.toMatch(/charged|returned|(?:\$|USD)/);
         if (!redirected) for (const line of report.split("\n")) expect(line).toMatch(/^\d\d:\d\d:\d\d UTC  /);
         expect(r.exit).toBe("ok");
-        expect(r.text).toContain("Next: rightnow kit pull");
+        expect(r.text).toContain("Next: rightnow deploy");
         expect(r.text!.includes("9.50% faster than stock")).toBe(redirected || changed);
         expect(r.data).toMatchObject({ outcome: "kit_ready", result: { best: { gain_pct: 9.5 } } });
       } finally {
@@ -492,9 +493,9 @@ test("a person who has to press Authorize sees a line that moves, and what Ctrl-
   expect(await shown("preparing")).toMatch(/^\S Waiting for you to press Authorize, up to 10 minutes   0:00   Ctrl-C stops, nothing is ordered$/);
   // The number is the wait's own, and a narrow window keeps it.
   expect(await shown("preparing", ioFor(), 600, 80)).toMatch(/^\S Press Authorize, up to 10 minutes   0:00   Ctrl-C stops, nothing is ordered$/);
-  expect(await shown(undefined, ioFor(), 300, 80)).toMatch(/^\S Waiting for you to press Authorize, up to 5 minutes   0:00   Ctrl-C stops$/);
+  expect(await shown(undefined, ioFor(), 300, 80)).toMatch(/^\S Press Authorize, up to 5 minutes   0:00   Ctrl-C ends the wait, not the page$/);
   expect(await shown(undefined, ioFor(), 45)).toContain("up to 45 seconds");
-  expect(await shown(undefined)).toMatch(/   0:00   Ctrl-C stops$/);
+  expect(await shown(undefined)).toMatch(/   0:00   Ctrl-C ends the wait, not the page$/);
   // Nothing moves for --json, and nothing for a reader who is no person at a screen: they read the line of before.
   expect(await shown(undefined, ioFor(true))).toBeNull();
   expect(authorizeWait(ioFor(), 600, { term: liveTerm().term, env: XTERM.env })).toBeNull();
@@ -749,7 +750,7 @@ describe("the run's stages in a watch", () => {
     };
     try {
       const AWAY = ["  Your machine has not answered since 2026-12-23 09:00 UTC.", "  Open its window. The run goes on where it stopped.", "  If it does not come back by 2026-12-23 10:00 UTC, the run ends.", "  The run's page shows the command for that machine."];
-      const lines = [`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, "○ running, kit not ready", "○ machine away, kit not ready", ...AWAY, "○ running, kit not ready",
+      const lines = [`View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`, "○ running, kit not ready", "  RightNow is measuring your original model. Nothing for you to do.", "○ machine away, kit not ready", ...AWAY, "○ running, kit not ready",
         "○ resting, kit not ready", "  Your machine rests until 2026-12-23 18:00 UTC.", "  The run goes on then, and resting costs nothing.", "✓ confirmed, kit ready"];
       const seen = await follow(false, { out: true, err: true });
       expect(seen.io.lines.join("\n").split("\n").filter(line => !/^ {2}\S .*(Measuring the original|Finishing)/.test(line))).toEqual(lines);
@@ -807,6 +808,32 @@ describe("the run's stages in a watch", () => {
     "  ✓ Finishing               1 min 40 s",
   ];
 
+  test("a watch sees the stage on the page that takes the run out of the queue, once", async () => {
+    const id = "run_stage_queue";
+    const session = sessionFor(api.url), io = ioFor();
+    api.runAnswers.set(id, { state: "waiting", kit_state: "locked", step: { code: "queued", who: "us" } });
+    const first = await readRun(session, id);
+    const clock = testClock(slept => {
+      if (slept.length < 3) {
+        api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "timer" } });
+        api.eventsAnswers.set(id, { order_state: "running", poll_after_s: 10, events: [ev("measuring_stock", "stock_measured", "started", 60)] });
+      } else {
+        api.runAnswers.set(id, pullKit(id));
+        api.eventsAnswers.set(id, { order_state: "kit_delivered", poll_after_s: null, events: [] });
+      }
+    });
+    try {
+      const result = await watchRun({ session, id, first, io, clock, env: { TERM: "dumb" }, platform: "linux" });
+      expect(io.lines.filter(line => line.includes("Nothing for you to do."))).toEqual([
+        "  RightNow is measuring your original model. Nothing for you to do.",
+      ]);
+      expect(result.text).not.toContain("Nothing for you to do.");
+    } finally {
+      api.runAnswers.delete(id);
+      api.eventsAnswers.delete(id);
+    }
+  });
+
   test("a terminal draws a tree of finished stages under the run's line, in the server's order, with how long each took", async () => {
     const id = "run_stage001";
     api.runAnswers.set(id, { state: "measuring", kit_state: "locked", step: { code: "measuring", who: "us" } });
@@ -826,6 +853,7 @@ describe("the run's stages in a watch", () => {
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "○ running, kit not ready",
       ...tree.slice(0, 3),
+      "  RightNow is trying new versions of your model. Nothing for you to do.",
       ...tree.slice(3),
       "✓ confirmed, kit ready",
     ]);
@@ -942,6 +970,7 @@ describe("the run's stages in a watch", () => {
       "○ running, kit not ready",
       ...tree.slice(0, 3),
       "  ○ Optimizing              ~35 min left",
+      "  RightNow is trying new versions of your model. Nothing for you to do.",
       "  ○ Optimizing              failed",
       "  ✗ Optimizing              6 min 40 s",
       "✗ failed, kit none",
@@ -1085,6 +1114,7 @@ describe("the run's stages in a watch", () => {
       `View the run at https://www.rightnowai.co/dashboard/optimizations/${id}`,
       "○ running, kit not ready",
       ...tree.slice(0, 3),
+      "  RightNow is trying new versions of your model. Nothing for you to do.",
       tree[3],
       expect.stringMatching(/^○ running, kit not ready, /),
       ...tree.slice(4),
@@ -1306,10 +1336,35 @@ describe("the live line (core/live.ts)", () => {
     expect(motionOn(person, { CLAUDECODE: "1" }, term)).toBe(false);
     expect(motionOn(person, { AI_AGENT: "x" }, term)).toBe(false);
     expect(motionOn(person, { CODEX_SANDBOX: "seatbelt" }, term)).toBe(false);
+    // Any mark that only an agent leaves. What an editor leaves in its person's terminal too takes nothing from them.
+    for (const mark of ["CURSOR_AGENT", "GEMINI_CLI", "OPENCODE", "CLINE_ACTIVE", "GOOSE_TERMINAL", "CODEX_THREAD_ID"]) expect([mark, motionOn(person, { [mark]: "1" }, term)]).toEqual([mark, false]);
+    for (const env of [{ TERM_PROGRAM: "vscode" }, { VSCODE_PID: "7" }, { CURSOR_TRACE_ID: "a" }]) expect([env, motionOn(person, env, term)]).toEqual([env, true]);
     expect(motionOn(person, {}, { ...term, tty: () => false })).toBe(false);
     const off = liveLine({ ...person, json: true }, { env: {}, term });
     off.set(() => "x");
     expect(off.on).toBe(false);
+  });
+
+  test("a window made narrower or wider while it moves keeps no half of it, and no line that stays is lost", () => {
+    for (const cols of [30, 21, 12, 90]) {
+      const glass = new Glass(60, 24), ticks: (() => void)[] = [];
+      glass.write("the run's page\n");
+      const line = liveLine(person, { env: { NO_COLOR: "1" }, platform: "linux", term: glass, ticker: tick => { ticks.push(tick); return () => {}; } });
+      line.set(f => `${f} measuring this model on your own computer  12 s`);
+      glass.resize(cols);
+      ticks[0]!();
+      expect(glass.text().split("\n")).toEqual([...(cols < 14 ? ["the run's pa", "ge"] : ["the run's page"]), expect.stringMatching(/^⠙ measuring/)]);
+      line.stop();
+      expect(glass.text().trimEnd()).toBe(cols < 14 ? "the run's pa\nge" : "the run's page");
+    }
+    // Where a terminal cuts the row in place of folding it, no row above is touched.
+    for (const env of [{ XTERM_VERSION: "XTerm(390)" }, { STY: "12.pts-0" }, { TERM: "rxvt-unicode" }]) {
+      const t = liveTerm(60), line = liveLine(person, { env: { ...env, NO_COLOR: "1" }, platform: "linux", term: { ...t.term, columns: () => (t.writes.length > 0 ? 20 : 60) }, ticker: t.ticker });
+      line.set(f => `${f} measuring this model on your own computer`);
+      t.ticks[0]!();
+      line.stop();
+      expect(t.writes.join("")).not.toMatch(/\u001b\[\d*[AJ]/);
+    }
   });
 
   test("it is cut under the terminal's width, dim, the person's step painted as theirs, and plain frames on the old console", () => {

@@ -1,10 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { utcTime, type Answer } from "./api/client.ts";
+import { whenHere } from "./core/clock.ts";
 import { resolvedRevision } from "./core/read-workspace.ts";
 import type { Result } from "./core/output.ts";
 import type { Candidate, Target } from "./one-job.ts";
 import { OURS, saysSpot, type Spot } from "./place.ts";
 import { RECORD } from "./models/road.ts";
+import { ownLine } from "./own/road.ts";
 
 const ATTEMPT = /^[0-9a-f]{32}$/;
 const ORDER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -98,37 +100,80 @@ export function registeredStart({ status, body }: Answer<unknown>, ref: string, 
     body.ref === ref && currentExpiry(body.expires_utc, now);
 }
 
+export interface Opening { waiting_for: "opening"; tries_until_utc: string; last_try_utc: string }
+export function readOpening(body: Record<string, unknown>, now = Date.now()): Opening | null {
+  const until = utcTime(body.tries_until_utc), last = utcTime(body.last_try_utc);
+  if (body.waiting_for !== "opening" || until?.length !== 20 || last?.length !== 20 ||
+      Date.parse(last) > now || Date.parse(until) <= now) return null;
+  return { waiting_for: "opening", tries_until_utc: until, last_try_utc: last };
+}
+export const openingSay = (until: string): string =>
+  `Your payment arrived. RightNow is opening your run. It will keep trying until ${whenHere(until)}.`;
+export const OPENING_PAGE = "Your payment arrived. Check the Start page for the result.";
+type Pending = { state: "pending"; expires_utc: string; opened_at?: string; poll_after_s?: number } &
+  ({ waiting_for?: "payment" } | Opening);
+
 // A repeat check can describe the original review. It cannot reconstruct its
 // private reference or issue a replacement wait. Keep only the known fields.
-// waiting_for: Start was pressed and its card payment is open. RightNow says so only to a CLI that reads it.
+// A payment still open and a payment received are distinct, closed answers.
 // poll_after_s: how long to wait before the next read, so RightNow can slow all waits down at once. Only a whole number of 5 to
 // 60 seconds counts. Anything else in it is left out, and the answer stands as it would without it.
-export function pendingStart(value: unknown, now = Date.now(), opens = false) {
+export function pendingStart(value: unknown, now = Date.now(), opens = false): Pending | null {
   // Only the read of a reference says when its page was opened. One that cannot be so makes the whole answer unknown.
   const { opened_at, poll_after_s, ...rest } = (opens && typeof value === "object" && value !== null && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
   const opened = opened_at === undefined ? undefined : openedAt(opened_at, now), body: unknown = opened_at === undefined && poll_after_s === undefined ? value : rest;
-  if (opened === null) return null;
-  const paying = fields(body, ["state", "expires_utc", "waiting_for"]) && body.waiting_for === "payment";
-  if (!(paying || fields(body, ["state", "expires_utc"])) || body.state !== "pending" ||
-      typeof body.expires_utc !== "string" || !currentExpiry(body.expires_utc, now)) return null;
-  return { state: "pending" as const, expires_utc: body.expires_utc, ...(paying && { waiting_for: "payment" as const }), ...(opened !== undefined && { opened_at: opened }), ...(typeof poll_after_s === "number" && Number.isInteger(poll_after_s) && poll_after_s >= 5 && poll_after_s <= 60 && { poll_after_s }) };
+  const base = ["state", "expires_utc"], pressed = [...base, "waiting_for"];
+  if (opened === null || !(fields(body, base) || fields(body, pressed) || fields(body, [...pressed, "tries_until_utc", "last_try_utc"])) ||
+      body.state !== "pending" || typeof body.expires_utc !== "string" || !currentExpiry(body.expires_utc, now)) return null;
+  const pending = { state: "pending" as const, expires_utc: body.expires_utc, ...(opened !== undefined && { opened_at: opened }),
+    ...(typeof poll_after_s === "number" && Number.isInteger(poll_after_s) && poll_after_s >= 5 && poll_after_s <= 60 && { poll_after_s }) };
+  if (!Object.hasOwn(body, "waiting_for")) return pending;
+  if (body.waiting_for === "payment") return fields(body, pressed) ? { ...pending, waiting_for: "payment" } : null;
+  const opening = readOpening(body, now);
+  return opening && { ...pending, ...opening };
 }
 
-export type StartRead = { state: "started"; id: string } | { state: "pending"; /** Until then the same read answers. */ until: string; paying?: true; /** When the page was opened, as RightNow says it. */ opened?: string; /** The seconds until the next read, where RightNow names them. */ poll_after_s?: number } | { state: "ended"; /** The press was not paid. Any other reason stands on the page. */ why?: "not_paid"; /** Their own computer works on this other run of the same workspace. */ works_for?: string } | { state: "unknown" };
+export type StartRead = { state: "started"; id: string }
+  | { state: "pending"; until: string; paying?: true; opening?: Opening; opened?: string; poll_after_s?: number }
+  | { state: "ended"; why?: EndedWhy; works_for?: string }
+  | { state: "unknown" };
 /** Their own computer is there and works for another run of this workspace. That it is not connected would be untrue. */
 export const WORKS_SAY = "Your computer is working on another run.";
 /** Why a press ended without a run, in the closed words of RightNow. Another word makes the answer unknown. */
-const ENDED_WHY = ["not_paid", "shop", "price", "model", "run_open", "our_stop", "machine", "refused", "another_press"];
+export const ENDED_WHY = ["not_paid", "shop", "price", "model", "run_open", "our_stop", "machine", "refused", "another_press"] as const;
+export type EndedWhy = typeof ENDED_WHY[number];
+export const endedWhy = (value: unknown): EndedWhy | undefined => ENDED_WHY.find(word => word === value);
+
+/** The reason for a press says nothing about a card hold or a credit. Only the page knows that. */
+export const PAYMENT_PAGE = "The Start page shows what happened to your payment.";
+export function endedSay(why: EndedWhy): string {
+  switch (why) {
+    case "not_paid": return "This Start was not paid, so there is no order. Press Start again whenever you like.";
+    case "shop": return `RightNow was taking no more runs when you pressed Start, so repeat the check to see when you can start. ${PAYMENT_PAGE}`;
+    case "price": return `The price changed, so check again to see the new total on the Start page. ${PAYMENT_PAGE}`;
+    case "model": return `Check the model again before you start. ${PAYMENT_PAGE}`;
+    case "run_open": return `Another run is open in this workspace, so check it with rightnow runs. ${PAYMENT_PAGE}`;
+    case "our_stop": return `RightNow stopped this Start, so press Start again on the page. ${PAYMENT_PAGE}`;
+    case "machine": return `Your computer was unavailable or changed, so run ${ownLine() ?? "the lending command on the Start page"} again there, wait for its code, then press Start again on the page. ${PAYMENT_PAGE}`;
+    case "refused": return `The Start page says why it refused this press and what to do next. ${PAYMENT_PAGE}`;
+    case "another_press": return `A newer press of Start counts, so check it with rightnow runs. ${PAYMENT_PAGE}`;
+  }
+}
 export function readRegisteredStart({ status, body }: Answer<unknown>, now = Date.now()): StartRead {
   if (status === 200) {
     const pending = pendingStart(body, now, true);
-    if (pending) return { state: "pending", until: pending.expires_utc as string, ...(pending.waiting_for && { paying: true }), ...(pending.opened_at !== undefined && { opened: pending.opened_at }), ...(pending.poll_after_s !== undefined && { poll_after_s: pending.poll_after_s }) };
+    if (pending) return { state: "pending", until: pending.expires_utc, ...(pending.waiting_for === "payment" && { paying: true }),
+      ...(pending.waiting_for === "opening" && { opening: { waiting_for: pending.waiting_for, tries_until_utc: pending.tries_until_utc, last_try_utc: pending.last_try_utc } }),
+      ...(pending.opened_at !== undefined && { opened: pending.opened_at }), ...(pending.poll_after_s !== undefined && { poll_after_s: pending.poll_after_s }) };
     if (fields(body, ["state", "order_id"]) && body.state === "started" &&
         typeof body.order_id === "string" && ORDER_ID.test(body.order_id)) return { state: "started", id: body.order_id };
     // Which run their computer works on is said beside the word for that computer alone. Anything but a run's ID is left out, and the word stands.
     const { works_for, ...rest } = (typeof body === "object" && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>, end: unknown = works_for === undefined ? body : rest;
     if (fields(end, ["state"]) && end.state === "ended") return { state: "ended" };
-    if (fields(end, ["state", "ended_why"]) && end.state === "ended" && ENDED_WHY.includes(end.ended_why as string)) return { state: "ended", ...(end.ended_why === "not_paid" && { why: "not_paid" as const }), ...(end.ended_why === "machine" && typeof works_for === "string" && ORDER_ID.test(works_for) && { works_for }) };
+    if (fields(end, ["state", "ended_why"]) && end.state === "ended") {
+      const why = endedWhy(end.ended_why);
+      if (why) return { state: "ended", why, ...(why === "machine" && typeof works_for === "string" && ORDER_ID.test(works_for) && { works_for }) };
+    }
   }
   return { state: "unknown" };
 }

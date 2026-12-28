@@ -12,7 +12,7 @@ import { INTERACTIVE, screensAsked } from "../interactive.ts";
 import { editorTerminal, personHere } from "../profiles/profiles.ts";
 import { nowUtc } from "../trace/trace.ts";
 import { dropBytecode, ensurePrivateCaches, gpuGuard, openKit, stepEnv } from "./local.ts";
-import { readGpus } from "../machine/doctor.ts";
+import { gpusNamed } from "../machine/doctor.ts";
 import { answers, kitOnText, logEnd, readLog, type KitOn } from "./on.ts";
 import type { KitOp } from "./uk.ts";
 import { PROGRAM_FILES } from "./uk.ts";
@@ -269,7 +269,7 @@ export const REAL_SYSTEM: StartSystem = {
   },
   answers,
   sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
-  guardGpus: async (need, again, allowUnread) => gpuGuard(await readGpus(), need, process.env, again, allowUnread),
+  guardGpus: async (need, again, allowUnread) => gpuGuard(await gpusNamed(), need, process.env, again, allowUnread),
   writePrivate: (path, text, over) => {
     // Over the record this start reserved, never through a link put in its place, and never made anew: one that is gone,
     // or that holds another start's reservation, is not this start's to write.

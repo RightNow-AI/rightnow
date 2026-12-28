@@ -13,11 +13,16 @@ export const NPM_PACKAGE = "@rightnowai/cli";
 export const NPM_PLAIN_PACKAGE = "rightnow-cli";
 /** How a person gets the program with npm: one spelling, in every guide, page and README. */
 export const NPM_GET = `npm install -g ${NPM_PLAIN_PACKAGE}`;
+/** Said beside that line. There npm's own starter looks for a node that the Linux does not have, so no word of ours is reached after it. */
+export const NPM_IN_WSL = "In Linux inside Windows (WSL), use the Linux line above. The `npm` there can be Windows' own: it installs for Windows, and `rightnow` then says `node: not found`.";
 /**
  * How the computer that somebody lends gets it. A fresh server has no Node, npm or pip, so the installer's own line: it asks
  * for no root. It puts the program into ~/.local/bin, which such a server has on no PATH, so the first call names it whole.
+ * Where another program has that name there, the installer leaves it alone, puts ours elsewhere and names the path.
  */
-export const LENT_GET = "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh", LENT_AT = "~/.local/bin/rightnow";
+export const LENT_GET = "curl -fsSL https://www.rightnowai.co/cli/install.sh | sh", LENT_AT = "~/.local/bin/rightnow", LENT_ELSE = "If the installer names another path, type that one.";
+/** What is typed on that computer, in this order: rightnow may not be there yet, so the line that gets it stands first. */
+export const linesThere = (...words: readonly string[]): readonly [string, string] => [LENT_GET, [LENT_AT, ...words].join(" ")];
 /** The line that gets a model onto the computer where it is typed: one spelling, at the exact commit where one is fixed. */
 export const hfLine = (repo: string, revision?: string | null, hf = "hf"): string => `${hf} download ${repo}${revision ? ` --revision ${revision}` : ""}`;
 /**

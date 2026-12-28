@@ -2,6 +2,7 @@ import { apiBase, isLoopback, pauseAfter, spreadMs } from "./api/client.ts";
 import { startOpener, openerArgv, browserHere } from "./auth/browser.ts";
 import { store } from "./auth/store.ts";
 import { HERE_SENDS } from "./ask-first.ts";
+import { hasMemory, hasNo, specificFit, type CheckedRow } from "./checked.ts";
 import { nearest, parse, type Parsed } from "./core/args.ts";
 import { CliError, runPage, SIGNED_OUT, usage } from "./core/errors.ts";
 import { FETCHES_MODEL, TEST_DATA } from "./core/human.ts";
@@ -10,15 +11,16 @@ import { shortTime } from "./core/clock.ts";
 import { beside, liveLine } from "./core/live.ts";
 import { BREAKS, kitMadeFor, NO_KIT_LINES, usd } from "./core/money.ts";
 import { paysAtStart, type PaysAtStart } from "./pay-ways.ts";
-import { fitHint, narrowed, ownLine, type Io, type Next, type Result } from "./core/output.ts";
+import { checkedLines, fitHint, narrowed, ownLine, type Io, type Next, type Result } from "./core/output.ts";
 import { cutWords } from "./run-live.ts";
 import { colourOn, dimLine, marks, paintLines } from "./core/style.ts";
 import { answeredYes, quietEnter, quietKeys } from "./core/yes.ts";
 import { goalWords, reachedRows, type Goal, type Reached } from "./focus.ts";
 import { INTERACTIVE } from "./interactive.ts";
-import { ownNeeds } from "./own/able.ts";
+import { ownNeeds, sharedGpuFile } from "./own/able.ts";
 import { atLoad, callLoad } from "./core/load.ts";
 import { cutTimes, HOLDS_ON_SAYS, timesFast } from "./core/times.ts";
+import { resolvedRevision } from "./core/read-workspace.ts";
 import { lentBeside, ownPythonToday, ownRefusesToday } from "./own/road.ts";
 import { gpuNamed } from "./kit/pull.ts";
 import { kitAfter } from "./kit-after.ts";
@@ -35,7 +37,7 @@ import type { AgentGain, AgentWork } from "./run-agent.ts";
 import { timeWords, whyPairs, whySay } from "./run-why.ts";
 import { saysSeveral, sizesShown, type SizesSaid } from "./sizes.ts";
 import { licenceNoteSay, type LicenceNote } from "./signature.ts";
-import { WORKS_SAY } from "./start-return.ts";
+import { endedSay, endedWhy, OPENING_PAGE, openingSay, PAYMENT_PAGE, WORKS_SAY, type EndedWhy } from "./start-return.ts";
 import { changedSay, type Changed } from "./start-review.ts";
 import { answersFor, answersHeldSay, answersIn, answersName, type AnswerRule, type AnswersHeld, type AnswersOffer } from "./answers.ts";
 import { gpuName, targetOf, targetSaidWords, targetWords, type Target, type TargetSaid } from "./one-job.ts";
@@ -154,9 +156,10 @@ const openStart = (url: string, env: Record<string, string | undefined>): boolea
 };
 
 interface Way { where: string; open?: boolean; at_most_cents?: number | null; /** The same run for a person's own use, where RightNow says it beside a company's total. */ personal_at_most_cents?: number; why?: string; /** Closed for the disk alone. */ disk?: unknown }
-interface Checked { /** For how many hours a run needs their GPUs, by RightNow's own word. */ card_hours?: CardHours; /** Their computer is lent already, and for less time than that. */ lent_too_short?: LentShort; /** What the model takes in, where it writes no text. */ reads?: Reads[]; /** Its licence limits business use, beside a company's run. No page asks for it, so it is said here. */ licence_note?: LicenceNote; kit_covers?: string; open_page?: { link: string; says: string }; focus?: { goals: Goal[] }; sizes?: SizesSaid; measured_says?: string; /** This run on their own GPUs takes sizes. */ own_sizes_most?: number; shared_card?: CardWord; half_precision?: HalfWord; /** This computer has more GPUs than were asked about, and nobody named a number. */ gpus_here?: { here: number; asked: number }; answers?: AnswersOffer; wish?: AnswerRule; places?: Way[]; model: string; gpu: string; count: number; at_most_cents?: number | null; compiled_kit_included?: boolean; no_kit?: boolean; kit_payment?: string; answers_with?: string; no_token_target?: boolean; open_order_id?: string | null; before_start?: string; start_open?: boolean; start_pending?: { expires_utc?: string; waiting_for?: string }; earlier?: { kit?: "ready"; says: string };
+interface Checked { model_revision?: string; requested_revision?: string; /** For how many hours a run needs their GPUs, by RightNow's own word. */ card_hours?: CardHours; /** Their computer is lent already, and for less time than that. */ lent_too_short?: LentShort; /** What the model takes in, where it writes no text. */ reads?: Reads[]; /** Its licence limits business use, beside a company's run. No page asks for it, so it is said here. */ licence_note?: LicenceNote; kit_covers?: string; open_page?: { link: string; says: string }; focus?: { goals: Goal[] }; sizes?: SizesSaid; measured_says?: string; /** This run on their own GPUs takes sizes. */ own_sizes_most?: number; shared_card?: CardWord; half_precision?: HalfWord; /** This computer has more GPUs than were asked about, and nobody named a number. */ gpus_here?: { here: number; asked: number }; answers?: AnswersOffer; wish?: AnswerRule; places?: Way[]; model: string; gpu: string; count: number; at_most_cents?: number | null; compiled_kit_included?: boolean; no_kit?: boolean; kit_payment?: string; answers_with?: string; no_token_target?: boolean; open_order_id?: string | null; before_start?: string; start_open?: boolean; start_pending?: { expires_utc?: string; waiting_for?: string }; earlier?: { kit?: "ready"; says: string };
   /** Whose GPUs were asked about. The total is that place's own. */
   runs_on?: Spot["runs_on"];
+  checked?: CheckedRow[];
   pays_at_start?: PaysAtStart;
   lent_press_by?: string;
   candidates?: { gpu_kind: string; gpu_count: number; fit?: { verdict?: string }; room?: { word?: string; at_once?: number } ; places?: Way[]; target_said?: TargetSaid }[]; target?: Target | null;
@@ -236,7 +239,8 @@ export function card(c: Checked, workspace: string, m = marks(), kit: string | n
     // What the memory holds is not what a run takes today, so the card names no number of requests.
     ...forRows(c.personal),
     ...(c.gpus_here ? [row("GPUs", `${c.gpus_here.asked} of the ${c.gpus_here.here} in this computer. Other number: --count N`)] : []),
-    row("Fit", f.fit === "fits" ? `${m.done} fits` : "not sure yet. The run finds out"),
+    ...checkedLines(c.checked, undefined, m),
+    ...(hasMemory(c.checked) && !specificFit(one) ? [] : [row("Fit", f.fit === "fits" ? `${m.done} fits` : "not sure yet. The run finds out")]),
     ...(one?.target_said ? ["", ...fold(targetSaidWords(one.target_said, `${c.count}x ${gpuName(c.gpu)}`, c.target ?? null)), ""] : []),
     ...(c.target ? [row("Target", targetWords(c.target))] : []),
     ...f.goals.map((g, i) => row(i === 0 ? "Aims for" : "", goalWords(g))),
@@ -314,10 +318,12 @@ async function unknownGpu(r: Result, p: Parsed, list: () => Promise<Result>): Pr
   if (!/^[a-z0-9][a-z0-9._-]{0,39}$/.test(kind) || kind === "here" || one?.fit?.verdict === "fits" || one?.places || (r.data as Checked).places) return r;
   const gpus = await list().then(x => (x.data as { gpus?: { kind: string }[] }).gpus, () => undefined);
   if (!gpus?.length || gpus.some(g => g.kind === kind)) return r;
+  const checked = (r.data as Checked).checked;
+  if (hasNo(checked)) return { ...r, exit: "usage" };
   const step = r.next?.find(n => n.argv[1] === "check" && n.argv.includes("--gpu"))?.argv, gpu = step?.[step.indexOf("--gpu") + 1], count = step?.includes("--count") ? step[step.indexOf("--count") + 1] : "1";
   const like = nearest(kind, gpus.map(g => g.kind), 3, 0.6);
   return { ...r, exit: "usage", text: [`${marks().failed} RightNow has no GPU named ${kind}. Nothing was ordered.`,
-    ...(like.length ? [`  The nearest name${like.length === 1 ? "" : "s"}: ${like.join(", ")}`] : []), "  See the GPUs that it has:", `  ${ownLine("catalog")}`,
+    ...checkedLines(checked), ...(like.length ? [`  The nearest name${like.length === 1 ? "" : "s"}: ${like.join(", ")}`] : []), "  See the GPUs that it has:", `  ${ownLine("catalog")}`,
     ...(gpu && gpus.some(g => g.kind === gpu) ? ["  This model can run today on:", `  ${ownLine("optimize", p.words[1]!, "--gpu", gpu, ...(count && count !== "1" ? ["--count", count] : []))}`] : [])].join("\n") };
 }
 
@@ -364,7 +370,9 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
       if (gpu && allWorking(gpu, gpus)) throw new CliError("start_refused", NONE_FREE, "machine", "Nothing was ordered. Try again when a GPU is free.", { data: { reason: "gpu_busy" } });
     }
     say(`${m.wait} Sign in first.`);
-    await d.run(["login"], io);
+    // The workspace that they typed is the one to sign in for. A code that nobody entered yet comes with its own next step.
+    const pin = p.flags.get("workspace"), login = await d.run(["login", ...(typeof pin === "string" ? ["--workspace", pin] : [])], io);
+    if ((login.data as { state?: string } | undefined)?.state === "pending") return login;
     who = await d.run(["whoami"], inner);
   }
   const w = (who.data as { workspace: { id: string; name?: unknown; slug: string } }).workspace, name = company(w);
@@ -384,6 +392,14 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
     throw plain ? Object.assign(e, { person: `Nothing was ordered.\nNext: ${ownLine("optimize", p.words[1]!, ...plain)}` }) : e;
   });
   const c = checked.data as Checked, start = checked.next?.find(n => n.argv.includes("--start-only"));
+  // A press already made takes precedence over any saved Start page.
+  if (c.start_pending?.waiting_for === "opening") return { ...checked, command: "optimize", exit: "refused" };
+  if (c.start_pending?.waiting_for === "payment") {
+    if (c.checked) say(checkedLines(c.checked, undefined, m).join("\n"));
+    say(`${m.wait} Start was pressed for this already, and its card payment is still open. Finish it on that page.`);
+    return stopped("Nothing more was ordered.");
+  }
+  const revision = c.model_revision ? resolvedRevision(p.flags.get("revision") ?? c.requested_revision ?? c.model_revision) : undefined;
   if (io.signal?.aborted) return stopped("Stopped. Nothing was ordered.");
   // What starts on this very computer needs a person who sits here. Where an agent opened this terminal, the lines for another window stand, as ever.
   const model = c.model, theirs = typedSpot(p).runs_on === "theirs", between = p.flags.get("between");
@@ -396,7 +412,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
     mute();
     say(marked(m.wait, says));
     io.err("");
-    const lent = lending((mine, heard) => road.start({ workspace_id: w.id, ...(count !== undefined && { count }), ...(typeof between === "string" ? { between } : c.card_hours && { longest: c.card_hours.longest }), model: p.words[1]!, ...(waits && { resumes: true as const }) }, mine, heard), io, say, waits);
+    const lent = lending((mine, heard) => road.start({ workspace_id: w.id, ...(count !== undefined && { count }), ...(typeof between === "string" ? { between } : c.card_hours && { longest: c.card_hours.longest }), model: p.words[1]!, ...(revision && { revision }), ...(waits && { resumes: true as const }) }, mine, heard), io, say, waits);
     opened.lent = { lent, shared };
     return lent;
   };
@@ -405,6 +421,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   const andKit = (r: Result): Promise<Result> | Result => sits ? kitAfter(r, endedHere(r, m), { io, say, ask, sure: d.sure ?? ((q, signal) => answeredYes(q, signal)), free: () => opened.keys(), run: d.run, fits: async () => here || (d.fits ?? kitFits)(r) }) : endedHere(r, m);
   if (c.open_order_id) {
     const id = c.open_order_id;
+    if (c.checked) say(checkedLines(c.checked, undefined, m).join("\n"));
     say(`${m.done} ${await during("Reading the open run", () => openRun(id, c, p, () => d.run(["run", id], inner)))}`);
     // It works on this very computer, and its window is gone: the same line brings it back.
     if (lend && stands?.what === "run" && stands.run === id && !stands.works) {
@@ -427,7 +444,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   }
   // Another run has this computer. That is said before a page is made that could not be used here.
   if (stands?.what === "run" && stands.run !== null) return { command: "optimize", data: { started: false, run_id: stands.run }, exit: "refused",
-    text: [...(stands.works ? [marked(m.wait, SAYS.works(stands.run, stands.away))] : [marked(m.wait, stands.stopped ? SAYS.unsaid(stands.run) : SAYS.waits(stands.run, stands.waits)), "", `  ${ownLine("connect", ...(stands.stopped ? ["--stop"] : []))}`, ""]), told(SAYS.another)].join("\n") };
+    text: [...checkedLines(c.checked, undefined, m), ...(stands.works ? [marked(m.wait, SAYS.works(stands.run, stands.away))] : [marked(m.wait, stands.stopped ? SAYS.unsaid(stands.run) : SAYS.waits(stands.run, stands.waits)), "", `  ${ownLine("connect", ...(stands.stopped ? ["--stop"] : []))}`, ""]), told(SAYS.another)].join("\n") };
   const wish = p.flags.get("answers") as AnswerRule | undefined;
   const key = JSON.stringify([w.id, p.words[1], ...typed]), kept = c.start_pending ? d.keep?.read() ?? null : null, same = kept?.key === key && kept.until_ms > now() ? kept : null;
   // The words typed are the same, and still what this check says of the rule for the answers can have changed since. The card names today's, so a page with another one is no page of this order.
@@ -436,12 +453,12 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   const known = c.start_pending && checked.human?.action === "start_run" ? checked.human.link : null, knownWait = checked.next?.find(n => n.argv.includes("--start-attempt"));
   const before = same && (rule === null || its === rule) ? same : known && knownWait ? { link: known, wait: knownWait } : null;
   // This sign-in prepared a page for exactly this before, and it is not known here any more, or it opens with another rule. Nobody signs in again for that:
-  // the dashboard has a Start page of its own. A press whose payment is open is an order on its way, and nobody is offered a second one beside it.
+  // the dashboard has a Start page of its own.
   if (!start && c.start_pending && !before) {
-    const paying = c.start_pending.waiting_for === "payment";
-    say(`${m.wait} ${paying ? "Start was pressed for this already, and its card payment is still open. Finish it on that page." : `A Start page for this is open already, from an earlier try. ${!same ? "If you still have that tab, press Start there."
-      : `It ${its ? `opens with the answers "${answersName(its)}"` : "names no rule for the answers"}, and this check says "${answersName(rule!)}".`}`}`);
-    return stopped(paying ? "Nothing more was ordered." : "Nothing was ordered. The Start page in the console takes this order too.");
+    if (c.checked) say(checkedLines(c.checked, undefined, m).join("\n"));
+    say(`${m.wait} A Start page for this is open already, from an earlier try. ${!same ? "If you still have that tab, press Start there."
+      : `It ${its ? `opens with the answers "${answersName(its)}"` : "names no rule for the answers"}, and this check says "${answersName(rule!)}".`}`);
+    return stopped("Nothing was ordered. The Start page in the console takes this order too.");
   }
   // It cannot start, or it needs something else first: the check says it whole, as ever.
   if (!start && !before) {
@@ -456,6 +473,7 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   // A model can fit even when this computer cannot be lent. Give the local reason before any invitation to Start.
   if (road && c.this_computer) {
     const { reason, says } = c.this_computer;
+    if (c.checked) say(checkedLines(c.checked, undefined, m).join("\n"));
     say(marked(m.going, lentBeside(says)));
     return { command: "optimize", data: { started: false, this_computer: c.this_computer }, exit: "refused",
       text: told(["root_user", "root"].includes(reason) ? ROOT_NEXT : MENDED.includes(reason) ? MEND_NEXT : SAYS.another) };
@@ -478,10 +496,11 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   const open = d.open ?? (url => openStart(url, env)), page = link;
   // The page can refuse before anything here is looked at. Now this computer, and only its code makes the page of use.
   // The line for another window names the same GPUs as the check.
-  const few = typeof named === "string" ? named : !road && here && theirs && p.flags.has("count") && typeof c.count === "number" ? await (d.few ?? gpusToLend)(c.count, env).catch(() => gpuForm(c.count)) : null;
-  const count = c.gpus_here?.asked ?? c.count, choice = few ?? (c.gpus_here ? gpuForm(count) : null);
+  const allOnly = sharedGpuFile();
+  const few = allOnly ? null : typeof named === "string" ? named : !road && here && theirs && p.flags.has("count") && typeof c.count === "number" ? await (d.few ?? gpusToLend)(c.count, env).catch(() => gpuForm(c.count)) : null;
+  const count = c.gpus_here?.asked ?? c.count, choice = allOnly ? null : few ?? (c.gpus_here ? gpuForm(count) : null);
   const choose = choice?.startsWith("N") ? chooseGpus(count) : "";
-  const connects = ownLine("connect", ...(typeof between === "string" ? ["--between", between] : []), ...(choice === null ? [] : ["--gpus", choice]), "--fetch-model", p.words[1]!), lent = road && lendNow(road, SAYS.first, count), otherComputer = [choose, SAYS.page(connects)].filter(Boolean).join(" ");
+  const connects = ownLine("connect", ...(typeof between === "string" ? ["--between", between] : []), ...(choice === null ? [] : ["--gpus", choice]), "--fetch-model", p.words[1]!, ...(revision ? ["--revision", revision] : [])), lent = road && lendNow(road, SAYS.first, count), otherComputer = [choose, SAYS.page(connects)].filter(Boolean).join(" ");
   if (lent && road) {
     await moving(shared, lent, SAYS.getting, lent.shown);
     // Start was pressed on an offer of before, which this start goes on with.
@@ -508,11 +527,28 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   quiet(`  ${link}`);
   if (!wait && !lent) return { command: "optimize", data: { started: null }, text: `Once you pressed Start, see the run:\n${ownLine("runs")}` };
 
-  let paying = false, away = false, refused = false, unpaid = false, seen = false, works: string | undefined;
-  const worksFor = (run: string | undefined): void => { const heard = run === works; works = run; if (run && !heard) beside(() => quiet(`  ${WORKS_SAY} See it at ${runPage(run)}`)); };
+  let paying = false, away = false, refused = false, seen = false, works: string | undefined, pressWhy: EndedWhy | undefined, opening: string | undefined;
+  const press = (reason: unknown, run?: string): void => {
+    const word = endedWhy(reason);
+    if (refused && pressWhy === word && works === run) return;
+    refused = true; paying = false; opening = undefined; works = run; pressWhy = word;
+    // Keep the full remedy above the moving line, even on a narrow terminal.
+    const say = run ? `${WORKS_SAY} See it at ${runPage(run)}\n${PAYMENT_PAGE}` : word && word !== "not_paid" ? endedSay(word) : null;
+    if (say) beside(() => quiet(fitHint(`  ${say}`, 78)));
+  };
+  const payment = (until?: string): void => {
+    if (until && opening !== until) beside(() => quiet(fitHint(`  ${openingSay(until)}`, 78)));
+    opening = until; paying = !until; refused = false;
+  };
   // Watched from the first second: whoever has the page open already, or opens the link by hand, is never waited for here.
   // Enter opens it. Until then this terminal reads the keys, so Ctrl-C comes from there.
-  const halt = new AbortController(), pressed = new AbortController(), found = new AbortController(), signal = AbortSignal.any([halt.signal, ...(io.signal ? [io.signal] : [])]), looks: Io = { ...inner, waitedMs: () => now() - began, signal: AbortSignal.any([signal, found.signal]), onEvent: e => { if (e.event === "start_refused") { refused = true; paying = false; unpaid = e.why === "not_paid"; worksFor(e.works_for as string | undefined); } else if (e.event === "start_waiting") refused = false; else if (e.event === "start_pressed") { refused = false; paying = true; } else if (e.event === "start_page_opened") seen = true; } };
+  const halt = new AbortController(), pressed = new AbortController(), found = new AbortController(), signal = AbortSignal.any([halt.signal, ...(io.signal ? [io.signal] : [])]);
+  const looks: Io = { ...inner, waitedMs: () => now() - began, signal: AbortSignal.any([signal, found.signal]), onEvent: e => {
+    if (e.event === "start_refused") press(e.why, e.works_for as string | undefined);
+    else if (e.event === "start_waiting") refused = false;
+    else if (e.event === "start_pressed") payment(e.waiting_for === "opening" ? e.tries_until_utc as string : undefined);
+    else if (e.event === "start_page_opened") seen = true;
+  } };
   if (opensHere) say("  Press Enter to open it in your browser.");
   void ask("", AbortSignal.any([signal, pressed.signal])).then(yes => {
     if (pressed.signal.aborted || signal.aborted) return;
@@ -540,9 +576,9 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   if (!lent) void (async () => {
     for (const over = AbortSignal.any([signal, pressed.signal]), since = now(); ;) {
       await minute(over, spreadMs(now() - since < 600_000 ? 60 : 300, true));
-      if (over.aborted) return;
+      if (over.aborted || opening) return;
       const open = await d.run(asking, { ...inner, signal: over }).then(r => (r.data as Checked).open_order_id, () => null);
-      if (over.aborted) return;
+      if (over.aborted || opening) return;
       if (open) { elsewhere = open; return found.abort(); }
     }
   })();
@@ -550,7 +586,11 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
   const began = now(), line = liveLine(io, { env }), time = () => { const s = Math.round((now() - began) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
   let end: Result | undefined;
   const pause = d.pause ?? ((ms: number, signal?: AbortSignal) => new Promise<void>(done => { const t = setTimeout(done, ms); signal?.addEventListener("abort", () => { clearTimeout(t); done(); }, { once: true }); }));
-  line.set(f => `${f} ${away ? "No connection right now. Still waiting" : refused ? unpaid ? "Not paid, so no order. You can press Start again" : works ? "Your computer is working on another run" : "The page refused that press and says why. You can press again there" : paying ? "Your payment is open on that page" : lent ? seen ? "The page is open" : "Waiting for Start" : `${seen ? "The page is open. " : ""}Waiting for you to press Start`}   ${time()}`, () => lent ? io.holds ?? "" : seen || (refused && (unpaid || works)) ? "Ctrl-C to leave" : "Ctrl-C stops waiting, not the page");
+  const waiting = () => away ? "No connection right now. Still waiting" : opening ? "RightNow is opening your run"
+    : refused ? pressWhy === "not_paid" ? "Not paid, so no order. You can press Start again" : works ? "Your computer is working on another run"
+    : pressWhy ? "Still checking the same request" : "The page refused that press and says why. You can press again there"
+    : paying ? "Your payment is open on that page" : lent ? seen ? "The page is open" : "Waiting for Start" : `${seen ? "The page is open. " : ""}Waiting for you to press Start`;
+  line.set(f => `${f} ${waiting()}   ${time()}`, () => lent ? io.holds ?? "" : seen || opening || (refused && (pressWhy || works)) ? "Ctrl-C to leave" : "Ctrl-C stops waiting, not the page");
   // A look at the page that ends for good ends no lending: its own offer hears the press too.
   const moved = (): boolean => !!lent && (lent.order() !== null || lent.ended() !== null), rest = (ms: number): Promise<unknown> => lent ? Promise.race([pause(ms, signal), lent.moved]) : pause(ms, signal);
   const heard = (): Promise<unknown> => Promise.race([lent?.moved, new Promise<void>(done => { if (signal.aborted) done(); else signal.addEventListener("abort", () => done(), { once: true }); })]);
@@ -567,12 +607,15 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
         away = true;
         await rest(pauseAfter(e, Math.min(60_000, 5_000 * ++lost)));
         if (elsewhere || moved() || (lent && signal.aborted)) break;
-        if (signal.aborted) return stopped(STILL_THERE);
+        if (signal.aborted) return stopped(opening ? OPENING_PAGE : STILL_THERE);
         continue;
       }
       away = false;
-      const x = end.data as { id?: string; start_state?: string; start_until?: string; waiting_for?: string; last_press?: string; works_for?: string; opened_at?: string };
-      paying = x.waiting_for === "payment"; unpaid = x.last_press === "not_paid"; refused = unpaid || x.last_press === "refused"; if (refused) worksFor(x.works_for); seen ||= x.opened_at !== undefined; until = x.start_until ? Date.parse(x.start_until) : until;
+      const x = end.data as { id?: string; start_state?: string; start_until?: string; waiting_for?: string; tries_until_utc?: string; last_press?: string; ended_why?: string; works_for?: string; opened_at?: string };
+      if (x.waiting_for) payment(x.tries_until_utc);
+      else if (x.last_press) press(x.ended_why ?? (x.last_press === "not_paid" ? "not_paid" : undefined), x.works_for);
+      else if (x.start_state === "pending") { paying = false; refused = false; opening = undefined; }
+      seen ||= x.opened_at !== undefined; until = x.start_until ? Date.parse(x.start_until) : until;
       next = end.next?.find(n => n.argv.includes("--wait")) ?? wait;
       if (x.id) lent?.paid();
       if (x.id || elsewhere || moved() || signal.aborted || (end.exit !== undefined && end.exit !== "network") || now() - began > DAY) break;
@@ -603,14 +646,15 @@ async function ordered(p: Parsed, io: Io, d: PersonDeps, opened: Open): Promise<
       if (changed?.length) say(`  ${changedSay(changed)}`);
       return await alongside(lent, road, run);
     }
-    if (lent.ended() || lent.stopping()) return await notLent(shared, lent, road, lent.stopping() ? STILL_THERE : otherComputer);
+    if (lent.ended() || lent.stopping()) return await notLent(shared, lent, road, opening ? OPENING_PAGE : lent.stopping() ? STILL_THERE : otherComputer);
     // Start may have taken the offer since the last poll, even on another page.
     lent.takeBack();
     await moving(shared, lent, SAYS.waiting, lent.moved);
     const late = lent.order();
     if (late) return await alongside(lent, road, late.id);
-    return await notLent(shared, lent, road, over || !end?.text ? SAYS.pageOver : end.text);
+    return await notLent(shared, lent, road, opening ? OPENING_PAGE : over || !end?.text ? SAYS.pageOver : end.text);
   }
+  if (!id && opening) return end && (end.data as { waiting_for?: string }).waiting_for === "opening" ? end : stopped(OPENING_PAGE);
   if (signal.aborted) return stopped(STILL_THERE);
   if (!id) return over ? stopped("The Start page ran out. The same line makes a new one. If you pressed Start in its last seconds, the run is here:\n" + ownLine("runs")) : end!;
   const [first, ...more] = mine ? [`Started. Run ${id}`] : await during("Reading the open run", () => foundRun(id, () => d.run(["run", id], inner)));

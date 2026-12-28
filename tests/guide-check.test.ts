@@ -112,12 +112,13 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
     });
     return { env: { RIGHTNOW_API_URL: `http://127.0.0.1:${server.port}` }, hits: () => n, stop: () => server.stop(true) };
   }
+  const skipSecond = async (ms: number) => { expect(ms).toBe(1000); };
   const failed = (p: Promise<unknown>): Promise<CliError> => p.then(() => { throw new Error("it did not fail"); }, (e: unknown) => e as CliError);
 
   test("an empty page is a guide that did not arrive, never a guide that differs, after one try again", async () => {
     const s = site(() => new Response("", { status: 200 }));
     try {
-      const e = await failed(checkGuide(s.env));
+      const e = await failed(checkGuide(s.env, undefined, skipSecond));
       // As any read whose answer was not complete (server, no cause): answer_lost is a change whose answer was cut off.
       expect([e.code, e.exit, e.data]).toEqual(["server", "network", undefined]);
       expect(e.message).toBe("The guide did not arrive whole from RightNow's site.");
@@ -132,7 +133,7 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
     for (const first of [new Response(null, { status: 503 }), new Response(null, { status: 429, headers: { "Retry-After": "1" } }), "reset" as const]) {
       const s = site((n) => (n === 0 ? first : new Response(WEB_GUIDE, { status: 200 })));
       try {
-        const r = await checkGuide(s.env);
+        const r = await checkGuide(s.env, undefined, skipSecond);
         expect(r.same).toBe(true);
         expect(s.hits()).toBe(2);
       } finally {
@@ -142,7 +143,7 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
     // Busy every time: one try again, then the site's status, never a guide that differs.
     const s = site(() => new Response(null, { status: 503 }));
     try {
-      const e = await failed(checkGuide(s.env));
+      const e = await failed(checkGuide(s.env, undefined, skipSecond));
       expect([e.code, e.data]).toEqual(["server", { status: 503 }]);
       expect(s.hits()).toBe(2);
     } finally {
@@ -174,7 +175,7 @@ describe("rightnow guide --check on a network that drops, is busy or inspects HT
         ? new Response(null, { status: before, headers: { "Retry-After": "1" } })
         : new Response(null, { status: after, headers: { "Retry-After": String(delay) } }));
       try {
-        const e = await failed(checkGuide(s.env));
+        const e = await failed(checkGuide(s.env, undefined, skipSecond));
         expect([e.code, e.exit, e.data]).toEqual(["server", "network", { status: after, retry_after_s: delay }]);
         expect(e.hint).toContain(`Wait ${delay} ${delay === 1 ? "second" : "seconds"} before checking the website again.`);
         expect(e.hint).toContain("rightnow guide --json");

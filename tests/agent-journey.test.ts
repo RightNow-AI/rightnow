@@ -21,8 +21,8 @@ import { personWait } from "./person-wait.ts";
 
 /**
  * An agent's whole journey, as one that trusts nothing but the answers would take it: a check with two GPU types and a
- * target, then only the step each answer names (human.after_they_pressed beside a page to show, else next[0]), until a ready kit names its step: the pull on a machine that serves kits,
- * else the deploy for the Linux machine with the GPUs, which is the guide's own line. Then that deploy line on machines
+ * target, then only the step each answer names (human.after_they_pressed beside a page to show, else next[0]), until a ready kit names
+ * the guide's own deploy line for the Linux machine with the GPUs. Then that deploy line on machines
  * that cannot serve the kit, which must end with exit 8 and name nothing to
  * run again. Everything runs against tests/fake-api.ts: the commands that only talk to RightNow as the binary runs them
  * (src/main.ts, --json), the kit's own steps in process, since only the test key signs the stand-in's kit and the
@@ -149,8 +149,7 @@ const READY = { state: "confirmed", waiting_on: "none", kit_state: "payment_pend
 
 describe("an agent that follows only next[] (check to a ready kit, then deploy where it cannot serve)", () => {
   test("every next runs as it is, the order is the body checked, a ready kit names deploy for the GPU machine, and deploy ends with exit 8 and nothing to run again", async () => {
-    // The binary reads the machine the tests run on: the step that takes a ready kit is its pull on a Linux machine with
-    // a GPU, and anywhere else the deploy for the Linux machine with the GPUs (src/core/agent.ts servesKits).
+    // The run names deploy first and marks it for another machine only where needed.
     const gpuHere = servesKits();
     api.kits.set(ID, makeKit(ID, stdFiles(ID)));
     const answers = [PAY, MEASURING, MEASURING, READY];
@@ -184,8 +183,7 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     // A step the person has to see something for first stands in the human block, any other in next.
     const following = (doc: Doc) => doc.human?.after_they_pressed ? personWait(doc) : doc.next?.[0];
     for (let n = following(doc); n; n = following(doc)) {
-      // A ready kit on a machine that cannot serve it: the next step is deploy, stated for the Linux machine with the
-      // GPUs (the run's text says so). The agent stops here and goes there.
+      // Stop at the handoff. The person chooses whether to download and check the kit.
       if (n.tool === "rightnow_deploy") {
         deployNext = n;
         break;
@@ -205,7 +203,7 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
       expect(ran.length).toBeLessThan(10);
     }
     // The order names the one wait line, until done: one wait follows the run from the person's payment to its ready kit.
-    expect(ran.map((r) => r.tool)).toEqual(["rightnow_check", "rightnow_optimize", "rightnow_run", ...(gpuHere ? ["rightnow_kit_pull", "rightnow_kit_check"] : [])]);
+    expect(ran.map((r) => r.tool)).toEqual(["rightnow_check", "rightnow_optimize", "rightnow_run"]);
     expect(ran[1]!.doc.next).toBeUndefined();
     const view = "https://www.rightnowai.co/dashboard/ws_console1/optimizations/" + ID;
     expect(ran[1]!.doc.human?.link).toBe(view);
@@ -238,17 +236,16 @@ describe("an agent that follows only next[] (check to a ready kit, then deploy w
     const download = { id: ID, "expect-kit": "kit_" + ID, "no-send": true, "workspace-id": "ws_test01" };
     expect(ran[2]!.doc.next?.[0]?.arguments).toMatchObject(download);
     expect(ran[2]!.doc.next?.[0]?.argv.slice(-6)).toEqual(line.slice(-6));
+    expect(deployNext).toEqual({ argv: line, tool: "rightnow_deploy", arguments: download, ...(!gpuHere && { run_on: "the Linux machine with the GPUs" }) });
+    expect(existsSync(kitDir)).toBe(false);
+    // Download alone remains an option. It does not start a check on the GPUs.
     if (gpuHere) {
-      // A ready kit, pulled into ~/rightnow/RUN and checked as signed. The check's machine cannot run it, so kit check
-      // names the one step on the machine that can.
-      expect(ran[3]!.doc.data).toMatchObject({ run_id: ID });
+      doc = await step(ran[2]!.doc.next![1]!.argv);
+      expect(doc.data).toMatchObject({ run_id: ID });
+      doc = await step(doc.next![0]!.argv);
       expect(existsSync(kitDir)).toBe(true);
       expect(doc.data).toMatchObject({ run_id: ID, runs_here: false });
       expect(doc.next?.map((n) => [n.tool, n.run_on])).toEqual([["rightnow_deploy", "the Linux machine with the GPUs"]]);
-    } else {
-      // Nothing was pulled into this machine: the ready kit's next is the guide's own deploy line, for the GPU machine.
-      expect(deployNext).toEqual({ argv: line, tool: "rightnow_deploy", arguments: download, run_on: "the Linux machine with the GPUs" });
-      expect(existsSync(kitDir)).toBe(false);
     }
     const asked = api.seen.length;
     const hits = api.archiveHits;

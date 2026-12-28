@@ -1,3 +1,5 @@
+import { GB } from "./core/size.ts";
+
 /**
  * How much disk the finished kit's own start on the person's computer needs, and how much the computer was given. RightNow
  * says both in bytes, in three places: at an offer, beside a place of a check, and at a run's end. Read whole or not at all:
@@ -11,7 +13,7 @@ export function diskShort(v: unknown): DiskShort | null {
 }
 /** A whole number of bytes that a look needs, as the catalog names it for a card. Anything else is nothing said. */
 export const lookDisk = (v: unknown): number | undefined => (bytes(v, 1) ? v : undefined);
-/** In GB of 10^9: what is needed rounded up, what was given rounded down, so that nobody frees too little and the two never read the same. */
-export const needsGb = (d: Pick<DiskShort, "needs_bytes">): number => Math.ceil(d.needs_bytes / 1e9);
+/** In GB: what is needed rounded up, what was given rounded down, so that nobody frees too little and the two never read the same. */
+export const needsGb = (d: Pick<DiskShort, "needs_bytes">): number => Math.ceil(d.needs_bytes / GB);
 /** Of a computer that somebody lent, as the reader has it: "your machine". */
-export const diskShortSay = (d: DiskShort): string => `The last start of the finished kit needs ${needsGb(d)} GB of free disk on your machine, and it was given ${Math.floor(d.given_bytes / 1e9)} GB`;
+export const diskShortSay = (d: DiskShort): string => `The last start of the finished kit needs ${needsGb(d)} GB of free disk on your machine, and it was given ${Math.floor(d.given_bytes / GB)} GB`;

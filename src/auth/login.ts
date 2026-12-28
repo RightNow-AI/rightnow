@@ -1,5 +1,5 @@
 import { call, isLoopback, requestClosed, spreadMs } from "../api/client.ts";
-import { CliError, writeLast } from "../core/errors.ts";
+import { CliError, isBlockedHere, writeLast } from "../core/errors.ts";
 import { barePage, OFF_SITE_STEP, SITE_ORIGIN } from "../core/human.ts";
 import { humanLoginLine, nextLine, nextStep, type Next } from "../core/output.ts";
 import { CLIENT_ID, endedSignIn, holdStops, issue, refusedPair, replacedSignIn, REQUEST_SCOPE, revoke, revokeReplaced, saveIfOurs, SIGN_IN_AGAIN, toCredentials, type Admit, type Env, type Stands } from "./session.ts";
@@ -123,6 +123,9 @@ function recheck(prior: Pending, base: string): DevicePending | null {
   }
 }
 
+/** A code with no more than this left is never picked up: nobody can read, type and approve it in that time. */
+export const LAST_SECONDS_MS = 15_000;
+
 /**
  * The device code this machine already waits on for `base`, `scope` and `workspace` (login --workspace; null: none),
  * while it has more than 15 s left: the next login picks it up. A saved code that fails its checks (a page off
@@ -140,7 +143,14 @@ export function pendingHere(base: string, env: Env, now = Date.now(), scope: Sig
     store.clearPending(env);
     return null;
   }
-  return ok.scope === scope && (ok.workspace ?? null) === workspace && Date.parse(ok.expires_utc) - now > 15_000 ? ok : null;
+  return ok.scope === scope && (ok.workspace ?? null) === workspace && Date.parse(ok.expires_utc) - now > LAST_SECONDS_MS ? ok : null;
+}
+
+/** The code that this machine waits on for the same address, scope and workspace, one that ran out too: a sign-in clears its record. */
+export function codeHere(base: string, env: Env, scope: SignInScope, workspace: string | null, now = Date.now()): "stands" | "ran_out" | null {
+  const prior = store.readPending(env);
+  if (prior === null || "method" in prior || prior.api !== base || scopeOf(prior) !== scope || (prior.workspace ?? null) !== workspace) return null;
+  return Date.parse(prior.expires_utc) - now > LAST_SECONDS_MS ? "stands" : "ran_out";
 }
 
 /**
@@ -288,7 +298,7 @@ export interface LoginChoice {
   renew?: boolean;
   method?: "device" | "no-browser";
 }
-type PollOptions = LoginChoice & { admit?: Admit; workspace?: string | null; onPending?: () => void };
+type PollOptions = LoginChoice & { admit?: Admit; workspace?: string | null; onPending?: () => void | Promise<void> };
 
 /** Build a fresh login only after approval. Never reuse a pending page's timer or label. */
 export function loginRetry({ method, renew }: LoginChoice, request: boolean, workspace?: string | null) {
@@ -358,7 +368,8 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
     // moment rarely loses the sign-in. A folder that will not do is said by the save itself.
     try {
       store.prepareSave(env);
-    } catch {
+    } catch (e) {
+      if (isBlockedHere(e)) throw e;
       // the save checks it again, and says why
     }
     const release = holdStops(env);
@@ -464,7 +475,12 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
   for (;;) {
     if (signal?.aborted) return { state: "pending", pending: { ...pending, interval } };
     if (wait) {
-      if (clock.now() + interval * 1000 > until) break;
+      const remaining = until - clock.now();
+      if (interval * 1000 > remaining) {
+        // Do not poll early or hand a host the wait again before its time is up.
+        if (remaining > 0 && until < expires && reached) await pause(clock, remaining, signal);
+        break;
+      }
       await pause(clock, interval * 1000, signal);
       if (signal?.aborted) return { state: "pending", pending: { ...pending, interval } };
     }
@@ -484,7 +500,7 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
       continue;
     }
     if (typeof a !== "string") return a;
-    if ((a === "authorization_pending" || a === "slow_down") && clock.now() < expires - 1000) o.onPending?.();
+    if ((a === "authorization_pending" || a === "slow_down") && clock.now() < expires - 1000) await o.onPending?.();
     if (a === "authorization_pending") continue;
     if (a === "slow_down") {
       interval = Math.min(60, interval + 5);
@@ -509,7 +525,8 @@ async function pollCode(base: string, env: Env, s: Started, waitS: number, clock
 
 /** How long to pause after a poll that got no answer, or null when waiting cannot help. A pause RightNow asked for is spread, never shorter. */
 function blipMs(e: unknown, intervalMs: number): number | null {
-  if (!(e instanceof CliError) || !["network", "server", "rate_limited"].includes(e.code)) return null;
+  // Without any network for as long as it runs, a poll has nothing to wait for. A network that was only away comes back.
+  if (!(e instanceof CliError) || (isBlockedHere(e) && e.retry === false) || !["network", "server", "rate_limited"].includes(e.code)) return null;
   const cause = e.data?.cause;
   if (cause === "tls" || cause === "redirect" || cause === "proxy") return null;
   const asked = e.data?.retry_after_s;

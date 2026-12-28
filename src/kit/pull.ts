@@ -4,11 +4,15 @@ import { open as openAsync } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { answeredNo, causeOf, isLoopback, retryAfterS, upgradeAdvice, USER_AGENT } from "../api/client.ts";
 import { sleep } from "../core/clock.ts";
-import { CliError, forRun, localWriteReason, usage, writeLast } from "../core/errors.ts";
+import { CliError, forRun, localWriteReason, usage, windowsNameTooLong, writeLast } from "../core/errors.ts";
+import { noKey } from "../core/read-workspace.ts";
 import { pathArg } from "../core/files.ts";
 import { throughProxy } from "../core/network-env.ts";
+import { AGENT_SAYS_MS } from "../core/agent-wait.ts";
 import { event, shellQuote, type Io } from "../core/output.ts";
-import { colourOn, marks, paintLines } from "../core/style.ts";
+import { liveLine, motionOn, STDERR, type LiveLine, type LiveTerminal, type Ticker } from "../core/live.ts";
+import { GB } from "../core/size.ts";
+import { marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { authed, isKitKey, type Session } from "../auth/session.ts";
 import { ownerOnlyFolder, withOneUser } from "../auth/store.ts";
@@ -61,46 +65,78 @@ export function gpuNamed(name: string, kind: string): boolean {
 
 /** A download's size as a person reads it: kB under a megabyte, then MB, then GB, one decimal. */
 function sizeText(bytes: number): string {
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  if (bytes >= GB) return `${(bytes / GB).toFixed(1)} GB`;
   if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
   return `${bytes > 0 ? Math.max(1, Math.round(bytes / 1e3)) : 0} kB`;
 }
 
-/** Back to the start of the line and erase it, so the line is drawn again where it is: a terminal only. Never a row up. */
-const REDRAW = "\r\u001b[2K";
-
-/** Where a terminal's progress line is drawn: stderr itself, with no newline added, and its width when it is known. */
-export interface ProgressTerminal {
-  write(s: string): void;
-  columns(): number | undefined;
-}
-
-const STDERR: ProgressTerminal = {
-  write: (s) => {
-    process.stderr.write(s);
-  },
-  columns: () => process.stderr.columns,
-};
-
 /**
- * The download's progress callback, `end`: a line still drawn on the terminal is finished with its newline, and
+ * The download's progress callback, `end`: a line still drawn on the terminal is left as it stands, and
  * `stalled`: a try brought almost nothing for a while, so it is dropped and the download is tried again.
  */
 export type DownloadProgress = ((done: number, total: number) => void) & { end(): void; stalled(): void };
 
+/** The speed is that of the last ten seconds, counted anew each second, so that its number can be read. */
+const SPEED_OVER_MS = 10_000, SPEED_EACH_MS = 1_000, SAMPLE_MS = 250;
+/** How long the bytes have to come before their speed says when it is done, and the longest that is worth saying. */
+const LEFT_AFTER_MS = 5_000, LEFT_MAX_S = 100 * 3_600;
+/** The speed of a download from when its bytes came. What lay here before the first call was never fetched, so it counts for nothing. */
+function speedOf(now: () => number) {
+  let seen: { at: number; done: number }[] = [], counted = -Infinity, rate: number | null = null;
+  const reset = (): void => { seen = []; counted = -Infinity; rate = null; };
+  return {
+    reset,
+    add(done: number): void {
+      const at = now(), last = seen.at(-1);
+      // Fewer bytes than before: this try began again.
+      if (last && done < last.done) reset();
+      // The first one stays as it is: the speed is counted from it.
+      if (seen.length > 1 && at - seen.at(-2)!.at < SAMPLE_MS) seen[seen.length - 1] = { at, done };
+      else seen.push({ at, done });
+    },
+    /** Bytes a second, or null while nothing comes or too little time went by. */
+    rate(): number | null {
+      const at = now();
+      if (at - counted < SPEED_EACH_MS) return rate;
+      while (seen.length > 1 && at - seen[0]!.at > SPEED_OVER_MS) seen.shift();
+      const first = seen[0], last = seen.at(-1), ms = first ? at - first.at : 0;
+      if (ms < SPEED_EACH_MS) return rate;
+      counted = at;
+      return (rate = last!.done > first!.done ? (last!.done - first!.done) / (ms / 1_000) : null);
+    },
+    /** Seconds until `rest` bytes are here, or null while the speed is too young to say it. */
+    left(rest: number): number | null {
+      const by = this.rate(), s = by !== null && now() - seen[0]!.at >= LEFT_AFTER_MS ? rest / by : Infinity;
+      return s <= LEFT_MAX_S ? s : null;
+    },
+  };
+}
+/** Seconds as a person reads them ahead: steps of 5 s, then whole minutes, then whole hours. */
+const leftWords = (s: number): string => `~${s <= 55 ? `${Math.max(5, Math.ceil(s / 5) * 5)} s` : s < 5_400 ? `${Math.ceil(s / 60)} min` : `${Math.round(s / 3_600)} h`} left`;
+
 /**
  * A download's progress for `io`: one {event:"download", percent} each 10% (under --json on stderr, over MCP a progress
- * notification). A person reads one line on stderr. On a terminal it is drawn again in place as the bytes come (a
- * carriage return and an erased line, cut to the terminal's width so it never wraps), and it ends with the done mark
- * and its newline; `end` finishes a line left open, so no other line is ever printed onto it. In a pipe it is written
- * once, when the download starts, with no escape code.
+ * notification). A person reads one line on stderr. On a terminal it moves (core/live.ts): how much is here, how long it still
+ * takes and how fast it comes, the last ones left out first where the window is narrow. It ends as a line that stays, and `end`
+ * leaves one that is still open as it stands. In a pipe and for an agent it is written when the download starts, and in
+ * a long one again every four minutes, with no escape code.
  */
-export function downloadEvents(io: Io, term: ProgressTerminal = STDERR): DownloadProgress {
+export function downloadEvents(io: Io, term: LiveTerminal = STDERR, o: { env?: Record<string, string | undefined>; ticker?: Ticker; now?: () => number } = {}): DownloadProgress {
   let shown = -1;
   // The stalls of this download so far: each stall event counts them, so each is one of its own.
   let stalls = 0;
-  let drawn = -1;
-  let open = false;
+  let told = false, line: LiveLine | null = null, here = 0, all = 0, wrote = 0;
+  const env = o.env ?? process.env, now = o.now ?? (() => performance.now()), speed = speedOf(now);
+  const parts = (): string[] => [`Downloading the kit${all > 0 ? `  ${Math.min(100, Math.floor((here / all) * 100))}%` : ""}`, all > 0 ? `${sizeText(here)} of ${sizeText(all)}` : sizeText(here)];
+  const moving = (sign: string): string => {
+    const rate = speed.rate(), left = all > here ? speed.left(all - here) : null, says = [`${sign} ${parts()[0]}`, parts()[1]!, ...(left === null ? [] : [leftWords(left)]), ...(rate === null ? [] : [`${sizeText(rate)}/s`])];
+    // Half of a number is another number, so each part stands whole or not at all.
+    for (const width = term.columns(); width !== undefined && says.length > 1 && Bun.stringWidth(says.join("  ")) >= width;) says.pop();
+    return says.join("  ");
+  };
+  /** The moving line goes, and the words that stay take its place. */
+  const leave = (says: string): void => { line?.stop(); line = null; io.err(says); };
+  const asItStands = (): void => { if (line) leave(`${marks(env).going} ${parts().join("  ")}`); };
   const on = (done: number, total: number) => {
     const pct = total > 0 ? Math.floor((done / total) * 10) * 10 : 0;
     if (pct !== shown) {
@@ -108,41 +144,33 @@ export function downloadEvents(io: Io, term: ProgressTerminal = STDERR): Downloa
       event(io, { event: "download", percent: pct });
     }
     if (io.json) return;
-    const m = marks();
-    const live = io.tty?.err === true && process.env.TERM !== "dumb";
-    if (!live) {
-      if (drawn < 0) io.err(`${m.going} Downloading the kit, ${sizeText(total)}`);
-      drawn = 0;
+    if (!motionOn(io, env, term)) {
+      [here, all] = [done, total];
+      if (told && now() - wrote < AGENT_SAYS_MS) return;
+      io.err(`${marks(env).going} ${told ? parts().join("  ") : `Downloading the kit, ${sizeText(total)}`}`);
+      [told, wrote] = [true, now()];
       return;
     }
-    const whole = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
-    if (whole === drawn) return;
-    const finished = whole >= 100;
-    const line = finished ? `${m.done} Downloaded the kit, ${sizeText(total)}` : `${m.going} Downloading the kit  ${whole}%  ${sizeText(done)} of ${sizeText(total)}`;
-    // Cut to one character under the terminal's width: a line that wrapped would leave its first row behind.
-    const width = term.columns();
-    const fit = width !== undefined && width > 1 && line.length >= width ? line.slice(0, width - 1) : line;
-    term.write(`${drawn < 0 ? "" : REDRAW}${paintLines(fit, colourOn(true))}${finished ? "\n" : ""}`);
-    open = !finished;
-    drawn = whole;
+    if (told && here === done && all === total) return;
+    [here, all] = [done, total];
+    speed.add(done);
+    if (total > 0 && done >= total) {
+      told = true;
+      return leave(`${marks(env).done} Downloaded the kit, ${sizeText(total)}`);
+    }
+    told = false;
+    if (!line) (line = liveLine(io, { env, term, ...(o.ticker && { ticker: o.ticker }) })).set(moving);
   };
   return Object.assign(on, {
-    end: () => {
-      if (!open) return;
-      open = false;
-      term.write("\n");
-    },
+    end: asItStands,
     stalled: () => {
       stalls++;
       event(io, { event: "download_stalled", stalls });
       if (io.json) return;
-      // A line still drawn in place ends first, and the next one is drawn on a line of its own.
-      if (open) {
-        open = false;
-        drawn = -1;
-        term.write("\n");
-      }
-      io.err(`${marks().going} The kit download stalled, so it is tried again.`);
+      // The line that moves goes first, and the next try has one of its own, with a speed of its own.
+      asItStands();
+      speed.reset();
+      io.err(`${marks(env).going} The kit download stalled, so it is tried again.`);
     },
   });
 }
@@ -174,6 +202,7 @@ export const EXPECT_KIT_PARAM = {
 } as const;
 
 export function checkExpectedKit(id: string | undefined): void {
+  if (typeof id === "string") noKey("expect-kit", id);
   if (id !== undefined && (typeof id !== "string" || id === "KIT_ID" || !ID.test(id))) {
     throw usage("--expect-kit needs the exact kit ID returned by the run.");
   }
@@ -1136,10 +1165,15 @@ const KIT_ANSWER_MAX = kitAnswerMax(MANIFEST_MAX);
 
 const notFolder = () => usage("--dir names a file, not a folder.", "Give --dir the path of a folder, or of a new folder to make. No part of it may be a file.");
 
+const tooLong = () => new CliError("local_write", "The folder name is too long to create.", "machine",
+  "Choose a shorter path with --dir.", { data: { reason: "not_writable" } });
+
 /** The folders on the way to `dir` that are not there yet, the deepest first. */
 export function foldersToMake(dir: string): string[] {
   const missing: string[] = [];
-  for (let at = resolve(pathArg(dir)); !existsSync(at) && dirname(at) !== at; at = dirname(at)) missing.push(at);
+  const full = resolve(pathArg(dir));
+  if (windowsNameTooLong(full)) throw tooLong();
+  for (let at = full; !existsSync(at) && dirname(at) !== at; at = dirname(at)) missing.push(at);
   return missing;
 }
 /** A pull that brought nothing leaves no folder of its own behind. rmdir takes an empty folder and nothing else. */
@@ -1162,6 +1196,7 @@ function preparePullFolder(dir: string, shared: boolean | undefined, owner: Owne
   } catch (e) {
     const code = (e as { code?: string }).code;
     if (code === "EEXIST" || code === "ENOTDIR") throw notFolder();
+    if (code === "ENAMETOOLONG") throw tooLong();
     if (code === "ENOENT") throw usage("--dir is on a drive or folder that is not there.", "Nothing was downloaded. Connect it, or choose another folder with --dir.");
     throw e;
   }

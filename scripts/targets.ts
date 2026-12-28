@@ -4,6 +4,12 @@ import { OPENING } from "../src/opening.ts";
 import { TARGETS } from "../src/core/platform-targets.ts";
 export { TARGETS };
 
+// Sign and notarize the Mac programs before signing the release.
+// Set to true once sign-mac.ts --try succeeds with the real certificate.
+// The public smoke turns with it: its macos job (public/.github/workflows/smoke-release.yml) then starts the arm64
+// program on macos-15 and the x64 one on macos-15-intel. tests/release-signer.test.ts holds the two together.
+export const MAC_SIGNED = false;
+
 /**
  * The flags every release binary is compiled with (build.ts), after `bun build --compile`. A compiled Bun binary loads
  * .env, bunfig.toml, tsconfig.json and package.json from the folder it runs in unless told not to: a customer's project
@@ -70,11 +76,10 @@ export const placeOf = (file: string): string => (file === "launcher.cjs" ? "npm
 
 export const binaryName = (platform: string): string => `rightnow-${platform}${platform.startsWith("windows") ? ".exe" : ""}`;
 /**
- * The packed twins a release lists from the one after 2.6.31 (scripts/packed.ts), all or none. The two Mac programs have
- * none yet: Apple's signature goes into them after the build, so theirs can only be packed after that step.
+ * Every program has a packed twin (scripts/packed.ts). Signing the Mac programs after the build replaces their twins too.
  */
 export const packedName = (file: string): string => `${file}.gz`;
-export const PACKED: readonly string[] = Object.keys(TARGETS).filter((t) => !t.startsWith("darwin-")).map(binaryName);
+export const PACKED: readonly string[] = Object.keys(TARGETS).map(binaryName);
 export const PACKED_FILES: readonly string[] = PACKED.map(packedName);
 /** Every file a build's SHA256SUMS lists, in the order the origin check is given them. */
 export const RELEASE_NAMES: readonly string[] = [...Object.keys(TARGETS).map(binaryName), "THIRD-PARTY-NOTICES.txt", GUIDE_FILE, BOM_FILE, ...INSTALLER_FILES, ...TOOL_FILES, ...ROAD_FILES, ...PACKED_FILES];

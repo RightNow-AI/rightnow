@@ -20,18 +20,24 @@ const amount = (v: unknown, min = 1): v is number => typeof v === "number" && Nu
 
 export interface PaysAtStart { balance_cents: number; card_cents: number }
 
-/** A balance can exceed the total. Never fill in a missing amount from the other one. */
+/**
+ * A balance can exceed the total. Never fill in a missing amount from the other one: two amounts that stay under the total are no answer,
+ * with one exception that RightNow means. Its card is then 0: a card pays none of what is missing, and the Start page says what does.
+ */
 export function readPaysAtStart(value: unknown, total: number | null): PaysAtStart | null {
   if (total === null || !value || typeof value !== "object" || Array.isArray(value)) return null;
   const { balance_cents, card_cents } = value as Record<string, unknown>;
-  if (!amount(balance_cents, 0) || !amount(card_cents, 0) || balance_cents + card_cents < total) return null;
+  if (!amount(balance_cents, 0) || !amount(card_cents, 0) || (card_cents > 0 && balance_cents + card_cents < total)) return null;
   return { balance_cents, card_cents };
 }
 
 export function paysAtStart({ pays_at_start, at_most_cents: total }: { pays_at_start?: PaysAtStart; at_most_cents?: number | null }): string | undefined {
   if (!pays_at_start || total == null) return;
   const { balance_cents, card_cents } = pays_at_start;
-  if (card_cents === 0) return "Your balance covers it.";
+  if (card_cents === 0 && balance_cents >= total) return "Your balance covers it.";
+  // No way to pay the rest is named here: it can be a transfer that is under way, and only the page knows which are open.
+  if (card_cents === 0) return balance_cents === 0 ? "Your balance pays none of it now. The Start page says how it can be paid."
+    : `Your balance pays ${usd(balance_cents)} of it now. The Start page says how the rest can be paid.`;
   // A card pays a least amount, so both together can be more than the total.
   if (balance_cents + card_cents > total) return balance_cents === 0
     ? `You pay ${usd(card_cents)} by card at Start. What is over this total stays on your balance.`

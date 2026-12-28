@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { agentContinuePromptTemplate, agentPromptTemplate, agentReviewPromptTemplate } from "../scripts/agent-prompt.ts";
 import { buildCatalog } from "../scripts/catalog.ts";
 import { scanFigures } from "../scripts/words.mjs";
-import { CLI_PATH, GUIDE, START_PROMPT } from "../src/agent/text.ts";
+import { CLI_PATH, GUIDE, MCP_GUIDE, MCP_PAGE, NEVER, PAGE, pathStep, SHORT_PROMPT, START_PROMPT, WEB_GUIDE } from "../src/agent/text.ts";
+import { part as ownGuide } from "../src/own/guide.ts";
 import { guideRequest } from "../src/agent/mcp-guide.ts";
 import { COMMANDS, type Command } from "../src/commands.ts";
 import { toError } from "../src/api/client.ts";
@@ -249,11 +250,11 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
 
   test("Yours today names the engine it was measured on with its own flags, and the kit's engine only when the person names it (U22)", () => {
     expect(GUIDE).toContain("--today-engine ENGINE --today-engine-version VERSION` when you measured");
-    expect(GUIDE).toContain("Leave `--engine` and `--preference` out: RightNow picks the engine, and Start cannot carry another one today, in the console neither. Never ask about it.");
+    expect(GUIDE).toContain("Leave `--engine` and `--preference` out. RightNow picks the engine. Never ask about it.");
     // The goal is one plain question, and only where RightNow's own list has goals to choose from. No text of an agent names one for every model.
     for (const line of ["What a run makes faster is data.goal_says of the check. Only where `rightnow catalog --json` has data.focus_offered, ask one question, unless they said it already: \"What has to be fast?\"", "Where it has none, never ask about a goal."]) expect(GUIDE).toContain(line);
     for (const [name, text] of Object.entries(TEXTS)) expect(text, name).not.toMatch(/the goal is speed (?:for each|per) user/i);
-    expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured and have explicit permission to share the measurements. Give engine only when the person names the engine the kit is for.");
+    expect(INSTRUCTIONS).toContain("today-engine and today-engine-version (as rightnow_detect read them) when you measured and have explicit permission to share the measurements. Omit engine. RightNow picks it.");
     for (const [name, text] of Object.entries(TEXTS)) {
       if (/yours-today/.test(text)) expect(text, name).toMatch(/today-engine/);
       expect(text, name).not.toMatch(/--yours-today[^.]*--engine ENGINE/);
@@ -286,17 +287,35 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
   });
 });
 
+test("each guide starts a requested sign-in without a preliminary question or a second turn", () => {
+  const guides = { ...TEXTS, MCP_GUIDE, NEVER,
+    normal: pathStep(2)!, tools: pathStep(2, true)!, own: ownGuide(), skill: skillBody() };
+  // Where prepare leads, it signs in by itself: they only hand on its link or code with the one sentence.
+  const led = { PAGE, MCP_PAGE, WEB_GUIDE, SHORT_PROMPT, START_PROMPT };
+  for (const [name, text] of Object.entries({ ...guides, ...led })) {
+    expect(text, name).toContain("Press Authorize only if you asked me for this just now.");
+    if (name in led) expect(text, name).toMatch(/with next[,:]? (?:the page has opened[,:] )?(?:run (?:it|next)|run it unchanged) .*?in the same turn.*?without next.*?end your turn.*?data\.resume/is);
+    else {
+      expect(text, name).toMatch(/say (?:only )?(?:its )?human\.say\b/);
+      expect(text, name).not.toContain("A page opens now");
+      expect(text, name).toMatch(/rightnow[ _]whoami/);
+    }
+    expect(text, name).not.toMatch(/(?:shall|may|can) I (?:start (?:the )?(?:RightNow )?sign-in|sign (?:you )?in)|tell me (?:once|when).*Authoriz|(?:once|when) they say (?:that )?they pressed Authorize|(?:login|sign-in)[^.\n]*show_first|While data\.state is pending[^.\n]*(?:end your turn|show_first)/i);
+  }
+});
+
 describe("agent entry points keep browser review on the existing sign-in", () => {
   test("the agent checks the workspace before asking the owner for a new sign-in", () => {
     let ordering = 0;
-    for (const [name, text] of Object.entries(TEXTS)) {
+    // The pasted prompt begins with prepare, which asks for a sign-in by itself. The guide behind it is held here.
+    for (const [name, text] of Object.entries({ ...TEXTS, prompt: START_WAY.slice(START_PROMPT.length) })) {
       if (!/rightnow optimize|rightnow_optimize/.test(text)) continue;
       ordering++;
       const first = text.match(/rightnow login[^\n]*|rightnow_login[^\n]*/)?.[0] ?? "";
       const identity = text.search(/rightnow(?: |_)whoami/);
       expect(identity, name).toBeGreaterThanOrEqual(0);
       expect(identity, name).toBeLessThan(text.indexOf(first));
-      expect(text.slice(0, text.indexOf(first)), name).toContain("data.can_request");
+      expect(text, name).toContain("data.can_request");
       expect(first, name).toMatch(/^(rightnow login --json|rightnow_login and include workspace)/);
       expect(text, name).toContain("even when data.can_request is false");
       expect(text, name).toContain("Only a direct submission requires data.can_request true");
@@ -329,14 +348,15 @@ describe("one waiting rule for a run's end, in every text that names the wait", 
     agent_continue_prompt: TEXTS.agent_continue_prompt!,
   };
 
-  test("a background wait names no time limit of its own, and a foreground one is --timeout 300 twice: 10 minutes in all", () => {
-    expect(2 * 300).toBe(MCP_RUN_WAIT_MAX_S);
+  test("a background wait names no time limit of its own, and a foreground one is --timeout 240 twice: 10 minutes in all with what stands around them", () => {
+    // Some agents end a command after five minutes, so one wait is shorter than that.
+    expect(2 * 240).toBeLessThanOrEqual(MCP_RUN_WAIT_MAX_S);
     for (const [name, text] of Object.entries(waits)) {
       expect(text, name).toContain("10 minutes in all");
       expect(text, name).not.toMatch(/86400|86 400|24 hours/);
       for (const m of text.matchAll(/--wait --until done((?: --[a-z-]+(?: [0-9]+)?)*)/g)) {
         const timeout = /--timeout ([0-9]+)/.exec(m[1]!)?.[1];
-        if (timeout !== undefined) expect(timeout, `${name}: ${m[0]}`).toBe("300");
+        if (timeout !== undefined) expect(timeout, `${name}: ${m[0]}`).toBe("240");
       }
     }
     // Over MCP the same bound, with no call left to run without end.
@@ -491,8 +511,8 @@ describe("the GPU machine signs in with what it needs, and a new sign-in code is
   test("each published prompt goes on after a sign-in with the result's own step, never a line it rebuilds", () => {
     for (const name of ["guide", "prompt", "agent_prompt", "agent_review_prompt", "agent_continue_prompt"]) {
       const text = TEXTS[name]!;
-      expect(text.match(/While data\.state is pending, run the latest human\.after_they_pressed/g), name).toHaveLength(1);
-      expect(text, name).toContain("Stop on error or if it is missing");
+      expect(text.match(/While data\.state is pending: with next, run it unchanged in the same turn\. Without next, write the person its link or code \(data\.next_step\) and end your turn\. Once they say that they pressed, run data\.resume\./g), name).toHaveLength(1);
+      expect(text, name).toContain("Stop on error.");
       expect(text, name).toContain("Continue only after data.state reads signed_in");
       expect(text, name).not.toContain("until data.state reads signed_in");
       expect(text, name).not.toMatch(/login --wait/);
@@ -511,7 +531,7 @@ describe("the selected CLI is used after installation", () => {
       skill_by_path: skillBody(VERSION, "/opt/rn/bin/rightnow"),
     };
     for (const [name, text] of Object.entries(texts)) {
-      expect(text, name).toMatch(/by (?:the full path (?:the|its) installer printed|its full path, `[^`]+`), for every command/);
+      expect(text, name).toMatch(/(?:full path for every RightNow command|by its full path, `[^`]+`, for every command)/);
       expect(text, name).not.toMatch(/(?:is|still) not found, call it/);
     }
   });
@@ -536,8 +556,18 @@ describe("the selected CLI is used after installation", () => {
     expect(portable).not.toContain("its installer printed");
     expect(GUIDE).toContain(CLI_PATH);
     expect(START_WAY).toContain(CLI_PATH);
-    expect(CLI_PATH).toContain("same Node executable and package launcher");
-    expect(CLI_PATH).toContain("Never switch copies later.");
+    for (const prompt of [START_PROMPT, SHORT_PROMPT]) {
+      expect(prompt).toMatch(/run the line in next, unchanged/i);
+      expect(prompt).not.toMatch(/\$\(command -v|\b(?:nohup|setsid)\b|rightnow optimize ORG\/NAME --gpu here/);
+    }
+    for (const guide of [GUIDE, PAGE, WEB_GUIDE, portable, skillBody(VERSION, "/opt/rn/bin/rightnow"), pathStep(1)!, ownGuide()]) {
+      expect(guide).toContain("full path");
+      expect(guide).toContain("one line per call");
+      expect(guide).toContain("exactly as the answer gives it");
+      // The two install lines are the one pipe, and they stand as the installer's own page has them.
+      expect(guide.replaceAll("curl -fsSL https://www.rightnowai.co/cli/install.sh | sh", "").replaceAll("irm https://www.rightnowai.co/cli/install.ps1 | iex", "")).not.toMatch(/\$\(command -v|\b(?:nohup|setsid)\b|\s\|\s|rightnow optimize ORG\/NAME --gpu here/);
+    }
+    expect(CLI_PATH).toContain("data.executable and data.plain_rightnow in version --json");
     expect(GUIDE).toContain("Keep every argument after it unchanged.");
     expect(GUIDE).toContain("Never evaluate a printed line as shell code.");
   });
@@ -594,7 +624,7 @@ describe("what the wait for the end's exit code means, in every text that names 
       expect(guidance, name).toContain(`Exit ${auth} covers access errors.`);
       expect(guidance, name).toContain("Only signed_out with human.action sign_in allows one login");
       expect(guidance, name).toContain("rightnow login --workspace SLUG --json");
-      expect(guidance, name).toContain("wait for them to authorize it");
+      expect(guidance, name).toContain("While pending: with next, run it unchanged in the same turn. Without next, write them the link or code and end your turn. Once they say that they pressed, run data.resume.");
       expect(guidance, name).toContain("rightnow whoami --json confirms the original data.workspace.id");
       expect(guidance, name).toMatch(/keychain_unread[^.]*unlocked/);
       expect(guidance, name).toMatch(/other_workspace or workspace_unverified[^.]*leave the sign-in alone/);
@@ -696,7 +726,9 @@ describe("what serves on the person's GPUs is theirs: a free_gpus block and a sw
     expect(step11).toContain("When data.switch is true, ask instead");
     expect(TEXTS.agent_prompt).toContain("When data.switch is true, the kit needs every GPU here");
     // The Never lines ask whether to start the kit on its port, true of a start beside and of a switch alike.
-    expect(START_WAY).toContain("ask me in its own message whether to start the kit on its port");
+    // They come with every answer of the guide (data.never), and the prompt stops where they are missing.
+    expect(NEVER).toContain("ask me in its own message whether to start the kit on its port");
+    expect(START_PROMPT).toContain("data.never");
   });
 
   test("as root on a host the start line is start_here: the guide and the deploy prompt name it, and say it keeps no stop record", () => {
@@ -725,7 +757,7 @@ describe("where the run is measured and where the kit runs (U04, U27)", () => {
     expect(START_WAY).toContain("This machine is only a clue.");
   });
 
-  test("the GPU machine is this one when doctor's os and gpu checks pass here, else the Linux machine with the kit's GPUs", () => {
+  test("the GPU machine is this one when doctor's os and gpu checks pass here, else ask for the Linux machine with the kit's GPUs", () => {
     const step7 = GUIDE.slice(GUIDE.indexOf("## 7."), GUIDE.indexOf("## 8."));
     expect(step7).toContain("On the original machine, continue to step 8 only if");
     expect(step7).toContain("reports a pass for both os and gpu in data.checks");
@@ -770,7 +802,7 @@ describe("a run's result in an agent's words: identical only on RightNow's yes, 
     expect(step6).toContain("Identical means each tested answer had the same tokens as stock and ended at the same point.");
     // One rule for a held result, in one closed member every run read hands on (data.under_review).
     expect(step6).toContain("When data.under_review is true, the result is under review: say no gain, kit or outputs of it.");
-    expect(START_PROMPT).toContain("Call nothing a gain without a confirmed measurement.");
+    expect(NEVER).toContain("Call nothing a gain without a confirmed measurement.");
     expect(review).toContain("When data.under_review is true, the result is under review: name no gain, kit or outputs of it.");
     for (const [name, text] of [["guide", step6], ["agent_review_prompt", review]] as const) {
       expect(text, name).not.toMatch(/data\.step\.code (reads|is not) held|data\.waiting_on reads review/);

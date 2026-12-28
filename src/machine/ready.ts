@@ -5,11 +5,13 @@ import { usage } from "../core/errors.ts";
 import { hfLine } from "../core/packages.ts";
 import { HF_ELSEWHERE, type HfStart } from "../hf-line.ts";
 import { fitHint, fmt } from "../core/output.ts";
+import { GB } from "../core/size.ts";
 import { marks, rows } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
 import { skillNewer, SKILL_DIFF } from "../setup/agent.ts";
 import { freeBytes, hfConfig, hfLocal, hfRoots, type HfRootFrom, type StatFs } from "./hf.ts";
-import { macToday } from "../own/able.ts";
+import { hostFree } from "../own/road.ts";
+import { IN_WINDOWS, macToday, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
 import { DISK_GUIDE, DISK_RULE_GB, gpuNamed, hidesSays, onMacChip, type Check, type Report } from "./doctor.ts";
 
 /**
@@ -65,6 +67,8 @@ export interface ReadyFor {
   called_by: "engine" | "not_known";
   /** Only where that is not known: the library in the python3 on PATH that the model's config.json was written with, or null. */
   library?: { name: string; version: string } | null;
+  /** Only where that python3 was not started and its files do not say whether it has that library: the library's name. */
+  library_unread?: string;
   /** Only where both are possible and this machine has the library alone: both ways, in plain words. */
   ways?: string;
 }
@@ -84,6 +88,8 @@ export interface ReadyDeps {
   kitDir?: string;
   /** The library that the model's config.json names, as the python3 on PATH has it. */
   library?: { name: string; version: string } | null;
+  /** The name of that library, where nobody knows whether that Python has it. */
+  library_unread?: string;
   /** How this computer starts Hugging Face's command. */
   hf?: HfStart;
 }
@@ -99,11 +105,11 @@ export function kitDestination(path: string): string {
   throw usage("--kit-dir needs the absolute path of an existing local folder.");
 }
 
-const gb = (bytes: number | null) => (bytes === null ? null : Math.round((bytes / 1024 ** 3) * 10) / 10);
+const gb = (bytes: number | null) => (bytes === null ? null : Math.round((bytes / GB) * 10) / 10);
 // Keep zero for a full disk, even below display precision. Never round up to the guide.
 function freeGb(bytes: number | null): number | null {
   if (bytes === null) return null;
-  const value = bytes / 1024 ** 3;
+  const value = bytes / GB;
   return value < 0.1 ? value : Math.floor(value * 10) / 10;
 }
 
@@ -137,22 +143,30 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   const statfs = d.statfs ?? ((p: string) => statfsSync(p));
   const w = hfLocal(id, env);
   const cacheFolder = hfRoots(env).find((x) => x.from === w.from)?.path ?? hfRoots(env)[0]!.path;
-  const cache = freeBytes(cacheFolder, statfs);
-  const home = freeBytes(d.home ?? homedir(), statfs);
-  const kit = d.kitDir === undefined ? undefined : freeBytes(d.kitDir, statfs, true);
+  const inside = WSL_ROAD.open && !!systemHere(r.os, env).inWindows;
+  const host = inside ? hostFree(env) : undefined;
+  const room = (path: string, exact = false) => {
+    const bytes = freeBytes(path, statfs, exact);
+    return host === undefined || bytes === null ? bytes : host === null ? null : Math.min(bytes, host);
+  };
+  const cache = room(cacheFolder);
+  const home = room(d.home ?? homedir());
+  const kit = d.kitDir === undefined ? undefined : room(d.kitDir, true);
   const disks = kit === undefined ? [cache, home] : [cache, home, kit];
-  const low = disks.some(bytes => bytes !== null && bytes < DISK_RULE_GB * 1024 ** 3);
+  const low = disks.some(bytes => bytes !== null && bytes < DISK_RULE_GB * GB);
   const diskOk = low ? false : disks.includes(null) ? null : true;
   const fixes: Fix[] = [];
   if (r.os !== "linux") fixes.push("not_linux");
   if (!r.gpu) fixes.push("no_gpu");
   if (!w.found || (!w.config && w.safetensors === 0)) fixes.push("weights_missing");
   else if (!w.config || w.safetensors === 0 || w.missing_shards > 0 || w.dangling > 0 || w.incomplete) fixes.push("weights_incomplete");
-  if (r.os === "linux" && !r.checks.some(c => c.id === "python3" && c.state === "true")) fixes.push("no_python");
-  const called_by = calledBy(hfConfig(id, env)), library = called_by === "engine" ? undefined : d.library ?? null;
-  // A command that is there and did not say its version in time is no missing engine.
+  // One that is there and was not started is no missing Python either.
+  if (r.os === "linux" && !r.checks.some(c => c.id === "python3" && (c.state === "true" || (c.state === "unknown" && typeof c.value === "string")))) fixes.push("no_python");
+  const called_by = calledBy(hfConfig(id, env)), library = called_by === "engine" ? undefined : d.library ?? null, unread = library === null && !r.engine ? d.library_unread : undefined;
+  // A command that is there and did not say its version, in time or at all, is no missing engine.
   const slow = r.checks.find(c => c.id === "engine" && c.state === "unknown" && typeof c.value === "string")?.value as string | undefined;
-  if (!r.engine && !slow && !library) fixes.push(called_by === "engine" ? "no_engine" : "no_runtime");
+  // Nor is a library that nobody could read a missing one.
+  if (!r.engine && !slow && !library && !unread) fixes.push(called_by === "engine" ? "no_engine" : "no_runtime");
   // A guide cannot establish an archive's size. Pull checks the remaining download and unpack bytes.
   if (disks.includes(0)) fixes.push("disk_low");
   if (r.gpu && Array.isArray(r.free_gpus) && r.free_gpus.length === 0) fixes.push("no_free_gpu");
@@ -161,15 +175,16 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
     model: id,
     verdict: fix ? "fix_first" : "ready",
     fix_first: fix,
-    say: fix === "no_gpu" && (r.gpu_without_driver || r.gpu_driver) ? SEE_GPU : fix ? sayFor(fix, id, hf) : null,
+    say: fix === "no_gpu" && (inside || r.gpu_without_driver || r.gpu_driver || (r.gpu_tool && r.gpu_tool.state !== "no_answer")) ? SEE_GPU : fix ? sayFor(fix, id, hf) : null,
     ...(gets && { download_line: hfLine(id, null, hf.start), ...(hf.help !== null && { download_help: hf.help }) }),
     weights: { found: w.found, cache: w.from, revision: w.revision, config: w.config, safetensors: w.safetensors, missing_shards: w.missing_shards, dangling: w.dangling, incomplete: w.incomplete, gb: gb(w.bytes) ?? 0 },
     disk: { rule_gb: DISK_RULE_GB, cache_free_gb: freeGb(cache), home_free_gb: freeGb(home), ok: diskOk,
       ...(kit !== undefined && { kit_free_gb: freeGb(kit), kit_free_bytes: kit }) },
     gpus: { name: r.gpu?.name ?? null, count: r.gpu?.count ?? 0, free: Array.isArray(r.free_gpus) ? r.free_gpus.length : null },
     engine: r.engine ? { name: r.engine.name, version: r.engine.version } : null,
-    called_by, ...(slow !== undefined && { engine_unread: slow }), ...(library !== undefined && { library }),
+    called_by, ...(slow !== undefined && { engine_unread: slow }), ...(library !== undefined && { library }), ...(unread !== undefined && { library_unread: unread }),
     ...(library && !r.engine && { ways: `The python3 here has ${library.name}, so your own code can call the model, and a kit for that needs no serving engine. If vllm or sglang serves it for you, install the engine and version the run's order names first.` }),
+    ...(unread !== undefined && { ways: `rightnow doctor did not start the python3 here, and its files do not say whether it has ${unread}. To see it: python3 -m pip show ${unread}. With it your own code can call the model, and a kit for that needs no serving engine.` }),
   };
 }
 
@@ -247,7 +262,7 @@ export function readyText(f: ReadyFor): string {
       ...(kit === undefined ? [] : [["kit disk", kitSpace] as [string, string]]),
       ["GPUs", f.gpus.name ? `${f.gpus.count}x ${f.gpus.name}${f.gpus.free === null ? "" : `, ${f.gpus.free} free`}` : unavailable ? "none available" : "none read"],
       ["engine", f.engine ? `${f.engine.name} ${f.engine.version}` : f.engine_unread ? `${f.engine_unread}, version not read` : "none found"],
-      ...(f.library ? [["python", `${f.library.name} ${f.library.version}`] as [string, string]] : []),
+      ...(f.library ? [["python", `${f.library.name} ${f.library.version}`] as [string, string]] : f.library_unread ? [["python", `${f.library_unread}, not read`] as [string, string]] : []),
     ]),
     ...(f.disk.ok === true && kit === undefined ? [] : ["Kit space is unconfirmed. Pull checks space for download and unpacking."]),
     ...(f.ways ? [f.ways] : []),
@@ -263,8 +278,9 @@ const DRIVER_NOTE: Record<NonNullable<Report["gpu_driver"]>["state"], string> = 
 
 /** What a person reads of this machine's GPUs behind their name, or that none was read. `rightnow doctor` and `rightnow` alone (home.ts) say the same. */
 /** `row`: for one row of the first screen, where a long name of a card stands before it. */
-export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" | "gpu_without_driver" | "gpu_driver">, row = false): string {
+export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" | "gpu_without_driver" | "gpu_driver" | "gpu_tool">, row = false): string {
   if (!r.gpu && r.gpu_driver) return DRIVER_NOTE[r.gpu_driver.state];
+  if (!r.gpu && r.gpu_tool && r.gpu_tool.state !== "no_answer") return `${r.gpu_tool.name} is here and was not asked`;
   if (r.gpu_without_driver) return `${r.gpu_without_driver.count}x ${r.gpu_without_driver.maker.toUpperCase()} on PCI`;
   if (!r.gpu && r.gpu_by_driver) return "a driver, but no tool of its maker answers";
   if (!r.gpu) return r.os === "darwin" ? "no Apple chip read" : "no NVIDIA or AMD GPU read";
@@ -290,18 +306,18 @@ export function gpuNote(r: Pick<Report, "os" | "gpu" | "gpus" | "gpu_by_driver" 
 function checkNote(c: Check, r: Report): string {
   switch (c.id) {
     case "os":
-      return c.state === "true" ? "" : "a kit runs on Linux, ordering works here";
+      return c.state !== "true" ? "a kit runs on Linux, ordering works here" : c.why === `${IN_WINDOWS}.` ? "inside Windows (WSL)" : "";
     case "gpu":
       return gpuNote(r);
     case "engine":
-      if (c.state !== "true") return c.value === null ? "no vllm or sglang on PATH" : "its version did not come in time";
+      if (c.state !== "true") return c.value === null ? "no vllm or sglang on PATH" : / did not start it\./.test(c.why) ? `not started here, run ${c.value} --version` : "its version did not come in time";
       return c.why.startsWith("Read from the python3") ? "from the python3 on PATH" : "";
     case "python3":
-      return c.state === "true" ? "" : c.state === "false" ? "kit warm and verify need Python 3 on PATH" : "check python3 --version";
+      return c.state === "true" ? "" : c.state === "false" ? "kit warm and verify need Python 3 on PATH" : c.value !== null ? "not started here, run python3 --version" : "check python3 --version";
     case "systemd":
       return c.state === "true" ? "" : "not needed";
     case "disk":
-      return c.state === "unknown" ? "home disk not read" : "home disk only";
+      return `${c.why.includes(WINDOWS_DRIVE) ? "Windows drive" : "home disk"} ${c.state === "unknown" ? "not read" : "only"}`;
     case "user":
       return c.value === "root" ? "the kit runs as root too" : "";
     case "agent_skill":
@@ -355,20 +371,29 @@ function gpuLine(g: NonNullable<Report["gpu_list"]>[number], room: number): stri
   const head = `GPU ${g.index}  `, tail = `${gpuNamed({ name: "", memory_gb: g.memory_gb })}${g.busy === null ? "" : g.busy ? ", in use" : ", free"}`, left = room - head.length - tail.length;
   return `${head}${g.name.length <= left ? g.name : `${g.name.slice(0, Math.max(1, left - 3))}...`}${tail}`;
 }
+/**
+ * How a row looks to a person. The red cross is only for what is broken and can be mended on this very computer, such as a
+ * driver that does not answer. Another system, no GPU and no engine yet are how this computer is: a kit names what it needs.
+ * Linux inside Windows cannot tell a missing GPU from an old driver, so that row is a step to take and no fault.
+ * The data keeps every grade, which an agent reads before a kit's step.
+ */
+function shownAs(c: Check, r: Report): Check["result"] | "plain" {
+  if (c.id === "gpu" && c.why.includes(WSL_UNREAD)) return "warn";
+  const broken = !!(r.gpu_driver || r.gpu_without_driver || r.gpu_by_driver);
+  return (c.id === "os" && c.state !== "true") || (c.id === "gpu" && c.state === "false" && !broken) || (c.id === "engine" && c.state === "unknown" && c.value === null) ? "plain" : c.result;
+}
 /** One sentence a line, and one that is longer than a line goes on in the next. */
 const inLines = (says: string): string[] => says.split(/(?<=\.) /).flatMap(line => fitHint(line, 80).split("\n"));
 /**
  * `rightnow doctor` as a person reads it: one row a check, its mark first (done for pass, the person's step for warn,
- * failed for fail), the value and a short note in their own columns, then the count. Every row stays within 80
+ * failed for fail, an empty one for a row that asks for nothing), the value and a short note in their own columns, then the count. Every row stays within 80
  * columns: the value column is as wide as it can be with every row in it fitting, and a value wider than that (a long
  * GPU name) puts its note on the line below, under the value.
  */
 export function doctorText(r: Report): string {
   const m = marks();
-  const mark = { pass: m.done, warn: m.wait, fail: m.failed } as const;
-  // A Mac is no failed machine to its person, who checks and orders there. The data keeps fail, which an agent reads before a kit's step.
-  const mac = onMacChip(r);
-  const grades = r.checks.map((c) => (mac && c.id === "os" && c.result === "fail" ? "warn" : c.result));
+  const mark = { pass: m.done, warn: m.wait, fail: m.failed, plain: m.going } as const;
+  const mac = onMacChip(r), grades = r.checks.map(c => shownAs(c, r));
   const keys = r.checks.map((c, i) => `${mark[grades[i]!]} ${c.id}`);
   // rows() writes two spaces, the key column and three spaces before each value.
   const lead = 2 + Math.max(0, ...keys.map((k) => k.length)) + 3;
@@ -391,7 +416,9 @@ export function doctorText(r: Report): string {
     "These kit checks do not block a benchmark on a running endpoint.",
     "With permission, inspect it with rightnow detect --url URL.",
   ] : [];
-  const driver = (r.gpu_without_driver || r.gpu_driver) && r.checks.find(c => c.id === "gpu");
-  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : []), ...(r.gpu_setting ? [hidesSays(r.gpu_setting)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
+  const gpuCheck = r.checks.find(c => c.id === "gpu");
+  const driver = (r.gpu_without_driver || r.gpu_driver || gpuCheck?.why.includes(WSL_UNREAD)) && gpuCheck;
+  const caution = gpuCheck?.why.includes(WSL_USE) ? [WSL_USE] : [];
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : caution), ...(r.gpu_setting ? [hidesSays(r.gpu_setting, r.gpu?.count, !!r.own_run)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
     `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

@@ -331,6 +331,12 @@ describe("rightnow stop", () => {
     expect(person.screen).toContain(PAGE);
     expect(person.screen).not.toContain("your own terminal");
     expect(person.screen).not.toContain("[y/N]");
+    // The mark that Claude Code's extension leaves in that terminal: the person reads text, and is still asked nothing.
+    const marked = await inTerminal(["withdraw", ID], "y\r", { CLAUDECODE: "1" });
+    expect(marked.code).toBe(3);
+    expect(marked.screen).not.toContain('"ok"');
+    expect(marked.screen).toContain(PAGE);
+    expect(marked.screen).not.toContain("[y/N]");
     // A stop there reads as a stop reads anywhere: the run page is where it is stopped.
     forAct("stop");
     const stopped = await inTerminal(["stop", ID], "y\r", { TERM_PROGRAM: "vscode" });
@@ -494,7 +500,7 @@ describe("a sign-in that may not stop or withdraw (S3)", () => {
       expect(api.stops).toEqual([]);
       expect(api.withdrawals).toEqual([]);
       // The sign-in it names starts at once: this one does not hold the scope, so the advice never comes round again.
-      const login = await cli(saved, ["login", "--request", "--workspace", "acme", "--json"]);
+      const login = await cli(saved, ["login", "--wait", "0", "--request", "--workspace", "acme", "--json"]);
       expect(login.doc.data).toMatchObject({ state: "pending", scope: "optimizations:request" });
     } finally {
       api.meScope = "optimizations optimizations:request";

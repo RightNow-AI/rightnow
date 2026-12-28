@@ -1,13 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { arch, platform } from "node:os";
+import { arch, networkInterfaces, platform } from "node:os";
+import { checkedError, readChecks } from "../checked.ts";
 import { ERRORS, notBuilt, ORDER_SETTINGS_HINT, SIGN_IN_HINT, START_CLOSED, type ErrorCode } from "../core/codes.ts";
-import { CliError, OPTIMIZATIONS_PAGE, runPage, writeLast } from "../core/errors.ts";
+import { blockedHere, CliError, OPTIMIZATIONS_PAGE, runPage, writeLast } from "../core/errors.ts";
 import { pay, runUntilDone, signIn, suppliedOrderPage } from "../core/human.ts";
 import { nextLine, nextStep } from "../core/output.ts";
 import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, pypiChannel } from "../core/packages.ts";
 import { TARGETS } from "../core/platform-targets.ts";
 import { RETRY_MOST_S, RETRY_SLEEP_S, spread, whenHere } from "../core/clock.ts";
+import { throughProxy } from "../core/network-env.ts";
 import { personsScreen } from "../core/screen.ts";
 import { answeredPause, timed } from "../core/slow.ts";
 import { usd } from "../core/money.ts";
@@ -763,6 +765,12 @@ export const gpuUnread = (e: CliError): boolean => e.data?.gpu_unread === true;
 const HF_SCOPES = { "read-repos": "access to its private repositories", "gated-repos": "access to the gated repositories it was granted" } as const;
 
 export function toError(status: number, body: unknown, path = "", method = "GET", request?: unknown): CliError {
+  const error = refusal(status, body, path, method, request);
+  if (method !== "POST" || status < 400 || status >= 500 || !["/check", "/look", "/optimizations", "/starts"].includes(path)) return error;
+  return checkedError(error, readChecks((body as { checks?: unknown } | null)?.checks));
+}
+
+function refusal(status: number, body: unknown, path: string, method: string, request?: unknown): CliError {
   const e = (body as { error?: unknown })?.error;
   const raw = typeof e === "string" ? e : typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
   const id = runOf(path);
@@ -884,9 +892,11 @@ export function toError(status: number, body: unknown, path = "", method = "GET"
       `Nothing changed. Only the owner should decide whether to ${stop ? "stop" : "withdraw"} the run. Open ${page} to review it. Never retry this action automatically.`,
       { next: [nextStep(["login"], null, { request: true })] });
   }
-  // The line for a free place (place-line.ts). Until its door is open RightNow knows no such address, or says so by one word. Neither is a fault, and no wait ends it.
+  // Only a missing route leads to the public shop read. A service pause keeps its own refusal.
   if (/^\/place(?:\?|$)/.test(path)) {
-    if (status === 404 || (status === 503 && raw === "not_available_yet")) return new CliError("not_available_yet", ERRORS.not_available_yet.meaning, "refused", ERRORS.not_available_yet.next, { retry: false });
+    if (status === 404 || (status === 503 && raw === "not_available_yet")) return Object.assign(
+      new CliError("not_available_yet", ERRORS.not_available_yet.meaning, "refused", ERRORS.not_available_yet.next, { retry: false }),
+      { placeMissing: status === 404 });
     if (status === 409 && raw === "shop_closed") return startStopError({ start_stop: "shop_closed" });
     if (status === 403 && raw === "insufficient_scope") return Object.assign(new CliError("insufficient_scope", "This sign-in may not ask RightNow for a place.", "auth",
       "Nothing was sent. Ask the person. Only with their yes run next, and the workspace owner authorizes it once. Then run the same command again.", { next: [nextStep(["login"], null, { request: true })] }),
@@ -1141,6 +1151,12 @@ export const pauseAfter = (e: unknown, own: number): number => {
 /** A wait's own pause after its nth failure in a row (from 1): 5 s, then twice as long each time, a minute at most. */
 export const doubled = (n: number): number => Math.min(60_000, 5_000 * 2 ** Math.min(n - 1, 10));
 
+// Tests can advance just the backoff of their own requests, including nested calls from a command.
+const retrySleep = new AsyncLocalStorage<typeof pause>();
+export function withRetrySleep<T>(work: () => Promise<T>, sleep = pause): Promise<T> {
+  return retrySleep.run(sleep, work);
+}
+
 /** A sleep between two tries that ends early when `signal` stops the call, and leaves no timer behind. */
 function pause(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) return Bun.sleep(ms);
@@ -1175,10 +1191,11 @@ export function retryAfterS(raw: string | null, most = RETRY_MOST_S): number | n
 
 /**
  * Why a call got no answer, or no answer whole, as error.data.cause on network: a closed word. The first six are read
- * from the runtime's own error. `proxy` is a refusal by a proxy or a firewall on the way (onTheWay), and `answer_lost` a
+ * from the runtime's own error. `offline` is a connection never made while this computer itself says there is no network
+ * for this command (noNetwork). `proxy` is a refusal by a proxy or a firewall on the way (onTheWay), and `answer_lost` a
  * call that changes something whose answer began and was cut off: RightNow got the request.
  */
-const NET_CAUSES = ["timeout", "tls", "redirect", "refused", "dns", "reset", "proxy", "answer_lost"] as const;
+const NET_CAUSES = ["timeout", "tls", "redirect", "refused", "dns", "reset", "proxy", "answer_lost", "offline"] as const;
 export type NetCause = (typeof NET_CAUSES)[number];
 /**
  * Something on the way answered in RightNow's place: a hotel's or a train's own page shows itself to an https address as
@@ -1208,6 +1225,42 @@ export function causeOf(e: unknown, timeout?: AbortSignal): NetCause {
   return "reset";
 }
 
+/** A closed space that says of itself, for as long as it stands, that it gives its commands no network (Codex). */
+const closedOff = (): boolean => process.env.CODEX_SANDBOX_NETWORK_DISABLED === "1";
+
+/** A single refused connection or unknown host proves nothing about other addresses.
+ * Use only local evidence here. Never send a test request or record interface details. */
+function noNetwork(base: string): boolean {
+  if (isLoopback(new URL(base).hostname)) return false;
+  if (closedOff()) return true;
+  // Then it is the proxy that did not answer, and its own words name it.
+  if (throughProxy(new URL(base).hostname)) return false;
+  try {
+    const links = Object.values(networkInterfaces()).flat();
+    return links.length > 0 && links.every(link => link?.internal);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the runtime's error says that no connection was made at all, so nothing was sent. A line that broke, or a
+ * network that went away, can also end a request that RightNow already has: that is told of a read alone. A refusal of
+ * the system itself counts for every call in a closed space (closedOff), where no request ever left.
+ */
+export function neverSent(cause: NetCause, e: unknown, method: string): boolean {
+  if (cause === "refused" || cause === "dns") return true;
+  const code = String((e as NodeJS.ErrnoException | null)?.code);
+  return cause === "reset" && (code === "FailedToOpenSocket" ||
+    ((closedOff() || method === "GET") && ["EACCES", "EPERM"].includes(code)) ||
+    (method === "GET" && ["ENETDOWN", "ENETUNREACH", "EHOSTUNREACH"].includes(code)));
+}
+
+/** The look at this network, as a person types it: the first thing under "RightNow is not reached". */
+const LOOK = "Run: rightnow doctor --network";
+/** Whether the call to RightNow really went through the proxy that this shell names. */
+const proxyUsed = (): boolean => { try { return throughProxy(new URL(apiBase()).hostname); } catch { return false; } };
+
 /** Whole seconds, at least one, of a time waited. */
 const seconds = (ms: number): number => Math.max(1, Math.round(ms / 1000));
 
@@ -1218,8 +1271,11 @@ const seconds = (ms: number): number => Math.max(1, Math.round(ms / 1000));
 export function unreachable(cause?: NetCause, waitedMs = 30_000): CliError {
   const data = cause ? { data: { cause } } : {};
   switch (cause) {
+    case "offline":
+      return blockedHere("network");
     case "timeout":
-      return new CliError("network", `RightNow did not answer within ${seconds(waitedMs)} s.`, "network", "Run the same command again in a minute.", data);
+      return Object.assign(new CliError("network", `RightNow did not answer within ${seconds(waitedMs)} s.`, "network", "Run the same command again in a minute.", data),
+        { title: `RightNow did not answer within ${seconds(waitedMs)} s. ${LOOK}`, person: "Or run the same line again in a minute." });
     case "tls":
       // The CA to trust is the person's to give: a certificate this machine was shown may be the one in the middle, and
       // the next call would send the sign-in to it. So the agent hands the step on and never sets it itself.
@@ -1232,11 +1288,9 @@ export function unreachable(cause?: NetCause, waitedMs = 30_000): CliError {
       return new CliError("network", "The network sent the request somewhere else, such as a proxy's sign-in page.", "network", "Sign in to this network's proxy, or use another network, then run the command again.", data);
     default: {
       // A browser can use the system's proxy while this CLI reads the environment alone. The value is never printed: it can hold a password.
-      const proxied = !!(process.env.HTTPS_PROXY || process.env.https_proxy);
-      const step = proxied ? "HTTPS_PROXY is set. Check that its address (http://host:port) is right and that the proxy is running."
-        : "Check this machine can open https://www.rightnowai.co. If this network needs a proxy, set HTTPS_PROXY: the CLI does not read the browser's settings.";
-      return Object.assign(new CliError("network", "Could not reach RightNow.", "network",
-        `Stop and tell the person: ${step} Never set it yourself. Then run the command again.`, data), { person: `${step} Then run the command again.` });
+      const proxied = proxyUsed(), why = proxied ? "HTTPS_PROXY is set. Is that proxy running?" : "If this network needs a proxy, set HTTPS_PROXY.";
+      return Object.assign(new CliError("network", "Could not reach RightNow.", "network", `Ask the person: "${why}" Only they change it.`, data),
+        { title: `Can't reach RightNow${proxied ? " through your HTTPS_PROXY" : ""}. ${LOOK}`, person: proxied ? "Is that proxy running?" : why });
     }
   }
 }
@@ -1360,14 +1414,30 @@ export function byDeadline<T>(end: number, work: () => Promise<T>, stop?: AbortS
   return callDeadline.run({ end, stop }, work);
 }
 
+const onlyThese = new AsyncLocalStorage<RegExp>();
+/**
+ * Run `work` with a closed list of what it may ask the service for, as "METHOD /path". Everything goes out through the one
+ * place below, so a step that is not on the list never leaves this computer, whichever command came to ask for it.
+ */
+export function onlyRoutes<T>(allowed: RegExp, work: () => Promise<T>): Promise<T> {
+  return onlyThese.run(allowed, work);
+}
+/** Held before each request, a download of a file too. `what`: the method and the path, or the whole address of another host. */
+export function holdRoute(what: string): void {
+  const allowed = onlyThese.getStore();
+  if (allowed && !allowed.test(what)) throw new CliError("start_refused", "This step does more than this command may do.", "refused", "Nothing was sent.", { data: { reason: "not_this_command" }, retry: false });
+}
+
 export function call<T>(base: string, c: Call): Promise<Answer<T>> {
   return timed(() => send<T>(base, c));
 }
 
 async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = Date.now()): Promise<Answer<T>> {
+  const sleep = retrySleep.getStore() ?? pause;
   // Inside an MCP call (byDeadline): a read gets the time left, and a try again comes only while one still fits. A
   // request whose caller hands it a stop (a wait's read) keeps its tries: that caller ends it in time and names the step
   // after it. A read whose caller hands it none ends with the call's own stop.
+  holdRoute(`${c.method} ${c.path}`);
   const bound = c.token !== undefined && c.signInStep !== true ? callDeadline.getStore() : undefined, end = bound?.end;
   const signal = c.signal ?? (c.method === "GET" ? bound?.stop : undefined);
   if (signal?.aborted) throw unreachable();
@@ -1397,7 +1467,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   const waited = () => Date.now() - started;
   // A try again of a GET, after its own spread pause.
   const again = async (): Promise<Answer<T>> => {
-    await pause(spreadMs(2 ** attempt, false), signal);
+    await sleep(spreadMs(2 ** attempt, false), signal);
     return send(base, c, attempt + 1, slept + 2 ** attempt, started);
   };
   // An answer that did not reach this machine whole: a GET is read again, 1 s then 2 s later; one that got no answer in
@@ -1410,7 +1480,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
   const notReached = async (cause: NetCause, begun: boolean, last?: CliError): Promise<Answer<T>> => {
     clearTimeout(deadline);
     if (signal?.aborted) throw unreachable();
-    const tries = cause === "tls" || cause === "redirect" ? 0 : cause === "timeout" ? 1 : 2;
+    const tries = (cause === "offline" && closedOff()) || cause === "tls" || cause === "redirect" ? 0 : cause === "timeout" ? 1 : 2;
     if (c.method === "GET" && c.retry !== false && attempt < tries && room(1500 * 2 ** attempt)) return again();
     if (c.method !== "GET" && (begun || cause === "timeout" || cause === "reset")) {
       const why = begun ? "answer_lost" : cause;
@@ -1428,7 +1498,8 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     // transcript keeps it, and --json stderr would stop being JSON lines.
     res = await fetch(base + c.path, { method: c.method, headers, body, redirect: "error", signal: signal ? AbortSignal.any([timeout, signal]) : timeout, verbose: false });
   } catch (e) {
-    return notReached(causeOf(e, timeout), false);
+    const cause = causeOf(e, timeout);
+    return notReached(neverSent(cause, e, c.method) && noNetwork(base) ? "offline" : cause, false);
   }
   // The wait asked for: a whole number of seconds the CLI parsed and bounded itself, never the server's text.
   const asked = retryAfterS(res.headers.get("Retry-After"));
@@ -1448,7 +1519,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     let wait = asked;
     if (canWait && headers["Idempotency-Key"]) {
       try {
-        await answeredPause(pause(spreadMs(s, asked !== null), retrySignal));
+        await answeredPause(sleep(spreadMs(s, asked !== null), retrySignal));
         if (fits(0)) return await send<T>(base, c, attempt + 1, slept + s, started);
       } catch (e) {
         // This explicit answer means the service takes no terminal orders. The
@@ -1474,7 +1545,7 @@ async function send<T>(base: string, c: Call, attempt = 0, slept = 0, started = 
     if (canWait) {
       await res.body?.cancel().catch(() => {});
       const away = res.status === 503 ? shows?.() : undefined;
-      try { await answeredPause(pause(spreadMs(s, asked !== null), retrySignal)); } finally { away?.(); }
+      try { await answeredPause(sleep(spreadMs(s, asked !== null), retrySignal)); } finally { away?.(); }
       if (fits(0)) return send(base, c, attempt + 1, slept + s, started);
     }
     if (res.status === 429 || res.status === 503) {

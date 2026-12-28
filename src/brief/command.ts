@@ -8,12 +8,15 @@ import { bool, num, only, str, type Parsed } from "../core/args.ts";
 import { whenHere } from "../core/clock.ts";
 import { CliError, usage } from "../core/errors.ts";
 import { outFile, pathArg, writeOutFile } from "../core/files.ts";
-import { nextLine, nextStep, type Io, type Result } from "../core/output.ts";
+import { fitHint, nextLine, nextStep, typedAgain, type Io, type Result } from "../core/output.ts";
 import { checkedWorkspaceId, expectedWorkspace, pinOf, SLUG } from "../core/read-workspace.ts";
 import { marks, rows } from "../core/style.ts";
+import { isModelId } from "../machine/hf.ts";
+import { GPU_KIND, MAX_GPUS } from "../one-job.ts";
 import { upstreamBase } from "../trace/record.ts";
 import { beforeOurs, forgetBefore, noteBefore } from "./asked.ts";
-import { briefSha, briefText, check, complete, FORM, handed, lookFor, put, readBrief, sayOf, valueOf, type Brief, type Fact } from "./form.ts";
+import { briefSha, briefText, check, complete, FORM, handed, LOCAL_BYTES, localBrief, localText, lookFor, modelSha, newBrief, put, readBrief, saidLoad, sayOf, valueOf, type Brief, type Fact, type LocalBrief } from "./form.ts";
+import { flagsOf, propose, type Evidence } from "./order.ts";
 import { readsStartLines } from "./server.ts";
 
 /**
@@ -27,16 +30,17 @@ import { readsStartLines } from "./server.ts";
  * no run would use it. While it is closed nobody is asked about sending, and --send says so before anything else happens.
  */
 export const SENDING_OPEN: boolean = false;
-const NOT_YET = "RightNow does not take these numbers today";
+const NOT_YET = "RightNow does not take the whole file";
 
 /** What a server says of itself. Null: it was looked for and not found. */
 export interface Seen { engine: string | null; version: string | null; loaded: string | null; packed?: string | null; open_usual: number | null; prompt: [number, number] | null; answer: [number, number] | null; longest: number | null; days: number | null;
-  /** How many requests its lengths come from, and for how long it has counted, in seconds. Said beside the form, no part of it. */ requests?: number | null; up_s?: number | null }
+  requests?: number | null; up_s?: number | null;
+  order?: { of: string | null; multiple?: boolean; evidence: Evidence } }
 export interface SpeedRow { open: number; first_us?: [number, number]; word_us?: [number, number]; whole_us: [number, number] }
 /** The loads that were measured, and those of which nothing is written, each with one closed word for why. */
 export interface Speed { rows: SpeedRow[]; dropped: { open: number; why: string }[]; /** Rows that stand on fewer answers than usual. Said beside the form, no part of it. */ few?: { open: number; answers: number }[]; texts: "people" | "made" }
 export interface BriefDeps {
-  read: (url: string, o: { signal?: AbortSignal; apiKey?: string }) => Promise<Seen>;
+  read: (url: string, o: { signal?: AbortSignal; apiKey?: string; observe?: boolean }) => Promise<Seen>;
   /** As long as theirs are: a server is asked with prompts and answers of the lengths that were read or said. */
   speed: (url: string, o: { loads: number[]; minutes: number; prompt?: [number, number] | null; answer?: [number, number] | null; signal?: AbortSignal; apiKey?: string }) => Promise<Speed>;
   session?: () => Promise<Session>;
@@ -149,10 +153,11 @@ const SEND_ASK = (file: string, to: Workspace): string => `May I send RightNow t
 
 function lookQuestion(url: string | undefined, bench: { most: number; minutes: number } | null, lines: boolean, open: boolean): string {
   return `May I look at ${url === undefined ? "how your model is served today" : `the server that runs your model today, at ${url},`} and write its numbers into a file on this computer? I read which engine it is, how many requests are open at once, and how long prompts and answers are. I read no prompt and no answer. ` +
+    (url && !open ? "I sample the counters for up to 20 seconds to suggest order settings. " : "") +
     (lines ? "I also look through the start lines of the programs on this computer to see how the server was started, and keep none of them. " : "") +
     (bench ? `Then I measure how fast it answers: I ask it with made-up requests for up to ${inMinutes(bench.minutes)}, at most ${bench.most} at once. That puts load on it, and people who use it then can feel that. ` : "") +
     (open ? "Nothing leaves this computer now. You read the whole file first, and it is sent only after another yes of yours."
-      : `You read the whole file, and it stays on this computer: ${NOT_YET}.`);
+      : "The file stays on this computer. You can preview the suggested settings before sharing them.");
 }
 
 /** What a server's page never says for sure, and what decides most: so it is asked with the first question, not after it. */
@@ -177,6 +182,9 @@ const openFacts = (brief: Brief) => complete(brief)[1].filter(a => !BY_PROGRAM.h
   .map(f => ({ fact: f.fact, asks: f.asks, ...(f.hint && { hint: f.hint }), find: lookFor(f) }));
 
 async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise<Result> {
+  const model = str(p, "model"), gpu = str(p, "gpu"), count = num(p, "count", 1, MAX_GPUS);
+  if (model !== undefined && (model.length > 193 || !isModelId(model))) throw usage("--model takes the model's repository as ORG/NAME.");
+  if (gpu !== undefined && !GPU_KIND.test(gpu) || count !== undefined && (!gpu || !Number.isInteger(count))) throw usage("For the preview, give --gpu KIND and a whole --count N.");
   const at = str(p, "url"), url = at === undefined ? undefined : upstreamBase(at, "--url").replace(/\/v1\/?$/u, ""), told = toldOf(str(p, "say") ?? ""), bench = bool(p, "bench"), most = num(p, "most-open", 1, 1024), minutes = num(p, "minutes", 1, MINUTES) ?? MINUTES;
   const id = expectedWorkspace(p), slug = pinOf(p), to: Workspace | null = id === undefined ? null : { id, slug };
   if (slug !== null && id === undefined) throw usage("--workspace goes with --workspace-id.", "Both stand in rightnow whoami --json. Nothing was read.");
@@ -187,20 +195,41 @@ async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise
   if (url === undefined && !told.has(ENGINE) && (bool(p, "dry-run") || !there(named))) throw usage("Name the server with --url, or say what runs the model with --say \"server.engine=...\".", "For a model inside your own program: --say \"server.engine=library\". Nothing was read.");
   if (bool(p, "dry-run")) {
     const lines = url !== undefined && readsStartLines(url, d.platform), opens = opensOf(url, bench, lines), ask = lookQuestion(url, bench ? { most: most!, minutes } : null, lines, sending);
-    const crowd = crowdQuestion(told);
-    return { command: "brief", data: { state: "question", ask, ...(crowd && { ask_too: crowd }), opens, sent: false,
-      next_step: "Show the person data.ask word for word" + (crowd ? ", with data.ask_too in the same message," : "") + " and wait. After the yes, run the same command without --dry-run" + (crowd ? " and with --say \"traffic.open_usual=N; traffic.open_peak=N\" from their answer. If they do not know, leave it out and never guess." : ".") +
+    const crowd = url && !sending ? null : crowdQuestion(told);
+    return { command: "brief", ifYes: typedAgain(p, { "dry-run": undefined }), data: { state: "question", ask, ...(crowd && { ask_too: crowd }), opens, sent: false,
+      next_step: "Show the person data.ask word for word" + (crowd ? ", with data.ask_too in the same message," : "") + " and wait. After the yes, run data.if_yes" + (crowd ? " with --say \"traffic.open_usual=N; traffic.open_peak=N\" from their answer added. If they do not know, leave it out and never guess." : ".") +
         (bench ? ` It takes up to ${inMinutes(minutes)} and prints nothing until its end. Run it once, in the background or with a time limit above that, and never start it again without asking: the yes is for one measurement.` : "") },
-      text: [ask, ...(crowd ? [crowd] : []), `What this opens: ${opens}`, "Nothing was read or sent."].join("\n") };
+      text: fitHint([ask, ...(crowd ? [crowd] : []), `What this opens: ${opens}`, "Nothing was read or sent."].join("\n"), 80) };
   }
   // The same file is written again as more is known, and starts from what stands in it. Another file of the person's is never replaced.
-  const old = standing(named);
-  if (old === "other") throw usage("--out names a file that is not one of rightnow brief's.", "Choose a new name. Nothing was read.");
+  const prior = standing(named);
+  if (prior === "other") throw usage("--out names a file that is not one of rightnow brief's.", "Choose a new name. Nothing was read.");
+  const old = prior?.brief ?? null, previous = prior?.local;
+  if (previous && model && previous.of !== modelSha(model)) throw newBrief();
   // A tool call answers within a minute, and this takes several.
   if (bench && io.waitCapS !== undefined) throw refused("terminal", "Measuring the server takes minutes, longer than one tool call can wait.", "Nothing was read. Run the same thing in a shell: rightnow brief --url URL --bench --most-open N.");
   // Found out now, not after minutes of measuring.
   const file = outFile(named), { apiKey } = engineKey(p), key = apiKey === undefined ? {} : { apiKey };
-  const page = url === undefined ? null : await d.read(url, { ...key, signal: io.signal }), ours = page && beforeOurs(url!, page, d.env), seen = page && { ...page, ...ours };
+  const page = url === undefined ? null : await d.read(url, { ...key, signal: io.signal, observe: !sending }), noted = page && beforeOurs(url!, page, d.env);
+  // A server that counts nothing holds no repeats of ours either.
+  const ours = noted?.repeats && page!.requests == null && page!.up_s == null && !page!.order?.evidence.timed ? null : noted, seen = page && { ...page, ...ours };
+  const identified = page?.order?.of, of = model ? modelSha(model) : identified ?? previous?.of;
+  // Its counts are of all its models together: true for the form, and no word about one model's order.
+  const several = page?.order?.multiple === true;
+  if (identified && identified !== of) throw refused("other_model", "The server and --model name different repositories.", "Check the server and model, then run rightnow brief again.");
+  if (of && (previous && previous.of !== of || previous && page && !identified && !model || old && !previous && !sending && !several)) throw newBrief();
+  // A total divided by uptime is an average. Use the busy median for the benchmark
+  // too when it is available. Never treat our previous benchmark as customer traffic.
+  // What an earlier brief read before our repeats came into the counts stays as well.
+  const retained = previous && (!page || !bench && previous.bench !== null || ours?.repeats && previous.evidence.requests > 0) ? previous : undefined;
+  const snapshot = retained ?? ours?.snapshot, live = page?.order?.evidence;
+  const evidence: Evidence = (several ? undefined : snapshot?.evidence ?? (ours ? undefined : live)) ??
+    { busy: [], lengths: [], timed: null, requests: 0, up: seen?.up_s ?? null };
+  // A gauge measures the current load. Cumulative times and lengths can include
+  // benchmark requests, so take those only from before the benchmark.
+  if (!several && !retained && ours && live) evidence.busy = live.busy;
+  const median = propose(evidence).proposals.find(x => x.flag === "usual-load");
+  if (seen && median) seen.open_usual = Number(median.value);
   let made = briefOf(seen, told, old, bench, null), speed: Speed | null = null;
   const stopped = (): Result | null => {
     const stops = check(made.brief).filter(q => q.stops).map(q => ({ ...q, says: sayOf(q) }));
@@ -221,7 +250,7 @@ async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise
     if (unknown.length) words.push(`Nobody could say how many requests are open at once ${unknown.join(" or ")}, so that was not measured.`);
     // Theirs is what was counted until now. From here on our own requests stand in the server's counts.
     const counts = ours === null && (page!.requests != null || page!.up_s != null);
-    if (counts && !noteBefore(url!, pick(page!), d.env)) {
+    if (counts && !noteBefore(url!, { ...pick(page!), ...(!sending && { snapshot: { at: Date.now(), evidence } }) }, d.env)) {
       words.push("This computer could not keep a note of this measurement. So until the server starts again, do not read its lengths into another file: its counts hold these requests too.");
     }
     if (!io.json) io.err(`Measuring with ${asks.map(n).join(", ")} open at once, for ${inMinutes(minutes)} at the most. Ctrl-C stops it.`);
@@ -237,11 +266,21 @@ async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise
     const last = stopped();
     if (last) return last;
   }
-  const brief = handed(made.brief), text = briefText(brief), sha256 = briefSha(text);
+  const brief = handed(made.brief);
+  const usual = valueOf(brief, "traffic.open_usual").value;
+  const measured = speed?.rows.find(r => r.open === usual) ?? speed?.rows.find(r => r.open === 1);
+  const benchAt = measured?.open ?? (!bench ? previous?.bench : null) ?? null;
+  const row = (brief.today as SpeedRow[] | null)?.find(r => r.open === benchAt);
+  const { proposals, gaps } = propose(evidence, several ? undefined : row, saidLoad(brief), !retained && ours?.repeats);
+  if (several) gaps.splice(0, gaps.length, "This server counts several models together. Run this again with the one model on its own to get its settings.");
+  const local = !sending && of && !several ? { brief, of, at: snapshot?.at ?? Date.now(), evidence, bench: benchAt } : null;
+  const text = local ? localText(local) : briefText(brief), sha256 = briefSha(text);
+  const preview = [`rightnow check ${model ?? "ORG/NAME"} --gpu ${gpu ?? "KIND"}`, gpu === "here" && count === undefined ? "" : `--count ${count ?? "N"}`, flagsOf(proposals), "--dry-run"].filter(Boolean).join(" ");
+  if (!local && !several) gaps.push("To use --from-brief, make a new file with --model ORG/NAME.");
   try {
     // A file that somebody else put there meanwhile is theirs. The numbers then stand beside it.
     const now = standing(file);
-    writeOutFile(file, text, { force: now !== null && now !== "other", keep: { noun: "form" } });
+    writeOutFile(file, text, { force: !!prior && now !== null && now !== "other" && now.sha256 === prior.sha256, keep: { noun: "form" } });
   } catch (e) {
     const kept = e instanceof CliError && typeof e.data?.file === "string" ? e.data.file : null;
     throw refused("not_written", "The file could not be written here.", kept ? `The numbers are kept in ${kept}. Nothing was sent.` : "The numbers are in error.data.brief. Name a new file with --out. Nothing was sent.", { brief, ...(kept && { file: kept }) });
@@ -249,29 +288,38 @@ async function write(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise
   const lengthsRead = made.read.has("traffic.prompt") || made.read.has("traffic.answer");
   const few = (speed?.few ?? []).map(x => `The times with ${n(x.open)} open come from ${n(x.answers)} answers, because more did not fit into the minutes.`);
   const unknown = ["traffic.prompt", "traffic.answer"].every(f => valueOf(brief, f).value === null);
-  const shown = briefRows(brief), from = [lengthsRead ? seenWords(seen) : null, ours && (lengthsRead || unknown) ? OURS(lengthsRead) : null, ...few].filter(Boolean).join(" ") || null;
+  const shown = briefRows(brief), from = [lengthsRead ? seenWords(seen) : null, ours?.repeats ? REPEATS(ours.up_s !== null) : ours && (lengthsRead || unknown) ? OURS(lengthsRead) : null, ...few].filter(Boolean).join(" ") || null;
   const notes = [...words, ...made.says, ...check(made.brief).map(sayOf)], not_measured = missed.sort((a, b) => a.open - b.open);
   const ask = sending && to ? SEND_ASK(file, to) : null, send = ask ? nextStep(["brief"], null, { send: file, sha256, workspace: slug ?? undefined, "workspace-id": id }) : sending ? nextStep(["whoami"], null) : null;
   const fill = "First try to answer data.open from the project, and ask the person for what is left. Add it with --say and the same --out: what stands in the file stays, so nothing has to be said or measured twice. Then show the person every row of data.shown, data.seen and data.notes";
-  return { command: "brief", ...(send && { next: [send] }),
+  return { command: "brief", ...(send && { next: [send], ...(ask && { ifYes: send }) }),
     data: { state: "written", file, sha256, sent: false, brief, shown, ...(from && { seen: from }), ...(notes.length && { notes }), open: openFacts(brief), ...(not_measured.length && { not_measured }), ...(ask && { ask }),
-      next_step: ask ? `${fill}, and ask data.ask word for word. Only after a yes run next.`
+      ...(!sending && { proposals, gaps, preview, reusable: !!local }),
+      next_step: ask ? `${fill}, and ask data.ask word for word. Only after a yes run data.if_yes.`
         : sending ? `${fill}. Sending needs the workspace: with the person's permission run next, then the same command again with --workspace-id and --workspace. The question for the person comes with it.`
-        : `${fill}. Nothing is sent: ${NOT_YET}, so they stay in this file. A run starts without them.` },
+        : "Show data.shown, data.seen, data.notes, each proposal and each gap. The file stays here. " +
+          (local ? "Preview the check with --from-brief and data.file. Typed settings win. Show the settings and ask data.ask before sharing." : "Use data.preview with the model and GPUs they named. Check the catalog first.") },
     text: [`${marks().done} Your server today, written to ${file}. Nothing was sent.`, ...rows(shown), ...(from ? [`  ${from}`] : []), ...notes.map(x => `  ${x}`), ...not_measured.map(x => `  With ${n(x.open)} open nothing new is written: ${x.why.replaceAll("_", " ")}.`), "",
-      ...(ask ? [ask, `Yes: ${nextLine(send!)}`] : [sending ? "To send it, name your workspace: the same command with --workspace-id and --workspace, from rightnow whoami --json." : `${NOT_YET}. They stay in this file, and a run starts without them.`])].join("\n") };
+      ...(ask ? [ask, `Yes: ${nextLine(send!)}`] : sending ? ["To send it, name your workspace: the same command with --workspace-id and --workspace, from rightnow whoami --json."] :
+        ["The file stays here. The catalog decides which settings the order takes.", ...gaps, ...proposals.map(p => p.says), preview])].join("\n") };
 }
 /** What a note of the traffic holds, and nothing else of what was read. */
 const pick = ({ open_usual, prompt, answer, longest, days, requests, up_s }: Seen) => ({ open_usual, prompt, answer, longest, days, requests: requests ?? null, up_s: up_s ?? null });
 const OURS = (lengths: boolean): string => lengths ? "That was read before this tool measured the server, because its own requests are in the counts until the server starts again."
   : "This tool has measured the server since it started, so its own requests are in the counts. They say nothing sure about how long yours are.";
+const REPEATS = (began: boolean): string => began ? "The server's counts hold the repeats of rightnow bench --request until it starts again, so no sizes or times were taken from them."
+  : "The server does not say when it started, and its counts can hold the repeats of rightnow bench --request, so no sizes or times were taken from them.";
 const there = (file: string): boolean => { try { statSync(file); return true; } catch { return false; } };
 /** The brief that stands in a file, "other" for anything else that is there, and null where nothing is. */
-function standing(file: string): Brief | "other" | null {
+function standing(file: string): { brief: Brief; sha256: string; local?: LocalBrief } | "other" | null {
   if (!there(file)) return null;
   try {
-    const s = statSync(file), read = s.isFile() && s.size <= FORM.bytes ? readBrief(readFileSync(file)) : null;
-    return read?.ok ? read.brief : "other";
+    const s = statSync(file);
+    if (!s.isFile() || s.size > LOCAL_BYTES) return "other";
+    const raw = readFileSync(file), read = readBrief(raw);
+    if (read.ok) return read;
+    const local = localBrief(raw);
+    return { brief: local.brief, sha256: briefSha(raw), local };
   } catch { return "other"; }
 }
 
@@ -332,8 +380,11 @@ async function send(p: Parsed, io: Io, d: BriefDeps, sending: boolean): Promise<
 export const briefCommand = (d: BriefDeps, sending = d.sending ?? SENDING_OPEN): Command => ({
   words: ["brief"],
   summary: "Save server counts locally. Include engine, concurrency, request lengths and optional --bench speed. Ask the person first (--dry-run gives the question) and show them the whole form. No prompt, answer, address or name is in it. " +
-    (sending ? "Send exactly that file only after a second yes (--send)." : `Nothing is sent: ${NOT_YET}, so they stay in the file.`),
+    (sending ? "Send exactly that file only after a second yes (--send)." : "Preview measured settings for check or optimize with --from-brief. Nothing is sent: the file stays here."),
   params: [
+    { name: "model", type: "string", description: "ORG/NAME for --from-brief when the server does not identify the repository. Only its digest is saved." },
+    { name: "gpu", type: "string", description: "GPU type for the preview line. Reads no GPU." },
+    { name: "count", type: "number", numeric: { integer: true, minimum: 1, maximum: MAX_GPUS }, description: "GPU count for the preview line." },
     { name: "url", type: "string", description: "Read only the server's own counts at this URL, such as http://127.0.0.1:8000." },
     { name: "say", type: "string", description: "Use stated facts in the form's fields, such as traffic.open_peak=24. See data.open for gaps. Never guess." },
     { name: "bench", type: "boolean", description: "Measure speed too. This loads the server. Requires approval and --most-open." },
@@ -354,7 +405,8 @@ export const briefCommand = (d: BriefDeps, sending = d.sending ?? SENDING_OPEN):
   sendsOut: true,
   async run(p, io) {
     if (p.flags.has("send") || p.flags.has("sha256")) return send(p, io, d, sending);
-    only(p, ["url", "say", "bench", "most-open", "minutes", "api-key-env", "out", "dry-run", ...(sending ? ["workspace", "workspace-id"] : [])]);
+    only(p, ["url", "model", "gpu", "count", "say", "bench", "most-open", "minutes", "api-key-env", "out", "dry-run", ...(sending ? ["workspace", "workspace-id"] : [])]);
+    str(p, "api-key-env"); // A missing value is said here, before the question.
     return write(p, io, d, sending);
   },
 });

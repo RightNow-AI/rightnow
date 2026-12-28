@@ -12,8 +12,9 @@
  * A person's list of runs (runs-list.ts) paints the sign and the word of a state alone, with two colours more, so that
  * every state has its own: cyan for a run that works, magenta for one that was stopped. See RUN_COLOURS.
  *
- * Commands write plain text with the marks below; emit paints it (output.ts). The old Windows console cannot draw the
- * marks, so it gets plain characters instead, and so does a terminal whose locale names another character set than UTF-8.
+ * Commands write plain text with the marks below; emit paints it (output.ts). The old Windows console and Linux's own one
+ * cannot draw the marks, so they get plain characters instead, and so does a terminal whose locale names another character
+ * set than UTF-8.
  */
 
 export interface Marks { done: string; wait: string; failed: string; going: string }
@@ -23,8 +24,13 @@ const otherLetters = (env: Record<string, string | undefined>): boolean => {
   const locale = env.LC_ALL || env.LC_CTYPE || env.LANG;
   return !!locale && !/utf-?8/i.test(locale);
 };
+/** The terminals on Windows that draw them, each by what it leaves in its shell. What says nothing of itself is the old console. */
+const drawsOnWindows = (env: Record<string, string | undefined>): boolean =>
+  /^(?:vscode|WezTerm|mintty|Terminus-Sublime)$/.test(env.TERM_PROGRAM ?? "") || !!env.TERMINUS_SUBLIME || env.ConEmuTask === "{cmd::Cmder}" ||
+  env.TERMINAL_EMULATOR === "JetBrains-JediTerm" || /^(?:xterm-256color|alacritty|rxvt-unicode(?:-256color)?)$/.test(env.TERM ?? "");
 export function marks(env: Record<string, string | undefined> = process.env, platform: string = process.platform): Marks {
-  return (platform === "win32" ? !env.WT_SESSION : otherLetters(env))
+  const plain = platform === "win32" ? !env.WT_SESSION && (!drawsOnWindows(env) || otherLetters(env)) : env.TERM === "linux" || otherLetters(env);
+  return plain
     ? { done: "+", wait: "*", failed: "x", going: "-" }
     : { done: "✓", wait: "●", failed: "✗", going: "○" };
 }

@@ -118,7 +118,8 @@ describe("the shapes every command shares", () => {
       expect(entry.say, code).not.toMatch(/--json|\bdata\.|\bhuman\.|\bthe person\b/);
       // Nothing is promised for later: RightNow does not host kits (not_open_yet, below).
       expect(entry.say, code).not.toMatch(/coming soon/i);
-      expect(entry.say.endsWith("."), code).toBe(true);
+      // A sentence, or one line to copy, which a full stop would spoil.
+      expect(entry.say.endsWith(".") || /^Run: rightnow [a-z ]+$/.test(entry.say), code).toBe(true);
     }
     expect(ERRORS.not_open_yet.say).toBe("RightNow does not host kits. Deploy on this machine instead.");
     // A hint that names data.* or the person gives way to the code's sentence in a terminal. --json keeps the hint.
@@ -274,6 +275,19 @@ describe("the shapes every command shares", () => {
     expect(selfBin("/usr/local/bin/bun")).toBe("rightnow");
     expect(selfBin("/usr/bin/node")).toBe("rightnow");
     expect(selfBin()).toBe("rightnow"); // these tests run under bun
+  });
+
+  test("a next line goes through npm's starter, which holds the signature at every start, and never past it", () => {
+    const real = process.execPath, at = (path: string) => { Object.defineProperty(process, "execPath", { value: path, configurable: true, writable: true }); };
+    try {
+      for (const path of ["/usr/lib/node_modules/@rightnowai/cli-linux-x64/bin/rightnow", "/home/u/.npm/_npx/0a1b/node_modules/@rightnowai/cli-darwin-arm64/bin/rightnow",
+        "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@rightnowai\\cli-windows-x64\\bin\\rightnow.exe"]) {
+        at(path);
+        expect(nextStep(["prepare"], null, { gpu: "here" }).argv[0], path).toBe("rightnow");
+      }
+      at("/home/u/.local/bin/rightnow"); // our installer's own copy, which a host can allow by its path
+      expect(nextStep(["prepare"], null, { gpu: "here" }).argv[0]).toBe("/home/u/.local/bin/rightnow");
+    } finally { at(real); }
   });
 
   test("~ is HOME as it is now (USERPROFILE on Windows), as a shell reads it; a HOME that is not absolute is not read", () => {

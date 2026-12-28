@@ -24,7 +24,7 @@ import { checkKit, KIT_COMMANDS, serverKit, verifiedModelRef, verifyKit, type Mo
 import { ensureVerifyWork } from "../src/kit/uk.ts";
 import { modelListPaths } from "../src/kit/weights.ts";
 import { pullCommand } from "../src/remote.ts";
-import { newestKit, UPDATE_COMMAND, UPDATE_ON_LINUX, updateCommand, updateKit, updateNext, updateText, type UpdateOptions } from "../src/kit/update.ts";
+import { newestKit, UPDATE_COMMAND, UPDATE_ON_LINUX, updateCommand, updateKit, updateNext, updateText, type Updated, type UpdateOptions } from "../src/kit/update.ts";
 import type { Report } from "../src/machine/doctor.ts";
 import { fakeApi, makeKit, measured, sha, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 import { calls } from "./over-mcp.ts";
@@ -4119,7 +4119,10 @@ shutil.copy("verify/out.json", "uk-verify-out.v1")`);
       copyFileSync(join(kit.kit_dir, "verify", "out.json"), join(work, opened.uk.verifyOut));
       // As runStep writes it: the model record when the measuring began, before its result.
       writeVerifyModel(work, model, null, Date.now() - 60_000);
-      const result = await updateKit(s.home, opts({ verify: true, post: true, model }), mcp, d);
+      // One of them as an agent's tool asks it: what sends again waits for a yes, and next holds none of it.
+      const asked = cause === "proxy" ? (await callTool(updateCommand(d), { dir: s.home, model, post: true }) as any).structuredContent : null;
+      const result: Updated = asked?.data ?? await updateKit(s.home, opts({ verify: true, post: true, model }), mcp, d);
+      if (asked) expect([asked.next, asked.data.if_yes?.arguments]).toEqual([undefined, expect.objectContaining({ post: true, "report-sha256": result.verify!.sha256 })]);
       expect(api.verifies.has(run)).toBe(false);
       expect(result.state).toBe("switched");
       expect(readDetached(kit.kit_id)?.by).toBeUndefined();

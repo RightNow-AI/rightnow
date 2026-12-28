@@ -90,33 +90,35 @@ interface ShutSetup {
   counts?: readonly number[]; here?: number; withOne?: WithOne; places?: readonly Place[];
 }
 
+const CATALOG_STEP = "Run rightnow catalog to see which GPUs can start a run.";
 /** Nothing leads on today: why, and what somebody can do instead. */
 export function nothingToday(why: CheckReason, of: ShutSetup): string {
   if (why === "own_gpus") return nothingOnTheirs(why, of);
-  if (why === "shop") return "No run can be ordered here now. Check again later.";
-  if (why === "kind") return "No run of this model, or of one like it, starts today, so nothing can be ordered for it. It is the model and not the GPU: check a quite different model.";
-  if (of.tooLarge) return "Nothing can be ordered for this model today, because none of the GPUs that hold it is open. A smaller model may fit.";
+  if (why === "shop") return "No run can be ordered here now. Run the same check again: it costs nothing.";
+  if (why === "kind") return "No run of this model, or of one like it, can start today. Another GPU does not change that: check another model.";
+  if (of.tooLarge) return "No GPU that can start a run today holds this model. Check a smaller one.";
   // The GPU is what stops it, so the model may start on another one, and nothing is said of the model alone.
   if (why === "gpu" || why === "count") {
     const both = of.places?.length === 2 && of.places.every(p => !p.open && p.why === "in_development" && !p.fact && !p.disk);
-    return `Nothing can be ordered for this model on ${of.on ?? "these GPUs"} today. Check ${both ? "" : "other GPUs, "}another model, or this one again later.`;
+    return `This model cannot start on ${of.on ?? "these GPUs"} today. ${both ? "Check another model." : CATALOG_STEP}`;
   }
-  return "Nothing can be ordered for this model today. Check another model, or this one again later.";
+  return "This model cannot start a run today. Check another version of it, or another model.";
 }
 
 /** The same for the person's own GPUs, in a release that can use them. */
-export function nothingOnTheirs(why: CheckReason, of: ShutSetup & { disk?: boolean }): string {
-  if (why === "shop") return "No run can be ordered there now. Check again later.";
+export function nothingOnTheirs(why: CheckReason, of: ShutSetup & { disk?: boolean; rented?: boolean }): string {
+  if (why === "shop") return "No run can be ordered there now. Run the same check again: it costs nothing.";
   if (of.disk) return `${of.personal ? "No personal run" : "No run"} of this model can start there until more of that disk is free. Free some of it, then check again.`;
-  const fact = ownCountWords(of.counts, { here: of.here });
-  const what = of.tooLarge ? "This model is too large for these GPUs. A smaller one may fit."
-    : why === "own_gpus" && (of.count ?? 1) > 1 ? fact
-      ? fact + (of.withOne === "too_small" ? " One such GPU does not hold this model." : oneForAll(of.personal))
-      : `No run there starts with so many of these GPUs today.${oneForAll(of.personal)}`
+  const fact = ownCountWords(of.counts, { here: of.here }), countStops = why === "own_gpus" && (of.count ?? 1) > 1;
+  const what = of.tooLarge ? "This model is too large for these GPUs. Check a smaller one."
+    : countStops ? fact
+      ? fact + (of.withOne === "too_small" ? " One such GPU does not hold this model. Check a smaller one." : " Check with --count and one of these numbers." + oneForAll(of.personal))
+      : `No run there starts with so many of these GPUs today. Run rightnow catalog to see the numbers that can start.${oneForAll(of.personal)}`
     : `${of.personal ? "No personal run" : "No run"} of this model can start on your own ${of.on ?? "GPUs"} today.`;
   // A no never ends without a way on. Where no measure of today can be named, another check is one.
-  const ways = of.bench ? ["rightnow bench measures what your engine does today."] : [];
-  return [what, ...(ways.length || of.tooLarge || (of.count ?? 1) > 1 ? ways : ["Check another model, or this one again later."])].join(" ");
+  if (of.bench) return what + " rightnow bench measures what your engine does today.";
+  if (of.rented || of.tooLarge || countStops) return what;
+  return `${what} ${why === "own_gpus" ? CATALOG_STEP : "Check another model."}`;
 }
 
 /** What the exit of a no says here. A script sees a number and no error, so one sentence says which no it is. */
@@ -131,7 +133,7 @@ export const SAYS_WHAT_STARTS: ReadonlySet<unknown> = new Set<CheckReason>(["mod
 
 /** What the step beside one of RightNow's reasons leaves out: what somebody can do, and what does not help today. */
 export const MORE: Readonly<Record<string, string>> = {
-  gated_model: "No run of a gated model starts today, so access at Hugging Face does not change this.",
-  private_or_missing: "If it is your own private model, it cannot be ordered today.",
+  gated_model: "No run of a gated model starts today, also with access at Hugging Face. Check one that is open to everybody.",
+  private_or_missing: "If it is your own private model, it cannot be ordered today. Check a public one.",
   size_unknown: "Hugging Face states no size for its weights. Check another repository of the model that states it, or another model.",
 };

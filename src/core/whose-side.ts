@@ -2,6 +2,7 @@ import { capped } from "../agent/check.ts";
 import { apiBase } from "../api/client.ts";
 import { whenHere } from "./clock.ts";
 import type { CliError } from "./errors.ts";
+import { nextStep } from "./output.ts";
 
 /**
  * WHOSE SIDE A FAULT IS ON. When RightNow did not answer, an agent begins to repair the person's machine. So our public status
@@ -30,8 +31,8 @@ export async function sideNow(o: { ask?: Ask; signal?: AbortSignal; timeoutMs?: 
 }
 
 export const faultSays = (s: Side): string => `RightNow has a fault${s.since_utc ? ` since ${whenHere(s.since_utc)}` : " right now"}, and nothing is wrong with this computer. ${STATUS_PAGE} says when it is over.`;
-const NETWORK = "RightNow's status page shows no fault, so look at this network: rightnow doctor --network lists what it blocks.";
-const NEITHER = "The status page did not answer either, so it is most likely this network: rightnow doctor --network lists what it blocks.";
+const NETWORK = "RightNow's status page shows no fault, so it is this network.", NEITHER = "The status page did not answer either, so it is most likely this network.";
+const LOOK = "rightnow doctor --network lists what it blocks.";
 /** Why nothing came back, where that alone does not say whose side it is on. A certificate, a proxy and another page say it themselves. */
 const SILENT: readonly unknown[] = ["timeout", "reset", "refused", "dns"];
 
@@ -41,13 +42,17 @@ const ofTheSite = (env: Record<string, string | undefined>): boolean => { try { 
 export async function withSide(e: CliError, o: Parameters<typeof sideNow>[0] = {}, env: Record<string, string | undefined> = process.env): Promise<CliError> {
   const silent = e.code === "network" && SILENT.includes(e.data?.cause);
   if ((!silent && e.code !== "server") || o.signal?.aborted || !ofTheSite(env)) return e;
-  const s = await sideNow(o);
+  const s = await sideNow(o), silence = e.data?.cause !== "answer_lost" && /^(?:Could not reach RightNow\.|RightNow did not answer within )/.test(e.message);
   // It answered with an error of its own: a page that shows no fault is then only behind.
   if (!silent && s.fault !== true) return e;
-  const says = s.fault === true ? faultSays(s) : s.fault === false ? NETWORK : NEITHER, person = (e as { person?: unknown }).person;
+  const data = { ...e.data, side: s.fault === true ? "rightnow" : s.fault === false ? "network" : "unknown", ...(s.since_utc && { fault_since_utc: s.since_utc }) };
+  const person = (e as { person?: unknown }).person;
+  // Nothing was sent and nothing waits, so the look at this network is the next step. A person's one line names it already (unreachable).
+  // data.side says that the status page did not answer either, and the look says it in words.
+  if (s.fault !== true && silence && !e.next) return Object.assign(e, { hint: [s.fault === false && NETWORK, e.hint].filter(Boolean).join("\n"), next: [nextStep(["doctor"], null, { network: true })], data });
+  const says = s.fault === true ? faultSays(s) : `${s.fault === false ? NETWORK : NEITHER} ${LOOK}`;
   // What tells somebody to look at their own machine goes where the fault is ours. What a lost answer needs stays: it is read first.
-  const own = s.fault === true && e.data?.cause !== "answer_lost" && /^(?:Could not reach RightNow\.|RightNow did not answer within )/.test(e.message);
+  const own = s.fault === true && silence;
   return Object.assign(e, { hint: own ? `${says} Change nothing here. Run the same command again later.` : [says, e.hint].filter(Boolean).join("\n"),
-    ...(typeof person === "string" && { person: own ? `${says} Run the same command again later.` : `${says}\n${person}` }),
-    data: { ...e.data, side: s.fault === true ? "rightnow" : s.fault === false ? "network" : "unknown", ...(s.since_utc && { fault_since_utc: s.since_utc }) } });
+    ...(own && { title: undefined }), ...(typeof person === "string" && { person: own ? `${says} Run the same command again later.` : `${says}\n${person}` }), data });
 }

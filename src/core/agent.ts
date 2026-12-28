@@ -1,17 +1,43 @@
 import { existsSync, readFileSync } from "node:fs";
 
 /**
- * True when this CLI runs inside a coding agent's shell, so every command answers as if --json were given (main.ts).
- * A person who wants the human text instead passes --human.
+ * What a coding agent sets in the commands that it runs: each one is told by its maker's own guide or read in its program.
+ * A person's terminal can carry one of them too, as CLAUDECODE in an editor with that agent's extension, so in a terminal a
+ * mark alone does not turn an answer to JSON (jsonByItself). CURSOR_TRACE_ID, VSCODE_PID and TERM_PROGRAM are an editor's,
+ * for its person and its agent alike, so they are none of these. Nor is a name whose setter nobody here has seen.
+ */
+const AGENT_SHELL = ["AI_AGENT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_THREAD_ID", "COPILOT_AGENT_SESSION_ID", "COPILOT_CLI", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE"] as const;
+
+/**
+ * True when this CLI runs inside a coding agent's shell by any mark of one, in a terminal too. This is the strict reading:
+ * whoever is marked here is no person for a yes. What a command answers in by itself is jsonByItself.
  *
  * The variables are read, never printed or returned: what leaves a customer's machine is numbers and closed words
  * (AGENTS.md line 3), and the shell's environment is not ours to hand on. The length bound keeps a huge or hostile
  * value from being read as signal without any of it being kept.
  */
 export function agentShell(env: Record<string, string | undefined> = process.env): boolean {
-  if (env.CLAUDECODE === "1") return true;
-  const aiAgent = env.AI_AGENT;
-  return typeof aiAgent === "string" && aiAgent.length > 0 && aiAgent.length <= 200;
+  return AGENT_SHELL.some(name => {
+    const value = env[name];
+    if (name === "CLAUDECODE") return value === "1";
+    // OpenCode marks everything it opens, the terminal that it gives its person too. That one has a mark of its own.
+    if (name === "OPENCODE" && env.OPENCODE_TERMINAL !== undefined) return false;
+    return typeof value === "string" && value.length > 0 && value.length <= 200;
+  });
+}
+
+/** What Claude Code sets in the shell of a session alone. Its CLAUDECODE also stands in a person's terminal inside an editor. */
+const SURE_AGENT = "CLAUDE_CODE_CHILD_SESSION";
+
+/**
+ * Whether every command here answers as if --json were given (main.ts). A mark alone also stands in the terminal that an
+ * editor opens for its person, and a person's terminal is one on stdout, where an agent's shell mostly is a pipe. So a mark
+ * counts where stdout is no terminal, and the surer mark everywhere. This decides how an answer looks and whom its words
+ * address, never who may say yes. A person who gets JSON passes --human, and an agent that gets text passes --json.
+ */
+export function jsonByItself(env: Record<string, string | undefined> = process.env, terminal: boolean = process.stdout.isTTY === true): boolean {
+  const sure = env[SURE_AGENT];
+  return (typeof sure === "string" && sure.length > 0 && sure.length <= 200) || (!terminal && agentShell(env));
 }
 
 /**
@@ -46,13 +72,15 @@ export function agentHost(env: Record<string, string | undefined> = process.env)
 }
 
 /** What coding agents and editors leave in the shell that they open. Only whether one of these stands there is asked, never what it holds. */
-const MARKS = ["AI_AGENT", "CLAUDECODE", "CLINE_ACTIVE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "CURSOR_AGENT", "CURSOR_TRACE_ID", "GEMINI_CLI", "GOOSE_TERMINAL", "OPENCODE", "VSCODE_PID"] as const;
+const MARKS = ["AI_AGENT", "CLAUDECODE", "CLINE_ACTIVE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "COPILOT_AGENT_SESSION_ID", "COPILOT_CLI", "CURSOR_AGENT", "CURSOR_TRACE_ID", "GEMINI_CLI", "GOOSE_TERMINAL", "OPENCODE", "VSCODE_PID"] as const;
+/** Every mark that this CLI knows. The two installers (scripts/install.sh, scripts/install.ps1) hold MARKS, so a name of AGENT_SHELL that they lack belongs in all three. */
+const EVERY: readonly string[] = [...new Set<string>([...MARKS, ...AGENT_SHELL])];
 /** Whether a coding agent or an editor opened this shell, by any mark of one, an empty one too. */
-export const agentMarks = (env: Record<string, string | undefined>): boolean => env.TERM_PROGRAM === "vscode" || MARKS.some(name => env[name] !== undefined);
+export const agentMarks = (env: Record<string, string | undefined>): boolean => env.TERM_PROGRAM === "vscode" || EVERY.some(name => env[name] !== undefined);
 /** Those of them that an editor leaves in every terminal it opens, for its person and for its agent alike. Every other one is an agent's own. */
 const EDITOR: readonly string[] = ["CURSOR_TRACE_ID", "VSCODE_PID"];
 /** Whether an agent itself opened this shell, by a mark that no editor leaves for its person. */
-export const agentsOwn = (env: Record<string, string | undefined>): boolean => MARKS.some(name => !EDITOR.includes(name) && env[name] !== undefined);
+export const agentsOwn = (env: Record<string, string | undefined>): boolean => EVERY.some(name => !EDITOR.includes(name) && env[name] !== undefined);
 
 /**
  * Whether one of the programs above this one was opened by a coding agent or an editor. `env -u`, `script` and `sudo` take

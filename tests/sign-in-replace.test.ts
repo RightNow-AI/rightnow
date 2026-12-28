@@ -259,7 +259,7 @@ afterAll(() => {
 
 describe("a sign-in that replaces another", () => {
   test("login --new revokes the sign-in it replaced on RightNow; a first sign-in revokes nothing", async () => {
-    const first = await cli(api.url, "config-new", "login", "--json");
+    const first = await cli(api.url, "config-new", "login", "--wait", "0", "--json");
     expect(first.doc.data).toMatchObject({ state: "pending" });
     api.approve();
     const done = await cli(api.url, "config-new", "login", "--wait", "5", "--json");
@@ -269,7 +269,7 @@ describe("a sign-in that replaces another", () => {
     const prior = (await saved(api.url, "config-new"))!;
     const old = prior.refresh_token;
 
-    const fresh = await cli(api.url, "config-new", "login", "--new", "--json");
+    const fresh = await cli(api.url, "config-new", "login", "--wait", "0", "--new", "--json");
     expect(fresh.doc.data).toMatchObject({ state: "pending" });
     api.approve();
     const renewed = await cli(api.url, "config-new", "login", "--new", "--wait", "5", "--json");
@@ -296,7 +296,7 @@ describe("a sign-in that replaces another", () => {
     const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
     api.authorizeHandle = null;
     const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
-    expect(res.headers.get("location")).toBe("/done");
+    expect(res.headers.get("location")).toStartWith("/done?");
     const creds = await waiting;
     expect(creds.refresh_token).not.toBe(old.refresh_token);
     expect(api.revoked.slice(revokedBefore)).toEqual([old.access_token, old.refresh_token]);
@@ -310,7 +310,7 @@ describe("a sign-in that replaces another", () => {
     const env = envFor(api.url, "config-other-api");
     const other: Credentials = { api: "http://127.0.0.1:9", access_token: "at_" + "c".repeat(40), refresh_token: "rt_" + "d".repeat(40), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_other", name: "Other" } };
     await store.write(other, env);
-    const first = await cli(api.url, "config-other-api", "login", "--json");
+    const first = await cli(api.url, "config-other-api", "login", "--wait", "0", "--json");
     expect(first.doc.data).toMatchObject({ state: "pending" });
     api.approve();
     const done = await cli(api.url, "config-other-api", "login", "--wait", "5", "--json");
@@ -323,10 +323,10 @@ describe("a slow revoke of the replaced sign-in", () => {
   test("login --new answers signed_in within a few seconds when the revoke hangs", async () => {
     const proxy = slowRevoke(api.url, 15_000);
     try {
-      expect((await cli(proxy.url, "config-slow-revoke", "login", "--json")).doc.data).toMatchObject({ state: "pending" });
+      expect((await cli(proxy.url, "config-slow-revoke", "login", "--wait", "0", "--json")).doc.data).toMatchObject({ state: "pending" });
       api.approve();
       expect((await cli(proxy.url, "config-slow-revoke", "login", "--wait", "5", "--json")).doc.data).toMatchObject({ state: "signed_in" });
-      expect((await cli(proxy.url, "config-slow-revoke", "login", "--new", "--json")).doc.data).toMatchObject({ state: "pending" });
+      expect((await cli(proxy.url, "config-slow-revoke", "login", "--wait", "0", "--new", "--json")).doc.data).toMatchObject({ state: "pending" });
       api.approve();
       const started = Date.now();
       const r = await cli(proxy.url, "config-slow-revoke", "login", "--new", "--wait", "5", "--json");
@@ -353,7 +353,7 @@ describe("a slow revoke of the replaced sign-in", () => {
     const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
     api.authorizeHandle = null;
     const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
-    expect(res.headers.get("location")).toBe("/done");
+    expect(res.headers.get("location")).toStartWith("/done?");
     const pressed = Date.now();
     s.press("SIGINT");
     const creds = await waiting;
@@ -393,7 +393,7 @@ describe("two terminals waiting on one code", () => {
   test("a first terminal whose save lands two seconds after the second is refused: both still exit 0, signed in", async () => {
     const proxy = redeemOnce(api.url, 2_000);
     try {
-      const first = await cli(proxy.url, "config-two-lag", "login", "--json");
+      const first = await cli(proxy.url, "config-two-lag", "login", "--wait", "0", "--json");
       expect(first.doc.data).toMatchObject({ state: "pending" });
       const a = cli(proxy.url, "config-two-lag", "login", "--wait", "20", "--json");
       const b = cli(proxy.url, "config-two-lag", "login", "--wait", "20", "--json");
@@ -413,7 +413,7 @@ describe("two terminals waiting on one code", () => {
   test("the one the server answers second reads the sign-in the first saved: both exit 0, signed in", async () => {
     const proxy = redeemOnce(api.url);
     try {
-      const first = await cli(proxy.url, "config-two", "login", "--json");
+      const first = await cli(proxy.url, "config-two", "login", "--wait", "0", "--json");
       expect(first.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK" });
       const code = (store.readPending(envFor(proxy.url, "config-two")) as DevicePending).device_code;
       // Both pick up the same code and poll it; the person approves once.
@@ -453,7 +453,7 @@ describe("two terminals waiting on one code", () => {
       for (const [scope, adopter] of [["optimizations", "insufficient_scope"], ["optimizations optimizations:request", "signed_in"]] as const) {
         api.meScope = scope;
         const config = `config-two-request-${adopter}`;
-        expect((await cli(proxy.url, config, "login", "--request", "--json")).doc.data).toMatchObject({ state: "pending", scope: "optimizations:request" });
+        expect((await cli(proxy.url, config, "login", "--wait", "0", "--request", "--json")).doc.data).toMatchObject({ state: "pending", scope: "optimizations:request" });
         const a = cli(proxy.url, config, "login", "--request", "--wait", "20", "--json");
         const b = cli(proxy.url, config, "login", "--request", "--wait", "20", "--json");
         await Bun.sleep(1_500);
@@ -471,7 +471,7 @@ describe("two terminals waiting on one code", () => {
   test("another sign-in saved during the wait is no answer: the code then expires and reads code_expired, never signed_in", async () => {
     const proxy = saveThenAnswer(api.url, "config-other-expired", "expired_token");
     try {
-      expect((await cli(proxy.url, "config-other-expired", "login", "--json")).doc.data).toMatchObject({ state: "pending" });
+      expect((await cli(proxy.url, "config-other-expired", "login", "--wait", "0", "--json")).doc.data).toMatchObject({ state: "pending" });
       const revokedBefore = api.revoked.length;
       proxy.arm();
       const r = await cli(proxy.url, "config-other-expired", "login", "--wait", "5", "--json");
@@ -490,7 +490,7 @@ describe("two terminals waiting on one code", () => {
   test("a code the server calls redeemed reads only the sign-in redeemed with it: another code's sign-in is a refusal", async () => {
     const proxy = saveThenAnswer(api.url, "config-other-redeemed", "invalid_grant");
     try {
-      expect((await cli(proxy.url, "config-other-redeemed", "login", "--json")).doc.data).toMatchObject({ state: "pending" });
+      expect((await cli(proxy.url, "config-other-redeemed", "login", "--wait", "0", "--json")).doc.data).toMatchObject({ state: "pending" });
       proxy.arm();
       const r = await cli(proxy.url, "config-other-redeemed", "login", "--wait", "5", "--json");
       expect(proxy.seen.other).not.toBeNull();
@@ -563,10 +563,10 @@ describe("two terminals waiting on one code", () => {
   test("a refresh of the old sign-in during the wait is no answer: an expired code still reads code_expired, nothing revoked", async () => {
     const proxy = rotateThenExpire(api.url, "config-rotated");
     try {
-      expect((await cli(proxy.url, "config-rotated", "login", "--json")).doc.data).toMatchObject({ state: "pending" });
+      expect((await cli(proxy.url, "config-rotated", "login", "--wait", "0", "--json")).doc.data).toMatchObject({ state: "pending" });
       api.approve();
       expect((await cli(proxy.url, "config-rotated", "login", "--wait", "5", "--json")).doc.data).toMatchObject({ state: "signed_in" });
-      expect((await cli(proxy.url, "config-rotated", "login", "--new", "--json")).doc.data).toMatchObject({ state: "pending" });
+      expect((await cli(proxy.url, "config-rotated", "login", "--wait", "0", "--new", "--json")).doc.data).toMatchObject({ state: "pending" });
       const revokedBefore = api.revoked.length;
       proxy.arm();
       const r = await cli(proxy.url, "config-rotated", "login", "--new", "--wait", "5", "--json");
@@ -790,7 +790,7 @@ describe("an Allow that lands after a newer sign-in or a sign-out", () => {
     try {
       const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
       const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
-      return res.headers.get("location");
+      return res.headers.get("location")?.split("?")[0] ?? null;
     } finally {
       api.authorizeHandle = null;
     }
@@ -1021,7 +1021,7 @@ describe("login --workspace when another terminal saves a sign-in right after th
       await store.write(before, env);
       proxy.watch(before.refresh_token);
       api.meSlug = "acme";
-      expect((await cli(proxy.url, config, "login", "--new", "--device", "--workspace", "acme", "--json")).doc.data).toMatchObject({ state: "pending" });
+      expect((await cli(proxy.url, config, "login", "--wait", "0", "--new", "--device", "--workspace", "acme", "--json")).doc.data).toMatchObject({ state: "pending" });
       api.approve();
       const r = await cli(proxy.url, config, "login", "--new", "--device", "--workspace", "acme", "--wait", "10", "--json");
       const theirs = proxy.seen.saved;
@@ -1088,7 +1088,7 @@ describe("a pair this machine could not save", () => {
       const page = await fetch(`${api.url}/cli/authorize`, { redirect: "manual" });
       api.authorizeHandle = null;
       const res = await fetch(page.headers.get("location")!, { redirect: "manual" });
-      expect(res.headers.get("location")).toBe("/failed");
+      expect(res.headers.get("location")).toStartWith("/failed?");
       err = await waiting;
       expect(api.tokenExchanges).toBe(exchangesBefore + 1);
       expect(api.revoked.slice(revokedBefore)).toHaveLength(1);

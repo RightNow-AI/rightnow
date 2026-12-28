@@ -2,7 +2,7 @@
 // disposable test key. Test downloads return local data or fail immediately.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type TLSSocket } from "node:tls";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -44,7 +44,9 @@ const roots: string[] = [];
 const shippedScript = path.resolve("scripts/install.sh");
 const floor = /^MIN_RELEASE="([^"]+)"$/mu.exec(readFileSync(shippedScript, "utf8"))![1]!;
 const ourNotices = (version: string) => `rightnow ${version}: third-party notices\n\nThe rightnow binary has no runtime dependencies of its own.\n`;
-const program = (version: string): string => "#!/bin/sh\nprintf 'rightnow " + version + "\\n'\n";
+// What every build of the CLI carries, and what the installers know a copy of it by.
+const OURS = "rightnow-trace.v1 https://www.rightnowai.co/api/cli/v1";
+const program = (version: string): string => "#!/bin/sh\n# " + OURS + "\nprintf 'rightnow " + version + "\\n'\n";
 const shellPath = (value: string): string =>
 	value.replaceAll("\\", "/").replace(/^([A-Za-z]):/u, (_, drive: string) => `/${drive.toLowerCase()}`);
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
@@ -81,11 +83,17 @@ const fixture = (): Fixture => {
 // The marks of a coding agent that the CLI itself reads.
 const MARKS = [.../MARKS = \[([^\]]+)\]/u.exec(readFileSync("src/core/agent.ts", "utf8"))![1]!.matchAll(/"([A-Z_]+)"/gu)].map((m) => m[1]!);
 
+// This machine's PATH, without the folders that hold a rightnow of its own: one there would come first, and the installer
+// says so.
+const KEY = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+const BARE = (process.env[KEY] ?? "").split(path.delimiter).filter((dir) => dir && !["", ".exe", ".cmd", ".ps1", ".bat"].some((ext) => existsSync(path.join(dir, "rightnow" + ext))));
+
 const cleanedEnv = (root: string): NodeJS.ProcessEnv => {
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	// No mark of whoever runs these tests: a coding agent's shell and CI must see what a person sees.
 	const theirs = /^(?:RIGHTNOW_.*|CLAUDE_CONFIG_DIR|BUN_OPTIONS|BUN_BE_BUN|CI|GITHUB_ACTIONS|GITLAB_CI|BUILDKITE|TERM_PROGRAM|SHELL|ZDOTDIR)$/iu;
 	for (const key of Object.keys(env)) if (theirs.test(key) || MARKS.includes(key)) delete env[key];
+	env[KEY] = BARE.join(path.delimiter);
 	env.HOME = shellPath(path.join(root, "home"));
 	env.TEMP = env.TMP = path.join(root, "temp");
 	env.TMPDIR = shellPath(path.join(root, "temp"));
@@ -128,12 +136,12 @@ const signSums = (f: Fixture): string => {
 
 // Runs the script with the artifact, SHA256SUMS and SHA256SUMS.sig it needs,
 // against a file:/// mirror, forced to linux-x64 so no uname is involved.
-const runInstall = (script: string, f: Fixture, extra: string[] = [], envExtra: Record<string, string> = {}, input = ""): ReturnType<typeof spawnSync> => {
+const runInstall = (script: string, f: Fixture, extra: string[] = [], envExtra: Record<string, string> = {}, input = "", folder = "--install-dir installed"): ReturnType<typeof spawnSync> => {
 	const localUrl = "file://" + encodeURI(shellPath(f.mirror));
 	const wrapper = path.join(f.root, "run.sh");
 	writeFileSync(
 		wrapper,
-		["curl() { return 22; }", `set -- --target linux-x64 --base-url ${quote(localUrl)} --install-dir installed ${extra.map(quote).join(" ")}`, `. ${quote(shellPath(script))}`].join("\n"),
+		["curl() { return 22; }", `set -- --target linux-x64 --base-url ${quote(localUrl)} ${folder} ${extra.map(quote).join(" ")}`, `. ${quote(shellPath(script))}`].join("\n"),
 	);
 	return spawnSync(shell, [shellPath(wrapper)], { cwd: f.root, env: { ...cleanedEnv(f.root), ...envExtra }, input, encoding: "utf8", windowsHide: true, timeout: 30_000 });
 };
@@ -237,12 +245,12 @@ itSigns("the Windows build installs as rightnow.exe, and an upgrade swaps it in 
 	writeFileSync(path.join(f.mirror, "THIRD-PARTY-NOTICES.txt"), "new notices");
 	const signed = signSums(f), shipped = readFileSync(signed, "utf8");
 	for (const [name, act, status, stands] of [
-		["Ctrl-C while it waits", "kill -INT $$; return 1", 130, "the older one"],
+		["Ctrl-C while it waits", "kill -INT $$; return 1", 130, program("0.9.1")],
 		["another install put one there first", `printf another >"$3"; return 1`, 1, "another"],
-		["a scanner took the new one away", `rm -f "$2"; return 1`, 1, "the older one"],
+		["a scanner took the new one away", `rm -f "$2"; return 1`, 1, program("0.9.1")],
 	] as const) {
 		for (const file of readdirSync(f.install)) rmSync(path.join(f.install, file), { recursive: true });
-		writeFileSync(exe, "the older one");
+		writeFileSync(exe, program("0.9.1"));
 		writeFileSync(page, "old notices");
 		const beside = path.join(f.install, "rightnow-THIRD-PARTY-NOTICES.txt");
 		writeFileSync(beside, ourNotices("0.9.1"));
@@ -273,10 +281,11 @@ itSigns("as shipped, the installer refuses a release signed by any other key", (
 // answers like LibreSSL. Skipped where Homebrew's openssl@3 sits at a path the
 // installer also tries, because that one would verify for real.
 const homebrewOpenssl = ["/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"].some((p) => existsSync(p));
+const hasSsh = spawnSync(shell, ["-c", "command -v ssh-keygen"], { encoding: "utf8", windowsHide: true }).status === 0;
 const itNoVerifier = it.skipIf(homebrewOpenssl);
 
 const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, options: {
-	official?: boolean; libressl?: boolean; opensslVersion?: string; script?: string; args?: string[]; before?: string[]; ssh?: "real" | "agrees";
+	official?: boolean; detect?: boolean; libressl?: boolean; opensslVersion?: string; script?: string; args?: string[]; before?: string[]; ssh?: "real" | "agrees";
 } = {}): ReturnType<typeof spawnSync> => {
 	const wrapper = path.join(f.root, "run.sh");
 	// A stand-in program, not a shell function: dash takes no hyphen in a function's name.
@@ -291,7 +300,7 @@ const runHttpsInstall = (f: Fixture, envExtra: Record<string, string> = {}, opti
 		...(options.before ?? []),
 		options.libressl && options.ssh !== "real" ? 'REAL_SSH_KEYGEN="$(command -v ssh-keygen || true)"; export REAL_SSH_KEYGEN; PATH="$PWD/stub:$PATH"' : "",
 		options.libressl ? `openssl() { case "$1" in version) echo "${options.opensslVersion ?? "LibreSSL 3.3.6"}" ;; *) return 1 ;; esac; }` : "",
-		`set -- --target linux-x64 ${source} --install-dir installed ${(options.args ?? []).map(quote).join(" ")}`,
+		`set -- ${options.detect ? "" : "--target linux-x64"} ${source} --install-dir installed ${(options.args ?? []).map(quote).join(" ")}`,
 		`. ${quote(shellPath(options.script ?? shippedScript))}`,
 	].join("\n"));
 	const env = { ...cleanedEnv(f.root), ...envExtra };
@@ -364,7 +373,6 @@ it("the installer's awk names what it measures", () => {
 });
 
 describe("a machine whose ssh-keygen checks the release", () => {
-	const hasSsh = spawnSync(shell, ["-c", "command -v ssh-keygen"], { encoding: "utf8", windowsHide: true }).status === 0;
 	const itSsh = it.skipIf(homebrewOpenssl || !hasSsh);
 	const signed = (): { f: Fixture; script: string } => {
 		const f = fixture();
@@ -436,7 +444,7 @@ itSigns("an HTTPS mirror that serves no signature is refused like a release", ()
 describe("mirror release selection", () => {
 	const artifact = "rightnow-linux-x64";
 	const notices = "THIRD-PARTY-NOTICES.txt";
-	const old = "#!/bin/sh\nprintf 'old launcher ran' >old-ran\nexit 1\n";
+	const old = "#!/bin/sh\n# " + OURS + "\nprintf 'old launcher ran' >old-ran\nexit 1\n";
 	const prepare = (f: Fixture, body = f.bytes) => {
 		const sum = (text: string, name: string) => createHash("sha256").update(text).digest("hex") + "  " + name + "\n";
 		writeMirror(f, artifact, body, sum(body, artifact) + sum(ourNotices(floor), notices));
@@ -674,8 +682,7 @@ describe("test-pinned installer over a file:/// mirror", () => {
 
 // PATH as the installer sees it: `first` (when given), then the install folder, then this machine's own.
 const pathEnv = (f: Fixture, first?: string): Record<string, string> => {
-	const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-	return { [key]: [...(first ? [first] : []), f.install, process.env[key] ?? ""].join(path.delimiter) };
+	return { [KEY]: [...(first ? [first] : []), f.install, ...BARE].join(path.delimiter) };
 };
 
 // The one place that holds the whole screen.
@@ -866,6 +873,31 @@ describe("the question before a line goes into the shell's file", () => {
 		expect(older.read()).toBe(before);
 	}, 60_000);
 
+	itSigns("beside another program the same question stands under the line that puts ours first, and y makes it true", () => {
+		const s = sit(), theirs = path.join(s.dir, ".local", "bin", "rightnow"), own = ".local/share/rightnow-cli/bin", line = `export PATH="$HOME/${own}:$PATH"`;
+		mkdirSync(path.dirname(theirs), { recursive: true });
+		writeFileSync(theirs, "#!/bin/sh\necho other\n", { mode: 0o755 });
+		writeFileSync(path.join(s.dir, ".bashrc"), `${LINE}\n`);
+		const install = (answer: string): string => {
+			const r = runInstall(s.script, s.f, [], { HOME: printedPath(s.dir), SHELL: "/bin/bash", LC_ALL: "C" }, answer, "");
+			expect(r.status, output(r)).toBe(0);
+			return endOf(output(r)).slice(2);
+		};
+		const asked = `\n\n  Another program named rightnow was left alone:  ${printedPath(theirs)}\n  RightNow is at:  ${printedPath(path.join(s.dir, own, "rightnow"))}\n  To type only rightnow, run this here and add it to ~/.bashrc:  ${line}\n  Back again: delete that line.\n`;
+		const next = `\n  Next, type:  ~/${own}/rightnow\n`;
+		expect(install("n\n")).toBe(DONE + asked + ASK + next);
+		expect(s.read()).toBe(`${LINE}\n`);
+		expect(s.types('. "$HOME/.bashrc"; rightnow')).toBe("other\n");
+		expect(install("y\n")).toBe(DONE + asked + ASK + next + NEW);
+		expect(s.read()).toBe(`${LINE}\n${line}\n`);
+		expect(s.types('. "$HOME/.bashrc"; rightnow')).toBe(`rightnow ${floor}\n`);
+		expect(s.types(`~/${own}/rightnow`)).toBe(`rightnow ${floor}\n`);
+		// It stands there now: no question, and it is not written twice.
+		expect(install("y\n")).toBe(DONE + "\n" + next + NEW);
+		expect(s.read()).toBe(`${LINE}\n${line}\n`);
+		expect(readFileSync(theirs, "utf8")).toBe("#!/bin/sh\necho other\n");
+	}, 60_000);
+
 	itSigns("Enter, n, any other word and no answer at all write nothing", () => {
 		const s = sit();
 		for (const answer of ["\n", "n\n", "no\n", "yy\n", "y; touch x\n", "$(touch x)\n"]) expect(s.install(answer)).toBe(DONE + shown() + ASK + NEXT);
@@ -1014,7 +1046,8 @@ describe("the release floor", () => {
 
 // An older, unrelated program is also named rightnow (the Python package rightnow-cli 1.x). Its installer wrote a bash
 // wrapper into ~/.local/bin, this installer's default folder, and pip writes a launcher of its module rightnow_cli. Such a
-// launcher at the install path is set aside, never deleted; any other rightnow earlier on PATH is named, never touched.
+// launcher at the install path is set aside, never deleted. Any other program is never touched, wherever it stands: ours
+// then goes into a folder of its own, and the last lines name both and the line that puts ours first.
 describe("another program named rightnow", () => {
 	const OLDER_WRAPPER = '#!/bin/bash\nsource "/home/u/.rightnow-venv/bin/activate"\nexec rightnow "$@"\n';
 	const OLDER_PIP = "#!/usr/bin/python3\n# -*- coding: utf-8 -*-\nimport re\nimport sys\nfrom rightnow_cli.cli_minimal import main\nif __name__ == '__main__':\n    sys.exit(main())\n";
@@ -1027,8 +1060,8 @@ describe("another program named rightnow", () => {
 			expect(result.status, output(result)).toBe(0);
 			expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
 			expect(readFileSync(path.join(f.install, "rightnow.older"), "utf8")).toBe(older);
-			expect(output(result)).toContain(`An older program also named rightnow (the Python package rightnow-cli 1.x) was set aside, unchanged:\n  ${printedPath(path.join(f.install, "rightnow"))}.older\n`);
-			expect(output(result)).not.toContain("comes first on your PATH");
+			expect(output(result)).toContain(`\nThe old Python package rightnow-cli 1.x was set aside, unchanged:  ${printedPath(path.join(f.install, "rightnow"))}.older\n`);
+			expect(output(result)).not.toContain("was left alone");
 		});
 	}
 
@@ -1063,49 +1096,136 @@ rm() { if [ "$interrupted" = yes ] && [ "$1" = -rf ]; then return 1; fi; command
 		expect(readFileSync(path.join(f.install, named[0]!), "utf8")).toBe(OLDER_WRAPPER);
 	});
 
-	itSigns("an earlier rightnow of ours, or any other file, is replaced as before and nothing is set aside", () => {
-		const f = fixture();
-		writeMirror(f, "rightnow-linux-x64", f.bytes);
-		writeFileSync(path.join(f.install, "rightnow"), "#!/bin/sh\nprintf 'rightnow 0.0.9\\n'\n");
-		const result = runInstall(signSums(f), f, ["--version", floor], pathEnv(f));
-		expect(result.status, output(result)).toBe(0);
-		expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
-		expect(readdirSync(f.install).filter((n) => n.includes("older"))).toEqual([]);
-		expect(output(result)).not.toContain("older program");
+	itSigns("ours, older or newer, is replaced where it stands, and nothing is set aside", () => {
+		for (const was of ["0.9.1", "999.0.0"]) {
+			const f = fixture();
+			writeMirror(f, "rightnow-linux-x64", f.bytes);
+			writeFileSync(path.join(f.install, "rightnow"), program(was));
+			const result = runInstall(signSums(f), f, ["--version", floor], pathEnv(f));
+			expect(result.status, output(result)).toBe(0);
+			expect(readFileSync(path.join(f.install, "rightnow"), "utf8")).toBe(f.bytes);
+			expect(readdirSync(f.install)).toEqual(["rightnow"]);
+			expect(output(result)).not.toMatch(/set aside|left alone/u);
+		}
 	});
 
-	itSigns("an older program's launcher earlier on PATH is named with how to fix it, and left as it is", () => {
-		const f = fixture();
-		writeMirror(f, "rightnow-linux-x64", f.bytes);
-		const earlier = path.join(f.root, "earlier");
-		mkdirSync(earlier);
-		writeFileSync(path.join(earlier, "rightnow"), OLDER_PIP);
-		chmodSync(path.join(earlier, "rightnow"), 0o755);
-		const result = runInstall(signSums(f), f, [], pathEnv(f, earlier));
-		expect(result.status, output(result)).toBe(0);
-		expect(output(result)).toContain("Another rightnow comes first on your PATH:");
-		expect(output(result)).toContain(`It is an older, unrelated program (the Python package rightnow-cli 1.x). Put ${printedPath(f.install)} before ${printedPath(earlier)} on your PATH, or use the full path below.\n`);
-		expect(output(result)).not.toContain("pip uninstall");
-		// The name would run the other one, so the next step is the full path, though the folder is on the PATH.
-		expect(endOf(output(result))).toEndWith(`checked.\n\n  Next, type:  ${printedPath(path.join(f.install, "rightnow"))}\n`);
-		expect(readFileSync(path.join(earlier, "rightnow"), "utf8")).toBe(OLDER_PIP);
-	});
+	const OTHER = "#!/bin/sh\necho other\n";
 
-	itSigns("any other rightnow earlier on PATH is named, and left as it is", () => {
-		const f = fixture();
+	// The person named the place, so nothing goes anywhere else. Notices of ours beside it are no proof.
+	itSigns("a folder that was named by hand and holds another program is refused, and nothing changes", () => {
+		const f = fixture(), exe = path.join(f.install, "rightnow"), page = path.join(f.install, "THIRD-PARTY-NOTICES.txt");
 		writeMirror(f, "rightnow-linux-x64", f.bytes);
-		const earlier = path.join(f.root, "earlier");
-		mkdirSync(earlier);
-		const other = "#!/bin/sh\necho other\n";
-		writeFileSync(path.join(earlier, "rightnow"), other);
-		chmodSync(path.join(earlier, "rightnow"), 0o755);
-		const result = runInstall(signSums(f), f, [], pathEnv(f, earlier));
-		expect(result.status, output(result)).toBe(0);
-		expect(output(result)).toContain("Another rightnow comes first on your PATH:");
-		expect(output(result)).toContain("Typing rightnow runs that one, not this one.");
-		expect(output(result)).not.toContain("older, unrelated program");
-		expect(readFileSync(path.join(earlier, "rightnow"), "utf8")).toBe(other);
-	});
+		const script = signSums(f);
+		for (const other of [OTHER, `${OTHER}# rightnow-trace.v1\n`, `${OTHER}# https://www.rightnowai.co/api/cli/v1\n`]) {
+			writeFileSync(exe, other);
+			writeFileSync(page, ourNotices("0.9.1"));
+			const result = runInstall(script, f, ["--version", floor], pathEnv(f));
+			expect(result.status, output(result)).toBe(1);
+			expect(output(result)).toContain("could not be identified as RightNow, so it stays.\n  Nothing has been replaced. Choose another folder with --install-dir.\n");
+			expect([readFileSync(exe, "utf8"), readFileSync(page, "utf8")]).toEqual([other, ourNotices("0.9.1")]);
+			expect(readdirSync(f.install).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow"]);
+		}
+		// Every shipped version since 0.1.0 has both texts, so the next one has to have them too.
+		expect(readFileSync("src/api/client.ts", "utf8")).toContain('"https://www.rightnowai.co/api/cli/v1"');
+		expect(readFileSync("src/trace/record.ts", "utf8")).toContain('schema: "rightnow-trace.v1"');
+	}, 30_000);
+
+	// Nobody names a folder here, and the home is a made-up one. `first` stands before the machine's own PATH.
+	const AGENT = { CLAUDECODE: "1" };
+	const DONE = `RightNow ${floor} is installed. Its signature was checked.\n`;
+	const OWN = ".local/share/rightnow-cli/bin", LINE = (dir: string): string => `export PATH="$HOME/${dir}:$PATH"`;
+	const unnamed = () => {
+		const f = fixture(), home = path.join(f.root, "home");
+		writeMirror(f, "rightnow-linux-x64", f.bytes);
+		const at = (dir: string): string => path.join(home, dir, "rightnow");
+		return {
+			f, home, at, shows: (dir: string): string => printedPath(at(dir)),
+			put: (dir: string, body: string): void => {
+				mkdirSync(path.join(home, dir), { recursive: true });
+				writeFileSync(at(dir), body, { mode: 0o755 });
+			},
+			install: (env: Record<string, string> = {}, first: string[] = [], version = floor): string => {
+				const r = runInstall(signSums(f), f, ["--version", version], { HOME: printedPath(home), SHELL: "/bin/bash", LC_ALL: "C", [KEY]: [...first.map((dir) => path.join(home, dir)), ...BARE].join(path.delimiter), ...env }, "", "");
+				expect(r.status, output(r)).toBe(0);
+				return output(r);
+			},
+			/** Every file under the home, so that nothing is written unseen. */
+			files: (): string[] => (readdirSync(home, { recursive: true }) as string[]).map((file) => file.replaceAll("\\", "/")).filter((file) => !lstatSync(path.join(home, file)).isDirectory()).sort(),
+		};
+	};
+	const three = (what: string, other: string, ours: string, line: string, where = " and add it to ~/.bashrc"): string =>
+		`${DONE}\n  ${what} was left alone:  ${other}\n  RightNow is at:  ${ours}\n  To type only rightnow, run this here${where}:  ${line}\n`;
+
+	for (const [kind, check] of [["script", itSigns], ["link", itPosix], ["link that leads nowhere", itPosix], ["folder", itSigns]] as const) {
+		check(`another program's ${kind} in the usual place stays, ours goes beside it, and a second run updates that one`, () => {
+			const s = unnamed(), usual = s.at(".local/bin");
+			mkdirSync(path.dirname(usual), { recursive: true });
+			writeFileSync(path.join(path.dirname(usual), "THIRD-PARTY-NOTICES.txt"), ourNotices("0.9.1"));
+			if (kind === "script") s.put(".local/bin", OTHER);
+			else if (kind === "folder") mkdirSync(usual);
+			else {
+				if (kind === "link") s.put("theirs", OTHER);
+				symlinkSync(s.at("theirs"), usual);
+			}
+			const before = s.files(), stands = (): unknown => kind === "script" ? readFileSync(usual, "utf8") : kind === "folder" ? readdirSync(usual) : readlinkSync(usual);
+			const was = stands(), said = three("Another program named rightnow", s.shows(".local/bin"), s.shows(OWN), LINE(OWN)) + `\n  Next, type:  ~/${OWN}/rightnow\n`;
+			expect(endOf(s.install(AGENT)).slice(2)).toBe(said);
+			expect(stands()).toEqual(was);
+			expect(readFileSync(s.at(OWN), "utf8")).toBe(s.f.bytes);
+			const after = [...before, `${OWN}/rightnow`].sort();
+			expect(s.files()).toEqual(after);
+			// The next version takes that same place, and with its folder first on the PATH the name is enough.
+			const newer = program("999.0.0");
+			writeMirror(s.f, "rightnow-linux-x64", newer);
+			expect(s.install(AGENT, [OWN, ".local/bin"], "999.0.0")).toEndWith("RightNow 999.0.0 is installed. Its signature was checked.\n\n  Next, type:  rightnow\n");
+			expect([stands(), readFileSync(s.at(OWN), "utf8"), s.files()]).toEqual([was, newer, after]);
+			// Also once the other one is gone.
+			rmSync(usual, { recursive: true });
+			writeMirror(s.f, "rightnow-linux-x64", s.f.bytes);
+			s.install(AGENT);
+			expect([existsSync(usual), readFileSync(s.at(OWN), "utf8")]).toEqual([false, s.f.bytes]);
+		}, 60_000);
+	}
+
+	itSigns("the old Python package in the usual place is set aside there, and ours, older or newer, is updated there", () => {
+		for (const [body, kept] of [[OLDER_WRAPPER, [".local/bin/rightnow", ".local/bin/rightnow.older"]], [program("0.9.1"), [".local/bin/rightnow"]], [program("999.0.0"), [".local/bin/rightnow"]]] as const) {
+			const s = unnamed();
+			s.put(".local/bin", body);
+			expect(s.install(AGENT)).toEndWith(`\n  ${LINE(".local/bin")}\n  Back again: delete that line.\n\n  Next, type:  ~/.local/bin/rightnow\n`);
+			expect(readFileSync(s.at(".local/bin"), "utf8")).toBe(s.f.bytes);
+			expect(s.files()).toEqual([...kept]);
+		}
+	}, 60_000);
+
+	itSigns("another one earlier on the PATH is named and stays, and ours goes into the usual place", () => {
+		for (const [body, what] of [[OTHER, "Another program named rightnow"], [OLDER_PIP, "The old Python package rightnow-cli 1.x"], [program("0.9.1"), "Another copy of RightNow"], [program("999.0.0"), "Another copy of RightNow"]] as const) {
+			const s = unnamed();
+			s.put("earlier", body);
+			// With the usual folder behind it on the PATH and without: the name would run the other one, so the path is told.
+			for (const first of [["earlier"], ["earlier", ".local/bin"]]) {
+				expect(endOf(s.install(AGENT, first)).slice(2)).toBe(three(what, s.shows("earlier"), s.shows(".local/bin"), LINE(".local/bin")) + "\n  Next, type:  ~/.local/bin/rightnow\n");
+				expect([readFileSync(s.at("earlier"), "utf8"), readFileSync(s.at(".local/bin"), "utf8")]).toEqual([body, s.f.bytes]);
+				expect(s.files()).toEqual([".local/bin/rightnow", "earlier/rightnow"]);
+			}
+		}
+	}, 90_000);
+
+	itSigns("one in the usual place and one earlier on the PATH are both named", () => {
+		const s = unnamed();
+		s.put(".local/bin", OTHER);
+		s.put("earlier", OTHER);
+		expect(s.install(AGENT, ["earlier", ".local/bin"])).toContain(`\n  Another program named rightnow was left alone:  ${s.shows(".local/bin")}, ${s.shows("earlier")}\n`);
+	}, 30_000);
+
+	itSigns("fish and zsh get the line that puts ours first in their own words", () => {
+		const s = unnamed();
+		s.put(".local/bin", OTHER);
+		for (const [name, line, where] of [
+			["zsh", LINE(OWN), " and add it to ~/.zshrc"],
+			["fish", `fish_add_path --move '${path.posix.dirname(s.shows(OWN))}'`, ""],
+		] as const) expect(endOf(s.install({ ...AGENT, SHELL: `/usr/bin/${name}` }, [".local/bin"])).slice(2)).toBe(three("Another program named rightnow", s.shows(".local/bin"), s.shows(OWN), line, where) + `\n  Next, type:  ~/${OWN}/rightnow\n`);
+		expect(s.files()).toEqual([".local/bin/rightnow", `${OWN}/rightnow`]);
+	}, 30_000);
 
 	it("the installers name no internal script", () => {
 		for (const file of ["scripts/install.sh", "scripts/install.ps1"]) {
@@ -1644,13 +1764,13 @@ describe("the packed program of an official release", () => {
 	const roomy = "df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/one disk 9102400 1024 5120700 7%% /home\\n'; }";
 	const sum = (bytes: string | Buffer): string => createHash("sha256").update(bytes).digest("hex");
 	/** A release that serves the program whole and packed, over a program that was there before. */
-	const release = (over: { listed?: Buffer | null; served?: Buffer | null; bytes?: string } = {}) => {
+	const release = (over: { listed?: Buffer | null; served?: Buffer | null; bytes?: string } = {}, name = NAME) => {
 		const f = fixture();
 		const bytes = over.bytes ?? f.bytes;
 		const pack = over.listed === undefined ? gzipSync(bytes) : over.listed;
 		const served = over.served === undefined ? pack : over.served;
-		writeMirror(f, NAME, bytes, `${sum(bytes)}  ${NAME}\n${pack ? `${sum(pack)}  ${NAME}.gz\n` : ""}`);
-		if (served) writeFileSync(path.join(f.mirror, `${NAME}.gz`), served);
+		writeMirror(f, name, bytes, `${sum(bytes)}  ${name}\n${pack ? `${sum(pack)}  ${name}.gz\n` : ""}`);
+		if (served) writeFileSync(path.join(f.mirror, `${name}.gz`), served);
 		writeFileSync(path.join(f.mirror, "latest"), floor + "\n");
 		writeFileSync(path.join(f.install, "rightnow"), BEFORE, { mode: 0o755 });
 		return { f, bytes, script: signSums(f) };
@@ -1663,6 +1783,20 @@ describe("the packed program of an official release", () => {
 		expect(readdirSync(f.install).filter((n) => n.startsWith("."))).toEqual([]);
 		expect(readdirSync(path.join(f.root, "temp"))).toEqual([]);
 	};
+
+	it.skipIf(!hasEd25519 && !hasSsh)("on either Mac the signed list decides between the pack and the whole program", () => {
+		for (const [cpu, arch] of [["arm64", "arm64"], ["x86_64", "x64"]] as const) for (const listed of [true, false]) {
+			const name = `rightnow-darwin-${arch}`;
+			const r = release(listed ? {} : { listed: null }, name);
+			const before = [roomy.replace("5120700", String(140 * 1024)),
+				`uname() { case "$1" in -s) echo Darwin ;; -m) echo ${cpu} ;; esac; }`, "sysctl() { echo 0; }"];
+			const result = runHttpsInstall(r.f, {}, { official: true, detect: true, libressl: hasSsh, ssh: "real", script: r.script, before });
+			expect(result.status, output(result)).toBe(0);
+			expect(asked(r.f).filter((f) => f.startsWith(name))).toEqual([listed ? `${name}.gz` : name]);
+			expect(now(r.f)).toBe(r.bytes);
+			nothingLeft(r.f);
+		}
+	}, 90_000);
 
 	itSigns("comes instead of the whole one, after the list and its signature, whatever GZIP says here", () => {
 		for (const env of [{}, { GZIP: "-l" }]) {

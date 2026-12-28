@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withRetrySleep } from "../src/api/client.ts";
 import type { Session } from "../src/auth/session.ts";
 import { parse } from "../src/core/args.ts";
 import { spread } from "../src/core/clock.ts";
@@ -1330,7 +1331,7 @@ describe("rightnow logs: the zone said once, and a follow that outlives a lost c
         if (slept.length === 2) await server.stop(true);
         if (slept.length === 5) server = Bun.serve({ port, hostname: "127.0.0.1", fetch });
       });
-      const r = await followLogs({ session: sessionFor(`http://127.0.0.1:${port}`), id: RUN, io, follow: true, tail: null, after: null, clock });
+      const r = await withRetrySleep(() => followLogs({ session: sessionFor(`http://127.0.0.1:${port}`), id: RUN, io, follow: true, tail: null, after: null, clock }), async () => {});
       expect(events.filter((e) => e.event === "run_log").map((e) => e.seq)).toEqual([1, 2, 3]);
       expect(events.filter((e) => e.event === "reconnected")).toHaveLength(1);
       expect(events.filter((e) => e.event === "reconnecting").length).toBeGreaterThan(0);

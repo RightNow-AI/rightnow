@@ -11,7 +11,6 @@ import { nextLine, nextStep, type Io, type Result } from "../core/output.ts";
 import { marks, rows } from "../core/style.ts";
 import { pythonOf } from "../kit/step-check.ts";
 import { isModelId } from "../machine/hf.ts";
-import CLASSES from "./classes.txt" with { type: "text" };
 import READ from "./read.py" with { type: "text" };
 
 /**
@@ -24,6 +23,11 @@ import READ from "./read.py" with { type: "text" };
  */
 type Env = Record<string, string | undefined>;
 const SCHEMA = "rightnow-shape.v1", MAX_ANSWER = 4 * 1024 * 1024;
+/** That list is over a megabyte and only this command reads it, so it is read when it is asked for. As source a text arrives as a module, in a release as itself. */
+const classesHere = (): string => {
+  const text = require("./classes.txt") as string | { default: string };
+  return typeof text === "string" ? text : text.default;
+};
 const ASK = "Is your model made from a public Hugging Face model, for example by fine-tuning it? Which one?";
 /** What the person has to know before this leaves: sizes can speak too. */
 export const SHAPE_SAYS = "These are the sizes of your model's parts and their number types. No name, no weight and no file is in it. Somebody who knows your model could recognize it by them.";
@@ -97,7 +101,7 @@ export async function runShape(p: Parsed, io: Io, o: { env?: Env; classes?: stri
   if (out !== undefined && existsSync(resolve(out))) throw usage("--out names a file that is already there.", "Choose a new name. Nothing was read.");
   const env = o.env ?? process.env, python = o.python ?? pythonOf(env);
   if (!python) throw refused("No Python was found here.", "Activate the environment that runs the model today, then run the same command again.", "no_python");
-  const { shape, tensors } = await readShape(realpathSync(at), { python, env, classes: o.classes ?? CLASSES, signal: io.signal }), { text, sha256 } = shapeFile(shape), file = resolve(out ?? "rightnow-shape.json");
+  const { shape, tensors } = await readShape(realpathSync(at), { python, env, classes: o.classes ?? classesHere(), signal: io.signal }), { text, sha256 } = shapeFile(shape), file = resolve(out ?? "rightnow-shape.json");
   try {
     writeFileSync(file, text, { mode: 0o600, flag: "wx" });
   } catch {

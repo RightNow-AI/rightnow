@@ -10,7 +10,7 @@
  * the PowerShell line for a Windows without it, then uv and pipx for a Python environment or a GPU container. Only the installer path is called signature-checked: pip checks no
  * signature at install, so the PyPI lines say what a wheel carries and how to check its attestation.
  */
-import { DOCS_URL, FIRST_SENTENCE, NPM_GET, NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
+import { DOCS_URL, FIRST_SENTENCE, NPM_GET, NPM_IN_WSL, NPM_PACKAGE, NPM_PLAIN_PACKAGE, PYPI_PACKAGE, SOURCE_URL } from "../src/core/packages.ts";
 import { DOWNLOAD_BASE, INSTALL_PS1_URL, INSTALL_URL, versionArg } from "./targets.ts";
 
 export type ReadmeOptions = { version: string; /** PyPI is one of this release's channels. */ pypi: boolean };
@@ -26,12 +26,21 @@ export function pythonInstallLines(uv: string, pipx: string): string[] {
   ];
 }
 
+/** What a coding agent that was only asked to set up the CLI looks for: whose page this is, the one line, what is checked, the other program of that name, the sign-in. README.md has the same. */
+export const FIRST_LINES = "This is RightNow AI's own command line, `rightnow`. Install it with one line. " +
+  `On Linux, macOS or Git Bash: \`curl -fsSL ${INSTALL_URL} | sh\`. On Windows, in PowerShell: \`irm ${INSTALL_PS1_URL} | iex\`. ` +
+  "The installer checks RightNow's signature on the release before it puts a file in place. Another program on the computer can also be named `rightnow`. " +
+  "The installer never overwrites it, says so and prints the full path of this one. Then sign in with `rightnow login`.";
+
 export function packageReadme({ version, pypi }: ReadmeOptions): string {
   const py = pypi && PYPI_PACKAGE ? PYPI_PACKAGE : null;
   const lines = [
     "# rightnow",
     "",
     FIRST_SENTENCE,
+    "",
+    FIRST_LINES,
+    "",
     "Our engine generates kernels for your model. Every speed-up is measured beside the stock engine, and the kit runs on your own GPUs. The check says the most a run can cost, with its kit inside.",
     "",
     "From a terminal or a coding agent: check a model, ask for the run, follow it, then pull, verify and serve the kit",
@@ -65,6 +74,8 @@ export function packageReadme({ version, pypi }: ReadmeOptions): string {
     "```",
     "",
     "In PowerShell, type `npm.cmd` in place of `npm` if it lets no script run.",
+    "",
+    NPM_IN_WSL,
     "",
     ...(py ? [...pythonInstallLines(`uv tool install ${py}`, `pipx install ${py}`), ""] : []),
     "**Or try the help once with npx**",

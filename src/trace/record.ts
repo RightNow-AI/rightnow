@@ -1,6 +1,6 @@
 import { bool, num, only, req, str, type Parsed } from "../core/args.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { freshOut, pathArg, serializeTrace, traceNext, traceNextText, writeOutFile } from "../core/files.ts";
+import { freshOut, pathArg, pathText, serializeTrace, traceNext, traceNextText, writeOutFile } from "../core/files.ts";
 import { event, fitHint, fmt, nextStep, terminalWidth, type Io, type Result } from "../core/output.ts";
 import { completionEvents } from "../core/sse.ts";
 import { VERSION } from "../core/version.ts";
@@ -442,14 +442,14 @@ export const RECORD_COMMAND: Command = {
       // Another program holds the address (the default 8001 is a common engine port), or this user may not use it.
       const free = freePort(host === "[::1]" ? "::1" : host);
       const listen = free > 0 ? listenOf(host === "[::1]" ? "::1" : host, free) : null;
-      const next = listen && showTraceEndpoint(upstream, "upstream") ? [nextStep(["trace", "record"], null, { upstream, listen, seconds, out, force: bool(p, "force") ? true : undefined })] : undefined;
+      const next = listen && pathText(out) === out && showTraceEndpoint(upstream, "upstream") ? [nextStep(["trace", "record"], null, { upstream, listen, seconds, out, force: bool(p, "force") ? true : undefined })] : undefined;
       throw new CliError("listen_busy", code === "EADDRINUSE" ? "Another program already listens on the --listen address, so nothing was recorded." : "This user may not listen on the --listen port, so nothing was recorded.", "refused",
         listen ? `Pass --listen ${listen}, a loopback port free now, and point the client there.` : "Pass --listen with another loopback port above 1024, and point the client there.", { next });
     }
     let counts: Recorded;
     try {
-      if (!io.json) io.err(`Recording: point the client at http://${listenRaw}. After ${seconds} s or Ctrl-C, new requests stop. Replies have up to ${FINISH_SECONDS} s to finish before the trace is written to ${out}.`);
-      event(io, { event: "recording", listen: `http://${listenRaw}`, seconds, finish_seconds: FINISH_SECONDS, out });
+      if (!io.json) io.err(`Recording: point the client at http://${listenRaw}. After ${seconds} s or Ctrl-C, new requests stop. Replies have up to ${FINISH_SECONDS} s to finish before the trace is written to ${pathText(out)}.`);
+      event(io, { event: "recording", listen: `http://${listenRaw}`, seconds, finish_seconds: FINISH_SECONDS, out, ...(pathText(out) !== out && { untrusted: ["out"] }) });
       await wait(seconds, io.signal ? AbortSignal.any([stop.signal, io.signal]) : stop.signal);
     } finally {
       counts = await rec.stop();
@@ -500,7 +500,7 @@ export const RECORD_COMMAND: Command = {
       ...(missingCache ? [`  Cache use was unknown for ${fmt(missingCache)} of ${fmt(counts.recorded)} requests. Those rows store zero.`] : []),
       ...(defaults ? [`  ${fmt(defaults)} missing or unreadable stream ${defaults === 1 ? "flag" : "flags"} defaulted to 0.`] : []),
     ].join("\n");
-    const text = `Trace written: ${where}\n` + fitHint(details, width) + after.text;
+    const text = `Trace written: ${pathText(where)}\n` + fitHint(details, width) + after.text;
     return { command: "trace record", data: { file: where, fields: traceFields(trace), recorded: counts.recorded, skipped: counts.skipped, timed_out: counts.timed_out, full, left_out: counts.left_out, summary, sha256: traceSha256(trace) }, text, next: after.next };
     }
   },

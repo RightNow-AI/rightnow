@@ -71,22 +71,28 @@ afterAll(() => {
 
 describe("Bun's request log never shows what rightnow sends", () => {
   test("a sign-in: its device code, its tokens, a refresh and the sign-out", async () => {
-    // The owner presses Authorize once the code is asked for.
+    // An agent gets a new code at once, so that its person sees it. The step in next then waits for Authorize.
+    const runs = [await cli(["login", "--device", "--wait", "20", "--json"])];
+    const code = JSON.parse(runs[0]!.out);
+    expect(code.data).toMatchObject({ state: "pending", method: "device", new_code: true });
+    expect(api.seen.filter((s) => s.path === "/device/token")).toHaveLength(0);
+    // One poll finds no answer yet, and the next one finds the person's.
     const approver = setInterval(() => {
-      if (api.seen.some((s) => s.path === "/device/code")) {
+      if (api.seen.some((s) => s.path === "/device/token")) {
         api.approve();
         clearInterval(approver);
       }
     }, 50);
-    const runs = [await cli(["login", "--device", "--wait", "20", "--json"])];
+    runs.push(await cli(code.data.resume.argv.slice(1)));
     clearInterval(approver);
-    expect(JSON.parse(runs[0]!.out).data?.state).toBe("signed_in");
+    expect(JSON.parse(runs[1]!.out).data?.state).toBe("signed_in");
     runs.push(await cli(["whoami", "--json"]));
     // Every access token past its end: the next call refreshes the sign-in first, its refresh token in the body.
     for (const t of api.tokens) api.expired.add(t);
     runs.push(await cli(["whoami", "--json"]));
     runs.push(await cli(["logout", "--json"]));
-    expect(runs.map((r) => r.code)).toEqual([0, 0, 0, 0]);
+    expect(runs.map((r) => r.code)).toEqual([0, 0, 0, 0, 0]);
+    expect(api.seen.filter((s) => s.path === "/device/code")).toHaveLength(1);
     expect(api.refreshes).toBe(1);
     expect(api.revoked.map(t => t.slice(0, 3))).toEqual(["at_", "rt_"]);
     const sent = (path: string, field: string) => api.seen.filter((s) => s.path === path).map((s) => String(JSON.parse(s.body ?? "{}")[field] ?? ""));

@@ -8,7 +8,7 @@ import { parse, str } from "../src/core/args.ts";
 import { CliError } from "../src/core/errors.ts";
 import { positional } from "../src/core/files.ts";
 import { BEFORE_START, beforeStart, RESULT_SCHEMA, MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io } from "../src/core/output.ts";
-import { colourOn, marks, paintLines } from "../src/core/style.ts";
+import { marks } from "../src/core/style.ts";
 import { downloadEvents, pullKit } from "../src/kit/pull.ts";
 import { checkKit, verifyKit } from "../src/kit/run.ts";
 import { DETACH_OUT, DETACH_RECORD, detachedAlive, detachedEnd, LOCK, openKit, processStart, readDetached, writeDetached } from "../src/kit/local.ts";
@@ -19,6 +19,7 @@ import { kitPullCommand } from "../src/remote.ts";
 import { fakeApi, makeKit, measured, sha, stdFiles, testKeys, ukManifest, type Fake, type KitFile } from "./fake-api.ts";
 import { calls } from "./over-mcp.ts";
 import { withPlan } from "./verify-sample.ts";
+import { standInFolder } from "./stand-in-folder.ts";
 
 /**
  * What a coding agent gets from `rightnow mcp` and from help: calls that run side by side and can be cancelled, progress
@@ -260,7 +261,7 @@ describe("the MCP server never blocks (item 5)", () => {
     expect(sent.every((m) => m.method === "notifications/progress" && m.params.progressToken === "t")).toBe(true);
   });
 
-  test("a kit download says its percent each 10% to the agent, one line in a pipe, and one line drawn again on a terminal", () => {
+  test("a kit download says its percent each 10% to the agent, and one line in a pipe", () => {
     const events: AgentEvent[] = [];
     const io: Io = { out: () => {}, err: () => {}, json: true, onEvent: (e) => events.push(e) };
     const on = downloadEvents(io);
@@ -273,30 +274,6 @@ describe("the MCP server never blocks (item 5)", () => {
     const piped = downloadEvents({ out: () => {}, err: (s) => lines.push(s), json: false });
     for (const done of [0, MB3 / 2, MB3]) piped(done, MB3);
     expect(lines).toEqual([`${m.going} Downloading the kit, 3.0 MB`]);
-    // A terminal: the one line is drawn again in place at each new percent (a carriage return and an erased line, never a
-    // row up), and ends with the done mark and its newline.
-    const term = process.env.TERM;
-    process.env.TERM = "xterm";
-    try {
-      const drawn: string[] = [];
-      const lines: string[] = [];
-      const tty = downloadEvents({ out: () => {}, err: (s) => lines.push(s), json: false, tty: { out: true, err: true } }, { write: (s) => drawn.push(s), columns: () => 120 });
-      for (const done of [0, MB3 / 2, MB3 / 2 + 100, MB3]) tty(done, MB3);
-      const again = "\r\u001b[2K";
-      expect(drawn).toEqual([
-        `${m.going} Downloading the kit  0%  0 kB of 3.0 MB`,
-        `${again}${m.going} Downloading the kit  50%  1.5 MB of 3.0 MB`,
-        `${again}${paintLines(`${m.done} Downloaded the kit, 3.0 MB`, colourOn(true), m)}\n`,
-      ]);
-      expect(drawn.join("")).not.toContain("\u001b[1A");
-      expect(lines).toEqual([]);
-      // The line was finished by its done mark, so the end writes nothing more.
-      tty.end();
-      expect(drawn).toHaveLength(3);
-    } finally {
-      if (term === undefined) delete process.env.TERM;
-      else process.env.TERM = term;
-    }
   });
 
   test("rightnow_kit_pull sends progress with the client's token before its answer, and a cancel stops its download with no answer", async () => {
@@ -367,6 +344,15 @@ describe("the MCP server never blocks (item 5)", () => {
   test.skipIf(!linux)("one warm or verify runs at a time: over MCP a verify starts in the background, and a verify of another kit is refused while it runs, since GPUs read idle while an engine loads", async () => {
     const model = join(dir, "model");
     mkdirSync(model, { recursive: true });
+    // Keep the first verify running through the competing call, and each through its startup assertions.
+    const hold = join(dir, "hold-verify");
+    const program = `import os, shutil, time
+end = time.monotonic() + 30
+while os.path.exists(${JSON.stringify(hold)}):
+    if time.monotonic() >= end: raise TimeoutError("verify was not released")
+    time.sleep(0.02)
+shutil.copy("verify/out.json", "uk-verify-out.v1")
+`;
     const pulled = async (run: string) => {
       const { uk: manifest, plan } = withPlan(ukManifest(run));
       const files: KitFile[] = [
@@ -374,7 +360,7 @@ describe("the MCP server never blocks (item 5)", () => {
         plan,
         { path: "serve.sh", data: Buffer.from("#!/bin/sh\necho serve\n") },
         { path: "serve-stock.sh", data: Buffer.from("#!/bin/sh\necho stock\n") },
-        { path: "verify/verify.py", data: Buffer.from('import shutil, time\ntime.sleep(3)\nshutil.copy("verify/out.json", "uk-verify-out.v1")\n') },
+        { path: "verify/verify.py", data: Buffer.from(program) },
         { path: "verify/out.json", data: Buffer.from(JSON.stringify(measured(sha(manifest)))) },
       ];
       api.kits.set(run, makeKit(run, files));
@@ -389,26 +375,32 @@ describe("the MCP server never blocks (item 5)", () => {
     const verify: Command = { ...find(["kit", "verify"])!.cmd, run: async (p, io) => verifyKit(positional(p, 2, "kit folder"), { model: str(p, "model"), post: false, last: false }, io, child) };
     /** Until the background verify of `kitId` wrote its last line and its process is gone. */
     const ended = async (kitId: string) => {
-      for (let i = 0; i < 150; i++) {
+      for (let i = 0; i < 600; i++) {
         const r = readDetached(kitId);
         if (detachedEnd(kitId) !== null && (!r || !detachedAlive(r))) return detachedEnd(kitId);
-        await Bun.sleep(200);
+        await Bun.sleep(50);
       }
       return null;
     };
-    const first = (await callTool(verify, { dir: a, model })) as any;
-    expect(first.isError).toBe(false);
-    expect(first.structuredContent.data).toMatchObject({ detached: true, state: "running" });
-    const second = (await callTool(verify, { dir: b, model })) as any;
-    expect(second.isError).toBe(true);
-    expect(second.structuredContent.error.code).toBe("gpu_busy");
-    expect(second.structuredContent.error.exit).toBe(8);
-    expect(second.structuredContent.error.data.background_pid).toBe(first.structuredContent.data.pid);
+    writeFileSync(hold, "");
+    try {
+      const first = (await callTool(verify, { dir: a, model })) as any;
+      expect(first.isError).toBe(false);
+      expect(first.structuredContent.data).toMatchObject({ detached: true, state: "running" });
+      const second = (await callTool(verify, { dir: b, model })) as any;
+      expect(second.isError).toBe(true);
+      expect(second.structuredContent.error.code).toBe("gpu_busy");
+      expect(second.structuredContent.error.exit).toBe(8);
+      expect(second.structuredContent.error.data.background_pid).toBe(first.structuredContent.data.pid);
+    } finally { rmSync(hold, { force: true }); }
     expect((await ended(idA))?.ok).toBe(true);
     // Once it ended, the other kit's verify starts.
-    const third = (await callTool(verify, { dir: b, model })) as any;
-    expect(third.isError).toBe(false);
-    expect(third.structuredContent.data.detached).toBe(true);
+    writeFileSync(hold, "");
+    try {
+      const third = (await callTool(verify, { dir: b, model })) as any;
+      expect(third.isError).toBe(false);
+      expect(third.structuredContent.data.detached).toBe(true);
+    } finally { rmSync(hold, { force: true }); }
     expect((await ended(idB))?.ok).toBe(true);
   }, 60_000);
 
@@ -439,7 +431,7 @@ describe("the MCP server never blocks (item 5)", () => {
 
 /**
  * PATH with a stand-in vllm first: it notes each start in `ran` (a file in its folder), waits `ms`, then prints its
- * version, as a GPU box's vllm does after its import. The key keeps the case this OS gives PATH.
+ * version, as a GPU box's vllm does after its import. That folder counts as one of the system's own. The key keeps the case this OS gives PATH.
  */
 function slowEngineFirst(name: string, ms: number): Record<string, string> & { ran: string } {
   const bin = join(dir, name);
@@ -453,7 +445,7 @@ function slowEngineFirst(name: string, ms: number): Record<string, string> & { r
     chmodSync(join(bin, "vllm"), 0o755);
   }
   const key = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
-  return Object.assign({ [key]: `${bin}${delimiter}${process.env[key] ?? ""}` }, { ran }) as Record<string, string> & { ran: string };
+  return Object.assign({ [key]: `${bin}${delimiter}${process.env[key] ?? ""}`, ...standInFolder(bin) }, { ran }) as Record<string, string> & { ran: string };
 }
 
 describe("check --gpu here reads only the GPUs", () => {
@@ -675,7 +667,8 @@ describe("results and errors carry what --json carries (item 21)", () => {
   test("the instructions give the kit's order and which tools need model, in plain sentences", async () => {
     const r = (await handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })) as any;
     expect(r.result.instructions).toBe(HOST_INSTRUCTIONS);
-    expect(r.result.instructions).toContain("rightnow_guide with no arguments is the whole way on one page: read it first.");
+    expect(r.result.instructions).toStartWith("1. New run: rightnow_prepare {model:");
+    expect(r.result.instructions).toContain("For help, rightnow_guide with no arguments");
     const words = INSTRUCTIONS;
     expect(words).not.toContain("Every kit tool needs");
     expect(words).toContain("installs nothing. It takes no model.");
@@ -726,6 +719,11 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
   test("the generated Start wait advertises its own limit and returns to a confirmed run", () => {
     const t = tools();
     const start = t.rightnow_optimize.inputSchema.properties;
+    const prep = t.rightnow_prepare.inputSchema;
+    expect(prep.additionalProperties).toBe(false);
+    expect(prep.properties).toMatchObject({ watch: { type: "boolean" }, agreed: { type: "string" } });
+    for (const word of ["call", "models", "yours-today", "start-only", "wait", "pay", "lend"]) expect(prep.properties).not.toHaveProperty(word);
+    expect(start).not.toHaveProperty("agreed");
     const run = t.rightnow_run.inputSchema.properties;
     const cap = (name: string, args: Record<string, unknown>) => {
       const cmd = find([name])!.cmd;
@@ -735,6 +733,7 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
     const timeout = MCP_RUN_WAIT_MAX_S;
     const startCap = cap("optimize", { model: "sample/model", gpu: "sample", count: 1, wait: true, timeout: MCP_CALL_WAIT_S });
     expect(startCap).toBe(MCP_CALL_WAIT_S);
+    expect(cap("prepare", { watch: true })).toBe(MCP_CALL_WAIT_S);
     expect(cap("run", { id: "run_example", wait: true, timeout })).toBeGreaterThan(startCap);
     expect(run.timeout.description).toContain(`at most ${MCP_RUN_WAIT_MAX_S}`);
     for (const prop of [start.wait, start.timeout]) {
@@ -818,7 +817,7 @@ describe("tools say what they do over MCP (items 23 and 36)", () => {
 });
 
 describe("bad arguments are tool errors the model reads (item 35)", () => {
-  test("a misspelt argument names every argument the tool takes", async () => {
+  test("a misspelt argument gets the one that is meant, any other name every argument the tool takes", async () => {
     const r = (await handle(call(1, "rightnow_kit_check", { dir: "x", modle: "y" }) as any)) as any;
     expect(r.error).toBeUndefined();
     expect(r.result.isError).toBe(true);
@@ -826,8 +825,10 @@ describe("bad arguments are tool errors the model reads (item 35)", () => {
     expect(body.command).toBe("kit check");
     expect(body.error.code).toBe("usage");
     expect(body.error.exit).toBe(2);
-    expect(body.error.hint).toContain("dir (required)");
-    expect(body.error.hint).toContain("model");
+    expect([body.error.data.did_you_mean, body.error.hint]).toEqual(["model", "Call the tool again with model."]);
+    const other = ((await handle(call(1, "rightnow_kit_check", { dir: "x", colour: "y" }) as any)) as any).result.structuredContent;
+    expect(other.error.hint).toContain("dir (required)");
+    expect(other.error.hint).toContain("model");
   });
 
   test("a number given as text is read as the number; an unknown tool is still a protocol error", async () => {
@@ -904,16 +905,16 @@ describe("trace commands an agent can follow (item 22)", () => {
 });
 
 describe("help an agent can read (item 37)", () => {
-  test("rightnow alone begins with four steps and stays short: the first answer an agent reads", async () => {
+  test("rightnow alone begins with two steps and stays short: the first answer an agent reads", async () => {
     for (const [env, args] of [[{ CLAUDECODE: "1" }, []], [{}, ["--json"]]] as [Record<string, string>, string[]][]) {
       const r = await cli(env, ...args);
       expect(r.code).toBe(0);
       const doc = JSON.parse(r.out);
       expect(Object.keys(doc.data)[0]).toBe("start_here");
       expect(r.out.indexOf('"start_here"')).toBeLessThan(120);
-      expect(doc.data.start_here.map((s: { run: string }) => s.run)).toEqual(["rightnow catalog --json", "rightnow check ORG/NAME --gpu KIND --count N --dry-run --json",
-        "rightnow check ORG/NAME --gpu KIND --count N --body-sha256 SHA --json", "the argv in next of the check that starts with rightnow optimize"]);
-      expect(doc.data.start_here[2].do).toContain("rightnow login --json");
+      expect(doc.data.start_here.map((s: { run: string }) => s.run)).toEqual(["rightnow version --json", "rightnow prepare ORG/NAME --gpu here --json", "data.if_yes.argv"]);
+      expect(doc.data.start_here[1].do).toContain("Run its line in next at once, again and again, until data.state is ready.");
+      expect(doc.data.start_here[2].do).toContain("run it only after a yes.");
       expect(doc.data.for_people).toContain("--human");
       // Then every command's first word, by group, with one line each and no options.
       const named = Object.values(doc.data.commands as Record<string, Record<string, string>>).flatMap(g => Object.keys(g));
@@ -928,16 +929,16 @@ describe("help an agent can read (item 37)", () => {
 
   test("each line of the first steps is one this CLI takes", () => {
     const steps = (firstAnswer().data as { start_here: { run: string }[] }).start_here.map(s => s.run).filter(l => l.startsWith("rightnow "));
-    expect(steps).toHaveLength(3);
-    expect(steps[0]).toBe("rightnow catalog --json");
-    for (const line of steps.slice(1)) {
-      const parsed = parse(line.split(" ").slice(1), new Set(["json", ...find(["check"])!.cmd.booleans!]));
-      expect(find(parsed.words)?.cmd.words).toEqual(["check"]);
-      for (const flag of parsed.flags.keys()) expect([...find(["check"])!.cmd.params.map(p => p.name), "json"]).toContain(flag);
+    expect(steps).toHaveLength(2);
+    for (const line of steps) {
+      const name = line.split(" ")[1]!, cmd = find([name])!.cmd;
+      const parsed = parse(line.split(" ").slice(1), new Set(["json", ...(cmd.booleans ?? [])]));
+      expect(find(parsed.words)?.cmd.words).toEqual([name]);
+      for (const flag of parsed.flags.keys()) expect([...cmd.params.map(p => p.name), "json"]).toContain(flag);
     }
   });
 
-  test("--help --json is the whole help as JSON, every command with an example, behind the same four steps", async () => {
+  test("--help --json is the whole help as JSON, every command with an example, behind the same two steps", async () => {
     const r = await cli({}, "--help", "--json");
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.out);

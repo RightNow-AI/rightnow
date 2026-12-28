@@ -1,5 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
-import type { ErrorCode } from "./codes.ts";
+import { agentShell, jsonByItself } from "./agent.ts";
+import { ERRORS, OUTSIDE_SANDBOX, type ErrorCode } from "./codes.ts";
 import type { Human, Next } from "./output.ts";
 import { VERSION } from "./version.ts";
 
@@ -35,6 +36,8 @@ export interface ErrorOpts {
   retry?: false;
   /** What to run next, as the command line and as the MCP tool call. */
   next?: Next[];
+  /** The one of `next` that is the person's yes to error.data.ask: printed as error.data.if_yes, never in next. */
+  ifYes?: Next;
   /** The CLI's own reading for this failure (never a sentence a server wrote), printed as error.data. */
   data?: Record<string, unknown>;
   /** A step only a person can take before this works (sign in, pay), printed as human. */
@@ -45,6 +48,10 @@ export interface ErrorOpts {
 export const SIGNED_OUT: readonly string[] = ["signed_out", "session_expired", "invalid_token"];
 
 export class CliError extends Error {
+  /** What a person's screen says in place of the message. With an empty `person` this one line is all there is. */
+  title?: string;
+  /** Nothing is broken: a person's screen begins with the yellow mark, not the red one. */
+  calm?: true;
   readonly retry?: false;
   readonly code: ErrorCode;
   readonly exit: ExitName;
@@ -60,10 +67,58 @@ export class CliError extends Error {
     this.exit = exit;
     this.hint = hint;
     this.next = opts.next;
-    this.data = opts.data;
+    // It travels in the data, so whoever words this error anew and hands its data on cannot lose it.
+    this.data = opts.ifYes ? { ...opts.data, if_yes: opts.ifYes } : opts.data;
     this.human = opts.human;
     this.retry = opts.retry;
   }
+}
+
+/**
+ * What a person who is signed out reads: one line, and the command to copy in it. `more` is what the command itself adds under
+ * it. A sign-in that ended or could not be read (no title) keeps its own first line, with the same command below.
+ */
+export const signedOut = <E extends CliError>(to: E, from: { title?: string }, login = "rightnow login", more = ""): E =>
+  Object.assign(to, from.title === undefined ? { person: `Run: ${login}${more && `\n${more}`}` } : { title: `Not signed in. Run: ${login}`, person: more });
+
+/**
+ * What stops a command in a closed space, such as the one many coding agents run it in: no network, our own files out of
+ * reach, a keychain that does not answer. None of them says anything about the saved sign-in, so none names a new one.
+ */
+const BLOCKED = {
+  network: { cause: "offline", meaning: "This command has no network access.", say: "Check your internet connection. If this network needs a proxy, set HTTPS_PROXY. Then try again." },
+  local_read: { cause: "permission", meaning: "This command lacks permission to read RightNow's local files.", say: "Restore read access to RightNow's private folder." },
+  local_write: { cause: "permission", meaning: "This command lacks permission to change RightNow's local files.", say: "Restore write access to RightNow's private folder." },
+  keychain_unread: { cause: "keychain", ...ERRORS.keychain_unread },
+} as const;
+
+/** Codex says of its closed space that it gives its commands no network. */
+const closedSpace = (env: Record<string, string | undefined>): boolean => env.CODEX_SANDBOX_NETWORK_DISABLED === "1";
+
+/**
+ * A step for the person, with the way out of an agent's closed space beside it: before it where an agent reads, or where
+ * the space itself says that it is closed (Codex). After it at a terminal that only carries an agent's mark, as either can
+ * read there. Not at all in a person's own.
+ */
+export function pastSandbox(say: string, env: Record<string, string | undefined> = process.env, terminal?: boolean): string {
+  if (closedSpace(env) || jsonByItself(env, terminal)) return `${OUTSIDE_SANDBOX} If the answer stays the same, show the person this: ${say}`;
+  return agentShell(env) ? `${say} If a coding agent runs this, run the same line outside its sandbox.` : say;
+}
+
+/**
+ * One of them, with its closed word in error.data.cause. An agent's step leads out of its closed space first, then to the
+ * person. A network that is away may come back, so a long wait goes on over it, but not in a space that gives none (Codex).
+ */
+export function blockedHere(code: keyof typeof BLOCKED, env: Record<string, string | undefined> = process.env, terminal?: boolean): CliError {
+  const { cause, meaning, say } = BLOCKED[code];
+  return new CliError(code, meaning, ERRORS[code].exit, pastSandbox(say, env, terminal), {
+    ...((code !== "network" || closedSpace(env)) && { retry: false }), data: { cause, ...(code === "local_write" && { reason: "not_writable" }) },
+  });
+}
+
+/** Whether an error is one of these, and so no word about the sign-in. */
+export function isBlockedHere(e: unknown): boolean {
+  return e instanceof CliError && Object.hasOwn(BLOCKED, e.code) && e.data?.cause === BLOCKED[e.code as keyof typeof BLOCKED].cause;
 }
 
 /** Retrying unchanged cannot resolve a connection that needs the operator's attention.
@@ -132,8 +187,12 @@ export function reportedHint(hint: string | undefined): string {
   return at === -1 ? `${hint} ${said}` : `${hint.slice(0, at)} ${said}${hint.slice(at)}`;
 }
 
+/** Windows can report a missing folder for a path component that cannot be created. */
+export const windowsNameTooLong = (path: string): boolean =>
+  process.platform === "win32" && path.split(/[\\/]/).some(name => name.length > 255);
+
 /** The file system's answers that mean this machine refused a write: a full disk, or a folder this user cannot write. */
-export const LOCAL_WRITE_ERRNO = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "ENOTDIR", "EISDIR"]);
+export const LOCAL_WRITE_ERRNO = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "ENOTDIR", "EISDIR", "ENAMETOOLONG"]);
 
 /** System calls that read or reach a process, never write: the same answer from one of them is not a refused write. */
 const NOT_A_WRITE = new Set(["read", "scandir", "opendir", "kill", "spawn", "uv_spawn", "connect", "listen"]);
@@ -213,9 +272,12 @@ export function describeUnexpected(error: unknown): CliError {
   }
   // A write this machine refused is the person's to fix, never RightNow's: no path goes into the words or the data.
   const reason = localWriteReason(error);
+  if (reason !== null && (error as { code?: unknown }).code === "ENAMETOOLONG") {
+    return new CliError("local_write", "A file's path is too long for this disk.", "machine",
+      "Choose a shorter folder (--dir for a kit, --out for a file), then run the same command again.", { data: { reason } });
+  }
   if (reason !== null) {
     const message = reason === "disk_full" ? "The disk is full, so the file could not be written." : "This user cannot write to the folder it needs.";
-    // The sign-in's folder in the same words as the store's own refusals (auth/store.ts privateFolderHint).
     const home = process.platform === "win32" ? "your profile" : "your home folder";
     const hint = `Free disk space, or name a folder this user can write (--dir for a kit, --out for a file). For the sign-in, set RIGHTNOW_CONFIG_DIR to the full path of a new folder in ${home} that only rightnow uses. Then run the same command again.`;
     return new CliError("local_write", message, "machine", hint, { data: { reason } });

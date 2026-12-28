@@ -4,7 +4,7 @@ import { blocksRetry, CliError, isRunMismatch, usage } from "../core/errors.ts";
 import { LogSignOut } from "../core/human.ts";
 import { liveLine, type LiveLine, type LiveTerminal, type Ticker } from "../core/live.ts";
 import { readCommand, readPosition, readWorkspaceId, rememberPosition, rememberRead, scopedRead, READ_WORKSPACE_PARAMS } from "../core/read-workspace.ts";
-import { event, fitHint, nextLine, nextStep, personHint, terminalWidth, type Io, type Next, type Result } from "../core/output.ts";
+import { event, fitHint, fitsAnswer, nextLine, nextStep, ownLine, personHint, terminalWidth, type Io, type Next, type Result } from "../core/output.ts";
 import { personsScreen } from "../core/screen.ts";
 import { colourOn, dimLine, marks } from "../core/style.ts";
 import { quietKeys } from "../core/yes.ts";
@@ -545,6 +545,22 @@ export function logsStep(id: string, follow: boolean, tail?: number | null, afte
   return step;
 }
 
+/** The events of a first read that names no number. */
+const FIRST_TAIL = 100;
+/** The newest events that fit into an agent's output, and each one that says a reason, an action, a deadline, a kit, a target or anything but plain progress, however old it is. `seq` shows where some are left out. */
+function newestThatFit(answer: Result, id: string): Result {
+  if (fitsAnswer(answer)) return answer;
+  const data = answer.data as { events: RunEvent[]; left_out: number }, plain = (e: RunEvent): boolean => ["started", "done"].includes(e.status) && ![e.code, e.action, e.class, e.deadline_at, e.kit_sha256, e.least_ms, e.target_ms].some(v => v != null);
+  const more_command = ownLine(...logsStep(id, false, FIRST_TAIL).argv.slice(1));
+  const cut = (most: number): Result => {
+    const events = data.events.filter((e, i) => !plain(e) || i >= data.events.length - most);
+    return { ...answer, data: { ...data, events, left_out: data.left_out + data.events.length - events.length, more_command } };
+  };
+  let most = data.events.length - 1;
+  while (most > 1 && !fitsAnswer(cut(most))) most--;
+  return cut(Math.max(1, most));
+}
+
 /** One reader for terminal logs and MCP. Filters apply locally to the selected window. */
 export const LOGS_COMMAND: Command = {
   words: ["logs"],
@@ -560,7 +576,7 @@ export const LOGS_COMMAND: Command = {
     { name: "since", type: "string", description: "Include events from a UTC time (2026-01-01T12:00:00Z) or duration ago (30m, 2h, 3d). Filter locally after --tail or --limit. Up to three fractional digits. data.missing_time counts events excluded for invalid times." },
     { name: "until", type: "string", description: "Keep events before a UTC time (2026-01-01T13:00:00Z) or duration ago (30m, 2h, 3d). Filter locally after --tail or --limit. Follow continues. Up to three fractional digits. data.missing_time counts events excluded for invalid times." },
     { name: "search", type: "string", description: "Search locally after --tail or --limit, ignoring case. Use up to 64 ASCII letters, digits, spaces or underscores. Matches stage, step, status, source, code, class or action. Can hide failures. Responses omit search text. Keep the same arguments, using data.since_utc and data.until_utc for times. Wait data.poll_after_s seconds, then set after to data.next." },
-    { name: "tail", type: "number", numeric: { integer: true, minimum: 1, maximum: TAIL_MAX }, description: "Show the last N events, 1 to 1000. The initial view defaults to 100. A follow reads all new events. In JSON, data.left_out counts earlier events omitted from the first read." },
+    { name: "tail", type: "number", numeric: { integer: true, minimum: 1, maximum: TAIL_MAX }, description: "Show the last N events, 1 to 1000. The initial view defaults to 100. Without it JSON holds the newest that fit and every failure. data.more_command has the rest. A follow reads all new events. In JSON, data.left_out counts earlier events omitted from the first read." },
     { name: "limit", type: "number", numeric: { integer: true, minimum: 1, maximum: PAGE_MAX }, description: "Read one page, 1 to 200 events before filters, from the latest attempt's start or after the cursor. Omit --tail and --follow. If data.more is true, keep the limit. Wait data.poll_after_s seconds before using data.next." },
     { name: "after", type: "string", description: "Use the opaque data.next cursor after waiting data.poll_after_s seconds. Without --tail or --limit, read up to 1000 consecutive events. Continue with data.next." },
   ],
@@ -621,7 +637,9 @@ export const LOGS_COMMAND: Command = {
         }
       }
       const session = await current();
-      return await followLogs({ session, id, io, follow, tail: tail ?? null, limit, after: after ?? null, stage, filter, endBy });
+      const answer = await followLogs({ session, id, io, follow, tail: tail ?? null, limit, after: after ?? null, stage, filter, endBy });
+      // A window, a filter or a cursor that somebody named stays exactly that.
+      return io.json && !follow && tail === undefined && limit === undefined && after === undefined && !stage && !filter.source && !filter.timed && !filter.searching ? newestThatFit(answer, id) : answer;
     } catch (e) {
       // The shared early-retry handler needs a replayable command. For a search,
       // keep the position instead, with no unfiltered call or saved search text.
@@ -704,7 +722,7 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
     (e.status !== "started" && e.status !== "done") || stagePhrase(e.stage) === null);
   const clock = o.clock ?? realClock;
   const catchUp = !o.follow && o.after !== null && o.tail === null;
-  const tail = o.tail ?? (o.follow || catchUp || o.limit !== undefined ? null : 100);
+  const tail = o.tail ?? (o.follow || catchUp || o.limit !== undefined ? null : FIRST_TAIL);
   let leftOut = 0;
   // Over MCP, --follow is refused before anything is read: a tool call that never returns would hang the agent.
   if (o.follow && io.waitCapS !== undefined) {
@@ -714,8 +732,8 @@ async function readLog(o: LogRead, moving?: LiveLine): Promise<Result> {
   if (o.after !== null && !CURSOR.test(o.after)) {
     throw usage("--after takes the cursor an earlier rightnow logs gave back.", "Use data.next from the last read, or run without --after for the latest events.");
   }
-  // The events go to stdout, so a pipe or a file gets them. With --follow, one line on stderr says how to stop.
-  if (!io.json && o.follow) io.err(`Following ${id}. Ctrl-C stops following, not the run.`);
+  // Keep the instruction on stderr so a pipe or a file gets only the events.
+  if (!io.json && o.follow) io.err(fitHint(`Following ${id}. Ctrl-C stops following, not the run.`, 80));
 
   // The executable installs a page writer only for a redirected human follow.
   // JSON progress and embedded callers retain whole-round validation.

@@ -6,14 +6,21 @@ import { CliError, usage } from "./errors.ts";
 import { nextLine, nextStep, type Next } from "./output.ts";
 import { check, nowUtc, type Trace } from "../trace/trace.ts";
 
+/** A path for a screen: every control and direction sign in it is written out, so a name moves nothing there. A line to run is never made of one. */
+export const pathText = (file: string): string =>
+  file.replace(/[\p{Cc}\p{Cs}\p{Cf}\u2028\u2029]/gu, c =>
+    c.length === 1 ? "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0") : "\\u{" + c.codePointAt(0)!.toString(16) + "}");
+
 /** After a trace is written: show what it holds. */
 export function traceNext(file: string): Next[] {
+  if (pathText(file) !== file) return [];
   return [nextStep(["trace", "show"], { name: "file", value: file })];
 }
 
 /** What to run after a trace is written, in a person's words. */
 export function traceNextText(where: string): { next: Next[]; text: string } {
   const next = traceNext(where);
+  if (!next.length) return { next, text: "" };
   return { next, text: `\n\nReview a sample\n${nextLine(next[0]!)}` };
 }
 
@@ -178,7 +185,7 @@ type OutReason = "no_folder" | "is_folder" | "bad_name";
 function outUnusable(reason: OutReason, kept: string | null, noun = "file"): CliError {
   const message = reason === "no_folder" ? "The folder --out names does not exist." : reason === "is_folder" ? "--out names a folder, not a file." : "This system cannot use the file name --out gives.";
   const step = reason === "bad_name" ? "Give --out a shorter file name with plain letters" : reason === "is_folder" ? "Give --out the path of a file in that folder" : "Make the folder first, or give --out a file in a folder that exists";
-  const hint = kept ? `The ${noun} is kept in ${kept}. ${step} next time.` : `${step}, then run the same command again.`;
+  const hint = kept ? `The ${noun} is kept in ${pathText(kept)}. ${step} next time.` : `${step}, then run the same command again.`;
   return new CliError("out_unusable", message, "usage", hint, { data: kept ? { reason, file: kept } : { reason } });
 }
 
@@ -263,7 +270,7 @@ export function freshOut(out: string, force: boolean, input?: { file: string; no
   if (input && sameFile(full, input.file)) {
     throw new CliError("exists", `--out names the ${input.noun} itself, so nothing was written.`, "refused", "Give --out the name of a new file.", { data: { reason: "same_file" } });
   }
-  if (existsSync(full) && !force) throw new CliError("exists", `${basename(full)} already exists.`, "refused", "Pass --force to replace it.");
+  if (existsSync(full) && !force) throw new CliError("exists", `${pathText(basename(full))} already exists.`, "refused", "Pass --force to replace it.");
   return full;
 }
 
@@ -371,7 +378,7 @@ export function writeOutFile(full: string, body: string, o: OutWrite): string {
     }
     const file = kept();
     if (reason !== null) throw outUnusable(reason, file, o.keep?.noun);
-    const step = file ? `The ${o.keep!.noun} is kept in ${file}. Close the program that holds --out, or give another --out next time.` : "Close the program that holds it, or give another --out, then run the same command again.";
+    const step = file ? `The ${o.keep!.noun} is kept in ${pathText(file)}. Close the program that holds --out, or give another --out next time.` : "Close the program that holds it, or give another --out, then run the same command again.";
     throw new CliError("out_in_use", "The file --out names could not be replaced: another program holds it open, or it is read-only.", "machine", step, data(file));
   }
   if (placed) {
@@ -379,7 +386,7 @@ export function writeOutFile(full: string, body: string, o: OutWrite): string {
     return full;
   }
   const file = kept();
-  if (file === null) throw new CliError("exists", `${basename(full)} already exists.`, "refused", "Pass --force to replace it.");
+  if (file === null) throw new CliError("exists", `${pathText(basename(full))} already exists.`, "refused", "Pass --force to replace it.");
   throw new CliError("exists", "The file --out names was made by something else while this ran, so it was not replaced.", "refused",
-    `The ${o.keep!.noun} is kept in ${file}. Pass --force to replace --out next time.`, data(file));
+    `The ${o.keep!.noun} is kept in ${pathText(file)}. Pass --force to replace --out next time.`, data(file));
 }

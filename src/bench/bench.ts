@@ -1,6 +1,7 @@
+import { resolve } from "node:path";
 import { bool, num, only, req, str, type Parsed } from "../core/args.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { event, fitHint, fmt, humanWaitLine, nextLine, nextStep, table, terminalWidth, type Io, type Result } from "../core/output.ts";
+import { event, fitHint, fmt, humanWaitLine, nextLine, nextStep, table, terminalWidth, typedAgain, type Io, type Result } from "../core/output.ts";
 import { colourOn, marks, paintLines, type Marks } from "../core/style.ts";
 import { STILL_ASKING_MS } from "../core/slow.ts";
 import { VERSION } from "../core/version.ts";
@@ -12,11 +13,12 @@ import { comparisonLoads } from "../one-job.ts";
 import { ownLine } from "../own/road.ts";
 import { startEcho } from "./echo.ts";
 import { completionReader } from "./stream.ts";
+import { ANSWER_LIMIT, approveCall, callOutput, oneCall, readCall, REPLAY_WARNING, type Call, type CallAnswer } from "./request.ts";
 import type { Command, Param } from "../commands.ts";
 
 /**
  * `rightnow bench`: measure the serving speed the person's engine delivers as it runs now (the baseline a run is
- * measured against). It sends synthetic requests to an OpenAI-compatible completions engine from this machine, at
+ * measured against). With --request it times whole answers to the person's call. Otherwise it sends synthetic requests to an OpenAI-compatible completions engine from this machine, at
  * several loads of concurrency, and prints numbers only: first-token and end-to-end times, tokens a second per user,
  * and total throughput. The prompt is synthetic and random at its head, no prompt or answer text is ever kept, printed
  * or written, and the engine's address itself is not printed either: the result names it only as loopback, private or
@@ -132,7 +134,7 @@ export function engineKey(p: Parsed): { keyEnv: string | undefined; apiKey: stri
   if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(keyEnv)) throw usage("--api-key-env takes the NAME of an environment variable, like ENGINE_API_KEY.");
   if (keyEnv.startsWith("RIGHTNOW_")) throw usage("--api-key-env names the engine's own key, never a RIGHTNOW_ variable.", "Name the variable that holds the key your engine takes, like ENGINE_API_KEY.");
   const v = process.env[keyEnv];
-  if (v === undefined || v === "") throw usage(`The environment variable --api-key-env names is not set: ${keyEnv}.`);
+  if (v === undefined || v === "") throw usage(p.flags.has("request") ? "The variable named by --api-key-env is not set." : `The environment variable --api-key-env names is not set: ${keyEnv}.`);
   return { keyEnv, apiKey: v };
 }
 
@@ -518,8 +520,9 @@ const inAll = (loads: number, seconds: number | undefined): string => {
 };
 
 /** What stands against a load, each as the lines a terminal shows. In the result each is one text (data.notes). */
-function doubts(loads: readonly LoadResult[]): string[][] {
-  const at = (which: (l: LoadResult) => boolean): string | null => {
+type Quality = Pick<LoadResult, "concurrency" | "failed" | "steady" | "asker_near_limit" | "enough"> & { held_back?: boolean };
+function doubts(loads: readonly Quality[]): string[][] {
+  const at = (which: (l: Quality) => boolean): string | null => {
     const some = loads.filter(which).map(l => l.concurrency);
     return some.length ? `${some.length === 1 ? "load" : "loads"} ${some.join(", ")}` : null;
   };
@@ -527,7 +530,7 @@ function doubts(loads: readonly LoadResult[]): string[][] {
   return [
     ...say(at(l => l.failed), "AT failed.", `Over ${BENCH_RULES.failed * 100} in 100 requests ended in an error, so there is no speed.`),
     ...say(at(l => !l.steady), "AT did not settle while warming up.", "The numbers there can still move."),
-    ...say(at(l => l.held_back && !l.failed), "At AT the words came in a few large pieces.", "Something in front of the engine, such as a proxy, holds them back, so no time per token is told. Measure at the engine's own address."),
+    ...say(at(l => l.held_back === true && !l.failed), "At AT the words came in a few large pieces.", "Something in front of the engine, such as a proxy, holds them back, so no time per token is told. Measure at the engine's own address."),
     ...say(at(l => l.asker_near_limit), "At AT this computer was near its own limit.", "Your server may be faster than this."),
     ...say(at(l => !l.enough && !l.failed), "AT counted too little for a sure number.", `Sure means ${BENCH_RULES.least_requests} requests and ${BENCH_RULES.least_ms / 1000} seconds. A longer measurement can help.`),
   ];
@@ -557,7 +560,7 @@ function progressLine(line: string, width?: number): string {
 }
 
 /** Keep each load with its own measurements. Repeat labels and balance groups on a narrow screen. */
-function loadTable(loads: LoadResult[], rows: [string, ...(number | null)[]][], width?: number): string {
+function loadTable(loads: { concurrency: number }[], rows: [string, ...(number | null)[]][], width?: number): string {
   const heads = loads.map(l => `load ${l.concurrency}`);
   const block = (left: number, right: number) => table(["", ...heads.slice(left, right)],
     rows.map(([label, ...values]) => [label, ...values.slice(left, right)]));
@@ -603,25 +606,337 @@ function intArg(p: Parsed, name: string, min: number, max: number, dflt: number)
   return n;
 }
 
-export const BENCH_REQUESTS = "Count 1 to 10000 requests per load. By default, count for at least 20 seconds. Minimum 60 or four times the load, whichever is higher. The CLI sends one extra probe first, then warmup requests before each load.";
-export const BENCH_SECONDS = "Allow 10 to 3600 seconds per load including warmup. By default, loads share 140 seconds each, 7 minutes for three. Requests in progress get as long as the longest answer took.";
+function counts(p: Parsed) {
+  const seconds = num(p, "seconds", 10, 3_600);
+  if (seconds !== undefined && !Number.isInteger(seconds)) throw usage("--seconds must be a whole number.");
+  const requestsN = num(p, "requests", 1, 10_000);
+  if (requestsN !== undefined && !Number.isInteger(requestsN)) throw usage("--requests must be a whole number.");
+  return { seconds, requestsN };
+}
+
+function loadProgress(io: Io, loads: number[], seconds: number | undefined, requestsN: number | undefined, opened: number, i: number, c: number) {
+  const live = !io.json && colourOn(io.tty?.err === true);
+  const progressWidth = () => !io.json && io.tty?.err ? terminalWidth(io.tty.errColumns) : undefined;
+  const left = loads.length * BENCH_RULES.load_ms - (performance.now() - opened) - (loads.length - 1 - i) * BENCH_RULES.later_ms;
+  const windowMs = seconds !== undefined ? seconds * 1000 : Math.max(2 * BENCH_RULES.least_ms, left);
+  const columns = progressWidth();
+  let redraw = "";
+  const show = (what: string): void => {
+    if (!live || !columns) return;
+    // Leave one cell free so a terminal never adds another row while the load runs.
+    const status = progressLine(runningLoad(c, what, Math.round(windowMs / 1000)), columns - 1);
+    io.err((progressWidth() === columns ? redraw : "") + status);
+    redraw = REDRAW.repeat(status.split("\n").length);
+  };
+  const counting = requestsN !== undefined ? counted(requestsN, "request") : `at least ${counted(Math.max(BENCH_RULES.least_requests, 4 * c), "request")}`;
+  show(BENCH_RULES.warm_ms > 0 ? "warming up" : counting);
+  const window: LoadWindow = { concurrency: c, requests: requestsN, windowMs, signal: io.signal,
+    onWarm: w => {
+      if (BENCH_RULES.warm_ms <= 0) return;
+      event(io, { event: "bench_warm", concurrency: c, ...w });
+      show(counting);
+    } };
+  return { window, finish(done: string) {
+    if (!io.json) {
+      const current = progressWidth();
+      io.err((current === columns ? redraw : "") + paintLines(progressLine(done, current), live));
+    }
+  } };
+}
+
+interface LoadWindow {
+  concurrency: number;
+  signal?: AbortSignal;
+  requests?: number;
+  windowMs: number;
+  onWarm(w: { steady: boolean; requests: number; seconds: number }): void;
+}
+
+type CallResult = Exclude<Awaited<ReturnType<typeof oneCall>>, { kind: "dropped" }>;
+
+/** Claim a place before sending. A stopped call still used its place. */
+async function calls(call: Call, concurrency: number, signal: AbortSignal, more: () => boolean,
+  ended: (a: CallResult, end: number) => void, send = fetch, idleMs = READ_IDLE_MS): Promise<void> {
+  async function worker() {
+    while (!signal.aborted && more()) {
+      const a = await oneCall(call, signal, idleMs, send);
+      if (a.kind === "dropped") return;
+      ended(a, performance.now());
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, worker));
+}
+
+/** Only zeros go to the local echo, in both directions. */
+async function callLimit(o: { bodyBytes: number; answerBytes: number; concurrency: number; signal?: AbortSignal }) {
+  const ms = BENCH_RULES.asker_ms;
+  if (ms <= 0 || o.signal?.aborted) return null;
+  const echo = await startEcho(o.answerBytes);
+  if (!echo) return null;
+  try {
+    const call: Call = { url: echo.base, method: "POST", headers: {}, body: new Uint8Array(o.bodyBytes) };
+    const timeout = AbortSignal.timeout(ms), signal = o.signal ? AbortSignal.any([o.signal, timeout]) : timeout;
+    let parts = 0;
+    const began = performance.now();
+    await calls(call, o.concurrency, signal, () => performance.now() - began < ms,
+      a => { if (a.kind === "ok" && a.bytes === o.answerBytes) parts++; }, ownFetch);
+    return o.signal?.aborted || !parts ? null : { requests_s: parts * 1000 / (performance.now() - began) };
+  } finally { echo.stop(); }
+}
+
+/**
+ * Each load gets a share of the remaining calls. Both phases spend it at dispatch, even on cancellation. No call starts
+ * after the deadline, and the ones in flight then get as long as the longest answer here took: a slow model is no failed one.
+ */
+async function measure(o: LoadWindow, call: Call, budget: number, deadline: number, collect: (a: CallAnswer) => void) {
+  const R = BENCH_RULES, opened = performance.now();
+  const over = new AbortController(), signal = o.signal ? AbortSignal.any([o.signal, over.signal]) : over.signal;
+  let tooLarge = false, silent = false, longest = 0;
+  const endAt = (at: number, what: AbortController): (() => void) => {
+    let timer = setTimeout(() => {
+      if (longest > 0) timer = setTimeout(() => what.abort(), longest);
+      else if (what === over) what.abort();
+    }, Math.max(0, at - performance.now()));
+    return () => clearTimeout(timer);
+  };
+  const forget = endAt(deadline, over);
+  let streak = 0, stopped = false, timedOut = false, turnedAway = 0;
+  const failedCalls = (count: number) => {
+    streak += count;
+    if (streak >= 8) stopped = true;
+    if (tooLarge || stopped) over.abort();
+  };
+  const heard = (a: CallResult) => {
+    if (a.kind === "ok") { streak = 0; return; }
+    if (a.word === "too_large") tooLarge = true;
+    if (a.word === "http_3xx" || a.word === "http_4xx") turnedAway++;
+    failedCalls(1);
+  };
+  const warmEnd = Math.min(deadline, opened + Math.min(R.warm_ms, Math.max(o.windowMs - R.least_ms, o.windowMs / 2)));
+  const n = 2 * o.concurrency, took: number[] = [];
+  const mean = (values: number[]) => values.reduce((sum, ms) => sum + ms, 0) / values.length;
+  let warm = 0, refused = 0, steady = R.warm_ms <= 0;
+  const errWords = new Map<string, number>();
+  let started = 0, ended = 0, failures = 0, peak = 0, firstStart = Infinity, lastEnd = 0;
+  const least = Math.max(R.least_requests, 4 * o.concurrency);
+  try {
+    const hung = new AbortController();
+    const forgetWarm = endAt(warmEnd, hung);
+    try {
+      await calls(call, o.concurrency, AbortSignal.any([signal, hung.signal]), () => {
+        if (steady || silent || warm >= Math.floor(budget / 2) || performance.now() >= warmEnd) return false;
+        warm++;
+        return true;
+      }, a => {
+        heard(a);
+        if (a.kind === "error") {
+          refused++;
+          silent ||= a.word === "timeout" && !took.length;
+          return;
+        }
+        longest = Math.max(longest, a.e2e_ms);
+        took.push(a.e2e_ms);
+        if (steady || took.length < 2 * n) return;
+        const early = mean(took.slice(-2 * n, -n));
+        steady = Math.abs(mean(took.slice(-n)) - early) <= R.within * early;
+      }, fetch, o.windowMs);
+    } finally { forgetWarm(); }
+    // A warmup cut short by its timer also spent its calls. Count those separately from measured failures.
+    if (!tooLarge && !stopped && !o.signal?.aborted) {
+      const expired = warm - took.length - refused;
+      refused += expired;
+      failedCalls(expired);
+    }
+    const warmed = { steady, requests: warm, failures: refused, seconds: Math.round((performance.now() - opened) / 100) / 10 };
+    if (!o.signal?.aborted) o.onWarm(warmed);
+    await calls(call, o.concurrency, signal, () => {
+      const now = performance.now();
+      if (silent || warm + started >= budget) return false;
+      if (o.requests === undefined) {
+        if (ended > failures && failures > R.failed * Math.max(least, ended)) return false;
+        if (started >= least && lastEnd - firstStart >= R.least_ms) return false;
+      }
+      if (now >= deadline) { timedOut = true; return false; }
+      if (!started) firstStart = now;
+      started++;
+      peak = Math.max(peak, started - ended);
+      return true;
+    }, (a, end) => {
+      heard(a);
+      ended++;
+      lastEnd = Math.max(lastEnd, end);
+      if (a.kind === "ok") { longest = Math.max(longest, a.e2e_ms); collect(a); return; }
+      failures++;
+      silent ||= a.word === "timeout" && ended === failures;
+      errWords.set(a.word, (errWords.get(a.word) ?? 0) + 1);
+    }, fetch, o.windowMs);
+    if (!o.signal?.aborted && !tooLarge && !stopped && started > ended) {
+      timedOut = true;
+      errWords.set("timeout", (errWords.get("timeout") ?? 0) + started - ended);
+      failures += started - ended;
+      ended = started;
+      lastEnd = performance.now();
+    }
+    return { warmed, errWords, failures, ended, wall: Math.max(0, lastEnd - firstStart), tooLarge, stopped, timedOut, peak, longest, taken: warm + started > turnedAway };
+  } finally { forget(); }
+}
+
+/** `more` names the option for a load whose longest answer took this long, or 0 where none came. `taken`: not every call was turned away. */
+async function callLoad(call: Call, window: LoadWindow, budget: number, deadline: number, more: (longest: number) => string) {
+  const whole: number[] = [], first: number[] = [];
+  let min = Infinity, max = 0, total = 0;
+  const measured = await measure(window, call, budget, deadline, a => {
+    whole.push(a.e2e_ms);
+    first.push(a.ttfb_ms);
+    min = Math.min(min, a.bytes);
+    max = Math.max(max, a.bytes);
+    total += a.bytes;
+  });
+  const { warmed, errWords, failures, ended, wall, tooLarge, stopped, timedOut, peak, longest, taken } = measured;
+  const inSeconds = counted(Math.max(1, Math.round(window.windowMs / 1000)), "second");
+  if (tooLarge || (!ended && !stopped)) return { error: new CliError("bench_failed",
+    tooLarge ? ANSWER_LIMIT : longest > 0
+      ? `The server answers, but not fast enough to be counted in ${inSeconds}.${more(longest)}`
+      : `The server gave no whole answer in ${inSeconds}.${more(0)}`, "refused",
+    tooLarge ? undefined : "No requests were counted. Ask before measuring again.",
+    { data: { requests: ended, failures, warm_requests: warmed.requests, warm_failures: warmed.failures } }) };
+  const incomplete = peak < window.concurrency;
+  const ok = whole.length, failed = !ok || failures > BENCH_RULES.failed * ended;
+  const rate = failed || !wall ? null : ok * 1000 / wall;
+  const limit = failed || incomplete ? null : await callLimit({ bodyBytes: call.body?.byteLength ?? 0, answerBytes: Math.round(total / ok),
+    concurrency: window.concurrency, signal: window.signal });
+  const share = limit && rate !== null ? rate / limit.requests_s : null;
+  const round = (v: number | null) => v === null ? null : Math.round(v * 1000) / 1000;
+  const times = (values: number[]) => {
+    values.sort((a, b) => a - b);
+    const at = (p: number) => failed ? null : round(percentile(values, p));
+    return { p50: at(50), p95: at(95), max: at(100) };
+  };
+  const row = {
+    concurrency: window.concurrency, requests: ended, ok, failures, errors: Object.fromEntries(errWords),
+    requests_s: round(rate), ttfb_ms: times(first), e2e_ms: times(whole),
+    answer_bytes: { min: ok ? min : null, max: ok ? max : null }, same_size: ok ? min === max : null,
+    warm_requests: warmed.requests, warm_failures: warmed.failures, steady: warmed.steady, failed, incomplete,
+    enough: !incomplete && ok >= BENCH_RULES.least_requests && wall >= BENCH_RULES.least_ms,
+    asker_percent: share === null ? null : Math.min(100, Math.round(share * 100)),
+    asker_near_limit: share !== null && share > BENCH_RULES.asker_share,
+  };
+  return { row, stopped, timedOut, taken };
+}
+
+async function benchCall(p: Parsed, io: Io, base: string, asks?: AsksAgain): Promise<Result> {
+  if (["model", "input-tokens", "output-tokens"].some(name => p.flags.has(name))) {
+    throw usage("Use --request without --model, --input-tokens or --output-tokens.");
+  }
+  const loads = parseLoads(str(p, "loads") ?? "1,8,32");
+  const { seconds, requestsN } = counts(p);
+  const request = readCall(req(p, "request", "the request file"), base);
+  const { call, inputs } = request;
+  const { apiKey, keyEnv } = engineKey(p);
+  if (apiKey !== undefined) call.headers.authorization = `Bearer ${apiKey}`;
+  const output = str(p, "out"), force = bool(p, "force");
+  const out = output === undefined ? undefined : resolve(pathArg(output));
+  const maxCalls = requestsN ?? 10_000, perLoadMs = seconds === undefined ? BENCH_RULES.load_ms : seconds * 1000;
+  const question = await approveCall(io, str(p, "agreed"), request, agreed => typedAgain(p, { agreed }), { base, loads, maxCalls, perLoadMs, automatic: requestsN === undefined, keyEnv, out, force });
+  if (question) return question;
+  const save = callOutput(out, force, inputs);
+  event(io, { event: "bench_replay", message: REPLAY_WARNING });
+  if (!io.json) io.err(progressLine(`${REPLAY_WARNING} No request starts after ${inAll(loads.length, seconds)}.`, io.tty?.err ? terminalWidth(io.tty.errColumns) : undefined));
+  // The warmup, the loads before that ended late, and time for some answers that count.
+  const more = (longest: number) => perLoadMs >= 3_600_000 ? "" : !longest ? " If it needs longer, give each load more time with --seconds."
+    : ` Give each load more time with --seconds ${Math.min(3600, 10 * Math.ceil(Math.max(BENCH_RULES.warm_ms + (loads.length + 2) * longest, perLoadMs + longest) / 10_000))}.`;
+  // No probe or traffic lookup. Every real request, including warmup, uses just the approved call. So nobody knows what
+  // the server had counted before, and a later brief only hears that these requests are in its counts.
+  const takeBack = asks?.(call.url);
+  let noted = takeBack !== null, none = true;
+  type Load = NonNullable<Awaited<ReturnType<typeof callLoad>>["row"]>;
+  const results: Load[] = [], opened = performance.now();
+  const end = opened + perLoadMs * loads.length;
+  let remaining = maxCalls, partialReason = "";
+  for (const [i, c] of loads.entries()) {
+    const now = performance.now();
+    if (io.signal?.aborted || !remaining || now >= end) break;
+    const budget = Math.ceil(remaining / (loads.length - i)), deadline = Math.min(end, now + perLoadMs);
+    const { row, error, stopped, timedOut, taken } = await callLoad(call, { concurrency: c, signal: io.signal, requests: requestsN, windowMs: deadline - now,
+      onWarm: w => { if (BENCH_RULES.warm_ms > 0) event(io, { event: "bench_warm", replay: true, concurrency: c, ...w }); } }, budget, deadline, more);
+    // Again after each load, for a server that started anew while it was asked.
+    if (taken !== false) { none = false; noted = asks?.(call.url) !== null; }
+    if (io.signal?.aborted) break;
+    if (!row) {
+      if (!results.length) throw error;
+      partialReason = error.message;
+      break;
+    }
+    remaining -= row.warm_requests + row.requests;
+    results.push(row);
+    event(io, { event: "bench_load", ...row });
+    const mark = row.failed ? marks().failed : row.failures || row.incomplete || !row.steady ? marks().wait : marks().done;
+    if (!io.json) io.err(`${mark} load ${c}  ${counted(row.requests, "request")}, ${fmt(row.failures)} failed`);
+    if (stopped) { partialReason = "Eight requests in a row failed."; break; }
+    if (timedOut) partialReason = "The time limit cut a load short.";
+    if (!row.ok) break;
+  }
+  // A wrong path or a missing key: the server turned every call away, so none came to the model or into its counts.
+  if (none) takeBack?.();
+  if (io.signal?.aborted) throw new CliError("bench_failed", "The benchmark stopped before it finished.", "refused",
+    "No file was written. Run the benchmark again only with permission.");
+  const sizes = new Set(results.flatMap(l => l.ok ? [l.answer_bytes.min, l.answer_bytes.max] : []));
+  const partial = !!partialReason || results.length < loads.length || results.some(l => l.incomplete);
+  const data = { schema: "rightnow-bench-call.v1", answers_checked: false, partial, same_size: sizes.size ? sizes.size === 1 : null, loads: results };
+  const noSpeed = results.every(l => l.failed);
+  if (!noSpeed) save(data);
+  const notes = doubts(results.filter(l => l.requests)).map(lines => lines.join(" "));
+  if (partial) notes.push("The result is partial.");
+  if (partialReason) notes.push(partialReason);
+  else if (results.length < loads.length && results.at(-1)?.ok) notes.push("The request or time limit left some loads unmeasured.");
+  for (const l of results) {
+    if (l.incomplete) notes.push(`Load ${l.concurrency} was incomplete. Fewer requests ran at once.`);
+  }
+  notes.push("The answers were not checked.");
+  if (data.same_size === false) notes.push("Answer sizes varied.");
+  if (results.some(l => l.errors.timeout)) notes.push("Some requests timed out. If the server needs longer, give each load more time with --seconds.");
+  if (results.some(l => !l.failed && !l.incomplete && l.asker_percent === null)) notes.push("This computer's request limit could not be measured.");
+  if (!noted) notes.push("This computer could not keep a note of these requests. Until the server starts again, do not read its sizes with rightnow brief.");
+  notes.push("Keep these numbers here for comparison after the run.");
+  if (noSpeed && out !== undefined) notes.push("No file was written.");
+  const width = !io.json && io.tty?.out ? terminalWidth(io.tty.outColumns) : undefined;
+  const at = (f: (l: Load) => number | null) => results.map(f);
+  const text = loadTable(results, [
+    ["warmup failures", ...at(l => l.warm_failures)],
+    ["requests", ...at(l => l.requests)], ["failed", ...at(l => l.failures)],
+    ["requests/s", ...at(l => l.requests_s)], ["first byte ms", ...at(l => l.ttfb_ms.p50)],
+    ["whole median ms", ...at(l => l.e2e_ms.p50)], ["whole p95 ms", ...at(l => l.e2e_ms.p95)],
+    ["slowest ms", ...at(l => l.e2e_ms.max)],
+  ], width) + "\n" + (width ? fitHint(notes.join("\n"), width) : notes.join("\n"));
+  return { command: "bench", data: { ...data, notes: [REPLAY_WARNING, ...notes] }, text,
+    ...(noSpeed && { exit: "refused" as const, exitMeans: "Too many requests failed to report a speed." }) };
+}
+
+export const BENCH_REQUEST = "Use JSON up to 64 KB with schema set to rightnow-request.v1, method POST or GET and a path starting with one slash, without a query. Optional fields are content_type, accept and a relative body_file for POST (up to 32 MB, no links). No keys or extra headers. Omit both token flags. Answers over 256 MB stop the load.";
+export const BENCH_OUT = "Save numbers as rightnow-bench.v1 or, with --request, local rightnow-bench-call.v1 JSON.";
+export const BENCH_REQUESTS = "Use 1 to 10000. With --request this caps all loads together, including warmup (default 10000). With --model it counts replies per load after one extra probe and the warmup. By default aim for 20 seconds and at least 60 requests or four times the load, whichever is higher.";
+export const BENCH_SECONDS = "Allow 10 to 3600 seconds per load including warmup. Default 140 seconds each, 7 minutes for three. With --model the loads share that time. With --request no call starts after the limit. Requests in progress get as long as the longest answer took.";
 const BENCH_FAILED = "No request produced a usable measurement.";
 
 /** Called right before the first request: what is asked from then on stands in the engine's own counts. */
 export type BeforeAsking = (base: string, o: { apiKey?: string; signal?: AbortSignal }) => Promise<void>;
-export const BENCH_COMMAND: Omit<Command, "run"> & { run(p: Parsed, io: Io, before?: BeforeAsking): Promise<Result> } = {
+/** The same for a request that is repeated as it stands: this takes its address alone and asks nothing. It gives what takes the note back, null where none could be kept. */
+export type AsksAgain = (url: string) => (() => void) | null;
+export const BENCH_COMMAND: Omit<Command, "run"> & { run(p: Parsed, io: Io, before?: BeforeAsking, asks?: AsksAgain): Promise<Result> } = {
   words: ["bench"],
-  summary: "Measure serving speed at several loads with synthetic requests. Only OpenAI-style text completions are supported. Excludes embeddings, speech and pictures. Ask first. Default loads can occupy the engine for up to 7 minutes. Each load warms until steady. Keeps numbers only. Show data.notes with the results under Yours today. Never called stock and never used for a price.",
+  summary: "Use --model for /v1/completions and --request for all other servers. Ask first. With --request, show data.ask and wait for yes. " + REPLAY_WARNING + " By default no replay starts after 7 minutes. Show data.notes. Never use these numbers for pricing.",
   params: [
-    { name: "url", type: "string", required: true, description: "OpenAI-compatible completions engine URL, such as http://127.0.0.1:8000." },
-    { name: "model", type: "string", required: true, description: "The name the engine serves the model under (sent in the request only)." },
+    { name: "url", type: "string", required: true, description: "Server base URL, such as http://127.0.0.1:8000." },
+    { name: "model", type: "string", description: "Served name for synthetic requests to /v1/completions. Omit with --request." },
+    { name: "request", type: "string", description: BENCH_REQUEST },
+    { name: "agreed", type: "string", description: "Only after yes to data.ask, repeat the same --request call with data.agreed." },
     { name: "loads", type: "string", description: "Up to six comma-separated loads of 1 to 256 concurrent requests (default 1,8,32)." },
-    { name: "input-tokens", type: "number", numeric: { integer: true, minimum: 16, maximum: 32_768, default: 512 }, description: "Words of synthetic input per request, 16 to 32768 (default 512)." },
-    { name: "output-tokens", type: "number", numeric: { integer: true, minimum: 8, maximum: 8_192, default: 256 }, description: "Requested output tokens per reply, 8 to 8192 (default 256). A fixed length is unconfirmed when data.exact_length is false." },
+    { name: "input-tokens", type: "number", numeric: { integer: true, minimum: 16, maximum: 32_768 }, description: "Words of synthetic input per request, 16 to 32768 (default 512)." },
+    { name: "output-tokens", type: "number", numeric: { integer: true, minimum: 8, maximum: 8_192 }, description: "Requested output tokens per reply, 8 to 8192 (default 256). A fixed length is unconfirmed when data.exact_length is false." },
     { name: "requests", type: "number", numeric: { integer: true, minimum: 1, maximum: 10_000 }, description: BENCH_REQUESTS },
     { name: "seconds", type: "number", numeric: { integer: true, minimum: 10, maximum: 3_600 }, description: BENCH_SECONDS },
     API_KEY_ENV_PARAM,
-    { name: "out", type: "string", description: "Where to write the numbers (rightnow-bench.v1 JSON)." },
+    { name: "out", type: "string", description: BENCH_OUT },
     { name: "force", type: "boolean", description: "Replace --out if it exists." },
   ],
   booleans: ["force"],
@@ -629,9 +944,14 @@ export const BENCH_COMMAND: Omit<Command, "run"> & { run(p: Parsed, io: Io, befo
   changesMachine: false,
   // It reaches the address its call names, beyond this machine (an MCP host reads it as openWorldHint).
   sendsOut: true,
-  async run(p, io, before) {
-    only(p, ["url", "model", "loads", "input-tokens", "output-tokens", "requests", "seconds", "api-key-env", "out", "force"]);
+  async run(p, io, before, asks) {
+    only(p, ["url", "model", "request", "agreed", "loads", "input-tokens", "output-tokens", "requests", "seconds", "api-key-env", "out", "force"]);
     const url = req(p, "url", "the engine to measure, e.g. http://127.0.0.1:8000");
+    if (p.flags.has("request")) {
+      if (url.includes("?")) throw usage("Leave the query out of --url and use --api-key-env for the key.");
+      return benchCall(p, io, upstreamBase(url, "--url"), asks);
+    }
+    if (p.flags.has("agreed")) throw usage("Use --agreed only with --request.");
     // An address given with its /v1 (as an OpenAI client takes it) is the same engine.
     const base = upstreamBase(url, "--url").replace(/\/v1\/?$/u, "");
     const model = req(p, "model", "the name the engine serves the model under");
@@ -641,16 +961,12 @@ export const BENCH_COMMAND: Omit<Command, "run"> & { run(p: Parsed, io: Io, befo
     const loads = parseLoads(str(p, "loads") ?? "1,8,32");
     const input = intArg(p, "input-tokens", 16, 32_768, 512);
     const output = intArg(p, "output-tokens", 8, 8_192, 256);
-    const seconds = num(p, "seconds", 10, 3_600);
-    if (seconds !== undefined && !Number.isInteger(seconds)) throw usage("--seconds must be a whole number.");
-    const requestsN = num(p, "requests", 1, 10_000);
-    if (requestsN !== undefined && !Number.isInteger(requestsN)) throw usage("--requests must be a whole number.");
+    const { seconds, requestsN } = counts(p);
     const { apiKey } = engineKey(p);
     const out = str(p, "out");
     // Checked before the first request: minutes of measuring are never lost to an --out that cannot be written.
     const where = out === undefined ? null : freshOut(pathArg(out), bool(p, "force"));
     // On a terminal each load shows while it runs (up to --seconds), then its done line is drawn in its place.
-    const live = !io.json && colourOn(io.tty?.err === true);
     const progressWidth = () => !io.json && io.tty?.err ? terminalWidth(io.tty.errColumns) : undefined;
     if (!io.json) io.err(modelLine(`${marks().going} Measuring`, shown,
       `at load${loads.length === 1 ? "" : "s"} ${loads.join(", ")}, up to ${inAll(loads.length, seconds)}`, progressWidth()));
@@ -694,25 +1010,8 @@ export const BENCH_COMMAND: Omit<Command, "run"> & { run(p: Parsed, io: Io, befo
     const timedReplies: number[] = [];
     for (const [i, c] of loads.entries()) {
       if (io.signal?.aborted && !io.onEvent) break;
-      const left = loads.length * BENCH_RULES.load_ms - (performance.now() - opened) - (loads.length - 1 - i) * BENCH_RULES.later_ms;
-      const windowMs = seconds !== undefined ? seconds * 1000 : Math.max(2 * BENCH_RULES.least_ms, left);
-      const columns = progressWidth();
-      let redraw = "";
-      const show = (what: string): void => {
-        if (!live || !columns) return;
-        // Leave one cell free so a terminal never adds another row while the load runs.
-        const status = progressLine(runningLoad(c, what, Math.round(windowMs / 1000)), columns - 1);
-        io.err((progressWidth() === columns ? redraw : "") + status);
-        redraw = REDRAW.repeat(status.split("\n").length);
-      };
-      const counting = requestsN !== undefined ? counted(requestsN, "request") : `at least ${counted(Math.max(BENCH_RULES.least_requests, 4 * c), "request")}`;
-      show(BENCH_RULES.warm_ms > 0 ? "warming up" : counting);
-      const { exact, shorter: below, timed, ...result } = await runLoad({ base, model, input, output, apiKey, plain, concurrency: c, requests: requestsN, windowMs, limit: limits[i]!, signal: io.signal,
-        onWarm: w => {
-          if (BENCH_RULES.warm_ms <= 0) return;
-          event(io, { event: "bench_warm", concurrency: c, ...w });
-          show(counting);
-        } });
+      const progress = loadProgress(io, loads, seconds, requestsN, opened, i, c);
+      const { exact, shorter: below, timed, ...result } = await runLoad({ base, model, input, output, apiKey, plain, limit: limits[i]!, ...progress.window });
       shorter.push(below);
       timedReplies.push(timed);
       data.exact_length &&= exact;
@@ -720,11 +1019,7 @@ export const BENCH_COMMAND: Omit<Command, "run"> & { run(p: Parsed, io: Io, befo
       // A shell sees completed loads only. Embedded progress readers retain their partial counts.
       if (!io.signal?.aborted || io.onEvent) event(io, { event: "bench_load", ...result });
       if (io.signal?.aborted) break;
-      if (!io.json) {
-        const current = progressWidth();
-        const done = humanLoad(result);
-        io.err((current === columns ? redraw : "") + paintLines(progressLine(done, current), live));
-      }
+      if (!io.json) progress.finish(humanLoad(result));
       if (data.loads.length === 1 && result.ok === 0) {
         const word = mostCommon(result.errors);
         if (Object.keys(result.errors).length > 1) {

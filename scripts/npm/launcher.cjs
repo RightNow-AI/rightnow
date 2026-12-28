@@ -78,6 +78,55 @@ function unsignedReason(bin, target, keyPem) {
 }
 
 /**
+ * The length that a program's own header names (ELF, Mach-O or PE, 64 bit), or 0 for a file that is none of them. `head`
+ * is the start of the file; a RangeError says that the header goes on behind it.
+ */
+function namedLength(head) {
+  const u64 = (at) => Number(head.readBigUInt64LE(at));
+  let end = 0;
+  if (head.readUInt32BE(0) === 0x7f454c46) return u64(40) + head.readUInt16LE(58) * head.readUInt16LE(60);
+  if (head.readUInt32LE(0) === 0xfeedfacf) {
+    for (let left = head.readUInt32LE(16), at = 32; left > 0; left--) {
+      const step = head.readUInt32LE(at + 4);
+      if (step < 8) break;
+      if (head.readUInt32LE(at) === 0x19) end = Math.max(end, u64(at + 40) + u64(at + 48));
+      at += step;
+    }
+  } else if (head.readUInt16LE(0) === 0x5a4d) {
+    const pe = head.readUInt32LE(60);
+    const first = pe + 24 + head.readUInt16LE(pe + 20);
+    for (let i = head.readUInt16LE(pe + 6) - 1; i >= 0; i--) end = Math.max(end, head.readUInt32LE(first + i * 40 + 16) + head.readUInt32LE(first + i * 40 + 20));
+  }
+  return end;
+}
+
+/**
+ * Whether the program file ends before its own header says it ends, as npm leaves it on a full disk while it reports
+ * success. It only picks the words of a refusal that stands already: no answer of it starts a program.
+ */
+function cutOff(bin) {
+  try {
+    const { size } = statSync(bin);
+    const head = Buffer.alloc(Math.min(size, 1 << 16));
+    const fd = openSync(bin, "r");
+    try { readSync(fd, head, 0, head.length, 0); } finally { closeSync(fd); }
+    try { return namedLength(head) > size; } catch (_) { return head.length === size; }
+  } catch (_) {
+    return false;
+  }
+}
+
+/** Whether the program file runs or is held open now: the system then gives nobody a handle that could write. Nothing is written. */
+function inUse(bin) {
+  try {
+    closeSync(openSync(bin, "r+"));
+    return false;
+  } catch (e) {
+    return Boolean(e) && (e.code === "EBUSY" || e.code === "ETXTBSY");
+  }
+}
+
+/**
  * Why the platform package is not this release's own, or null when both package.json files name one version: npm pins
  * each platform package to the command's exact version, so any other is a broken or changed install.
  */
@@ -120,9 +169,13 @@ function platformPaths(target) {
 
 // Both package names share this launcher. A dependency path cannot identify the person's package or install scope.
 const repair = "Use the same package manager to reinstall the original package or alias in the same location.";
+// In a project the same install line alone answers "up to date" and leaves a cut copy as it is, so it is uninstalled first.
+const again = "Check that the disk has room, then uninstall rightnow and install it again the same way.";
+const inUseFirst = "It is open now, and an update beside an open rightnow can leave this: close your coding tool first. ";
 const failures = {
   unsupported_platform: ["RightNow has no build for this platform.", "Use Linux or macOS on x64 or arm64, or Windows on x64."],
   platform_package_missing: ["The RightNow platform package is missing.", repair + " Include optional dependencies."],
+  install_unfinished: ["This copy of RightNow is not whole: an install or update did not finish.", again],
   version_check_failed: ["The launcher could not confirm that both packages have the same version.", repair],
   not_executable: ["The RightNow program is not executable.", "Check execute permissions with the user who installed it."],
   release_key_missing: ["The RightNow release key is unavailable.", repair],
@@ -132,7 +185,7 @@ const failures = {
 
 // This file ships by itself. Match main.ts, core/args.ts and core/agent.ts
 // without loading the unavailable CLI or interpreting arguments after --.
-function fail(reason, human) {
+function fail(reason, human, first = "", instead) {
   const argv = (process.argv || []).slice(2);
   const end = argv.indexOf("--");
   const head = end < 0 ? argv : argv.slice(0, end);
@@ -151,13 +204,30 @@ function fail(reason, human) {
   const stream = server ? process.stderr : process.stdout;
   const result = {
     ok: false, command: "launcher", schema: "rightnow-cli-result.v1", exit: 1,
-    error: { code: "launcher_failed", message, hint, exit: 1, retry_safe: false, data: { reason } },
+    error: { code: "launcher_failed", message, hint: instead || first + hint, exit: 1, retry_safe: false, data: { reason } },
   };
   // Allow a pipe to drain before Node exits. A closed reader still gets exit 1.
   process.exitCode = 1;
   stream.once?.("error", () => process.exit(1));
   stream.write(JSON.stringify(result) + "\n");
 }
+
+function unfinished(what) {
+  return fail("install_unfinished", `rightnow: not started: this copy is not whole (${what}): an install or update did not finish. ${again}\n`);
+}
+
+// Linux inside Windows (WSL) finds Windows' own npm where the Linux has none. That one installs for Windows, whatever the
+// system it is typed in, and the same install again would give the same copy.
+function laidOnWindows(target) {
+  if (target === "windows-x64") return false;
+  try {
+    platformPaths("windows-x64");
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+const forWindows = "This copy was installed with the Node of Windows, so it holds the program for Windows alone. Run this line here: curl -fsSL https://www.rightnowai.co/cli/install.sh | sh";
 
 function run() {
   const target = platformFor(process.platform, process.arch, process.platform === "linux" && isMusl());
@@ -170,7 +240,12 @@ function run() {
   try {
     ({ bin, manifest } = platformPaths(target));
     mode = statSync(bin).mode;
-  } catch (_) {
+  } catch (e) {
+    // The package is there and the program in it is not.
+    if (bin && e && e.code === "ENOENT") return unfinished("its program is missing");
+    if (laidOnWindows(target)) {
+      return fail("platform_package_missing", `rightnow: ${forWindows}\n`, "", forWindows);
+    }
     return fail("platform_package_missing", `rightnow: the package @rightnowai/cli-${target} is missing. ${repair} Include optional dependencies by removing --no-optional or --omit=optional.\n`);
   }
   let versionWhy;
@@ -204,7 +279,10 @@ function run() {
     why = "the binary could not be checked";
   }
   if (why) {
-    return fail("verification_failed", `rightnow: not started: the binary in @rightnowai/cli-${target} is not the signed RightNow release (${why}). ${repair}\n`);
+    // Refused, whatever the next two lines find: they only say which step helps.
+    if (cutOff(bin)) return unfinished("its program is cut off");
+    const first = inUse(bin) ? inUseFirst : "";
+    return fail("verification_failed", `rightnow: not started: the binary in @rightnowai/cli-${target} is not the signed RightNow release (${why}). ${first}${repair}\n`, first);
   }
   // Windows refuses a file it cannot run at once (spawn throws, no error event): the same message as the event below.
   let child;
@@ -239,5 +317,5 @@ function run() {
 
 // run is exported for the npm package rightnow-cli, whose bin is only `require("@rightnowai/cli/bin/rightnow.js").run()`:
 // both names start this one launcher. A require alone starts nothing.
-module.exports = { BUN_RUNTIME_ENV, childEnv, platformFor, run, sha256File, unsignedReason, versionReason };
+module.exports = { BUN_RUNTIME_ENV, childEnv, cutOff, platformFor, run, sha256File, unsignedReason, versionReason };
 if (require.main === module) run();

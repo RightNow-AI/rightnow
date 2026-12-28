@@ -1,11 +1,12 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { endpointWord } from "../bench/bench.ts";
 import { CliError } from "../core/errors.ts";
-import { ENGINE_KEY, getPage, noEngine, readModels, readVersion } from "../detect/detect.ts";
+import { ENGINE_KEY, getPage, hfRepoOf, noEngine, readModels, readVersion } from "../detect/detect.ts";
 import { parseProm } from "../trace/metrics.ts";
 import { upstreamBase } from "../trace/record.ts";
 import type { Seen } from "./command.ts";
-import { complete, FORM, measure } from "./form.ts";
+import { complete, FORM, measure, modelSha } from "./form.ts";
+import { day, samples, type Evidence } from "./order.ts";
 
 /**
  * What a buyer's running server says of itself, for the form (brief.json): its engine and version, the form in which the
@@ -30,7 +31,7 @@ export const WHY = [
 ] as const;
 export type Why = (typeof WHY)[number];
 /** What was seen, with one word for each fact that is null and for no other. */
-export type SeenWhy = Required<Seen> & { why: Partial<Record<keyof Seen, Why>> };
+export type SeenWhy = Required<Omit<Seen, "order">> & Pick<Seen, "order"> & { why: Partial<Record<keyof Seen, Why>> };
 
 const OF = FORM as unknown as {
   facts: { fact: string; of?: string[]; like?: string }[];
@@ -159,21 +160,72 @@ export function trafficOn(lines: readonly string[] | null, now: number): Traffic
   return seen;
 }
 /** The same of a running server, by that one page alone. Null where it shows none. */
-export async function readTraffic(url: string, o: { signal?: AbortSignal; apiKey?: string } = {}): Promise<Traffic | null> {
+export type Before = Traffic & { snapshot?: { at: number; evidence: Evidence } };
+export async function readTraffic(url: string, o: { signal?: AbortSignal; apiKey?: string } = {}): Promise<Before | null> {
   const text = await getPage(`${upstreamBase(url, "--url").replace(/\/v1\/?$/u, "")}/metrics`, o.apiKey, o.signal);
   if (text === null) return null;
-  const { why: _, ...traffic } = trafficOn(linesOf(text), Date.now() / 1000);
-  return traffic;
+  const lines = linesOf(text), at = Date.now(), { why: _, ...traffic } = trafficOn(lines, at / 1000);
+  return { ...traffic, snapshot: { at, evidence: counters(parseProm(lines.join("\n")), traffic.up_s) } };
 }
 
 /** Whether the start lines of all programs here are read for a server at this address. The person hears of it before. */
 export const readsStartLines = (url: string, platform: string = process.platform): boolean => platform === "linux" && endpointWord(url) === "loopback";
 
+const count = (v: number | undefined): v is number => v !== undefined && Number.isSafeInteger(v) && v >= 0;
+/** Sum workers on one page once. Neither a worker nor total request time divided
+ * by uptime is an observation of the middle of busy time. */
+function gauge(page: Map<string, number>): number | null {
+  for (const [i, name] of PAGE.open.entries()) {
+    const running = page.get(name);
+    if (!count(running)) continue;
+    const waiting = page.get(PAGE.waits[i]!) ?? 0;
+    return count(waiting) && count(running + waiting) ? running + waiting : null;
+  }
+  return null;
+}
+
+/** `longest` is the longest text that the server takes: the end of a range above it is no length of a prompt. */
+export function counters(page: Map<string, number>, up: number | null, longest: number | null = null): Evidence {
+  const e: Evidence = { busy: [], lengths: [], timed: null, requests: 0, up };
+  const open = gauge(page);
+  if (open !== null) e.busy.push(open);
+  for (const name of PAGE.prompt) {
+    const total = page.get(name + "_count") ?? page.get(name + '_bucket{le="+Inf"}');
+    if (!count(total) || !total) continue;
+    e.requests = total;
+    const buckets = [...page].flatMap(([key, many]) => {
+      const prefix = name + '_bucket{le="';
+      if (!key.startsWith(prefix)) return [];
+      const bound = key.slice(prefix.length, -2);
+      return bound === "+Inf" ? [] : [{ length: Number(bound), many }];
+    }).sort((a, b) => a.length - b.length);
+    let below = 0, last = -1;
+    for (const { length, many } of buckets) {
+      if (!count(length) || length <= last || !count(many) || many < below || many > total) { e.lengths = []; break; }
+      if (length > 0 && length <= 1_048_576 && many > below) e.lengths.push([longest !== null && Number.isSafeInteger(longest) && longest > 0 ? Math.min(length, longest) : length, many - below]);
+      below = many;
+      last = length;
+    }
+    if (e.lengths.length > 64 || e.lengths.reduce((sum, [, n]) => sum + n, 0) !== total) e.lengths = [];
+    break;
+  }
+  for (const name of PAGE.took) {
+    const firstName = name.replace("e2e_request_latency", "time_to_first_token");
+    const whole = page.get(name), first = page.get(firstName), n = page.get(name.replace(/_sum$/, "_count"));
+    if (count(n) && n > 0 && whole && Number.isFinite(whole) && whole > 0) {
+      const paired = firstName !== name && n === page.get(firstName.replace(/_sum$/, "_count")) && first !== undefined && first >= 0 && whole >= first;
+      e.timed = [paired ? first! : null, whole, n];
+      break;
+    }
+  }
+  return e;
+}
+
 /**
- * Read a running server once. It asks for its own pages alone, each with a cap of 5 seconds, and `now` is the clock its
+ * Read a running server, sampling gauges only on request. Each page has a cap of 5 seconds, and `now` is the clock its
  * start is compared with, in seconds. A stop ends it with an error, and so does a server that answers nothing.
  */
-export async function readServer(url: string, o: { signal?: AbortSignal; apiKey?: string; now?: () => number; lines?: StartLines } = {}): Promise<SeenWhy> {
+export async function readServer(url: string, o: { signal?: AbortSignal; apiKey?: string; now?: () => number; lines?: StartLines; observe?: boolean } = {}): Promise<SeenWhy> {
   const base = upstreamBase(url, "--url").replace(/\/v1\/?$/u, ""), heard = new Set<number>(), get = (path: string) => getPage(base + path, o.apiKey, o.signal, heard);
   const [models, told, text] = await Promise.all([readModels(base, o.apiKey, o.signal, heard), readVersion(base, o.apiKey, o.signal, undefined, heard), get("/metrics")]);
   const lines = text === null ? null : linesOf(text), engine = o.signal?.aborted ? null : await engineOf([...new Set((lines ?? []).map(nameOn))], models?.card?.owned_by, get);
@@ -208,7 +260,32 @@ export async function readServer(url: string, o: { signal?: AbortSignal; apiKey?
   }
 
   const { why, ...traffic } = trafficOn(lines, o.now?.() ?? Date.now() / 1000);
+  const readAt = performance.now();
   Object.assign(seen, traffic);
   Object.assign(seen.why, why);
+  if (o.observe) {
+    const repo = models?.multiple ? null : await hfRepoOf("unknown", models?.card ?? null, base, o.apiKey);
+    const page = parseProm((lines ?? []).join("\n")), evidence = counters(page, traffic.up_s, models?.max_model_len ?? null);
+    seen.order = { evidence, of: repo ? modelSha(repo) : null, multiple: models?.multiple };
+    if (evidence.busy.length && !models?.multiple && (traffic.up_s ?? day) >= day) {
+      evidence.busy = evidence.busy.filter(n => n > 0);
+      const start = performance.now();
+      for (let i = 1; i < 2 * samples && evidence.busy.length < samples && !o.signal?.aborted; i++) {
+        const wait = start + 500 * i - performance.now();
+        if (wait < 0) continue; // Skip a missed interval without taking two readings at once.
+        await Bun.sleep(wait);
+        const text = await get("/metrics");
+        if (!text) break;
+        const next = parseProm(linesOf(text).join("\n")), open = gauge(next);
+        if (page.get(PAGE.since) !== next.get(PAGE.since)) throw new CliError("brief_refused", "The server restarted during sampling.", "refused", "Run rightnow brief again after it has been up for a day. Nothing was written or sent.");
+        if (open === null) break;
+        if (open > 0) evidence.busy.push(open);
+      }
+      if (o.signal?.aborted) throw new CliError("call_cancelled", "Stopped before the server was read.", "stopped", "Nothing was sent.");
+    }
+    // beforeOurs compares the start time with a five-second tolerance. Sampling
+    // can last longer, so account for that time when reporting uptime.
+    if (seen.up_s !== null) seen.up_s += Math.floor((performance.now() - readAt) / 1000);
+  }
   return seen;
 }

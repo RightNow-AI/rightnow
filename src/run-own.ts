@@ -1,3 +1,4 @@
+import { utcTime } from "./api/client.ts";
 import { onWhen } from "./core/clock.ts";
 import { supportPage } from "./core/errors.ts";
 import { STOP_COSTS } from "./core/money.ts";
@@ -26,6 +27,8 @@ export interface OwnRun {
   /** When its machine was last heard, and by when it has to come back while it is away. */
   last_heard_utc?: string;
   returns_by_utc?: string;
+  /** Paid, but the computer has not taken the run. Only the server can set this deadline. */
+  recover_until_utc?: string;
   /** Beside away: that machine let go of the run because the model was not there. The same run goes on if the model comes within its hour. */
   away_why?: "model_never_came";
   /** While it rests: until then, or until somebody there says so. And by when it has to go on. */
@@ -75,7 +78,10 @@ export function readOwnRun(b: Record<string, unknown>, orderState: string, held 
   }
   const times = said === "away" ? ["last_heard_utc", "returns_by_utc"] as const : said === "resting" ? ["rests_until_utc", "rest_ends_utc"] as const : [];
   const hours = said === "waiting" || said === "resting" ? row.hours : null;
+  const recover = !held && said === "waiting" && (orderState === "waiting" || orderState === "measuring") && !b.question
+    ? utcTime(row.recover_until_utc) : null;
   return { state: said, ...Object.fromEntries(times.flatMap(key => (time(row[key]) === null ? [] : [[key, row[key]]]))),
+    ...(recover?.length === 20 && { recover_until_utc: recover }),
     ...(said === "away" && row.away_why === "model_never_came" && { away_why: "model_never_came" as const }),
     ...(said === "resting" && typeof row.take_runner === "string" && RUNNER.test(row.take_runner) && { take_runner: row.take_runner }),
     ...(isRow(hours) && clock(hours.from) && clock(hours.to) && (hours.weekend === "same" || hours.weekend === "all") && { hours: { from: hours.from, to: hours.to, weekend: hours.weekend } }) };
@@ -87,19 +93,31 @@ export const OWN_STATE_WORDS: readonly string[] = Object.values(STATE_WORDS);
 /** What stands in place of the order's own state while no work goes on, else null. */
 export const ownStateWord = (own: OwnRun | undefined): string | null => (own ? own.settling ? "stopped" : STATE_WORDS[own.state] ?? null : null);
 /** What a wait and a watch count as a move of the machine: work and the pauses between two tests are one, and so is every time it was heard. */
-export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null ? null : [own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : [])].join(" "));
+export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null ? null : [own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : []),
+  ...(own?.recover_until_utc ? [own.recover_until_utc, Date.now() >= Date.parse(own.recover_until_utc)] : [])].join(" "));
+
+/** The hour can pass between the last read and the server ending the order. Never infer a settled payment. */
+export function recoverySay(until: string, hour = utcWords, now = Date.now(), command: string | null = ownLine() ?? "the lending command from the run page"): string[] {
+  const by = hour(until);
+  if (now >= Date.parse(until)) return [`The deadline for your computer to reconnect was ${by}.`,
+    "If it missed that deadline, the order ends and your payment goes back to your balance. Check the run page for the result."];
+  return [command === null ? `Keep this window open so this computer can reconnect before ${by}.`
+    : `Your computer stopped answering. Run ${command} again on that computer before ${by}.`,
+    "Otherwise the order ends and your payment goes back to your balance."];
+}
 
 /**
  * How the run goes on, in the run page's sentences, and the one command that helps now, for the person at that machine, who
  * may sit at another one than the reader. `stopping`: somebody asked for a Stop. A release without that command names the
  * page instead, which shows it. `here`: the reader sits at the very window that lends the machine.
  */
-export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = false): string[] {
+export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = false, hour = utcWords): string[] {
   const line = ownLine(), open = line !== null;
   const command = (word = ""): string => (open ? `On that machine: ${line}${word}` : "The run's page shows the command for that machine.");
   const back = (at: string | undefined): string[] => (at === undefined ? [] : [`If it does not come back by ${utcWords(at)}, the run ends.`]);
   const hours = own?.hours ? [`It works from ${own.hours.from} to ${own.hours.to}${own.hours.weekend === "all" ? " and all weekend" : ""}, by its own clock.`] : [];
   if (own?.settling) return ["It was stopped on your machine, and nothing runs any more.", "Its bill comes in a few minutes. Then the amounts stand here."];
+  if (!stopping && own?.state === "waiting" && own.recover_until_utc) return recoverySay(own.recover_until_utc, hour, Date.now(), here ? null : undefined);
   if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.", `Keep ${here ? "this" : "its"} window open: it says what is missing.`, ...hours];
   if (own?.state === "away") return stopping
     ? ["We tell your machine to stop as soon as it answers. Press Ctrl-C twice in its window to stop it now.", ...back(own.returns_by_utc), command(" --stop")]
@@ -122,7 +140,7 @@ export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = fal
  * before those, and the last sentence says what happens after it, in the words of the guide of a run there.
  */
 export function ownLastSay(own: OwnRun | undefined, by: string, here = false): string[] {
-  const line = ownLine(), needs = ownRunSay(own && { ...own, returns_by_utc: undefined, rest_ends_utc: undefined }, false, here);
+  const line = ownLine(), needs = ownRunSay(own && { ...own, recover_until_utc: undefined, returns_by_utc: undefined, rest_ends_utc: undefined }, false, here);
   const command = line === null ? "The run's page shows the command for that machine." : `On that machine: ${line}`;
   return [here ? "Your kit has its last start on this computer. Keep this window open." : "The kit is made. Its last start happens on your own computer.", ...needs.filter(x => x !== command), command,
     `It has to run there for that start, until ${by} at the latest.`,

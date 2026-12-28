@@ -16,6 +16,7 @@ import { writeHome } from "../src/kit/home.ts";
 import { gpuGuard, unreadHint } from "../src/kit/local.ts";
 import { MANIFEST_FILE } from "../src/kit/pull.ts";
 import { argvOf, toolList } from "../src/mcp.ts";
+import { stepsOf, yesApart } from "./steps.ts";
 
 // `rightnow deploy RUN`, part 1: follow the original verification until it ends, never starting a server. Each step is the
 // kit command's own code in the CLI; here they are stand-ins, so every case is read on its own.
@@ -930,7 +931,8 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
     const unsent = kept({ run_id: RUN, kit_dir: dir, verified_folder: "/models/m", sha256, program: { verdict: "verified" }, posted: false, verdict: null }).steps;
     const r = await deploy({ id: RUN, dir, io, post: true }, unsent);
     expect(r.data).toMatchObject({ state: "ready", verdict: "verified", server_verdict: null, posted: false, why: null });
-    expect(r.next).toEqual([{ argv: ["rightnow", "kit", "verify", dir, "--model", "/models/m", "--last", "--post", "--report-sha256", sha256, "--json"], tool: "rightnow_kit_verify", arguments: { dir, model: "/models/m", last: true, post: true, "report-sha256": sha256 } }]);
+    yesApart(r);
+    expect(stepsOf(r)).toEqual([{ argv: ["rightnow", "kit", "verify", dir, "--model", "/models/m", "--last", "--post", "--report-sha256", sha256, "--json"], tool: "rightnow_kit_verify", arguments: { dir, model: "/models/m", last: true, post: true, "report-sha256": sha256 } }]);
     expect(r.text).toContain(`Its numbers were not sent to the run. Send them: rightnow kit verify ${pathWord(dir)} --model /models/m --last --post --report-sha256 ${sha256}`);
     // Without --post the same result offers no send to an agent. A person can read the line for later.
     const here = await deploy({ id: RUN, dir, io }, unsent);
@@ -958,7 +960,7 @@ describe("deploy reads the kept verify whole (U2, U4, U9, row 4)", () => {
     });
     const r = await deploy({ id: RUN, dir: home, model: "model-alias", io, post: true }, s.steps);
     expect(r.data).toMatchObject({ state: "ready", posted: false });
-    expect(r.next?.[0]?.arguments).toEqual({ dir: child, model, last: true, post: true, "report-sha256": sha256 });
+    expect(stepsOf(r)[0]?.arguments).toEqual({ dir: child, model, last: true, post: true, "report-sha256": sha256 });
     expect(r.text).toContain(`rightnow kit verify ${pathWord(child)} --model ${pathWord(model)} --last --post --report-sha256 ${sha256}`);
     expect(s.calls).toEqual(["line:rollback", "line:serve"]);
   });

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ONLY_IF_ASKED } from "./core/codes.ts";
 import { answersName, type AnswerRule } from "./answers.ts";
 import { goalWords, type Goal } from "./focus.ts";
 import { sizesList, type Size } from "./sizes.ts";
@@ -51,17 +52,21 @@ export function sends(body: Readonly<Record<string, unknown>>, beside?: string, 
 }
 export const onlyThis = (what: string): string => `I would send only this: ${what}, and as with every call the CLI's version and your system. That starts, orders and pays nothing.`;
 
-/**
- * One yes covers the check and the sign-in that it may need: the preview reads no sign-in, so it cannot know whether one is
- * needed, and the question says so. What the person does by hand stays theirs: they press Authorize.
- */
-export function checkQuestion(a: { body: Readonly<Record<string, unknown>>; agent: string | null; fewer?: boolean }): string {
+/** An existing workspace is named before the yes. That yes cannot start a replacement sign-in. */
+export function checkQuestion(a: { body: Readonly<Record<string, unknown>>; agent: string | null; fewer?: boolean; workspace?: string }): string {
+  if (a.workspace) return `May I ask RightNow in your workspace ${a.workspace} if this fits and what it would cost? ${sends(a.body, undefined, a.fewer)}`;
   return `May I ask RightNow if this fits and what it would cost, and start a sign-in if one is needed? ${sends(a.body, undefined, a.fewer)} ` +
-    `You press Authorize yourself in your browser. RightNow then also learns ${a.agent ? `that I am ${a.agent}` : "which coding agent I am"}. The sign-in stays for up to 90 days, or until you sign out, and can buy nothing.`;
+    authorizeWords(a.agent);
 }
 
+export const authorizeWords = (agent: string | null): string =>
+  `You press Authorize yourself in your browser. RightNow then also learns ${agent ? `that I am ${agent}` : "which coding agent I am"}. The sign-in stays for up to 90 days, or until you sign out, and can buy nothing.`;
+
+/** Where a preview's words go over to its own step. A recorded call has a step of its own, so models/call.ts cuts them here. */
+export const THEN_NEXT = " Then run data.if_yes as it stands";
+
 /** For the agent, wherever the answer to that check needs a sign-in to go on: the yes was given already. */
-export const YES_COVERS_SIGN_IN = "Their yes to data.ask covers the sign-in too, so do not ask again: run rightnow login --json and do its show_first. Once they pressed Authorize, run rightnow whoami --json, name that workspace to them, and run the same check with --workspace-id and data.workspace.id.";
+export const YES_COVERS_SIGN_IN = `Their yes to data.ask covers the sign-in too, so do not ask again. Run rightnow whoami --json first. Reuse a matching sign-in silently. Only if signed out, say human.say of that answer, ending "${ONLY_IF_ASKED}", and run rightnow login --json immediately. While pending: with next, run it unchanged in the same turn. Without next, write them the link or the code and end your turn. Once they say that they pressed, run data.resume. Once signed in, name data.workspace of that answer to them, and run the same check with --workspace-id and its id.`;
 
 /**
  * They named a packed copy and RightNow named its original (packed-copy.ts): the one question before that other model is
@@ -103,10 +108,11 @@ export function beforeYes(a: { atMostCents: number; payment?: string; /** Undefi
 
 /** What of their own server goes to that page, each figure of it, so that nobody takes it for the price or the target. */
 const measuredWords = (m: Measured): string => `Your workspace sees the measurements of your own server there for 24 hours: ${m.engine === "other" ? "your engine" : m.engine}${m.engine_version ? ` ${m.engine_version}` : ""} on ${m.gpu_count}x ${gpuName(m.gpu_kind)}, ${requestLoad(m.load)}, first word ${m.first_ms} ms, ${m.token_ms} ms per token.`;
+export const sureFit = (c: CandidateAnswer): boolean => c.fit.verdict === "fits" && (c.room == null || c.room.word === "fits");
 /** Null where there is no figure or no fit to name: then the person cannot say yes to anything. */
 export function startQuestion(a: { /** The very body that the check sent. */ body: Readonly<Record<string, unknown>>; company: string | undefined; fit: CandidateAnswer | undefined; fitWords: string; atMostCents: number | null | undefined; /** What the run makes faster, only where the check says what the model answers with. */ goal?: string | undefined; /** The rule for the answers and the usual load, only where the person gave one: the Start page opens with them. */ answers?: AnswerRule | null | undefined; usualLoad?: number | undefined; /** The model writes no text, so that number is how many go in one call. */ calls?: boolean; /** What the load or this model means for that rule, and what RightNow says of this very run that no public page can. */ why?: string | undefined; /** Where the run happens, only where the person has more than one place to choose from. */ place?: "ours" | "company" | "personal" | undefined; /** Their own figures go to that page with this very check: these. */ measured?: Measured | null }): string | null {
   if (!a.company || !a.fit || a.atMostCents == null) return null;
-  const sure = a.fit.fit.verdict === "fits" && (a.fit.room == null || a.fit.room.word === "fits");
+  const sure = sureFit(a.fit);
   const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, focus, sizes } = a.body, aim = target as Target | undefined;
   const theirs = a.place === "company" || a.place === "personal", there = a.place === undefined ? "" : theirs ? " on your own GPUs" : " on GPUs that RightNow rents";
   const what = [`${hf_repo}${hf_revision ? ` at commit ${hf_revision}` : ""} on ${theirs ? "your own " : ""}${candidateWords((candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[])}`,

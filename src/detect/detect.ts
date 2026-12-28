@@ -5,7 +5,7 @@ import { marks, rows } from "../core/style.ts";
 import { API_KEY_ENV_PARAM, endpointWord, engineKey } from "../bench/bench.ts";
 import { parseProm } from "../trace/metrics.ts";
 import { upstreamBase } from "../trace/record.ts";
-import { readGpus, type Gpu } from "../machine/doctor.ts";
+import { gpusNamed, type Gpu } from "../machine/doctor.ts";
 import { isModelId } from "../machine/hf.ts";
 import { clean } from "../auth/session.ts";
 import type { Command } from "../commands.ts";
@@ -120,7 +120,7 @@ interface Card {
  * `served_name` is that name as it may be read, at most 200 characters with no sign that nobody sees. `name` is the same
  * one byte for byte, for a request to that engine alone: never printed, never handed on.
  */
-export async function readModels(base: string, apiKey: string | undefined, stop?: AbortSignal, heard?: Set<number>): Promise<{ served_name: string | null; name: string | null; max_model_len: number | null; card: Card | null } | null> {
+export async function readModels(base: string, apiKey: string | undefined, stop?: AbortSignal, heard?: Set<number>): Promise<{ served_name: string | null; name: string | null; max_model_len: number | null; card: Card | null; multiple?: true } | null> {
   const text = await getPage(`${base}/v1/models`, apiKey, stop, heard);
   if (text === null) return null;
   let j: unknown;
@@ -136,7 +136,9 @@ export async function readModels(base: string, apiKey: string | undefined, stop?
   if (first === null) return { served_name: null, name: null, max_model_len: null, card: null };
   const name = typeof first.id === "string" && first.id !== "" ? first.id : null;
   const len = typeof first.max_model_len === "number" && Number.isFinite(first.max_model_len) ? first.max_model_len : null;
-  return { served_name: name === null ? null : clean(name, 200), name, max_model_len: len, card: { id: first.id, root: first.root, parent: first.parent, owned_by: first.owned_by } };
+  // Several names of one model share its root. An adapter has a parent and is a model of its own.
+  const one = obj.data.every((x: unknown) => { const c = asObject(x); return c !== null && (c.parent === undefined || c.parent === null) && typeof c.root === "string" && c.root === first.root; });
+  return { served_name: name === null ? null : clean(name, 200), name, max_model_len: len, card: { id: first.id, root: first.root, parent: first.parent, owned_by: first.owned_by }, ...(obj.data.length > 1 && !one && { multiple: true as const }) };
 }
 
 /** The longest Hugging Face id kept, as the catalog and the order keep one. */
@@ -184,7 +186,7 @@ async function readModelPath(base: string, apiKey: string | undefined): Promise<
  * An engine whose metrics do not answer (an address that passes only /v1 on) still names itself on its card, as vLLM
  * and SGLang both do (owned_by): that word alone decides which of the two reads applies. data.engine stays the metrics'.
  */
-async function hfRepoOf(metricsEngine: DetectEngine, card: Card | null, base: string, apiKey: string | undefined): Promise<string | null> {
+export async function hfRepoOf(metricsEngine: DetectEngine, card: Card | null, base: string, apiKey: string | undefined): Promise<string | null> {
   const engine = metricsEngine !== "unknown" ? metricsEngine : card?.owned_by === "vllm" ? "vllm" : card?.owned_by === "sglang" ? "sglang" : "unknown";
   if (engine === "tgi") return hfIdOf(card?.id);
   const root = card !== null && (card.parent === undefined || card.parent === null) ? card.root : undefined;
@@ -299,7 +301,7 @@ function detectText(d: DetectData, asked: boolean): string {
  * The body of `rightnow detect`. doctorFn is the GPU read, given as a parameter so a test can hand a report in place
  * of the vendor's tools.
  */
-export async function runDetect(p: Parsed, io: Io, doctorFn: GpuRead = readGpus): Promise<Result> {
+export async function runDetect(p: Parsed, io: Io, doctorFn: GpuRead = gpusNamed): Promise<Result> {
   only(p, ["url", "api-key-env"]);
   const url = req(p, "url", "the engine to read, e.g. http://127.0.0.1:8000");
   // An address given with its /v1 (as an OpenAI client takes it) is the same engine.

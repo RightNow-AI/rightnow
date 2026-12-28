@@ -3,7 +3,7 @@ import type { Command } from "../commands.ts";
 import type { Parsed } from "../core/args.ts";
 import { showTraceEndpoint } from "./endpoint.ts";
 import { CliError } from "../core/errors.ts";
-import { pathArg, sameFileKey } from "../core/files.ts";
+import { pathArg, pathText, sameFileKey } from "../core/files.ts";
 import { MCP_CALL_WAIT_S, nextStep, type AgentEvent, type Io, type Next, type Result } from "../core/output.ts";
 
 /**
@@ -88,7 +88,7 @@ function standing(job: Job, command: Command): Result {
     data: { state: job.state, seconds: job.seconds, started_utc: started, ends_utc: ends, ...(job.state === "recording" ? { listen: finishing ? null : job.listen, finish_seconds: job.finishSeconds } : {}), out: job.out },
     text: (finishing ? "Waiting for outstanding replies." : `${what} until ${ends}.`) +
       (job.finishSeconds ? ` Replies have up to ${job.finishSeconds} more seconds.` : "") +
-      ` The trace is written to ${job.out} when finished. Call it again with the same arguments to read it.`,
+      ` The trace is written to ${pathText(job.out)} when finished. Call it again with the same arguments to read it.`,
     ...(job.next && { next: [job.next] }),
   };
 }
@@ -97,7 +97,7 @@ function standing(job: Job, command: Command): Result {
 function sameCall(command: Command, args: Record<string, unknown>): Next | null {
   // The original arguments still identify the window. A shortened address would start a different call.
   const field = command.words[1] === "metrics" ? "url" : "upstream";
-  if (!showTraceEndpoint(args[field], field)) return null;
+  if (!showTraceEndpoint(args[field], field) || (typeof args.out === "string" && pathText(args.out) !== args.out)) return null;
   const flags: Record<string, string | true | undefined> = {};
   for (const [k, v] of Object.entries(args)) flags[k] = v === true ? true : v === false || v === null || v === undefined ? undefined : String(v);
   return { ...nextStep(command.words, null, flags), arguments: { ...args } };

@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { CliError } from "../core/errors.ts";
+import { regularFile } from "../core/files.ts";
+import { day, samples, type Evidence } from "./order.ts";
 import { canonical } from "../job/job.ts";
 import formJson from "./brief.json" with { type: "json" };
 import { reader, type Assumed, type Brief, type Problem } from "./reader.mjs";
@@ -51,6 +55,53 @@ export function handed(brief: Brief): Brief {
 /** The one spelling that RightNow takes: names sorted, no space, no line end. So nothing can hide in how it is written. */
 export const briefText = (brief: Brief): string => canonical(handed(brief));
 export const briefSha = (text: string | Uint8Array): string => createHash("sha256").update(text).digest("hex");
+
+/** A model's address reads the same in capital and in small letters. */
+export const modelSha = (model: string): string => briefSha(model.toLowerCase());
+/** The usual load where a person gave it and no program read it. */
+export function saidLoad(brief: Brief): number | undefined {
+  const known = valueOf(brief, "known").value as Record<string, string> | null, load = valueOf(brief, "traffic.open_usual").value;
+  return known?.open_usual === "told" && typeof load === "number" ? load : undefined;
+}
+
+/** A local file only. The closed wire form and its reader stay separate. The checksum
+ * detects edits, it does not authenticate a writer. Never read flags from the file. */
+export interface LocalBrief { brief: Brief; of: string; at: number; evidence: Evidence; bench: number | null }
+export const localText = ({ brief, of, at, evidence, bench }: LocalBrief): string => {
+  const content = { schema: "rightnow-local-brief.v1", brief, of, at, evidence, bench };
+  return canonical({ ...content, checksum: briefSha(canonical(content)) });
+};
+export const LOCAL_BYTES = FORM.bytes + 8192;
+export const newBrief = () => new CliError("brief_refused", "This file is old, incomplete, changed or for another model.",
+  "refused", "Make a new file with rightnow brief --model ORG/NAME --url URL --out FILE. Ask first with --dry-run.", { data: { reason: "not_as_written", sent: false } });
+
+const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+export const fresh = (at: number, now = Date.now()) => count(at) && at <= now && now - at <= 7 * day * 1000;
+/** Read only the numeric fields, also for the local note from before a benchmark. */
+export function evidenceOf(e: Evidence | undefined): Evidence | null {
+  if (!e || !count(e.requests) || !(e.up === null || count(e.up)) || !Array.isArray(e.busy) || e.busy.length > samples || !e.busy.every(count)
+    || !Array.isArray(e.lengths) || e.lengths.length > 64 || !e.lengths.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(count) && pair[0] > 0 && pair[0] <= 1_048_576)
+    || !(e.timed === null || Array.isArray(e.timed) && e.timed.length === 3 && Number.isFinite(e.timed[1]) && e.timed[1] > 0 && count(e.timed[2])
+      && (e.timed[0] === null || Number.isFinite(e.timed[0]) && e.timed[0] >= 0 && e.timed[0] <= e.timed[1]))) return null;
+  return { busy: e.busy, lengths: e.lengths, timed: e.timed, requests: e.requests, up: e.up };
+}
+export function localBrief(raw: Buffer, now = Date.now()): LocalBrief {
+  const file = JSON.parse(raw.toString("utf8")) as LocalBrief;
+  const { brief, of, at, bench } = file, evidence = evidenceOf(file.evidence);
+  if (!fresh(at, now) || typeof of !== "string" || !/^[a-f0-9]{64}$/.test(of)
+    || !readBrief(Buffer.from(canonical(brief))).ok || !(bench === null || count(bench) && bench >= 1 && bench <= 1024)
+    || !evidence || !raw.equals(Buffer.from(localText({ brief, of, at, bench, evidence })))) throw newBrief();
+  return file;
+}
+export function forOrder(path: string, model: string): LocalBrief {
+  try {
+    const { full, size } = regularFile(path, "brief");
+    if (!size || size > LOCAL_BYTES) throw newBrief();
+    const file = localBrief(readFileSync(full));
+    if (file.of === modelSha(model)) return file;
+  } catch { /* No path or file contents in a refusal. */ }
+  throw newBrief();
+}
 
 /** A file as it lies there: the brief, or why nothing of it may leave. `not_as_handed`: it holds the right facts in another spelling, or more than is asked. */
 export function readBrief(raw: Uint8Array): { ok: true; brief: Brief; sha256: string; assumed: Assumed[]; notes: Problem[] } | { ok: false; problems: Problem[] } {

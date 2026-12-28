@@ -1,9 +1,10 @@
 import { actionAdvice, isLoopback, mayHaveReached } from "../api/client.ts";
-import { ERRORS, SIGN_IN_HINT } from "./codes.ts";
+import { browserHere } from "../auth/page-opens.ts";
+import { ERRORS, SIGN_IN_ANEW, SIGN_IN_CODE, SIGN_IN_LINE, SIGN_IN_LINK } from "./codes.ts";
 import { KIT_IN_PRICE, NO_KIT_BUILD, type KitPayment } from "./money.ts";
-import { LENT_AT, LENT_GET } from "./packages.ts";
+import { LENT_AT, LENT_ELSE, LENT_GET } from "./packages.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
-import { CliError, runPage, writeLast } from "./errors.ts";
+import { blockedHere, CliError, isBlockedHere, runPage, signedOut, writeLast } from "./errors.ts";
 import { namesSeveral } from "../models/road.ts";
 import { beforeStart, CHECK_KIT_HEAD, CODE_PRESSES, DASHBOARD_FUNDS, fundsSayHead, KIT_SAY_HEAD, LOCK_SAY_HEAD, OWN_CHARGED, startSayHead, nextLine, nextStep, waitFor, type Human, type Next } from "./output.ts";
 
@@ -81,11 +82,32 @@ export function stillWorks(what: "code" | "link", expiresUtc: string, now = Date
 /** The sentence a person reads for a terminal's code. */
 export const approveSay = (link: string, code: string, expiresUtc: string): string => `Open ${link}, enter the code ${code}, press ${CODE_PRESSES}. ${OWNER_STEP}${stillWorks("code", expiresUtc)}`;
 
-/** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in next. */
-export const SIGN_IN_SAY = "This terminal is not signed in. Your agent starts the sign-in next. The workspace owner presses Authorize on the RightNow page. You may need to open a link or enter a code.";
+/** The sentence a person reads when this terminal is not signed in: the agent starts the sign-in next, and only a computer where a page can open says so. */
+export const signInSay = (step: Next, env: Record<string, string | undefined> = process.env): string =>
+  "no-browser" in step.arguments ? SIGN_IN_LINK : "device" in step.arguments || browserHere(env) === null ? SIGN_IN_CODE : SIGN_IN_LINE;
 
-/** The sentence a person reads when a RightNow page opened in this machine's own browser. */
-export const BROWSER_SAY = "A RightNow page opened in your default browser on this computer. Press Authorize there to sign in this terminal. Press Authorize only if you asked me for this just now. If no page opened, open the link on this computer, or ask me for a code. " + OWNER_STEP;
+/** A launcher can fail even after the page was issued. The link still works. */
+export const BROWSER_SAY = "Still waiting. If no page opened, open the link on this computer. " + OWNER_STEP;
+
+/**
+ * What an agent does with a page or a code that still waits. An agent that starts the wait first shows its person nothing
+ * for as long as it lasts, so the message comes first, and both stand in one turn: nobody has to say that they pressed.
+ */
+export const pendingStep = (h: Pick<Human, "say" | "link">): string =>
+  `First write this to your person as a message, unless they have it from you: ${sayWithLink(h)}\nThen run next in the same turn. It waits for their press.`;
+
+/** The sentence with its address in it, for an answer that has to stand on its own. */
+export const sayWithLink = (h: Pick<Human, "say" | "link">): string => `${h.say}${h.link && !h.say.includes(h.link) ? ` ${h.link}` : ""}`;
+
+/**
+ * The same for a code, or a link that no page opened for. Many hosts show a message only once the turn has ended, so a
+ * wait in that turn holds back the very code it waits for. The line for after the press stands in data.resume.
+ */
+export const unseenStep = (h: Pick<Human, "say" | "link">): string =>
+  `Write this to your person now and end your turn: ${unseenSay(h)}\n${ONCE_PRESSED}`;
+/** Nobody waits for the press meanwhile, so the message itself asks for a word afterwards. */
+export const unseenSay = (h: Pick<Human, "say" | "link">): string => `${sayWithLink(h)} Tell me here once you pressed it.`;
+export const ONCE_PRESSED = "When they say that they pressed Authorize, run data.resume.";
 
 /** The sentence a person reads for a kit to pay. */
 export const paySay = (link: string): string => `${KIT_SAY_HEAD}, ${link}. Once the kit is ready, confirm where to download it with your agent.`;
@@ -118,7 +140,7 @@ const commands = (lines: string): string => "\n\n   ```sh\n   " + lines.replaceA
 export const typedInCode = (say: string): string => say
   .replace(/ run (rightnow [^`\n]*?) and leave it open\./, " run `$1` and leave it open.")
   .replace(`run ${LENT_GET} there first, then `, `run \`${LENT_GET}\` there first, then `)
-  .replace(/, then (~\/\.local\/bin\/rightnow [^`\n]*?)\.$/m, ", then `$1`.")
+  .replace(new RegExp(`, then (${LENT_AT} [^\`\\n]*?)\\. ${LENT_ELSE}`), `, then \`$1\`. ${LENT_ELSE}`)
   .replace(new RegExp(`${GETS_MODEL} (.+)$`, "m"), (_, line: string) => GETS_MODEL + commands(line))
   .replace(new RegExp(`${GETS_MODELS}\\n([\\s\\S]+?)(?=\\n\\d+\\. |$)`), (_, lines: string) => GETS_MODELS + commands(lines));
 /** Before anybody presses: what a test can do to the person's own computer, in the words of the question before the lend. */
@@ -132,8 +154,8 @@ const BILL = (fixed: boolean | null): string => `You pay for our agent's work${f
  * comes first, because the page asks which computer it is. `get`: the line that gets the model onto it, which a run there waits
  * for. `fewer`: what to add to it on a computer with more GPUs than the run takes. Everything else is for the agent, in `aboutStart`.
  */
-export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null): string => [
-  ...(connect === null ? [] : [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}.`]),
+export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null, machineCode?: string): string => [
+  ...(machineCode ? [`Choose "Your GPUs" and match this computer’s code ${machineCode}.`] : connect === null ? [] : [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}. ${LENT_ELSE}`]),
   // What happens on that computer is one point. A line to type ends its own.
   ...(get === null ? [] : [connect?.includes(" --fetch-model ") ? `${FETCHES_MODEL} ${TEST_DATA} ${SAVE_FIRST}` : get.includes("\n") ? `${MODELS_THERE} ${TEST_DATA} ${GETS_MODELS}\n${get}` : `${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
   ...(connect === null || get !== null && connect.includes(" --fetch-model ") ? [] : [SAVE_FIRST]),
@@ -192,7 +214,7 @@ export function approveTerminal(pending: { api: string; verification_uri: string
     throw new CliError("server", "The sign-in page the server named is not on RightNow's own site, so it is not shown.", "network", writeLast(OFF_SITE_STEP));
   }
   if (!barePage(pending.verification_uri, pending.user_code)) {
-    throw new CliError("server", "The server's sign-in answer was not complete.", "network", writeLast(`${SIGN_IN_HINT} If it repeats, update rightnow with its installer.`));
+    throw new CliError("server", "The server's sign-in answer was not complete.", "network", writeLast(`${SIGN_IN_ANEW} If it repeats, update rightnow with its installer.`));
   }
   const link = pending.verification_uri;
   const say = retry === null ? approveSay(link, pending.user_code, pending.expires_utc) : fallbackSay(link, pending.user_code, pending.expires_utc, retry);
@@ -210,11 +232,8 @@ export function signIn(request = false, workspace?: string): Human {
 
 /** Keep the selected sign-in method, renewal and workspace together in every view. */
 export function signInStep(step: Next): Human {
-  const say = step.arguments.new === true
-    ? "This sign-in expired. Start a new one only with your approval. The workspace owner presses Authorize on the RightNow page."
-    : SIGN_IN_SAY;
   // No link here: the page or the code exists only once the sign-in has begun, and that answer brings it.
-  return { action: "sign_in", say, wait_command: nextLine(step, true) };
+  return { action: "sign_in", say: signInSay(step), wait_command: nextLine(step, true) };
 }
 
 /**
@@ -261,7 +280,7 @@ function unconfirmedStart(e: CliError, scope: Parameters<typeof lostStart>[0]): 
     requests_open_limit: "This workspace has as many open runs as it can hold.",
     insufficient_scope: "This sign-in cannot read the status.",
     token_expired: "The sign-in expired. Ask the owner to renew access.",
-    keychain_unread: "Unlock the keychain to access the original sign-in.",
+    keychain_unread: ERRORS.keychain_unread.meaning,
     cli_outdated: "Update the CLI before checking the run.",
     not_yet: "The check could not confirm a run.",
   };
@@ -273,7 +292,7 @@ function unconfirmedStart(e: CliError, scope: Parameters<typeof lostStart>[0]): 
 }
 
 /** A person checks their own terminal. No local profile name belongs in an agent's next step. */
-export function accessRecoveryWords(code: "other_workspace" | "workspace_unverified" | "token_expired" | "keychain_unread"): string {
+export function accessRecoveryWords(code: "other_workspace" | "workspace_unverified" | "token_expired"): string {
   const first = code === "other_workspace" || code === "workspace_unverified"
     ? "Keep your current sign-in. If you use profiles, find the matching one in your own terminal. RIGHTNOW_TOKEN takes precedence.\nrightnow profile list\nIf the workspace is the right one, the profile can hold a wrong workspace ID. Save a new profile with the right one."
     : ERRORS[code].say;
@@ -335,10 +354,21 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   }
   const wait = flags?.get("wait");
   // A generated Start wait and its optional workspace lookup only read status.
-  const status = words[0] === "optimize" && (("startRead" in e && e.startRead === true) ||
-    (flags?.has("check-sha256") && (wait === true || wait === "true" || wait === "1")));
+  const waitOnly = words[0] === "optimize" && flags?.has("check-sha256") && (wait === true || wait === "true" || wait === "1");
+  const status = waitOnly || (words[0] === "optimize" && "startRead" in e && e.startRead === true);
   const observe = status || (words[0] === "runs" && flags?.has("workspace-id"));
-  if (status && e.code !== "usage" && e.code !== "signed_out") return unconfirmedStart(e, scope);
+  if (status && e.code !== "usage" && e.code !== "signed_out") {
+    const unconfirmed = unconfirmedStart(e, scope);
+    if (!waitOnly || !isBlockedHere(e)) return unconfirmed;
+    // A generated wait only reads, so the same line may run again outside a closed space. The rest of the warning stays.
+    return Object.assign(new CliError(e.code, e.message, e.exit, `${e.hint} ${unconfirmed.hint}`, { retry: false, data: unconfirmed.data }),
+      { person: `${e.hint}\n${(unconfirmed as CliError & { person: string }).person}` });
+  }
+  if (isBlockedHere(e)) return e;
+  if (e.code === "keychain_unread") {
+    const locked = blockedHere(e.code);
+    return new CliError(e.code, locked.message, e.exit, locked.hint, { retry: false, data: { ...e.data, ...locked.data } });
+  }
   if (words[0] === "optimize" && !e.data?.order_id) {
     const advice = actionAdvice(e);
     if (advice) return new CliError(e.code, e.message, e.exit,
@@ -376,7 +406,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   const accessFailure = lookup || words[0] === "withdraw" || words[0] === "login" ||
     (words[0] === "optimize" && !e.data?.order_id);
   if (accessFailure &&
-      (e.code === "other_workspace" || e.code === "workspace_unverified" || e.code === "token_expired" || e.code === "keychain_unread")) {
+      (e.code === "other_workspace" || e.code === "workspace_unverified" || e.code === "token_expired")) {
     return Object.assign(new CliError(e.code, e.message, e.exit, ERRORS[e.code].next, { data: e.data, retry: false }),
       { person: accessRecoveryWords(e.code) });
   }
@@ -393,10 +423,9 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
     return lookup && !e.next ? Object.assign(e, { next: [nextStep(["login"], null)] }) : e;
   }
   const plain = "rightnow login --json";
-  if ((e.code !== "signed_out" && e.code !== "token_expired" && e.code !== "keychain_unread") || !e.hint?.includes(plain)) return e;
+  if ((e.code !== "signed_out" && e.code !== "token_expired") || !e.hint?.includes(plain)) return e;
   const login = "rightnow login" + (read ? "" : " --request") + (pin ? " --workspace " + pin : "");
   const hint = e.hint.replaceAll(plain, `${login} --json`);
-  if (e.code === "keychain_unread") return new CliError(e.code, e.message, e.exit, hint, e.data ? { data: e.data } : {});
   // Login can check a slug but cannot enforce the original API ID. Leave that decision with the person.
   if (original) {
     const log = words[0] === "logs" && e instanceof LogSignOut ? e.position : undefined;
@@ -404,16 +433,17 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
       : words[0] === "check" ? "Keep the original model and revision. Ask before checking again. Do not submit an order."
       : words[0] === "runs" ? "Keep the original lookup. Ask before listing runs and confirm the exact run ID."
       : words[0] === "logs" ? "Keep the original run ID and log cursor." : "Keep the original run ID.";
-    const check = `After sign-in, run rightnow whoami --json. Continue only if data.workspace.id is ${original}${pin ? " and data.workspace.slug is " + pin : ""}. ${keep}`;
+    const check = `After sign-in, continue only if data.workspace.id in its answer is ${original}. ${keep}`;
     const named = pin ? `${pin} (API ID ${original})` : original;
     const person = [
       // The command keeps both workspace checks, so the CLI compares the workspace itself. Only a Start is never repeated.
       `Sign in to workspace ${named} first:`, "  " + login,
       status || !["check", "runs", "run", "logs"].includes(words[0]!) ? keep : "Then run the same command again.",
     ].join("\n");
-    return Object.assign(new CliError(e.code, e.message, e.exit, `Ask before signing in. ${hint} ${check}`, {
+    const asked = signIn(!read, pin);
+    return Object.assign(new CliError(e.code, e.message, e.exit, `${hint} ${check}`, {
       data: { ...e.data, ...(log && { id: log.id, next: log.next }), requested_workspace: { id: original, ...(pin && { slug: pin }) } },
-      human: { ...signIn(!read, pin), say: `Sign in to workspace ${named}. ${SIGN_IN_SAY}${status ? " " + keep : ""}` },
+      human: { ...asked, say: `Sign in to workspace ${named}. ${asked.say}${status ? " " + keep : ""}` },
     }), { person: log && terminal ? person + "\nOnly after confirming the same account and workspace, resume here.\n" + log.line : person });
   }
   const again = new CliError(e.code, e.message, e.exit, hint, {
@@ -421,7 +451,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
     human: signIn(!read, pin),
     next: namedRead ? undefined : [nextStep(["login"], null, { request: observe ? undefined : true, workspace: pin })],
   });
-  return Object.assign(again, { person: `Run ${login}, then have the workspace owner authorize it.` });
+  return signedOut(again, e, login);
 }
 
 /**

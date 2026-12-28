@@ -24,6 +24,8 @@ import { personWait } from "./person-wait.ts";
  * since only a test key can sign the stand-in's kit.
  */
 
+// A released ephemeral port can become another file's server. Use the closed port from setup-env.
+const unreachable = "http://127.0.0.1:9";
 const MAIN = join(import.meta.dir, "../src/main.ts");
 let dir = "";
 let api: Fake;
@@ -114,13 +116,12 @@ describe("sign-in an agent can finish", () => {
     const r = await run("whoami", "--json");
     expect(r.code).toBe(4);
     expect(r.doc.error?.hint).toContain("rightnow login --json");
-    expect(r.doc.error?.hint).toContain("the latest human.after_they_pressed unchanged");
-    expect(r.doc.error?.hint).toContain("its arguments for rightnow_login over MCP");
+    expect(r.doc.error?.hint).toContain("with next, run it unchanged in the same turn. Without next, follow data.next_step");
     expect(r.doc.error?.hint).not.toContain("--wait");
   });
 
   test("login with no terminal returns the code at once, with the page's own words", async () => {
-    const r = await cli({ RIGHTNOW_CONFIG_DIR: join(dir, "config-notty") }, ["login"], "ignore");
+    const r = await cli({ RIGHTNOW_CONFIG_DIR: join(dir, "config-notty") }, ["login", "--wait", "0"], "ignore");
     expect(r.code).toBe(0);
     expect(r.ms).toBeLessThan(5_000);
     expect(r.out + r.err).toContain("\n  Code    BCDF-GHJK\n");
@@ -138,13 +139,13 @@ describe("sign-in an agent can finish", () => {
   });
 
   test("login --json says who approves, and the next call picks up the same code", async () => {
-    const first = await run("login", "--json");
+    const first = await run("login", "--wait", "0", "--json");
     expect(first.code).toBe(0);
     expect(first.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", approve_by: "workspace_owner", new_code: true });
     expect(personWait(first.doc).argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--json"]);
     expect(personWait(first.doc).tool).toBe("rightnow_login");
     expect(typeof personWait(first.doc).arguments.wait).toBe("number");
-    const again = await run("login", "--json");
+    const again = await run("login", "--wait", "0", "--json");
     expect(again.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", new_code: false });
     // The human block's link is the page without the code, and its say sentence names the page, the code and who
     // approves. The terminal's own lines (who else to send it to, the time it ends) are a person's lines only.
@@ -170,8 +171,7 @@ describe("sign-in an agent can finish", () => {
     expect(codes()).toBe(before);
     // An ordinary sign-in can check or resume without requesting a new order.
     const text = await run("login");
-    expect(text.out).toContain(`${marks().done} Already signed in to Test Workspace\n  new sign-in   rightnow login --new\n`);
-    expect(text.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs --workspace-id ws_test01");
+    expect(text.out).toBe("Signed in to Test Workspace\n");
     const who = await run("whoami");
     expect(who.code).toBe(0);
     expect(who.out).toContain("You can read the catalog, check a model and follow a run.");
@@ -197,18 +197,16 @@ describe("sign-in an agent can finish", () => {
       expect((await run("whoami", "--json")).doc.data?.role).toBe(read);
       expect((await run("whoami")).out).toMatch(/can order +(yes|no\. A person orders on the Start page)\n/);
     }
-    const fresh = await run("login", "--new", "--json");
+    const fresh = await run("login", "--wait", "0", "--new", "--json");
     expect(fresh.doc.data?.state).toBe("pending");
     expect(codes()).toBe(before + 1);
   });
 
-  // Nothing else on the way in names setup agent: a sign-in that finishes in a terminal does, for Claude Code, until the
-  // skill in Claude Code's folder is this version's. --json carries no such line.
-  test("a finished sign-in names setup agent for Claude Code while no skill, or an older one, is in its folder", async () => {
+  test("login names the next read once and reuses the sign-in silently regardless of the installed skill", async () => {
     const claude = join(dir, "claude-signin");
     const skill = join(claude, "skills", "rightnow");
     const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-skill"), CLAUDE_CONFIG_DIR: claude };
-    expect((await cli(cfg, ["login", "--json"])).doc.data?.state).toBe("pending");
+    expect((await cli(cfg, ["login", "--wait", "0", "--json"])).doc.data?.state).toBe("pending");
     api.approve();
     const done = await cli(cfg, ["login"]);
     expect(done.code).toBe(0);
@@ -216,53 +214,73 @@ describe("sign-in an agent can finish", () => {
       const shell = { ...cfg, AI_AGENT: "simulated" };
       const plain = await cli(shell, [...args, "--human"]);
       expect(plain.code).toBe(0);
-      expect(plain.out.trim()).toEndWith("Next: rightnow runs --workspace-id ws_test01 --human");
-      if (args[0] === "login") expect(plain.out).toContain("rightnow login --new --human");
+      if (args[0] === "login") expect(plain.out).toBe("Signed in to Test Workspace\n");
+      else expect(plain.out.trim()).toEndWith("Next: rightnow runs --workspace-id ws_test01 --human");
       const automatic = await cli(shell, args);
       expect(JSON.parse(automatic.out)).toMatchObject({ ok: true, command: args[0] });
       expect(automatic.out).not.toContain("--human");
     }
     // The stand-in's token answer names the workspace with a control code, which the CLI never prints as it is.
-    expect(done.out.split("\n")[0]).toStartWith(`${marks().done} Signed in to Test `);
-    expect(done.out.split("\n").slice(1)).toEqual(["  Claude Code   rightnow setup agent", "New run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01", "Next: rightnow runs --workspace-id ws_test01", ""]);
+    expect(done.out.split("\n")[0]).toStartWith("Signed in to Test ");
+    expect(done.out.split("\n").slice(1)).toEqual([""]);
     mkdirSync(skill, { recursive: true });
     writeFileSync(join(skill, "SKILL.md"), skillBody("2.4.0"));
     const older = await cli(cfg, ["login"]);
-    expect(older.out).toBe(`${marks().done} Already signed in to Test Workspace\n  new sign-in   rightnow login --new\n  Claude Code   its skill is from 2.4.0: rightnow setup agent\nNew run: rightnow check ORG/NAME --gpu KIND --count N --workspace-id ws_test01\nNext: rightnow runs --workspace-id ws_test01\n`);
+    expect(older.out).toBe("Signed in to Test Workspace\n");
     writeFileSync(join(skill, "SKILL.md"), skillBody());
     const current = await cli(cfg, ["login"]);
     expect(current.out).not.toContain("Claude Code");
-    expect(current.out.trim().split("\n").at(-1)).toBe("Next: rightnow runs --workspace-id ws_test01");
+    expect(current.out).toBe(older.out);
     expect(JSON.stringify((await cli(cfg, ["login", "--json"])).doc)).not.toContain("setup");
     // A new code puts the stand-in's one approval back to waiting, as the tests after this one start from.
-    expect((await cli(cfg, ["login", "--new", "--json"])).doc.data?.state).toBe("pending");
+    expect((await cli(cfg, ["login", "--wait", "0", "--new", "--json"])).doc.data?.state).toBe("pending");
   });
 
   test("login --new finishes: the next step it names picks up the new code, never the old session", async () => {
-    const fresh = await run("login", "--new", "--json");
+    const fresh = await run("login", "--wait", "0", "--new", "--json");
     expect(fresh.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK" });
     expect(fresh.doc.next).toBeUndefined();
     const next = personWait(fresh.doc);
-    expect(next.argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--new", "--json"]);
-    expect(next.arguments).toMatchObject({ new: true });
+    // --new asked for this code. The line that goes on with it never asks for another one.
+    expect(next.argv).toEqual(["rightnow", "login", "--device", "--wait", "90", "--json"]);
+    expect(next.arguments).not.toHaveProperty("new");
     // A plain login while that code waits picks it up as well: the old session still works, but it is not the answer.
-    const plain = await run("login", "--json");
+    const plain = await run("login", "--wait", "0", "--json");
     expect(plain.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", new_code: false });
     api.approve();
     const done = await run(...next.argv.slice(1));
     expect(done.code).toBe(0);
     expect(done.doc.data).toMatchObject({ state: "signed_in", already: false });
     expect((await run("login", "--json")).doc.data).toMatchObject({ state: "signed_in", already: true });
+    // The same line once more, or after something else on this computer collected the approval: nobody signs in twice.
+    const codes = () => api.seen.filter((x) => x.path === "/device/code").length, before = codes();
+    expect((await run(...next.argv.slice(1))).doc.data).toMatchObject({ state: "signed_in", already: true });
+    expect(codes()).toBe(before);
+  });
+
+  test("a code of login --new that ran out is made anew by its own line, and the old session is no answer to it", async () => {
+    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-new-ran-out") };
+    expect((await cli(cfg, ["login", "--wait", "0", "--json"])).doc.data?.state).toBe("pending");
+    api.approve();
+    expect((await cli(cfg, ["login", "--json"])).doc.data).toMatchObject({ state: "signed_in", already: false });
+    const line = personWait((await cli(cfg, ["login", "--new", "--device", "--json"])).doc).argv.slice(1);
+    store.writePending({ ...store.readPending(cfg)!, expires_utc: "2001-01-01T00:00:00Z" }, cfg);
+    // A plain login keeps its answer: this computer is signed in.
+    expect((await cli(cfg, ["login", "--json"])).doc.data).toMatchObject({ state: "signed_in", already: true });
+    const anew = await cli(cfg, line);
+    expect(anew.doc.data).toMatchObject({ state: "pending", new_code: true });
+    api.approve();
+    expect((await cli(cfg, personWait(anew.doc).argv.slice(1))).doc.data).toMatchObject({ state: "signed_in", already: false });
   });
 
   test("signed in, a code of another scope that waits is no answer: a plain login says signed in and asks for no new code", async () => {
     const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-other-scope") };
     const codes = () => api.seen.filter((x) => x.path === "/device/code").length;
-    expect((await cli(cfg, ["login", "--json"])).doc.data?.state).toBe("pending");
+    expect((await cli(cfg, ["login", "--wait", "0", "--json"])).doc.data?.state).toBe("pending");
     api.approve();
     expect((await cli(cfg, ["login", "--json"])).doc.data).toMatchObject({ state: "signed_in", already: false });
     // A sign-in that may order, asked and never approved: its code waits on this machine.
-    expect((await cli(cfg, ["login", "--request", "--json"])).doc.data).toMatchObject({ state: "pending" });
+    expect((await cli(cfg, ["login", "--wait", "0", "--request", "--json"])).doc.data).toMatchObject({ state: "pending" });
     expect(store.readPending(cfg)).not.toBeNull();
     const before = codes();
     const plain = await cli(cfg, ["login", "--json"]);
@@ -278,11 +296,15 @@ describe("sign-in an agent can finish", () => {
     // The record a browser sign-in leaves when its terminal is closed: a pid no process holds, no outcome, time left.
     store.writePending({ method: "browser", api: api.url, scope: "optimizations", link: `${AUTHORIZE_ORIGIN}/cli/authorize#${"e".repeat(43)}`, port: 1, pid: 999_999_999,
       started_utc: stamp(Date.now()), expires_utc: stamp(Date.now() + 600_000) }, cfg);
-    const r = await cli(cfg, ["login", "--json"]);
-    // Never exit 7 "server": nothing came from the server, and the new code is the answer.
+    // The new code comes back at once, so that the agent can show it. Only its line for after the press waits.
+    const first = await cli(cfg, ["login", "--json"]);
+    expect(first.code).toBe(0);
+    expect(first.doc.data).toMatchObject({ state: "pending", method: "device", new_code: true, user_code: "BCDF-GHJK" });
+    expect((first.doc.data as { next_step: string }).next_step).toContain("Write this to your person now and end your turn");
+    api.approve();
+    const r = await cli(cfg, personWait(first.doc).argv.slice(1));
     expect(r.code).toBe(0);
-    expect(r.doc.error).toBeUndefined();
-    expect(r.doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK", new_code: true });
+    expect(r.doc.data).toMatchObject({ state: "signed_in", already: false });
   });
 
   test("a sign-in the server fails says what to do next: start again, or tell the person", async () => {
@@ -295,7 +317,9 @@ describe("sign-in an agent can finish", () => {
     });
     const login = (n: number, ...args: string[]) => cli({ RIGHTNOW_API_URL: edge.url, RIGHTNOW_CONFIG_DIR: join(dir, `config-refused-${n}`) }, ["login", ...args, "--json"]);
     try {
-      const refused = await login(1, "--wait", "5");
+      // The code first, at once: an agent reads it when the call ends. The next call hears the refusal.
+      expect((await login(1, "--wait", "0")).doc.data).toMatchObject({ state: "pending", user_code: "BCDF-GHJK" });
+      const refused = await login(1, "--device", "--wait", "5");
       expect(refused.code).toBe(7);
       expect(refused.doc.error?.hint).toContain("rightnow login --json");
       // A self-serve step if it repeats, and the support page only as the last sentence: nobody is told to stop and report.
@@ -327,22 +351,19 @@ describe("sign-in an agent can finish", () => {
   });
 
   test("logout that cannot reach the server gives the page that ends the session", async () => {
-    const gone = standIn(() => new Response(null, { status: 200 }));
-    gone.stop();
-    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-down"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: gone.url };
-    await store.write({ api: gone.url, access_token: "at_" + "a".repeat(30), refresh_token: "rt_" + "b".repeat(30), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_1", name: "W" } }, cfg);
+    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-down"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: unreachable };
+    await store.write({ api: unreachable, access_token: "at_" + "a".repeat(30), refresh_token: "rt_" + "b".repeat(30), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_1", name: "W" } }, cfg);
     const r = await cli(cfg, ["logout", "--json"]);
     expect(r.code).toBe(0);
     // The list of signed-in terminals lives in the console: never the code approval page.
     expect(r.doc.data).toMatchObject({ signed_out: true, revoked: false, end_session_url: "https://www.rightnowai.co/dashboard/settings/cli#terminals" });
-    expect(r.doc.next?.[0]?.tool).toBe("rightnow_login");
+    expect(r.doc.next).toBeUndefined();
+    expect(r.doc.data).toMatchObject({ if_yes: { tool: "rightnow_login" } });
   });
 
   test("a person's logout that cannot reach the server never opens with a done line: the session still works there", async () => {
-    const gone = standIn(() => new Response(null, { status: 200 }));
-    gone.stop();
-    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-down-person"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: gone.url };
-    await store.write({ api: gone.url, access_token: "at_" + "c".repeat(30), refresh_token: "rt_" + "d".repeat(30), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_1", name: "W" } }, cfg);
+    const cfg = { RIGHTNOW_CONFIG_DIR: join(dir, "config-down-person"), RIGHTNOW_KEYCHAIN: "off", RIGHTNOW_API_URL: unreachable };
+    await store.write({ api: unreachable, access_token: "at_" + "c".repeat(30), refresh_token: "rt_" + "d".repeat(30), expires_utc: "2099-01-01T00:00:00Z", workspace: { id: "ws_1", name: "W" } }, cfg);
     const r = await cli(cfg, ["logout"]);
     expect(r.code).toBe(0);
     const m = marks();
@@ -798,7 +819,7 @@ describe("login --workspace", () => {
     const config = { RIGHTNOW_CONFIG_DIR: join(dir, "config-pin") };
     try {
       api.meSlug = "acme";
-      const first = await cli(config, ["login", "--workspace", "globex", "--json"]);
+      const first = await cli(config, ["login", "--wait", "0", "--workspace", "globex", "--json"]);
       expect(first.doc.data).toMatchObject({ state: "pending" });
       api.approve();
       const revokedBefore = api.revoked.length;
@@ -810,7 +831,7 @@ describe("login --workspace", () => {
       const who = await cli(config, ["whoami", "--json"]);
       expect(who.doc.error?.code).toBe("signed_out");
       // The same sign-in pinned to its own workspace is kept.
-      await cli(config, ["login", "--workspace", "acme", "--json"]);
+      await cli(config, ["login", "--wait", "0", "--workspace", "acme", "--json"]);
       api.approve();
       const ok = await cli(config, ["login", "--workspace", "acme", "--wait", "5", "--json"]);
       expect(ok.code).toBe(0);
@@ -819,7 +840,8 @@ describe("login --workspace", () => {
       for (const args of [["login", "--workspace", "acme"], ["login"], ["whoami"]]) {
         const hint = await cli(config, args);
         expect(hint.code).toBe(0);
-        expect(hint.out.trim()).toEndWith("Next: rightnow runs --workspace-id ws_test01");
+        if (args[0] === "login") expect(hint.out.trim()).toBe("Signed in to Test Workspace");
+        else expect(hint.out.trim()).toEndWith("Next: rightnow runs --workspace-id ws_test01");
       }
     } finally {
       api.meSlug = undefined;
