@@ -1,6 +1,6 @@
-import { existsSync, linkSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, extname, join, posix, resolve, win32 } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import type { Parsed } from "./args.ts";
 import { CliError, usage } from "./errors.ts";
 import { nextLine, nextStep, type Next } from "./output.ts";
@@ -59,6 +59,22 @@ export function homeNames(env: Record<string, string | undefined> = process.env)
     names.add(realpathSync.native(home));
   } catch { /* No such record, or no such folder. */ }
   return [...names];
+}
+
+/** Whether a file stands in this user's home folder, where every link on the way leads. The root of a disk is no home folder. */
+export function inHome(path: string, env: Record<string, string | undefined> = process.env): boolean {
+  const real = (at: string): string => { try { return realpathSync.native(at); } catch { return at; } };
+  const home = real(homeFolder(env)), r = relative(home, real(path));
+  return dirname(home) !== home && r !== "" && r !== ".." && !r.startsWith(".." + sep) && !isAbsolute(r);
+}
+
+/**
+ * Removes a folder once it is empty, and throws where it is not. A link to a folder stays: on Windows the plain call takes the
+ * link itself away, however much lies behind it.
+ */
+export function removeEmpty(path: string): void {
+  if (!lstatSync(path).isDirectory()) throw new Error("not a folder");
+  rmdirSync(path);
 }
 
 const quoted = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");

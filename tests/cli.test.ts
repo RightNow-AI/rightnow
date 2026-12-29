@@ -35,7 +35,7 @@ function run(...args: string[]) {
 
 describe("the command line", () => {
   test("kit pull help separates the access host from the download host", () => {
-    const r = run("kit", "pull", "--help", "--human");
+    const r = run("help", "kit", "pull", "--all", "--human");
     expect(r.code).toBe(0);
     const words = r.out.replace(/\s+/g, " ");
     expect(words).toContain("HTTPS on port 443 to www.rightnowai.co for access. Downloads use kits.rightnowai.co and storage.googleapis.com.");
@@ -82,9 +82,9 @@ describe("the command line", () => {
     expect(JSON.parse(p.stdout.toString()).data).toMatchObject({ executable: process.execPath, script: MAIN, path_first: other, plain_rightnow: false });
   });
 
-  test("version names the command that updates, --human says how, and the bare --version stays the one line installers read", () => {
+  test("version names an update only once a newer version is known, --human says how, and the bare --version stays the one line installers read", () => {
     const plain = run("version"), { target } = versionData();
-    expect([plain.code, plain.out]).toEqual([0, `rightnow ${VERSION}\n${target ? `Built for ${target}.\n` : ""}To update: rightnow version --human\n`]);
+    expect([plain.code, plain.out]).toEqual([0, `rightnow ${VERSION}\n${target ? `Built for ${target}.\n` : ""}`]);
     const asked = run("version", "--human");
     expect(asked.code).toBe(0);
     // The child runs the same bun with the same environment as this test, so its install line is this one.
@@ -120,7 +120,7 @@ describe("the command line", () => {
       "           Keep --dry-run to preview offline. Nothing is sent.",
     ]);
     // What the first screen no longer explains stands on the page of its command.
-    const said = (...words: string[]) => run(...words, "--help").out.replace(/\s+/g, " ");
+    const said = (...words: string[]) => run("help", ...words, "--all").out.replace(/\s+/g, " ");
     for (const line of ["--gpu here reads this machine's GPU type and count.", "With --at-load, target ms per token after the first", "Check if a run can start and see At most.", "Each preview starts fresh."]) expect(said("check")).toContain(line);
     expect(said("version")).toContain("rightnow --version prints just the version. The example includes upgrade steps.");
     expect(r.out).not.toContain(VERSION);
@@ -201,7 +201,7 @@ describe("the command line", () => {
       for (const line of environment.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
     }
     const json = JSON.parse(run("--help", "--json").out);
-    expect(Object.keys(json.data).sort()).toEqual(["commands", "details", "for_people", "guide", "mcp", ...(ownRunsOpen() ? ["on_their_own_gpus"] : []), "start_here", "version"]);
+    expect(Object.keys(json.data).sort()).toEqual(["all_commands_with_options", "commands", "details", "every_option_in_full", "for_people", "guide", "mcp", ...(ownRunsOpen() ? ["on_their_own_gpus"] : []), "start_here", "version"]);
   });
 
   test("deploy help separates interactive start from a verified kit under a process manager", () => {
@@ -216,7 +216,7 @@ describe("the command line", () => {
       expect(text).toContain("rightnow kit serve KIT_DIR --run --model MODEL_DIR");
       expect(text.split("Example:").at(-1)).not.toContain("--run");
     }
-    const json = JSON.parse(run("deploy", "--help", "--json").out);
+    const json = JSON.parse(run("help", "deploy", "--all", "--json").out);
     expect(json.command).toBe("help");
     expect(json.data.commands[0].words).toEqual(["deploy"]);
     expect(json.data.commands[0].params.find((p: { name: string }) => p.name === "id").description).toBe(id);
@@ -233,7 +233,8 @@ describe("the command line", () => {
       "",
       "Commands:",
       "  pull      Download a kit and check its signature and every file.",
-      "  status    Show the current and previous kits in a local kit home.",
+      "  status    List kits on this computer or show the current and previous kits in",
+      "            a kit home.",
       "  check     Check the kit's files and compatibility.",
       "  warm      Run the kit's warm step once, before traffic.",
       "  verify    Compare answers and speed on your GPUs with and without the kit.",
@@ -241,6 +242,9 @@ describe("the command line", () => {
       "  rollback  Return to your own engine.",
       "  manifest  Print a Kubernetes Deployment and Service for the kit.",
       "  pack      Pack a kit for offline use.",
+      "",
+      "With the new Python lines, set RIGHTNOW_KIT=off and restart your program to load",
+      "the original.",
       "",
       "Help on one: rightnow kit pull --help",
     ]);
@@ -300,7 +304,7 @@ describe("the command line", () => {
   }, 30_000);
 
   test("a command's help: Usage with its argument and required flags, its line, one column of options, an example", async () => {
-    const r = run("run", "--help");
+    const r = run("help", "run", "--all");
     expect(r.code).toBe(0);
     expect(r.out.trimEnd().split("\n")).toEqual([
       "Usage: rightnow run [OPTIONS] RUN_ID",
@@ -371,7 +375,7 @@ describe("the command line", () => {
       "Example:",
       "  rightnow run --workspace-id ID RUN_ID --watch",
     ]);
-    const logs = run("logs", "--help");
+    const logs = run("help", "logs", "--all");
     expect(logs.code).toBe(0);
     expect(logs.out).toContain("--workspace SLUG");
     expect(logs.out).toContain("--workspace-id ID  Match the ID under workspace from");
@@ -379,19 +383,19 @@ describe("the command line", () => {
     expect(run("kit", "serve", "--help").out.split("\n")[0]).toBe("Usage: rightnow kit serve [OPTIONS] KIT_DIR [-- ENGINE_ARGS]...");
     // The flag that skips the serving-GPU check keeps its caveat, and MODEL there is the variable, not a model id.
     for (const words of [["kit", "warm"], ["kit", "verify"], ["kit", "serve"], ["update"]]) {
-      const out = run(...words, "--help").out;
+      const out = run("help", ...words, "--all").out;
       expect(out, words.join(" ")).toContain("Pass it only when no engine serves on these GPUs.");
       expect(out, words.join(" ")).toContain("(else the MODEL environment variable)");
     }
     // update names how to update rightnow itself, its install line whole on a line of its own.
-    const update = run("update", "--help").out.split("\n");
+    const update = run("help", "update", "--all").out.split("\n");
     const { line: installer, shell: inShell } = installExample();
     expect(update).toContain("  For Python, upgrade rightnow-cli with the same tool and environment.");
     const heading = `  For a standalone copy, run this${inShell ? ` in ${inShell}` : ""}.`;
     expect(update.slice(update.indexOf(heading), update.indexOf(heading) + 2)).toEqual([heading, `  ${installer}`]);
     // An order needs --count unless --gpu here reads it or each entry carries its own: its Usage line names it, and so does its help under --count.
     for (const word of ["optimize", "check"]) {
-      const lines = run(word, "--help").out.split("\n");
+      const lines = run("help", word, "--all").out.split("\n");
       expect(lines[0], word).toBe(`Usage: rightnow ${word} [OPTIONS] MODEL --gpu KIND --count N`);
       // On the machine with the GPUs, here reads this machine's own.
       expect(lines.find((l) => l.startsWith("  --gpu KIND ")), word).toContain("or here for this machine's");
@@ -445,7 +449,7 @@ describe("the command line", () => {
   });
 
   test("login's options read as whole sentences, and the first screen's guide line starts with what it does", () => {
-    const lines = run("login", "--help").out.trimEnd().split("\n");
+    const lines = run("help", "login", "--all").out.trimEnd().split("\n");
     const at = lines.indexOf("Options:");
     const options = lines.slice(at + 1, lines.indexOf("", at));
     expect(options.some((l) => l.startsWith("  --request "))).toBe(true);
@@ -491,7 +495,7 @@ describe("the command line", () => {
     expect(run("help", "help", "--human").out).toBe(run("--help").out);
     const flag = run("version", "--short", "--human");
     expect(flag.err).toContain("\n  This command takes no flags.\n  Try: rightnow version --help\n");
-    expect(run("doctor", "--gpu", "b200", "--human").err).toContain("\n  Flags: --for, --kit-dir, --network\n  Try: rightnow doctor --help\n");
+    expect(run("doctor", "--gpu", "b200", "--human").err).toContain("\n  Flags: --for, --kit-dir, --network, --report, --out\n  Try: rightnow doctor --help\n");
     // The agent's hints are the same as before, word for word, with the command meant named first when there is one.
     expect(JSON.parse(run("logn", "--json").out).error.hint).toBe("Did you mean `rightnow login`? Run `rightnow --help` for the list.");
     expect(JSON.parse(run("version", "--short", "--json").out).error.hint).toBe("This command takes no flags but --json.");
@@ -547,7 +551,7 @@ describe("the command line", () => {
       expect(result.code).toBe(2);
       expect(JSON.parse(result.out).error.code).toBe("usage");
     }
-    const h = run("mcp", "--help");
+    const h = run("help", "mcp", "--all");
     expect(h.code).toBe(0);
     // The same Usage, Options and Example shape as every command's help, within 80 columns.
     expect(h.out.trimEnd().split("\n")).toEqual([
@@ -589,9 +593,9 @@ describe("the command line", () => {
       "Example:",
       "  rightnow mcp --config --human",
     ]);
-    expect(run("mcp", "-h").out).toBe(h.out);
+    expect(run("mcp", "-h").out).toBe(run("mcp", "--help").out);
     // --json keeps its own document, word for word.
-    expect(JSON.parse(run("mcp", "--help", "--json").out)).toEqual({
+    expect(JSON.parse(run("help", "mcp", "--all", "--json").out)).toEqual({
       ok: true,
       command: "mcp",
       schema: RESULT_SCHEMA,

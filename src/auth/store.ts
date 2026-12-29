@@ -158,6 +158,9 @@ function profileFolder(v: string | undefined, leaf: "Local" | "Roaming"): string
   return v && fullPath(v) ? v : join(homedir(), "AppData", leaf);
 }
 
+/** Where older versions kept the sign-in on Windows. The old RightNow editor keeps its own files there. */
+const olderDir = (env: Env): string => join(profileFolder(env.APPDATA, "Roaming"), "rightnow");
+
 /** Whether RIGHTNOW_CONFIG_DIR names the sign-in's folder: then the CLI never picks or moves one itself. */
 const named = (env: Env): boolean => Boolean(activeProfile() || env.RIGHTNOW_CONFIG_DIR);
 
@@ -249,7 +252,9 @@ function linkOfThisUser(at: string, link: Stats): boolean {
 
 const othersCanChange = (dir: string): CliError =>
   folderRefused("Other users of this computer can change the sign-in's folder, so the CLI did not use it.",
-    process.platform === "win32" ? privateFolderHint() : `Run chmod go-w '${dir.replaceAll("'", "'\\''")}', then run the same command again.`);
+    // Who signs out or takes rightnow away needs no new folder and no new sign-in.
+    process.platform === "win32" ? (leaving.getStore() ? `In the Properties of ${dir}, under Security, leave the right to change it to yourself. Then run the same command again.` : privateFolderHint())
+      : `Run chmod go-w '${dir.replaceAll("'", "'\\''")}', then run the same command again.`);
 
 export const configDir = (env: Env = process.env): string => folders(env).dir;
 
@@ -269,6 +274,7 @@ function ownDir(base: string): string {
     const parent = lstatSync(base, { throwIfNoEntry: false });
     // For a sign-out, a link that is still one here leads nowhere: no sign-in lies there.
     if (!parent || (leaving.getStore() && parent.isSymbolicLink())) return base;
+    if (leaving.getStore() && !parent.isDirectory()) throw folderRefused("Something that is not a folder stands in the place of the sign-in's folder, so the CLI did not use it.", `Look at ${base} yourself, then run the same command again.`);
     if (!parent.isDirectory() || parent.isSymbolicLink()) throw notSaved("The sign-in's folder is not a plain directory, so the sign-in was not saved.");
     if (process.platform !== "win32" && parent.uid !== process.getuid?.() && !leaving.getStore()) throw notSaved("The sign-in's folder belongs to another user, so the sign-in was not saved.");
     if (onlyRecords(base, true)) return base;
@@ -287,6 +293,58 @@ function ownDir(base: string): string {
   }
 }
 
+/** One folder where records of this computer's sign-in can lie. */
+export interface SignInPlace {
+  dir: string;
+  /** Other files are kept there too, or the person named it: a file is ours by its name and by what stands in it (recordIn). */
+  shared: boolean;
+  /** The person made this folder, or the link that leads to it. It stays when it is empty. */
+  keep: boolean;
+}
+export interface SignInPlaces {
+  /** The folder as it is named, whatever stands there. Null: RIGHTNOW_CONFIG_DIR names none. */
+  at: string | null;
+  named: boolean;
+  /** A link stands in the usual place. */
+  link: boolean;
+  /** The one that the CLI uses now is the first. None where it does not use its folder as it is. */
+  places: SignInPlace[];
+  refused: CliError | null;
+  /** With `refused`: whether a record of a sign-in can lie there all the same. */
+  holds: boolean;
+}
+
+/**
+ * Every place of the sign-in, for `rightnow uninstall`: the folder that the CLI uses, the usual one around it where another
+ * program keeps files too, and on Windows the default of older versions. It only looks: nothing is made, moved, closed to
+ * others or taken away, and no keychain is asked. A folder that the CLI does not use as it is ends nothing here: it comes
+ * back as `refused`, and all the rest can still go.
+ */
+export function signInPlaces(env: Env = process.env): SignInPlaces {
+  return leaving.run(true, () => {
+    const found: SignInPlaces = { at: null, named: named(env), link: false, places: [], refused: null, holds: false };
+    try {
+      found.at = baseDir(env);
+      const { base, dir } = folders(env);
+      found.link = !found.named && lstatSync(found.at, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+      if (dir !== base) found.places.push({ dir, shared: false, keep: false });
+      found.places.push({ dir: base, shared: found.named || dir !== base, keep: found.named || found.link });
+    } catch (e) {
+      found.refused = e instanceof CliError ? e : folderRefused("This user cannot read the sign-in's folder.", `Look at ${found.at} yourself, then run the same command again.`);
+      found.places = [];
+      found.holds = found.at === null || !nothingHere(env);
+      return found;
+    }
+    const older = process.platform === "win32" && !found.named ? olderDir(env) : null;
+    try {
+      if (older !== null && lstatSync(older, { throwIfNoEntry: false })?.isDirectory() && readdirSync(older).some(name => recordIn(older, name, true) !== "other")) found.places.push({ dir: older, shared: true, keep: false });
+    } catch {
+      // A sign-out asks there itself, and says what is wrong with it.
+    }
+    return found;
+  });
+}
+
 /** The default folder will not do. Every command that needs a sign-in says so, with the one step that ends it. */
 const folderRefused = (message: string, hint: string): CliError => new CliError("local_write", message, "machine", hint, { data: { reason: "not_writable" } });
 
@@ -302,7 +360,7 @@ function nothingHere(env: Env): boolean {
     configDir(env);
     return false;
   } catch {
-    const places = [base, join(base, "cli-sign-in"), ...(process.platform === "win32" && !named(env) ? [join(profileFolder(env.APPDATA, "Roaming"), "rightnow")] : [])];
+    const places = [base, join(base, "cli-sign-in"), ...(process.platform === "win32" && !named(env) ? [olderDir(env)] : [])];
     try {
       return !places.some(place => [...RECORDS].some(name => lstatSync(join(place, name), { throwIfNoEntry: false }) !== undefined));
     } catch {
@@ -684,7 +742,7 @@ function aliveAs(pid: number, start: unknown): boolean {
  * The sign-in's two records, and a write's temporary file of one: `<record>.<pid>.tmp`. Beside them, only the lock a
  * move of an older CLI's sign-in holds while it runs (SETTLE_LOCK). Nothing else is the CLI's.
  */
-const RECORDS = new Set(["credentials.json", "pending-sign-in.json", "start-page.json", "start-pages.json"]);
+const RECORDS = new Set(["credentials.json", "pending-sign-in.json", "start-page.json", "start-pages.json", "approved-files.json"]);
 const SETTLE_LOCK = "settle.lock";
 const OWN_FILES = new Set([...RECORDS, SETTLE_LOCK]);
 /**
@@ -724,7 +782,7 @@ const NO_FILE_REFUSAL_MS = 2_000;
 const lockBusy = (): CliError =>
   new CliError("network", "The sign-in's lock file is held, and it was not let go in time.", "network",
     "Nothing was sent or deleted. Another rightnow command on this machine may still be saving the sign-in: run the same command again in a minute.");
-const TMP = /^(?:credentials|pending-sign-in|start-page)\.json\.([0-9]+)\.tmp$/;
+const TMP = /^(?:credentials|pending-sign-in|start-page|approved-files)\.json\.([0-9]+)\.tmp$/;
 
 /**
  * A poll of a device code in flight on this machine (login.ts poll): `poll-<16 hex of the code's hash>.<pid>.<8 hex>.mark`,
@@ -798,6 +856,39 @@ function sweepStale(dir: string): void {
   }
 }
 
+/** Whether this is the name of a file that the sign-in keeps in its folder. */
+const ownRecord = (name: string): boolean => OWN_FILES.has(name) || TMP.test(name) || POLL_MARK.test(name);
+/** The list of Start pages, half written. */
+const PAGES_TMP = /^start-pages\.json\.\d+\.tmp$/;
+
+/**
+ * Whose the file of this name is, for `rightnow uninstall`. In a folder of the CLI's own its name says so, as everywhere here.
+ * In one that holds other files too (`shared`), what stands in it must say so as well. "unread": it has the name of a saved
+ * sign-in there, and nothing in it can be read that says whose it is. It is only read, never changed.
+ */
+export function recordIn(dir: string, name: string, shared: boolean): "ours" | "unread" | "other" {
+  if (!ownRecord(name) && !PAGES_TMP.test(name)) return "other";
+  const path = join(dir, name), kind = name.replace(/\.\d+\.tmp$/, "");
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile()) return "other";
+    if (!shared) return notOurs(path, name, st.size) ? "other" : "ours";
+    if (POLL_MARK.test(name)) return st.size === 0 ? "ours" : "other";
+    if (st.nlink !== 1 || st.size > RECORD_MAX_BYTES) return "other";
+    if (name === SETTLE_LOCK) {
+      const lock = readLock(path);
+      return typeof lock?.pid === "number" && typeof lock.id === "string" && /^[0-9a-f]{16}$/.test(lock.id) ? "ours" : "other";
+    }
+    const body = readFileSync(path);
+    if (defaultRecord(kind, body)) return "ours";
+    JSON.parse(body.toString());
+    return "other";
+  } catch (e) {
+    const gone = (e as NodeJS.ErrnoException).code === "ENOENT";
+    return !gone && (kind === "credentials.json" || kind === "pending-sign-in.json") ? "unread" : "other";
+  }
+}
+
 /**
  * Whether the folder holds nothing but the sign-in's own records and lock (files, never a folder or a link): the only folder,
  * besides one the CLI just made, whose access list it may change. On Windows a new list spreads to all a folder holds.
@@ -811,8 +902,8 @@ function onlyRecords(dir: string, defaults = false): boolean {
         return !kept || kept.isDirectory();
       }
       // The list of GPU types, which list-words.ts keeps beside the sign-in in every folder that one can have.
-      if (!OWN_FILES.has(name) && !TMP.test(name) && !POLL_MARK.test(name) && !/^list-words\.json(?:\.\d+\.tmp)?$/.test(name) &&
-          !(defaults && /^start-pages\.json\.\d+\.tmp$/.test(name))) return false;
+      if (!ownRecord(name) && !/^list-words\.json(?:\.\d+\.tmp)?$/.test(name) &&
+          !(defaults && PAGES_TMP.test(name))) return false;
       // A concurrent rename or unlock can remove an entry after readdir.
       const st = lstatSync(join(dir, name), { throwIfNoEntry: false });
       if (defaults && st?.isFile() && notOurs(join(dir, name), name, st.size)) return false;
@@ -1007,6 +1098,8 @@ function defaultRecord(name: string, body: Buffer): boolean {
   if (name === "start-page.json") return typeof record?.key === "string" && Array.isArray(record.wait?.argv);
   if (name === "start-pages.json") return Array.isArray(record) && record.length > 0 &&
     record.every(r => typeof r?.attempt === "string" && typeof r.link === "string");
+  if (name === "approved-files.json") return Array.isArray(record) && record.length > 0 &&
+    record.every(r => typeof r?.key === "string" && typeof r.files_sha256 === "string" && typeof r.shape_sha256 === "string" && typeof r.until_ms === "number");
   if (typeof record?.api !== "string" || typeof record.expires_utc !== "string") return false;
   if (name === "credentials.json") return (typeof record.workspace?.id === "string" || record.workspace?.id === null) &&
     (record.keychain === true || (typeof record.access_token === "string" && typeof record.refresh_token === "string"));
@@ -1027,7 +1120,7 @@ function defaultRecord(name: string, body: Buffer): boolean {
  */
 function moveOldRecords(env: Env, dir: string, logout = false): void {
   if (process.platform !== "win32" || named(env)) return;
-  const old = join(profileFolder(env.APPDATA, "Roaming"), "rightnow");
+  const old = olderDir(env);
   if (!logout && [...RECORDS].some(name => existsSync(join(dir, name)))) return;
   try {
     const parent = lstatSync(old, { throwIfNoEntry: false });
@@ -1313,6 +1406,7 @@ const pendingPath = (env: Env) => recordPath(env, "pending-sign-in.json");
 const startPath = (env: Env) => recordPath(env, "start-page.json");
 /** The Start pages that this sign-in prepared for a coding agent (open-pages.ts). They go with the sign-in too. */
 const pagesPath = (env: Env) => recordPath(env, "start-pages.json");
+const approvedPath = (env: Env) => recordPath(env, "approved-files.json");
 
 /**
  * The saved sign-in with the file it was read from (one read of the file, so its members belong together) and, in the
@@ -1437,6 +1531,27 @@ async function noted(env: Env, vault: Vault | null): Promise<{ api: string; id: 
   }
 }
 
+/** Where the folder of `rightnow prepare` can be, the first choice first. `inside`: the one in the sign-in's own folder. */
+function preparationPlaces(inside: string, env: Env): string[] {
+  const profile = activeProfile(), base = resolve(baseDir(env));
+  return profile ? [join(dirname(profile.configDir), PREPARATIONS)] : [
+    join(dirname(base), `${basename(base)}-${PREPARATIONS}`),
+    process.platform === "win32"
+      ? join(profileFolder(env.LOCALAPPDATA, "Local"), `rightnow-${PREPARATIONS}-${createHash("sha256").update(base.toLowerCase()).digest("hex").slice(0, 32)}`)
+      : inside,
+  ];
+}
+/** All of these places, for `rightnow uninstall`: beside the sign-in's folder and inside each of its places. Nothing is made here. */
+export function preparationFolders(at: SignInPlaces, env: Env = process.env): Omit<SignInPlace, "keep">[] {
+  const inside = at.places.map(p => ({ dir: join(p.dir, PREPARATIONS), shared: p.shared }));
+  // Without a folder of the sign-in's own the last of these places is none.
+  const beside = at.at === null ? [] : preparationPlaces("", env).filter(dir => dir !== "" && !inside.some(p => p.dir === dir));
+  return [...beside.map(dir => ({ dir, shared: false })), ...inside];
+}
+/** Whether a preparation keeps this file there: its record, the number of its question, one half written, the lock. In a shared folder the lock's own content says so. */
+export const preparationIn = (dir: string, name: string, shared: boolean): boolean => name === SETTLE_LOCK ? recordIn(dir, name, shared) === "ours"
+  : /^[0-9a-f]{64}(?:\.ask|\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})?$/.test(name);
+
 export const store = {
   /** Only a local question and its lifetime live here. Keep them in the same private folder as the selected workspace. */
   askingDir(env: Env = process.env): string {
@@ -1451,15 +1566,9 @@ export const store = {
    */
   preparationsDir(env: Env = process.env): string {
     const inside = join(store.askingDir(env), PREPARATIONS);
-    const profile = activeProfile(), base = resolve(baseDir(env));
-    const places = profile ? [join(dirname(profile.configDir), PREPARATIONS)] : [
-      join(dirname(base), `${basename(base)}-${PREPARATIONS}`),
-      process.platform === "win32"
-        ? join(profileFolder(env.LOCALAPPDATA, "Local"), `rightnow-${PREPARATIONS}-${createHash("sha256").update(base.toLowerCase()).digest("hex").slice(0, 32)}`)
-        : inside,
-    ];
+    const profile = activeProfile();
     let why: unknown;
-    for (const dir of places) {
+    for (const dir of preparationPlaces(inside, env)) {
       try {
         if (!privatePlace(dir)) continue;
         if (dir !== inside) movePreparations(inside, dir);
@@ -1658,8 +1767,11 @@ export const store = {
     const had = existsSync(credentialsPath(env));
     if (logout && process.platform === "win32" && !named(env)) moveOldRecords(env, configDir(env), true);
     await store.clearCredentials(env, vault, logout);
-    removeRecord(pendingPath(env), had ? "The saved sign-in was deleted." : "Nothing was deleted.");
-    for (const page of [startPath(env), pagesPath(env)]) if (existsSync(page)) removeRecord(page, "The saved sign-in was deleted.");
+    // Another program can keep files of these names in a folder that the person named. There what stands in one has to say that it is ours.
+    // A folder in the place of one is no file of theirs, and stops the sign-out as ever.
+    const shared = named(env) && !activeProfile(), whose = (path: string) => recordIn(dirname(path), basename(path), shared), file = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+    if (!shared || !file(pendingPath(env)) || whose(pendingPath(env)) !== "other") removeRecord(pendingPath(env), had ? "The saved sign-in was deleted." : "Nothing was deleted.");
+    for (const page of [startPath(env), pagesPath(env), approvedPath(env)]) if (existsSync(page) && (!shared || !file(page) || whose(page) === "ours")) removeRecord(page, "The saved sign-in was deleted.");
     sweepStale(configDir(env));
   },
   /**
@@ -2076,6 +2188,12 @@ export const store = {
   },
   readPages: (env: Env = process.env): unknown => nothingHere(env) ? null : readPrivate<unknown>(pagesPath(env)),
   writePages: (pages: readonly object[], env: Env = process.env): void => writePrivate(pagesPath(env), pages, env),
+  readApproved(env: Env): unknown {
+    const path = approvedPath(env);
+    if (!existsSync(path) || !ownerOnlyProfilePath(dirname(path), true) || !ownerOnlyProfilePath(path, false) || statSync(path).size > 16_384) return null;
+    return readPrivate<unknown>(path);
+  },
+  writeApproved: (files: readonly object[], env: Env): void => writePrivate(approvedPath(env), files, env),
   readStart: (env: Env = process.env): unknown => nothingHere(env) ? null : readPrivate<unknown>(startPath(env)),
   writeStart(page: object | null, env: Env = process.env): void {
     if (page !== null) writePrivate(startPath(env), page, env);

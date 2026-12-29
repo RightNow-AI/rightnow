@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { dirname } from "node:path";
 import { listWords } from "./list-words.ts";
 import { completionScript, KEEP_ON, POWERSHELL_ON, SHELLS, SWITCH_ON } from "./completion.ts";
 import { RUN_ONLY_PARAMS } from "./core/run-only.ts";
@@ -9,15 +10,18 @@ import { kitKeySet } from "./auth/session.ts";
 import { asked, bool, num, only, req, LAST_RUN, SlippedFlag, STATUS_SELECTION_HINT, str, UnknownShort, type Parsed, type ShortForms } from "./core/args.ts";
 import { withSlip } from "./core/slip.ts";
 import { CliError, usage } from "./core/errors.ts";
-import { CLAUDE_PLAN_PREVIEW, commandLine, event, fitHint, fmt, helpExample, named as onPath, nextStep, ownLine, selfArgv, personsScreen, selfBin, table, terminalWidth, type Io, type McpMode, type Result } from "./core/output.ts";
+import { ANSWER_MOST, CLAUDE_PLAN_PREVIEW, commandLine, event, fitHint, fmt, helpExample, isStarter, named as onPath, nextStep, ownLine, selfArgv, personsScreen, selfBin, table, terminalWidth, type Io, type McpMode, type Result } from "./core/output.ts";
 import { hfSeen, hfStart } from "./hf-line.ts";
-import { npmChannel, pypiChannel } from "./core/packages.ts";
+import { NPM_PACKAGE, NPM_PLAIN_PACKAGE, npmChannel, pypiChannel } from "./core/packages.ts";
 import { TARGETS } from "./core/platform-targets.ts";
+import { lastErrors } from "./last-errors.ts";
+import { programHere, UNINSTALL_COMMAND } from "./leave.ts";
 import { VERSION } from "./core/version.ts";
 import { GUIDE, GUIDE_STEPS, GUIDE_TOPICS, GUIDE_URL, guideParts, guideStep, LOGIN_DETAILS, MCP_GUIDE, MCP_PAGE, NEVER, PAGE, pathStep, PLAN_PROMPT, SHORT_PROMPT } from "./agent/text.ts";
 import { checkGuide, GUIDE_SHA256 } from "./agent/check.ts";
-import { allWorking, DISK_GUIDE, doctor, libraryOf, readLibrary, typeOf } from "./machine/doctor.ts";
+import { allWorking, DISK_GUIDE, doctor, gradeOf, libraryOf, readLibrary, typeOf } from "./machine/doctor.ts";
 import { hfConfig, isModelId, modelOfLink } from "./machine/hf.ts";
+import { supportReport } from "./machine/report.ts";
 import { GPU_TEST_COMMAND } from "./machine/gpu-test.ts";
 import { networkHere } from "./core/addresses.ts";
 import { calledBy, doctorText, kitDestination, readyFor, readyText } from "./machine/ready.ts";
@@ -25,7 +29,9 @@ import { importFile } from "./trace/import.ts";
 import { readWindow, synthesizeWindow } from "./trace/metrics.ts";
 import { showTraceEndpoint } from "./trace/endpoint.ts";
 import { freshOut, pathArg, pathText, positional, readTraceFile, regularFile, serializeTrace, traceNext, traceNextText, writeOutFile } from "./core/files.ts";
-import { HOW, newerLine, saysNewer } from "./newer.ts";
+import { withSignInDay } from "./sign-in-day.ts";
+import { UPGRADE } from "./upgrade.ts";
+import { newerLine, newerVersion, saysNewer } from "./newer.ts";
 import { besideLink, doctorCounts, linkSays, localSignIn, previewParams, REMOTE_COMMANDS, typedOrder, withBrief } from "./remote.ts";
 import { PLACE_COMMAND } from "./place-line.ts";
 import { WHY } from "./prepared.ts";
@@ -39,10 +45,12 @@ import { SHAPE_COMMAND } from "./shape/shape.ts";
 import { noteBench, noteReplays } from "./brief/asked.ts";
 import { briefCommand, SENDING_OPEN } from "./brief/command.ts";
 import { modelsCommand, modelsDigestFlag, modelsFlag, namesRecord, recordFlag } from "./models/road.ts";
+import { WALL_CHECK } from "./own/able.ts";
+import { dataFits, SHORT_HELP, textFits, type ShortHelp } from "./short-help.ts";
 import { offerShown, ownCommand, ownPart, ownPythonToday, ownRefusesToday } from "./own/road.ts";
 import { ownLend } from "./lend-here.ts";
 import { todayHere, whoHere } from "./today.ts";
-import { checkHere, endedHere, forPerson, inProcess, keepOnDisk, orderHere } from "./person-order.ts";
+import { checkHere, copyAtTerminal, endedHere, forPerson, inProcess, keepOnDisk, orderHere } from "./person-order.ts";
 import { prepareCommand } from "./agent-order.ts";
 import { readServer } from "./brief/server.ts";
 import { measureServer } from "./brief/speed.ts";
@@ -81,6 +89,8 @@ export interface Param {
   generated?: true;
   /** Still read, so that no printed line breaks, and offered nowhere: no run takes it today, or only our own script asks with it. The help and the shell's completion leave it out, and `--help --json` says what it does. */
   unoffered?: true;
+  /** With unoffered: RightNow says only of single models that it takes this one. It stands in no list and no page, not even `--help --json` or the docs. */
+  waits?: true;
 }
 
 export interface Command {
@@ -127,19 +137,28 @@ export function versionData(platform: string = process.platform, arch: string = 
   return { version: VERSION, target, api_contract, commit: null, build_utc: null };
 }
 
-/** Whether a name on PATH is npm's starter: a link into node_modules, and on Windows a script in place of a program. */
-function npmStarter(at: string | null): boolean {
-  if (at === null) return false;
-  if (process.platform === "win32") return !/\.exe$/i.test(at);
-  try { return /\/node_modules\//.test(realpathSync(at)); } catch { return false; }
+/**
+ * Whether a name on PATH is npm's starter of the package that holds this very program: a link into it, and on Windows a script
+ * beside the folder of packages. Another package can bring a command of the same name, and its starter checks nothing of ours.
+ * npx takes its folder off the PATH again when it ends, so there the name reaches nothing later.
+ */
+function npmStarter(at: string | null, executable: string): boolean {
+  if (at === null || /[\\/]_npx[\\/]/.test(executable)) return false;
+  try {
+    const real = (path: string) => realpathSync(path).replaceAll("\\", "/");
+    // The outermost folder of packages: npm lays the program's own package beside the starter's, or inside of it.
+    const program = real(executable), packages = program.slice(0, program.indexOf("/node_modules/") + "/node_modules/".length);
+    if (process.platform === "win32") return !/\.exe$/i.test(at) && `${real(dirname(at)).replace(/\/$/, "")}/node_modules/`.toLowerCase() === packages.toLowerCase();
+    return [NPM_PLAIN_PACKAGE, NPM_PACKAGE].some(name => real(at).startsWith(`${packages}${name}/`));
+  } catch { return false; }
 }
 /** Local shell diagnostics only. Never launch the other file or expose local paths through MCP. */
 export function shellVersion(executable = process.execPath, path_first = Bun.which("rightnow", { PATH: process.env.PATH ?? "" })) {
   const script = selfArgv()[1];
   // Behind npm the program itself lies in node_modules, and only npm's starter holds its signature at every start. Where that
   // starter is what the name reaches, the name is what later calls use, as in every next line.
-  const starter = selfBin(executable) === "rightnow" && /[\\/]node_modules[\\/]/.test(executable) && npmStarter(path_first);
-  return { ...versionData(), executable: starter ? process.platform === "win32" ? "rightnow.cmd" : "rightnow" : executable, ...(script && { script }), path_first, plain_rightnow: starter || onPath(executable, path_first) };
+  const starter = isStarter(selfBin(executable)) && /[\\/]node_modules[\\/]/.test(executable) && npmStarter(path_first, executable);
+  return { ...versionData(), executable: starter ? selfBin(executable) : executable, ...(script && { script }), path_first, plain_rightnow: starter || onPath(executable, path_first) };
 }
 
 const { line: installLine, shell: installerShell, npm: npmExample } = installExample();
@@ -241,6 +260,19 @@ const OWN = ownCommand();
 const MODELS = modelsCommand();
 /** The guide's part for a run on a person's own computer. Its flag is there exactly when the part is. */
 const OWN_PART = ownPart();
+/** What holds for all of it, then its numbered parts, each word as in the whole: an agent's host cuts a longer answer in the middle. */
+const [OWN_ALWAYS = "", ...OWN_PARTS] = (OWN_PART ?? "").split(/^(?=## \d+\. )/m).map(text => text.trimEnd());
+const ownPartLine = (n: number): string => `\`rightnow guide --own --part ${n} --json\``;
+const OWN_FIRST = [OWN_ALWAYS, "", "## The parts", "", "Read the part of your next step to its end before you take that step. Short ones that follow come with it.", "",
+  ...OWN_PARTS.map((text, i) => `- ${ownPartLine(i + 1)}: ${/^## (.*)/.exec(text)![1]}`)].join("\n") + "\n";
+/** One part, with the ones after it that still fit into one answer: each further call can be a question of the agent's host. */
+function ownPartFrom(n: number): string {
+  let end = n;
+  const text = (to: number): string => OWN_PARTS.slice(n - 1, to).join("\n\n");
+  while (end < OWN_PARTS.length && Buffer.byteLength(JSON.stringify(text(end + 1))) <= ANSWER_MOST - 1_200) end++;
+  return ["What stands under Always in `rightnow guide --own --json` holds here too.", "", text(end),
+    ...(end < OWN_PARTS.length ? ["", `Next in the guide: ${ownPartLine(end + 1)}`] : [])].join("\n") + "\n";
+}
 /** A model is named, so the questions at a person's own terminal are about that one. The record of a real call brings its own answers. */
 const named = (p: Parsed): boolean => !namesRecord(p.flags);
 export const COMMANDS: Command[] = [
@@ -252,11 +284,10 @@ export const COMMANDS: Command[] = [
     readOnly: true,
     async run(p, io) {
       only(p, []);
-      // The steps of an update stand behind --human, where every line that names a newer version sends its reader. Without that
-      // word nobody asked for them, so the update has one line. It names a newer version where an earlier answer did.
-      const data = io.json && io.entry === "shell" ? shellVersion() : versionData();
+      // --human also explains which copy is installed. Without that word only a newer version named by an earlier answer gets a line.
+      const data = { ...(io.json && io.entry === "shell" ? shellVersion() : versionData()), ...newerVersion() };
       const built = data.target, newer = newerLine();
-      if (!io.human) return { command: "version", data, text: [`rightnow ${VERSION}`, ...(built ? [`Built for ${built}.`] : []), newer ?? `To update: ${HOW}`].join("\n") };
+      if (!io.human) return { command: "version", data, text: [`rightnow ${VERSION}`, ...(built ? [`Built for ${built}.`] : []), ...(newer ? [newer] : [])].join("\n") };
       // Only a person in a terminal needs instructions for identifying the selected command.
       const width = terminalWidth(io.tty?.outColumns);
       const guide = !io.json && io.tty?.out
@@ -265,6 +296,7 @@ export const COMMANDS: Command[] = [
       return { command: "version", data, text: `rightnow ${VERSION}\n${guide}` };
     },
   },
+  UPGRADE,
   {
     words: ["doctor"],
     summary: "Check local hardware and software for a kit. Nothing leaves this machine unless --network probes service addresses. Those probes send no machine details. See GPU use in free_gpus and individual devices in gpu_list. Checks driver, engine, systemd, disk and user. On Linux it checks python3 for warm and verify. In data.checks, result is pass, warn or fail. Review warnings. A failure blocks the kit here. agent_skill warns if the Claude Code skill version or generated instructions differ. tools_entry warns of old Windows agent settings that can leave a window open. bun_env lists startup variable names only. With --for, data.for.verdict is ready or fix_first. Start with data.for.fix_first. no_python means Python 3 is unconfirmed. For no_runtime, ask whether vllm, sglang or the person's Python runs the model. It may need no engine. Install nothing before asking.",
@@ -276,10 +308,28 @@ export const COMMANDS: Command[] = [
       },
       { name: "kit-dir", type: "string", description: "With --for, ask before checking free space in an existing absolute local folder." },
       { name: "network", type: "boolean", description: "Use alone to probe service addresses and list blocked ones." },
+      { name: "report", type: "boolean", description: "Alone: a text for support, which the person reads first. Sends nothing." },
+      { name: "out", type: "string", mcp: false, description: "With --report, write that text to this new file." },
     ],
+    booleans: ["report"],
     readOnly: true,
     async run(p, io) {
-      only(p, ["for", "kit-dir", "network"]);
+      only(p, ["for", "kit-dir", "network", "report", ...(io.entry === "shell" ? ["out"] : [])]);
+      const report = bool(p, "report"), out = str(p, "out");
+      if (report && ["for", "kit-dir", "network"].some(f => p.flags.has(f))) throw usage("--report is a look of its own.", "Leave --for, --kit-dir and --network out.");
+      if (!report && out !== undefined) throw usage("--out goes with --report.", "rightnow doctor --report --out FILE");
+      if (report) try {
+        const file = out === undefined ? null : freshOut(pathArg(out), false);
+        // What doctor itself says without a flag. Nothing but the report stands on the screen: a look that takes a while says nothing in between.
+        const r = (await COMMANDS.find(c => c.words[0] === "doctor")!.run({ ...p, flags: new Map() }, { ...io, json: true })).data as unknown as Parameters<typeof supportReport>[0];
+        const text = supportReport(r, { installed: programHere(process.execPath)?.how, target: versionData().target, errors: lastErrors(process.env, COMMANDS.map(c => c.words.join(" "))) });
+        if (file !== null) writeOutFile(file, text + "\n", { force: false });
+        return { command: "doctor", data: { report: text, written: file !== null, sent: false },
+          text: file === null ? text : "The report is written. Nothing was sent.\nRead all of it, then decide who gets it." };
+      } catch (e) {
+        if (e instanceof CliError && e.code === "exists") throw new CliError("exists", e.message, "refused", "Choose another name.");
+        throw e;
+      }
       if (bool(p, "network")) {
         if (p.flags.has("for") || p.flags.has("kit-dir")) throw usage("--network is a look of its own.", "Leave --for and --kit-dir out.");
         const r = await networkHere({ signal: io.signal });
@@ -302,9 +352,15 @@ export const COMMANDS: Command[] = [
       // compiler and no Python outside the system's own folders: rightnow connect looks at those, once the person started it.
       const machine = await doctor(), lends = machine.gpu && !machine.own_run ? { maker: machine.gpu.vendor ?? null, target: typeOf(machine.gpu) } : null;
       const [refuses, own_python] = lends ? await Promise.all([ownRefusesToday(process.env, machine.gpu, { starts: "system" }), ownPythonToday(process.env, io.json ? undefined : line => io.err(line), { ...lends, starts: "system" })]) : [[], null];
-      const own_wall = lends && OWN?.wallWarning();
+      const own_wall = lends && !refuses.length && ownCommand()?.wallBefore(process.env);
+      const compiler = refuses.find(r => r.reason === "no_compiler");
+      if (compiler) {
+        const row = { id: "compiler", state: "false" as const, value: "missing", why: compiler.says };
+        machine.checks.push({ ...row, result: gradeOf(row, machine.gpus !== null, 0) });
+      }
       // A run could take these GPUs, as far as anything here says: no refusal, no warning, and not all of them at work.
-      const free = ownCommand() && lends && !refuses.length && !own_wall && !allWorking(machine.gpu!, machine.gpus ?? null) ? machine.gpu!.count : null, today = todayHere(whoHere(process.env).who, free);
+      // A closed space that was not tried yet is no warning.
+      const free = ownCommand() && lends && !refuses.length && (!own_wall || own_wall.startsWith(WALL_CHECK)) && !allWorking(machine.gpu!, machine.gpus ?? null) ? machine.gpu!.count : null, today = todayHere(whoHere(process.env).who, free);
       const r = { ...machine, ...(io.json && { signed_in: localSignIn().signed_in }), today: today.data, ...(refuses[0] && { own_run: { open: false as const, reason: refuses[0].reason, says: refuses.map(x => x.says).join(" ") } }), ...(own_python && { own_python }), ...(own_wall && { own_wall }) };
       const counts = doctorCounts(r.gpu, !r.own_run, r.gpus), head = [doctorText(r), counts.text, own_wall && fitHint(own_wall, 80)].filter(Boolean).join("\n");
       if (model === undefined) return { command: "doctor", data: r, text: `${today.text}\n\n${head}`, ...(counts.next && { next: counts.next }) };
@@ -347,14 +403,14 @@ export const COMMANDS: Command[] = [
         name: "part",
         type: "number",
         numeric: { integer: true, minimum: 1 }, // The selected step determines its last part.
-        description: "With --mcp, read one part. With --step, read parts 1 (rules) through data.parts in order. Match data.step and data.part. Stop on missing, cut-off or mismatched output. Stop if data.parts or data.guide_sha256 changes. Join data.fragment unchanged. Never act on a partial step.",
+        description: `With --mcp${OWN_PART === null ? "" : " or --own"}, read one part. With --step, read parts 1 (rules) through data.parts in order. Match data.step and data.part. Stop on missing, cut-off or mismatched output. Stop if data.parts or data.guide_sha256 changes. Join data.fragment unchanged. Never act on a partial step.`,
       },
       {
         name: "mcp",
         type: "boolean",
         description: "List MCP guide topics. Add --part N to read one.",
       },
-      ...(OWN_PART === null ? [] : [{ name: "own", type: "boolean" as const, description: "A run on your own computer: the whole way, from the first look to the kit. Use alone." }]),
+      ...(OWN_PART === null ? [] : [{ name: "own", type: "boolean" as const, description: "A run on your own computer: the whole way, from first look to kit. Alone or with --part N." }]),
       {
         name: "plan",
         type: "boolean",
@@ -367,8 +423,13 @@ export const COMMANDS: Command[] = [
       only(p, ["check", "step", "part", "plan", "all", "mcp", ...(OWN_PART === null ? [] : ["own"])]);
       if (p.flags.has("part") && bool(p, "all")) throw usage("Choose either --part or --all.", "rightnow guide --step 1 --part 1");
       if (OWN_PART !== null && bool(p, "own")) {
-        if (["check", "step", "part", "plan", "all", "mcp"].some(f => p.flags.has(f))) throw usage("Use --own alone.");
-        return { command: "guide", data: { scope: "own", guide: OWN_PART, prompt: null }, text: OWN_PART.trimEnd() };
+        if (["check", "step", "plan", "all", "mcp"].some(f => p.flags.has(f))) throw usage("Use --own alone or with --part.");
+        const parts = OWN_PARTS.length, part = p.flags.has("part") ? Number(str(p, "part")) : undefined;
+        // At a terminal nothing is cut: a person reads the whole way at once.
+        if (part === undefined) return { command: "guide", data: { scope: "own", guide: OWN_FIRST, prompt: null, parts }, text: OWN_PART.trimEnd() };
+        if (!Number.isInteger(part) || part < 1 || part > parts) throw usage(`With --own, --part takes a whole number, 1 to ${parts}.`, "rightnow guide --own --json names them.");
+        const guide = ownPartFrom(part);
+        return { command: "guide", data: { scope: "own", guide, prompt: null, part, parts }, text: guide.trimEnd() };
       }
       if (bool(p, "mcp")) {
         if (["check", "step", "plan", "all"].some(f => p.flags.has(f))) throw usage("Use --mcp alone or with --part.");
@@ -543,10 +604,10 @@ export const COMMANDS: Command[] = [
     },
   },
   prepareCommand(REMOTE_COMMANDS.find(c => c.words[0] === "check")!, inProcess(find)),
-  ...REMOTE_COMMANDS.map(withProfileOption).map(c => c.words.join(" ") === "optimize"
+  ...REMOTE_COMMANDS.map(withProfileOption).map(withSignInDay).map(c => c.words.join(" ") === "optimize"
     ? { ...c, run: (p: Parsed, io: Io) => named(p) && forPerson(p, io, {}) ? orderHere(p, io, { run: inProcess(find), keep: keepOnDisk(), typed: q => { typedOrder(q); const says = linkSays(q); if (says) io.err(says); }, ...(OWN && { lend: ownLend(OWN) }) })
-      : followsPress(p) ? watchPress(p, io, { start: c.run, run: inProcess(find) }) : c.run(p, io) }
-    : c.words.join(" ") === "check" ? { ...c, run: async (p: Parsed, io: Io) => { return named(p) && forPerson(p, io, {}) ? besideLink(await checkHere(p, io, { run: inProcess(find), check: c.run, typed: typedOrder }), p) : c.run(p, io); } }
+      : followsPress(p) ? watchPress(p, io, { start: c.run, run: inProcess(find) }) : copyAtTerminal(p, io, c.run(p, io), inProcess(find)) }
+    : c.words.join(" ") === "check" ? { ...c, run: async (p: Parsed, io: Io) => { return named(p) && forPerson(p, io, {}) ? besideLink(await checkHere(p, io, { run: inProcess(find), check: c.run, typed: typedOrder }), p) : copyAtTerminal(p, io, c.run(p, io), inProcess(find)); } }
     : c.words.join(" ") === "run" ? { ...c, run: async (p: Parsed, io: Io) => { const r = await c.run(p, io); return forPerson(p, io, {}) ? endedHere(r) : r; } } : c).map(withBrief).map(saysNewer),
   withProfileOption(PLACE_COMMAND),
   withProfileOption(LOGS_COMMAND),
@@ -558,6 +619,7 @@ export const COMMANDS: Command[] = [
   UPDATE_COMMAND,
   ...(OWN ? [OWN.connectCommand] : []),
   SETUP_AGENT_COMMAND,
+  UNINSTALL_COMMAND,
   {
     words: ["completion"],
     sendsOut: false,
@@ -643,7 +705,9 @@ const EXAMPLES: Readonly<Record<string, string>> = {
   "kit rollback": "rightnow kit rollback --json --model MODEL_DIR KIT_DIR",
   "kit manifest": "rightnow kit manifest --image IMAGE_REF KIT_DIR",
   update: "rightnow update --check --model MODEL_DIR KIT_DIR",
+  upgrade: "rightnow upgrade",
   "setup agent": "rightnow setup agent --target codex",
+  uninstall: "rightnow uninstall --dry-run",
 };
 
 export function exampleOf(cmd: Command): string | null {
@@ -652,15 +716,25 @@ export function exampleOf(cmd: Command): string | null {
 
 // Only use fixed templates, never a value from the caller. A returned command
 // can carry checks that no generic example can safely reconstruct.
-type Selection = { example: string | null; note: string; params?: Command["params"]; usage?: string; shell?: typeof SHELLS[number]; humanOnly?: boolean };
+type Selection = { example: string | null; note: string; params?: Command["params"]; usage?: string; shell?: typeof SHELLS[number]; humanOnly?: boolean; /** The flags that chose it, by name, for the line that shows it whole. */ chosen?: string };
 
 // A person needs the script, even in an agent shell. Machine examples add --json separately.
 const personExample = (line: string, selection?: Selection) => selection?.shell ? line + " --human" : line;
 
 export function selectedHelp(cmd: Command, head: readonly string[], parsed?: Parsed): Selection | undefined {
+  // Which flags made the choice. Their names alone choose the same help again, so no typed value is repeated.
+  const chose = new Set<string>(), seen = (name: string, there: boolean): boolean => (there && chose.add(name), there);
   // A duplicate flag can interrupt parsing. Keep the same safeguards on the usage error.
-  const has = (name: string) => parsed ? parsed.flags.has(name)
-    : head.some(a => a === "--" + name || a.startsWith("--" + name + "="));
+  const selection = selectHelp(cmd, parsed,
+    name => seen(name, parsed ? parsed.flags.has(name) : head.some(a => a === "--" + name || a.startsWith("--" + name + "="))),
+    name => seen(name, asked(head, name)));
+  if (!selection) return undefined;
+  const target = parsed?.flags.get("target");
+  if (target === "claude" || target === "codex") chose.add("target");
+  return { ...selection, chosen: [...chose].map(name => ` --${name}${name === "target" && (target === "claude" || target === "codex") ? " " + target : ""}`).join("") };
+}
+
+function selectHelp(cmd: Command, parsed: Parsed | undefined, has: (name: string) => boolean, on: (name: string) => boolean): Selection | undefined {
   const original = (note: string): Selection => ({ example: null, note });
   switch (cmd.words.join(" ")) {
     case "completion": {
@@ -677,11 +751,11 @@ export function selectedHelp(cmd: Command, head: readonly string[], parsed?: Par
         note: "Each typed preview starts fresh. No draft is saved. Nothing is sent. " +
           "Keep --dry-run and edit the full command. " +
           "The body can include defaults and omits workspace options. Workspace, fit and cost stay unchecked. " +
-          (OWN ? "Use --own for company GPUs or --personal for yours. Add --between HOURS for local hours. " : "Use --personal for your own GPU. ") +
+          (OWN ? (personsScreen() ? "Use --own for company GPUs or --personal for yours." : "If the person says so, use --own for company GPUs and price, or --personal for their own GPU and price.") + " Add --between HOURS for local hours. " : "Use --personal for your own GPU. ") +
           "" };
       break;
     case "guide":
-      if (asked(head, "plan")) return { example: "rightnow guide --plan", params: cmd.params.filter(p => p.name === "plan"),
+      if (on("plan")) return { example: "rightnow guide --plan", params: cmd.params.filter(p => p.name === "plan"),
         usage: "Usage: rightnow guide --plan",
         note: "Print a planning prompt. This reads no project files and contacts no service." };
       break;
@@ -701,7 +775,7 @@ export function selectedHelp(cmd: Command, head: readonly string[], parsed?: Par
       }
       // A duplicated selector can prevent parsing. An explicit false or 0
       // must not turn an ordinary checked read into a status-only read.
-      const statusOnly = asked(head, "status-only");
+      const statusOnly = on("status-only");
       if (["run-page-sha256", "run-model-sha256", "run-settings", "revision"].some(has)) {
         if (!statusOnly && has("workspace-id")) {
           return original("Keep the original run ID, --workspace-id, workspace slug and all returned checks.");
@@ -829,7 +903,7 @@ export function withUsage(e: CliError, cmd: Command, selection?: Selection, type
     const given = typed?.words[cmd.words.length], filled = filledLine(cmd, typed, true), here = !!filled && filled.includes("here") && !typed!.flags.has("gpu");
     return Object.assign(e, { person: [here ? "With this computer's own GPU:" : "Like this:",
       ownLine(...(filled ?? page.example(given && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(given) ? given : undefined))),
-      ...(here ? ["Every other GPU type:", ownLine("catalog")] : []), "All its options:", ownLine(...cmd.words, "--help")].join("\n") });
+      ...(here ? ["Every other GPU type:", ownLine("catalog")] : []), "All its options:", ownLine("help", ...cmd.words, "--all")].join("\n") });
   }
   if (selection && (!e.hint || e instanceof SlippedFlag || e.hint.startsWith("Flags of this command: "))) {
     if (!selection.example) return usage(e.message, selection.note);
@@ -842,7 +916,7 @@ export function withUsage(e: CliError, cmd: Command, selection?: Selection, type
     const hint = (json: boolean) => {
       const line = (example: string) => json ? example + " --json" : helpExample(example, process.stderr.isTTY === true);
       return [
-        ...(e.hint ? [json || e instanceof SlippedFlag ? e.hint : "Flags: " + cmd.params.map(p => "--" + p.name).join(", ")] : []),
+        ...(e.hint ? [json || e instanceof SlippedFlag ? e.hint : "Flags: " + cmd.params.filter(p => !p.waits).map(p => "--" + p.name).join(", ")] : []),
         "Find the step number offline", line("rightnow guide --help"),
         "Replace N with that number", line("rightnow guide --step N --part 1"),
         "Read every part in order with the same guide_sha256 before acting.",
@@ -865,12 +939,12 @@ export function groupOf(word: string): Command[] {
   return COMMANDS.filter((c) => c.words.length > 1 && c.words[0] === word);
 }
 
-/** One command for `--help --json`: its words, summary, params and example. */
+/** One command whole, for `rightnow help COMMAND --all --json`: its words, summary, params and example. */
 export function helpEntry(c: Command, selection?: Selection) {
   return {
     words: [...c.words],
     summary: selection?.note ?? c.summary,
-    params: (selection?.params ?? c.params).map((p) => ({ name: p.name, type: p.type, required: p.required === true, positional: p.positional === true, enum: p.enum ? [...p.enum] : null, description: p.description })),
+    params: (selection?.params ?? c.params).filter(p => !p.waits).map((p) => ({ name: p.name, type: p.type, required: p.required === true, positional: p.positional === true, enum: p.enum ? [...p.enum] : null, description: p.description })),
     example: selection ? selection.example && selection.example + " --json" : exampleOf(c),
     ...(c.short && !selection ? { short: Object.fromEntries(Object.entries(c.short).map(([letter, flag]) => [`-${letter}`, `--${flag}`])) } : {}),
   };
@@ -961,6 +1035,7 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
   ] },
   { title: "Onboarding", items: [
     ["setup", "Set up coding agents on this computer, and sign in."],
+    ["uninstall", "Take away what rightnow put on this computer."],
   ] },
   { title: "Configuration", items: [
     ["login", "Sign in with a browser or a device code."],
@@ -971,20 +1046,21 @@ export const HELP_GROUPS: readonly { title: string; items: readonly (readonly [s
     ["completion", "Print a shell completion script."],
     ["mcp", "Serve CLI tools over MCP."],
     ["version", "Print the CLI's version."],
+    ["upgrade", "Update the RightNow CLI."],
   ] },
 ];
 /** What may stand for RUN_ID: in the commands that read, and in those that end a run or fetch its kit. */
 const RUN_SAID = "RUN_ID can be an ID's first eight characters, or last for the newest run.";
 const RUN_SAID_ACTS = "RUN_ID can be an ID's first eight characters, or last for the newest run.\nOnly a person at their own terminal can use last here.";
 /** On the first screen by name alone, and in a section of their own on the long page. */
-const BY_NAME: ReadonlySet<string> = new Set(["gpu-test", "detect", "brief", "shape", "models", "trace", "profile", "completion", "version"]);
+const BY_NAME: ReadonlySet<string> = new Set(["gpu-test", "detect", "brief", "shape", "models", "trace", "profile", "completion", "version", "upgrade", "uninstall"]);
 /** The first screen, `rightnow --help`: what most people need, each with its line of HELP_GROUPS, and the rest by name. */
 const FIRST_GROUPS: readonly { title: string; lines: readonly string[]; names?: readonly string[] }[] = [
   { title: "Order", lines: ["check", "optimize", "catalog", "connect"] },
   { title: "Your runs", lines: ["runs", "run", "logs", "stop", "withdraw"] },
   { title: "Your kit", lines: ["kit", "deploy", "update"] },
   { title: "This computer", lines: ["doctor", "bench"], names: ["gpu-test", "detect", "brief", "shape", "models", "trace"] },
-  { title: "You and your agent", lines: ["setup", "guide", "mcp"], names: ["prepare", "login", "logout", "whoami", "profile", "completion", "version"] },
+  { title: "You and your agent", lines: ["setup", "guide", "mcp"], names: ["prepare", "login", "logout", "whoami", "profile", "completion", "version", "upgrade", "uninstall"] },
 ];
 /** `rightnow help environment`: what a person can set in the shell. */
 const ENVIRONMENT = [
@@ -1119,6 +1195,10 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
   completion: {
     more: "Choose bash, zsh, fish or powershell. No files or settings change.\nUse --human to print the script in a pipe or a coding agent's shell. Review it before loading it.",
   },
+  upgrade: {
+    more: "rightnow update is for a kit. Only a person at their own terminal can run the installer here. Anywhere else this only prints the line.",
+    example: "rightnow upgrade",
+  },
   version: {
     more: "rightnow --version prints just the version. The example includes upgrade steps. The update command changes a kit.",
     example: "rightnow version --human",
@@ -1129,6 +1209,16 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       for: ["MODEL", "Check readiness for a model (org/name)."],
       "kit-dir": ["DIR", "With --for, ask before checking free space. Use an existing absolute local folder."],
       network: ["", "Use alone to list blocked service addresses. Sends no machine details."],
+      report: ["", "Use alone for one text to read and then give to support. Sends nothing."],
+      out: ["FILE", "With --report, write the text to this new file."],
+    },
+  },
+  uninstall: {
+    more: "Shows the whole list first and asks once. Enter is a no.\nKits stay, so what uses them keeps working. A paid run is never ended.",
+    example: "rightnow uninstall",
+    flags: {
+      kits: ["", "Take the pulled kits away too, also those in this folder. One in use stays."],
+      "dry-run": ["", "Show the list. Take nothing away."],
     },
   },
   "gpu-test": {
@@ -1274,8 +1364,8 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     flags: { workspace: WORKSPACE_FLAG, "workspace-id": READ_WORKSPACE_ID,
       environment: ["LABEL", "Local label in the same format. It never changes the service address."] },
   },
-  "profile list": { line: "List local profiles in your own terminal.", more: "Names stay out of JSON, pipes and coding agent output." },
-  "profile show": { line: "Read a saved workspace in your own terminal.", more: "This does not check access. Run rightnow whoami with the profile selected to confirm it." },
+  "profile list": { line: "List local profiles. Only a person sees the names.", more: "Names stay out of JSON, pipes and coding agent output." },
+  "profile show": { line: "Read a saved workspace. Only a person sees it.", more: "This does not check access. Run rightnow whoami with the profile selected to confirm it." },
   logout: {},
   whoami: {
     line: "Show the signed-in workspace.",
@@ -1306,7 +1396,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
         ...modelsFlag(),
         gpu: ["KIND", "Use --gpu here for this computer or a type from rightnow catalog."],
         count: ["N", "GPUs per type. One if you leave it out. With here, the CLI reads the count."],
-        own: ["", "Use your company's GPUs. RightNow rents no GPUs for this run."],
+        own: ["", "The run happens on your company's own GPUs."],
         personal: ["", "For personal use on your own GPU, including a rented one."],
         ...OWN_ORDER,
       }], ["With --gpu here:", {
@@ -1344,7 +1434,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
         ...modelsFlag(),
         gpu: ["KIND", "Use --gpu here for this computer. Or give up to four types as KIND:N."],
         count: ["N", "GPUs per type. One if you leave it out. With here, the CLI reads the count."],
-        own: ["", "Use your company's GPUs. RightNow rents no GPUs for this run."],
+        own: ["", "The run happens on your company's own GPUs."],
         personal: ["", "For personal use on your own GPU, including a rented one."],
         between: ["HOURS", "With --own or --personal, set local hours of use, such as 20:00-06:00."],
         ...OWN_ORDER,
@@ -1520,8 +1610,9 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       post: ["", "Tell RightNow the error code of a refused kit."], "no-send": ["", "Keep error codes local (default)."] },
   },
   "kit status": {
-    line: "Show the current and previous kits in a local kit home.",
-    more: "Read signed files and saved model metadata. No new verification, service or hardware checks.\n" +
+    line: "List kits on this computer or show the current and previous kits in a kit home.",
+    more: "A running deploy confirms a matching process. It cannot confirm traffic.\n" +
+      "Read signed files and saved model metadata. No new verification, service or hardware checks.\n" +
       "A kit folder selects its home if listed there. Otherwise only that folder is read.\n" +
       "On Linux, check progress with the exact downloaded folder.\nrightnow kit status KIT_DIR --progress",
     flags: {
@@ -1530,7 +1621,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
       progress: ["", "Check the verification process with permission.\nUse the exact kit folder without --history or\n--process. This does not confirm a result."],
       "poll-after": ["SEC", "Wait 1 to 30 seconds before one status read.\nUse --progress or --process without --history.\nCtrl-C cancels only the status read."],
     },
-    arg: "KIT_HOME or KIT_DIR",
+    arg: "[KIT_HOME or KIT_DIR]",
   },
   "kit check": {
     line: "Check the kit's files and compatibility.",
@@ -1666,6 +1757,7 @@ const PERSON_HELP: Readonly<Record<string, PersonHelp>> = {
     flags: {
       model: MODEL_DIR_FLAG,
       check: ["", "Check for a newer kit without changes. On Linux, check hardware before suggesting Serve."],
+      offline: ["", "Read the local kit only. Skip both the run and the public model lookup on Hugging Face."],
       back: ["", "Select the previous kit locally. Use the model folder verified with that kit.\nStarts nothing. Running servers stay unchanged. Check the GPU before serving."],
       "expect-previous": ["KIT_ID", "With --back, restore only this kit. Name the current kit folder, so both IDs must match."],
       "expect-kit": ["KIT_ID", "Use this kit ID with the exact current kit folder. Review the offer from --check first."],
@@ -1755,7 +1847,7 @@ const BEGIN = {
 /** `rightnow` alone, for an agent: the first steps, then what there is, one line each. The text is the same help as ever. */
 export const firstAnswer = (offered = false): Result => ({ command: "help", text: firstHelp(), data: { ...BEGIN,
   commands: Object.fromEntries(HELP_GROUPS.map(g => [g.title, Object.fromEntries(g.items)])),
-  details: "All commands with their options: rightnow --help --json. One command: rightnow COMMAND --help --json", version: VERSION },
+  details: "All commands with their options: rightnow help all --json. One command: rightnow COMMAND --help --json", version: VERSION },
   // This computer is offered: that line only reads, and it says the code that the person compares on the Start page.
   ...(offered && { next: [{ ...nextStep(["connect"], null, { show: true }), tool: null }] }) });
 
@@ -1767,8 +1859,66 @@ export function helpResult(cmds: readonly Command[], text: string, selection?: S
   return { command: "help", data: { ...(cmds.length === COMMANDS.length ? BEGIN : {}), version: VERSION, commands: cmds.length === COMMANDS.length ? [...COMMANDS, MCP_HELP as unknown as Command].map(briefEntry) : cmds.map(c => helpEntry(c, selection)), ...(cmds.length === COMMANDS.length ? { details: "rightnow COMMAND --help --json" } : {}), ...(cmds.length === COMMANDS.length ? { mcp: { words: ["mcp"], summary: MCP_SUMMARY } } : {}) }, text };
 }
 
-export function focusedHelp(cmd: Command, selection?: Selection): Result {
-  return helpResult([cmd], commandHelp(cmd, undefined, { selection }), selection);
+/** `rightnow --help`: the first screen. An agent gets each command by its words and one line, and where the options stand. */
+export function topHelp(): Result {
+  return { command: "help", text: firstHelp(), data: { ...BEGIN, version: VERSION,
+    commands: [...COMMANDS, MCP_HELP].map(c => ({ words: [...c.words], summary: personLine(c) })),
+    details: "rightnow COMMAND --help --json", all_commands_with_options: "rightnow help all --json", every_option_in_full: "rightnow help COMMAND --all --json", mcp: { words: ["mcp"], summary: MCP_SUMMARY } } };
+}
+
+/** One command's help, short, or whole for `rightnow help COMMAND --all`. What fits in HELP_WORDS as it stands is never shortened. */
+export function focusedHelp(cmd: Command, selection?: Selection, whole = false): Result {
+  if (whole) return helpResult([cmd], commandHelp(cmd, undefined, { selection }), selection);
+  return { command: "help", data: shortData(cmd, selection), text: shortHelp(cmd, undefined, { selection }) };
+}
+
+/** The commands under a first word (`rightnow kit --help`): one line each. With `--all`, each of them whole. */
+export function groupResult(word: string, whole = false): Result {
+  const group = groupInOrder(word), text = groupHelp(word), data = helpResult(group, text);
+  if (whole || dataFits(data.data)) return data;
+  if (group.length === 1) return { ...data, data: shortData(group[0]!) };
+  return { ...data, data: { version: VERSION, commands: group.map(c => ({ words: [...c.words], summary: personLine(c) })), details: `rightnow ${word} COMMAND --help --json`, every_option_in_full: `rightnow help ${word} --all --json` } };
+}
+
+/** The rows of short-help.ts, and that of `connect`, whose words all stand in src/own. */
+const SHORT: Readonly<Record<string, ShortHelp>> = { ...SHORT_HELP, ...(OWN ? { connect: connectShort(OWN) } : {}) };
+function connectShort({ CONNECT_HELP: own, connectCommand }: NonNullable<typeof OWN>): ShortHelp {
+  const page = Object.fromEntries(["show", "hours", "fetch-model", "ask-each", "stop", "agreed"].map(name => [name, own.short[name] ?? own.flags[name]![1].split("\n").join(" ")]));
+  // An agent also reads that it is asked before a paid run ends, and what one yes is good for: the last sentence of each.
+  const rule = (name: string): string => `${page[name]} ${connectCommand.params.find(p => p.name === name)!.description.split(/(?<=\.) /).at(-1)}`;
+  return {
+    page, options: { ...page, "ask-each": "Only for a person at their own terminal.", stop: rule("stop"), agreed: rule("agreed") },
+    // Its lines on this computer, the yes, the price and what ends a run stay whole. Two that only help to begin are in the whole page.
+    says: [own.line, ...own.more.split("\n").filter(line => !/new lend|rightnow doctor/.test(line))].join("\n"),
+  };
+}
+const rowOf = (cmd: HelpSubject, options: HelpOptions): string => cmd.words.join(" ") + (options.selection?.chosen ?? (options.mcpMode && options.mcpMode !== "full" && options.mcpMode !== "all" ? ` --${options.mcpMode}` : ""));
+const shortOf = (cmd: HelpSubject, row: string): ShortHelp | undefined => SHORT[row] ?? SHORT[cmd.words.join(" ")];
+/** The one line that shows everything. */
+const wholeLine = (row: string): string => `rightnow help ${row} --all`;
+
+/** The options as an agent reads them in the short form: all by name, the ones most people need with a few words. */
+function shortParams(cmd: HelpSubject, params: Command["params"], short: ShortHelp) {
+  return params.filter(p => !p.unoffered || (!p.waits && short.asked?.includes(p.name))).map(p => {
+    const said = short.options[p.name], description = said && cmd.words[0] === "guide" && p.name === "step" ? GUIDE_TOPICS.map(([n, title]) => `${n}. ${title}`).join("\n") + "\n" + said : said;
+    return { name: p.name, ...(p.required ? { required: true } : {}), ...(p.positional ? { positional: true } : {}), ...(p.enum ? { enum: [...p.enum] } : {}), ...(description ? { description } : {}) };
+  });
+}
+
+/** The short form as JSON. Every option that is offered stands there by its name, so that an agent can look one up before it uses it. */
+function shortData(cmd: Command, selection?: Selection): object {
+  const whole = helpResult([cmd], "", selection).data as { version: string; commands: ReturnType<typeof helpEntry>[] };
+  const row = rowOf(cmd, { selection }), short = shortOf(cmd, row);
+  if (!short || dataFits(whole)) return whole;
+  const { params, summary, ...entry } = whole.commands[0]!;
+  return { version: VERSION, commands: [{ ...entry, summary: selection ? summary : short.agent ?? summary, params: shortParams(cmd, selection?.params ?? cmd.params, short) }], details: wholeLine(row) + " --json" };
+}
+
+/** `rightnow mcp --help --json` keeps a document of its own. */
+export function mcpData(mode: McpMode, whole = false): object {
+  const { summary, params } = mcpHelpSubject(mode), row = rowOf(MCP_HELP, { mcpMode: mode }), short = shortOf(MCP_HELP, row);
+  const all = { name: "mcp", summary, flags: params.map(({ name, description }) => ({ name, description })) };
+  return whole || !short || dataFits(all) ? all : { name: "mcp", summary, flags: shortParams(MCP_HELP, params, short), details: wholeLine(row) + " --json" };
 }
 
 /** The rows every help ends its options with: --json is for agents, a person never needs it. */
@@ -1888,7 +2038,7 @@ export function firstHelp(columns = helpWidth(), terminal = process.stdout.isTTY
       ...keyRows(g.lines.flatMap(name => known.has(name) ? [[name, known.get(name)!] as const] : []), columns, width, true),
       ...(g.names ? wrap(g.names.filter(name => known.has(name)).join(", "), columns - 2).map(l => "  " + l) : [])]),
     "", "Help:",
-    ...keyRows([["rightnow COMMAND --help", "One command, with an example."], ["rightnow help all", "All commands and variables on one page."],
+    ...keyRows([["rightnow COMMAND --help", "One command, with an example."], ["rightnow help all", "All commands and variables."],
       ["--json", "One JSON answer, for agents."]], columns),
   ].join("\n");
 }
@@ -1967,6 +2117,7 @@ export function groupHelp(word: string, columns = helpWidth()): string {
     "Commands:",
     ...keyRows(group.map((c) => [c.words.slice(1).join(" "), personLine(c)]), columns),
     "",
+    ...(word === "kit" ? [...wrap("With the new Python lines, set RIGHTNOW_KIT=off and restart your program to load the original.", columns), ""] : []),
     ...(word === "profile" ? [
       ...wrap("Set RIGHTNOW_PROFILE in the shell you use for sign-in and runs. RIGHTNOW_TOKEN takes precedence. Your default sign-in stays unchanged.", columns), "",
       ...wrap("Use profiles with login, whoami, logout, catalog, check, optimize, runs, run and logs. For kits or run changes, confirm sign-in in a separate shell without a profile.", columns), "",
@@ -1996,14 +2147,40 @@ function ownPage(cmd: HelpSubject, own: OwnPage, columns: number): string {
 }
 /** Where the rest stands that no person types. */
 const agentOptions = (cmd: HelpSubject, columns: number): string[] =>
-  [...wrap("Every option, for a script or a coding agent:", columns), exampleLine(ownLine(...cmd.words, "--help", "--json"), columns)];
+  [...wrap("Every option, for a script or a coding agent:", columns), exampleLine(ownLine("help", ...cmd.words, "--all", "--json"), columns)];
 
 /**
- * `rightnow run --help`: Usage with the argument and the flags it needs, the command's line, then one
- * column of options, each line wrapped under its own column within 80, and the example a person types. The agent's
- * summary and descriptions are in --help --json.
+ * What `rightnow run --help` prints: the whole page where it fits in HELP_WORDS, else its short form (short-help.ts) with
+ * the line of the whole one at its end. A person at their own terminal keeps the words of their own page.
  */
-export function commandHelp(cmd: HelpSubject, columns = helpWidth(), options: { mcpMode?: McpMode; selection?: Selection } = {}): string {
+export function shortHelp(cmd: HelpSubject, columns = helpWidth(), options: HelpOptions = {}): string {
+  const whole = commandHelp(cmd, columns, options), row = rowOf(cmd, options), short = shortOf(cmd, row);
+  if (!short || textFits(whole)) return whole;
+  const { selection } = options, terminal = process.stdout.isTTY === true, mine = personsScreen() && !selection;
+  const person = PERSON_HELP[cmd.words.join(" ")] ?? {}, own = mine ? person.own : undefined;
+  const params = selection?.params ?? cmd.params, theirs: Readonly<Record<string, readonly [string, string]>> = Object.assign({}, ...(own?.groups.map(([, flags]) => flags) ?? []));
+  const rows = Object.entries(short.page ?? short.options).flatMap(([name, words]) => {
+    const f = params.find(p => p.name === name && !p.positional), said = theirs[name]?.[1] ?? (words || short.options[name] || person.flags?.[name]?.[1]);
+    if (!f || said === undefined || (mine && f.generated)) return [];
+    return [[flagKey(cmd, name, theirs[name]?.[0] ?? person.flags?.[name]?.[0] ?? (f.type === "boolean" ? "" : f.type === "number" ? "N" : name.toUpperCase().replace(/-/g, "_"))), said] as const];
+  });
+  // Usage and the example are the lines of the whole page, so that the two never differ.
+  const lines = whole.split("\n"), at = lines.lastIndexOf("Example:");
+  const says = selection ? selection.note : own ? own.says.join("\n") : short.says ?? [personLine(cmd), ...(person.more ? [person.more] : [])].join("\n");
+  return [...lines.slice(0, lines.indexOf("")), "", ...says.split("\n").flatMap(line => wrap(line, columns - 2).map(l => `  ${l}`)),
+    ...(cmd.words[0] === "guide" && !selection ? ["", "Guide steps:", ...keyRows(GUIDE_TOPICS, columns)] : []),
+    ...(rows.length ? ["", "Options:", ...keyRows(rows, columns)] : []),
+    ...(at === -1 ? [] : ["", "Example:", lines[at + 1]!]),
+    "", ...labelled("Everything: ", helpExample(wholeLine(row), terminal), columns)].join("\n");
+}
+
+type HelpOptions = { mcpMode?: McpMode; selection?: Selection };
+/**
+ * `rightnow help run --all`: Usage with the argument and the flags it needs, the command's line, then one
+ * column of options, each line wrapped under its own column within 80, and the example a person types. The agent's
+ * summary and descriptions are in the same line with --json.
+ */
+export function commandHelp(cmd: HelpSubject, columns = helpWidth(), options: HelpOptions = {}): string {
   const { selection } = options;
   const mode = cmd.words[0] === "mcp" && options.mcpMode !== "full" && options.mcpMode !== "all" ? options.mcpMode : undefined;
   const mine = personsScreen() && !selection && !mode, page = mine ? PERSON_HELP[cmd.words.join(" ")]?.own : undefined;

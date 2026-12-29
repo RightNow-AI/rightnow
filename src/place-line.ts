@@ -99,7 +99,7 @@ async function shopInstead(e: unknown, session: Session, io: Io, change?: "open"
   const today = readStartsNow(shop), stop = shop.start_open === false ? startStop(shop.start_stop, shop) : undefined;
   const full = stop && FULL.has(stop.start_stop) ? stop : undefined;
   const hour = full?.retry_at && Date.parse(full.retry_at) > Date.now() ? full.retry_at : undefined;
-  const fact = stop?.start_stop === "shop_closed" ? SHUT : full ? full.start_stop_why === "new_today" ? "Today's runs for new customers are taken."
+  const fact = stop?.start_stop === "shop_closed" ? SHUT : full ? full.start_stop_why === "new_today" ? "Today's runs are taken."
     : full.start_stop === "engine_full_today" ? TAKEN.day_full : TAKEN.full
     : shop.start_open === false ? "New runs are paused right now."
     : today.starts_today_gpus?.theirs.length === 0 ? "RightNow lists no GPUs for runs on your own computer today."

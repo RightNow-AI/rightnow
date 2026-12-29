@@ -11,7 +11,7 @@ import { whenHere } from "./core/clock.ts";
 import { halfNamed, sized, typedKind, type ListedGpu } from "./gpu-spelling.ts";
 import { countWords, insteadFor, insteadWords, readInstead } from "./offer.ts";
 import { GATED } from "./signature.ts";
-import { clauseOf, exactFact, exactStep, type WhyExact } from "./why-exact.ts";
+import { clauseOf, exactFact, exactStep, MODEL_STEP, type WhyExact } from "./why-exact.ts";
 
 /**
  * The one job (RightNow's one-job order contract, v1): "reach this latency, on one of these GPUs, tell me the best fit".
@@ -516,7 +516,7 @@ export { usd };
 
 export const PLACES = ["ours", "theirs"] as const;
 /** Why no run starts in a place today. Its total still stands. */
-export const PLACE_CLOSED = ["not_rented", "in_development", "kind_in_development", "awaits_first_run", "paused"] as const;
+export const PLACE_CLOSED = ["not_rented", "in_development", "kind_in_development", "needs_recording", "awaits_first_run", "paused"] as const;
 /** A setup that would start, with its own total. */
 /** may_fit: so many GPUs may hold the model, and do not surely. Our engine tries, and its total stands. */
 /** A total of null is one that this reader is not shown: only somebody who may pay in the workspace is. */
@@ -572,6 +572,7 @@ export function readPlaces(v: unknown): Place[] | null {
 
 const PLACE_NAME: Readonly<Record<Place["where"], string>> = { ours: "our GPUs", theirs: "your own GPUs" };
 const CLOSED_WORDS: Readonly<Record<NonNullable<Place["why"]>, string>> = {
+  needs_recording: "Needs a recording first",
   not_rented: "RightNow has no GPU of this type to rent",
   in_development: "No run of this setup starts on your own GPUs today",
   kind_in_development: "No run of this model, or of one like it, starts there today. A quite different model can start on these GPUs",
@@ -657,7 +658,7 @@ const NOT_YET_WORDS: Readonly<Record<(typeof NOT_YET)[number], string>> = {
   remote_code: "these model files did not pass the check",
   pickle_weights: "these model files did not pass the check",
   gated: "the model is gated on Hugging Face",
-  internal: "model not found or private. Check the model ID and revision",
+  internal: clauseOf(MODEL_STEP),
   unreadable: "the model did not read on Hugging Face",
   trillion: "the model is in the trillion range",
   listing_unread: "Hugging Face did not give this model's file list, or it could not be read",

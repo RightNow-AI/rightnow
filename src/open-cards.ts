@@ -5,6 +5,8 @@
  */
 import { GPU_KIND, gpuName } from "./one-job.ts";
 
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
+
 /** Far above every GPU type there is: a longer list would be read as none. */
 const MOST = 4096, SHOWN = 6;
 /** A list in its own form, or null: half a list would be another answer. */
@@ -37,6 +39,21 @@ export function startsNowSay(now: StartsNow, theirs: boolean): string | null {
 
 /** For a person whose own GPU takes no run today: the ones that do, and where to go with one. "" where RightNow names none. */
 export const otherCardsSay = (kinds: readonly string[]): string => kinds.length === 0 ? "" : `On your own computers a run starts today on ${some(kinds.map(gpuName))}. If another computer of yours has one, run rightnow connect there.`;
+/** A type is sold as several boards. By the names of RightNow's list: the ones of the type that was asked about, beside an answer that can start there. */
+const oneOf = (boards: readonly string[]): string => boards.length === 1 ? boards[0]! : `one of these: ${some(boards)}`;
+export const boardsSay = (boards: readonly string[]): string => `On your own GPU this starts on ${oneOf(boards)}.`;
+/** Which board is in this computer, and which ones a run for the typed type starts on today. It is said before the model was asked about, so it says nothing of that model. */
+export const otherBoardSays = (here: string, type: string, boards: readonly string[]): string =>
+  `This computer has ${here}. ${boards.length ? `On your own GPU, a run for ${type} starts today on ${oneOf(boards)}.` : "No run starts on this GPU today."}`;
+const BOARD_HERE = "For the GPU in this computer, use --gpu here.";
+const BOARD_HERE_PLAIN = "For the GPU in this computer, check without the recording and with --gpu here.";
+/** What to do about it. `boards`: of the typed type. `all`: every board that starts, where that type has none. `ours`: RightNow's GPUs of that type take this run today. `named`: the check has a recording, which goes only with a type that the list has. */
+export const otherBoardStep = (boards: readonly string[], all: readonly string[], ours: boolean, named: boolean): string => ["Nothing was sent.",
+  boards.length ? `If another computer of yours has ${boards.length === 1 ? "that GPU" : "one of them"}, run the same line there.` : all.length ? `On your own GPU, runs start today on ${some(all)}. If another computer of yours has one, ${named ? "name its GPU type" : "check there with --gpu here"}.` : "",
+  named ? BOARD_HERE_PLAIN : BOARD_HERE, ours ? "To run it on RightNow's GPUs, leave out --own." : ""].filter(Boolean).join(" ");
+/** The typed type is of another computer: the check goes on, and the lend is for that one. A release that keeps the road shut names no command of it. */
+export const boardElsewhere = (boards: readonly string[], named: boolean): string =>
+  [typeof OWN_ROAD_LEFT_OUT === "undefined" ? `Run rightnow connect on the computer that has ${boards.length === 1 ? "it" : "one"}.` : "", named ? "" : BOARD_HERE].filter(Boolean).join(" ");
 /** The very same run would start there. It says nothing of a gain. */
 export const ownCardsSay = (kinds: readonly string[]): string => `If you have ${kinds.length === 1 ? "this GPU" : "one of these GPUs"} yourself, the same run would start on it today: ${some(kinds.map(gpuName))}.`;
 /** Each check in next is one of those GPUs, the first two. */

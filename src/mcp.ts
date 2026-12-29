@@ -14,11 +14,13 @@ import { CliError, describeUnexpected, usage } from "./core/errors.ts";
 import { ERRORS, isErrorCode } from "./core/codes.ts";
 import type { RunOnly } from "./core/run-only.ts";
 import { barePage, forOrder, lostStart } from "./core/human.ts";
+import { kitLastStart, lastStartWords, addLastStart } from "./core/last-start.ts";
 import { beforeStartOf, errorBody, NEWS_TOLD, nextLine, resultBody, showFirstOverMcp, STILL_WAITING, type AfterPress, type AgentEvent, type Io, type Next } from "./core/output.ts";
 import { NOT_ANSWERED, saysWhenSlow } from "./core/slow.ts";
 import { VERSION } from "./core/version.ts";
 import { checkPreview, COMPARISON_FLAGS, previewGoalHint, previewParams, selectedRunStatus } from "./remote.ts";
 import { ONE_MODEL } from "./models/road.ts";
+import { ownRoadHere } from "./place.ts";
 import { MCP_CALL_WAIT_S, MCP_RUN_WAIT_MAX_S } from "./core/waits.ts";
 import { stagePhrase } from "./run-live.ts";
 import { workSays, workStep } from "./run-agent.ts";
@@ -70,7 +72,7 @@ interface McpOverride {
   dependentRequired?: Readonly<Record<string, readonly string[]>>;
   /** Param descriptions for the tool, by param name. */
   params?: Readonly<Record<string, string>>;
-  /** Arguments that the tool still takes and does not list: over MCP they change nothing. */
+  /** Arguments that the tool still takes and does not list: over MCP they change nothing, or next does without them what they are for. */
   unlisted?: readonly string[];
   /** Narrow a terminal choice in both MCP discovery and tool dispatch. */
   choices?: Readonly<Record<string, readonly string[]>>;
@@ -129,7 +131,7 @@ const PAGE_ONLY = { readOnlyHint: true, destructiveHint: false } as const;
 const JOURNEY = [
   '1. New run: rightnow_prepare {model:"ORG/NAME",gpu:"here"|KIND}.',
   "2. Write them data.say. Call next until data.state is ready. A call in data.if_yes waits for their yes.",
-  "3. At lend show data.card and data.question: a separate yes. Run it in a shell kept open, then data.resume.",
+  "3. At lend show data.card, say, data.question: a separate yes. Run it in a shell kept open, then data.resume.",
   "4. At ready call next: it waits for Start. rightnow_deploy only for an approved kit.",
 ].join("\n");
 const LOGIN_WAIT = `While data.state is pending: with next, call it in the same turn. Without next, write the person its link or code and end your turn. Once they say that they pressed, call data.resume. Stop on error or if a step names another tool. Each call waits up to ${MCP_CALL_WAIT_S} s. data.state kit_key means RIGHTNOW_TOKEN holds a key for a server and no sign-in happened: use it only to pull kits.`;
@@ -157,29 +159,30 @@ const SCOPE = {
   workspace: "",
   "workspace-id": "",
 };
-const SECOND_MODEL = { second: "Only for a kit that names a second model (rightnow_kit_check says so): its folder." };
+const SECOND_MODEL = { second: "The folder of a kit's second model, if rightnow_kit_check names one." };
 const PAGE_SCOPE = { id: "", workspace: "", "workspace-id": "" };
-const EXPECT_KIT = "Kit ID selected on the run. If it changed, stop and review the run.";
+const EXPECT_KIT = "The run's kit ID. If it changed, stop and review the run.";
 const COMPARISON = {
   model: "Hugging Face model, org/name.",
-  "from-brief": "Local brief file. Read the public catalog for missing settings. Typed values win. Never send the file.",
+  "from-brief": "Local brief file, never sent. The catalog fills the rest. Typed values win.",
   gpu: "With permission, here reads local GPUs and sends type and count. For unlisted GPUs it also sends maker, name, type, memory, free memory and free disk. Alone with dry-run it sends nothing. Or name up to four types as rightnow_catalog names them, comma separated, with count or as kind:N.",
   count: "For types without :N. Optional for here.",
   revision: "Only if chosen: the full 40 lowercase hex commit.",
+  "converted-copy-of": "After yes, with revision.",
   preference: "From rightnow_catalog (default speed_per_user).",
   workspace: "Another workspace is refused (other_workspace), and nothing is sent.",
   "target-ms": "ms per token after the first, only if the person has a figure. Omit without text output. A stop rule, never a promise.",
   "at-load": "Requests at once for target-ms.",
-  "usual-load": "Without a target, usual concurrent requests. On GPUs RightNow rents, count inputs per call if there is no text output.",
+  "usual-load": "Without a target, the usual requests at once. Without text output on GPUs that RightNow rents, inputs per call.",
   engine: "Leave it out. RightNow picks the engine.",
-  "engine-version": "Leave it out, as engine.",
+  "engine-version": "Only with engine.",
   "yours-today": "Send approved rightnow-bench.v1 only as Yours today with today-engine and today-engine-version. Never stock or a basis for a price.",
-  "today-gpu": "The GPUs it ran on, kind:count (default the first gpu).",
+  "today-gpu": "kind:count it ran on (default: the first gpu).",
   "today-engine": "rightnow_detect data.engine, never the kit choice.",
   "today-engine-version": "rightnow_detect data.engine_version.",
-  focus: "Up to five goals of the catalog, the most important first, as whole_answer,at_once:32. An aim, never a promise.",
-  sizes: "If offered, give sizes with percentages, as in length:512@80. rows:8 means eight inputs per call. No spaces after commas.",
-  answers: "If offered, how strictly the answers are held to the original's: identical, as_accurate or written. Start can change it.",
+  focus: "Up to five goals of the catalog, most important first, as whole_answer,at_once:32. An aim, never a promise.",
+  sizes: "If offered, sizes with percentages, as length:512@80. rows:8 is eight inputs per call. No spaces.",
+  answers: "If offered, how strictly answers are held to the original's: identical, as_accurate or written. Start can change it.",
 };
 // An order repeats what the person saw in the check. Its settings are explained there once, and the tool's own text says so.
 const CHECKED = Object.fromEntries(Object.keys(COMPARISON).map((name) => [name, ""]));
@@ -224,7 +227,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     dependentRequired: { "kit-dir": ["for"] },
     description: "Ask first. Check GPUs, usage, driver, engine, disk, user and Python 3. Local unless network is set. For a model see data.for.",
     params: {
-      for: "Model ID: is this machine ready for it? Reads the local cache and no network.",
+      for: "Model ID: is this machine ready for it? No network.",
       "kit-dir": "Ask first. Existing absolute folder whose drive to read.",
       network: "Alone, probe addresses. No machine details.",
     },
@@ -256,7 +259,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   rightnow_kit_status: {
     description: "Ask before reading local kits and model metadata. saved_check is historical. No service or GPU probe, download or switch.",
     params: {
-      dir: "Kit home, or a kit folder in it. For progress or warm-id, the exact data.kit_dir.",
+      dir: "Omit for up to ten kits and data.more. For progress or warm-id, use data.kit_dir.",
       progress: "Ask separately. Linux verifier process only. Confirms no result, sharing or retry.",
       history: "Ask first. Signed copies by creation time. Check history.partial.",
       process: "Ask separately. Linux deploy records and process identity only. Confirms no traffic or files.",
@@ -277,8 +280,8 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
     params: {
       ...SCOPE,
       kit: "Run id (downloads the kit first), or data.kit_dir from rightnow_kit_pull.",
-      out: "Absolute path of the file to write (default: beside the kit's folder). Never replaces one.",
-      arch: "Processor of that computer, where the kit does not name it (default x64).",
+      out: "Absolute path to write (default: beside the kit's folder). Never replaces one.",
+      arch: "Processor of that computer, if the kit does not name it (default x64).",
     },
   },
   rightnow_kit_manifest: {
@@ -345,8 +348,8 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "run-model-sha256": "From the original run, with revision.",
       "run-page-sha256": "From the original run.",
       "run-settings": "From the original run.",
-      wait: `Default ${MCP_CALL_WAIT_S} s. Outside review, check if data.changed is false and data.settled is false. If so, call it again, ${WAIT_IN_ALL}. Then end your turn.`,
-      timeout: `By default, one call waits at most ${MCP_CALL_WAIT_S} s. More, to at most ${MCP_RUN_WAIT_MAX_S} s, only for a client that is known to wait so long.`,
+      wait: `Default ${MCP_CALL_WAIT_S} s. Outside review, if data.changed is false and data.settled is false, call it again, ${WAIT_IN_ALL}. Then end your turn.`,
+      timeout: `By default, one call waits at most ${MCP_CALL_WAIT_S} s. More, at most ${MCP_RUN_WAIT_MAX_S} s, only for a client known to wait so long.`,
       until: `done waits for completion, action, payment clearance or timeout. Stop on data.outcome kit_ready, verified, no_gain, failed, ended or still. Stop when data.settled is true. On question, do show_first and end your turn. On gpu_started, first_faster or news repeat data.say verbatim and call next. Stage updates come once each, at least 15 minutes apart. Never ask for a second payment while one clears. For data.review_required true, stop and read rightnow_guide {mcp:true, part:${RUN_PART}}.`,
     },
   },
@@ -373,7 +376,7 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
       "no-send": "",
       whole: "The whole test, not the first look. It takes longer. Only its result can be sent.",
       ...SECOND_MODEL,
-      sounds: "If rightnow_kit_check asks for recordings, a folder with one subfolder per language, such as en. Use 16-bit WAV files of at least two seconds. They never leave this machine or enter a report.",
+      sounds: "If rightnow_kit_check asks for recordings, a folder with one subfolder per language, such as en, of 16-bit WAV files of at least two seconds. They never leave this machine or enter a report.",
       requests: "Compare the kit and original on the person's examples. Ask for their folder. Require takes_requests from rightnow_kit_check. It lists accepted files. Never open, copy or send them.",
       table: "With requests: a new .csv file for a table, a line for each example by its number.",
       "table-names": "With table, only if the person asks: the examples' names too.",
@@ -414,12 +417,12 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   },
   rightnow_check: {
     dependentRequired: { ...ORDER_INPUTS, timeout: ["wait"] },
-    description: "Set dry-run to true for a local preview of typed settings. Otherwise sends the model ID and settings to RightNow for fit by GPU. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. Use an ordinary sign-in for private checks.",
+    description: "Set dry-run to true for a local preview of typed settings. Otherwise sends the model ID and settings to RightNow for fit by GPU. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the most a run can cost, and why a run cannot start. Creates no order. Use an ordinary sign-in for private checks.",
     params: {
       ...COMPARISON,
       "workspace-id": SCOPE["workspace-id"],
       personal: "Personal use on their own computer's GPU, including a rented one. Only if the person says so.",
-      "dry-run": "Typed data.body needs no sign-in. Omit yours-today. No fit or cost. Ask before sharing." + (ONE_MODEL ? " Only here reads GPUs. No service calls." : " Records need online checks. Only here reads GPUs."),
+      "dry-run": "Typed data.body needs no sign-in. Omit yours-today. No fit or cost. Ask before sharing." + (ONE_MODEL ? "" : " Records need online checks.") + ` Only here${ownRoadHere() ? ", own and personal read" : " reads"} GPUs.` + (ONE_MODEL ? " No service calls." : ""),
       wait: "After data.signature, use human.after_they_pressed only when they confirm signing.",
       timeout: "",
     },
@@ -500,6 +503,8 @@ export const MCP_OVERRIDES: Readonly<Record<string, McpOverride>> = {
   },
   rightnow_runs: {
     description: "Ask first. List one page of optimization runs and whether each kit is ready. Confirm the exact run ID with the person before following it. Never pick a run by list position.",
+    // next walks the whole list in short answers.
+    unlisted: ["all"],
     params: {
       ...SCOPE,
       limit: "Most runs on this page.",
@@ -937,7 +942,7 @@ function inputSchema(c: Command, o: McpOverride, shown: Shown): Json {
   const local = previewOnly(c);
   const properties: Record<string, Json> = {};
   for (const p of toolParams(c)) {
-    if (o.unlisted?.includes(p.name)) continue;
+    if (p.waits || o.unlisted?.includes(p.name)) continue;
     const name = argName(p);
     const words = local ? p.description : o.params?.[p.name] ?? (o.window && p.name === "seconds" ? windowWords(o.window) : p.description);
     const { integer, ...limits } = p.numeric ?? {};
@@ -1020,7 +1025,7 @@ export function argvOf(c: Command, args: Record<string, unknown>): string[] {
   if (toolName(c) === "rightnow_kit_warm" && Object.hasOwn(args, "session-warm") &&
       (args["session-warm"] !== true || !args.model)) throw usage("Use session-warm true with the exact model folder.");
   if (toolName(c) === "rightnow_kit_status" && Object.hasOwn(args, "warm-id") &&
-      (typeof args["warm-id"] !== "string" || !args["warm-id"] || Object.keys(args).length !== 2)) {
+      (typeof args["warm-id"] !== "string" || !args["warm-id"] || !args.dir || Object.keys(args).length !== 2)) {
     throw usage("Keep only dir and warm-id from the original data.poll.");
   }
   const argv = [...c.words];
@@ -1061,6 +1066,7 @@ export function argvOf(c: Command, args: Record<string, unknown>): string[] {
     if (p.name === "retry-report" && v === null) throw usage("retry-report must be true or false.");
     if (p.name === "status-only" && v === null) throw usage("status-only must be true or false.");
     if (p.name === "revision" && v === null) throw usage("revision must be a full Hugging Face commit.");
+    if (p.name === "converted-copy-of" && v === null) throw usage("converted-copy-of must be a full Hugging Face commit.");
     if (p.name === "run-model-sha256" && v === null) throw usage("Keep run-model-sha256 from the original run command.");
     if (p.name === "run-page-sha256" && v === null) throw usage("Keep run-page-sha256 from the original run command.");
     if (p.name === "report-sha256" && v === null) throw usage("report-sha256 must be the digest from data.sha256.");
@@ -1237,7 +1243,7 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
     const end = Date.now() + waitCapS * 1000, stop = endsWithInput(cmd) ? ctx.signal : undefined;
     if (command === "kit status" && parsed.flags.has("warm-id")) {
       if (!ctx.warm) throw usage("Read the warm-up on its original MCP connection.");
-      return answer(resultBody(ctx.warm.read(parsed.words[2]!, parsed.flags.get("warm-id") as string)), false);
+      return answer(resultBody(ctx.warm.read(parsed.words[2]!, parsed.flags.get("warm-id") as string), true), false);
     }
     if (command === "kit warm") {
       if (parsed.flags.delete("session-warm")) {
@@ -1246,14 +1252,14 @@ export async function callTool(cmd: Command, args: unknown, ctx: CallContext = {
           const local: Io = { entry: "mcp", json: true, sessionWarm: true, signal, out: io.out, err: io.err, onEvent: () => {} };
           return runWithProfile(profile, local, () => cmd.run(parsed, local));
         }, ctx.signal);
-        return answer(resultBody(result), false);
+        return answer(resultBody(result, true), false);
       }
       ctx.warm?.beforeForeground();
     }
     // A trace window may outlast one call: it runs on in this server, and the same call reads it (trace/background.ts).
     const window = MCP_OVERRIDES[toolName(cmd)]?.window;
-    if (window) return answer(resultBody(await byDeadline(end, () => windowCall(cmd, parsed, args as Record<string, unknown>, io, window), stop)), false);
-    return answer(resultBody(await byDeadline(end, () => saysWhenSlow(command, parsed, io, () => runWithProfile(profile, io, () => cmd.run(parsed, io))), stop)), false);
+    if (window) return answer(resultBody(await byDeadline(end, () => windowCall(cmd, parsed, args as Record<string, unknown>, io, window), stop), true), false);
+    return answer(resultBody(await byDeadline(end, () => saysWhenSlow(command, parsed, io, () => runWithProfile(profile, io, () => cmd.run(parsed, io))), stop), true), false);
   } catch (e) {
     // A tool that orders signs in again with a sign-in that may order (request:true), in the call's workspace.
     const err = await withSide(describeUnexpected(e), { signal: ctx.signal });
@@ -1531,7 +1537,8 @@ export function progressOf(e: AgentEvent): Progress | null {
       return null;
     case "run_waits_on_person": {
       // One of the two texts of this CLI, by itself, and never what else an event carries.
-      const before = beforeStartOf(e.before_start), notice = before !== null && before === e.before_start ? before + " " : "";
+      const last = kitLastStart(e.last_start), opens = beforeStartOf(e.before_start), before = opens && addLastStart(opens, last);
+      const notice = before && before === e.before_start ? before + " " : last ? lastStartWords(last).says + " " : "";
       if (e.action === "start_run") return { phase: "await_start", progress: 0, total: null, message: notice + "Waiting for you to press Start on the Start page." };
       if (e.action === "pay") return { phase: "await_owner", progress: 0, total: null, message: notice + "Waiting for the owner to review the run page." };
       return null;

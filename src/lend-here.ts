@@ -12,6 +12,8 @@ import { sharedGpuFile } from "./own/able.ts";
 import { ownPause, standsHere, type ownCommand } from "./own/road.ts";
 import { gpuForm, lendsHere } from "./place.ts";
 
+declare const OWN_ROAD_LEFT_OUT: true | undefined;
+
 /**
  * `rightnow optimize MODEL --gpu here` for a person at their own terminal: this computer is lent to the run in the same window
  * that shows the Start page and follows the run. The lending is rightnow connect itself, whole and unchanged: its look, its
@@ -35,6 +37,7 @@ export const SAYS = {
   code: (code: string): string => `On the Start page, check that your machine shows the code ${code}. Review the settings and At most, then press Start there.`,
   there: "On the computer with these GPUs, run this and leave it open. It shows a code:",
   window: "Another window on this computer lends it already. Its code stands there: choose the machine with that code.",
+  itself: typeof OWN_ROAD_LEFT_OUT === "undefined" ? "This computer is lent already, and that goes on by itself. rightnow connect --status shows its code: choose the machine with that code." : "", by_itself: "on this computer, and goes on by itself",
   works: (id: string, away = "on this computer, in another window"): string => `Run ${id} works ${away}. A computer takes one run at a time.`,
   waits: (id: string, soon = false): string => `Run ${id} waits for this computer. ${soon ? AGAIN_SOON : "This goes on with it:"}`,
   unsaid: (id: string): string => `You asked to stop run ${id}. RightNow did not confirm it. Try again:`,
@@ -82,15 +85,15 @@ export const SAYS = {
 export { CTRL_C };
 export interface Taken { id: string; model: { repo: string; revision: string } }
 /** `given`: the person said yes to all of it, so from here on a stop is a word on the run that stands here. `unused`: RightNow takes this computer back only while no order holds it. */
-export type Heard = { code: string; until: number; unused?: true } | { order: Taken } | { given: true };
+export type Heard = { code: string; until: number; unused?: true } | { order: Taken } | { given: boolean };
 /** The page is done waiting. The person's stop remains available if a run arrives. */
 type LendIo = Io & { depart?: AbortSignal };
 /** What the lending needs of the check: the hours that were typed, and how many GPUs the run takes. */
-export interface LendAsk { between?: string; count?: number; longest?: number; workspace_id: string; /** The run's model, so that the yes names it for the download of its files. */ model?: string; revision?: string; /** It goes on with the run that waits here, and with no other. */ resumes?: true }
+export interface LendAsk { between?: string; count?: number; longest?: number; workspace_id: string; /** The run's model, so that the yes names it for the download of its files. */ model?: string; revision?: string; /** The folder of the person's own model, made from that one. Nothing is downloaded then. */ folder?: string; /** It goes on with the run that waits here, and with no other. */ resumes?: true }
 /** The road to a run on this computer, where this release has it. A test plays it. */
 export interface Lend {
   /** What stands here already, by the files of an earlier start alone. `works`: a window lends this computer now. `away`: where that window is, if this program cannot see it. `stopped`: its person stopped it, and RightNow did not confirm that yet. */
-  stands(): Promise<{ what: "run" | "offer" | "unread"; run: string | null; works: boolean; away?: string; stopped?: true; /** That run has not begun here. */ waits?: true } | null>;
+  stands(): Promise<{ what: "run" | "offer" | "unread"; run: string | null; works: boolean; /** No window holds it: it goes on by itself (own/keeper.ts). */ itself?: true; away?: string; stopped?: true; /** That run has not begun here. */ waits?: true } | null>;
   start(ask: LendAsk, io: LendIo, heard: (what: Heard) => void): Promise<Result>;
   /** What of a run is still on this computer, by a look alone. */
   left?(): readonly string[];
@@ -110,11 +113,12 @@ type Own = NonNullable<ReturnType<typeof ownCommand>>;
 /** The real one: rightnow connect in this process. */
 export const ownLend = (own: Own, env: Record<string, string | undefined> = process.env): Lend => ({
   async stands() {
-    const here = await standsHere(env), { away, stopped, waits } = own.lentHere(env) ?? {};
-    return here && { what: here.what, run: here.run, works: own.worksHere(own.ownRoot(env)), ...(away && { away }), ...(stopped && { stopped }), ...(waits && { waits }) };
+    const here = await standsHere(env), { itself, away, stopped, waits } = own.lentHere(env) ?? {};
+    return here && { what: here.what, run: here.run, works: own.worksHere(own.ownRoot(env)), ...(itself && { itself }), ...(away && { away }), ...(stopped && { stopped }), ...(waits && { waits }) };
   },
-  async start({ between, count, longest, workspace_id, model, revision, resumes }, io, heard) {
-    const typed = ["connect", ...(between === undefined ? [] : ["--between", between]), ...(model === undefined ? [] : ["--fetch-model", model]), ...(revision ? ["--revision", revision] : [])];
+  async start({ between, count, longest, workspace_id, model, revision, folder, resumes }, io, heard) {
+    const typed = ["connect", ...(between === undefined ? [] : ["--between", between]),
+      ...(folder ? ["--model", folder, ...(model ? ["--made-from", model] : [])] : [...(model === undefined ? [] : ["--fetch-model", model]), ...(revision ? ["--revision", revision] : [])])];
     return await own.connectHere(parse(typed, new Set(own.connectCommand.booleans)), io, { heard, workspace_id, one_window: true, checked_count: count, ...(io.depart && { depart: io.depart }), ...(resumes && { resumes }), ...(longest !== undefined && { longest }) });
   },
   left: () => own.leftHere(env, own.ownRoot(env)).map(l => l.why === "runs" ? `process ${l.pid} of ${l.path}` : l.path),
@@ -124,6 +128,8 @@ export type Ended = { result: Result } | { error: unknown };
 export interface Lending {
   /** What was heard so far. `until`: when this computer is the person's again, in milliseconds. */
   code(): string | null;
+  /** Each code that comes from here on, once. */
+  codes(then: (code: string) => void): void;
   until(): number;
   order(): Taken | null;
   ended(): Ended | null;
@@ -157,6 +163,7 @@ export interface Lending {
  */
 export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Promise<Result>, io: Io, say: (line: string) => void, waits = false): Lending {
   let pressed = false, given = false, paid = false, free = false, unused = false;
+  let tells: ((code: string) => void) | null = null;
   const stop = new AbortController(), depart = new AbortController(), shown = Promise.withResolvers<void>(), moved = Promise.withResolvers<void>();
   const now: { code: string | null; until: number; order: Taken | null; ended: Ended | null; broke: boolean } = { code: null, until: 0, order: null, ended: null, broke: false };
   const stopping = (): boolean => pressed || io.signal?.aborted === true;
@@ -184,8 +191,10 @@ export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Pro
   io.counts = () => counts();
   const heard = (what: Heard): void => {
     if ("given" in what) {
-      given = true;
-      io.holds = waits ? CTRL_C.run : CTRL_C.offered;
+      given = what.given;
+      // The offer was not taken, so its code names no computer any more.
+      if (!given) now.code = null;
+      io.holds = !given ? CTRL_C.ready : waits ? CTRL_C.run : CTRL_C.offered;
       return;
     }
     if ("order" in what) {
@@ -199,12 +208,14 @@ export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Pro
       if (depart.signal.aborted) beside(() => say(told(`Start was pressed for run ${what.order.id}. See ${runPage(what.order.id)}`)));
     } else {
       if (now.order !== null) return;
+      const fresh = now.code !== what.code;
       now.code = what.code;
       now.until = what.until;
       unused = what.unused === true;
       // It is offered anew, so nothing of an earlier run stands here any more.
       waits = false;
       io.holds = ends() ? CTRL_C.run : CTRL_C.offered;
+      if (fresh) tells?.(what.code);
     }
     shown.resolve();
   };
@@ -222,7 +233,7 @@ export function lending(begin: (io: LendIo, heard: (what: Heard) => void) => Pro
     shown.resolve();
     moved.resolve();
   });
-  return { code: () => now.code, until: () => now.until, order: () => now.order, ended: () => now.ended, broke: () => now.broke, shown: shown.promise, moved: moved.promise, over, stop: () => { pressed = true; stop.abort(); }, stopping, takeBack: () => depart.abort(),
+  return { code: () => now.code, codes: then => { tells = then; }, until: () => now.until, order: () => now.order, ended: () => now.ended, broke: () => now.broke, shown: shown.promise, moved: moved.promise, over, stop: () => { pressed = true; stop.abort(); }, stopping, takeBack: () => depart.abort(),
     unused: () => unused, paid: () => { paid = true; if (now.ended === null && ends()) io.holds = CTRL_C.run; }, free: () => { free = true; }, owed: () => paid && !free && now.order === null };
 }
 

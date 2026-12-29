@@ -939,7 +939,7 @@ describe("help an agent can read (item 37)", () => {
   });
 
   test("--help --json is the whole help as JSON, every command with an example, behind the same two steps", async () => {
-    const r = await cli({}, "--help", "--json");
+    const r = await cli({}, "help", "all", "--json");
     expect(r.code).toBe(0);
     const doc = JSON.parse(r.out);
     expect(doc.ok).toBe(true);
@@ -951,24 +951,25 @@ describe("help an agent can read (item 37)", () => {
     expect(verify.params.map((p: any) => p.name)).toEqual(["dir", "model", "post", "last", "report-sha256", "retry-report", "workspace", "workspace-id", "no-send", "detach", "whole", "second", "sounds", "requests", "table", "table-names", "allow-unread-gpus", "as-root", "beside", "key-from", "yes", "agreed"]);
     expect(verify.example).toContain("rightnow kit verify");
     // The list is a list: one sentence each. A command's own help holds its flags' words.
-    // What a release with the road to their own GPUs adds is its own short way, two commands and the names of the record on two others. The rest keeps its bound.
+    // What a release with the road to their own GPUs adds is its own short way, two commands and the names of the record on two others. Two options of connect only look at a lending that goes on by itself. The rest keeps its bound.
     const added = ownRunsOpen() ? [doc.data.on_their_own_gpus, doc.data.commands.find((c: any) => c.words.join(" ") === "connect"), doc.data.commands.find((c: any) => c.words.join(" ") === "models"),
       ...["check", "optimize"].flatMap(name => doc.data.commands.find((c: any) => c.words.join(" ") === name).params.filter((p: any) => ["call", "models", "record-sha256", "record-kept"].includes(p.name)))] : [];
     expect(added.every(Boolean)).toBe(true);
     const road = added.reduce((n: number, part: object) => n + JSON.stringify(part).length, 0);
-    expect(road).toBeLessThan(1_600);
+    expect(road).toBeLessThan(1_680);
     // The line for a free place is one command more, with a bound of its own. It takes a profile as the other reads do.
     const line = JSON.stringify(doc.data.commands.find((c: any) => c.words.join(" ") === "place")).length;
     expect(line).toBeLessThan(350);
-    expect(r.out.length - road - line).toBeLessThan(20_500);
+    // Two commands more since 2.6.38, upgrade and uninstall. An agent that only begins reads rightnow --help --json, which is a quarter of this.
+    expect(r.out.length - road - line).toBeLessThan(21_500);
     // A flag that is offered nowhere stands in its command's own help alone.
     const check = (d: any) => d.data.commands.find((c: any) => c.words.join(" ") === "check").params.map((p: any) => p.name);
-    const alone = JSON.parse((await cli({}, "check", "--help", "--json")).out);
+    const alone = JSON.parse((await cli({}, "help", "check", "--all", "--json")).out);
     for (const name of ["engine", "shared-card", "half-precision"]) expect([check(doc).includes(name), check(alone).includes(name)], name).toEqual([false, true]);
     expect(Object.keys(doc.data)[0]).toBe("start_here");
     expect(doc.data.details).toBe("rightnow COMMAND --help --json");
     expect(doc.data.commands.every((c: any) => c.summary.length > 0 && c.params.every((p: any) => p.description === undefined))).toBe(true);
-    const own = JSON.parse((await cli({}, "kit", "verify", "--help", "--json")).out);
+    const own = JSON.parse((await cli({}, "help", "kit", "verify", "--all", "--json")).out);
     expect(own.data.details).toBeUndefined();
     expect(own.data.commands[0].params.find((p: any) => p.name === "model").description.length).toBeGreaterThan(10);
   });

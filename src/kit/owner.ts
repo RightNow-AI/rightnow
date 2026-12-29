@@ -1,4 +1,4 @@
-import { lstatSync, type Stats } from "node:fs";
+import { lstatSync, readlinkSync, type Stats } from "node:fs";
 import { dirname } from "node:path";
 import { CliError } from "../core/errors.ts";
 import { hasAccessList, othersInGroup } from "./own-group.ts";
@@ -49,14 +49,17 @@ export const SELF: Owner = {
  * as the user is: the private group useradd gives each user where that is the default. Many machines give a new user a
  * private group with another number (a second user of a cloud image is 1001 with the group 1002), so the number alone
  * never refuses. A group other users share (a `users` group, or a directory's `domain users`) never counts.
+ * Root's number stands for the whole computer and for no group of one user, so for root only a list that was read counts.
  */
 export function privateGroup(path: string, gid: number, owner: Owner): boolean {
   if (owner.gid === null || gid !== owner.gid) return false;
   const others = owner.othersInGroup?.(gid) ?? null;
   const list = owner.hasAccessList?.(path) ?? null;
   if (others === true || list === true) return false;
-  return owner.gid === owner.uid || (others === false && list === false);
+  return (owner.uid !== 0 && owner.gid === owner.uid) || (others === false && list === false);
 }
+/** On root's way any group counts where it was read that nobody else is in it: some systems give their own folders to one without members. */
+const nobodyElse: typeof privateGroup = (path, gid, owner) => owner.othersInGroup?.(gid) === false && owner.hasAccessList?.(path) === false;
 
 /**
  * Can no other account rename `from` (a real path, no link on the way) or a folder above it? Each folder from `from` up
@@ -65,7 +68,7 @@ export function privateGroup(path: string, gid: number, owner: Owner): boolean {
  * keeps a folder made under umask 002 working where each user has a private group, and refuses a group-writable
  * /data/kits of a group other users share, even when it is this user's primary group.
  */
-export function foldersAboveSafe(from: string, owner: Owner): boolean {
+export function foldersAboveSafe(from: string, owner: Owner, group = privateGroup): boolean {
   if (owner.uid === null) return true;
   for (let d = from; ; d = dirname(d)) {
     let st: Entry;
@@ -77,9 +80,63 @@ export function foldersAboveSafe(from: string, owner: Owner): boolean {
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
     if (st.uid !== owner.uid && st.uid !== 0) return false;
     const sticky = (st.mode & 0o1000) !== 0;
-    if (!sticky && ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !privateGroup(d, st.gid, owner)))) return false;
+    if (!sticky && ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !group(d, st.gid, owner)))) return false;
     if (dirname(d) === d) return true;
   }
+}
+
+/** More links than this on one way lead in a circle. */
+const LINKS_MOST = 40;
+/**
+ * The folder, or the link, on the way to `path` by which another account could put something of its own there, or null where
+ * there is none. The way is walked as the system walks it: at each link the folder that it lies in counts, and then the one that
+ * it leads to. What is not there yet is made by this user in the last folder that is, so that one counts. Paths of Linux and macOS.
+ * `program`: the way ends at a file that is started, or at a folder that programs come from. Then nobody else may change that file,
+ * nor add one beside it: the sign by which only an owner may rename (/tmp) keeps nobody from putting a new one there.
+ */
+export function unsafeOn(path: string, owner: Owner, link: (path: string) => string = readlinkSync, program = false): string | null {
+  if (owner.uid === null) return null;
+  // Whoever chooses the folder that the command is started in chooses where such a path leads.
+  if (!path.startsWith("/")) return path;
+  const group = owner.uid === 0 ? nobodyElse : privateGroup;
+  const open = (at: string): string | null => {
+    // The highest one that is not safe: everything below it is as open as it is.
+    const down = at.split("/").filter(Boolean).map((_, i, all) => `/${all.slice(0, i + 1).join("/")}`);
+    return ["/", ...down].find(d => !foldersAboveSafe(d, owner, group)) ?? null;
+  };
+  const shared = (at: string): boolean => {
+    try { const { mode, gid } = owner.lstat(at); return (mode & 0o002) !== 0 || ((mode & 0o020) !== 0 && !group(at, gid, owner)); } catch { return true; }
+  };
+  let here = "/", rest = path.split("/").filter(Boolean), links = 0;
+  while (rest.length > 0) {
+    const name = rest.shift()!;
+    if (name === ".") continue;
+    if (name === "..") {
+      // It leaves the folder by what that folder is at that moment.
+      const above = open(here);
+      if (above !== null) return above;
+      here = dirname(here);
+      continue;
+    }
+    const next = here === "/" ? `/${name}` : `${here}/${name}`;
+    let st: Entry;
+    try { st = owner.lstat(next); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT" && !rest.includes("..")) break; return next; }
+    if (!st.isSymbolicLink()) { here = next; continue; }
+    const above = open(here);
+    if (above !== null) return above;
+    if ((st.uid !== owner.uid && st.uid !== 0) || ++links > LINKS_MOST) return next;
+    // Python looks for its own settings beside the link that it was started by.
+    if (program && rest.length === 0 && shared(here)) return here;
+    let to: string;
+    try { to = link(next); } catch { return next; }
+    if (to.startsWith("/")) here = "/";
+    rest = [...to.split("/").filter(Boolean), ...rest];
+  }
+  let st: Entry | null = null;
+  if (program) try { st = owner.lstat(here); } catch { return here; }
+  const file = st?.isFile() ? st : null, last = file ? dirname(here) : here, above = open(last);
+  if (above !== null || !program) return above;
+  return shared(last) ? last : file && ((file.uid !== owner.uid && file.uid !== 0) || shared(here)) ? here : null;
 }
 
 /** Owned by this user, and neither its group nor other users may write it. */
@@ -149,4 +206,14 @@ export function homeFileUnsafe(): CliError {
     "refused",
     "Give the kit folder you serve (kit-<id>) instead; `rightnow update KIT_DIR` writes the file again.",
   );
+}
+
+/** The no for such a folder, and the step. It stands here since a kit's own road says it too. `waits`: the way out for a run that stands on this computer. */
+export function rootWay(folder: string, home: string, again: string, waits = ""): CliError {
+  // Where such a HOME leads is decided by the folder that the command is started in, so no folder of it can be put right.
+  if (!folder.startsWith("/")) return new CliError("start_refused", "Another user of this computer could change what root would start here, by a HOME that is no full path.", "machine",
+    `Nothing was started. Start it with HOME=/root.${waits}`, { data: { reason: "root_folder", folder }, retry: false });
+  const mend = `Let nobody but root write in ${folder} and in the folders above it, then run ${again} again.`;
+  return new CliError("start_refused", `Another user of this computer could change what root would start here, by ${folder}.`, "machine",
+    `Nothing was started. ${waits ? mend + waits : /^\/+root\/*$/.test(home) ? mend : "Start it with HOME=/root."}`, { data: { reason: "root_folder", folder }, retry: false });
 }

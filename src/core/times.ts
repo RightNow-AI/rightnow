@@ -2,14 +2,14 @@ import { atLoad } from "./load.ts";
 
 /**
  * How fast one thing is beside another, as the kit's own page and the run's page say it: so many times as fast, two
- * digits behind the point, cut and never rounded up. One rule and one wording for every gain, so that one kit is never
+ * digits behind the point at the most, cut and never rounded up. One rule and one wording for every gain, so that one kit is never
  * told in two figures that a buyer takes for two results.
  */
 export const cutTimes = (times: number): number => Math.floor(Number((times * 100).toFixed(6))) / 100;
 /** From what is won on top of the original's speed, the form that a kit and an order give a gain in. */
 export const timesOnTop = (share: number): number => cutTimes(1 + share);
-/** Of a number that is cut already: "2.50 times as fast", always with both digits. */
-export const timesFast = (cut: number): string => `${cut.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} times as fast`;
+/** Of a number that is cut already: "2.54 times as fast", and "2.5" where the last digit is a nought. */
+export const timesFast = (cut: number): string => `${cut.toLocaleString("en-US", { maximumFractionDigits: 2 })} times as fast`;
 /** A gain never stands without the load it was measured at, where that is known. */
 export const timesAt = (cut: number, load?: number): string => timesFast(cut) + (load === undefined ? "" : `, measured ${atLoad(load)}`);
 /**

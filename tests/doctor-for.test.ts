@@ -684,6 +684,16 @@ describe("doctor's rows on rightnow itself", () => {
   const graded = (c: Omit<Check, "result">): Check => ({ ...c, result: gradeOf(c, true, 0) });
   const none = () => null;
 
+  test("a missing compiler warns alongside passing checks and keeps the install line once", () => {
+    const why = "Your model's fastest settings need a C compiler, and none works on this computer. On Ubuntu: sudo apt update && sudo apt install build-essential.";
+    const compiler = graded({ id: "compiler", state: "false", value: "missing", why });
+    const os = graded({ id: "os", state: "true", value: "linux", why: "Linux." });
+    const text = doctorText({ os: "linux", gpu: null, engine: null, free_gpus: null, checks: [os, compiler], own_run: { open: false, reason: "no_compiler", says: why } });
+    expect(text).toContain(`${marks().wait} compiler`);
+    expect(text.split("sudo apt update && sudo apt install build-essential.")).toHaveLength(2);
+    expect(text).toEndWith("1 pass, 1 warn, 0 fail");
+  });
+
   test("a skill an older rightnow wrote warns and names setup agent; this version's passes; none, or the person's own, has no row", () => {
     const [old] = cliChecks({}, "linux", () => ({ from: "2.4.0" }));
     expect(old).toMatchObject({ id: "agent_skill", state: "false", value: "2.4.0" });
@@ -831,7 +841,7 @@ describe("a Mac", () => {
     return { ok: said !== null, out: said ?? "" };
   };
   const fallback = "Check this computer's GPU with rightnow check ORG/NAME --gpu here.";
-  const elsewhere = "On Linux with an NVIDIA GPU, run rightnow check ORG/NAME --gpu here.";
+  const elsewhere = "On Linux with an NVIDIA GPU, run rightnow prepare ORG/NAME --gpu here.";
   const today = ownRunsOpen() ? `This computer runs macOS, and no run starts on it yet. ${elsewhere}` : fallback;
   const read = (run: Run) => doctor(run, () => false, undefined, "darwin");
   const gpuOf = (r: Report) => r.checks.find(c => c.id === "gpu")!;
@@ -903,7 +913,7 @@ describe("a Mac", () => {
           expect([r.own_run?.open, gpuOf(r).why]).toEqual([false, `32 GB shared with the computer. ${r.own_run!.says}`]);
           expect(says.join(" ")).toContain(r.own_run!.says.split(". ")[0]!);
         }
-        expect((await at(others)).says).toContain(elsewhere);
+        expect((await at(others)).says).toContain(on ? elsewhere : elsewhere.replace("prepare", "check"));
         // A release that holds no list says what it said before.
         const none = await at(undefined);
         expect([none.r.own_run, gpuOf(none.r).why, none.says.includes(fallback)]).toEqual([undefined, `32 GB shared with the computer. ${fallback}`, true]);

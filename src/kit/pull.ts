@@ -1261,7 +1261,7 @@ async function askForKit(o: PullOptions): Promise<KitAnswer & { link: PullLink |
     if (o.signal?.aborted && e instanceof CliError && e.code === "network" && !e.data) throw pullStopped();
     // The kit is newer than this copy of the CLI, which is what is too old: nothing is wrong with the kit.
     if (e instanceof CliError && e.code === "cli_outdated" && e.data?.kit_opens === "next_release" && answeredNo(e, path)) throw new CliError(e.code, "This kit opens with a release of rightnow that is not out yet.", e.exit, `Nothing was downloaded, and no update helps today. The kit stays yours. Run this command again once a release after ${VERSION} is out.`, { data: e.data, retry: false });
-    if (e instanceof CliError && e.code === "cli_outdated" && answeredNo(e, path)) throw new CliError(e.code, `This rightnow (${VERSION}) is too old for this kit.`, e.exit, `Nothing was downloaded. ${upgradeAdvice()} Then run this command again.`, { data: e.data });
+    if (e instanceof CliError && e.code === "cli_outdated" && answeredNo(e, path)) throw new CliError(e.code, e.data?.cli_min ? e.message : `This rightnow (${VERSION}) is too old for this kit.`, e.exit, `Nothing was downloaded. ${upgradeAdvice()} Then run this command again.`, { data: e.data });
     // Only the kit read, never a sign-in refresh. Keep the original error's wait, retry policy and route.
     if (!o.existingOnly && !o.checkUpdate && e instanceof CliError && e.code === "rate_limited" && answeredNo(e, path)) {
       e.message = [

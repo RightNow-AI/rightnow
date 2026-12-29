@@ -600,7 +600,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		const m = withProgram();
 		const full = "throw (New-Object System.IO.IOException 'There is not enough space on the disk.')";
 		const little: [string, string] = ["[math]::Floor((New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Folder)))).AvailableFreeSpace / 1MB)", "[math]::Floor(30.7)"];
-		const where = `rightnow install: not enough free space in ${m.install}\n  It has 30 MB free and RightNow needs 90 MB there. Nothing has been installed.\n  Free some space, or pick another folder with -InstallDir. Then run the line again.\n`;
+		const where = `rightnow install: not enough free space in ${m.install}\n  It has 30 MB free and RightNow needs 95 MB there. Nothing has been installed.\n  Free some space, or pick another folder with -InstallDir. Then run the line again.\n`;
 		const onProgram = "if ($MaxBytes -ge $MAX_BINARY) { ";
 		for (const [from, to] of [
 			["$out.Write($buffer, 0, $read)", `${onProgram}${full} } else { $out.Write($buffer, 0, $read) }`],
@@ -617,7 +617,7 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		untouched(m);
 		// Room enough: the system's own reason, and no number that would mislead.
 		const other = fromFile([[copy, `${onProgram}throw 'Your quota is used up.' } else { ${copy} }`], [little[0], "[math]::Floor(5000)"]]);
-		expect(other).toContain(`rightnow install: could not write to ${m.install}\n  Your quota is used up.\n  RightNow needs 90 MB there. Nothing has been installed.\n`);
+		expect(other).toContain(`rightnow install: could not write to ${m.install}\n  Your quota is used up.\n  RightNow needs 95 MB there. Nothing has been installed.\n`);
 		untouched(m);
 		// The first small file lands in the temporary folder, so another install folder would not help.
 		expect(fromFile([[copy, full], [little[0], "[math]::Floor(0.2)"]])).toContain("It has 0 MB free and RightNow needs 1 MB there. Nothing has been installed.\n  Free some space, or point TEMP at another folder.");
@@ -881,6 +881,16 @@ describe("test-pinned installer over a file:/// mirror (Windows PowerShell 5.1)"
 		expect(readdirSync(s.own).sort()).toEqual(["THIRD-PARTY-NOTICES.txt", "rightnow.exe"]);
 		// Nobody is in front of it now, so the question of every install is asked again, and this person says y.
 		expect(readFileSync(s.key, "utf8")).toBe(STORED + s.own);
+	}, 120_000);
+
+	itWin("RIGHTNOW_LOGIN=1 signs in with the very program that was just placed, by its path, also behind another program of that name", () => {
+		const s = unnamed(), ours = path.join(s.own, "rightnow.exe"), typed = `& '${ours.replaceAll("'", "''")}'`;
+		writeFileSync(path.join(s.usual, "rightnow.exe"), "another program");
+		// The stand-in says its one line whatever it is asked: it stands behind the sign-in's own line, so ours ran.
+		const signed = s.install([s.usual], { RIGHTNOW_LOGIN: "1" });
+		expect(signed).toEndWith(`\n  Signing in:  ${typed} login\nrightnow ${floor}\n`);
+		expect(signed).not.toContain("Next, type");
+		for (const not of ["", "0", "true"]) expect(s.install([s.usual], { RIGHTNOW_LOGIN: not })).toEndWith(`\n  Next, type:  ${typed}\n`);
 	}, 120_000);
 
 	itWin("ours in the usual folder is updated there, and beside a folder of that name it goes into its own", () => {

@@ -7,7 +7,7 @@ import { agentHost, agentShell, jsonByItself } from "../core/agent.ts";
 import { CliError, describeUnexpected, EXIT, isWorkspaceMismatch, usage } from "../core/errors.ts";
 import { homeFolder, pathArg } from "../core/files.ts";
 import { checkedWorkspaceId, SLUG } from "../core/read-workspace.ts";
-import { CLAUDE_PLAN_PREVIEW, commandLine, humanLines, humanWaitLine, lineShell, isNpmProgram, mcpEntry, named, nextLine, nextStep, personHint, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
+import { CLAUDE_PLAN_PREVIEW, commandLine, humanLines, humanWaitLine, isStarter, lineShell, isNpmProgram, mcpEntry, named, nextLine, nextStep, personHint, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
 import { heldToNpm } from "../core/npm-program.ts";
 import { colourOn, marks, paintLines, rows, type Marks } from "../core/style.ts";
 import { VERSION } from "../core/version.ts";
@@ -292,7 +292,7 @@ function unstamped(text: string): string {
  */
 export function skillBody(version: string = VERSION, bin: string = selfBin()): string {
   let byPath = CLI_PATH;
-  if (bin && bin !== "rightnow" && !bin.includes("`") && displayablePath(bin)) {
+  if (bin && !isStarter(bin) && !bin.includes("`") && displayablePath(bin)) {
     // An installed skill can be read from a different shell than the one that wrote it.
     const windows = win32.isAbsolute(bin) && !posix.isAbsolute(bin);
     const bash = windows ? commandLine([bin], "git-bash") : shellQuote(bin);
@@ -747,7 +747,7 @@ function codexPreview(sys: SetupSystem, planning: boolean): Result {
 /** Use the selected CLI for the check as well as the skill. Keep the example out of executable next steps. */
 export function checkExample(sys: SetupSystem, who: Me, existing: boolean): string {
   if (!displayablePath(sys.bin)) return "Use a path without control characters before checking a model.";
-  const reminder = sys.bin === "rightnow" ? "Check that your shell uses the RightNow copy you chose.\n" : "";
+  const reminder = isStarter(sys.bin) ? "Check that your shell uses the RightNow copy you chose.\n" : "";
   const shell = lineShell(sys.platform, sys.env);
   const id = checkedWorkspaceId(who.id);
   if (!id || !who.slug || !SLUG.test(who.slug)) {
@@ -813,7 +813,7 @@ export function accessOf(who: Me | null, reused: boolean): string | null {
 /** Never run a program found on PATH to identify it or change the user's environment. */
 export function pathNotice(sys: SetupSystem): string[] {
   const bin = sys.bin;
-  if (bin === "rightnow" || !displayablePath(bin)) return [];
+  if (isStarter(bin) || !displayablePath(bin)) return [];
   const first = sys.which("rightnow");
   if (!first || first === bin || named(bin, first)) return [];
   const windows = sys.platform === "win32", paths = windows ? win32 : posix, dir = paths.dirname(bin);

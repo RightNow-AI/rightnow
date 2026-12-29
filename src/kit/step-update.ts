@@ -153,7 +153,7 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
 
   const last = lastVerifyNext(next.dir, f.model_folder ?? undefined);
   const notVerified = (): CliError => {
-    const a = lastAnswer(next, env), words = a && !passedHere(a.verdict) ? answerWords(a) : "its GPUs or their driver changed since";
+    const a = lastAnswer(next, env), words = a && !passedHere(a.verdict) ? answerWords(a).replace(/\.$/, "") : "its GPUs or their driver changed since";
     const step = (fresh?.data as { next_step?: unknown } | undefined)?.next_step;
     return new CliError("update_not_verified", `The new kit's own check did not pass on this machine: ${words}.`, "failed", [kept, ...(typeof step === "string" ? [step] : []), `Its result: ${nextLine(last)}`].join("\n"),
       { data: { new_kit: ref(next), checked_here: f.checked_here, reason: a?.word ?? null }, next: [last], retry: false });
@@ -168,7 +168,7 @@ async function update(dir: string, o: UpdateOptions, io: Io, d: KitDeps): Promis
       // No check that says something about this kit on this machine yet: it is a step of its own, after its own yes.
       const takes: CheckTime = { s: f.verify_s, most_s: f.verify_most_s }, model = f.model_folder, theirs = f.verify_whole_s === null, check = theirs ? besideNext(next.dir, model) : nextStep(["kit", "verify"], { name: "dir", value: next.dir }, { model: model ?? MODEL_ASK, sounds: f.needs_sounds ? SOUNDS_ASK : undefined, requests: f.needs_rows ? ROWS_ASK : undefined });
       const finish = nextStep(["update"], { name: "dir", value: cur.dir }, { model: model ?? undefined, "expect-kit": newest.kit_id, "no-send": o.noSend || undefined });
-      const free = theirs ? `the server that you run already to compare it with, which runs on and gets made-up requests for about ${timeWords(takes)}` : `its GPU${f.verify_gpus === 1 ? "" : "s"} free for about ${timeWords(takes)}, so a server that uses ${f.verify_gpus === 1 ? "it" : "them"} has to be off meanwhile. If it serves people, choose another time`;
+      const free = theirs ? `the server that you run already to compare it with, which runs on and gets made-up requests for about ${timeWords(takes)}` : `its GPU${f.verify_gpus === 1 ? "" : "s"} free for about ${timeWords(takes)} to measure speed. If a server is running, you can choose another time`;
       const ask = model === null ? "Ask the person for the folder with this model's files. Then run kit check on data.new_kit.dir with it."
         : `Ask the person first: the new kit's own check needs ${free}. ${f.verify_why ? `${f.verify_why}. ` : ""}${f.needs_sounds ? `${SOUNDS_SAYS} ` : ""}${f.needs_rows ? `${ROWS_SAYS} ` : ""}${theirs ? `The line for it, with that server's port in it: ${nextLine(check)}. ` : "After a yes run data.if_yes. "}Only once it passed, show its result and ask before data.finish, which switches.`;
       return { command: "update", data: { ...base, state: "needs_check", newest, new_kit: ref(next), verify: null, checked_here: f.checked_here, ...timeData("verify", takes), serve: [], finish, next_step: ask }, ...(model !== null && !theirs ? { ifYes: check } : { next: [check] }),

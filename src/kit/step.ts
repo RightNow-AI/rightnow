@@ -1,3 +1,4 @@
+import { measuredCopy, type MeasuredCopy } from "../converted-copy.ts";
 import { readFileSync } from "node:fs";
 import { sameCard } from "./same-card.ts";
 import { join } from "node:path";
@@ -74,6 +75,7 @@ const PARTS = ["first", "between"] as const;
 const STOCK_IS = ["as_it_comes", "best_settings"] as const;
 
 export interface StepManifest {
+  converted_copy?: MeasuredCopy;
   kind: Form;
   /** The original model's files that the check needs, each by its digest (kit/step-model.ts). */
   model: StepModel;
@@ -116,7 +118,10 @@ export interface StepManifest {
   /** One more model that the original loads where it is at its best (kit/step-second.ts), or null. */
   second: SecondModel | null;
   /** memory_bytes: the most that one program of the check held on the chip, null when the judge's machine could not say it. chip_alone: whether the step ends when another program uses the chip, null when nobody could try. */
-  check: { /** Null: this kit cannot start the original by itself. */ full_s: number | null; quick_s: number; memory_bytes: number | null; chip_alone: boolean | null; /** The model hears: the check needs recordings of the person's own (kit/step-sounds.ts). */ sounds: boolean; /** It was judged on the buyer's own requests, and its check needs them (kit/step-rows.ts). */ rows: boolean };
+  check: { /** Null: this kit cannot start the original by itself. */ full_s: number | null; quick_s: number; memory_bytes: number | null; chip_alone: boolean | null;
+    /** Optional inputs the check accepts. Older kits have no list. */
+    takes?: string[];
+    /** The model hears: the check needs recordings of the person's own (kit/step-sounds.ts). */ sounds: boolean; /** It was judged on the buyer's own requests, and its check needs them (kit/step-rows.ts). */ rows: boolean };
   /** How a server is run, null for a kit without one. */
   serve: StepServe | null;
   /** The engine of the person's that it goes into, null for a kit that goes into none. */
@@ -268,13 +273,18 @@ function read(dir: string, manifest: StepList): StepManifest {
   if (schema !== STEP_SCHEMA) throw laterForm(schema, STEP_SCHEMA) ? newer("schema") : bad("schema");
   const kind = one((v as Row).kind, "kind", KINDS), form = FORMS[kind];
   if (form.inside && !ENGINE_KITS.open) throw notOpen();
-  const m = obj(v, "manifest", ["schema", "kind", "model", "chip", "runtime", "systems", "needs", "made_from", "inputs", "answers", "judged", "check", "serve", ...(form.inside ? ["engine"] : [])], ["guesser", "second", "machine", "number", "cli_from", ...ELSEWHERE, ...PAPERS], ["inputs_in", "engine"]);
+  const m = obj(v, "manifest", ["schema", "kind", "model", "chip", "runtime", "systems", "needs", "made_from", "inputs", "answers", "judged", "check", "serve", ...(form.inside ? ["engine"] : [])], ["guesser", "second", "machine", "number", "cli_from", "converted_copy", ...ELSEWHERE, ...PAPERS], ["inputs_in", "engine"]);
   const chip = obj(m.chip, "chip", ["maker", "name", "target", "count"]);
   const runtime = obj(m.runtime, "runtime", ["name", "version", "image", "packages"]), answers = obj(m.answers, "answers", ["grade"], ["sets"]);
-  const seen = seenName(Object(m.judged)), judged = obj(m.judged, "judged", ["word", "beside", "gain_at_least", seen, "settings_gain", "asked", "outside", "load", "measured"], ["rival", "by", "stock_is", "stock_without", "slowest"], ["inputs_in", "gain_seen", "gain_middle"]), check = obj(m.check, "check", ["full_s", "quick_s", "memory_bytes", "chip_alone"]);
+  const seen = seenName(Object(m.judged)), judged = obj(m.judged, "judged", ["word", "beside", "gain_at_least", seen, "settings_gain", "asked", "outside", "load", "measured"], ["rival", "by", "stock_is", "stock_without", "slowest"], ["inputs_in", "gain_seen", "gain_middle"]), check = obj(m.check, "check", ["full_s", "quick_s", "chip_alone"], ["memory_bytes", "takes"]);
+  const takes = check.takes === undefined ? undefined : list(check.takes, "check.takes", 0, 32)
+    .map(v => text(v, "check.takes", /^(?:--)?[a-z][a-z0-9_-]{0,39}$/).replace(/^--/, ""));
+  if (takes && new Set(takes).size !== takes.length) throw bad("check.takes");
   const inputs = m.inputs === null ? null : inputsOf(m.inputs);
   if (form.inputs !== (inputs !== null)) throw bad("inputs");
+  const converted_copy = measuredCopy(m.converted_copy);
   const out: StepManifest = {
+    ...(converted_copy && { converted_copy }),
     kind,
     model: modelOf(m.model, manifest.files),
     chip: { maker: text(chip.maker, "chip.maker", NAME), name: text(chip.name, "chip.name", CHIP), target: text(chip.target, "chip.target", TARGET), count: whole(chip.count, "chip.count", 1, 64) },
@@ -292,8 +302,8 @@ function read(dir: string, manifest: StepList): StepManifest {
     tied: false,
     machine: machineOf(m.machine),
     made_from: m.made_from === null ? null : madeFrom(m.made_from, manifest.files),
-    check: { full_s: check.full_s === null ? null : whole(check.full_s, "check", 1, 86_400), quick_s: whole(check.quick_s, "check", 1, 86_400), memory_bytes: check.memory_bytes === null ? null : whole(check.memory_bytes, "check", 0, 2 ** 50),
-      chip_alone: check.chip_alone === null || typeof check.chip_alone === "boolean" ? check.chip_alone : (() => { throw bad("check"); })(), sounds: false, rows: false },
+    check: { full_s: check.full_s === null ? null : whole(check.full_s, "check", 1, 86_400), quick_s: whole(check.quick_s, "check", 1, 86_400), memory_bytes: check.memory_bytes == null ? null : whole(check.memory_bytes, "check", 0, 2 ** 50),
+      chip_alone: check.chip_alone === null || typeof check.chip_alone === "boolean" ? check.chip_alone : (() => { throw bad("check"); })(), ...(takes && { takes }), sounds: false, rows: false },
     serve: null, engine: null, second: readSecond(m.second) ?? null, papers: papersOf(m, inputs, () => padsAway(dir, manifest.files, inputs)),
   };
   if (m.second != null && out.second === null) throw bad("second");
@@ -361,9 +371,24 @@ export const inputsWords = (inputs: readonly StepInput[]): string => {
  * since a person can take ours away, so what a Python needs is named. Neither: in their own.
  */
 export interface UseIn { use_python?: string; use_needs?: string }
-/** What the person's own Python needs to use it, as the kit's own page says it: the kit's folder comes last, so that no file in it stands before a module of theirs. The two folders are quoted as Python reads them. The first line says which Python they are for, where that is not theirs (UseIn). */
+/**
+ * Each kit's one file is loaded by its own path and under a name of its own. By "import use" Python would hand a second kit in the same
+ * program the first one's, and with it the wrong model's answers. So no folder of a kit is searched for modules either.
+ */
+export const loadLines = (dir: string): string[] => ["    from importlib import util",
+  `    kit = util.spec_from_file_location(${JSON.stringify(`kit_${(/[^\\/]+(?=[\\/]*$)/.exec(dir)?.[0] ?? "").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "one"}`)}, ${JSON.stringify(`${dir}/use.py`)})`,
+  "    use = util.module_from_spec(kit)",
+  "    kit.loader.exec_module(use)"];
+/** What the person's own Python needs to use it. The two folders are quoted as Python reads them. The first line says which Python they are for, where that is not theirs (UseIn). */
 export const useLines = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]): string[] =>
-  [...(at.use_python !== undefined ? [`# in this Python: ${at.use_python}`] : at.use_needs !== undefined ? [`# in a Python that has ${at.use_needs}`] : []), `import sys; sys.path.append(${JSON.stringify(dir)})`, "import use", `model = use.load(${JSON.stringify(model)})`, `out = model(${callOf(called)})`];
+  [...(at.use_python !== undefined ? [`# in this Python: ${at.use_python}`] : at.use_needs !== undefined ? [`# in a Python that has ${at.use_needs}`] : []),
+    "import os",
+    'if os.environ.get("RIGHTNOW_KIT") == "off":',
+    "    model = load_original()  # Keep your existing model loader here",
+    "else:",
+    ...loadLines(dir),
+    `    model = use.load(${JSON.stringify(model)})`,
+    `out = model(${callOf(called)})`];
 export const useHead = (at: UseIn): string => at.use_python !== undefined ? useFromOwnPython() : at.use_needs !== undefined ? useLikeOwnPython() : "Use it from your own program, in the Python that its check ran in:";
 export const OTHER_SIZES = "Any other type or size goes to the original: right, no faster.";
 
@@ -391,7 +416,7 @@ export const AFTER_CHECK_THERE = "These are the lines for the person's own progr
  * Said with those lines, for a coding agent alone. They are a change in the person's own code: the agent shows it, the
  * person's own test tries it, and the person decides. A kit is never put into a program by this CLI or by an agent alone.
  */
-export const USE_STEP = "Show the person data.use as an ordinary change in their own program, as a diff, with data.way_back beside it. With their yes, make the change and run the same ten calls again that were timed before the run, or their own test where there were none. Say both times and how many answers agree. Whether it stays is their decision. For this, start or stop no server, move no traffic and change nothing in their Python.";
+export const USE_STEP = "Show the person data.use as an ordinary change in their own program, as a diff, with data.way_back beside it. Use their existing model loader in place of load_original(). With their yes, make the change and run the same ten calls again that were timed before the run, or their own test where there were none. Say both times and how many answers agree. Whether it stays is their decision. For this, start or stop no server, move no traffic and change nothing in their Python.";
 /** The same for a program: the lines, the Python they are for, what to do with them and the way back. */
 export const useData = (dir: string, model: string, at: UseIn = {}, called?: readonly Called[]) => ({ use: useLines(dir, model, at, called), ...at, use_step: USE_STEP, way_back: BACK.call });
 

@@ -152,9 +152,12 @@ const STOPPED_WORDS: Readonly<Record<NonNullable<AgentWhy["stopped"]>, string | 
   time: "The run's time was over.",
   you: null, see_end: null, ours: null,
 };
+/** The run may have had more to try, and no check was left for it. */
+const CHECKS_USED = "We stopped because every check of this run was used.";
+export const checksUsed = (d: { submissions?: number | null; submissions_most?: number | null }): boolean => !!d.submissions && d.submissions === d.submissions_most;
 const KIND_WORDS: Readonly<Record<Kind, string>> = { removed: "work removed", fused: "kernels fused", written: "new kernel", numbers: "number format", serving: "serving", settings: "settings" };
 const RESULT_WORDS: Readonly<Record<WhyResult, string>> = {
-  faster: "faster, not checked", slower: "slower, not checked", differs: "answers outside your rule", broke: "did not run",
+  faster: "faster, not checked", slower: "slower, not checked", differs: "answers did not pass", broke: "did not run",
   kept: "kept", settings_only: "settings alone give as much", no_gain: "checked, no gain confirmed", answers: "checked, answers did not pass",
   failed: "did not run on a fresh machine", ours: "the check broke off on our side",
 };
@@ -205,12 +208,12 @@ export const whyRows = (w: AgentWhy | undefined, gain?: { parts?: GainParts; tim
 /** The judge's own rule, as the run's page says it. Without it a middle figure above 1 beside "no gain" reads as a contradiction. */
 export const COUNTS = "A version counts when surely faster, with nothing else clearly slower.";
 /** The sentences under an ended run. `gain`: a gain is told, and an engine that is ahead has already made it smaller. `counts`: every version was simply not enough (EndWords). `beside`: the speeds that the longer list of tries shows. */
-export function whySay(d: { why?: AgentWhy; left_out?: LeftOut; ahead?: EngineAhead[] }, gain: boolean, counts = false, beside: readonly (number | undefined)[] = []): string[] {
+export function whySay(d: { why?: AgentWhy; left_out?: LeftOut; ahead?: EngineAhead[]; submissions?: number | null; submissions_most?: number | null }, gain: boolean, counts = false, beside: readonly (number | undefined)[] = [], endExplained = false): string[] {
   const w = d.why ?? {}, apart = w.original?.apart, left = (whose: "ours" | "buyer"): string =>
     LEFT_OUT.flatMap(x => (x !== "other" && d.left_out?.[x] === whose ? [LEFT_OUT_WORDS[x]] : [])).join(", ");
   return [
     counts && [w.best?.times, ...(w.best?.by === "judge" ? w.loads ?? [] : []).map(x => x.times), ...(w.tried ?? []).map(x => x.times), ...beside].some(x => cutTimes(x ?? 0) > 1) ? COUNTS : null,
-    w.stopped ? STOPPED_WORDS[w.stopped] : null,
+    w.stopped === "done" && !gain && checksUsed(d) ? CHECKS_USED : w.stopped && !endExplained ? STOPPED_WORDS[w.stopped] : null,
     w.kinds?.length ? `What our versions changed: ${w.kinds.map(x => KIND_WORDS[x]).join(", ")}.` : null,
     // Said a little too wide and never too narrow: a smaller gain could not be seen.
     apart === undefined ? null : `The original's own repeats lay ${n(Math.ceil(apart * 1_000 - 1e-6) / 10)}% apart.${apart > 0 ? " A gain smaller than this could not be seen." : ""}`,

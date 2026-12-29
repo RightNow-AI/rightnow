@@ -364,6 +364,7 @@ function passedText(plans: readonly Plan[]): string | null {
   return names.length ? `${list(names)} ${one ? "lies" : "lie"} in the project that you are in, so this test does not start ${one ? "it" : "them"}. To test with ${one ? "it" : "them"}, run the same command from a folder outside this project.` : null;
 }
 
+const NO_GPU_READ = "No GPU was read here. If this computer has one, check its driver, then test again.";
 /** On Windows the compilers of the chips' makers build with Microsoft's own. */
 const HOST = "On Windows they need Microsoft's C++ compiler too, and this shell finds no cl.exe. Install Visual Studio Build Tools with its C++ part, open its developer prompt and run this test there.";
 
@@ -378,10 +379,10 @@ function verdict(all: readonly Language[], left: readonly Row[], noHost: boolean
       : all.some(l => l.state !== "not_found") ? "No kernel ran on this chip here with every answer right. Each language says why."
       : "No language for a GPU was found here.",
     ...(wrong.length ? [`Do not rely on ${names(wrong)} here: answers were wrong.`] : []),
-    ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : unbuilt.length ? [`${names(unbuilt)} ${unbuilt.length === 1 ? "is" : "are"} here and could not build a kernel.`, ...(noHost ? [HOST] : [])]
+    ...(left.length ? [`Not tested yet: ${names(left)}.`] : own.length ? [] : unbuilt.length ? [`${names(unbuilt)} ${unbuilt.length === 1 ? "is" : "are"} here and could not build a kernel.`, ...(!site.gpu ? [site.unread?.join(" ") ?? NO_GPU_READ] : noHost ? [HOST] : [])]
       : site.unread ? [site.unread.join(" ")]
       : passed ? []
-      : !site.gpu ? ["No GPU was read here. If this computer has one, install its driver and the compiler of its maker, then test again."]
+      : !site.gpu ? [NO_GPU_READ]
       : ["Before another test, install the compiler of the chip's maker."]),
     ...(own.length ? ["That is what an optimization needs from a chip. It says nothing about how much faster a model gets."] : []),
     ...(passed ? [passed] : []),

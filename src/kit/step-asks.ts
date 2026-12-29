@@ -1,3 +1,5 @@
+import PAGE_DATA from "./step-page.json" with { type: "json" };
+
 /**
  * What a good server refuses, asked of the kit's own server at every start, before anybody is told that it is ready. Words
  * cannot say what a loader or a compiled file does inside an engine, and the engine on this machine can be another one than
@@ -30,6 +32,12 @@ export interface ServerAsk {
   text?: string;
 }
 const PORT = "{port}";
+/**
+ * What every browser sends beside a page's own site (its Origin), so that a server cannot tell an ask of the list from a real
+ * page by what is missing: data, the same that RightNow's own check sends. Where the page's site is the one that is asked
+ * (its Host) the site says "same-origin", else "cross-site". An ask that names one of these itself keeps its own.
+ */
+export const PAGE = PAGE_DATA as { headers: Readonly<Record<string, string>>; site: { header: string; same: string; other: string } };
 /** How each header begins by which a page of another site gets to read an answer, a refusal too. */
 const LETS_READ = "access-control-";
 const ANSWER_MAX = 1024 * 1024, HEARD = 4096;
@@ -87,6 +95,10 @@ async function one(base: string, ask: ServerAsk, signal: AbortSignal | undefined
     const kind = ask.type !== undefined ? ask.type : raw === null ? "" : laid?.type ?? "application/json", head = new Headers();
     if (kind !== "") head.set("content-type", kind);
     for (const [k, v] of says) head.set(k, v.replaceAll(PORT, port));
+    if (page) {
+      const site = (head.get("origin") ?? "").split("://")[1]?.split("/")[0]?.toLowerCase(), asked = (head.get("host") ?? `${url.hostname}:${port}`).toLowerCase();
+      for (const [k, v] of [...Object.entries(PAGE.headers), [PAGE.site.header, site === asked ? PAGE.site.same : PAGE.site.other] as const]) if (!head.has(k)) head.set(k, v);
+    }
     return fetch(base + ask.path, { method: ask.method, redirect: "manual", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs), ...(raw !== null && { body: raw }), headers: head });
   };
   const text = async (r: Response): Promise<unknown> => {

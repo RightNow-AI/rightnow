@@ -8,7 +8,7 @@ import { runChild } from "../core/child.ts";
 import { firstOnPath, isSystemProgram, personsProgram, systemHome, systemPath, systemProgram, type Look } from "../core/programs.ts";
 import { homeMask } from "../core/files.ts";
 import { GB } from "../core/size.ts";
-import { ALL_GPUS, closedToday, IN_WINDOWS, MAC_TODAY, macToday, sharedGpuFile, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
+import { ALL_GPUS, closedToday, containerShare, IN_WINDOWS, kitsOn, MAC_TODAY, macToday, nameOf, sharedGpuFile, systemHere, WINDOWS_DRIVE, WSL_ROAD, WSL_UNREAD, WSL_USE } from "../own/able.ts";
 import { homeSpace } from "../own/road.ts";
 import { AMD_PICKS, NVIDIA_PICKS } from "./gpu-languages.ts";
 import { readDriverFiles, runtimeSays, sureName, type FilesRead } from "./driver-files.ts";
@@ -38,14 +38,14 @@ export interface Check {
 }
 
 /**
- * A check's grade. A false state fails, except systemd (serve never needs it), the home disk guide and the checks
+ * A check's grade. A false state fails, except systemd (serve never needs it), the home disk guide, the compiler and the checks
  * on rightnow itself. An unknown state warns, and so do a reachable GPU whose use was not
  * read or that is in use (warm and verify need a GPU that is not), and running as root.
  */
 export function gradeOf(c: Omit<Check, "result">, gpusRead: boolean, busy: number): Grade {
   if (c.id === "systemd") return "pass";
   if (c.state === "unknown") return "warn";
-  if (c.state === "false") return c.id === "disk" || CLI_CHECK_IDS.has(c.id) ? "warn" : "fail";
+  if (c.state === "false") return c.id === "disk" || c.id === "compiler" || CLI_CHECK_IDS.has(c.id) ? "warn" : "fail";
   if (c.id === "gpu" && (!gpusRead || busy > 0)) return "warn";
   if (c.id === "user" && c.value === "root") return "warn";
   return "pass";
@@ -292,7 +292,9 @@ const none = (v: string | undefined): boolean => /^\[?(?:N\/A|Not Supported)\]?$
 /** This computer's memory as Linux says it: all of it in GiB, 0 where it says nothing, and what is available of it in MiB, null where it does not say that. */
 async function computerMemory(run: Run): Promise<{ whole: number; available: number | null }> {
   const said = await ask(run, ["cat", "/proc/meminfo"], 5_000), kb = (name: string) => (said.ok ? new RegExp(`^${name}:\\s+(\\d{1,15}) kB\\s*$`, "m").exec(said.out)?.[1] : undefined), available = kb("MemAvailable");
-  return { whole: capacity(kb("MemTotal"), 1024 ** 2), available: available === undefined ? null : Math.floor(Number(available) / 1024) };
+  const whole = capacity(kb("MemTotal"), 1024 ** 2), free = available === undefined ? null : Math.floor(Number(available) / 1024), share = containerShare();
+  // Such a GPU takes its memory from the computer, and in a container no more of it than the container may have.
+  return { whole: share?.memory && whole ? Math.min(whole, Math.max(1, capacity(share.memory, 1024 ** 3))) : whole, available: free !== null && share?.free != null ? Math.min(free, Math.floor(share.free / 1024 ** 2)) : free };
 }
 // Local matching only. The aggregate report never includes a list of device identities.
 const inventory = new WeakMap<Gpu, readonly Card[]>();
@@ -678,7 +680,7 @@ export function hidesGpus(gpu: Gpu | null, env: Readonly<Record<string, string |
   const picks = gpu?.vendor === "nvidia" ? NVIDIA_PICKS : gpu?.vendor === "amd" || (gpu && lending) ? AMD_PICKS : [];
   return picks.find(name => env[name] !== undefined && (gpu!.count > 1 || (lending && env[name]!.trim() !== "0") || /^\s*(?:-\d+)?\s*(?:,|$)/.test(env[name]!)));
 }
-/** Where nothing can be lent (shut), it names no lending. It gives no number of its own: which GPU the setting hides is not known here, and the one it named could be that very one. */
+/** Where nothing can be lent (shut), it names no lending. It gives no number of its own: which GPU the setting hides is not known here, and the one it named could be that very one. One GPU beside WALL_CHECK is shut too: that line says the lending with its condition. */
 export const hidesSays = (name: string, count?: number, shut = false): string => count === 1 ? `We see this GPU despite ${name}.${shut ? "" : " connect can lend it."}` : `We see all GPUs despite ${name}.${shut ? "" : " Lend one: connect --gpus NUMBER."}`;
 /** The same for a program: closed words and a number, nothing that a tool printed. */
 export const unreadData = (r: Pick<Report, "gpu_driver" | "gpu_without_driver" | "gpu_tool">): object => ({ ...(r.gpu_without_driver && { gpu_without_driver: r.gpu_without_driver }), ...(r.gpu_driver && { gpu_driver: r.gpu_driver }), ...(r.gpu_tool && { gpu_tool: r.gpu_tool }) });
@@ -1084,11 +1086,12 @@ export async function doctor(run: Run = runNamed, booted: () => boolean = system
     linux && preferred === undefined ? readPython(run) : null,
   ]);
   if (gpu?.vendor === "nvidia" && addressing) gpu.addressing_mode = addressing;
-  checks.push({ id: "os", state: linux ? "true" : "false", value: platform, why: linux ? `${WSL_ROAD.open && inside ? IN_WINDOWS : "Linux"}.` : "Serving a kit needs Linux. Traces and status work here." });
+  const kits = linux || kitsOn(system.system, system.arch);
+  checks.push({ id: "os", state: kits ? "true" : "false", value: platform, why: kits ? `${WSL_ROAD.open && inside ? IN_WINDOWS : nameOf(linux ? "linux" : system.system)}.` : "Serving a kit needs Linux. Traces and status work here." });
   const gpus = measured, busy = gpus?.filter((g) => g.busy).map((g) => g.index) ?? [];
   const closed = closedToday(system, gpu?.vendor), said = closed ? closed.says.join(" ") : "", also = closed && !closed.reason.startsWith("root_") ? ` ${said}` : "";
   const setting = hidesGpus(gpu, env);
-  const use = `${!gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use."}${inside ? ` ${WSL_USE}` : ""}${setting ? ` ${hidesSays(setting, gpu?.count, !!closed)}` : ""}` +
+  const use = `${!gpus ? "" : busy.length ? ` In use (it may be serving): GPU ${busy.join(", ")}.` : " None is in use."}${inside ? ` ${WSL_USE}` : ""}${setting ? ` ${hidesSays(setting, gpu?.count, !!closed || gpu?.count === 1)}` : ""}` +
     (gpu && gpu.count > 1 && files !== null && sharedGpuFile(`${files}/dev`) ? ` ${ALL_GPUS}` : "");
   const memory = `${gpu?.memory_gb ? `${gpu.memory_gb} GB ${gpu.shared ? "shared with the computer" : "each"}` : "Memory unread"}${gpu?.virtual ? ", a virtual chip" : gpu?.chip_word ? `, type ${gpu.chip_word}` : ""}`;
   const advice = gpu ? null : unreadAdvice(unread, true, !!system.container, env.PATH, inside);

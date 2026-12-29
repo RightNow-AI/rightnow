@@ -5,11 +5,15 @@ import { GATED } from "./signature.ts";
  * the dashboard and the mails (kernel-words.v2, why_exact_1222). The JSON keeps the word. Where it is missing or not known
  * here, the older word's sentence stands, and nothing is guessed.
  */
+export const MISSING_MODEL = "Model not found on Hugging Face, or private.";
+export const COMPARE_MODEL = "Compare the name with its Hugging Face page. To open a private page, sign in to Hugging Face.";
+export const MODEL_STEP = MISSING_MODEL + " " + COMPARE_MODEL;
+
 const WORDS = {
   gpu_kind_not_offered: { fact: "This run needs another GPU type.", step: "Choose another GPU type." },
   // An engine's own word and three of Hugging Face, each said once RightNow sends it.
   engine_not_offered: { fact: "This run does not take this engine.", step: "Check again without naming an engine. RightNow picks one, and the run's page names it." },
-  model_not_found: { fact: "Hugging Face has no model with this name.", step: "Check the name." },
+  model_not_found: { fact: MISSING_MODEL, step: COMPARE_MODEL },
   revision_not_found: { fact: "Hugging Face has no such revision of this model.", step: "Check the revision." },
   hub_unanswered: { fact: "Hugging Face did not answer.", step: "Try again in a minute." },
   gpu_count_not_offered: { fact: "This run needs another number of GPUs.", step: "Choose another count." },
@@ -17,7 +21,7 @@ const WORDS = {
   weights_do_not_fit: { fact: "This model's weights do not fit on these GPUs.", step: "Choose more GPU memory or a smaller model." },
   size_over_limit: { fact: "This model is too large for this setup.", step: "Try a smaller model." },
   gated_model: GATED.exact,
-  private_or_missing: { fact: "This model may be missing or restricted.", step: "Check its name and revision." },
+  private_or_missing: { fact: MISSING_MODEL, step: COMPARE_MODEL },
   no_root_config: { fact: "This repository has no config.json file at its top level.", step: "Choose the repository with the whole model if there is one, or another model." },
   kind_not_run: { fact: "No run of this model can start today.", step: "Choose another model." },
   custom_code: { fact: "This model needs its own Python code, and a run loads no code from a repository.", step: "Choose another model." },

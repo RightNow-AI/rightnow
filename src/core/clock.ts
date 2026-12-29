@@ -58,6 +58,13 @@ export function whenHere(utc: string | number, now = Date.now()): string {
   return personsScreen() ? shortTime(at, now) : `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 
+/** The hour and the day of one moment apart, for a sentence that names one of them or both. By the same clock as whenHere. */
+export function hourAndDay(utc: string): { hour: string; day: string } {
+  const d = new Date(utc), here = personsScreen(), pad = (n: number): string => String(n).padStart(2, "0");
+  return { hour: here ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : `${d.toISOString().slice(11, 16)} UTC`,
+    day: d.toLocaleDateString("en-GB", { day: "numeric", month: "long", ...(!here && { timeZone: "UTC" }) }) };
+}
+
 /** The same behind "on" or "at": an hour of today takes the second one. */
 export const onWhen = (utc: string, now = Date.now()): string => { const when = whenHere(utc, now); return `${/^\d\d:\d\d$/.test(when) ? "at" : "on"} ${when}`; };
 

@@ -1,27 +1,158 @@
-import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { upgradeAdvice } from "../api/client.ts";
 import type { Command } from "../commands.ts";
 import { bool, num, only } from "../core/args.ts";
 import { monoOf, realClock } from "../core/clock.ts";
 import { CliError, usage } from "../core/errors.ts";
-import { pathArg, positional } from "../core/files.ts";
-import { nextLine, nextStep, type Next } from "../core/output.ts";
+import { homeFolder, inHome, pathArg, positional } from "../core/files.ts";
+import { nextLine, nextStep, type Next, type Result } from "../core/output.ts";
 import { rows } from "../core/style.ts";
+import { ownPythonRoot } from "../own/road.ts";
 import { readingFigure, readVerifySnapshot } from "../verify/report.ts";
 import { observeDeploy, selectionOf, type DeployObservation, type DeployReader } from "./deploy-start.ts";
 import { kitHistory, modelOfKit, type Opened, type ShownModel } from "./history.ts";
-import { homeKit, readHome, type ModelRef } from "./home.ts";
+import { homeKit, kitFolder, readHome, type ModelRef } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
-import { detachedAlive, hasVerifyOut, kitOpensOnce, liveDetached, openAnyKit, partialVerifyCache, peekAnyKit, PRINT_V, processStart, readVerifyModel, selectedWorker, snapshotRevision, verifyClaimed, verifyOrigin, type LocalKit, type StepKit } from "./local.ts";
-import { MANIFEST_FILE } from "./pull.ts";
+import { detachedAlive, hasVerifyOut, kitOpensOnce, liveDetached, openAnyKit, partialVerifyCache, peekAnyKit, PRINT_V, processStart, readVerifyModel, recordedKitDirs, selectedWorker, snapshotRevision, verifyClaimed, verifyOrigin, type LocalKit, type StepKit } from "./local.ts";
+import { ID } from "./manifest.ts";
+import { foldersAboveSafe, privateFolder, SELF } from "./owner.ts";
+import { MANIFEST_FILE, SIGNATURE_FILE } from "./pull.ts";
 import { homeModelStatus, loadList, modelMatches, uncertainFolder } from "./run.ts";
 import { answerFigures, answerWords, lastAnswer } from "./step-check.ts";
+import { pythonKitFolder } from "./step-made.ts";
 import { askedWords, gradeWords, judgedOf, measuredWords, rivalWords, setWords } from "./step.ts";
-import { verifyWork } from "./uk.ts";
+import { verifyRoot, verifyWork, verifyWorkPrivate } from "./uk.ts";
 
 type Saved = { verdict: "verified"; started_utc: string; measured_loads?: number[] } | { verdict: "unknown" } | null;
 const sharedPath = (path: string) => process.platform === "win32" && /^[\\/]{2}/.test(path);
+
+/** A folder to look into. A person's own private group may write it, as most Linux systems make every new folder. */
+function localPlace(dir: string): boolean {
+  if (!isAbsolute(dir) || /^[\\/]{2}|[\p{C}\p{Zl}\p{Zp}]/u.test(dir) || resolve(dir) !== dir) return false;
+  try {
+    return foldersAboveSafe(dir, SELF) && realpathSync(dir) === dir;
+  } catch { return false; }
+}
+
+/** Check a kit's folder before even an unread row can show its name. Never follow a recorded link or share. */
+const ownLocalFolder = (dir: string): boolean => localPlace(dir) && privateFolder(dir, SELF);
+/**
+ * Whether only this person can change a kit's folder, for `rightnow uninstall` (leave-kits.ts), which deletes in it. The folder
+ * above can be reached over a link, as a home on another disk is. The kit's own folder is never one, and none lies on a network
+ * path. Windows has no owner bits here, so there it also has to lie in the person's own home.
+ */
+export function ownKitFolder(dir: string, env: Record<string, string | undefined> = process.env): boolean {
+  try {
+    const at = join(realpathSync(dirname(dir)), basename(dir));
+    return ownLocalFolder(at) && !/^[\\/]{2}/.test(realpathSync.native(at)) && (SELF.uid !== null || inHome(at, env));
+  } catch { return false; }
+}
+
+function namesIn(dir: string): string[] {
+  try { return readdirSync(dir).sort(); } catch { return []; }
+}
+
+/** Only pull's current folder, deploy's run homes and exact paths already kept by this account. `rightnow uninstall` looks here too (leave-kits.ts). */
+export function* localFolders(env: Record<string, string | undefined> = process.env, cwd = process.cwd()): Generator<string> {
+  const seen = new Set<string>(), home = homeFolder(env), root = join(home, "rightnow");
+  function* copy(dir: string, named = false): Generator<string> {
+    if (seen.has(dir) || !ownLocalFolder(dir)) return;
+    // Windows has no owner bits here. Keep even a damaged folder within this user's own home.
+    if (SELF.uid === null) {
+      const path = relative(home, dir);
+      if (isAbsolute(path) || path === ".." || path.startsWith(".." + sep)) return;
+    }
+    if (!named && !existsSync(join(dir, MANIFEST_FILE)) && !existsSync(join(dir, SIGNATURE_FILE))) return;
+    seen.add(dir);
+    yield dir;
+  }
+  function* pulled(at: string, names: string[]): Generator<string> {
+    let selection: ReturnType<typeof readHome> = null;
+    try { selection = readHome(at, "lookup"); } catch { /* A damaged home cannot name a folder. */ }
+    for (const name of names) {
+      if (!kitFolder(name)) continue;
+      yield* copy(join(at, name), selection?.current === name || selection?.previous === name);
+    }
+  }
+  if (localPlace(cwd)) {
+    yield* copy(cwd);
+    yield* pulled(cwd, namesIn(cwd));
+  }
+  if (localPlace(root)) {
+    const names = namesIn(root);
+    yield* pulled(root, names);
+    for (const run of names) {
+      if (!ID.test(run) || kitFolder(run)) continue;
+      const at = join(root, run);
+      if (localPlace(at)) yield* pulled(at, namesIn(at));
+    }
+  }
+  function* notes(at: string, names: string[], id?: string): Generator<string> {
+    for (const name of names) {
+      const note = pythonKitFolder(at, name, id);
+      if (note) yield* copy(note.dir, basename(note.dir) === "kit-" + note.id);
+    }
+  }
+  const python = ownPythonRoot(env);
+  if (python && ownLocalFolder(python)) yield* notes(python, namesIn(python));
+  const cache = verifyRoot(env);
+  if (!ownLocalFolder(cache)) return;
+  for (const id of namesIn(cache)) {
+    if (!ID.test(id) || !verifyWorkPrivate(id, env)) continue;
+    const work = verifyWork(id, env), names = namesIn(work);
+    for (const dir of recordedKitDirs(id, names, env)) yield* copy(dir, basename(dir) === "kit-" + id);
+    yield* notes(work, names, id);
+  }
+}
+
+/** A home can hold several copies. Match its running deploy to this folder without opening any model files. */
+function serving(kit: LocalKit, reader?: DeployReader): keyof typeof SERVING {
+  const kept = readVerifyModel(kit), pairs = new Map<string, "current">();
+  if (kept?.kit_origin === verifyOrigin(kit) && isAbsolute(kept.folder)) pairs.set(selectionOf(kit.dir, kept.folder), "current");
+  const seen = observeDeploy(kit.manifest.run_id, [kit.dir, dirname(kit.dir)], pairs, reader);
+  if (seen.state === "matched" && seen.folders) return "deploy_running";
+  return seen.state === "not_recorded" ? "not_recorded" : "unconfirmed";
+}
+
+const SERVING = { deploy_running: "deploy running", not_recorded: "no recorded server", unconfirmed: "serving unconfirmed" };
+/** An answer over MCP or under --json stays short enough to be read whole, also where the folders have long names. */
+const LIST_MOST = 10, LIST_BYTES = 5_500;
+
+async function localKits(keys: typeof KIT_KEYS, reader: DeployReader | undefined, json: boolean): Promise<Result> {
+  const kits: Record<string, unknown>[] = [], lines: string[] = [];
+  let more = false;
+  for (const dir of localFolders()) {
+    if (json && (kits.length === LIST_MOST || Buffer.byteLength(JSON.stringify(kits)) > LIST_BYTES)) { more = true; break; }
+    const place = { kit_dir: dir, kit_dir_local: true }, arg = { name: "dir", value: dir };
+    let opened: Opened | undefined;
+    try {
+      if (existsSync(join(dir, MANIFEST_FILE))) opened = await openAnyKit(dir, keys);
+    } catch { /* Never show a repair hint, path or identity from a damaged kit. */ }
+    if (!ownLocalFolder(dir)) continue;
+    if (!opened) {
+      const line = nextLine(nextStep(["kit", "check"], arg));
+      kits.push({ ...place, state: "unread", line });
+      lines.push("This kit could not be read.", "  " + line);
+      continue;
+    }
+    const kit = opened.step ?? opened.kit, { run_id, kit_id, order } = kit.manifest;
+    if (kit.dir !== dir) continue;
+    const model = modelOfKit(opened).model ?? opened.kit?.uk.model ?? null;
+    const name = !model ? "model unknown" : "alias" in model ? "selection " + model.alias : model.repo;
+    const gpu_type = opened.step ? opened.step.step.chip.target : opened.kit.uk.fit.gpu;
+    // A step kit's own server leaves no deploy record, so nothing here says whether it runs. One without a server has none.
+    const running = !opened.step ? serving(opened.kit, reader) : opened.step.step.serve || opened.step.step.engine ? "unconfirmed" : null;
+    const line = nextLine(nextStep(["kit", "status"], arg)), short_id = run_id.slice(0, 8);
+    kits.push({ ...place, state: "read", run_id, short_id, kit_id, model, gpu_name: order.gpu_name, gpu_type, serving: running, line });
+    lines.push(`${short_id}  ${name}  ${order.gpu_name} (${gpu_type})${running ? "  " + SERVING[running] : ""}`, "  " + line);
+  }
+  const data = { kits, more, service_checked: false, fresh_verification: false };
+  if (kits.length) return { command: "kit status", data, text: lines.join("\n") };
+  // The runs of a workspace are listed only after a yes, so an agent gets the question and never a next step.
+  const runs = nextStep(["runs"], null), message = "No kits were found in this folder or in ~/rightnow. For one in another folder: rightnow kit status KIT_DIR";
+  return { command: "kit status", data: { ...data, message, question: "May I list this workspace's runs to find one?" }, text: message + "\n" + nextLine(runs), ifYes: runs };
+}
 
 // Historical only. A recorded folder is usable only for the same signed copy
 // and home selection. Never adopt an old report, start a probe or send it.
@@ -201,12 +332,19 @@ function homeOfKit(kit: string): string | null {
 }
 const LONE = "No kit home names this kit folder, so it has no kit before it.";
 
+// This is the CLI's environment. A running program may have started with another one.
+function kitSetting(kit?: StepKit) {
+  const off = kit?.step.inputs && process.env.RIGHTNOW_KIT === "off";
+  const note = "RIGHTNOW_KIT=off is set here. The new lines load the original on restart.";
+  return off ? { data: { kit_off: true, kit_setting: note }, lines: [note] } : { data: {}, lines: [] };
+}
+
 export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Command {
   return {
     words: ["kit", "status"],
-    summary: "Read local kits and model metadata with permission. saved_check is historical. Null means absent, unknown means unconfirmed. No service or hardware probe, sign-in, download or switch.",
+    summary: "With permission, list local kits and recorded deploy processes or read one kit and its model metadata. saved_check is historical. Null means absent, unknown means unconfirmed. No service or hardware probe, sign-in, download or switch.",
     params: [
-      { name: "dir", type: "string", required: true, positional: true, description: "Kit home or folder. For progress use the exact downloaded kit_dir." },
+      { name: "dir", type: "string", positional: true, description: "Omit to list up to ten local kits. Check data.more for other kits. For details give a kit home or folder. For progress use the exact downloaded kit_dir." },
       { name: "progress", type: "boolean", description: "Ask separately. Check the Linux verification process for this exact kit. Omit history and process. This cannot confirm results, sharing or permission to retry." },
       { name: "history", type: "boolean", description: "With permission, list signed copies by creation time. Check history.partial for omissions. Other copies lack confirmed selection history." },
       { name: "process", type: "boolean", description: "Ask separately before comparing Linux deploy records and processes with the saved checks. Cannot confirm service, traffic or loaded files." },
@@ -228,6 +366,7 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
       if (pause !== undefined && io.waitCapS !== undefined && pause + 1 > io.waitCapS) {
         throw usage("The pause leaves too little time for this read.", "Wait outside this call. Keep the same folder.");
       }
+      if (p.words.length === 2 && !withHistory && !withProcess && !progress) return localKits(keys, reader, io.json || io.entry === "mcp");
       const dir = positional(p, 2, progress ? "kit folder" : "kit home");
       if (!dir.trim()) throw usage(progress ? "Name the exact kit folder." : "Name the kit home.");
       let root = resolve(pathArg(dir));
@@ -270,15 +409,15 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
             throw new CliError("kit_changed", "The kit folder changed.", "refused");
           }
           checkTime();
-          const check = found.step ? stepProgress(found.step) : checkProgress(found.kit);
+          const check = found.step ? stepProgress(found.step) : checkProgress(found.kit), setting = kitSetting(found.step);
           checkTime();
           const line = check.state === "matched" ? "A running process matches this kit's verification record. Elapsed time " + check.elapsed_s + " s."
             : check.state === "unsupported" ? "Checking a background verification process requires Linux."
             : "Could not confirm a running verification for this kit.";
           return {
             command: "kit status", data: { run_id: kit.manifest.run_id, kit_id: kit.manifest.kit_id,
-              verification_process: check, fresh_verification: false, service_checked: false },
-            text: [line, "This does not establish the result or whether it was shared. Do not start another check.",
+              verification_process: check, fresh_verification: false, service_checked: false, ...setting.data },
+            text: [line, ...setting.lines, "This does not establish the result or whether it was shared. Do not start another check.",
               "For the result, use kit verify --last with the original kit and model folders."].join("\n"),
           };
         }
@@ -292,13 +431,13 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
           if (pause !== undefined) await wait(pause);
           const opened = await openAnyKit(exact, keys), kit = opened.step ?? opened.kit;
           if (before && kit.manifest_sha256 !== before.manifest_sha256) throw new CliError("kit_changed", "The kit folder changed.", "refused");
-          const one = slot(opened);
+          const one = slot(opened), setting = kitSetting(one.kit);
           checkTime();
           const observation = withProcess ? observeDeploy(kit.manifest.run_id, [exact], new Map(), reader) : null;
           return {
             command: "kit status", data: { run_id: kit.manifest.run_id, in_home: false, current: null, previous: null, kit: one.kit ? one.step : one.sold, service_checked: false, fresh_verification: false,
-              ...(observation && { deploy_process: observation }) },
-            text: [`Kit folder of run ${kit.manifest.run_id}`, LONE, ...describe("This kit", one), ...(observation ? ["", ...describeProcess(observation, true), ...(one.kit ? [STEP_PROCESS] : [])] : []),
+              ...setting.data, ...(observation && { deploy_process: observation }) },
+            text: [`Kit folder of run ${kit.manifest.run_id}`, LONE, ...setting.lines, ...describe("This kit", one), ...(observation ? ["", ...describeProcess(observation, true), ...(one.kit ? [STEP_PROCESS] : [])] : []),
               "No new verification ran. Running services and hardware were not checked."].join("\n"),
           };
         }
@@ -351,11 +490,11 @@ export function kitStatusCommand(keys = KIT_KEYS, reader?: DeployReader): Comman
         const observation = withProcess ? observeDeploy(home.run_id, [canonical, selected.dir, ...(prior ? [prior.dir] : [])], pairs, reader) : null;
         if (realpathSync(root) !== canonical || JSON.stringify(readHome(root)) !== JSON.stringify(home)) throw invalid();
         checkTime();
-        const steps = !!current.kit || !!previous?.kit, newer = newerNext(root), shown = (s: Slot | null) => s && (s.kit ? s.step : s.sold);
+        const steps = !!current.kit || !!previous?.kit, newer = newerNext(root), shown = (s: Slot | null) => s && (s.kit ? s.step : s.sold), setting = kitSetting(current.kit);
         return {
           command: "kit status", data: { run_id: home.run_id, current: shown(current), previous: shown(previous), service_checked: false, fresh_verification: false,
-            ...(history && { history }), ...(observation && { deploy_process: observation }) },
-          text: ["Local kit selection for run " + home.run_id,
+            ...setting.data, ...(history && { history }), ...(observation && { deploy_process: observation }) },
+          text: ["Local kit selection for run " + home.run_id, ...setting.lines,
             ...(history ? describeHistory(history, current, previous) : [...describe("Current", current), "", ...describe("Previous", previous)]),
             ...(observation ? ["", ...describeProcess(observation), ...(steps ? [STEP_PROCESS] : [])] : []),
             "No new verification ran. Running services and hardware were not checked.",

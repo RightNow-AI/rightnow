@@ -1,5 +1,5 @@
 {
-  "version": "2.6.37",
+  "version": "2.6.39",
   "default_list": [
     "rightnow_version",
     "rightnow_doctor",
@@ -40,7 +40,7 @@
         "properties": {
           "for": {
             "type": "string",
-            "description": "Model ID: is this machine ready for it? Reads the local cache and no network."
+            "description": "Model ID: is this machine ready for it? No network."
           },
           "kit-dir": {
             "type": "string",
@@ -49,6 +49,10 @@
           "network": {
             "type": "boolean",
             "description": "Alone, probe addresses. No machine details."
+          },
+          "report": {
+            "type": "boolean",
+            "description": "Alone: a text for support, which the person reads first. Sends nothing."
           }
         },
         "dependentRequired": {
@@ -182,7 +186,7 @@
         "properties": {
           "model": {
             "type": "string",
-            "description": "ORG/NAME for from-brief when the server does not identify the repository. Only its digest is saved."
+            "description": "ORG/NAME for from-brief when the server names no repository. Only its digest is saved."
           },
           "gpu": {
             "type": "string",
@@ -274,7 +278,7 @@
     },
     {
       "name": "rightnow_models",
-      "description": "Record how a program calls one or more models. Checks availability online. Sends no model name or record. With new and program, write a Python file for your agent to review before use.",
+      "description": "Record how a program calls one or more models. Checks availability online. Sends no model name or record. With new and program, write a Python module and get four lines to use it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -284,7 +288,7 @@
           },
           "new": {
             "type": "string",
-            "description": "Record path, such as rightnow-models.json. The command writes rightnow_models.py beside it to make the record."
+            "description": "Record path, such as rightnow-models.json. The recorder beside it is rightnow_models.py by default. Use the import in data.lay."
           },
           "program": {
             "type": "string",
@@ -297,6 +301,10 @@
           "force": {
             "type": "boolean",
             "description": "Replace the files that are there. Only with the person's yes."
+          },
+          "check-with": {
+            "type": "string",
+            "description": "The check's settings. Keep it as next has it."
           }
         }
       },
@@ -337,7 +345,7 @@
           },
           "own": {
             "type": "boolean",
-            "description": "A run on your own computer: the whole way, from the first look to the kit. Use alone."
+            "description": "A run on your own computer: the whole way, from first look to kit. Alone or with part N."
           },
           "plan": {
             "type": "boolean",
@@ -764,11 +772,11 @@
           },
           "call": {
             "type": "string",
-            "description": "Absolute path to the model's call record, never its content. Give the full revision and name the GPU. Preview checks workspace online."
+            "description": "Absolute record path, never its content. Give the full revision. A check takes a GPU type or here. Preview checks workspace online."
           },
           "models": {
             "type": "string",
-            "description": "Absolute record path, never its content. List ORG/NAME@COMMIT entries separated by commas. Name one GPU type. Preview checks workspace online."
+            "description": "Absolute record path, never its content. Separate ORG/NAME@COMMIT entries with commas. A check takes one GPU type or here. Preview checks workspace online."
           },
           "record-sha256": {
             "type": "string",
@@ -885,7 +893,7 @@
     },
     {
       "name": "rightnow_check",
-      "description": "Set dry-run to true for a local preview of typed settings. Otherwise sends the model ID and settings to RightNow for fit by GPU. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the estimated run limit, and why a run cannot start. Creates no order. Use an ordinary sign-in for private checks.",
+      "description": "Set dry-run to true for a local preview of typed settings. Otherwise sends the model ID and settings to RightNow for fit by GPU. Ask first: a yes covers only the data.body shown, and a changed one is asked again. Shows At most, the most a run can cost, and why a run cannot start. Creates no order. Use an ordinary sign-in for private checks.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -895,7 +903,7 @@
           },
           "from-brief": {
             "type": "string",
-            "description": "Local brief file. Read the public catalog for missing settings. Typed values win. Never send the file."
+            "description": "Local brief file, never sent. The catalog fills the rest. Typed values win."
           },
           "revision": {
             "type": "string",
@@ -929,7 +937,7 @@
           },
           "today-gpu": {
             "type": "string",
-            "description": "The GPUs it ran on, kind:count (default the first gpu)."
+            "description": "kind:count it ran on (default: the first gpu)."
           },
           "today-engine": {
             "type": "string",
@@ -941,15 +949,15 @@
           },
           "focus": {
             "type": "string",
-            "description": "Up to five goals of the catalog, the most important first, as whole_answer,at_once:32. An aim, never a promise."
+            "description": "Up to five goals of the catalog, most important first, as whole_answer,at_once:32. An aim, never a promise."
           },
           "sizes": {
             "type": "string",
-            "description": "If offered, give sizes with percentages, as in length:512@80. rows:8 means eight inputs per call. No spaces after commas."
+            "description": "If offered, sizes with percentages, as length:512@80. rows:8 is eight inputs per call. No spaces."
           },
           "answers": {
             "type": "string",
-            "description": "If offered, how strictly the answers are held to the original's: identical, as_accurate or written. Start can change it."
+            "description": "If offered, how strictly answers are held to the original's: identical, as_accurate or written. Start can change it."
           },
           "shared-card": {
             "type": "string",
@@ -961,7 +969,7 @@
           },
           "usual-load": {
             "type": "integer",
-            "description": "Without a target, usual concurrent requests. On GPUs RightNow rents, count inputs per call if there is no text output.",
+            "description": "Without a target, the usual requests at once. Without text output on GPUs that RightNow rents, inputs per call.",
             "minimum": 1,
             "maximum": 1024
           },
@@ -975,7 +983,7 @@
           },
           "engine-version": {
             "type": "string",
-            "description": "Leave it out, as engine."
+            "description": "Only with engine."
           },
           "workspace": {
             "type": "string",
@@ -983,11 +991,11 @@
           },
           "call": {
             "type": "string",
-            "description": "Absolute path to the model's call record, never its content. Give the full revision and name the GPU. Preview checks workspace online."
+            "description": "Absolute record path, never its content. Give the full revision. A check takes a GPU type or here. Preview checks workspace online."
           },
           "models": {
             "type": "string",
-            "description": "Absolute record path, never its content. List ORG/NAME@COMMIT entries separated by commas. Name one GPU type. Preview checks workspace online."
+            "description": "Absolute record path, never its content. Separate ORG/NAME@COMMIT entries with commas. A check takes one GPU type or here. Preview checks workspace online."
           },
           "record-sha256": {
             "type": "string",
@@ -1027,7 +1035,7 @@
           },
           "dry-run": {
             "type": "boolean",
-            "description": "Typed data.body needs no sign-in. Omit yours-today. No fit or cost. Ask before sharing. Records need online checks. Only here reads GPUs.",
+            "description": "Typed data.body needs no sign-in. Omit yours-today. No fit or cost. Ask before sharing. Records need online checks. Only here, own and personal read GPUs.",
             "const": true
           }
         },
@@ -1190,11 +1198,11 @@
           },
           "wait": {
             "type": "boolean",
-            "description": "Default 50 s. Outside review, check if data.changed is false and data.settled is false. If so, call it again, for at most 10 minutes in all. Then end your turn."
+            "description": "Default 50 s. Outside review, if data.changed is false and data.settled is false, call it again, for at most 10 minutes in all. Then end your turn."
           },
           "timeout": {
             "type": "number",
-            "description": "By default, one call waits at most 50 s. More, to at most 600 s, only for a client that is known to wait so long.",
+            "description": "By default, one call waits at most 50 s. More, at most 600 s, only for a client known to wait so long.",
             "minimum": 1,
             "maximum": 600
           },
@@ -1274,7 +1282,7 @@
           },
           "expect-kit": {
             "type": "string",
-            "description": "Kit ID selected on the run. If it changed, stop and review the run."
+            "description": "The run's kit ID. If it changed, stop and review the run."
           },
           "refresh": {
             "type": "boolean",
@@ -1436,7 +1444,7 @@
         "properties": {
           "dir": {
             "type": "string",
-            "description": "Kit home, or a kit folder in it. For progress or warm-id, the exact data.kit_dir."
+            "description": "Omit for up to ten kits and data.more. For progress or warm-id, use data.kit_dir."
           },
           "progress": {
             "type": "boolean",
@@ -1461,10 +1469,7 @@
             "description": "Same connection and dir only. Warm-up status from data.poll.",
             "minLength": 1
           }
-        },
-        "required": [
-          "dir"
-        ]
+        }
       },
       "annotations": {
         "readOnlyHint": true,
@@ -1599,7 +1604,7 @@
           },
           "second": {
             "type": "string",
-            "description": "Only for a kit that names a second model (rightnow_kit_check says so): its folder."
+            "description": "The folder of a kit's second model, if rightnow_kit_check names one."
           }
         },
         "required": [
@@ -1659,11 +1664,11 @@
           },
           "second": {
             "type": "string",
-            "description": "Only for a kit that names a second model (rightnow_kit_check says so): its folder."
+            "description": "The folder of a kit's second model, if rightnow_kit_check names one."
           },
           "sounds": {
             "type": "string",
-            "description": "If rightnow_kit_check asks for recordings, a folder with one subfolder per language, such as en. Use 16-bit WAV files of at least two seconds. They never leave this machine or enter a report."
+            "description": "If rightnow_kit_check asks for recordings, a folder with one subfolder per language, such as en, of 16-bit WAV files of at least two seconds. They never leave this machine or enter a report."
           },
           "requests": {
             "type": "string",
@@ -1762,11 +1767,11 @@
           },
           "out": {
             "type": "string",
-            "description": "Absolute path of the file to write (default: beside the kit's folder). Never replaces one."
+            "description": "Absolute path to write (default: beside the kit's folder). Never replaces one."
           },
           "arch": {
             "type": "string",
-            "description": "Processor of that computer, where the kit does not name it (default x64).",
+            "description": "Processor of that computer, if the kit does not name it (default x64).",
             "enum": [
               "x64",
               "arm64"
@@ -1808,7 +1813,7 @@
           },
           "expect-kit": {
             "type": "string",
-            "description": "Kit ID selected on the run. If it changed, stop and review the run."
+            "description": "The run's kit ID. If it changed, stop and review the run."
           },
           "resume-kit": {
             "type": "string",

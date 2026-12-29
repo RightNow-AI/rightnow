@@ -22,7 +22,7 @@ function readPages(session: Session, now: number): OpenPage[] {
   try { all = store.readPages(session.env); } catch { return []; }
   const page = pageOf(session.env);
   return (Array.isArray(all) ? all.slice(-MOST) : []).filter((p: OpenPage | null): p is OpenPage => p !== null && typeof p === "object" && text(p.workspace, 200) &&
-    text(p.ask, 64) && text(p.attempt, 32) && validStartAttempt(p.attempt) && text(p.link, 2000) && page.test(p.link) && p.link.endsWith(`#start_ref=${startRef(p.attempt)}`) &&
+    text(p.ask, 64) && text(p.attempt, 32) && validStartAttempt(p.attempt) && text(p.link, 2000) && page.test(p.link) && p.link === registeredPage(addressOf(p.link), startRef(p.attempt)) &&
     typeof p.until_ms === "number" && p.until_ms > now);
 }
 
@@ -45,7 +45,9 @@ export async function keepPage(session: Session, page: OpenPage, now = Date.now(
 }
 
 /** The page of a link without the reference behind its #: two of the same address open with the same settings. */
-export const addressOf = (link: string): string => link.split("#")[0]!;
+export const addressOf = (link: string): string => link.replace(/([#&])start_ref=[0-9a-f]{32}$/, "");
+/** The address with that reference. The digest of a person's own files stands before it, as the page reads them. */
+export const registeredPage = (address: string, ref: string): string => `${address}${address.includes("#") ? "&" : "#"}start_ref=${ref}`;
 const SETTINGS = { answers: "the rule for the answers", sizes: "the sizes of the requests", focus: "the goals", at: "the usual number of requests at once", hours: "the hours in which the computer may be used" } as const;
 /** What the page of one link opens with differently, in words. */
 export function differs(a: string, b: string): string {

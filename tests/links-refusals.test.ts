@@ -129,6 +129,7 @@ afterAll(() => {
 });
 
 describe("an order whose first answer was lost", () => {
+  const FOR_OWNER = { for_owner: expect.stringContaining("I want to run org/model-7B on 1x b200. Approval alone costs nothing and starts no run.") };
   const ASK = ["optimize", "org/model-7B", "--gpu", "b200", "--count", "1", "--workspace", "studio"];
   const QUOTED = { id: ORDER, state: "quoted", unquoted: null, gain_state: "measured", waiting_on: "payment", run_minutes: 120,
     pay_url: `https://www.rightnowai.co/dashboard/ws_b/optimizations/${ORDER}`, run_url: `https://www.rightnowai.co/dashboard/ws_b/optimizations/${ORDER}`,
@@ -220,8 +221,10 @@ describe("an order whose first answer was lost", () => {
         const said = JSON.stringify(rows);
         expect(r.code, said).toBe(4);
         expect(r.doc.error?.code, said).toBe("insufficient_scope");
-        expect(r.doc.error?.data, said).toBeUndefined();
-        expect(r.doc.data, said).toBeUndefined();
+        // Only the words for the owner, made of what was asked here. No order stands in them.
+        expect(r.doc.error?.data, said).toEqual(FOR_OWNER);
+        expect(r.doc.data, said).toEqual(FOR_OWNER);
+        expect(r.out, said).not.toMatch(new RegExp(`${ORDER}|run_other01`));
         expect(r.doc.human, said).toBeUndefined();
         expect(r.doc.error?.hint, said).toContain("rightnow login --request --workspace studio --json");
         expect(r.out, said).not.toContain("already_asked");
@@ -263,7 +266,8 @@ describe("an order whose first answer was lost", () => {
       api.orderAnswer = { status: 403, body: { error: { code: "insufficient_scope", data: { order_id: "../../etc" } } } };
       const bad = await cli([...ASK, "--json"]);
       expect(bad.code).toBe(4);
-      expect(bad.doc.error?.data).toBeUndefined();
+      expect(bad.doc.error?.data).toEqual(FOR_OWNER);
+      expect(bad.out).not.toContain("etc");
     } finally {
       api.orderAnswer = null;
       api.runListMore = [];

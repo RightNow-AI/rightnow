@@ -271,7 +271,8 @@ describe("the shapes every command shares", () => {
     // npm's binary (npx's cache, a Node version's folder, pnpm's store) is named by the command npm installs.
     expect(selfBin("/home/u/.npm/_npx/0a1b/node_modules/@rightnowai/cli-linux-x64/bin/rightnow")).toBe("rightnow");
     expect(selfBin("/home/u/.nvm/versions/node/v22.11.0/lib/node_modules/@rightnowai/cli/node_modules/@rightnowai/cli-linux-x64/bin/rightnow")).toBe("rightnow");
-    expect(selfBin("C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@rightnowai\\cli-windows-x64\\bin\\rightnow.exe")).toBe("rightnow");
+    // PowerShell takes npm's own script for the plain name, and refuses it by its default rule.
+    expect(selfBin("C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@rightnowai\\cli-windows-x64\\bin\\rightnow.exe")).toBe("rightnow.cmd");
     expect(selfBin("/usr/local/bin/bun")).toBe("rightnow");
     expect(selfBin("/usr/bin/node")).toBe("rightnow");
     expect(selfBin()).toBe("rightnow"); // these tests run under bun
@@ -283,7 +284,7 @@ describe("the shapes every command shares", () => {
       for (const path of ["/usr/lib/node_modules/@rightnowai/cli-linux-x64/bin/rightnow", "/home/u/.npm/_npx/0a1b/node_modules/@rightnowai/cli-darwin-arm64/bin/rightnow",
         "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@rightnowai\\cli-windows-x64\\bin\\rightnow.exe"]) {
         at(path);
-        expect(nextStep(["prepare"], null, { gpu: "here" }).argv[0], path).toBe("rightnow");
+        expect(nextStep(["prepare"], null, { gpu: "here" }).argv[0], path).toBe(path.endsWith(".exe") ? "rightnow.cmd" : "rightnow");
       }
       at("/home/u/.local/bin/rightnow"); // our installer's own copy, which a host can allow by its path
       expect(nextStep(["prepare"], null, { gpu: "here" }).argv[0]).toBe("/home/u/.local/bin/rightnow");
@@ -1773,7 +1774,7 @@ describe("a long step says it runs, can be stopped from outside, and a failure c
 
   test("kit verify never suggests a fresh deploy to check GPU availability", () => {
     const verify = KIT_COMMANDS.find((c) => c.words.join(" ") === "kit verify")!;
-    expect(verify.summary).toContain("Use a GPU that is not serving.");
+    expect(verify.summary).toContain("Use an idle GPU for times.");
     expect(verify.summary).not.toContain("rightnow deploy RUN");
   });
 

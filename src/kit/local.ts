@@ -26,7 +26,7 @@ import { gpuUuid, heldOnly, inventoryIncludes, selectedGpu, toolLeft, type GpuUs
 import { hfRoots } from "../machine/hf.ts";
 import { HOME_FILE, kitFolder, pullBeside, resolveKitDir } from "./home.ts";
 import { LOG_MAX, type KitWatch } from "./on.ts";
-import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, SELF, type Entry, type Owner } from "./owner.ts";
+import { foldersAboveSafe, homeFileUnsafe, kitAboveUnsafe, kitFolderUnsafe, onlyMine, privateFolder, SELF, type Entry, type Owner } from "./owner.ts";
 import { MANIFEST_FILE, passingRefusal, sha256File, SIGNATURE_FILE } from "./pull.ts";
 import { verifyCrashed } from "./report.ts";
 import { ensureServeCache, ensureVerifyWork, KIT_SCHEMAS, KIT_SCHEMA_V2, PROGRAM_FILES, readUkKit, RESULT_NAMES, serveCache, UK_MANIFEST, verifyRoot, verifyWork, verifyWorkPrivate, type ServeCache, type UkKit, type VerifyRef } from "./uk.ts";
@@ -796,7 +796,10 @@ export function readDetached(kitId: VerifyRef, env: Env = process.env, owner: Ow
 }
 
 function workerRecord(ref: VerifyRef, name: string, env: Env, owner: Owner): Detached | null {
-  const f = workFile(ref, name, env, owner);
+  return readWorker(workFile(ref, name, env, owner));
+}
+
+function readWorker(f: { path: string; size: number } | null): Detached | null {
   if (!f || f.size > RECORD_MAX) return null;
   let r: Record<string, unknown>;
   try {
@@ -824,6 +827,23 @@ function workerRecord(ref: VerifyRef, name: string, env: Env, owner: Owner): Det
     ...(typeof r.warm_ref === "string" && /^(home|copy|update)\.[a-f0-9]{64}$/.test(r.warm_ref) ? { warm_ref: r.warm_ref } : {}),
     ...(r.by === "update" ? { by: "update" as const } : r.consumed_by === "update" ? { consumed_by: "update" as const } : {}),
   };
+}
+
+/** Locations only. A finished launch can still name a copy, but says nothing about what is running. */
+export function* recordedKitDirs(id: string, names: string[], env: Env = process.env): Generator<string> {
+  if (!ID.test(id) || !verifyWorkPrivate(id, env)) return;
+  const work = verifyWork(id, env);
+  for (const name of [DETACH_RECORD, DETACH_ACTIVE, ...names.filter(n => /^copy-[a-f0-9]{64}$/.test(n))]) {
+    const copy = name.startsWith("copy-"), folder = copy ? join(work, name) : work;
+    if (copy && !privateFolder(folder, SELF)) continue;
+    const path = join(folder, copy ? DETACH_RECORD : name);
+    try {
+      const st = lstatSync(path);
+      if (!st.isFile() || !onlyMine(st, SELF) || st.nlink !== 1) continue;
+      const dir = readWorker({ path, size: st.size })?.kit_dir;
+      if (dir) yield dir;
+    } catch { /* Absent or unreadable record. */ }
+  }
 }
 
 /** Written whole beside its final name, then renamed over it (mode 0600), so a reader never sees half of it. */

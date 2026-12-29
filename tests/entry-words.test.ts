@@ -35,15 +35,22 @@ afterAll(() => {
 });
 
 describe("a command under another name", () => {
-  test("upgrade points to the CLI instructions and says what rightnow update takes", async () => {
-    for (const word of ["upgrade", "self-update"]) {
-      const r = await cli(word, "--human");
-      expect(r.code).toBe(2);
-      expect(r.flat).toContain("rightnow version --human");
-      expect(r.flat).toContain("rightnow update takes a newer kit.");
-      expect(r.flat).not.toMatch(/curl |irm |install\.ps1|install\.sh/);
-      expect(r.err).not.toContain("Did you mean: rightnow update");
-    }
+  test("self-update points to the CLI instructions and says what rightnow update takes", async () => {
+    const r = await cli("self-update", "--human");
+    expect(r.code).toBe(2);
+    expect(r.flat).toContain("rightnow version --human");
+    expect(r.flat).toContain("rightnow update takes a newer kit.");
+    expect(r.flat).not.toMatch(/curl |irm |install\.ps1|install\.sh/);
+    expect(r.err).not.toContain("Did you mean: rightnow update");
+  });
+
+  test("upgrade is a command of its own: it shows the line, says what rightnow update takes, and installs nothing without a person", async () => {
+    const r = await cli("upgrade", "--human");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("This upgrades the RightNow CLI. rightnow update is for a kit.");
+    const doc = JSON.parse((await cli("upgrade", "--json")).out);
+    expect(doc).toMatchObject({ ok: true, exit: 0, data: { ran: false, next_step: "Show the person the install line. Only they run it." } });
+    expect(r.out).toContain(doc.data.install);
   });
 
   test("ls, list, status and ps point at runs, and auth, signin and sign-in at login", async () => {

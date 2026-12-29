@@ -6,6 +6,7 @@ import { commandLine } from "./core/output.ts";
 import { isSystemProgram } from "./core/programs.ts";
 import { enginePythons } from "./machine/doctor.ts";
 import { pythonFiles } from "./machine/python-files.ts";
+import { keepsRoot } from "./own/road.ts";
 
 /**
  * How the line that gets a model (hfLine, core/packages.ts) starts here. RightNow fetches no weights: the person does, with Hugging Face's own
@@ -54,13 +55,16 @@ export function laidPython(env: Env, home: (env: Env) => string = homeFolder): s
   try { const root = join(home(env), ".rightnow", "python"); return readdirSync(root).toSorted().map(name => join(root, name, "python", "bin", "python3")).findLast(p => existsSync(p)) ?? null; } catch { return null; }
 }
 /** The first Python here that holds the command: the one that a kit's programs start with, then the ones behind the engines on PATH. Where neither does and no `hf` is here by its name, the one that a run of theirs left here. */
-export async function hfStart(env: Env, signal?: AbortSignal, holds: typeof hfHere = hfHere): Promise<HfStart> {
+export async function hfStart(env: Env, signal?: AbortSignal, holds: typeof hfHere = hfHere, keeps: typeof keepsRoot = keepsRoot): Promise<HfStart> {
   for (const python of new Set([pythonOf(env), ...enginePythons(env.PATH ?? "")])) {
     const start = python === null ? null : await holds({ python, env, signal });
     if (start !== null) return { start, help: null };
   }
   if (Bun.which("hf", { PATH: env.PATH ?? "" })) return { start: "hf", help: null };
-  const laid = laidPython(env), start = laid === null ? null : await holds({ python: laid, env, signal });
+  const laid = laidPython(env), kept = laid === null ? null : keeps(env);
+  // Root neither starts that one nor reads a line that would. It reads why, with the step, and the other way to the command.
+  if (kept) return { start: HF_ELSEWHERE.start, help: `${kept.message} ${kept.hint!.replace(/^Nothing was started\. /, "")}\n${HF_FROM}` };
+  const start = laid === null ? null : await holds({ python: laid, env, signal });
   return start === null ? HF_ELSEWHERE : { start, help: null };
 }
 

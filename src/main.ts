@@ -2,7 +2,7 @@
 import "./core/first-act.ts";
 import { refreshesSettled, signInHere } from "./auth/session.ts";
 import { withOneUser } from "./auth/store.ts";
-import { allHelp, COMMANDS, commandHelp, environmentHelp, find, firstHelp, focusedHelp, groupHelp, groupInOrder, groupOf, firstAnswer, helpResult, MCP_HELP, mcpHelpSubject, offerStands, selectedHelp, shellVersion, versionData, withUsage } from "./commands.ts";
+import { allHelp, COMMANDS, commandHelp, environmentHelp, find, focusedHelp, groupInOrder, groupOf, groupResult, firstAnswer, MCP_HELP, mcpData, offerStands, selectedHelp, shellVersion, shortHelp, topHelp, versionData, withUsage } from "./commands.ts";
 import { jsonByItself } from "./core/agent.ts";
 import { homeHere } from "./home.ts";
 import { INTERACTIVE, screensAsked, withScreens } from "./interactive.ts";
@@ -20,6 +20,8 @@ import { marks } from "./core/style.ts";
 import { saysWhenSlow } from "./core/slow.ts";
 import { saysWhileWaiting } from "./core/agent-wait.ts";
 import { DETACHED_ENV } from "./kit/local.ts";
+import { startsHeld, startWords } from "./kit/step-job.ts";
+import { noteError } from "./last-errors.ts";
 import { ID } from "./kit/manifest.ts";
 import { settleNetwork } from "./core/network-env.ts";
 import { heldToNpm } from "./core/npm-program.ts";
@@ -33,22 +35,23 @@ import { readerGone } from "./core/stderr.ts";
 import { afterDocument, appendDocument, waitForOutput, writeDocument, writeLogPage } from "./core/stdout.ts";
 
 /** `rightnow mcp --help` and `rightnow help mcp`: the same Usage, Options and Example shape as every command's help. --json keeps its own document. */
-function mcpHelp(mcpMode: McpMode = "full"): Result {
-  const { summary, params } = mcpHelpSubject(mcpMode);
-  const text = commandHelp(MCP_HELP, undefined, { mcpMode });
-  return { command: "mcp", data: { name: "mcp", summary, flags: params.map(({ name, description }) => ({ name, description })) }, text };
+function mcpHelp(mcpMode: McpMode = "full", whole = false): Result {
+  return { command: "mcp", data: mcpData(mcpMode, whole), text: (whole ? commandHelp : shortHelp)(MCP_HELP, undefined, { mcpMode }) };
 }
 
-/** Help for `rightnow help <words>`: the first screen, everything (all), one command, mcp, or the commands under `kit` or `trace`. null when the words name none. */
-function helpOf(words: readonly string[]): Result | null {
-  if (words.length === 0 || (words.length === 1 && words[0] === "help")) return helpResult(COMMANDS, firstHelp());
+/**
+ * Help for `rightnow help <words>`: the first screen, everything (all), one command, mcp, or the commands under `kit` or `trace`.
+ * null when the words name none. With --all nothing is left out: every option of the command in full, and of the very form of
+ * it that the flags name (`rightnow help check --dry-run --all`).
+ */
+function helpOf(words: readonly string[], head: readonly string[] = [], whole?: Parsed): Result | null {
+  if (words.length === 0 || (words.length === 1 && words[0] === "help")) return whole ? allHelp() : topHelp();
   if (words.length === 1 && words[0] === "all") return allHelp();
-  if (words.length === 1 && words[0] === "mcp") return mcpHelp();
+  if (words.length === 1 && words[0] === "mcp") return mcpHelp((["run-only", "plan-only", "read-only", "version-only"] as const).find(mode => whole?.flags.has(mode)), !!whole);
   if (words.length === 1 && words[0] === "environment") return environmentHelp();
   const hit = find(words);
-  if (hit && hit.used === words.length) return helpResult([hit.cmd], commandHelp(hit.cmd));
-  const group = words.length === 1 ? groupOf(words[0]!) : [];
-  return group.length ? helpResult(group, groupHelp(words[0]!)) : null;
+  if (hit && hit.used === words.length) return focusedHelp(hit.cmd, whole && selectedHelp(hit.cmd, head, { ...whole, words: [...words] }), !!whole);
+  return words.length === 1 && groupOf(words[0]!).length ? groupResult(words[0]!, !!whole) : null;
 }
 
 const localExample = (example: string) => helpExample(example, process.stderr.isTTY === true);
@@ -121,7 +124,7 @@ function notACommand(words: readonly string[], own: boolean, helpRequest = false
       { person: helpRequest && command ? localHelp(command) : person, ...(next && !helpRequest ? { next } : {}) },
     );
   if (group.length === 0) {
-    const other = helpRequest && (head === "upgrade" || head === "self-update")
+    const other = helpRequest && head === "self-update"
       ? { command: "version", person: "Try: rightnow version --help" }
       : otherWord(head ?? "", second, own, localExample) ?? underGroup(head ?? "");
     const heads = [...new Set([...COMMANDS.map((c) => c.words[0]!), "mcp", "help"])];
@@ -453,22 +456,26 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
       return typeof next === "number" ? next : onPersonsScreen(flagsIn(next), () => answer(next, next, false, false, false, json, io, interrupts));
     }
     // `rightnow`, `rightnow --help` and `rightnow --json` are asked for help. The whole list only where help was asked for.
-    if (asked(head, "help") || head.includes("-h")) return emit(io, helpResult(COMMANDS, firstHelp()));
+    if (asked(head, "help") || head.includes("-h")) return emit(io, topHelp());
     const plain = firstAnswer(io.json && offerStands());
     // Nobody is taken for a person here. Whoever is one reads how to say it, once.
     return emit(io, argv.length === 0 && editorTerminal(io, process.env) && !screensAsked() ? { ...plain, text: `${plain.text}\n\n${fitHint(INTERACTIVE.asks, Math.min(80, process.stdout.columns ?? 80))}` } : plain);
   }
   if (first === "help") {
-    // help reads its words and --json, --human and --help: any other flag is refused, as every command refuses one.
+    // help reads its words and --json, --human, --help and --all: any other flag is refused, as every command refuses one.
+    // With --all it also reads the flags of the command named, which choose the form of its help.
     try {
-      const p = parse(argv, new Set(["json", "human", "help"]));
+      const whole = asked(head, "all"), named = whole ? wordsPast(head, ANY_BOOLEAN).slice(1) : [];
+      const of = named[0] === "mcp" ? { params: MCP_HELP.params, booleans: MCP_FLAGS } : find(named)?.cmd;
+      const p = parse(argv, new Set(["json", "human", "help", "all", ...(whole ? of?.booleans ?? [] : [])]));
       bool(p, "json");
       bool(p, "human");
       p.flags.delete("json");
       p.flags.delete("human");
-      only(p, []);
+      bool(p, "all");
+      only(p, ["all", ...(whole ? of?.params.map(f => f.name) ?? [] : [])]);
       if (p.rest.length) throw nothingAfterEnd("rightnow help", "Run `rightnow --help` for the list.");
-      const r = helpOf(p.words.slice(1));
+      const r = helpOf(p.words.slice(1), head, whole ? p : undefined);
       return r ? emit(io, r) : emitError(io, "help", notACommand(p.words.slice(1), personHere(io, process.env), true));
     } catch (e) {
       return emitError(io, "help", e instanceof CliError ? e : describeUnexpected(e));
@@ -664,7 +671,10 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
     const workspace = parsed?.flags.get("workspace");
     const terminal = !io.json && io.tty?.out === true && io.tty.err === true;
     if (e instanceof CliError) await withSide(e, { signal: io.signal });
-    return emitError(io, name, forOrder(e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed) : describeUnexpected(e),
+    const shown = e instanceof CliError ? withUsage(e, found.cmd, selectedHelp(found.cmd, head, parsed), parsed) : describeUnexpected(e);
+    // For rightnow doctor --report: the closed code and the command's own words, on this computer alone. A test's own call notes nothing.
+    if (import.meta.main) noteError(shown.code, found.cmd.words.join(" "));
+    return emitError(io, name, forOrder(shown,
       found.cmd.words, typeof workspace === "string" ? workspace : undefined, parsed?.flags, terminal, io.json ? {} : withProfile(profile, () => signInHere())));
   } finally {
     // A full pipe can still hold the only reply. Keep the original handlers through cleanup
@@ -675,13 +685,18 @@ async function answer(argv: readonly string[], head: readonly string[], afterEnd
 }
 
 
-if (import.meta.main) {
+// On Windows this same program starts a kit's server once a job holds it (kit/step-job.ts), and then does nothing else.
+const startsServer = import.meta.main && startsHeld(Bun.argv);
+if (startsServer) void startWords();
+if (import.meta.main && !startsServer) {
   closeOwnConsole();
   // The CLI a detached verify runs as (kit verify --detach) has no terminal to lose: a hangup does not stop it.
   if (process.env[DETACHED_ENV] === "1") process.on("SIGHUP", () => {});
   // The sign-in keeper (login --json, RIGHTNOW_LOGIN_KEEPER) waits on the browser the same way: the terminal that
   // started it may close, and the sign-in keeps waiting until it is approved or it expires.
   if (process.env.RIGHTNOW_LOGIN_KEEPER === "1") process.on("SIGHUP", () => {});
+  // The program that lends this computer after its call ended (own/keeper.ts) goes on without a terminal, as its question said.
+  if (process.env.RIGHTNOW_LEND_KEEPER) process.on("SIGHUP", () => {});
   // A token refresh under way is let finish before the process ends (kit/report.ts, auth/session.ts): its answer was
   // already printed, and the rotated refresh token is saved.
   const end = (code: number) => settled().then(() => finish(code));

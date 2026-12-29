@@ -221,7 +221,7 @@ describe("the human block's shape", () => {
   test("each block carries one sentence for the person, word for word, and a pay block names its run", () => {
     // Only a computer where a page can open says so. Elsewhere the line names the address and the code that come instead.
     const said = (env: Record<string, string>, o: Record<string, true> = {}) => signInSay(nextStep(["login"], null, o), env), only = "Press Authorize only if you asked me for this just now.";
-    expect(said({ RIGHTNOW_NO_BROWSER: "1" })).toBe(`You get an address now and a code to enter there. ${only}`);
+    expect(said({ RIGHTNOW_NO_BROWSER: "1" })).toBe(`You get an address and a code. ${only}`);
     expect(said({ SSH_TTY: "/dev/pts/0" })).toBe(said({}, { device: true }));
     expect(said({ RIGHTNOW_NO_BROWSER: "1" })).toBe(said({}, { device: true }));
     expect(said({}, { "no-browser": true })).toBe(`You get an address to open now. ${only}`);
@@ -300,10 +300,11 @@ describe("sign-in through the binary", () => {
   test("whoami while signed out hands the agent a sign_in block; a refused RIGHTNOW_TOKEN gets none", async () => {
     const r = await cli(freshConfig(), ["whoami", "--json"]);
     expect(r.code).toBe(4);
-    expect(r.doc.human).toEqual({ action: "sign_in", say: expect.stringContaining("Press Authorize only if you asked me for this just now."), wait_command: "rightnow login --json" });
-    // A code sign-in is shown as its human.say, the one link the CLI prints, never the link that carries the code.
-    expect(r.doc.error?.hint).toContain("with next, run it unchanged in the same turn. Without next, follow data.next_step");
-    expect(r.doc.error?.hint).not.toContain("verification_uri_complete");
+    expect(r.doc.human).toEqual({ action: "sign_in", say: expect.stringContaining("Press Authorize only if you asked me for this just now.") });
+    // The line stands once, in next. What follows it is said by the sign-in's own answer.
+    expect(r.doc.error?.hint).toBe("Say human.say, then run next.");
+    expect(r.doc.next?.map(n => n.argv.join(" "))).toEqual(["rightnow login --json"]);
+    expect(JSON.stringify(r.doc).split("login").length).toBe(3);
     // No sign-in here replaces a RIGHTNOW_TOKEN, so nothing sends the person to sign in.
     const fixed = await cli({ ...freshConfig(), RIGHTNOW_TOKEN: "at_not_a_live_token_000" }, ["whoami", "--json"]);
     expect(fixed.code).toBe(4);

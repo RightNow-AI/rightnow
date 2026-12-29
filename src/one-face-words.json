@@ -1,0 +1,1475 @@
+{
+  "form": 1,
+  "names": [
+    "day_utc",
+    "files",
+    "gb",
+    "given_gb",
+    "gpus",
+    "lacks_gb",
+    "most",
+    "numbers",
+    "requests",
+    "until_utc"
+  ],
+  "words": {
+    "because.access_too_short": {
+      "fact": "Your access ends before this model is copied.",
+      "next": "Connect Hugging Face again, then check again.",
+      "step": "settings"
+    },
+    "because.call_function": {
+      "fact": "We cannot replay the function that this call used.",
+      "next": "Record a call to the model's own forward function.",
+      "step": "record"
+    },
+    "because.call_inputs": {
+      "fact": "The kit cannot take the inputs of this call.",
+      "next": "Record a call with plain numbers and tensors.",
+      "step": "record"
+    },
+    "because.call_not_taken": {
+      "fact": "We cannot take a recorded call right now.",
+      "next": "Try again later, or start without the recorded call.",
+      "step": "check_again"
+    },
+    "because.closed_space": {
+      "fact": "A run cannot start on this computer yet: it cannot keep your files apart from our tests.",
+      "next": "Connect another Linux computer with an NVIDIA GPU.",
+      "step": "this_computer"
+    },
+    "because.closed_space_plain": {
+      "fact": "This run cannot start at the moment.",
+      "next": "Connect another Linux computer with an NVIDIA GPU.",
+      "step": "this_computer"
+    },
+    "because.count_many": {
+      "fact": "This setup cannot use the number of GPUs you chose.",
+      "next": "Choose {gpus} GPUs for this run.",
+      "step": "change_setup"
+    },
+    "because.count_one": {
+      "fact": "This setup cannot use the number of GPUs you chose.",
+      "next": "Choose {gpus} GPU for this run.",
+      "step": "change_setup"
+    },
+    "because.count_waits": {
+      "fact": "We cannot start this run on this number of GPUs now.",
+      "next": "The pricing page lists the GPUs that can take a run.",
+      "step": "prices"
+    },
+    "because.disk": {
+      "fact": "This disk has too little room for the run.",
+      "next": "Free up space on this computer, then check again.",
+      "step": "this_computer"
+    },
+    "because.disk_free": {
+      "fact": "A run needs {gb} GB of this computer's disk.",
+      "next": "Free {lacks_gb} GB on this computer, then check again.",
+      "step": "this_computer"
+    },
+    "because.disk_lent": {
+      "fact": "This run needs {gb} GB of disk.",
+      "next": "Lend it again with rightnow connect --disk-gb {gb} on that computer.",
+      "step": "this_computer"
+    },
+    "because.drawer_files_too_large": {
+      "fact": "The files for our test questions are too large for us to read.",
+      "next": "Check the model's files, then check again.",
+      "step": "check_again"
+    },
+    "because.engine_named": {
+      "fact": "This run cannot use that engine.",
+      "next": "Leave out the engine's name, then check again.",
+      "step": "check_again"
+    },
+    "because.fewer_bits": {
+      "fact": "These weights already use fewer bits.",
+      "next": "Check the original model, it is free.",
+      "step": "check_model"
+    },
+    "because.films": {
+      "fact": "This model may take video.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.gated": {
+      "fact": "This model asks for an approval on its page, and today we read models open to everybody.",
+      "next": "Check an open version of it, it is free.",
+      "step": "check_model"
+    },
+    "because.gated_held": {
+      "fact": "Models that ask for an approval are not read at this moment.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.gated_plain": {
+      "fact": "This run cannot start at the moment.",
+      "next": "Check an open version of it, it is free.",
+      "step": "check_model"
+    },
+    "because.gated_signed": {
+      "fact": "Your approval for this model is kept, and nothing else is left to do.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.gpu_in_list": {
+      "fact": "The list writes this GPU another way.",
+      "next": "Check again with the GPU name shown in the list.",
+      "step": "check_again"
+    },
+    "because.gpu_waits": {
+      "fact": "We cannot start a run on this GPU now.",
+      "next": "The pricing page lists the GPUs that can take a run.",
+      "step": "prices"
+    },
+    "because.hub_waits": {
+      "fact": "Hugging Face did not answer.",
+      "next": "Check again in a minute, it is free.",
+      "step": "check_again"
+    },
+    "because.large_answers": {
+      "fact": "This model may return a large answer.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.load_many": {
+      "fact": "This setup cannot take that many requests at once.",
+      "next": "Choose {requests} requests at once, or fewer.",
+      "step": "change_setup"
+    },
+    "because.load_one": {
+      "fact": "This setup cannot take that many requests at once.",
+      "next": "Choose {requests} request at once.",
+      "step": "change_setup"
+    },
+    "because.makers_form": {
+      "fact": "A run cannot read these files.",
+      "next": "Try a version in the standard Hugging Face format.",
+      "step": "check_model"
+    },
+    "because.maps_out": {
+      "fact": "This model may return images or points.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.may_not_fit": {
+      "fact": "We could not confirm that this model fits.",
+      "next": "Choose a larger GPU for this run.",
+      "step": "change_setup"
+    },
+    "because.model_too_large": {
+      "fact": "This model is larger than a run can take.",
+      "next": "Check a smaller version of it, it is free.",
+      "step": "check_model"
+    },
+    "because.model_waits": {
+      "fact": "We could not prepare this model for a run.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.new_today": {
+      "fact": "The day's runs for new customers are taken.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.new_today_until": {
+      "fact": "The day's runs for new customers are taken.",
+      "next": "New ones start from {until_utc} on {day_utc}.",
+      "step": "wait_until"
+    },
+    "because.no_config": {
+      "fact": "This repository has no config file at the top level.",
+      "next": "Check the original model, it is free.",
+      "step": "check_model"
+    },
+    "because.no_figure": {
+      "fact": "This GPU has no price here.",
+      "next": "The pricing page lists the GPUs that can take a run.",
+      "step": "prices"
+    },
+    "because.no_request": {
+      "fact": "We could not identify the inputs of this model.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.no_safetensors": {
+      "fact": "This model has no weights in safetensors.",
+      "next": "Check the original model, it is free.",
+      "step": "check_model"
+    },
+    "because.no_such_version": {
+      "fact": "This model has no version by that name.",
+      "next": "Leave out the version, then check again.",
+      "step": "check_again"
+    },
+    "because.not_found": {
+      "fact": "We could not find this model. It may be private.",
+      "next": "Check the spelling of the model's name.",
+      "step": "check_model"
+    },
+    "because.not_here": {
+      "fact": "This run cannot start at the moment.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.not_known": {
+      "fact": "We do not know if we can build a kit for this GPU.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.not_reached": {
+      "fact": "We cannot build a kit for this GPU.",
+      "next": "The pricing page lists the GPUs that can take a run.",
+      "step": "prices"
+    },
+    "because.not_reached_unlisted": {
+      "fact": "We cannot build a kit for this GPU right now.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.not_rented": {
+      "fact": "We have no GPU of this type to rent.",
+      "next": "If you have one, check this model on your own GPUs.",
+      "step": "other_place"
+    },
+    "because.old_cards": {
+      "fact": "We cannot build a kit for this GPU.",
+      "next": "Use a GPU that its maker still supports.",
+      "step": "change_setup"
+    },
+    "because.original_shut": {
+      "fact": "We do not open packed files, and their original cannot start either.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.other_count": {
+      "fact": "This setup cannot use the number of GPUs you chose.",
+      "next": "Choose another number of GPUs.",
+      "step": "change_setup"
+    },
+    "because.other_makers": {
+      "fact": "We cannot start a run on this GPU now.",
+      "next": "Connect a Linux computer with an NVIDIA GPU.",
+      "step": "this_computer"
+    },
+    "because.our_gpus": {
+      "fact": "Runs on our GPUs are coming soon.",
+      "next": "Run it on a GPU of your own. One that you rent counts too.",
+      "step": "this_computer"
+    },
+    "because.our_side": {
+      "fact": "The last runs ended early on our side.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.our_side_until": {
+      "fact": "The last runs ended early on our side.",
+      "next": "You can start again from {until_utc} on {day_utc}.",
+      "step": "wait_until"
+    },
+    "because.ours_closed": {
+      "fact": "Runs on our GPUs are coming soon.",
+      "next": "Run it on a GPU of your own. One that you rent counts too.",
+      "step": "this_computer"
+    },
+    "because.own_closed": {
+      "fact": "New runs on your own GPUs are paused on our side.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.own_code": {
+      "fact": "This model brings a program of its own, and we do not run other people's programs.",
+      "next": "Check a version of it in the Hugging Face library's own form.",
+      "step": "check_model"
+    },
+    "because.own_code_plain": {
+      "fact": "This run cannot start at the moment.",
+      "next": "Check a version of it in the Hugging Face library's own form.",
+      "step": "check_model"
+    },
+    "because.own_day": {
+      "fact": "Your runs have reached your daily limit.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.own_day_until": {
+      "fact": "Your runs have reached your daily limit.",
+      "next": "You can start again from {until_utc} on {day_utc}.",
+      "step": "wait_until"
+    },
+    "because.own_files": {
+      "fact": "Runs with files from your own computer are closed.",
+      "next": "Use the public model by its name.",
+      "step": "check_model"
+    },
+    "because.parts": {
+      "fact": "This model has several parts.",
+      "next": "Check a part that has a model page of its own.",
+      "step": "check_model"
+    },
+    "because.personal_own": {
+      "fact": "A personal run is always on your own GPUs.",
+      "next": "Use your own GPUs for this run.",
+      "step": "other_place"
+    },
+    "because.pickle": {
+      "fact": "The weights of this model are in the .bin form, which can run code: we read safetensors.",
+      "next": "Check a version of it with safetensors, it is free.",
+      "step": "check_model"
+    },
+    "because.pickle_plain": {
+      "fact": "This run cannot start at the moment.",
+      "next": "Check a version of it with safetensors, it is free.",
+      "step": "check_model"
+    },
+    "because.picture_size": {
+      "fact": "This model names no single picture size.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.private": {
+      "fact": "This model is private, and we read public models today.",
+      "next": "Check a public model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.private_plain": {
+      "fact": "This run cannot start at the moment.",
+      "next": "Check a public model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.processors": {
+      "fact": "A run on your own GPUs needs Linux and an NVIDIA GPU.",
+      "next": "Connect a Linux computer with an NVIDIA GPU.",
+      "step": "this_computer"
+    },
+    "because.request_too_large": {
+      "fact": "One request is larger than this setup can take.",
+      "next": "Choose a smaller size for a request.",
+      "step": "change_setup"
+    },
+    "because.rows": {
+      "fact": "This model may return a list of objects.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.same_answers": {
+      "fact": "This model has no option for identical answers.",
+      "next": "Choose another rule for the answers.",
+      "step": "change_setup"
+    },
+    "because.sounds": {
+      "fact": "This model may take sound.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.starts_closed": {
+      "fact": "New runs are paused on our side.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "because.systems": {
+      "fact": "A run on your own GPUs needs Linux and an NVIDIA GPU.",
+      "next": "Connect a Linux computer with an NVIDIA GPU.",
+      "step": "this_computer"
+    },
+    "because.text_read": {
+      "fact": "This model may read text.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "because.too_large": {
+      "fact": "This run is too large for this GPU.",
+      "next": "Choose a larger GPU, fewer requests at once, or a smaller model.",
+      "step": "change_setup"
+    },
+    "because.too_large_for_accurate": {
+      "fact": "Your inputs are too large for this promise today.",
+      "next": "Choose identical answers, or send smaller inputs.",
+      "step": "change_setup"
+    },
+    "because.too_long": {
+      "fact": "This run may take longer than we allow.",
+      "next": "Choose a faster GPU, or a smaller model.",
+      "step": "change_setup"
+    },
+    "because.too_many_at_once": {
+      "fact": "This setup cannot take that many requests at once.",
+      "next": "Choose fewer requests at once.",
+      "step": "change_setup"
+    },
+    "because.unread": {
+      "fact": "We could not read the files that a run needs.",
+      "next": "Check the files on the model's page, then check again.",
+      "step": "check_again"
+    },
+    "because.updating": {
+      "fact": "New runs on your own GPUs are paused on our side.",
+      "next": "Check again soon, it is free.",
+      "step": "check_again"
+    },
+    "because.updating_until": {
+      "fact": "New runs on your own GPUs are paused on our side.",
+      "next": "They open again at {until_utc}.",
+      "step": "wait_until"
+    },
+    "because.way_again": {
+      "fact": "This call has not given the same answer twice yet.",
+      "next": "Let your coding agent record it again.",
+      "step": "record"
+    },
+    "because.way_answer": {
+      "fact": "One answer of this call has {numbers} numbers. Our test takes up to {most}.",
+      "next": "Record a call with a smaller answer.",
+      "step": "record"
+    },
+    "because.way_answer_over": {
+      "fact": "One answer of this call has over {numbers} numbers. Our test takes up to {most}.",
+      "next": "Record a call with a smaller answer.",
+      "step": "record"
+    },
+    "because.way_call_inputs": {
+      "fact": "Some calls leave out an input that others send.",
+      "next": "Record calls that all send the same inputs.",
+      "step": "record"
+    },
+    "because.way_few_requests": {
+      "fact": "The inputs of this call allow too few different requests for our test.",
+      "next": "Record a call with inputs that can vary more.",
+      "step": "record"
+    },
+    "because.way_form": {
+      "fact": "Our program on your computer does not play this form of call yet.",
+      "next": "Let your coding agent record another real call of this model.",
+      "step": "record"
+    },
+    "because.way_held": {
+      "fact": "A fault on our side keeps us from making a kit for calls like this one today.",
+      "next": "Check again tomorrow. Nothing was charged.",
+      "step": "check_again"
+    },
+    "because.way_held_later": {
+      "fact": "A fault on our side keeps us from making a kit for a call like this one.",
+      "next": "Check again later. Nothing was charged.",
+      "step": "check_again"
+    },
+    "because.way_large_request": {
+      "fact": "Your inputs are too large for a run today.",
+      "next": "Send smaller inputs, or check again later.",
+      "step": "record"
+    },
+    "because.way_many": {
+      "fact": "This call hands over more inputs or sizes than one kit can hold.",
+      "next": "Record a call with fewer inputs or sizes.",
+      "step": "record"
+    },
+    "because.way_range_held": {
+      "fact": "We cannot test this kind of input yet. The fault is ours.",
+      "next": "Check again later. Nothing was charged.",
+      "step": "check_again"
+    },
+    "because.way_record_it": {
+      "fact": "The check then says if it can start.",
+      "next": "Let your coding agent record one real call of this model.",
+      "step": "record"
+    },
+    "because.way_set": {
+      "fact": "This call gives rows that have no order, and our test needs a fixed one.",
+      "next": "Record a call whose rows come in a fixed order.",
+      "step": "record"
+    },
+    "because.way_update_first": {
+      "fact": "The check then says if it can start.",
+      "next": "Update the RightNow CLI, then let your coding agent record one real call.",
+      "step": "update"
+    },
+    "because.written_text": {
+      "fact": "This model may write text.",
+      "next": "Check any model by name, it is free.",
+      "step": "check_model"
+    },
+    "end.agent_access_narrowed": {
+      "fact": "The run needs more access to this model than you allow now, so it ended.",
+      "next": "On a new run, choose again what we may see of this model.",
+      "step": "settings"
+    },
+    "end.agent_access_narrowed_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "On a new run, choose again what we may see of this model.",
+      "step": "settings"
+    },
+    "end.agent_answers_too_alike": {
+      "fact": "Our test requests could not tell a wrong answer from a right one. The fault is ours.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_answers_too_alike_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_brain_refused": {
+      "fact": "Our agent could not do this work. The fault is ours.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_brain_refused_check": {
+      "fact": "Our agent could not do this work. The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_brain_refused_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_brain_refused_faster_check": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_cannot_ship": {
+      "fact": "No faster version passed the checks.",
+      "next": "The run's page says what you can change for a new run.",
+      "step": "run_page"
+    },
+    "end.agent_cannot_ship_check": {
+      "fact": "No faster version passed the checks.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_cannot_ship_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "The run's page says what you can change for a new run.",
+      "step": "run_page"
+    },
+    "end.agent_cannot_ship_faster_check": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_cannot_start": {
+      "fact": "This model did not start on this GPU.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_cannot_start_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_different_answers": {
+      "fact": "The last version we checked did not pass our accuracy check.",
+      "next": "The run's page says what you can change for a new run.",
+      "step": "run_page"
+    },
+    "end.agent_different_answers_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "The run's page says what you can change for a new run.",
+      "step": "run_page"
+    },
+    "end.agent_gain_no_kit": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try another model.",
+      "step": "check_model"
+    },
+    "end.agent_gain_no_kit_check": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_gain_no_kit_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try another model.",
+      "step": "check_model"
+    },
+    "end.agent_gain_no_kit_faster_check": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_machine_full": {
+      "fact": "Your agent filled its machine before a version passed the checks.",
+      "next": "On a new run, let your agent keep less on its machine.",
+      "step": "run_again"
+    },
+    "end.agent_machine_full_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "On a new run, let your agent keep less on its machine.",
+      "step": "run_again"
+    },
+    "end.agent_machine_gone": {
+      "fact": "The machine your agent worked on was gone for the second time, so this run ended.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.agent_machine_gone_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.agent_no_gain": {
+      "fact": "No faster version passed the checks.",
+      "next": "The run's page says what you can change for a new run.",
+      "step": "run_page"
+    },
+    "end.agent_no_gain_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "The run's page says what you can change for a new run.",
+      "step": "run_page"
+    },
+    "end.agent_no_room": {
+      "fact": "This model already runs close to the most this GPU can do.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_no_room_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_not_measured": {
+      "fact": "The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_not_measured_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_our_fault": {
+      "fact": "The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_our_fault_check": {
+      "fact": "The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_our_fault_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_our_fault_faster_check": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.agent_out_of_money": {
+      "fact": "This run reached its At most before it could confirm a gain.",
+      "next": "A new run begins from the start. To go further, give it a higher At most.",
+      "step": "change_setup"
+    },
+    "end.agent_out_of_money_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "A new run begins from the start. To go further, give it a higher At most.",
+      "step": "change_setup"
+    },
+    "end.agent_out_of_time": {
+      "fact": "This run reached its time limit before it could confirm a gain.",
+      "next": "The same run would reach the same limit. A smaller model takes less time.",
+      "step": "change_setup"
+    },
+    "end.agent_out_of_time_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "The same run would reach the same limit. A smaller model takes less time.",
+      "step": "change_setup"
+    },
+    "end.agent_settings_only": {
+      "fact": "The gain comes from settings alone, so there is no kit.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_settings_only_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.agent_stock_not_repeatable": {
+      "fact": "The original does not give the same answer twice, so we cannot check for identical ones.",
+      "next": "On a new run you can choose answers as accurate as the original instead.",
+      "step": "change_setup"
+    },
+    "end.agent_stock_not_repeatable_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "On a new run you can choose answers as accurate as the original instead.",
+      "step": "change_setup"
+    },
+    "end.before_end": {
+      "fact": "This run ended before it was finished.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.call_does_not_fit_more": {
+      "fact": "This GPU cannot hold this model with all you send in one call.",
+      "next": "Choose a larger GPU, fewer in one call, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_does_not_fit_more_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Choose a larger GPU, fewer in one call, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_does_not_fit_one": {
+      "fact": "This GPU cannot hold this model with one input.",
+      "next": "Choose a larger GPU, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_does_not_fit_one_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Choose a larger GPU, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_out_of_time_more": {
+      "fact": "This run reached its time limit before it could confirm a gain.",
+      "next": "The same run would reach the same limit. Send fewer in one call, or try a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_out_of_time_more_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "The same run would reach the same limit. Send fewer in one call, or try a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_out_of_time_one": {
+      "fact": "This run reached its time limit before it could confirm a gain.",
+      "next": "The same run would reach the same limit. A smaller model takes less time.",
+      "step": "change_setup"
+    },
+    "end.call_out_of_time_one_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "The same run would reach the same limit. A smaller model takes less time.",
+      "step": "change_setup"
+    },
+    "end.call_too_slow_more": {
+      "fact": "One call takes too long for a fair test on this GPU.",
+      "next": "Try fewer in one call, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_too_slow_more_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try fewer in one call, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.call_too_slow_one": {
+      "fact": "One input takes too long for a fair test on this GPU.",
+      "next": "Try a smaller model, or another GPU.",
+      "step": "change_setup"
+    },
+    "end.call_too_slow_one_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a smaller model, or another GPU.",
+      "step": "change_setup"
+    },
+    "end.cancelled": {
+      "fact": "This order was cancelled before its run started.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.cancelled_between": {
+      "fact": "This order was cancelled before its run was tried again.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.could_not_run": {
+      "fact": "This model did not start on this GPU.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.disk": {
+      "line": "The kit's last start needs {gb} GB of free disk on your machine. It was given {given_gb} GB."
+    },
+    "end.failed_engine": {
+      "fact": "Our engine ended this run before it finished.",
+      "next": "Try another model or other GPUs, or start again later.",
+      "step": "change_setup"
+    },
+    "end.failed_files": {
+      "fact": "A file in this model is not the one an owner approved, so the run ended.",
+      "next": "Link the model again, then an owner has to approve the new files.",
+      "step": "settings"
+    },
+    "end.failed_links": {
+      "fact": "The links to this model no longer work, so the run ended.",
+      "next": "Link the model again before you start another run.",
+      "step": "settings"
+    },
+    "end.failed_model_closed": {
+      "fact": "Hugging Face stopped letting us read this model, so the run ended.",
+      "next": "Check that the model is still public before you start again.",
+      "step": "check_again"
+    },
+    "end.failed_no_gpu": {
+      "fact": "No GPU of ours was free for this run.",
+      "next": "Check again later, or choose another GPU.",
+      "step": "check_again"
+    },
+    "end.failed_ours": {
+      "fact": "The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.failed_outputs": {
+      "fact": "The outputs of the faster version differ more than this order allows.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.gain": {
+      "fact": "This run found a faster version, and its answers passed the check.",
+      "next": "Open the run's page to see the result.",
+      "step": "run_page"
+    },
+    "end.gain_unsaid": {
+      "fact": "The answers of the new version passed the check.",
+      "next": "Open the run's page to see the result.",
+      "step": "run_page"
+    },
+    "end.looser_not_repeatable": {
+      "fact": "The original does not give the same answer twice, so no version could be held to it.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.looser_not_repeatable_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.missing_file": {
+      "line": "A file of the model never came to your machine."
+    },
+    "end.missing_files": {
+      "line": "{files} files of the model never came to your machine."
+    },
+    "end.never_began": {
+      "fact": "The run did not begin: your machine did not start it.",
+      "next": "Connect your machine again, then press Start.",
+      "step": "this_computer"
+    },
+    "end.no_gain": {
+      "fact": "No faster version passed the checks.",
+      "next": "The run's page says what you can change for a new run.",
+      "step": "run_page"
+    },
+    "end.no_kit": {
+      "fact": "This run brings no kit.",
+      "next": "Try another model.",
+      "step": "check_model"
+    },
+    "end.no_twin": {
+      "fact": "We had no GPU like yours for our own check. The fault is ours.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "end.nothing_tested": {
+      "fact": "This run ended before a faster version could be tested.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.ours": {
+      "fact": "The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.ours_ai_supplier_away": {
+      "fact": "The AI service that our agent works with was not available.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "end.ours_hugging_face_away": {
+      "fact": "Hugging Face did not answer, so we could not read the model.",
+      "next": "Check again later, it is free.",
+      "step": "check_again"
+    },
+    "end.ours_no_free_card": {
+      "fact": "No GPU of ours was free for this run.",
+      "next": "Check again later, or choose another GPU.",
+      "step": "check_again"
+    },
+    "end.ours_ours": {
+      "fact": "The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.own_answers_alike": {
+      "fact": "Your model gave nearly the same answer to every test, so no version could be proven.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.own_call_beside": {
+      "fact": "It ended by a fault of ours, before your call was played. Your recording is fine.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.own_call_fails": {
+      "fact": "The call you recorded failed when we ran it on your machine.",
+      "next": "Record the call again on that machine, or use another kind of GPU. Then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_late": {
+      "fact": "The call you recorded was not through in the time that we allow for it.",
+      "next": "When you start the run again, let nothing else work on that machine.",
+      "step": "run_again"
+    },
+    "end.own_call_not_built": {
+      "fact": "We can't play your recorded call yet.",
+      "next": "Check the model again without the recorded call. The check says if it can start.",
+      "step": "check_again"
+    },
+    "end.own_call_not_here": {
+      "fact": "The call you recorded did not run the same way on your machine.",
+      "next": "Record the call again on that machine, or use another kind of GPU. Then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_not_shown": {
+      "fact": "We could not check every part of your recorded call, so there is no kit.",
+      "next": "Record your call with fewer input sizes, then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_older_form": {
+      "fact": "Your call was recorded in an older form that we no longer play.",
+      "next": "Record it once more, then start the run again.",
+      "step": "record"
+    },
+    "end.own_call_only_noise": {
+      "fact": "We could only test your recorded call with random inputs.",
+      "next": "Record the call again as your code really makes it, then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_other": {
+      "fact": "The call's answer on your machine had another form than in its record.",
+      "next": "Record the call again on that machine, or use another kind of GPU. Then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_too_large": {
+      "fact": "Your recorded call is larger than we can play.",
+      "next": "Record a smaller call, then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_type": {
+      "fact": "The model fails with an input of the type that your recording names.",
+      "next": "Record the call again as your code really makes it, then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_unknown": {
+      "fact": "Your recorded call names an input or a setting that this model does not have.",
+      "next": "Record a call of this very model, then start a new run.",
+      "step": "record"
+    },
+    "end.own_call_unread": {
+      "fact": "We could not read your recorded call.",
+      "next": "Record it once more, then start a new run.",
+      "step": "record"
+    },
+    "end.own_check_too_long": {
+      "fact": "Checking the model's files on your machine took too long.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.own_ended_unexplained": {
+      "fact": "The run ended without a result, and our records don't show why.",
+      "next": "First check that your machine is connected and the model is still available.",
+      "step": "this_computer"
+    },
+    "end.own_gain_too_large": {
+      "fact": "We could not confirm the gain measured on your machine, so there is no kit.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.own_line_too_slow": {
+      "fact": "Your connection was too slow for the test files.",
+      "next": "Use a cable or a faster connection for a new run.",
+      "step": "this_computer"
+    },
+    "end.own_machine_away": {
+      "fact": "Nothing was heard from your machine for an hour.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.own_machine_busy": {
+      "fact": "Another program used your machine's GPU again and again.",
+      "next": "Lend a GPU that nothing else uses.",
+      "step": "this_computer"
+    },
+    "end.own_machine_lost": {
+      "fact": "Your machine could not finish its tests.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.own_machine_paused": {
+      "fact": "Too many tests broke off: your machine was paused, or its hours were over.",
+      "next": "Lend it for longer next time.",
+      "step": "this_computer"
+    },
+    "end.own_machine_slept": {
+      "fact": "Too many tests broke off, because your machine slept.",
+      "next": "Switch its sleep off while a run works there.",
+      "step": "this_computer"
+    },
+    "end.own_machine_taken": {
+      "fact": "Too many tests broke off, because another program came to its GPU.",
+      "next": "Lend a GPU that nothing else uses.",
+      "step": "this_computer"
+    },
+    "end.own_machine_unfit": {
+      "fact": "Your machine could not start what this run needs.",
+      "next": "See that its disk has room, then start the run again.",
+      "step": "this_computer"
+    },
+    "end.own_model_never_came": {
+      "fact": "The model was not ready on your machine in time.",
+      "next": "Get its files there first, and see that its disk has room. Then start the run again.",
+      "step": "this_computer"
+    },
+    "end.own_no_longer_started": {
+      "fact": "The model no longer started on your machine.",
+      "next": "First check that your machine is connected and the model is still available.",
+      "step": "this_computer"
+    },
+    "end.own_not_repeatable": {
+      "fact": "On your machine, the call you recorded did not give the same answer twice.",
+      "next": "Record the call again on that machine, or use another kind of GPU. Then start a new run.",
+      "step": "record"
+    },
+    "end.own_nothing_measured": {
+      "fact": "Your machine gave us nothing that could be measured.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.own_out_of_reach": {
+      "fact": "Your machine could not be reached any more, so the run ended.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.own_restarted": {
+      "fact": "Your machine was started anew during a test, or its GPU no longer answered.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.own_rested_out": {
+      "fact": "The run ended while it waited for your machine.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.own_runner_withdrawn": {
+      "fact": "We took back the program that measures on your machine. The fault is ours.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.own_signed_out": {
+      "fact": "The sign-in on your machine ended, so the run could not go on.",
+      "next": "Sign in there again, then start the run again.",
+      "step": "this_computer"
+    },
+    "end.own_stopped_on_machine": {
+      "fact": "The run was ended on your machine by hand.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.own_time_over": {
+      "fact": "The time your machine was lent for left no room for its next test.",
+      "next": "Lend it for longer next time.",
+      "step": "this_computer"
+    },
+    "end.own_work_refused": {
+      "fact": "Your machine refused a test.",
+      "next": "First check that your machine is connected and the model is still available.",
+      "step": "this_computer"
+    },
+    "end.own_wrong_model": {
+      "fact": "The model's files on your machine are not whole, or not this run's.",
+      "next": "Get the model's files there again. Then start the run again.",
+      "step": "this_computer"
+    },
+    "end.second_run": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Check again before a new run, it is free.",
+      "step": "check_again"
+    },
+    "end.settings": {
+      "fact": "The gain comes from settings alone, so there is no kit.",
+      "next": "To go further, start a run with another model or other GPUs.",
+      "step": "change_setup"
+    },
+    "end.slow_line": {
+      "fact": "Your connection was too slow for the test files, so this run could not be finished.",
+      "next": "You can start the same run again on a faster connection.",
+      "step": "run_again"
+    },
+    "end.slow_start": {
+      "fact": "This model takes too long to start on this computer for our last check.",
+      "next": "Try another computer or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.slow_start_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try another computer or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.start_bad_files": {
+      "fact": "The files of this model are not complete, or do not belong together.",
+      "next": "Try another revision or another model.",
+      "step": "check_model"
+    },
+    "end.start_bad_files_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try another revision or another model.",
+      "step": "check_model"
+    },
+    "end.start_chip_not_here": {
+      "fact": "We have no machine with this GPU.",
+      "next": "Choose another GPU for a new run.",
+      "step": "change_setup"
+    },
+    "end.start_chip_not_here_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Choose another GPU for a new run.",
+      "step": "change_setup"
+    },
+    "end.start_does_not_fit": {
+      "fact": "This GPU cannot hold this model with all its requests at once.",
+      "next": "Choose a larger GPU, fewer requests at once, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.start_does_not_fit_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Choose a larger GPU, fewer requests at once, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.start_fastest_settings": {
+      "fact": "The original's fastest settings take too long to start for our test.",
+      "next": "Try another model.",
+      "step": "check_model"
+    },
+    "end.start_fastest_settings_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try another model.",
+      "step": "check_model"
+    },
+    "end.start_first_look": {
+      "fact": "We could not finish our first look at this model. Nothing ran on your GPU.",
+      "next": "Try a smaller model.",
+      "step": "check_model"
+    },
+    "end.start_first_look_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a smaller model.",
+      "step": "check_model"
+    },
+    "end.start_inputs_not_offered": {
+      "fact": "This model needs a kind of input that this order did not cover.",
+      "next": "Try another model.",
+      "step": "check_model"
+    },
+    "end.start_inputs_not_offered_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try another model.",
+      "step": "check_model"
+    },
+    "end.start_line_too_slow": {
+      "fact": "Your connection was too slow for the test files.",
+      "next": "Use a cable or a faster connection for a new run.",
+      "step": "this_computer"
+    },
+    "end.start_line_too_slow_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Use a cable or a faster connection for a new run.",
+      "step": "this_computer"
+    },
+    "end.start_makers_form": {
+      "fact": "This model's files are in a format that the Hugging Face library cannot read.",
+      "next": "Choose the version in the standard Hugging Face format if its maker has one.",
+      "step": "check_model"
+    },
+    "end.start_makers_form_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Choose the version in the standard Hugging Face format if its maker has one.",
+      "step": "check_model"
+    },
+    "end.start_many_chips": {
+      "fact": "This run asked for more GPUs than the setup takes.",
+      "next": "Choose fewer GPUs for a new run.",
+      "step": "change_setup"
+    },
+    "end.start_many_chips_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Choose fewer GPUs for a new run.",
+      "step": "change_setup"
+    },
+    "end.start_no_money": {
+      "fact": "Your At most was too low for this model on this GPU.",
+      "next": "Start again with a higher At most.",
+      "step": "change_setup"
+    },
+    "end.start_no_money_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Start again with a higher At most.",
+      "step": "change_setup"
+    },
+    "end.start_no_such_length": {
+      "fact": "We have no test texts as long as your shortest request.",
+      "next": "Lower the shortest length, or leave it open.",
+      "step": "change_setup"
+    },
+    "end.start_no_such_length_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Lower the shortest length, or leave it open.",
+      "step": "change_setup"
+    },
+    "end.start_not_public": {
+      "fact": "We could not open this model. It is private or gated, or this revision does not exist.",
+      "next": "Try a public model.",
+      "step": "check_model"
+    },
+    "end.start_not_public_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a public model.",
+      "step": "check_model"
+    },
+    "end.start_not_understood": {
+      "fact": "The Hugging Face library does not know every part of this model.",
+      "next": "Choose another version of the model, or one without its own code.",
+      "step": "check_model"
+    },
+    "end.start_not_understood_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Choose another version of the model, or one without its own code.",
+      "step": "check_model"
+    },
+    "end.start_one_size": {
+      "fact": "This model takes inputs of many sizes, and a kit holds one size.",
+      "next": "Try a model that brings every input to one size.",
+      "step": "check_model"
+    },
+    "end.start_one_size_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a model that brings every input to one size.",
+      "step": "check_model"
+    },
+    "end.start_own_code": {
+      "fact": "This model needs code from its own repository, and we do not run such code.",
+      "next": "Try a model that loads without it.",
+      "step": "check_model"
+    },
+    "end.start_own_code_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a model that loads without it.",
+      "step": "check_model"
+    },
+    "end.start_too_short": {
+      "fact": "The prompts and answers of this run are longer than this model can take.",
+      "next": "Try a model that takes longer texts.",
+      "step": "check_model"
+    },
+    "end.start_too_short_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a model that takes longer texts.",
+      "step": "check_model"
+    },
+    "end.start_too_slow": {
+      "fact": "One request takes too long for a fair test on this GPU.",
+      "next": "Try fewer requests at once, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.start_too_slow_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try fewer requests at once, or a smaller model.",
+      "step": "change_setup"
+    },
+    "end.start_unsafe_weights": {
+      "fact": "We found no .safetensors weights in this model that a run can open.",
+      "next": "Try a copy that has them if the maker has one, or another model.",
+      "step": "check_model"
+    },
+    "end.start_unsafe_weights_faster": {
+      "fact": "A version was faster in our checks, but no kit of it passed our last check.",
+      "next": "Try a copy that has them if the maker has one, or another model.",
+      "step": "check_model"
+    },
+    "end.stopped": {
+      "fact": "This run was stopped before it finished.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "end.waited_out": {
+      "fact": "This run did not start in time, so we ended it.",
+      "next": "You can start the same run again.",
+      "step": "run_again"
+    },
+    "kit_again.back": {
+      "line": "Your payment went back to your balance."
+    },
+    "kit_again.line": {
+      "line": "The first one did not pass its last check on your machine. Keep the machine on."
+    },
+    "kit_again.money": {
+      "line": "The second run costs you nothing more."
+    },
+    "kit_again.title": {
+      "line": "Your kit is being made once more"
+    },
+    "kit_waits.held": {
+      "line": "We are holding your kit for now. You have nothing to do."
+    },
+    "kit_waits.last_start": {
+      "line": "Your kit is made. It starts once more on our GPU."
+    },
+    "kit_waits.last_start_theirs": {
+      "line": "Your kit is made. It starts once more on your GPU."
+    },
+    "kit_waits.newer_command": {
+      "line": "Your kit is made. A newer RightNow CLI can fetch it."
+    },
+    "kit_waits.packing": {
+      "line": "Your kit is being packed."
+    },
+    "kit_waits.withdrawal": {
+      "line": "Your kit waits until your withdrawal is decided."
+    },
+    "no_kit.not_as_judged": {
+      "line": "Made, but our last check could not confirm it."
+    },
+    "no_kit.not_made": {
+      "line": "No kit could be made of this version."
+    },
+    "no_kit.not_started": {
+      "line": "Made, but our last check could not confirm it."
+    },
+    "record.by_name": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.judges": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.loses_digits": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.missing_member": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.no_proof": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.no_such_name": {
+      "fact": "This recorded call names a part that this model does not have.",
+      "next": "Let your coding agent record a call of this very model.",
+      "step": "record"
+    },
+    "record.no_such_place": {
+      "fact": "This recorded call names a part that this model does not have.",
+      "next": "Let your coding agent record a call of this very model.",
+      "step": "record"
+    },
+    "record.not_a_word": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.not_finite": {
+      "fact": "This recorded call holds a number that is not finite.",
+      "next": "Record a call with ordinary values, then check again.",
+      "step": "record"
+    },
+    "record.not_json": {
+      "fact": "This recorded call could not be read.",
+      "next": "Record it once more, then check again.",
+      "step": "record"
+    },
+    "record.not_together": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.other_form": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.other_model": {
+      "fact": "This recorded call is about another model, or another version of it.",
+      "next": "Let your coding agent record a call of this very model.",
+      "step": "record"
+    },
+    "record.other_names": {
+      "fact": "Our list of names has changed since this call was recorded.",
+      "next": "Update the RightNow CLI, then record the same call once more.",
+      "step": "update"
+    },
+    "record.other_order": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.other_sides": {
+      "fact": "One input of this recorded call changes its number of sides between calls.",
+      "next": "Record one sort of call by itself, then check again.",
+      "step": "record"
+    },
+    "record.strange": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.too_big": {
+      "fact": "This recorded call holds more, or other figures, than one record can.",
+      "next": "Record a smaller call of this model.",
+      "step": "record"
+    },
+    "record.too_deep": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.too_fine": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.too_large": {
+      "fact": "This recorded call is larger than we can take.",
+      "next": "Record a smaller call of this model.",
+      "step": "record"
+    },
+    "record.too_long": {
+      "fact": "This recorded call holds more, or other figures, than one record can.",
+      "next": "Record a smaller call of this model.",
+      "step": "record"
+    },
+    "record.too_short": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.too_small": {
+      "fact": "This recorded call holds more, or other figures, than one record can.",
+      "next": "Record a smaller call of this model.",
+      "step": "record"
+    },
+    "record.twice": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.unknown_member": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    },
+    "record.wrong_kind": {
+      "fact": "This recorded call does not have the form that we read.",
+      "next": "Update the RightNow CLI, then record the call again.",
+      "step": "update"
+    }
+  }
+}

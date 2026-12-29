@@ -80,15 +80,15 @@ function rows(commands: readonly Subject[]): Row[] {
   }
   // The dispatcher accepts help for any command or group, including help itself, and for the two pages beside them: all and environment.
   const names = [...roots, "help"].sort();
-  const result: Row[] = [["@", names], ["help", [...names, "all", "environment"].sort()], ["help help", []], ["help all", []], ["help environment", []]];
+  const result: Row[] = [["@", names], ["help", [...names, "all", "environment"].sort()], ["help help", ["--all"]], ["help all", []], ["help environment", []]];
   for (const name of [...families.keys()].sort()) {
     if (leaves.has(name)) throw new Error("Invalid completion metadata.");
     const members = families.get(name)!.sort();
     result.push([name, members], ["help " + name, members]);
   }
   for (const name of [...leaves.keys()].sort()) {
-    // A help page accepts only global output/help flags, never the command's own options.
-    result.push(["help " + name, []]);
+    // --all shows every option in full. The command's own options only choose the form of its help, so none is offered here.
+    result.push(["help " + name, ["--all"]]);
     const flags = leaves.get(name)!;
     if (name === "completion") {
       // The only positional values offered are the four fixed shell names.

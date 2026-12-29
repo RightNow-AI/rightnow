@@ -200,11 +200,12 @@ export function saveProfile(profile: Profile, env: Env = process.env): void {
   });
 }
 
-export function listProfiles(env: Env = process.env): Profile[] {
+/** `skip`: one that does not read is left out, so `rightnow uninstall` still ends the sign-in of each other one. */
+export function listProfiles(env: Env = process.env, skip = false): Profile[] {
   return local(() => {
     const base = root(env, false);
     if (!base) return [];
-    return readdirSync(base).filter(s => /^[0-9a-f]{64}$/.test(s)).map(key => read(base, key))
+    return readdirSync(base).filter(s => /^[0-9a-f]{64}$/.test(s)).flatMap(key => { try { return [read(base, key)]; } catch (e) { if (skip) return []; throw e; } })
       .sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1);
   });
 }

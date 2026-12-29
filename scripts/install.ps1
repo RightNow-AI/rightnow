@@ -33,10 +33,10 @@
 # OPTIONS. Each is an environment variable and a parameter. `irm | iex` cannot
 # take parameters, so set the variable first, or run the script as a block:
 #
-#   $env:RIGHTNOW_VERSION = '2.6.37'; irm https://www.rightnowai.co/cli/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.37
+#   $env:RIGHTNOW_VERSION = '2.6.39'; irm https://www.rightnowai.co/cli/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://www.rightnowai.co/cli/install.ps1))) -Version 2.6.39
 #
-#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.37" or "v2.6.37".
+#   RIGHTNOW_VERSION          -Version      Pin a release, "2.6.39" or "v2.6.39".
 #                                           Default: the newest release, which
 #                                           must meet MIN_RELEASE. A pin below
 #                                           that minimum also requires
@@ -53,6 +53,9 @@
 #                                           the latest lookup. Pin the exact
 #                                           version to replace a different copy.
 #   RIGHTNOW_ADD_TO_PATH=1    -AddToPath    Add the folder to your user PATH.
+#   RIGHTNOW_LOGIN=1          -Login        Sign in right afterwards, with the
+#                                           program that this run installed, by
+#                                           its full path. Not after a failure.
 #   RIGHTNOW_PROXY_WINDOWS_SIGNIN=1         Send your Windows sign-in to a
 #                                           company proxy that asks for one.
 #                                           Off by default.
@@ -92,7 +95,8 @@ param(
 	[string]$Version = '',
 	[string]$InstallDir = '',
 	[string]$BaseUrl = '',
-	[switch]$AddToPath
+	[switch]$AddToPath,
+	[switch]$Login
 )
 
 # Everything below stands in one pair of braces, and the last of them is the
@@ -107,11 +111,13 @@ if ($true) {
 # under `iex` would close your window.
 $rightnowInstallAsFile = [bool]$PSCommandPath
 $rightnowInstallFailed = $false
+$rightnowInstallAt = ''
+$rightnowSignIn = [bool]$Login -or $env:RIGHTNOW_LOGIN -eq '1'
 # Run as a file, an option this script does not know lands in $args. Refuse it
 # rather than install the newest release into the default folder. (Under
 # `irm | iex` there are no options, and $args is your window's own.)
 if ($rightnowInstallAsFile -and $args.Count -gt 0) {
-	Write-Host ('rightnow install: unknown option ' + ($args -join ' ') + '. The options are -Version, -InstallDir, -BaseUrl and -AddToPath. Nothing has been installed.') -ForegroundColor Red
+	Write-Host ('rightnow install: unknown option ' + ($args -join ' ') + '. The options are -Version, -InstallDir, -BaseUrl, -AddToPath and -Login. Nothing has been installed.') -ForegroundColor Red
 	exit 2
 }
 & {
@@ -156,8 +162,8 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	$MAX_SMALL = 1MB
 	$MAX_BINARY = 512MB
 	# The free space an install takes, in MB, for the one sentence that says a disk is full. The release names no
-	# sizes, so this is a constant: the Windows build of 2.6.37 is 85 MB, plus a little room to grow (install.sh: NEEDED_MB).
-	$NEEDED_MB = 90
+	# sizes, so this is a constant: the Windows build of 2.6.39 is 88 MB, plus a little room to grow (install.sh: NEEDED_MB).
+	$NEEDED_MB = 95
 	# The same with the packed program lying beside the opened one for a moment.
 	$PACKED_NEEDED_MB = 140
 
@@ -167,7 +173,7 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 	# by the website, not the release bucket, and the release upload refuses a
 	# release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 	# only to an explicit -Version or RIGHTNOW_VERSION, never to `latest`.
-	$MIN_RELEASE = '2.6.37'
+	$MIN_RELEASE = '2.6.39'
 
 	# The public half of the RightNow CLI release key (Ed25519), the same key
 	# install.sh pins, as its SPKI DER in base64. The fingerprint is sha256 over
@@ -854,14 +860,14 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 			} else {
 				$latestFile = Join-Path $tempDir 'latest'
 				if (-not (Save-RnFile "$DOWNLOAD_BASE_DEFAULT/latest" $latestFile $MAX_SMALL)) {
-					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.37'")
+					Fail 'could not find the newest release.' @("$DOWNLOAD_BASE_DEFAULT/latest is not there. Pin one: `$env:RIGHTNOW_VERSION = '2.6.39'")
 				}
 				$releaseVersion = (-join ([System.IO.File]::ReadAllBytes($latestFile) | Where-Object { $_ -gt 0x20 -and $_ -lt 0x7f } | ForEach-Object { [char]$_ }))
 			}
 			if ($releaseVersion -notmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,20})?$') {
 				# What came is never shown: it is not signed, and it can be a page of something in between.
 				if (-not $Version) { Fail 'could not work out the newest release. Nothing has been installed.' @($BLOCKED_HINT, $OTHER_WAY_HINT) }
-				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.37.')
+				Fail "'$releaseVersion' is not a release version." @('A version looks like 2.6.39.')
 			}
 			$belowFloor = ([version]($releaseVersion -replace '-.*$', '')) -lt [version]$MIN_RELEASE
 			if ($belowFloor -and -not $Version) {
@@ -1294,8 +1300,9 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 				}
 			}
 		}
+		Set-Variable -Name rightnowInstallAt -Value $destination -Scope 1
 		Say ''
-		Say "  Next, type:  $rn"
+		Say $(if ($rightnowSignIn) { "  Signing in:  $rn login" } else { "  Next, type:  $rn" })
 		if (-not $firstOther -and ($pathAdded -or ($onUserPath -and $rn -ne 'rightnow'))) { Say '  In a new terminal, rightnow is enough.' }
 	} catch {
 		Write-Host $_.Exception.Message -ForegroundColor Red
@@ -1336,12 +1343,20 @@ if ($rightnowInstallAsFile -and $args.Count -gt 0) {
 
 $rightnowInstallFailedNow = $rightnowInstallFailed
 # Under `irm | iex` the parameters above land in your window; take them back out.
-Remove-Variable rightnowInstallFailed, rightnowInstallAsFile -ErrorAction SilentlyContinue
-if (-not $PSCommandPath) { Remove-Variable Version, InstallDir, BaseUrl, AddToPath -ErrorAction SilentlyContinue }
+# The sign-in, where it was asked for: the very file that was checked and placed
+# above, by its full path, so another program of that name on PATH never runs.
+$rightnowSignInWith = if (-not $rightnowInstallFailedNow -and $rightnowSignIn) { $rightnowInstallAt } else { '' }
+Remove-Variable rightnowInstallFailed, rightnowInstallAsFile, rightnowInstallAt, rightnowSignIn -ErrorAction SilentlyContinue
+if (-not $PSCommandPath) { Remove-Variable Version, InstallDir, BaseUrl, AddToPath, Login -ErrorAction SilentlyContinue }
 if ($rightnowInstallFailedNow) {
 	Remove-Variable rightnowInstallFailedNow -ErrorAction SilentlyContinue
 	if ($PSCommandPath) { exit 1 }
 	throw 'rightnow install did not finish (the reason is above).'
 }
 Remove-Variable rightnowInstallFailedNow -ErrorAction SilentlyContinue
+if ($rightnowSignInWith) {
+	& $rightnowSignInWith login
+	if ($PSCommandPath) { exit $LASTEXITCODE }
+}
+Remove-Variable rightnowSignInWith -ErrorAction SilentlyContinue
 }

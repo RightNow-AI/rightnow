@@ -1,12 +1,13 @@
 import { actionAdvice, isLoopback, mayHaveReached } from "../api/client.ts";
 import { browserHere } from "../auth/page-opens.ts";
 import { ERRORS, SIGN_IN_ANEW, SIGN_IN_CODE, SIGN_IN_LINE, SIGN_IN_LINK } from "./codes.ts";
+import { type KitLastStart, lastStartWords } from "./last-start.ts";
 import { KIT_IN_PRICE, NO_KIT_BUILD, type KitPayment } from "./money.ts";
 import { LENT_AT, LENT_ELSE, LENT_GET } from "./packages.ts";
 import { checkedWorkspaceId } from "./read-workspace.ts";
 import { blockedHere, CliError, isBlockedHere, runPage, signedOut, writeLast } from "./errors.ts";
 import { namesSeveral } from "../models/road.ts";
-import { beforeStart, CHECK_KIT_HEAD, CODE_PRESSES, DASHBOARD_FUNDS, fundsSayHead, KIT_SAY_HEAD, LOCK_SAY_HEAD, OWN_CHARGED, startSayHead, nextLine, nextStep, waitFor, type Human, type Next } from "./output.ts";
+import { beforeStart, CHECK_KIT_HEAD, CODE_PRESSES, DASHBOARD_FUNDS, FUNDS_ELSEWHERE, fundsSayHead, KIT_SAY_HEAD, LOCK_SAY_HEAD, OWN_CHARGED, startSayHead, nextLine, nextStep, waitFor, type Human, type Next } from "./output.ts";
 
 /**
  * The human blocks the CLI hands an agent (core/output.ts, Human): each names a page on RightNow's own site and the
@@ -154,13 +155,16 @@ const BILL = (fixed: boolean | null): string => `You pay for our agent's work${f
  * comes first, because the page asks which computer it is. `get`: the line that gets the model onto it, which a run there waits
  * for. `fewer`: what to add to it on a computer with more GPUs than the run takes. Everything else is for the agent, in `aboutStart`.
  */
-export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null, machineCode?: string): string => [
-  ...(machineCode ? [`Choose "Your GPUs" and match this computer’s code ${machineCode}.`] : connect === null ? [] : [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}. ${LENT_ELSE}`]),
+export const startPageSay = (link: string, registered = false, revision?: string, kit?: KitPayment, notice = "", connect: string | null = null, get: string | null = null, fewer = "", /** The agent has tools alone and cannot speak by itself: the person has to come back. */ back = false, /** Whether this run has a fixed part. Null: nobody said. */ fixed: boolean | null = null, machineCode?: string, /** The finished kit starts for the last time on their own GPU: said right before the link. */ last?: KitLastStart, agentLends = false): string => [
+  ...(machineCode ? [`Choose "Your GPUs" and match this computer’s code ${machineCode}.`] : connect === null ? [] :
+    agentLends ? [`Your agent asks you before it lends this computer. Choose "Your GPUs" and match this computer's code on Start. If you mean another computer, tell your agent. It gives you the line for that one. ${fewer}`.trim()] :
+    [`${lendFirst(connect)} It shows a code, and the Start page asks for that computer. If one is lent already, only choose it there. ${fewer && `${fewer} `}If rightnow is not on it, run ${LENT_GET} there first, then ${connect.replace(/^rightnow(?= )/, LENT_AT)}. ${LENT_ELSE}`]),
   // What happens on that computer is one point. A line to type ends its own.
   ...(get === null ? [] : [connect?.includes(" --fetch-model ") ? `${FETCHES_MODEL} ${TEST_DATA} ${SAVE_FIRST}` : get.includes("\n") ? `${MODELS_THERE} ${TEST_DATA} ${GETS_MODELS}\n${get}` : `${MODEL_THERE} ${TEST_DATA} ${GETS_MODEL} ${get}`]),
-  ...(connect === null || get !== null && connect.includes(" --fetch-model ") ? [] : [SAVE_FIRST]),
+  ...(!connect && !get || connect?.includes(" --fetch-model ") ? [] : [SAVE_FIRST]),
   "Review the settings, At most and the terms on the Start page" +
     (revision ? `, and select the exact commit ${revision}. Stop if it differs or is missing.` : ".") + (notice ? " " + notice : ""),
+  ...(last ? [lastStartWords(last).says] : []),
   `If you already pressed Start, skip this page. Otherwise open ${registered ? "this private link: " : ""}${link}`,
   "If everything matches, press Start once. If a card payment follows, check the amount and pay there. Once it is paid, the run starts by itself: do not press Start again.",
   // A page that is shown again names no computer to lend, and still the line that gets the model there: each is of their own GPUs alone.
@@ -174,19 +178,25 @@ export const NO_RETURN = "No automatic return. Confirm the original workspace an
 /** The same for a run on the person's own GPUs, with the two commands that find it and follow it. */
 export const FIND_PRESS = "RightNow cannot tell this terminal of that press. After Start, rightnow runs shows the run, and rightnow run ID --wait follows it.";
 /** The agent gets the same time as its person. A page without a registration names no run by itself. */
-export const aboutStart = (registered: boolean, get: string | null = null, fetches = false, limit = ""): string[] => [
+export const aboutStart = (registered: boolean, get: string | null = null, fetches = false, limit = "", already = false, theirs = get !== null, local?: { line: string; fewer: string }): string[] => [
   ...(get === null ? []
+    : already ? ["Have them choose the lent computer on the Start page. Ask before fetching any missing model files there."]
     : fetches ? [`Tell them before they press Start: ${FETCHES_MODEL}`, "If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."]
-    : get.includes("\n") ? [`Tell them the models have to be on the computer with these GPUs before they press Start. ${GETS_MODELS}\n${get}`, "If you work on that computer, run the line that lends it and the lines above. Get their yes before each one. Say that beside the page."]
+    : get.includes("\n") ? ["Tell them the models have to be on the computer with these GPUs before they press Start. The message has a line for each one.", "If you work on that computer, run the line that lends it and the lines that get the models. Get their yes before each one. Say that beside the page."]
     : [`Tell them the model has to be on the computer with these GPUs before they press Start. ${GETS_MODEL} ${get}`, "If you work on that computer, you run both lines there, the one that lends it and this one, each only after their yes. Say that beside the page."]),
+  ...(local ? [`If rightnow prepare asked for this lend, show its card and whole question word for word. Only after their yes run data.if_yes, then data.resume to get the code. Otherwise get the question here with ${local.line} --json and follow its answer. If they mean another computer, give them that line to run there. If rightnow is not on it, ${LENT_GET} comes first. ${local.fewer}`.trim()] : []),
+  // A model in a folder has no line that gets it there. The one that lends the computer names the folder.
+  ...(theirs && get === null ? ["If you work on that computer, you run the line that lends it there yourself, only after their yes to its whole question. Say that beside the page."] : []),
   // Its own reckoning made "13 or more" of "at most 12 hours", and a careful person lends once more for nothing.
-  ...(get === null ? [] : ["The Start page looks by itself whether their computer is lent for long enough, and says so if it is not. Never reckon the hours for them."]),
-  ...(limit ? [limit] : []),
-  beforeStart(get !== null),
+  ...(!theirs ? [] : ["The Start page itself says if their computer is lent for too few hours. Never reckon them."]),
+  // The own GPU deadline and charge rule stand in the message, which the agent hands on whole.
+  ...(limit && !theirs ? [limit] : []),
+  theirs ? beforeStart(true).replace(`${OWN_CHARGED} `, "") : beforeStart(false),
   "Money that goes back to the balance can have a last day. The run's page names it.",
-  DASHBOARD_FUNDS,
+  // The message says when a card payment follows and that the run then starts by itself. For their own GPUs it is long, and says it once.
+  theirs ? FUNDS_ELSEWHERE : DASHBOARD_FUNDS,
   ...(registered ? ["Keep the link private."] : [NO_RETURN]),
-  "After Start you can find the run, if they allow it. Then tell them its ID.",
+  "After Start, if they allow it, find the run and tell them its ID.",
 ];
 
 /** The sentence a person reads for a run that waits on funds in the workspace's balance before its price is set. */
@@ -338,7 +348,20 @@ function readRefused(e: CliError, command: string, here: SignInHere): CliError {
  * name `login --request`, with the call's --workspace when it had one in a slug's shape (login would refuse any other).
  * A locked keychain or expired access does not authorize a new sign-in.
  */
-export function forOrder(e: CliError, words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal = false, here: SignInHere = {}): CliError {
+export function forOrder(e: CliError, ...at: ForOrder): CliError {
+  // Who is no owner hands a message on. The owner keeps the sign-in that the same refusal names.
+  const message = e.data?.for_owner;
+  if (typeof message !== "string") return ordersNext(e, ...at);
+  if (e.code === "owner_only") return e;
+  const own = ordersNext(e, ...at);
+  return Object.assign(own, {
+    hint: `${own.hint ?? ERRORS[own.code].next} They are no owner of the workspace? Give them data.for_owner to forward.`,
+    person: `${(own as CliError & { person?: string }).person ?? own.hint ?? ERRORS[own.code].say}\nNot an owner of the workspace? Forward this to one:\n${message}`,
+  });
+}
+
+type ForOrder = [words: readonly string[], workspace?: string, flags?: ReadonlyMap<string, string | true>, terminal?: boolean, here?: SignInHere];
+function ordersNext(e: CliError, ...[words, workspace, flags, terminal = false, here = {}]: ForOrder): CliError {
   // The watch of a Start page has said its error in full, with the run or the same read beside it (watch-press.ts).
   if ("watched" in e) return e;
   // Repeating an order command can change its body or sign-in and lose the original key's protection.
@@ -350,7 +373,7 @@ export function forOrder(e: CliError, words: readonly string[], workspace?: stri
   const prepare = flags?.get("start-only");
   // An order of several models only opens its page too, so its own next steps stay.
   if (words[0] === "optimize" && (prepare === true || prepare === "true" || prepare === "1" || namesSeveral(flags))) {
-    return forOrder(e, ["check"], workspace, flags, terminal, here);
+    return ordersNext(e, ["check"], workspace, flags, terminal, here);
   }
   const wait = flags?.get("wait");
   // A generated Start wait and its optional workspace lookup only read status.

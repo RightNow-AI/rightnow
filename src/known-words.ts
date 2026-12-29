@@ -30,10 +30,10 @@ let last: Seen & { from: string } | null = null;
 /** A name in quotes: one that could end them, or that moves the cursor, is not said. */
 const NAME = /^[^"\p{C}\p{Zl}\p{Zp}]{1,60}$/u;
 /** How a list calls its GPUs, in the members of RightNow's own answer, for a later command that asks nobody. A maker's word that says nothing stays such a word. */
-function namesIn({ gpus, suppliedVendors, ownCards, ownStarts, lendOne }: Catalog): GpuNames {
+function namesIn({ gpus, suppliedVendors, ownCards, ownBoards, ownStarts, anyOwnCard, startsNow, lendOne }: Catalog): GpuNames {
   const rows = gpus.map(({ kind, vendor, counts, places, memory_gb }) => ({ kind, ...(vendor !== null && { vendor }), counts, ...(places && { places }), ...(memory_gb !== undefined && { memory_gb }) }));
-  const cards = ownStarts?.map(({ card, counts }) => ({ chip: card, ...(counts && { own_counts: counts }) })) ?? (ownCards && [...ownCards].map(chip => ({ chip })));
-  return { gpus: [...rows, ...(suppliedVendors ?? []).filter(claim => !rows.some(row => row.kind === claim.kind && row.vendor === claim.vendor)).map(({ kind, vendor }) => ({ kind, vendor: vendor ?? "?" }))], ...(cards && { own_cards: cards }), ...(lendOne && { lend_one: lendOne }) };
+  const chip = (card: string): string => ownBoards?.get(card) ?? card, cards = ownStarts?.map(({ card, counts }) => ({ chip: chip(card), ...(counts && { own_counts: counts }) })) ?? (ownCards && [...ownCards].map(card => ({ chip: chip(card) })));
+  return { gpus: [...rows, ...(suppliedVendors ?? []).filter(claim => !rows.some(row => row.kind === claim.kind && row.vendor === claim.vendor)).map(({ kind, vendor }) => ({ kind, vendor: vendor ?? "?" }))], ...(cards && { own_cards: cards }), ...(anyOwnCard && { any_own_card: anyOwnCard }), ...startsNow, ...(lendOne && { lend_one: lendOne }) };
 }
 export const rememberList = (list: Catalog, at = Date.now(), workspace?: string): Catalog => (
   (last = { list, at, from: address(), ...(workspace !== undefined && NAME.test(workspace) && { workspace }) }), keepListWords(list.gpus, at, namesIn(list)), list);

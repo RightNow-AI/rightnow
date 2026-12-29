@@ -645,7 +645,7 @@ describe("a ready kit's next, by the machine that reads it", () => {
 describe("rightnow run --wait on a person's terminal", () => {
   const plain = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, "");
   /** The run command in process, with stdout and stderr as `tty` says, colour on as a real terminal draws it. */
-  async function waitHere(args: string[], tty: { out: boolean; err: boolean }, signal?: AbortSignal) {
+  async function waitHere(args: string[], tty: { out: boolean; err: boolean }, signal?: AbortSignal, json = false) {
     const was = { url: process.env.RIGHTNOW_API_URL, token: process.env.RIGHTNOW_TOKEN, nc: process.env.NO_COLOR, term: process.env.TERM };
     process.env.RIGHTNOW_API_URL = api.url;
     process.env.RIGHTNOW_TOKEN = TOKEN;
@@ -653,7 +653,7 @@ describe("rightnow run --wait on a person's terminal", () => {
     process.env.TERM = "xterm-256color";
     const out: string[] = [];
     const err: string[] = [];
-    const io: Io = { out: (s) => out.push(s), err: (s) => err.push(s), json: false, tty, ...(signal ? { signal } : {}) };
+    const io: Io = { out: (s) => out.push(s), err: (s) => err.push(s), json, tty, ...(signal ? { signal } : {}) };
     try {
       const r = await find(["run"])!.cmd.run(parse(args, new Set(["wait", "watch"])), io);
       const code = emit(io, r);
@@ -725,22 +725,30 @@ describe("rightnow run --wait on a person's terminal", () => {
       then = "checking";
       const looks = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "900"], { out: false, err: true });
       expect(looks.code).toBe(7);
-      expect(looks.out).toMatch(/the run needs you at your own machine\.\n  Your machine takes the run once the model is on it and its GPU is free\.\n  Keep its window open: it says what is missing\.\nNext: /);
-      // With the model's name the line that gets missing files stands there too. A machine that is away needs its window first.
+      const checking = "The computer checks its files. Its own window says if one is missing.";
+      expect(looks.out).toContain(checking);
       named = { model: "org/a-model", hf_revision: "c".repeat(40) };
       for (then of ["checking", "waiting", "away"]) {
         api.runAnswers.set(id, going({ state: then === "away" ? "working" : then }));
-        const gets = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "900"], { out: false, err: true }), line = hfThere("org/a-model", "c".repeat(40));
-        expect(gets.out.split(`\n  If files of the model are missing there, this line gets them:\n  ${line}\n`).length, then).toBe(then === "away" ? 1 : 2);
-        expect((gets.r.data as { next_step: string }).next_step.includes(`this line gets them on that computer: ${line} Then run next.`), then).toBe(then !== "away");
+        const gets = await waitHere(["run", id, "--wait", "--until", "done", "--timeout", "900"], { out: false, err: true });
+        expect(gets.out + JSON.stringify(gets.r.data), then).not.toContain("hf download");
       }
-      // Whoever only reads the run once gets that line too, for a machine that has not taken it.
       for (const state of ["waiting", "checking"]) {
-        api.runAnswers.set(id, { ...going({ state }), state: "waiting", step: { code: "queued", who: "us" } });
-        const once = await waitHere(["run", id], { out: false, err: true }), there = hfThere("org/a-model", "c".repeat(40));
-        expect(once.out.split(`\n  If files of the model are missing there, this line gets them:\n  ${there}\n`)).toHaveLength(2);
-        expect((once.r.data as { next_step: string }).next_step).toBe(`Tell the person data.own_note. If files of the model are missing there, this line gets them on that computer: ${there}`);
-        expect(once.r.data).toMatchObject({ own_note: expect.stringContaining("Keep its window open: it says what is missing.") });
+        const there = hfThere("org/a-model", "c".repeat(40));
+        for (const missing of [undefined, { file: "../bad", count: 1 }, { file: "a.json", count: 0 }, { file: "a.json", count: 2 }]) {
+          api.runAnswers.set(id, { ...going({ state, missing }), state: "waiting", step: { code: "queued", who: "us" } });
+          const once = await waitHere(["run", id], { out: false, err: true });
+          const json = JSON.parse((await waitHere(["run", id], { out: false, err: false }, undefined, true)).out);
+          if (missing?.count === 2) {
+            expect(once.out.split(there)).toHaveLength(2);
+            expect(once.out.replace(/\s+/g, " ")).toContain("Missing: `a.json` and 1 more.");
+            expect(json.untrusted).toContain("data.own_run.missing.file");
+            expect(json.data).toMatchObject({ own_run: { missing }, own_note: expect.stringContaining("Missing: 2 files."), next_step: expect.stringContaining(there) });
+          } else {
+            expect(once.out + JSON.stringify(json)).not.toMatch(/hf download|\.\.\/bad/);
+            if (state === "checking") expect(json.data).toMatchObject({ own_note: checking });
+          }
+        }
       }
       // It let go of the run because the model was not there: said so, with that line, for whoever waits and whoever only reads.
       const hour = { away_why: "model_never_came", returns_by_utc: "2027-01-15T09:00:00Z" }, line = hfThere("org/a-model", "c".repeat(40));

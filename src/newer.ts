@@ -21,13 +21,17 @@ export function newerThan(said: unknown, mine: string = VERSION): string | null 
 export const noteNewest = (body: unknown): void => { const said = (body as { cli_newest?: unknown } | null | undefined)?.cli_newest; if (said !== undefined) newest = newerThan(said); };
 export const forgetNewest = (): void => void (newest = null);
 
-export const HOW = "rightnow version --human";
+export const HOW = "rightnow upgrade";
+/** Whether an answer of RightNow in this very program named a release that is newer than this one. */
+export const newerKnown = (): boolean => newest !== null;
 /** The line below an answer, or null where no answer of this program's named a newer release. It asks nobody. */
 export const newerLine = (): string | null => (newest === null ? null : `A newer rightnow is out (${newest}). To update: ${HOW}`);
+/** The same optional news for a structured answer. */
+export const newerVersion = () => newest === null ? {} : { newer_version: { version: newest, says: `rightnow ${newest} is out. This answer stands as it is. Tell the person once, and update only with their yes. Not while an order runs on this computer: first let it end. The steps: ${HOW}` } };
 /** A command whose answer names a newer release below what it says. */
 export const saysNewer = (c: Command): Command => (!["check", "catalog"].includes(c.words.join(" ")) ? c : { ...c, async run(p, io) {
   const r: Result = await c.run(p, io);
   return newest === null || (r.exit !== undefined && r.exit !== "ok") ? r : { ...r,
-    data: { ...(r.data as object), newer_version: { version: newest, says: `rightnow ${newest} is out. This answer stands as it is. Tell the person once, and update only with their yes. Not while an order runs on this computer: first let it end. The steps: ${HOW}` } },
+    data: { ...(r.data as object), ...newerVersion() },
     tail: [...(r.tail ?? []), newerLine()!, "If an order runs on this computer, let it end first."] };
 } });
