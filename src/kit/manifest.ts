@@ -1,3 +1,4 @@
+import { measuredCopy, type MeasuredCopy } from "../converted-copy.ts";
 import { uniqueNames } from "./contract.ts";
 import { CliError, writeLast } from "../core/errors.ts";
 import { isEngineImage, isEngineWheels } from "./engine.ts";
@@ -22,6 +23,7 @@ export interface KitFile {
 export const LIST_V2 = "rightnow-kit-manifest.v2";
 
 export interface Manifest {
+  converted_copy?: MeasuredCopy;
   schema: "rightnow-kit-manifest.v1";
   run_id: string;
   kit_id: string;
@@ -137,7 +139,10 @@ export function readList(text: string): AnyManifest {
 /** A signed list of either kind. Whoever reads one has held its signature before, so a later form of it is RightNow's own. */
 export function checkList(v: unknown): AnyManifest {
   if (laterForm((v as { schema?: unknown } | null)?.schema, LIST_V2)) throw newer("schema");
-  const m = obj(v, "manifest", ["schema", "run_id", "kit_id", "created_utc", "purchase_id", "engine_image", "engine_wheels", "order", "archive", "files"], ["schema", "run_id", "kit_id", "created_utc", "order", "archive", "files"]);
+  const raw = obj(v, "manifest", ["schema", "run_id", "kit_id", "created_utc", "converted_copy", "purchase_id", "engine_image", "engine_wheels", "order", "archive", "files"], ["schema", "run_id", "kit_id", "created_utc", "order", "archive", "files"]);
+  const { converted_copy, ...m } = raw;
+  const copy = measuredCopy(converted_copy);
+  if (copy) m.converted_copy = copy;
   const second = m.schema === LIST_V2;
   if (!second && m.schema !== "rightnow-kit-manifest.v1") throw bad("schema");
   if (!match(m.run_id, ID)) throw bad("run_id");

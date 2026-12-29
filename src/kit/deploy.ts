@@ -596,7 +596,14 @@ async function deployOnce(o: { id: string; expectKit?: string; backgroundWarm?: 
       `Nothing was started. Run the same deploy without its start options for the ${checked.serve === null ? "lines that go into your program" : "line"}.`, { retry: false });
     const line = nextLine(repeat(checkedDir ?? o.dir, MODEL_ASK)), looked = await lookHere(checked, steps, system.person?.(o.io) === true, kitDir, o.io);
     const same = (model: string): Next => repeat(checkedDir ?? o.dir, model);
-    if (looked === null) return stepDeploy(kitSaid, kitDir, line, same, end);
+    if (looked === null) {
+      const result = stepDeploy(kitSaid, kitDir, line, same, end), note = kitSaid.cardNote;
+      if (!note) return result;
+      // Some deploy answers build a shorter question and leave out the saved test.
+      const data = record(result.data);
+      const withNote = (words: unknown) => typeof words !== "string" ? note : words.includes(note) ? words : `${note}\n${words}`;
+      return { ...result, data: { ...data, next_step: withNote(data.next_step) }, text: withNote(result.text) };
+    }
     log.push({ step: "verify", result: "done" });
     const said = record(looked.data);
     if (said.usable_here !== true) return end("not_verified", { ...said, state: "not_verified" }, looked.text ?? "", { exit: looked.exit, next: looked.next });

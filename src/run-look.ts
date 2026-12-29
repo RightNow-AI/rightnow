@@ -29,7 +29,7 @@ export const readOwnNoResult = (b: Record<string, unknown>, state: string): OwnN
 export const OWN_NO_RESULT_SAID: Readonly<Record<OwnNoResult, { line: string; next: string | null }>> = {
   answers_alike: { line: "Your model gave nearly the same answer to every test, so no version could be proven.", next: OTHER },
   nothing_measured: { line: "Your machine gave us nothing that could be measured.", next: OTHER },
-  inputs_not_offered: { line: "This model needs a kind of input that this order did not cover.", next: null },
+  inputs_not_offered: { line: "This model needs an input that this order did not cover.", next: "Try another model." },
 };
 
 /**
@@ -51,6 +51,10 @@ export function plainPath(path: unknown): path is string {
 export interface EndMissing { file: string; count: number }
 export function readEndMissing(why: unknown, v: unknown, files?: readonly { path: string }[]): EndMissing | undefined {
   if (why !== "check_too_long" && why !== "model_never_came") return;
+  return readMissing(v, files);
+}
+
+export function readMissing(v: unknown, files?: readonly { path: string }[]): EndMissing | undefined {
   if (!v || typeof v !== "object" || Array.isArray(v)) return;
   const { file, count } = v as Record<string, unknown>;
   // An order may hold a name with two dots inside. The end's word never shows one (contracts/cli-api.md).

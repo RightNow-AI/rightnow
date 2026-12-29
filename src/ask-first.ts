@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ONLY_IF_ASKED } from "./core/codes.ts";
+import { COPY_IS, copySends, type CopyCommits } from "./converted-copy.ts";
 import { answersName, type AnswerRule } from "./answers.ts";
 import { goalWords, type Goal } from "./focus.ts";
 import { sizesList, type Size } from "./sizes.ts";
@@ -37,9 +38,9 @@ export const hereSendsLess = (commit: boolean, spot: { kind: string; runs_on: st
   `The check sends the model's name${commit ? ", its commit" : ""} and this computer's GPU type and number${spot.kind === "personal" ? ", for your own use on this computer" : spot.runs_on === "theirs" ? ", for a run on your own GPUs" : ""}.`;
 /** What goes out with a check, from the very body that goes out. A member without words of its own is still named, as it is written. */
 export function sends(body: Readonly<Record<string, unknown>>, beside?: string, /** RightNow's list says at the check how many of this computer's GPUs a run takes. */ fewer = false): string {
-  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, shared_card, half_precision, machine, ...more } = body;
+  const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, kind, runs_on, focus, sizes, shared_card, half_precision, machine, converted_copy, ...more } = body;
   const gpus = (candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[], aim = target as Target | undefined, own = machine as OwnMachine | undefined;
-  const sent = [`the model ${hf_repo}`, hf_revision && `its commit ${hf_revision}`, own ? `this machine's ${own.count}x ${cardName(own)}${cardSaid(own)}${own.host_gb !== undefined || own.disk_gb !== undefined ? " with its free memory and disk" : ""}` : `the GPUs ${gpus.map(c => candidateWords([c])).join(" or ")}${alsoSpelled(gpus, fewer)}`,
+  const sent = [`the model ${hf_repo}`, hf_revision && `its commit ${hf_revision}`, converted_copy && copySends(converted_copy as CopyCommits), own ? `this machine's ${own.count}x ${cardName(own)}${cardSaid(own)}${own.host_gb !== undefined || own.disk_gb !== undefined ? " with its free memory and disk" : ""}` : `the GPUs ${gpus.map(c => candidateWords([c])).join(" or ")}${alsoSpelled(gpus, fewer)}`,
     aim && `your target of ${aim.value} ms per token at ${aim.at_load} ${aim.at_load === 1 ? "request" : "requests"} at once`,
     engine && `the engine ${engine}${engine_version ? `, version ${engine_version}` : ""}`, `the goal ${goalSays(preference) === ANY_GOAL ? `"${ANY_GOAL}"` : preference}`,
     Array.isArray(focus) && `what to aim for: ${(focus as Goal[]).map(goalWords).join(", then ")}`,
@@ -115,7 +116,7 @@ export function startQuestion(a: { /** The very body that the check sent. */ bod
   const sure = sureFit(a.fit);
   const { hf_repo, hf_revision, gpu_kind, gpu_count, candidates, target, engine, engine_version, preference, focus, sizes } = a.body, aim = target as Target | undefined;
   const theirs = a.place === "company" || a.place === "personal", there = a.place === undefined ? "" : theirs ? " on your own GPUs" : " on GPUs that RightNow rents";
-  const what = [`${hf_repo}${hf_revision ? ` at commit ${hf_revision}` : ""} on ${theirs ? "your own " : ""}${candidateWords((candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[])}`,
+  const what = [`${hf_repo}${hf_revision ? ` at commit ${hf_revision}` : ""}${a.body.converted_copy ? `, ${COPY_IS},` : ""} on ${theirs ? "your own " : ""}${candidateWords((candidates ?? [{ gpu_kind, gpu_count }]) as readonly Candidate[])}`,
     engine && `the engine ${engine}${engine_version ? ` ${engine_version}` : ""}`,
     aim ? `a target of ${aim.value} ms per token at ${aim.at_load} ${aim.at_load === 1 ? "request" : "requests"} at once` : "no target",
     // Only what the person chose: a default is not theirs to confirm here, and the page shows it.

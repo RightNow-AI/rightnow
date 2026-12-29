@@ -13,6 +13,8 @@ import { usd } from "./core/money.ts";
 import { gainSentence, HOLDS_ON, HOLDS_ON_SAYS, timesAt, timesFast, timesOnTop } from "./core/times.ts";
 import { kitInputsSaid, type KitInput } from "./kit-inputs.ts";
 import { stopPressed } from "./kit/delivery.ts";
+import { runPage } from "./core/errors.ts";
+import { noKit, type KitWaits } from "./one-face.ts";
 import { readCallShare, type CallShare } from "./call-share.ts";
 import { asideFits, asideSays, proofSays, readConsidered, readSetAside, readSettingsJudged, readSettingsProof, type Considered, type SetAside, type SettingsJudged, type SettingsProof } from "./original-settings.ts";
 import { readAhead, readLeftOut, readParts, readWhy, timeWords, type AgentWhy, type EngineAhead, type GainParts, type LeftOut } from "./run-why.ts";
@@ -23,8 +25,10 @@ export const AGENT_ENDS = ["kept", "settings_only", "no_gain", "different_answer
 export type AgentEnd = (typeof AGENT_ENDS)[number];
 /** Why the work never began, beside cannot_start alone: what the model, the GPU or the run's limit is, never a figure. */
 export const CANNOT_START = ["not_public", "unsafe_weights", "own_code", "bad_files", "chip_not_here", "many_chips", "does_not_fit", "too_short", "too_slow", "no_money",
-  "makers_form", "no_such_length", "not_understood", "one_size", "first_look", "fastest_settings"] as const;
-export type CannotStart = (typeof CANNOT_START)[number];
+  "makers_form", "no_such_length", "not_understood", "one_size", "first_look", "fastest_settings", "line_too_slow", "inputs_not_offered"] as const;
+type KnownStart = (typeof CANNOT_START)[number];
+/** `unknown`: RightNow gave a reason that came after this version. The word itself is never kept. */
+export type CannotStart = KnownStart | "unknown";
 /** `as_it_comes`: the model without any setting. A setting was faster, so nothing is said of settings or of how much is our own work. */
 const BESIDE = ["library", "engine", "as_it_comes"] as const;
 
@@ -78,7 +82,7 @@ export interface AgentWork {
 }
 export const VERSION_OUTCOMES = ["kept", "not_faster", "different_answers", "cannot_ship", "stopped", "not_checked", "checking"] as const;
 /** Requests asked and answers outside the order's rule are the judge's own counts, null where it never asked. */
-export interface AgentVersion { n: number; outcome: (typeof VERSION_OUTCOMES)[number] | null; asked: number | null; outside: number | null }
+export interface AgentVersion { n: number; outcome: (typeof VERSION_OUTCOMES)[number] | null; asked: number | null; outside: number | null; no_kit?: NonNullable<ReturnType<typeof noKit>> }
 /**
  * How fast a kept version is beside the original, as the judge is sure of it: cut and never rounded up. The same figure
  * stands in percent and as so many times as fast, and people read the second (core/times.ts).
@@ -110,14 +114,15 @@ function readVersions(v: unknown): AgentVersion[] | null {
     const o = obj(row), n = count(o?.n), asked = count(o?.asked), outside = count(o?.outside);
     // Numbered from 1 without a gap, or the count of versions would say another thing than the list.
     if (n !== out.length + 1) return null;
-    out.push({ n, outcome: oneOf(o?.outcome, VERSION_OUTCOMES), asked, outside: asked !== null && outside !== null && outside <= asked ? outside : null });
+    const outcome = oneOf(o?.outcome, VERSION_OUTCOMES), reason = outcome === "cannot_ship" && noKit(o?.no_kit);
+    out.push({ n, outcome, asked, outside: asked !== null && outside !== null && outside <= asked ? outside : null, ...(reason && { no_kit: reason }) });
   }
   return out;
 }
 
 /** An hour that is still to come and near enough to be one. Any other says nothing. */
 const LOOK_DAYS_MOST = 60;
-const lookUntil = (v: unknown, now: number): string | null => {
+export const lookUntil = (v: unknown, now: number): string | null => {
   const at = typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(v) ? Date.parse(v) : NaN;
   // A day that the calendar does not have is moved to the next one that it has.
   return at > now && at <= now + LOOK_DAYS_MOST * 86_400_000 && new Date(at).toISOString().startsWith((v as string).slice(0, 19)) ? v as string : null;
@@ -152,13 +157,17 @@ const standsAt = (w: AgentEnd): readonly string[] => w === "kept" ? ["result_con
 const READ_AS: Readonly<Record<string, string>> = { no_gain: "no_gain", failed: "run_failed", confirmed: "result_confirmed", verified: "verified" };
 export function readAgentEnd(b: Record<string, unknown>): AgentEnd | null {
   const word = oneOf(b.agent_end, AGENT_ENDS);
-  if (word === null || (word !== "kept" && stopPressed(b))) return null;
+  // Whoever ended the run reads that, and nothing of what our agent would have said.
+  if (word === null || (word !== "kept" && (stopPressed(b) || b.end_name === "stopped" || b.end_name === "cancelled"))) return null;
   const at = b.order_state === undefined ? READ_AS[String(b.state)] : b.order_state;
   return typeof at === "string" && standsAt(word).includes(at) ? word : null;
 }
 
-/** A reason this CLI does not know is left out: the plain words cover it. */
-export const readCannotStart = (v: unknown, end: AgentEnd | null): CannotStart | null => (end === "cannot_start" ? oneOf(v, CANNOT_START) : null);
+/** Without a reason the general words stand. One that this CLI does not know is no word about the model or the GPU, so those would be a guess. */
+export const readCannotStart = (v: unknown, end: AgentEnd | null): CannotStart | null =>
+  end !== "cannot_start" || typeof v !== "string" || v === "" ? null : oneOf(v, CANNOT_START) ?? "unknown";
+/** The end of a run whose reason came after this version: its page has the words for it. */
+export const endOnPage = (run?: string): string => `This run ended. Its page says why${run ? `: ${runPage(run)}` : "."}`;
 
 /** Only of a version that passed, with a kit or without one, and only with what it was measured beside. */
 export function readAgentGain(v: unknown, end: AgentEnd | null): AgentGain | null {
@@ -188,7 +197,8 @@ export const workStep = (e: { stage: unknown; step?: unknown; status: unknown })
 export const workSays = (step: WorkStep): string => WORK_STEPS[step];
 
 /** What such a run does now, in one sentence. */
-export function agentNow(w: AgentWork): string {
+export function agentNow(w: AgentWork, wait?: KitWaits): string {
+  if (wait) return wait.line;
   // Where it happens on the customer's own machine, the answer says so beside it (run-own.ts).
   if (w.kit) return w.look_until ? "The kit waits for its last start." : "Your kit is made. It waits for its last start on a fresh GPU.";
   const handed = w.submissions ?? 0;
@@ -224,14 +234,14 @@ export function agentRows(w: AgentWork, open: number | null): [string, string | 
 }
 
 const OUTCOME_WORDS: Readonly<Record<AgentVersion["outcome"] & string, string>> = {
-  kept: "passed the checks", not_faster: "not faster", different_answers: "answers did not pass", cannot_ship: "could not be packed", stopped: "did not run on a fresh machine", not_checked: "could not be checked", checking: "being checked now",
+  kept: "passed the checks", not_faster: "not faster", different_answers: "answers did not pass", cannot_ship: "gave no kit", stopped: "did not run on a fresh machine", not_checked: "could not be checked", checking: "being checked now",
 };
 /** The kit's last start checks no new version. Only one open version can be identified with it. */
 export const versionRows = (w: AgentWork, ended: boolean): [string, string | null][] => {
   const versions = w.versions ?? [], made = !ended && w.kit && versions.filter(v => v.outcome === "checking").length === 1;
   return versions
     .filter(v => v.outcome === "checking" ? !ended && (!w.kit || made) : v.outcome !== null || !w.kit).map(v => [`version ${v.n}`,
-      made && v.outcome === "checking" ? "made, its last start runs" : `${v.outcome === null ? "checked" : OUTCOME_WORDS[v.outcome]}${v.asked ? `, ${n(v.asked)} requests asked${v.outside ? `, ${n(v.outside)} outside the rule` : ""}` : ""}`]);
+      made && v.outcome === "checking" ? "made, its last start runs" : `${v.no_kit?.line ?? (v.outcome === null ? "checked" : OUTCOME_WORDS[v.outcome])}${v.asked ? `${v.no_kit ? " " : ", "}${n(v.asked)} requests asked${v.outside ? `, ${n(v.outside)} outside the rule` : ""}` : ""}`]);
 };
 
 const BESIDE_WORDS: Readonly<Record<NonNullable<AgentGain["beside"]>, string>> = { library: "Checked on a fresh machine, against your model in its own library, with the best settings that we found for it.", engine: "Checked on a fresh machine, against a tuned serving engine.", as_it_comes: "Checked on a fresh machine. Compared with your model as it comes." };
@@ -252,20 +262,22 @@ export const agentGainRows = (g: AgentGain, inputs?: readonly KitInput[], counte
 ];
 
 /** How an end without a kept version reads: its short word, why, and what comes next, or null where the reason says that itself. `nextFirst`: next stands before why, as on the run page. */
-export interface EndWords { head: string; line: string; next: string | null; nextFirst?: true; /** Every version was checked and simply not enough: a figure above 1 beside it takes the judge's own rule with it. */ counts?: true }
+export interface EndWords { head: string; line: string; next: string | null; nextFirst?: true; face?: true; /** Every version was checked and simply not enough: a figure above 1 beside it takes the judge's own rule with it. */ counts?: true }
 /** After a finished comparison that found nothing faster. The same run again would find the same, so it names what can change the answer. */
 export const TRY_ANOTHER = "To go further: another goal, more requests at once, or another GPU type.";
-/** The same on the person's own GPUs, in the words of the run's page. No other goal, load or GPU type starts a run there today, so only the rule that the answers were held to says what is left. */
+/** On the person's own GPUs, where the answers were held to Identical: the other rule is what can change the result. */
 export const OTHER_RULE = "This run held the answers to Identical. As accurate as the original leaves more room for speed.";
-export const NOTHING_ELSE = "Nothing else can be changed for this setup today.";
 export const OTHER = "To go further, start a run with another model or other GPUs.";
-export const SAME = "You can start the same run again.";
+/** Whether it can start right now is the order page's to say: some ends hold the next start for a while. */
+export const SAME = "Open the same setup again on the order page. It says when it can start.";
 /** After a time limit the same run ends in the same way, and a higher At most makes no run longer. */
 const SAME_LIMIT = "The same run would reach the same limit. A smaller model takes less time.";
 const SAME_LIMIT_SHARED = "The same run would reach the same limit. Fewer requests at once or a smaller model take less time.";
 /** The head of an end where nobody looked to the end: it never says what a search would have found. */
 const ENDED = "Ended", OUR_SIDE = "Stopped on our side";
 export const NOTHING_PASSED = "No faster version passed the checks.";
+/** The exam did not pass the last version. How near to exact its answers were, or how fast it was, this read does not know, and no word may say it. */
+export const CHECK_NOT_PASSED: EndWords = { head: "No version passed", line: "The last version we checked did not pass our accuracy check.", next: TRY_ANOTHER, nextFirst: true };
 const NONE: EndWords = { head: "No faster version found", line: NOTHING_PASSED, next: TRY_ANOTHER, nextFirst: true };
 /** The same end where nothing was tried: it says nothing of the model, so no other model is offered. */
 export const UNTRIED: EndWords = { head: ENDED, line: "RightNow's engine ended before it tried a faster version. This says nothing about your model.", next: SAME };
@@ -280,16 +292,15 @@ export const nothingTried = (live: { tries?: readonly unknown[]; tried?: unknown
 const END_WORDS: Readonly<Record<Exclude<AgentEnd, "kept">, EndWords>> = {
   settings_only: { head: "Gain from settings", line: "The gain comes from settings alone, so there is no kit. New versions added nothing to it.", next: OTHER, counts: true },
   no_gain: { ...NONE, counts: true },
-  different_answers: NONE,
+  different_answers: CHECK_NOT_PASSED,
   cannot_ship: NONE,
-  out_of_money: { head: "Limit reached", line: "This run reached its At most before it could confirm a gain.", next: "To go further, start a new run with a higher At most." },
+  out_of_money: { head: "At most reached", line: "This run reached its At most before it could confirm a gain.", next: "To go further, start a new run with a higher At most." },
   out_of_time: { head: "Limit reached", line: "This run reached its time limit before it could confirm a gain.", next: SAME_LIMIT },
   stock_not_repeatable: { head: ENDED, line: "The original does not give the same answer twice, so identical answers cannot be checked.", next: "On a new run you can choose answers as accurate as the original instead." },
   answers_too_alike: { head: OUR_SIDE, line: "Our test requests could not tell a wrong answer from a right one. The fault is ours.", next: OTHER },
   brain_refused: { head: OUR_SIDE, line: "Our agent could not do this work. The fault is ours.", next: OTHER },
   machine_full: { head: "Machine full", line: "Your agent filled its machine before a version passed the checks.", next: "On a new run, let your agent keep less on its machine." },
-  // The head says whose side it was, so the line says what nobody has to change.
-  our_fault: { head: OUR_SIDE, line: "Nothing you chose caused it.", next: SAME },
+  our_fault: { head: OUR_SIDE, line: "The fault is ours. Nothing you chose caused it.", next: SAME },
   // A gain was found. It is never a fault and never "no gain": the sentence under the head says how much it is.
   gain_no_kit: { head: "No kit this time", line: "This run brings no kit.", next: TRY_ANOTHER, nextFirst: true },
   no_room: { head: ENDED, line: "This model already runs close to the most this GPU can do.", next: OTHER },
@@ -298,17 +309,10 @@ const END_WORDS: Readonly<Record<Exclude<AgentEnd, "kept">, EndWords>> = {
   // The work never began, so nothing may say that it did not finish.
   cannot_start: { head: "Could not run", line: "This model could not run on this GPU.", next: OTHER },
 };
-/**
- * Whether "No faster version found" may stand over an end that the order names so: only where versions were tried, or the
- * search was finished. `tried` is the run's own count, undefined where RightNow named none.
- */
-const NOT_LOOKED: ReadonlySet<AgentEnd> = new Set(["no_room", "stock_not_repeatable"]);
-export const lookedToTheEnd = (end: AgentEnd | undefined, tried: number | undefined): boolean =>
-  end !== "access_narrowed" && tried !== 0 && (tried !== undefined || end === undefined || !NOT_LOOKED.has(end));
 /** Every heading of an end, for a list that is asked for one of them. */
 export const AGENT_HEADS: readonly string[] = [NONE, UNPACKED, ...Object.values(END_WORDS)].map((end) => end.head);
 /** The run page's own sentences for each reason. The limit's says no figure either. */
-const CANNOT_START_WORDS: Readonly<Record<CannotStart, Pick<EndWords, "line" | "next">>> = {
+const CANNOT_START_WORDS: Readonly<Record<KnownStart, Pick<EndWords, "line" | "next">>> = {
   not_public: GATED.unread,
   unsafe_weights: { line: "We found no .safetensors weights in this model that a run can open.", next: "Try a copy that has them if the maker has one, or another model." },
   own_code: { line: "This model needs code from its own repository, and we do not run such code.", next: "Try a model that loads without it." },
@@ -326,20 +330,23 @@ const CANNOT_START_WORDS: Readonly<Record<CannotStart, Pick<EndWords, "line" | "
   first_look: { line: "Our first look at this model took too long. Nothing ran on your GPU.", next: "Try a smaller model." },
   // That nobody was charged stands beside the money, from this run's own figures.
   fastest_settings: { line: "We could not measure this one. The original's fastest settings take too long to start for our test, so we could not have told you what our kernels add.", next: "Try another model." },
+  line_too_slow: { line: "Your connection was too slow for the test files.", next: "Use a cable or a faster connection for a new run." },
+  inputs_not_offered: { line: "This model needs an input that this order did not cover.", next: "Try another model." },
 };
 /** Whether a check of the same model on the same GPUs is the way on after each reason. Where the model or the GPU was the reason, that check would end where this run did. */
-const SAME_CHECK: Readonly<Record<CannotStart, boolean>> = {
+const SAME_CHECK: Readonly<Record<KnownStart, boolean>> = {
   not_public: false, unsafe_weights: false, own_code: false, bad_files: false, chip_not_here: false, many_chips: false, does_not_fit: false,
   too_short: false, too_slow: true, no_money: true, makers_form: false, no_such_length: true, not_understood: false, one_size: false, first_look: false, fastest_settings: false,
+  line_too_slow: true, inputs_not_offered: false,
 };
 /** An end after which only another model, another version of it or another GPU goes on. */
 export const needsAnother = (d: { agent_end?: AgentEnd; agent_end_why?: CannotStart }): boolean =>
-  d.agent_end === "cannot_start" && !(d.agent_end_why && SAME_CHECK[d.agent_end_why]);
+  d.agent_end === "cannot_start" && !(d.agent_end_why && d.agent_end_why !== "unknown" && SAME_CHECK[d.agent_end_why]);
 type Cost = { charged_cents?: number | null } | null;
-interface Ended { agent_end?: AgentEnd; /** Beside `our_fault` alone: our test files did not reach the person's own computer in time, so nobody is at fault. */ slow_line?: true; agent_gain?: AgentGain | null; agent_end_why?: CannotStart; end_name?: string; one_job?: { cost?: Cost } | null; tries?: number;
+interface Ended { id?: string; agent_end?: AgentEnd; /** Beside `our_fault` alone: our test files did not reach the person's own computer in time, so nobody is at fault. */ slow_line?: true; agent_gain?: AgentGain | null; agent_end_why?: CannotStart; end_name?: string; one_job?: { cost?: Cost } | null; tries?: number;
   live?: { tries?: readonly unknown[]; agent_work?: AgentWork | null; money?: Cost; target?: { at_load: number } | null } | null }
-/** RightNow names it, or its own list of the versions does: one that was kept, or one that a check asked requests and no kit could be made of. */
-export const fasterUnpacked = (d: Ended): boolean => (d.agent_end === "cannot_ship" || d.agent_end === "out_of_time") &&
+/** RightNow names it, or its own list of the versions does: one that was kept, or one that a check asked requests and no kit could be made of. The name stands before the agent's own end, whatever that was: a proven version whose finished kit fell can have any. A gain without a kit has words of its own. */
+export const fasterUnpacked = (d: Ended): boolean => (d.end_name === "no_kit" && d.agent_end !== undefined && d.agent_end !== "gain_no_kit" && d.agent_end !== "kept") || (d.agent_end === "cannot_ship" || d.agent_end === "out_of_time") &&
   (d.end_name === "no_kit" || d.live?.agent_work?.versions?.some(v => v.outcome === "kept" || (v.outcome === "cannot_ship" && v.asked !== null)) === true);
 /** This run's own figures say that nothing was charged. Without any, nothing is known. */
 const chargedNothing = (d: Ended): boolean => {
@@ -352,6 +359,9 @@ const SLOW_LINE: EndWords = { head: "Stopped before the end", line: "Your connec
 export const readSlowLine = (b: Record<string, unknown>, end: AgentEnd | null | undefined): true | undefined => (end === "our_fault" && b.slow_line === true ? true : undefined);
 /** The first sentence under the head of a gain that has no kit. Without a figure it names none. */
 const gainMeasured = (g: AgentGain | null | undefined): string => (g ? `We measured your model at least ${timesFast(g.times_at_least)}${g.load === undefined ? "" : `, ${atLoad(g.load)}`}.${g.holds_on ? ` ${HOLDS_ON_SAYS}` : ""}` : "This run confirmed a gain.");
+const needsCents = (d: Pick<Ended, "agent_end_why" | "live">): number | undefined => d.agent_end_why === "no_money" ? d.live?.agent_work?.needs_cents : undefined;
+/** The least that such a run needs, where a shared sentence says only that the limit was too low. */
+export const leastSays = (d: Pick<Ended, "agent_end_why" | "live">): string | null => { const needs = needsCents(d); return needs === undefined ? null : `For this model on this GPU, At most has to be at least ${usd(needs)}.`; };
 export const endWords = (d: Ended): EndWords | null => {
   if (d.agent_end === undefined || d.agent_end === "kept") return null;
   if (d.slow_line) return SLOW_LINE;
@@ -366,8 +376,9 @@ export const endWords = (d: Ended): EndWords | null => {
       : { ...UNPACKED, line: chargedNothing(d) ? `${line} That is on our side.` : line };
   }
   if (d.agent_end === "gain_no_kit") return { ...END_WORDS.gain_no_kit, line: `${gainMeasured(d.agent_gain)} ${END_WORDS.gain_no_kit.line}` };
-  if (END_WORDS[d.agent_end].line === NOTHING_PASSED && (nothingTried(d.live) || (!d.live && d.tries === 0))) return UNTRIED;
-  const needs = d.agent_end_why === "no_money" ? d.live?.agent_work?.needs_cents : undefined;
+  if ((END_WORDS[d.agent_end].line === NOTHING_PASSED || d.agent_end === "different_answers") && (nothingTried(d.live) || (!d.live && d.tries === 0))) return UNTRIED;
+  if (d.agent_end_why === "unknown") return { head: END_WORDS[d.agent_end].head, line: endOnPage(d.id), next: null };
+  const needs = needsCents(d);
   return { ...END_WORDS[d.agent_end], ...(shared && { next: SAME_LIMIT_SHARED }), ...(d.agent_end_why && CANNOT_START_WORDS[d.agent_end_why]),
     ...(needs !== undefined && { line: `Your limit is too low for this model on this GPU. It has to be at least ${usd(needs)}.` }) };
 };

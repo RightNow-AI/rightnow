@@ -827,11 +827,23 @@ describe("a runs list stays small (item 70)", () => {
     return { code: await p.exited, doc: JSON.parse(out.trim()) };
   }
 
-  test("the newest 50 by default, --limit and --state choose, data.more says more matched, in the server's order", async () => {
+  test("a page ends where its answer would be too long and its cursor meets every run once, --all --limit and --state choose, in the server's order", async () => {
     const more = Array.from({ length: 60 }, (_, i) => ({ id: `run_many${String(i).padStart(2, "0")}`, model: "org/m", gpu_name: "NVIDIA B200", gpu_count: 1, engine: "vllm", engine_version: "0.11.0", state: "measuring", kit_state: "locked", created_utc: `2026-12-${String(5 + Math.floor(i / 24)).padStart(2, "0")}T${String(i % 24).padStart(2, "0")}:00:00Z` }));
     api.runListMore.push(...more);
     try {
-      const all = await runs();
+      const met: string[] = [];
+      let after: string | undefined;
+      do {
+        const page = await runs(...(after ? ["--after", after] : []));
+        expect(page.code).toBe(0);
+        expect(Buffer.byteLength(JSON.stringify(page.doc))).toBeLessThanOrEqual(8_192);
+        met.push(...page.doc.data.items.map((x: { id: string }) => x.id));
+        after = page.doc.data.next_cursor;
+        expect([page.doc.data.more, page.doc.data.unfinished_left_out > 0]).toEqual([!!after, !!after]);
+      } while (after && met.length < 100);
+      expect(met).toHaveLength(62);
+      expect(new Set(met).size).toBe(62);
+      const all = await runs("--all", "--limit", "50");
       expect(all.code).toBe(0);
       expect(all.doc.data.items).toHaveLength(50);
       expect(all.doc.data.more).toBe(true);

@@ -1,13 +1,14 @@
 import { utcTime } from "./api/client.ts";
 import { onWhen } from "./core/clock.ts";
 import { supportPage } from "./core/errors.ts";
+import { WORK_DONE } from "./core/live.ts";
 import { STOP_COSTS } from "./core/money.ts";
 import { diskShort, diskShortSay, type DiskShort } from "./disk.ts";
 import { utcWords } from "./one-job.ts";
 import { ownLine } from "./own/road.ts";
-import { AGENT_ENDS, SAME, type EndWords } from "./run-agent.ts";
+import { AGENT_ENDS, endOnPage, SAME, type EndWords } from "./run-agent.ts";
 import { FAILED_END_REASONS, LIVE_NO_GAIN_WHY } from "./run-live.ts";
-import { missingLine, OWN_NO_RESULT, OWN_NO_RESULT_SAID, readEndMissing, type EndMissing } from "./run-look.ts";
+import { missingLine, OWN_NO_RESULT, OWN_NO_RESULT_SAID, readEndMissing, readMissing, type EndMissing } from "./run-look.ts";
 
 /**
  * A run on the customer's own machine: `runs_on` "theirs" and the member `own_run` of an order, in the names that the
@@ -16,7 +17,7 @@ import { missingLine, OWN_NO_RESULT, OWN_NO_RESULT_SAID, readEndMissing, type En
  */
 export const OWN_RUN_STATES = ["waiting", "working", "idle", "checking", "resting", "away", "ended"] as const;
 /** Our own side could not begin with the call that the person recorded: before any version of ours, so everything is back. */
-export const OWN_CALL_FAULTS = ["call_unread", "call_older_form", "call_unknown", "call_too_large", "call_type", "call_beside", "call_not_built"] as const;
+export const OWN_CALL_FAULTS = ["call_unread", "call_older_form", "call_unknown", "call_too_large", "call_only_noise", "call_type", "call_beside", "call_not_built"] as const;
 /** Why the work on that machine is over. Of these, runner_withdrawn and no_twin are ours. stopped and finished are said by the order's own end. */
 export const OWN_RUN_ENDS = ["stopped_on_machine", "machine_away", "machine_lost", "restarted", "time_over", "rested_out", "check_too_long", "work_refused", "wrong_model",
   "model_never_came", "machine_paused", "machine_slept", "machine_taken", "machine_busy", "machine_unfit", "line_too_slow", ...OWN_NO_RESULT, "runner_withdrawn", "no_twin", "stopped", "finished", "gain_too_large", "ended_unexplained", "no_longer_started",
@@ -42,6 +43,8 @@ export interface OwnRun {
   end_why?: (typeof OWN_RUN_ENDS)[number] | "unknown";
   /** The first missing file in the order and how many are missing, including it. */
   end_missing?: EndMissing;
+  /** During the file check, before any end. */
+  missing?: EndMissing;
   /** Beside stopped_on_machine: its bill is not there yet, so the order still reads as running. Nothing runs, and nobody can stop it once more. */
   settling?: true;
   /** Beside machine_unfit: it was the disk of that machine, and nothing else of it. */
@@ -80,7 +83,9 @@ export function readOwnRun(b: Record<string, unknown>, orderState: string, held 
   const hours = said === "waiting" || said === "resting" ? row.hours : null;
   const recover = !held && said === "waiting" && (orderState === "waiting" || orderState === "measuring") && !b.question
     ? utcTime(row.recover_until_utc) : null;
-  return { state: said, ...Object.fromEntries(times.flatMap(key => (time(row[key]) === null ? [] : [[key, row[key]]]))),
+  const missing = !held && !recover && !b.question && (said === "waiting" || said === "checking" || (said === "away" && row.away_why === "model_never_came"))
+    ? readMissing(row.missing) : undefined;
+  return { state: said, ...(missing && { missing }), ...Object.fromEntries(times.flatMap(key => (time(row[key]) === null ? [] : [[key, row[key]]]))),
     ...(recover?.length === 20 && { recover_until_utc: recover }),
     ...(said === "away" && row.away_why === "model_never_came" && { away_why: "model_never_came" as const }),
     ...(said === "resting" && typeof row.take_runner === "string" && RUNNER.test(row.take_runner) && { take_runner: row.take_runner }),
@@ -93,7 +98,8 @@ export const OWN_STATE_WORDS: readonly string[] = Object.values(STATE_WORDS);
 /** What stands in place of the order's own state while no work goes on, else null. */
 export const ownStateWord = (own: OwnRun | undefined): string | null => (own ? own.settling ? "stopped" : STATE_WORDS[own.state] ?? null : null);
 /** What a wait and a watch count as a move of the machine: work and the pauses between two tests are one, and so is every time it was heard. */
-export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null ? null : [own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : []),
+export const ownMove = (own: OwnRun | undefined): string | null => (ownStateWord(own) === null && !own?.missing ? null : [own!.state, own!.rests_until_utc, own!.take_runner, ...(own!.away_why ? [own!.away_why] : []),
+  ...(own?.missing ? [own.missing.file, own.missing.count] : []),
   ...(own?.recover_until_utc ? [own.recover_until_utc, Date.now() >= Date.parse(own.recover_until_utc)] : [])].join(" "));
 
 /** The hour can pass between the last read and the server ending the order. Never infer a settled payment. */
@@ -104,6 +110,12 @@ export function recoverySay(until: string, hour = utcWords, now = Date.now(), co
   return [command === null ? `Keep this window open so this computer can reconnect before ${by}.`
     : `Your computer stopped answering. Run ${command} again on that computer before ${by}.`,
     "Otherwise the order ends and your payment goes back to your balance."];
+}
+
+/** A coding agent's lending goes on without a window, and the run's data does not say which way it was: so here, and while a run waits, both places that name a missing file stand. */
+export function checksFiles(): string {
+  const line = ownLine();
+  return `The computer checks its files. ${line === null ? "Its own window" : `The window that lends it, or ${line} --status there,`} says if one is missing.`;
 }
 
 /**
@@ -118,7 +130,8 @@ export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = fal
   const hours = own?.hours ? [`It works from ${own.hours.from} to ${own.hours.to}${own.hours.weekend === "all" ? " and all weekend" : ""}, by its own clock.`] : [];
   if (own?.settling) return ["It was stopped on your machine, and nothing runs any more.", "Its bill comes in a few minutes. Then the amounts stand here."];
   if (!stopping && own?.state === "waiting" && own.recover_until_utc) return recoverySay(own.recover_until_utc, hour, Date.now(), here ? null : undefined);
-  if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.", `Keep ${here ? "this" : "its"} window open: it says what is missing.`, ...hours];
+  if (own?.state === "waiting") return stopping ? [] : ["Your machine takes the run once the model is on it and its GPU is free.",
+    ...(here || !open ? [`Keep ${here ? "this" : "its"} window open: it says what is missing.`] : ["Keep that machine on, and its window open if one lends it.", `That window, or ${line} --status there, says what is missing.`]), ...hours];
   if (own?.state === "away") return stopping
     ? ["We tell your machine to stop as soon as it answers. Press Ctrl-C twice in its window to stop it now.", ...back(own.returns_by_utc), command(" --stop")]
     // Its network is well: what helps is the model, and then the same command.
@@ -142,9 +155,9 @@ export function ownRunSay(own: OwnRun | undefined, stopping: boolean, here = fal
 export function ownLastSay(own: OwnRun | undefined, by: string, here = false): string[] {
   const line = ownLine(), needs = ownRunSay(own && { ...own, recover_until_utc: undefined, returns_by_utc: undefined, rest_ends_utc: undefined }, false, here);
   const command = line === null ? "The run's page shows the command for that machine." : `On that machine: ${line}`;
-  return [here ? "Your kit has its last start on this computer. Keep this window open." : "The kit is made. Its last start happens on your own computer.", ...needs.filter(x => x !== command), command,
+  return [here ? WORK_DONE : "The kit is made. Its last start happens on your own computer.", ...needs.filter(x => x !== command), command,
     `It has to run there for that start, until ${by} at the latest.`,
-    "The run is paid for what it used, also if that start does not pass or that computer is no longer there for it. Then there is no kit."];
+    "The run is paid for what it used, also if that start does not pass or that computer is no longer there for it, unless the fault was ours. Then there is no kit."];
 }
 
 /** An end's own sentence and what can come next, null where the sentence says that itself. */
@@ -168,7 +181,7 @@ const ENDS: Readonly<Record<(typeof OWN_RUN_ENDS)[number], End | null>> = {
   machine_taken: same("The run ended: too many tests were broken off, because another program came to its GPU. Lend a GPU that nothing else uses."),
   machine_busy: same("The run ended: another program used your machine's GPU again and again. Lend a GPU that nothing else uses."),
   machine_unfit: { line: "The run ended: the original model did not start on your machine this time. Start the run again. If it ends the same way, try another model or another machine.", next: null },
-  line_too_slow: same("The run ended: your line was too slow for our test files. A cable or a faster line helps."),
+  line_too_slow: { line: "Your connection was too slow for the test files.", next: "Use a cable or a faster connection for a new run." },
   ...OWN_NO_RESULT_SAID,
   // A press before that program is back is refused.
   runner_withdrawn: { line: "We ended the run: we took back the program that measures on your machine. No later one was ready. The fault is ours.",
@@ -185,18 +198,19 @@ const ENDS: Readonly<Record<(typeof OWN_RUN_ENDS)[number], End | null>> = {
   not_repeatable: { line: "The run ended: on your machine, the call you recorded did not give the same answer twice.", next: CALL_AGAIN },
   call_not_here: { line: "The run ended: the call you recorded did not run the same way on your machine.", next: CALL_AGAIN },
   call_late: { line: "The run ended: the call you recorded was not through in the time that we allow for it.", next: "When you start the run again, let nothing else work on that machine." },
-  call_not_shown: { line: "The faster version did not pass every test of your recorded call.", next: OTHER_RUN },
+  call_not_shown: { line: "We could not check every part of your recorded call, so there is no kit.", next: "Record your call with fewer input sizes, then start a new run." },
   call_unread: { line: "We could not read your recorded call.", next: "Record it once more, then start a new run." },
   call_older_form: { line: "Your call was recorded in an older form that we no longer play. Nothing is wrong with the call itself.", next: "Record it once more, then start the run again." },
   call_unknown: { line: "Your recorded call names an input or a setting that this model does not have.", next: "Record a call of this very model, then start a new run." },
   call_too_large: { line: "Your recorded call is larger than we can play.", next: "Record a smaller call, then start a new run." },
+  call_only_noise: { line: "We could only test your call with random inputs.", next: "Record it again as your code really makes it." },
   call_type: { line: "The model fails with an input of the type that your recording names.", next: "Record the call again as your code really makes it, then start a new run." },
   call_beside: { line: "The run ended by a fault of ours, before your call was played.", next: "Start again. Your recording is fine." },
-  call_not_built: { line: "We can't play your recorded call yet.", next: "Start again without a recorded call." },
+  call_not_built: { line: "We could not run your recorded call.", next: "Start again and allow the model's standard call." },
   stopped: null, finished: null,
 };
 /** RightNow named a reason that came after this version. Never silence, and never a guess at it. */
-const unnamed = (run: string): End => ({ line: `This run ended for a reason that this version cannot name. Update rightnow, or write to us: ${supportPage(run)}`, next: null });
+const unnamed = (run: string): End => ({ line: endOnPage(run), next: null });
 
 /** Our own doing: a program we took back, a GPU like theirs that we did not get, and a recorded call that we could not begin with. */
 const OURS: readonly OwnRun["end_why"][] = ["runner_withdrawn", "no_twin", ...OWN_CALL_FAULTS];
@@ -233,7 +247,7 @@ const HERE: readonly (readonly [string, string])[] = [
   ["on a fresh machine", "on your machine"],
   ["on a machine of its own", "on your machine"],
   // Nothing is charged there for GPU work that began, only once a version of ours was made available to it (core/money.ts STOP_COSTS).
-  ["If you stop after its GPU work starts, most of the amount is charged.", STOP_COSTS],
+  ["Once a Stop charges anything, it charges most of the amount.", STOP_COSTS],
 ];
 export const onOwnMachine = (text: string): string => HERE.reduce((said, [ours, theirs]) => said.replaceAll(ours, theirs), text);
 

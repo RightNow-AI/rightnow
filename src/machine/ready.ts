@@ -156,7 +156,8 @@ export function readyFor(id: string, r: Report, d: ReadyDeps = {}): ReadyFor {
   const low = disks.some(bytes => bytes !== null && bytes < DISK_RULE_GB * GB);
   const diskOk = low ? false : disks.includes(null) ? null : true;
   const fixes: Fix[] = [];
-  if (r.os !== "linux") fixes.push("not_linux");
+  // doctor's own check says whether a kit can be for this system, and Linux is one without it.
+  if (r.os !== "linux" && !r.checks.some(c => c.id === "os" && c.state === "true")) fixes.push("not_linux");
   if (!r.gpu) fixes.push("no_gpu");
   if (!w.found || (!w.config && w.safetensors === 0)) fixes.push("weights_missing");
   else if (!w.config || w.safetensors === 0 || w.missing_shards > 0 || w.dangling > 0 || w.incomplete) fixes.push("weights_incomplete");
@@ -419,6 +420,6 @@ export function doctorText(r: Report): string {
   const gpuCheck = r.checks.find(c => c.id === "gpu");
   const driver = (r.gpu_without_driver || r.gpu_driver || gpuCheck?.why.includes(WSL_UNREAD)) && gpuCheck;
   const caution = gpuCheck?.why.includes(WSL_USE) ? [WSL_USE] : [];
-  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : caution), ...(r.gpu_setting ? [hidesSays(r.gpu_setting, r.gpu?.count, !!r.own_run)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
+  return ["This machine  (read here, nothing sent)", ...rows(pairs), ...(driver ? inLines(driver.why) : caution), ...(r.gpu_setting ? [hidesSays(r.gpu_setting, r.gpu?.count, !!r.own_run || r.gpu?.count === 1)] : []), ...(r.own_run ? inLines(r.own_run.says) : mac && macToday() ? [macToday()] : []), ...(r.own_python ? inLines(r.own_python.says) : []), ...guide, ...endpoint,
     `${count("pass")} pass, ${count("warn")} warn, ${count("fail")} fail`].join("\n");
 }

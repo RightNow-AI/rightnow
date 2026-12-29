@@ -88,7 +88,7 @@ const times = (screen: string, line: string): number => screen.split(line).lengt
 const stop = (args: string[], extra: Record<string, string> = {}) => inTerminal(["stop", ...args], "y\r", extra);
 
 /** The one hint of a refused end, a stop's and a withdraw's alike: it names no command line. */
-const END_HINT = "Nothing was sent. Only the person ends a run, on its run page. Before it is paid, they can also withdraw it by answering y in their own terminal.";
+const END_HINT = "Nothing was sent. Only the person ends a run, on its run page. Before it is paid, they can also withdraw it there.";
 
 /** What an MCP host gets for a tool call, the way the server runs one. */
 async function overMcp(words: string[]): Promise<{ isError: boolean; structuredContent: Doc }> {

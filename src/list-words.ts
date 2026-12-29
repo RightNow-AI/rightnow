@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLoopback } from "./api/client.ts";
 import { configDir } from "./auth/store.ts";
@@ -25,7 +25,7 @@ const standIn = (): boolean => { try { return isLoopback(new URL(from()).hostnam
 /** A longer file is none of this program's. The names of the cards on people's own computers make it as long as it gets. */
 const MOST_BYTES = 262_144, MOST_WORDS = 64;
 /** What of the list says how it calls a GPU, in the list's own members: its types, and the cards that it knows on a person's own computer. */
-export interface GpuNames { gpus: readonly object[]; own_cards?: readonly object[]; lend_one?: true }
+export interface GpuNames { gpus: readonly object[]; own_cards?: readonly object[]; any_own_card?: true; starts_today_gpus?: object; lend_one?: true }
 
 export function keepListWords(gpus: readonly { kind: string; open_counts?: readonly number[] | null | undefined }[], now = Date.now(), names?: GpuNames): void {
   if (!personsScreen() || standIn()) return;
@@ -38,6 +38,18 @@ export function keepListWords(gpus: readonly { kind: string; open_counts?: reado
     writeFileSync(whole, Buffer.byteLength(text) > MOST_BYTES ? JSON.stringify({ at: now, from: from(), gpu }) + "\n" : text, { mode: 0o600 });
     try { renameSync(whole, path); } catch { rmSync(whole, { force: true }); }
   } catch { /* The Tab key offers fewer words then. The command that read the list goes on. */ }
+}
+
+/** The name of this file, and of one half written. */
+export const LIST_FILE = /^list-words\.json(?:\.\d+\.tmp)?$/;
+/** Whether what stands at `path` is this list. In a folder that other programs use too its name alone does not say so (leave.ts). */
+export function isListFile(path: string): boolean {
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || st.size > MOST_BYTES) return false;
+    const read = JSON.parse(readFileSync(path, "utf8")) as { at?: unknown; from?: unknown; gpu?: unknown } | null;
+    return typeof read?.at === "number" && typeof read.from === "string" && Array.isArray(read.gpu);
+  } catch { return false; }
 }
 
 export function dropListWords(): void {

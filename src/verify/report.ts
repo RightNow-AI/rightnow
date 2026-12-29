@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type Bi
 import { join } from "node:path";
 import { CliError, forRun, writeLast } from "../core/errors.ts";
 import { VERSION } from "../core/version.ts";
-import { upgradeAdvice } from "../api/client.ts";
+import { upgradeAdvice, upgradeExample } from "../api/client.ts";
 import { clean } from "../auth/session.ts";
 import { maskSecrets, readVerifyModel, verifyOrigin, type LocalKit } from "../kit/local.ts";
 import { canonical, readContract, uniqueNames, type Metric } from "../kit/contract.ts";
@@ -117,7 +117,7 @@ export const NEW_READER = "This version of rightnow cannot read this kit's check
 
 /** The one refusal for a check this CLI cannot read (cli_outdated): nothing is started, read as a result or sent. */
 export const newReaderNeeded = (): CliError => new CliError("cli_outdated", NEW_READER, "refused",
-  `No check was started or sent. Any saved result is unchanged. ${upgradeAdvice()} Read an existing result with --last before measuring again.`);
+  `No check was started or sent. Any saved result is unchanged. ${upgradeAdvice()} Read an existing result with --last before measuring again.`, { data: { install: upgradeExample().line } });
 
 const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z.+_-]{0,39}$/;
 const GPU_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$/;

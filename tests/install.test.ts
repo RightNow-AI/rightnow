@@ -1065,6 +1065,34 @@ describe("another program named rightnow", () => {
 		});
 	}
 
+	itSigns("--login signs in with the very program that was just placed, by its path, also behind another program of that name", () => {
+		const signs = `#!/bin/sh\n# ${OURS}\nif [ "\${1:-}" = login ]; then printf 'SIGNS IN %s\\n' "$0"; exit 7; fi\nprintf 'rightnow ${floor}\\n'\n`;
+		const go = (flags: string[], env: Record<string, string>, bytes = signs) => {
+			const f = fixture(), home = path.join(f.root, "home"), usual = path.join(home, ".local", "bin"), own = path.join(home, ".local", "share", "rightnow-cli", "bin");
+			writeMirror(f, "rightnow-linux-x64", bytes);
+			mkdirSync(usual, { recursive: true });
+			writeFileSync(path.join(usual, "rightnow"), "#!/bin/sh\necho THE OTHER ONE\n", { mode: 0o755 });
+			const r = runInstall(signSums(f), f, ["--version", floor, ...flags], { ...pathEnv(f, usual), ...env }, "", "");
+			return { status: r.status, said: output(r), ours: shellPath(path.join(own, "rightnow")), left: readdirSync(path.join(f.root, "temp")) };
+		};
+		for (const [flags, env] of [[["--login"], {}], [[], { RIGHTNOW_LOGIN: "1" }]] as const) {
+			const r = go([...flags], env);
+			// The sign-in's own end is the installer's, and nothing of the install stays behind.
+			expect([r.status, r.left], r.said).toEqual([7, []]);
+			expect(r.said).toContain(`SIGNS IN ${r.ours}\n`);
+			expect(r.said).not.toMatch(/THE OTHER ONE|Next, type/);
+		}
+		// Nobody is sent to a sign-in who did not ask for one, by another word than 1, or after a failure.
+		for (const env of [{}, { RIGHTNOW_LOGIN: "0" }, { RIGHTNOW_LOGIN: "true" }]) {
+			const r = go([], env as Record<string, string>);
+			expect(r.status, r.said).toBe(0);
+			expect(r.said).toContain("Next, type");
+			expect(r.said).not.toMatch(/SIGNS IN|Signing in/);
+		}
+		const fell = go(["--login"], {}, signs.replace(`rightnow ${floor}`, "rightnow 0.0.1"));
+		expect(fell.status).not.toBe(0);
+		expect(fell.said).not.toMatch(/SIGNS IN|Signing in|THE OTHER ONE/);
+	}, 60_000);
 	itSigns("a failed removal during an interrupted install still leaves the older program in place", () => {
 		const f = fixture();
 		writeMirror(f, "rightnow-linux-x64", f.bytes);
@@ -1462,7 +1490,7 @@ describe("a download that does not arrive says why", () => {
 	it.skipIf(process.platform !== "linux" || !hasEd25519)("a real curl that meets a full disk names the folder and the space", async () => {
 		const f = withProgram();
 		const text = failed(await fromServer(f, "whole", { curl: 'curl() { trusted_curl "$@" >/dev/full; }' }));
-		expect(text).toContain(`rightnow install: could not write to ${printedPath(f.install)}\n  RightNow needs 90 MB there.`);
+		expect(text).toContain(`rightnow install: could not write to ${printedPath(f.install)}\n  RightNow needs 95 MB there.`);
 		expect(text).not.toContain(NO_BUILD);
 		untouched(f);
 	}, 60_000);
@@ -1474,11 +1502,11 @@ describe("a download that does not arrive says why", () => {
 		const f = withProgram();
 		const folder = printedPath(f.install);
 		const full = failed(runHttpsInstall(f, {}, { before: [HALF, df(30)] }));
-		expect(full).toContain(`rightnow install: not enough free space in ${folder}\n  It has 30 MB free and RightNow needs 90 MB there. Nothing has been installed.\n  Free some space, or pick another folder with --install-dir. Then run the line again.\n`);
+		expect(full).toContain(`rightnow install: not enough free space in ${folder}\n  It has 30 MB free and RightNow needs 95 MB there. Nothing has been installed.\n  Free some space, or pick another folder with --install-dir. Then run the line again.\n`);
 		// Room enough, so it is a limit on the account; and no df at all, so no number.
 		for (const other of [df(5000), "df() { return 127; }"]) {
 			const text = failed(runHttpsInstall(f, {}, { before: [HALF, other] }));
-			expect(text).toContain(`rightnow install: could not write to ${folder}\n  RightNow needs 90 MB there. A full disk or a limit on your account stops it.`);
+			expect(text).toContain(`rightnow install: could not write to ${folder}\n  RightNow needs 95 MB there. A full disk or a limit on your account stops it.`);
 			expect(text).not.toContain("MB free");
 		}
 		expect(full).not.toContain(NO_BUILD);
@@ -1515,7 +1543,7 @@ describe("a download that does not arrive says why", () => {
 			expect(text).not.toContain(NO_BUILD);
 		}
 		for (const cut of [gnu("200", "half", 4), busybox("200", "half", "wget: connection closed prematurely")]) expect(say(cut)).toContain(BROKE);
-		for (const full of [gnu("200", "half", 3), busybox("200", "half", "wget: short write: No space left on device")]) expect(say(full)).toContain("It has 30 MB free and RightNow needs 90 MB there.");
+		for (const full of [gnu("200", "half", 3), busybox("200", "half", "wget: short write: No space left on device")]) expect(say(full)).toContain("It has 30 MB free and RightNow needs 95 MB there.");
 		// A server cannot put BusyBox's words into its own answer: a header line starts with two spaces.
 		expect(say(busybox("200", "half", "  X-Note: wget: short write"))).toContain(BROKE);
 		untouched(f);

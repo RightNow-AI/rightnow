@@ -141,7 +141,7 @@ describe("the CLI in an agent's shell", () => {
   test("a plain terminal and a person's editor terminal both keep text", () => {
     const r = run(["version"]), { target } = versionData();
     expect(r.code).toBe(0);
-    expect(r.out).toBe(`rightnow ${VERSION}\n${target ? `Built for ${target}.\n` : ""}To update: rightnow version --human\n`);
+    expect(r.out).toBe(`rightnow ${VERSION}\n${target ? `Built for ${target}.\n` : ""}`);
     expect(() => JSON.parse(r.out)).toThrow();
     expect(run(["version"], { CURSOR_TRACE_ID: "trace", TERM_PROGRAM: "vscode", VSCODE_PID: "42" }).out).toBe(r.out);
   });

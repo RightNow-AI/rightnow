@@ -39,6 +39,15 @@ function readNote(path: string): Record<string, unknown> | null | undefined {
   } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null; }
 }
 
+/** Both the current Python notes and the earlier ones beside a check name the kit, never its home. */
+export function pythonKitFolder(at: string, name: string, cachedId?: string): { id: string; dir: string } | null {
+  if (!pythonNote(name)) return null;
+  const note = readNote(join(at, name)), id = cachedId ?? note?.id;
+  if (!note || typeof id !== "string" || !ID.test(id) || typeof note.dir !== "string" ||
+      typeof note.python !== "string" || !isAbsolute(note.python)) return null;
+  return { id, dir: note.dir };
+}
+
 const releasedCopies = (check: Record<string, unknown>): Set<string> =>
   new Set(Array.isArray(check.python_released) ? check.python_released.filter(c => typeof c === "string" && /^[a-f0-9]{64}$/.test(c)) : []);
 

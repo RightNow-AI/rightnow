@@ -30,10 +30,14 @@ export function hfRoots(env: Env): { path: string; from: HfRootFrom }[] {
  */
 const PART = /^[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,94}[A-Za-z0-9_])?$/;
 
+const modelPart = (p: string): boolean => PART.test(p) && !p.includes("--") && !p.includes("..");
+
+export const singleName = (name: string): boolean => modelPart(name) && !name.endsWith(".git");
+
 export function isModelId(v: string): boolean {
   const parts = v.split("/");
   if (parts.length !== 2) return false;
-  return parts.every((p) => PART.test(p) && !p.includes("--") && !p.includes("..")) && !v.endsWith(".git");
+  return parts.every(modelPart) && !v.endsWith(".git");
 }
 
 /** Pages of the hub that stand where a model's owner would. */
@@ -46,7 +50,11 @@ const MODEL_PAGE = /^(?:https:\/\/)?(?:huggingface|hf)\.co\/([^/?#\s]+)\/([^/?#\
  * short commit moves or can mean two, so it is left out, and `left_out` says that. null: anything else, which is read as
  * it was typed.
  */
-export function modelOfLink(v: string): { model: string; revision?: string; left_out?: true } | null {
+export function modelOfLink(v: string, allowSingle = false): { model: string; revision?: string; left_out?: true } | null {
+  if (allowSingle) {
+    const name = /^(?:https:\/\/)?(?:huggingface|hf)\.co\/([^/?#\s]+)\/?(?:[?#]\S*)?$/.exec(v)?.[1];
+    if (name && !NOT_OWNERS.has(name) && singleName(name)) return { model: name };
+  }
   const m = MODEL_PAGE.exec(v) ?? /^([^/?#\s]+)\/([^/?#\s]+)\/$/.exec(v);
   const model = m && `${m[1]}/${m[2]}`;
   if (!m || !model || NOT_OWNERS.has(m[1]!) || !isModelId(model)) return null;

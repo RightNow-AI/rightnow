@@ -19,8 +19,8 @@ import { bad, DTYPE, list, obj, one, pctOf, text, whole, type StepInput } from "
 export const PAPERS = ["outputs", "called", "unseen_loaders", "took_ms", "set_aside", "considered", "own_code", "lengths", "batches", "sizes", "sizes_left_out", "mix", "reads"] as const;
 /** Milliseconds from the asking to the whole answer, over the judged requests. `p99` is null where fewer than 100 were timed. */
 interface Took { middle: number; p99: number | null; slowest: number }
-/** How the original's own words call it. Null: each call brings its own. A number: it was judged at this value alone, and another one is refused. */
-export interface Called { name: string; value: number | null }
+/** Null names an input. A fixed setting keeps its Python type. Positions count from one, before the keywords. */
+export interface Called { name: string; value: number | boolean | null; position?: number }
 /** The judge drew the length of each text between these two, so many different ones. `shorter`: the share of its mix below them, which goes to the original. `padding`: so does a text that is only filled up. */
 export interface Lengths { from: number; to: number; different: number; shorter: number; padding?: "to_the_original" }
 export interface StepPapers {
@@ -79,7 +79,13 @@ export function papersOf(m: Record<string, unknown>, inputs: StepInput[] | null,
     return { name: x.name === null ? null : text(x.name, "outputs", PART), dtype: text(x.dtype, "outputs", DTYPE), least: sides(x.least, 0), most: sides(x.most, 1) };
   });
   if (has("called")) {
-    out.called = list(m.called, "called", 1, 16).map(c => { const x = obj(c, "called", ["name", "value"]); return { name: text(x.name, "called", WORD), value: x.value === null ? null : whole(x.value, "called", 1, 2 ** 20) }; });
+    out.called = list(m.called, "called", 1, 16).map((c, i) => {
+      const x = obj(c, "called", ["name", "value"], ["position"]);
+      return { name: text(x.name, "called", WORD), value: x.value === null || typeof x.value === "boolean" ? x.value : whole(x.value, "called", 1, 2 ** 20),
+        ...(Object.hasOwn(x, "position") && { position: whole(x.position, "called", i + 1, i + 1) }) };
+    });
+    // Positions form an unbroken prefix. Python cannot take a positional argument after a keyword.
+    if (out.called.some((c, i, all) => c.position !== undefined && i > 0 && all[i - 1]!.position === undefined)) throw bad("called");
     // Python takes a name once in a call.
     if (new Set(out.called.map(c => c.name)).size !== out.called.length) throw bad("called");
   }
@@ -278,9 +284,38 @@ export const lengthWords = (p: StepPapers, inputs: readonly JudgedIn[]): string[
 /** The names of the parts of an answer, as the original gives them. Nothing where it names none. */
 export const givesWords = (p: StepPapers): string[] => { const names = (p.outputs ?? []).flatMap(o => o.name === null ? [] : [o.name]); return names.length === 0 ? [] : [names.length > 4 ? `${names.slice(0, 4).join(", ")} and ${names.length - 4} more` : names.join(", ")]; };
 export const restartWords = (r: Restart | undefined): string[] => r ? [`first answer after a start: ${said(r.kit)} s, the original's ${said(r.original)} s`] : [];
+const pythonValue = (c: Called) => typeof c.value === "boolean" ? c.value ? "True" : "False" : c.value ?? c.name;
 /** How the model is called: in the original's own words where the kit says them. */
-export const callOf = (called: readonly Called[] | undefined): string => called ? called.map(c => `${c.name}=${c.value ?? c.name}`).join(", ") : "**inputs";
+export const callOf = (called: readonly Called[] | undefined): string => called ? called.map(c => `${c.position ? "" : c.name + "="}${pythonValue(c)}`).join(", ") : "**inputs";
+
+/** One complete recorded request, never a combination of the bounds of different requests.
+ * Only the signed check knows how to make data for the model's library and invoke use.load's result. */
+export function replayCall({ papers, inputs }: { papers: StepPapers; inputs: StepInput[] | null }): string | null {
+  const { called, sizes } = papers;
+  if (!called || !inputs || sizes === null) return null;
+  const fixed = (row: StepInput[] | null) => row?.every(x => x.least.every((n, i) => n === x.most[i]));
+  // A list of sizes the person chose is not a recording. Never use a row that was left out.
+  const row = sizes ? sizes.find(s => "told_by" in s.says && fixed(s.inputs))?.inputs : fixed(inputs) ? inputs : null;
+  if (!row) return null;
+  const byName = new Map(row.map(x => [x.name, x] as const));
+  const args: unknown[] = [], kwargs: [string, unknown][] = [];
+  for (const c of called) {
+    let value: unknown = c.value;
+    if (c.value === null) {
+      const input = byName.get(c.name);
+      if (!input) return null;
+      value = { dtype: input.dtype, shape: input.least };
+      byName.delete(c.name);
+    }
+    if (c.position) args.push(value);
+    else kwargs.push([c.name, value]);
+  }
+  if (byName.size) return null;
+  return JSON.stringify({ entry: "use.load", synthetic: true, args, kwargs: Object.fromEntries(kwargs) });
+}
+
+export const REPLAYED = "The kit replayed one recorded call with made-up data of the recorded sizes.";
 /** What else holds for such a call: another number of rows, by the fewest and the most that were tried, and what of it is no choice. It reads what `paperData` gives. */
 export const callWords = ({ called, other_rows: rows }: { called?: Called[]; other_rows?: { rows: number; gain_pct: number }[] }): string[] => { const at = (called ?? []).filter(c => c.value !== null); return [
   ...(rows ? ["Another number of rows is split into sizes that we judged", `measured: ${rows.filter((_, i) => i === 0 || i === rows.length - 1).map(r => `${said(r.rows)} rows ${timesOnTop(r.gain_pct / 100).toFixed(2)}`).join(" and ")} times as fast`] : []),
-  ...(at.length === 0 ? [] : [`Only these values, any other is refused: ${callOf(at)}`])]; };
+  ...(at.length === 0 ? [] : [`Only these values, any other is refused: ${at.map(c => `${c.name}=${pythonValue(c)}`).join(", ")}`])]; };

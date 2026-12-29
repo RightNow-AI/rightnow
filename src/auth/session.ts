@@ -548,6 +548,11 @@ export const replacedSignIn = (): CliError =>
   new CliError("signed_out", "A newer sign-in on this machine, or a sign-out, replaced this sign-in, so it was ended and not saved.", "auth",
     "Nothing here changed. Run `rightnow whoami --json` to see the sign-in this machine holds now.");
 
+/** Whether this very pair is the sign-in that is saved here now. */
+const savedAlready = async (creds: Credentials, env: Env): Promise<boolean> => {
+  const saved = await store.read(env).catch(() => null);
+  return saved !== null && saved.api === creds.api && saved.refresh_token === creds.refresh_token;
+};
 /**
  * Save a pair a code or a page just issued (`handle`: what it was redeemed with), only while this sign-in's own pending
  * record still names it (`ours`): under the config folder's settle lock, held strictly, so the look and the save are
@@ -562,13 +567,14 @@ export const replacedSignIn = (): CliError =>
  * fails, revokes the pair too (saveIssued), and the error goes on.
  * `stood` is what hung on the saved sign-in when this one began. Anything else that hangs on it now, a run above all,
  * began since and would be lost: the pair is revoked, the saved sign-in stays, and `stands` says why.
+ * Two commands can wait for one code. RightNow gives both the same pair, so the second finds it saved and ends nothing.
  */
 export async function saveIfOurs(base: string, creds: Credentials, env: Env, handle: string, ours: () => boolean, clear: () => void, stood: Stands | null): Promise<{ saved: true; old: Credentials | null } | { saved: false; stands?: StandsReason }> {
   let unlock: () => void;
   try {
     unlock = await store.lockSettle(env, { strict: true });
   } catch (e) {
-    await revoke(base, creds.refresh_token);
+    if (!(await savedAlready(creds, env))) await revoke(base, creds.refresh_token);
     throw e;
   }
   try {
@@ -579,10 +585,11 @@ export async function saveIfOurs(base: string, creds: Credentials, env: Env, han
       mine = ours();
       stands = mine ? await standsHere(env) : null;
     } catch (e) {
-      await revoke(base, creds.refresh_token);
+      if (!(await savedAlready(creds, env))) await revoke(base, creds.refresh_token);
       throw e;
     }
     if (!mine) {
+      if (await savedAlready(creds, env)) return { saved: true, old: null };
       await revoke(base, creds.refresh_token);
       return { saved: false };
     }

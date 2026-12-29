@@ -1,3 +1,4 @@
+import { measuredCopy, type MeasuredCopy } from "../converted-copy.ts";
 import { createHash } from "node:crypto";
 import { activeProfile } from "../profiles/context.ts";
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
@@ -204,6 +205,7 @@ export type RecordKit = UkKit & { metric: Metric; measure: KitMeasure };
 export const isRecordKit = (u: UkKit): u is RecordKit => u.measure !== undefined;
 
 export interface UkKit {
+  converted_copy?: MeasuredCopy;
   optimized: boolean;
   /**
    * The model the kit was made for, when the kit names it: its Hugging Face repo, and its pinned revision (a 40-hex
@@ -481,7 +483,9 @@ function readUk(dir: string, manifest: SignedFor): UkKit {
   if (priv && ((!m.optimized && figures.grade !== "exact") || ((near || figures.grade === "envelope") && !(figures.grade === "envelope" && isObj(figures.closeness))))) {
     throw bad("figures");
   }
+  const converted_copy = measuredCopy(m.converted_copy);
   return {
+    ...(converted_copy && { converted_copy }),
     optimized: m.optimized, model: priv ? null : modelOf(fit.model), metric: unit,
     fit: { gpu: fit.gpu, engine: fit.engine, gpu_memory_gb: typeof memory === "number" ? memory : null },
     ops: opsOf(m.ops), serve: { port, ready_s: serve.ready_s, health }, warm, grade: figures.grade,

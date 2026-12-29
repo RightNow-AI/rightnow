@@ -36,3 +36,9 @@ export function pressCounts({ paid, says, now = () => performance.now() }: Press
     return false;
   };
 }
+
+/**
+ * Set where a person picked "Take this computer back" in the list of `rightnow`: it was offered to them for an unused offer alone.
+ * The stop that follows reads it once. A run that somebody pays for since then goes on, and ends only by a stop of its own.
+ */
+export const TAKES_UNUSED = { picked: false };

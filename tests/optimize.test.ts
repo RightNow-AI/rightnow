@@ -19,7 +19,7 @@ import { argvOf, toolList } from "../src/mcp.ts";
 import { atMostRows, kitFitWords, NOT_YET, notYetWords, readRunOneJob, runOneJobLines } from "../src/one-job.ts";
 import { fakeApi, type Fake } from "./fake-api.ts";
 import { expectPreview } from "./over-mcp.ts";
-import { personWait } from "./person-wait.ts";
+import { messageOf, personWait } from "./person-wait.ts";
 
 /**
  * An order asked from a terminal (2.1.1): `rightnow optimize` sends only the order form's fields, hands on the order as
@@ -476,7 +476,7 @@ describe("rightnow optimize", () => {
     expect(step.argv.slice(-3)).toEqual(["--check-sha256", digest, "--json"]);
     expect(r.out.replaceAll(JSON.stringify(digest), '""')).not.toMatch(/run_cents|kit_cents|kit_less_run|2300|1200/);
     expect(r.doc.next).toMatchObject([{ tool: "rightnow_optimize", arguments: { ...scope, model: "Qwen/Qwen3-8B", gpu: "b200", count: 1 } }]);
-    expect(api.seen.slice(before).map((row) => row.path)).toEqual(["/me", "/check", "/catalog"]);
+    expect(api.seen.slice(before).map((row) => row.path)).toEqual(["/me", "/catalog", "/check"]);
     const preview = ["check", "Qwen/Qwen3-8B", "--gpu", "b200", "--count", "1"];
     const text = await cliRow({ RIGHTNOW_TOKEN: TOKEN }, preview);
     expect(text.out).toContain("No order placed.");
@@ -502,7 +502,7 @@ describe("rightnow optimize", () => {
     expect(text.out).not.toContain("(not on this computer)");
     expect(text.out.match(/USD [0-9,.]+/g)).toEqual(["USD 11.00"]);
     expect(text.out).toContain(`  ${ESTIMATE_TEXT}`);
-    expect(ESTIMATE_TEXT).toContain("owner reviews the final amount before Start");
+    expect(ESTIMATE_TEXT).toBe("That is the most the run can cost. It can change with your settings until Start.");
     // No budget row, and no word of a day but the one that says that this run can be ordered.
     expect(text.out.replace("can be ordered today", "")).not.toMatch(/budget|minutes|today/);
     // A model no run can take: no quote, no next step, the why as one of its closed words.
@@ -516,7 +516,7 @@ describe("rightnow optimize", () => {
       else expect(no.doc.next, why).toBeUndefined();
     }
     const noText = await cliRow({ RIGHTNOW_TOKEN: TOKEN }, ["check", "org/gated", "--gpu", "b200", "--count", "1"]);
-    expect(noText.out).toContain("(model not found or private. Check the model ID)");
+    expect(noText.out).toContain("(model not found on Hugging Face, or private. Compare the name with its Hugging Face page. To open a private page, sign in to Hugging Face)");
     // No run takes it, so nothing follows an order: no "once ordered" row, and no other count to try for this reason.
     expect(noText.out).not.toContain("once ordered");
     expect(noText.out).not.toContain("Try another count");
@@ -1719,7 +1719,7 @@ describe("the one job: a target, several candidate GPUs and Yours today", () => 
       // The order ask keeps its own words for the same answer.
       api.orderAnswer = { status: 409, body: { error: { code: "request_open_exists", data: { order_id: ID } } } };
       const o = await order(["org/model-7B", "--gpu", "b200", "--count", "1", "--json"]);
-      expect(o.doc.error).toMatchObject({ code: "request_open_exists", message: "This model already has an open run in this workspace.",
+      expect(o.doc.error).toMatchObject({ code: "request_open_exists", message: "A run of this model on these GPUs is open already on this account.",
         hint: j.doc.error?.hint, data: { order_id: ID } });
       expect(o.doc.next).toBeUndefined();
     } finally {
@@ -1809,7 +1809,7 @@ describe("the Start page while RightNow's Start is open (2.6.17)", () => {
       const link = `${START}?model=Qwen%2FQwen3-8B&ms=9.5&at=8&gpu=b200&n=1`;
       expect(r.doc.data).toMatchObject({ asked: false, start_open: true, start_url: link, model: "Qwen/Qwen3-8B" });
       expect(r.doc.human).toMatchObject({ action: "start_run", link });
-      expect(String(r.doc.human!.say)).toContain(link);
+      expect(messageOf(r.doc)).toContain(link);
       expect(r.doc.human!.run).toBeUndefined();
       // The one generated wait keeps the approved settings and both workspace references.
       expect(r.doc.next).toBeUndefined();

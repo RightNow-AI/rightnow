@@ -382,7 +382,7 @@ export const briefCommand = (d: BriefDeps, sending = d.sending ?? SENDING_OPEN):
   summary: "Save server counts locally. Include engine, concurrency, request lengths and optional --bench speed. Ask the person first (--dry-run gives the question) and show them the whole form. No prompt, answer, address or name is in it. " +
     (sending ? "Send exactly that file only after a second yes (--send)." : "Preview measured settings for check or optimize with --from-brief. Nothing is sent: the file stays here."),
   params: [
-    { name: "model", type: "string", description: "ORG/NAME for --from-brief when the server does not identify the repository. Only its digest is saved." },
+    { name: "model", type: "string", description: "ORG/NAME for --from-brief when the server names no repository. Only its digest is saved." },
     { name: "gpu", type: "string", description: "GPU type for the preview line. Reads no GPU." },
     { name: "count", type: "number", numeric: { integer: true, minimum: 1, maximum: MAX_GPUS }, description: "GPU count for the preview line." },
     { name: "url", type: "string", description: "Read only the server's own counts at this URL, such as http://127.0.0.1:8000." },

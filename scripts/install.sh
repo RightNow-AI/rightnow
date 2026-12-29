@@ -33,9 +33,9 @@
 # OPTIONS. Most options are an environment variable and a flag. Use the flags
 # when the script is piped, since a pipe has no place to put an assignment:
 #
-#   curl -fsSL <url> | sh -s -- --version 2.6.37 --install-dir /usr/local/bin
+#   curl -fsSL <url> | sh -s -- --version 2.6.39 --install-dir /usr/local/bin
 #
-#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.37" or "v2.6.37".
+#   RIGHTNOW_VERSION       --version       Pin a release, "2.6.39" or "v2.6.39".
 #                                          Default: the newest release, which
 #                                          must meet MIN_RELEASE. A pin below
 #                                          that minimum also requires
@@ -54,6 +54,9 @@
 #                                          "linux-x64". Default: detected from
 #                                          uname. The build must run here for
 #                                          the local --version check.
+#   RIGHTNOW_LOGIN=1       --login         Sign in right afterwards, with the
+#                                          program that this run installed, by
+#                                          its full path. Not after a failure.
 #
 # RIGHTNOW_ALLOW_UNSIGNED=1 applies only to the default release source.
 # An explicit base URL always selects a mirror. With no pinned key in this
@@ -128,11 +131,11 @@ OTHER_WAY_HINT="For other install options, see https://www.rightnowai.co/docs/op
 # by the website, not the release bucket, and the release upload refuses a
 # release whose installers name another floor. RIGHTNOW_ALLOW_OLD=1 applies
 # only to an explicit --version or RIGHTNOW_VERSION, never to `latest`.
-MIN_RELEASE="2.6.37"
+MIN_RELEASE="2.6.39"
 # The free space an install takes, in MB, for the one sentence that says a disk
 # is full. The release names no sizes, so this is a constant: the largest build
-# of 2.6.37 is 85 MB and most are 80, plus a little room to grow.
-NEEDED_MB=90
+# of 2.6.39 is 88 MB, plus a little room to grow.
+NEEDED_MB=95
 # The same with the packed program lying beside the opened one for a moment.
 PACKED_NEEDED_MB=140
 BINARY_NAME="rightnow"
@@ -314,13 +317,15 @@ usage() {
 	cat <<'USAGE'
 Installs the rightnow CLI.
 
-  --version VALUE       Release to install, "2.6.37" or "v2.6.37". Default: newest.
+  --version VALUE       Release to install, "2.6.39" or "v2.6.39". Default: newest.
   --install-dir PATH    Where to put the binary. Default: $HOME/.local/bin, or
                         $HOME/.local/share/rightnow-cli/bin where another
                         program named rightnow is in the first.
   --base-url URL        HTTPS directory URL or an explicit file:/// mirror.
   --target NAME         Build to fetch, such as linux-x64. Default: detected.
                         It must run on this machine for the --version check.
+  --login               Then sign in, with the program just installed. A person
+                        presses Authorize in the browser.
   -h, --help            This text.
 
 On Windows, run it in Git Bash (it comes with Git for Windows), MSYS2 or Cygwin,
@@ -332,7 +337,7 @@ requests use www.rightnowai.co. Kit downloads use kits.rightnowai.co and storage
 Allow only the hosts you need. Never share a signed download link.
 
 The same values are read from RIGHTNOW_VERSION, RIGHTNOW_INSTALL_DIR,
-RIGHTNOW_INSTALL_BASE_URL and RIGHTNOW_TARGET.
+RIGHTNOW_INSTALL_BASE_URL and RIGHTNOW_TARGET, and --login from RIGHTNOW_LOGIN=1.
 
 The newest official release must meet the minimum version. A mirror must
 meet that minimum too. A prerelease of that minimum from a mirror counts as
@@ -361,12 +366,16 @@ forced_target="${RIGHTNOW_TARGET:-}"
 # opens for "0", "false" or an empty accident is not a deliberate act.
 allow_unsigned="${RIGHTNOW_ALLOW_UNSIGNED:-}"
 
+# Compared against the literal 1 as well: nobody is sent to a sign-in by accident.
+sign_in=no
+if [ "${RIGHTNOW_LOGIN:-}" = 1 ]; then sign_in=yes; fi
+
 # Flags win over the environment: they are the more recent, more deliberate
 # statement of intent, and on a piped install they are the only one available.
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--version)
-		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.37."
+		[ "$#" -ge 2 ] || die "--version needs a value, for example --version 2.6.39."
 		version_req="$2"
 		shift
 		;;
@@ -389,6 +398,7 @@ while [ "$#" -gt 0 ]; do
 		shift
 		;;
 	--target=*) forced_target="${1#--target=}" ;;
+	--login) sign_in=yes ;;
 	-h | --help)
 		usage
 		exit 0
@@ -1314,7 +1324,7 @@ verify_release_signature() {
 if [ -n "$base_url" ]; then
 	version_pin="${version_req#v}"
 	if [ -n "$version_req" ]; then
-		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.37"
+		valid_mirror_version "$version_pin" || die "The requested release is not a version." "Pin one like: --version 2.6.39"
 		require_mirror_floor "$version_pin"
 	fi
 	case "$base_url" in
@@ -1339,7 +1349,7 @@ else
 		# to the same strict shape as a looked-up one.
 		case "$(printf '%s' "$release_version" | LC_ALL=C grep -Ec '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]{1,20})?$' || true)" in
 		1) ;;
-		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.37" ;;
+		*) die "'$version_req' is not a version." "Pin one like: --version 2.6.39" ;;
 		esac
 		# An old release can carry what a later one fixed: below the floor only
 		# on purpose.
@@ -2156,6 +2166,18 @@ if [ "$tell_other" = yes ] || { [ "$on_path" = no ] && [ -z "$exe_suffix" ] && [
 			fi
 		fi
 	fi
+fi
+
+# The sign-in, where it was asked for: the very file that was checked and placed
+# above, by its full path, so another program of that name on PATH never runs in
+# its place. Its own end is this script's end.
+if [ "$sign_in" = yes ]; then
+	say ""
+	say "  Signing in:  ${run} login"
+	cleanup
+	trap - EXIT INT TERM HUP
+	if person_here; then exec "$destination" login </dev/tty; fi
+	exec "$destination" login </dev/null
 fi
 
 say ""

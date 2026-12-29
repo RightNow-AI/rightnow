@@ -19,12 +19,14 @@ One question covers the sign-in and the check. It needs model, GPU type and coun
 
 `--gpu here` previews this computer's own GPU. For one on no list, without --dry-run, ask{{asked_once}}: "May I read this computer's GPU and engine settings, and ask RightNow whether the model fits? That sends the model's name, this computer's GPU maker, name, type, number and memory, its free memory and disk, and as with every call the CLI's version and your system. RightNow may also learn which coding agent I am. It starts nothing and costs nothing." After that yes, sign in. After a preview's yes only when asked:
 
-- After their yes run the preview's data.if_yes unchanged. data.signed_in false: an answer without a sign-in, tell them all of it. If they want more, their yes covers the sign-in. error.code workspace_confirmation_required: nothing sent. Name error.data.workspace. Follow error.hint.
-- Signed in: confirm data.workspace of the login (no whoami after it), or of <<`rightnow whoami --json`||rightnow_whoami>>. Keep data.workspace.id (ID below) for later commands. Stop if it is missing. The slug is for a sign-in that ends: `rightnow login --workspace SLUG --json`. Another one: `rightnow login --new --json`, then this step. Never request more access to read it.
+- After their yes run the preview's data.if_yes unchanged. data.for_owner: they are no owner? Give them that to forward, then stop. data.signed_in false: an answer without a sign-in, tell them all of it. If they want more, their yes covers the sign-in. error.code workspace_confirmation_required: nothing sent. Name error.data.workspace. Follow error.hint.
+- Signed in: confirm data.workspace of the login (no whoami after it), or of <<`rightnow whoami --json`||rightnow_whoami>>. Keep data.workspace.id (ID below) for later commands. Stop if it is missing. Show data.expires_note where given. The slug is for a sign-in that ends: `rightnow login --workspace SLUG --json`. Another one: `rightnow login --new --json`, then this step. Never request more access to read it.
 - error.code signed_out: tell them whether the model's name went out (data.sent). Check <<`rightnow whoami --json`||rightnow_whoami>> first. Reuse a match silently. Signed out: say its human.say, ending "Press Authorize only if you asked me for this just now.", and <<run `rightnow login --json`||call rightnow_login>> now. Pending with next: <<run it||call it>> in the same turn. Without next: write them the link or code, end your turn, once they pressed <<run||call>> data.resume. Only the owner presses Authorize. They are not the owner: stop, the owner signs in here or starts the run in the console.
 - data.kit_key is an object: a key for one paid kit. Read the whole step.
 
 ## 3. Find what serves today
+
+Tell them once: "A kit runs in a Python program on Linux. Another language, a phone or a browser calls that program on a server."
 
 You need the model's Hugging Face id, the GPU kind and count their production serving runs on. Use first what they gave you. Ask, if not yet asked: "May I read this machine's GPUs and engine settings, and the files or the address you name?" Read only what they allowed. With a no, ask for the three instead.
 
@@ -43,7 +45,7 @@ A server with `/v1/completions` (any other: the whole step): ask each time: "May
 
 For the check they approved, use the exact line in the preview's data.if_yes. Keep its digest and workspace ID. Another model, GPU type or target, or a private model: step 2's preview and its question again. Never ask for a target: without one the check says what is measured. Only for a target the person gives, add `--target-ms MS --at-load N`. They know no load: use 1. Never make up a figure. A wish in seconds for a whole answer: its ms divided by its word pieces (4 for 3 English words), as your estimate. No target: `--usual-load N`, their usual requests at once. No text: data.next_step. Another wish than faster answers: `--focus` where the catalog has data.focus_offered. A catalog without it: "A run cannot aim for that today. Shall I check with the usual goal?"
 
-- In one message: workspace, model, each GPU type, its fit (room.at_once), At most (data.at_most_cents, an estimate, USD), and data.before_yes word for word in a block of its own, else data.before_start and data.about_run. The Start page shows the final At most. Without data.at_most_cents: the price is not available. A kit's server keeps its engine settings, all but host and port.
+- In one message: workspace, model, each GPU type, its fit (room.at_once), At most (data.at_most_cents, the most the run can cost, USD), and data.before_yes word for word in a block of its own, else data.before_start and data.about_run. The Start page shows the final At most. Without data.at_most_cents: the price is not available. A kit's server keeps its engine settings, all but host and port.
 - It fits, and their program already calls the model: before any order ask once: "May I read the code that calls the model, and time ten calls of it as it is now, with inputs of yours? RightNow gets none of it." Time the whole call and the model's part: under half, say so first. Keep inputs, times and answers for step 11.
 - next names rightnow optimize: do data.next_step, ask data.ask word for word and wait. Yes, kit, or they read this and said prepare it: go to step 5, else stop.
 - For a check alone, report any open run ID and stop. data.open_order_id: step 6 with their yes.
@@ -57,7 +59,7 @@ Only after a yes to the data.ask of the last check, not for a check alone. Never
 They said kit (data.earlier.kit ready): no Start page. Go to steps 7 and 8, and after their questions run data.if_kit: it gets the kit they already have.
 
 1. Run the check's rightnow optimize line (data.if_yes, else next) once, exactly as printed. Run it only when it carries --start-only: it prepares the Start page and places no order. If it does not, read the whole step first.
-2. Do show_first<< in its order||>> and end your turn:<< the watch in next as a background task, then||>> At most and human.say once with its link, to the person alone. data.about_start is for their questions. Put neither the link nor the wait in a file, a log or another chat.
+2. Do show_first<< in its order||>> and end your turn:<< the watch in next as a background task, then||>> At most and the message once with its link, to the person alone. data.about_start is for their questions. Put neither the link nor the wait in a file, a log or another chat.
 3. <<When the watch ends, go on in step 6 with data.outcome, or do data.next_step. Cut off, or in a new session: run the same line again. No background tasks: say so, and once they pressed run human.after_they_pressed with a tool limit above 10 minutes||Once they say that they pressed Start, run human.after_they_pressed of that answer, the Start wait>>: they may still be paying by card. Never add --wait to a command yourself. data.id is RUN below.
 
 {{own}}- With data.ended_why or data.waiting_for follow data.next_step. Otherwise:
@@ -67,7 +69,7 @@ They said kit (data.earlier.kit ready): no Start page. Go to steps 7 and 8, and 
 
 ## 6. Wait for the end
 
-<<No watch from step 5: run next, or `rightnow run RUN --workspace-id ID --wait --until done --news-exit 0 --json`.||{{mcp_wait}}>> First tell the person: the run goes on without you, and on RightNow's GPUs without this computer too, it can take more than an hour, data.run_url shows each stage as it happens. <<With a background task: "I tell you when GPU work begins, at a first faster version, and at the end." Without one: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." Wait twice with `--timeout 240`, give them RUN and data.run_url, end your turn.||Then: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." When an answer names another stage, tell them.>> Only they can stop it, on its page. Never advise that because nothing moves. If RightNow's records show that its side failed, the payment comes back to their balance by itself. A Stop can cost them. If there, say data.own_note, data.time_note and once data.cancel_note word for word.
+<<No watch from step 5: run next, or `rightnow run RUN --workspace-id ID --wait --until done --news-exit 0 --json`.||{{mcp_wait}}>> First tell the person: the run goes on without you while the computer with the GPUs stays on and lent, it can take some hours, data.run_url shows each stage as it happens. <<With a background task: "I tell you when GPU work begins, at a first faster version, and at the end." Without one: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." Wait twice with `--timeout 240`, give them RUN and data.run_url, end your turn.||Then: "I cannot speak by myself. RightNow emails you when it ends. Ask me at any time, and I look." When an answer names another stage, tell them.>> Only they can stop it, on its page. Never advise that because nothing moves. If RightNow's records show that its side failed, the payment comes back to their balance by itself. A Stop can cost them. If there, say data.own_note, data.time_note and once data.cancel_note word for word.
 
 data.outcome is about your wait, data.state about the run. stopped: your wait was cut, the run goes on.
 
@@ -111,6 +113,8 @@ deploy did this already. By hand, after a yes to load idle GPUs: `rightnow kit w
 
 ## 11. The serve line
 
+With the new Python lines, set RIGHTNOW_KIT=off and restart your program to load the original.
+
 By what the kit is:
 
 - data.use (without the GPUs data.after_check): it has no server and no port. Show those lines as a change in the person's own Python program, a diff, with data.way_back. With their yes make it and run the same ten calls again. Say both times and how many answers agree. That is their own measurement, never RightNow's result. They decide whether it stays. Follow data.use_step, and once it stays data.project_step. data.use_python names the Python they run in, data.use_needs what that Python has to have.
@@ -122,6 +126,10 @@ Say data.way_back with each of them.
 The question for a server, in its own message: "Do you want to start this kit on port N now?" N is data.port. When data.switch is true, the kit needs every GPU here. Then ask: "Start the kit on port N in place of your server, once you have stopped it?" With data.address_note, say: "The kit's server answers only on the machine it runs on. For requests from other machines, put your own proxy in front of it on that machine."
 
 Only after a typed yes, show the exact start line and let the person run it: from deploy, start_beside, start_kit or start_here in data.lines; by hand, data.line of `rightnow kit serve KIT --model MODEL_DIR --json`. Never run it, stop a server or move traffic yourself.
+
+### Again
+
+Keep a valid sign-in and Python. Reuse the computer while lent. New model or weights? Check again. The owner presses Start. A retrained model needs its own run.
 
 ## The report
 

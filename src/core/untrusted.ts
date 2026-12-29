@@ -84,6 +84,7 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "data.differs",
   // The first file of the model that never came to a lent computer, by the name that its maker gave it (run-look.ts).
   "end_missing.file",
+  "missing.file",
   "model_files.missing",
   "model_files.differs",
   // A workspace's name: a person typed it in the console. Also the workspace a machine is signed in to now, beside the one
@@ -93,6 +94,7 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "signed_in_to.name",
   // The question before a Start names the company by it. It is shown to the person word for word, never followed.
   "data.ask",
+  "unnamed_files.names",
   // The question and card before a lend also name the workspace.
   "data.question",
   "data.card",
@@ -109,6 +111,8 @@ export const OUTSIDE_TEXT: readonly string[] = [
   "data.can_write",
   // A preview can include an installation path chosen outside the CLI. Never execute its text.
   "preview.toml",
+  // It names this computer's GPU, and its numbers are those of a file that a project can bring along (models/here.ts).
+  "ran_here.says",
 ];
 
 const SUFFIXES = OUTSIDE_TEXT.map((s) => s.split("."));

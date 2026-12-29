@@ -89,6 +89,7 @@ export interface Fake {
   orderReplay: boolean;
   /** What GET /catalog answers (default: 200 with FAKE_CATALOG, RightNow's one catalog), and how many times it was read. */
   catalogAnswer: { status: number; body: unknown } | null;
+  lookAnswer?: { status: number; body: unknown };
   catalogReads: number;
   /** Every POST /check body, and the answer to the next one (default: 200, quoted at once with a list price). */
   checks: unknown[];
@@ -316,6 +317,7 @@ export function fakeApi(): Fake {
         return new Response(part, { status: range ? 206 : 200, headers });
       }
 
+      if (path === "/look" && req.method === "GET" && f.lookAnswer) return json(f.lookAnswer.status, f.lookAnswer.body);
       const token = auth?.startsWith("Bearer ") ? auth.slice(7) : null;
       if (!token || !f.tokens.has(token)) return json(401, { error: { code: "signed_out", message: "Sign in." } });
       if (f.expired.has(token)) return json(401, { error: { code: "token_expired", message: "Expired." } });

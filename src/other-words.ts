@@ -10,7 +10,7 @@ import { endLending, lendingLines } from "./place.ts";
 
 /**
  * Words that people type for something that has another name here, by what they mean. Spelling alone would point them
- * elsewhere (upgrade is near update, which takes a newer kit, verify is near version, share is near shape), so this table
+ * elsewhere (verify is near version, share is near shape), so this table
  * is read before the spelling is. Every line in it is one that can be copied and run. A word for which there is nothing
  * says that, and then the nearest thing. No word of it is a command (tests/entry-words.test.ts).
  */
@@ -49,7 +49,7 @@ interface Meaning {
 const MEANT = "Did you mean";
 const LIST = { words: ["runs"] } as const;
 /** A line about lending this computer, or none in a release without that road. */
-const lent = (of: "lend" | "end" | "pause" | "go" | "give_back"): Line[] => { const line = lendingLines()?.[of]; return line ? [{ ...line, lends: true }] : []; };
+const lent = (of: "lend" | "end" | "pause" | "go"): Line[] => { const line = lendingLines()?.[of]; return line ? [{ ...line, lends: true }] : []; };
 const command = (words: readonly string[], run: string, next = false): Meaning => ({ words, lines: [{ says: MEANT, run }], command: run, ...(next ? { next: { words: run.split(" ") } } : {}) });
 
 const MEANINGS: readonly Meaning[] = [
@@ -113,9 +113,7 @@ const MEANINGS: readonly Meaning[] = [
   command(["benchmark", "benchmarks", "measure", "perf", "speed", "latency"], "bench"),
   { words: ["env", "environment", "variables", "vars", "settings"], lines: [{ says: "What you can set in your shell", run: "help environment" }] },
   { words: ["changelog", "changes", "releases", "release-notes", "whatsnew", "news"], none: "There is no list of changes here.", lines: [{ says: "The version that you have", run: "version" }], next: { words: ["version"] } },
-  { words: ["uninstall", "self-uninstall"], none: "No single command does this. These do, one after the other.",
-    lines: [...lent("give_back"), { says: "Take rightnow out of your coding agents", run: "setup --remove" }, { says: "Sign out", run: "logout" }],
-    last: "Then remove the program with the tool that installed it, or delete its file.\nFor a direct install, check THIRD-PARTY-NOTICES.txt and\nrightnow-THIRD-PARTY-NOTICES.txt. Remove a file only if its heading and\nfirst paragraph name rightnow." },
+  { words: ["self-uninstall", "leave", "offboard"], lines: [{ says: MEANT, run: "uninstall" }], command: "uninstall", next: { words: ["uninstall"], flags: { "dry-run": true } } },
 
   // Pages.
   { words: ["refund", "refunds", "money", "money back", "money-back", "moneyback"], page: ["What a run may charge and what comes back", RULES_PAGE] },
@@ -125,11 +123,11 @@ const MEANINGS: readonly Meaning[] = [
   { words: ["usage"], lines: [{ says: "How to use one command", run: "COMMAND --help" }], page: ["What your runs were charged", BILLING_URL] },
   { words: ["terms", "license", "legal"], page: ["The terms of a run", RULES_PAGE] },
   { words: ["docs", "doc", "documentation", "manual", "man", "faq"], lines: [{ says: "All help in one text", run: "help all" }], page: ["The documentation", DOCS_URL] },
-  { words: ["support", "contact", "feedback", "bug", "issue"], page: ["Write to RightNow", SUPPORT_PAGE] },
+  { words: ["support", "contact", "feedback", "bug", "issue"], lines: [{ says: "A text about this computer that you read first and then send yourself", run: "doctor --report" }], page: ["Write to RightNow", SUPPORT_PAGE] },
 ];
 
 /** Every word of the table, for its test. */
-export const OTHER_WORDS: readonly string[] = [...MEANINGS.flatMap(m => m.words), "upgrade", "self-update"];
+export const OTHER_WORDS: readonly string[] = [...MEANINGS.flatMap(m => m.words), "self-update"];
 
 export interface OtherWord {
   /** What a person reads. */
@@ -149,7 +147,7 @@ const WIDE = 78;
  * may be named by its word for a download too. `show` writes a line as this copy of the program is started.
  */
 export function otherWord(word: string, given: string | undefined, own: boolean, show: (line: string) => string): OtherWord | undefined {
-  if (word === "upgrade" || word === "self-update") {
+  if (word === "self-update") {
     return { person: `How to update this copy of the program:\n${show("rightnow version --human")}\nrightnow update takes a newer kit.`,
       hint: "`rightnow version --human` says how to update this copy of the program. `rightnow update` takes a newer kit." };
   }

@@ -8,7 +8,8 @@ import ALONE from "./alone.py" with { type: "text" };
 import type { Io } from "../core/output.ts";
 import type { Report } from "../machine/doctor.ts";
 import { gpuStep, logTail, type StepKit } from "./local.ts";
-import { answersAt, listening, listensHere, listensOutside, ownAddresses, type Left } from "./listens.ts";
+import { answersAt, endAway, listening, listensAway, listensHere, listensOutside, ownAddresses, programsAway, type Left, type Mine } from "./listens.ts";
+import { startHeld } from "./step-job.ts";
 import { adopt, startOf, stepMark, StepProcesses, strays, unadopt } from "./started.ts";
 import { STEP_DIR, STEP_TABLE, type StepServe } from "./step.ts";
 import type { Plain } from "./plain.ts";
@@ -142,7 +143,7 @@ const SHOWN = 12;
 const brokeSays = (kit: StepKit, ready: boolean): string => `Nothing of yours was changed, and your model without the kit runs as before. ${ready ? "Start it once more. If it ends again" : "This can be a fault of the kit itself. If the log names nothing that is missing or in use on this machine"}, leave the kit out and tell RightNow the run's ID: ${kit.manifest.run_id}.`;
 
 export interface Served { seconds: number; log: string; ready: boolean; stopped: boolean }
-export async function serveStep(kit: StepKit, s: StepServe, model: string, port: number, o: { io: Io; env: Env; work: string; readyMs?: number; stopMs?: number; onReady?: () => void; plain?: Plain | null; second?: readonly Piece[] | null; /** The person's own words behind the sealed ones, each held to its form (kit/step-texts.ts). */ more?: readonly string[]; /** Asked for the port once it is well, where nothing else says who reaches it. */ reach?: readonly string[] }): Promise<Served> {
+export async function serveStep(kit: StepKit, s: StepServe, model: string, port: number, o: { io: Io; env: Env; work: string; readyMs?: number; stopMs?: number; onReady?: () => void; plain?: Plain | null; second?: readonly Piece[] | null; /** The person's own words behind the sealed ones, each held to its form (kit/step-texts.ts). */ more?: readonly string[]; /** Asked for the port once it is well, and every five seconds after, where nothing else says who reaches it. */ reach?: readonly string[]; /** Where no /proc lists what is open: where the server's programs listen for other machines (listens.ts listensAway). */ away?: (pid: number, port: number, answers: boolean) => ReturnType<typeof listensAway> }): Promise<Served> {
   // The server gets the model's own files and nothing that lies beside them.
   const { io, env, plain } = o, log = join(o.work, LOG), base = plain?.home ?? o.work, place = moreThan(kit.step.model.files, model) ? join(base, SERVED) : null, second = o.second ? join(base, SECOND) : null, sealed = commandOf(plain?.kit ?? kit, s, place ?? model, port, env, second ?? ""), plainly = sealed && [...sealed, ...o.more ?? []], own = plainly && s.table ? tableOf(plainly, plain?.kit ?? kit, s.table, place ?? model, env) : plainly, behind = own && s.alone ? aloneOf(own, port, o.work, env, plain) : own, words = behind && (plain?.words(behind) ?? behind);
   if (!words) throw new CliError("kit_step_failed", "What starts this kit's server was not found on this machine's PATH.", "machine", `Nothing ran. ${withRuntime(kit)}`);
@@ -172,12 +173,29 @@ export async function serveStep(kit: StepKit, s: StepServe, model: string, port:
     const adopted = before !== null && adopt();
     let holding = adopted;
     const release = () => { if (holding) { holding = false; unadopt(); } };
-    const child = (() => { try { return spawn(words[0]!, words.slice(1), { cwd: plain?.home ?? o.work, env: { ...(plain?.env(checkEnv(env, mark)) ?? checkEnv(env, mark)), ...(tmp && { TMPDIR: tmp, TEMP: tmp, TMP: tmp }), ...(process.platform === "linux" && LOOPBACK) }, stdio: [s.alone ? "pipe" : "ignore", "pipe", "pipe"], detached: true }); } catch (e) { release(); throw e; } })();
+    // Where no /proc lists what runs (macOS, Windows), its programs are known by its mark, and on Windows by a job that holds
+    // them all, also what one of them started through a program that ended since: there its words run only once the job holds what starts them.
+    const ran = (() => {
+      try {
+        const cwd = plain?.home ?? o.work, own = { ...(plain?.env(checkEnv(env, mark)) ?? checkEnv(env, mark)), ...(tmp && { TMPDIR: tmp, TEMP: tmp, TMP: tmp }), ...(process.platform === "linux" && LOOPBACK) };
+        return process.platform === "win32" ? startHeld(words, { cwd, env: own, tied: !!s.alone }) : { child: spawn(words[0]!, words.slice(1), { cwd, env: own, stdio: [s.alone ? "pipe" : "ignore", "pipe", "pipe"], detached: true }), job: null };
+      } catch (e) { release(); throw e; }
+    })();
+    const child = ran.child, mine: Mine = { job: ran.job, mark };
+    // Without a job nothing of it ran, and nobody could say which programs are its own.
+    if (process.platform === "win32" && !mine.job) unseen = true;
     // Held open while this CLI lives: the starter stops the server when it closes, however this CLI ends.
     child.stdin?.on("error", () => { /* it ended */ });
     child.stdout!.on("data", (b: Buffer) => keep(b, "out"));
     child.stderr!.on("data", (b: Buffer) => keep(b, "err"));
-    const group = (sig: NodeJS.Signals) => { if (!child.pid) return; if (process.platform === "win32") { void endTreeOnWindows(child.pid).then(ended => { if (!ended) child.kill(); }); return; } try { process.kill(-child.pid, sig); } catch { /* gone */ } };
+    const group = (sig: NodeJS.Signals) => {
+      const pid = child.pid;
+      if (!pid) return;
+      if (process.platform === "win32") { if (mine.job?.end()) return; void endTreeOnWindows(pid).then(ended => { if (!ended) child.kill(); }); return; }
+      try { process.kill(-pid, sig); } catch { /* gone */ }
+      // Off Linux, what left its group and its tree is known by its mark, and ends with it.
+      if (process.platform !== "linux") void programsAway(pid, mine).then(now => { for (const one of now?.all ?? []) if (one !== pid && one !== process.pid) try { process.kill(one, sig); } catch { /* gone */ } });
+    };
     const stop = () => {
       if (hard) return;
       ending.abort();
@@ -203,7 +221,24 @@ export async function serveStep(kit: StepKit, s: StepServe, model: string, port:
       if (outside.length > 0 || unseen) stop();
       return outside.length > 0 || unseen;
     };
-    const watch = processes ? setInterval(() => open(), 5_000) : undefined;
+    // Where no /proc lists what is open (macOS, Windows), the system's own lists say it, and so does this port at this machine's
+    // own addresses: looked at when it first answers and every five seconds, as above. A list that cannot be read stops it too.
+    const away = o.away ?? (process.platform === "linux" ? null : (pid: number, at: number, answers: boolean) => listensAway(pid, at, answers, mine));
+    let busy = false, answered = false;
+    const far = async (): Promise<boolean> => {
+      while (busy) await Bun.sleep(50);
+      const pid = child.pid;
+      if ((away || reach.length > 0) && pid && !over && !stopped && outside.length === 0 && !unseen) {
+        busy = true;
+        try {
+          const [at, seen] = await Promise.all([answersAt(port, reach), away && !s.alone ? away(pid, port, answered) : [] as string[]]);
+          if (!over && !stopped && outside.length === 0 && !unseen) { outside = [...new Set([...at, ...seen ?? []])]; unseen = seen === null; }
+        } finally { busy = false; }
+      }
+      if (outside.length > 0 || unseen) stop();
+      return outside.length > 0 || unseen;
+    };
+    const watch = processes || away || reach.length > 0 ? setInterval(() => { open(); if (!busy) void far(); }, 5_000) : undefined;
     const ended = new Promise<number | null>((done, fail) => { child.once("exit", code => { over = true; done(code); }); child.once("error", fail); });
     // What it said last can arrive after its end. A program that it left behind may hold the pipe open, so this waits a moment and no longer.
     const spoken = new Promise<void>(done => child.once("close", () => done()));
@@ -212,12 +247,10 @@ export async function serveStep(kit: StepKit, s: StepServe, model: string, port:
       const wait = (async () => {
         for (const until = started + (o.readyMs ?? s.ready_s * 1000); !over && !stopped;) {
           const ok = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2_000), redirect: "error" }).then(r => r.status === 200, () => false);
+          answered ||= ok;
           if (ok && open(true)) return;
           if (ok && !over && !stopped) {
-            if (reach.length > 0) {
-              outside = await answersAt(port, reach);
-              if (outside.length > 0) { stop(); return; }
-            }
+            if (await far()) return;
             const asks = [...SERVERS.find(e => e.engine === kit.step.runtime.name)?.asks ?? [], ...s.refuses], said = await notRefused(`http://127.0.0.1:${port}`, asks, ending.signal);
             if (over || stopped || outside.length > 0 || unseen) return;
             if (said.took.length + said.silent.length > 0) { unsafe = said; stop(); return; }
@@ -248,19 +281,21 @@ export async function serveStep(kit: StepKit, s: StepServe, model: string, port:
       await Promise.race([spoken, new Promise(done => setTimeout(done, 1_000))]);
       await wait;
       if (processes) left = await processes.end(2_000, 30_000);
+      else if (process.platform !== "linux" && child.pid) left = await endAway(child.pid, mine, 2_000, 30_000);
       left = [...left, ...strayed.filter(([pid, at]) => startOf(pid) === at && !left.includes(pid)).map(([pid]) => pid)];
     } catch {
       throw new CliError("kit_step_failed", "The kit's server could not start.", "machine", `Its log: ${log}. ${withRuntime(kit)}`, { data: { log } });
     } finally {
       clearTimeout(hard);
       clearInterval(watch);
+      mine.job?.close();
       release();
       for (const sig of signals) process.off(sig, pressed);
       io.signal?.removeEventListener("abort", pressed);
       closeSync(fd);
       for (const made of [place, second, tmp]) if (made) try { rmSync(made, { recursive: true, force: true }); } catch { /* The next start takes it away. */ }
     }
-    const held = left.length === 0 ? "" : ` These programs of it still run and may hold the GPU: ${left.join(", ")}. To end them: kill -9 ${left.join(" ")}`, small = stopped ? "" : tooSmall(log), data = { log, ...(left.length > 0 && { still_running: left }) };
+    const held = left.length === 0 ? "" : ` These programs of it still run and may hold the GPU: ${left.join(", ")}. To end them: ${process.platform === "win32" ? `taskkill /F ${left.map(pid => `/PID ${pid}`).join(" ")}` : `kill -9 ${left.join(" ")}`}`, small = stopped ? "" : tooSmall(log), data = { log, ...(left.length > 0 && { still_running: left }) };
     if (s.alone && code === NO_NETWORK && !ready) throw new CliError("start_refused", "This machine cannot give the kit's server a network of its own, so it does not run.", "refused",
       "The kit's engine opens ports that other machines could reach, so it starts only in a closed network. Many containers allow none, and some systems allow it only to an administrator. Start it outside a container, or ask the machine's administrator to allow user namespaces. No program of the kit is running.",
       { data: { ...data, needs: "own_network" }, retry: false });

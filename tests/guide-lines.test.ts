@@ -263,7 +263,7 @@ describe("a reason RightNow names stops that GPU type with nothing asked, and a 
 
   test("Check keeps cents for automation and shows the owner one run estimate in dollars", () => {
     for (const text of [GUIDE, START_WAY, skillBody(), INSTRUCTIONS]) {
-      expect(text).toContain("data.at_most_cents is the estimated run limit in US cents");
+      expect(text).toContain("data.at_most_cents is the most the run can cost, in US cents");
       expect(text).toContain("Show At most once, written as the CLI writes money: USD in front and two decimals");
       expect(text).toContain("Divide cents by 100");
       expect(text).not.toContain("At most (data.at_most_cents, in cents) as check returns");

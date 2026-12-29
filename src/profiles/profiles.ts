@@ -122,7 +122,7 @@ export const profileCommands = (env: Env): Command[] => [
 export const PROFILE_COMMANDS = profileCommands(process.env);
 
 const SUPPORTED = new Set(["login", "whoami", "logout", "catalog", "check", "runs", "run", "logs", "optimize", "place"]);
-const LOCAL = new Set(["version", "completion", "guide", "gpu-test", "trace import", "trace check", "trace show"]);
+const LOCAL = new Set(["version", "upgrade", "uninstall", "completion", "guide", "gpu-test", "trace import", "trace check", "trace show"]);
 
 export function withProfileOption(cmd: Command): Command {
   const key = cmd.words.join(" ");

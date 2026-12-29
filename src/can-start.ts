@@ -134,6 +134,5 @@ export const SAYS_WHAT_STARTS: ReadonlySet<unknown> = new Set<CheckReason>(["mod
 /** What the step beside one of RightNow's reasons leaves out: what somebody can do, and what does not help today. */
 export const MORE: Readonly<Record<string, string>> = {
   gated_model: "No run of a gated model starts today, also with access at Hugging Face. Check one that is open to everybody.",
-  private_or_missing: "If it is your own private model, it cannot be ordered today. Check a public one.",
   size_unknown: "Hugging Face states no size for its weights. Check another repository of the model that states it, or another model.",
 };

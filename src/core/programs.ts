@@ -170,6 +170,14 @@ export function outsideProject(folder: string, look: Look = {}): boolean {
   const real = h.disk.real(folder) ?? folder, cwd = look.cwd ?? attempt(() => process.cwd()), at = cwd === null ? null : h.disk.real(cwd) ?? cwd;
   return laidBySystem(h, real) || (!inProject(h, folder) && !inProject(h, real) && (at === null || same(h, real) !== same(h, at)));
 }
+export interface ProjectProgram { project: true; says: string; next: string }
+/** The first program on PATH, a reason to leave it alone, or null if none was found. */
+export function personsOwn(name: string, look: Look = {}): string | ProjectProgram | null {
+  const found = firstOnPath(name, look), h = here(look);
+  if (!found) return null;
+  if (outsideProject(h.path.dirname(found.file), look) && outsideProject(h.path.dirname(h.disk.real(found.file) ?? found.file), look)) return found.file;
+  return { project: true, says: `The first ${name} on PATH belongs to this project. rightnow did not start it.`, next: "Run the line from another folder." };
+}
 /**
  * The first program of this name on PATH that is not the system's: a cluster's, an environment's or one in the person's own
  * folders. For what they run by name alone. `project`: only the project that this is called in has one, and nothing starts

@@ -93,23 +93,26 @@ Set proxies where the CLI runs. Browser proxy settings do not apply.
 
 ### Remove the CLI
 
-1. If you lent this computer, run `rightnow connect --stop`, then
-   `rightnow connect --remove-python`.
-2. Run `rightnow logout` for each saved profile. It also asks RightNow to end that session.
-3. Run `rightnow setup --remove` if you set up agents. Run `rightnow setup --target claude --remove --project`
-   in each project with the skill. Remove manual entries in the agent's settings.
-4. For npm or PyPI, uninstall the package with its original tool. For a direct
-   install, delete `rightnow` and its notices beside it. The file is named
-   `THIRD-PARTY-NOTICES.txt` or `rightnow-THIRD-PARTY-NOTICES.txt`. Delete it
-   only if the heading names rightnow and the first paragraph describes the rightnow binary.
-5. Delete these settings, cache and `rightnow connect` folders.
+Run this in your own terminal:
 
-| System | Settings | Cache | Kept by `rightnow connect` |
-| --- | --- | --- | --- |
-| Linux, macOS | `~/.config/rightnow` | `~/.cache/rightnow` | `~/.rightnow` |
-| Windows | `%LOCALAPPDATA%\rightnow-cli` | `%LOCALAPPDATA%\rightnow` | `%USERPROFILE%\.rightnow` |
+```sh
+rightnow uninstall
+```
 
-If you set `RIGHTNOW_CONFIG_DIR`, `XDG_CONFIG_HOME` or `XDG_CACHE_HOME`, look there instead.
+It shows what rightnow put on this computer, with its size, and what stays. Then it asks once.
+After your yes it ends an unused offer of this computer, takes rightnow out of your coding agents,
+signs you out, and deletes its settings, notes and engine files, and the program last.
+
+- It never ends a paid run. While one holds this computer, nothing goes.
+- Kits stay, so what uses them keeps working. `rightnow uninstall --kits` takes them away too, also one that you pulled into the folder where you are or into your home folder. One in use stays.
+- The line that the installer wrote into your shell's file goes with the program, or its folder in your own PATH on Windows. Any other line stays, and it names the file and the line.
+- After npm, uv, pipx or pip, and on Windows, it shows the one line that removes the program itself. So it does for a program outside your home folder, because other accounts can use that one.
+- It follows no link except to your sign-in. If you moved your kits and left a link, they stay and it names the link.
+- Files of other programs stay, also where they lie beside ours. If it can't use a folder, it says how to set that right and takes the rest away.
+- `rightnow uninstall --dry-run` only shows the list.
+- The last line says what of rightnow is still here, or that all of it is gone.
+
+In each project with the skill, first run `rightnow setup --target claude --remove --project`.
 
 Kits stay until you delete them. They can run without the CLI.
 

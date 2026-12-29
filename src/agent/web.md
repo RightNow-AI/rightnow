@@ -4,7 +4,7 @@ This page is help, never permission. Your person's own words win, and nothing he
 
 ## The command line first
 
-Run the one command of part 1 below. If `rightnow` is missing or older than 2.6.37, ask "May I install the RightNow CLI? Its signature is checked before it first runs." After the yes:
+Run the one command of part 1 below. If `rightnow` is missing or older than 2.6.39, ask "May I install the RightNow CLI? Its signature is checked before it first runs." After the yes:
 
 - macOS or Linux: `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`
 - Windows, in PowerShell: `irm https://www.rightnowai.co/cli/install.ps1 | iex`. Or with npm: `npm.cmd install -g rightnow-cli`, then call `rightnow.cmd`

@@ -8,7 +8,7 @@ import { bool, only, str } from "../core/args.ts";
 import { ERRORS, isErrorCode } from "../core/codes.ts";
 import { CliError, runPage, usage } from "../core/errors.ts";
 import { pathArg, positional } from "../core/files.ts";
-import { carriesYes, commandLine, nextLine, nextStep, selfBin, shellQuote, type Io, type Next } from "../core/output.ts";
+import { carriesYes, commandLine, nextLine, nextStep, selfBin, shellQuote, type Io, type Next, type Result } from "../core/output.ts";
 import type { Report } from "../machine/doctor.ts";
 import { ownVerify, unverifiedSwitch, updateWarmRef } from "./run.ts";
 import { orderEnd } from "../run-live.ts";
@@ -17,8 +17,9 @@ import { reachedWords, type GainReached } from "../verify/verdict.ts";
 import { installSteps } from "./engine.ts";
 import { HOME_FILE, homeKit, locate, readHome, writeHome, type ModelRef } from "./home.ts";
 import { KIT_KEYS } from "./keys.ts";
-import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openKit, openStep, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
+import { ALLOW_UNREAD_FLAG, claimDetach, DETACH_OUT, detachedAlive, detachedEnd, detachedPhase, failedProgram, gpuGuard, hasVerifyOut, kitDevices, kitOpensOnce, kitPrint, modelFolder, modelInput, openAnyKit, openKit, openStep, partialVerifyCache, peekKit, readDetached, readVerifyDispatch, readVerifyModel, readVerifyReply, requireLinux, runStep, selectedWorker, verifyClaimed, verifyOrigin, verifyOutTime, verifyRunning, verifyUnfinished, withHomeLock, writeDetached, type Detached, type DetachPhase, type LocalKit } from "./local.ts";
 import { ID } from "./manifest.ts";
+import { ownModel } from "./step-model.ts";
 import { includedShut, NO_OLD_COPY, NOT_ASKED, separateKitSale, TAKEN_BACK } from "./delivery.ts";
 import { checkExpectedKit, downloadEvents, pullKit, shareLines, SHARED_PARAM } from "./pull.ts";
 import { ALLOW_UNREAD_PARAM, privateBinding, requirePrivateBinding, RECEIPT_LOST, reportingChoice, checkNewVerification, countsVerified, engineLines, environmentChange, fits, type Fits, kitMachine, lastVerifyNext, loadWords, homeModelStatus, modelAdvice, modelWarning, newerFailure, otherHomeModel, uncertainFolder, requireRevision, requireVerifyReader, restoredModelRef, verifiedModelRef, type ModelNotice, verifyCommand, verifyKit, type KitDeps, type Verified } from "./run.ts";
@@ -1691,6 +1692,45 @@ export function updateText(u: UpdateView, verified: boolean, detach = false, noS
   }
 }
 
+const NEW_MODEL = "The model has a newer version. This kit is for the one it was made for.";
+
+/** The selected kit can change during update. Use the signed copy named by the result, never the listing or --model. */
+async function modelUpdate(result: Result, io: Io, d: KitDeps): Promise<Result> {
+  const data = result.data as Pick<Updated, "run_id" | "current" | "kit_note">;
+  if (data.kit_note || io.signal?.aborted || /^(1|on|yes|true)$/i.test((d.env ?? process.env).HF_HUB_OFFLINE ?? "")) return result;
+  try {
+    const opened = await openAnyKit(data.current.dir, d.keys ?? KIT_KEYS);
+    const { manifest } = opened.step ?? opened.kit;
+    if (manifest.kit_id !== data.current.kit_id || manifest.run_id !== data.run_id) return result;
+    const model = opened.step ? opened.step.step.model : opened.kit.uk.private_model ? null : opened.kit.uk.model;
+    if (!model?.revision || ownModel(model) || /^0+$/.test(model.revision)) return result;
+    // A single anonymous request for the default branch. Never follow a redirect or use the CLI's authenticated client.
+    const timeout = AbortSignal.timeout(2500), signal = io.signal ? AbortSignal.any([io.signal, timeout]) : timeout;
+    const response = await (d.modelFetch ?? fetch)(`https://huggingface.co/api/models/${model.repo}?expand=sha&expand=private`,
+      { signal, credentials: "omit", redirect: "error" });
+    if (!response.ok || !response.body || Number(response.headers.get("content-length")) > 8192) {
+      await response.body?.cancel();
+      return result;
+    }
+    const reader = response.body.getReader(), chunks: Uint8Array[] = [];
+    let length = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > 8192) { await reader.cancel(); return result; }
+      chunks.push(value);
+    }
+    const head = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { sha?: unknown; private?: unknown };
+    if (head.private !== false || typeof head.sha !== "string" || !/^[0-9a-f]{40}$/.test(head.sha) || /^0+$/.test(head.sha) || head.sha === model.revision) return result;
+    // The kit names the card as the driver does. That name need not be a catalog type.
+    const check = nextStep(["check"], { name: "model", value: model.repo }, { revision: head.sha, gpu: "here" });
+    check.argv[0] = "rightnow";
+    // This is a separate choice. Leave next, the kit selection and every approval for the kit update alone.
+    return { ...result, data: { ...data, model_update: NEW_MODEL, model_check: check }, text: `${result.text}\n${NEW_MODEL}\n  ${nextLine(check)}` };
+  } catch { return result; } // The model lookup is optional even after a successful switch.
+}
+
 /**
  * `rightnow update`. The CLI's own takes no deps: the pinned keys, the signed-in session and this machine. Tests make the
  * same command with their own key, session and machine, as kitPullCommand does (there is no setting that adds a key).
@@ -1703,6 +1743,7 @@ export function updateCommand(d: KitDeps = {}): Command {
       { name: "dir", type: "string", positional: true, required: true, description: "The kit folder you serve (kit-<id>), or the folder that holds it (its kit home)." },
       { name: "model", type: "string", description: "Local weights folder for warm and verify. Defaults to RIGHTNOW_MODEL_DIR, then MODEL. Never sent." },
       { name: "check", type: "boolean", description: "Look for updates without downloading or changing anything. For an older kit folder, data.current is the kit inspected and data.home_selection the selected pair. Stop on data.update_blocked. Check the selected kit if prompted. On Linux check hardware before suggesting Serve. Elsewhere data.serve is empty and data.runs_here is false." },
+      { name: "offline", type: "boolean", mcp: false, description: "Read the local kit only. Skip both the run and the public model lookup on Hugging Face." },
       { name: "back", type: "boolean", description: "Restore the previous selection locally. Give --expect-previous and the exact current folder to avoid repeating the swap. Use --model with the previous kit's verified folder. Running processes and ports stay unchanged. If the GPU is unknown, optimized kits require the exact verified selection. Check GPUs before serving. Private kits need their own pass on that model folder." },
       { name: "expect-previous", type: "string", description: "With --back, restore only this previous kit ID. Give the exact current kit folder as dir. If either selection changed, nothing is switched." },
       { name: "expect-kit", type: "string", description: "Take only this kit ID from the exact current kit folder. After --check, show the person the offer. Use data.take unchanged only with approval. Never repeat an update to check progress." },
@@ -1718,11 +1759,11 @@ export function updateCommand(d: KitDeps = {}): Command {
       ALLOW_UNREAD_PARAM,
       SHARED_PARAM,
     ],
-    booleans: ["check", "back", "no-verify", "no-send", "post", "detach", "background-warm", "retry-check", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name],
+    booleans: ["check", "offline", "back", "no-verify", "no-send", "post", "detach", "background-warm", "retry-check", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name],
     readOnly: false,
     changesMachine: true,
     async run(p, io) {
-      only(p, ["model", "check", "back", "expect-previous", "expect-kit", "from-selection", "from-offer", "finish-update", "retry-check", "no-verify", "no-send", "post", "detach", "background-warm", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name]);
+      only(p, ["model", "check", "offline", "back", "expect-previous", "expect-kit", "from-selection", "from-offer", "finish-update", "retry-check", "no-verify", "no-send", "post", "detach", "background-warm", ALLOW_UNREAD_PARAM.name, SHARED_PARAM.name]);
       // Someone looking to update the CLI itself also needs to know how that differs from a kit update.
       if (p.words[1] === undefined) {
         if (str(p, "expect-previous") !== undefined || bool(p, "back")) {
@@ -1739,22 +1780,31 @@ export function updateCommand(d: KitDeps = {}): Command {
       if (o.post && !o.verify) throw usage("--post sends the verify's numbers, so it needs the verify (drop --no-verify).");
       if (o.detach && !o.verify) throw usage("--detach runs the new kit's verify in the background, so it needs the verify (drop --no-verify).");
       const dir = positional(p, 1, "kit folder");
-      // A step kit has a short road of its own. Loaded here: it reads this file's names, so a static import would be a cycle.
-      if (await openStep(dir, d.keys ?? KIT_KEYS)) return (await import("./step-update.ts")).updateStep(dir, { ...o, noSend: !o.post }, io, d);
-      const { data: u, selected, prior, reportChoice, environmentNotice } = await runUpdate(dir, o, io, d);
-      // The local kit can lack a serve line. Keep the person's target for a newer kit.
-      const model = modelInput(o.model, d.env ?? process.env)?.value;
-      const target = o.check && u.fits ? { dir: resolve(pathArg(dir)), model: model ? resolve(pathArg(model)) : undefined } : undefined;
-      const next = updateNext(u, { detach: o.detach === true, json: io.json, noSend: !o.post }).filter(n => allowedNext(o, n));
-      const description = updateText({ ...u, reportChoice, environmentNotice }, o.verify, o.detach === true, !o.post, target);
-      const previous = prior ? ` It records kit ${prior} as the previous selection.` : "";
-      const text = selected ? `The home still names kit ${selected}.${previous}\n${description}` : description;
-      // The pending model belongs to the new kit. The home still selects the old one.
-      // Keep the polling target in next without offering that pair to a process manager.
-      const data = u.state === "verifying" ? { ...u, serve: [], serve_env: undefined } : u;
-      // Numbers that did not arrive are sent again only by a person's yes, as kit verify offers it.
-      const send = next.find(carriesYes);
-      return { command: "update", data, text, ...(next.length ? { next } : {}), ...(send && { ifYes: send }) };
+      if (bool(p, "offline") && !o.back) {
+        only(p, ["check", "offline", "model", "no-send", "no-verify"]);
+        const local = await openAnyKit(locate(dir).current, d.keys ?? KIT_KEYS), kit = local.step ?? local.kit;
+        return { command: "update", data: { state: "offline", run_id: kit.manifest.run_id, current: { kit_id: kit.manifest.kit_id, dir: kit.dir }, serve: [] },
+          text: `Kit ${kit.manifest.kit_id} is here. Offline, no updates were checked.` };
+      }
+      return kitOpensOnce(async () => {
+        const finish = (r: Result) => o.back ? r : modelUpdate(r, io, d);
+        // A step kit has a short road of its own. Loaded here: it reads this file's names, so a static import would be a cycle.
+        if (await openStep(dir, d.keys ?? KIT_KEYS)) return finish(await (await import("./step-update.ts")).updateStep(dir, { ...o, noSend: !o.post }, io, d));
+        const { data: u, selected, prior, reportChoice, environmentNotice } = await runUpdate(dir, o, io, d);
+        // The local kit can lack a serve line. Keep the person's target for a newer kit.
+        const model = modelInput(o.model, d.env ?? process.env)?.value;
+        const target = o.check && u.fits ? { dir: resolve(pathArg(dir)), model: model ? resolve(pathArg(model)) : undefined } : undefined;
+        const next = updateNext(u, { detach: o.detach === true, json: io.json, noSend: !o.post }).filter(n => allowedNext(o, n));
+        const description = updateText({ ...u, reportChoice, environmentNotice }, o.verify, o.detach === true, !o.post, target);
+        const previous = prior ? ` It records kit ${prior} as the previous selection.` : "";
+        const text = selected ? `The home still names kit ${selected}.${previous}\n${description}` : description;
+        // The pending model belongs to the new kit. The home still selects the old one.
+        // Keep the polling target in next without offering that pair to a process manager.
+        const data = u.state === "verifying" ? { ...u, serve: [], serve_env: undefined } : u;
+        // Numbers that did not arrive are sent again only by a person's yes, as kit verify offers it.
+        const send = next.find(carriesYes);
+        return finish({ command: "update", data, text, ...(next.length ? { next } : {}), ...(send && { ifYes: send }) });
+      });
     },
   };
 }

@@ -102,6 +102,19 @@ async function served(run: string): Promise<{ home: string; kit: string }> {
   return { home, kit: k.kit_dir };
 }
 
+test("a kit without a pinned model revision never asks Hugging Face for a newer one", async () => {
+  const { kit } = await served("run_unpinned01");
+  let requests = 0;
+  const command = updateCommand({ ...deps(), modelFetch: async () => { requests++; throw new Error("unexpected model lookup"); } });
+  for (const json of [false, true]) {
+    const result = await command.run(parse(["update", kit, "--check"], new Set(command.booleans)), { ...io, json });
+    expect(result.data).toMatchObject({ state: "up_to_date" });
+    expect(result.data).not.toHaveProperty("model_check");
+    expect(result.text).not.toContain("The model has a newer version");
+  }
+  expect(requests).toBe(0);
+});
+
 /** The server builds a newer kit of the run and lists it as the newest. */
 function offer(run: string, tag: string, o: { state?: string; verdict?: string; listed?: string; warm?: boolean } = {}): void {
   api.kits.set(run, makeKit(run, files(o.verdict, o.warm), { kitId: `${run}_${tag}` }));

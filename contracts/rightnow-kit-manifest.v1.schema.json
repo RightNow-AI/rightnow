@@ -25,6 +25,16 @@
     }
   },
   "properties": {
+    "converted_copy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model_commit", "copy_commit", "says"],
+      "properties": {
+        "model_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "copy_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "says": { "type": "string", "minLength": 1, "maxLength": 4096 }
+      }
+    },
     "schema": {
       "const": "rightnow-kit-manifest.v1"
     },

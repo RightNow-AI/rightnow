@@ -43,7 +43,7 @@ function filesAreAll(root: string): boolean {
 
 /**
  * Is an account beside `uid` (and root) in the group `gid`, by its own primary group or by the group's list? False only
- * when the group is `uid`'s own primary group and every place that could name another member was read.
+ * when the group is `uid`'s own primary group, or `uid` is root, and every place that could name another member was read.
  */
 export function othersInGroup(gid: number, uid: number, root = "/"): boolean | null {
   try {
@@ -54,7 +54,7 @@ export function othersInGroup(gid: number, uid: number, root = "/"): boolean | n
     if (accounts.some((a) => a[3] === String(gid) && !mine.has(a[2]!))) return true;
     const members = groups.flatMap((g) => g[3]!.split(",")).map((m) => m.trim()).filter(Boolean);
     if (members.some((m) => !accounts.some((a) => a[0] === m && mine.has(a[2]!)))) return true;
-    const own = accounts.some((a) => a[2] === String(uid) && a[3] === String(gid));
+    const own = uid === 0 || accounts.some((a) => a[2] === String(uid) && a[3] === String(gid));
     return own && groups.length > 0 && filesAreAll(root) ? false : null;
   } catch {
     return null;

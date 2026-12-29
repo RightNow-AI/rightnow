@@ -8,7 +8,7 @@ import { marks, rows as styleRows } from "../core/style.ts";
 import { uniqueNames } from "./contract.ts";
 import type { StepKit } from "./local.ts";
 import { gradeWords } from "./step.ts";
-import { ownSha, startCheck, UNKNOWN, unread, WORDS, type CheckOptions, type StepAnswer } from "./step-check.ts";
+import { ORIGINAL_ONLY, recordedCall, ownSha, silentSays, startCheck, UNKNOWN, unread, WORDS, type CheckOptions, type StepAnswer } from "./step-check.ts";
 import { machineAt, type StepMachine } from "./step-report.ts";
 import { ownLimitS, timeOf } from "./step-time.ts";
 
@@ -218,6 +218,8 @@ export function readOwn(text: string, own: string, grade: string, form: Requests
   if (o.listed !== null && o.listed !== x.sha256) return { word: "changed_examples", seconds, different: 0, rows: [], speed: null };
   if (OF_EXAMPLES.includes(word) && o.listed === null) throw unread("listed");
   if (word === "different_answers" && !has(rows, "outside")) throw unread("no answer outside");
+  // It says that the original answered, so one of its answers has to stand there.
+  if (word === "kernel_silent" && rows.length > 0 && !ANSWERED.some(s => has(rows, s))) throw unread("no answer of the original");
   if (word === "held") {
     // The one word that says something good is taken only whole: of this very kit, of enough examples, and of every one that could be asked.
     if (o.manifest_sha256 !== own) throw unread("another kit");
@@ -244,6 +246,24 @@ export function keptOwn(kit: StepKit, work: string): OwnKept | null {
     if (s !== null && (![s.kit_s, s.original_s].every(t => typeof t === "number" && t > 0) || !count(s.at_once, 4096) || typeof s.sure !== "boolean" || (s.beside !== "best_settings" && s.beside !== "as_it_is"))) return null;
     return { word: o.word, seconds: o.seconds, examples: o.examples, judges: o.judges, different: o.different, counts: Object.fromEntries(STATES.map(k => [k, o.counts[k]])) as Record<State, number>, speed: s, table: o.table, ended_ms: o.ended_ms };
   } catch { return null; }
+}
+
+/** The original's answer came for these, with the kit in place. */
+const ANSWERED: readonly State[] = ["inside", "outside", "handed_on"], NO_ANSWER: readonly State[] = ["original_failed", "kit_failed", "not_asked", "unreadable"];
+/** What `kernel_silent` says of the examples: an answer that was handed on is the original's own, and one that never came is not called right. */
+function silentOf(r: OwnKept): string {
+  const sum = (states: readonly State[]): number => states.reduce((n, s) => n + r.counts[s], 0), compared = r.counts.inside + r.counts.outside, short = sum(NO_ANSWER);
+  return silentSays({ asked: compared || (short ? 0 : r.counts.handed_on), outside: r.counts.outside }, short ? { of: r.examples, answered: sum(ANSWERED) } : null);
+}
+
+/** None compared is not enough: every example must have gone to the original. */
+function allHandedOn(r: OwnKept): boolean {
+  return r.word === "kernel_silent" || (r.word === "too_few" && r.examples > 0 && r.counts.handed_on === r.examples &&
+    STATES.every(state => state === "handed_on" || r.counts[state] === 0));
+}
+export function lastExamples(kit: StepKit, work: string) {
+  const r = keptOwn(kit, work);
+  return r && { ended_ms: r.ended_ms, says: !allHandedOn(r) ? null : r.word === "kernel_silent" ? silentOf(r) : ORIGINAL_ONLY, on: OWN_ON };
 }
 
 /** Where the table goes. Looked at before the start: a place that is taken, that is no table's name, or that a kit or the examples lie in. */
@@ -322,6 +342,10 @@ const upper = (s: string): string => s[0]!.toUpperCase() + s.slice(1);
  * arithmetic, so one is "outside the rule" and never wrong, and the number is for examples like these.
  */
 function soFar(kit: StepKit, r: OwnRun): { head: string; says: string; rows: [string, string][]; step: string } {
+  if (allHandedOn(r)) {
+    const step = recordedCall(kit);
+    return { head: "the original answered all your examples", says: ORIGINAL_ONLY, rows: [["result", ORIGINAL_ONLY], ["next", step]], step };
+  }
   const c = r.counts, n = c.inside + c.outside, alike = r.different >= r.judges, claim = claimOf(kit), judges = fmt(r.judges), more = fmt(r.judges - r.different), itself = c.handed_on > 0;
   // Its statement is told only beside a number of examples that carries it.
   const states = claim && fewerThanOneIn(r.judges, claim.alpha) >= claim.in ? claim : null;
@@ -342,7 +366,7 @@ function soFar(kit: StepKit, r: OwnRun): { head: string; says: string; rows: [st
 
 /** The counts as data, for this result and for a later one that only names them. */
 export function ownData(kit: StepKit, r: OwnRun) {
-  const c = r.counts, [verdict, says] = meaning(r.word), times = r.speed && Number(share(r.speed.original_s / r.speed.kit_s)), many = c.inside + c.outside, own = c.handed_on > 0;
+  const c = r.counts, [verdict, meant] = meaning(r.word), says = r.word === "kernel_silent" ? silentOf(r) : meant, times = r.speed && Number(share(r.speed.original_s / r.speed.kit_s)), many = c.inside + c.outside, own = c.handed_on > 0;
   return { verdict, reason: r.word, says: verdict === "passed" && own ? `the kit's answers to ${fmt(many)} of your ${fmt(r.examples)} examples held its rule` : verdict === "too_few" ? soFar(kit, r).says : says, examples: r.examples, compared: many, different: r.different, inside: c.inside, outside: c.outside, unreadable: c.unreadable, original_failed: c.original_failed, kit_failed: c.kit_failed, not_asked: c.not_asked, handed_on: c.handed_on, judges: r.judges,
     ...(r.numbers && { outside_numbers: r.numbers.outside ?? [], unreadable_numbers: r.numbers.unreadable ?? [], original_failed_numbers: r.numbers.original_failed ?? [], kit_failed_numbers: r.numbers.kit_failed ?? [], handed_on_numbers: r.numbers.handed_on ?? [] }),
     rule: gradeWords(kit.step.answers.grade), speed: verdict === "passed" && r.speed ? { ...r.speed, times, says: `${speedSays(r.speed).join(", ")}${own ? `, for the ${fmt(many)} that the kit answers itself` : ""}` } : null };
@@ -373,7 +397,7 @@ export function ownResult(kit: StepKit, r: OwnRun, from: { source: "fresh" | "sa
   const about = good && handed ? `This pass is for ${many} of ${all} examples. The original answers ${theOther} in the kit's place. ` : "";
   const step = about + (good ? from.checkPassed ? "The kit's own check passed here too. Start the kit as rightnow kit check says." : "This stands beside the kit's own check, which has not passed here yet. Run that one too."
     : verdict === "failed" ? "Do not use the kit for requests like these. The original goes on as before."
-    : few ? few.step : unseen ? "Nothing is known about the kit from this. The kit's own check, without your examples, shows why the original did not run. Run that one first." : "Nothing is known about the kit from this. Run it again when the reason is gone.");
+    : reason === "kernel_silent" ? recordedCall(kit) : few ? few.step : unseen ? "Nothing is known about the kit from this. The kit's own check, without your examples, shows why the original did not run. Run that one first." : "Nothing is known about the kit from this. Run it again when the reason is gone.");
   const pairs: [string, string][] = [
     ...(few ? few.rows : [["result", says]] as [string, string][]),
     ["examples", `${all} in the folder, ${many} compared with the original`],
@@ -382,7 +406,8 @@ export function ownResult(kit: StepKit, r: OwnRun, from: { source: "fresh" | "sa
     ...(c.kit_failed ? [told("", `${fmt(c.kit_failed)} the kit did not answer`, "kit_failed")] : []),
     ...(c.not_asked ? [["", `${fmt(c.not_asked)} were not asked`]] as [string, string][] : []),
     ...(r.hidden ? [["", `${fmt(r.hidden)} with a name that begins with a dot, left out`]] as [string, string][] : []),
-    ...(handed ? [told("handed on", `${fmt(handed)} of ${all} the kit does not take itself`, "handed_on"), ["", "The original answers those instead, so they get no faster"]] as [string, string][] : []),
+    ...(handed ? [told("handed on", `${fmt(handed)} of ${all} the kit does not take itself`, "handed_on")] : []),
+    ...(handed && !allHandedOn(r) ? [["", "The original answers those instead, so they get no faster"]] as [string, string][] : []),
     ...(counts.compared ? [told("answers", `${fmt(c.inside)} inside the rule, ${fmt(c.outside)} outside`, "outside")] : []),
     ["the rule", counts.rule],
     ...(good && c.outside ? [["", "It is about the answers together, and together they held it"]] as [string, string][] : []),

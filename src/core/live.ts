@@ -264,3 +264,5 @@ export const CTRL_C = {
   /** A sign-in that waits for Authorize: the page has a life of its own, and a press on it still counts. */
   signs: "Ctrl-C ends the wait, not the page",
 } as const;
+/** What a window that lends this computer says once the work is done, in place of what Ctrl-C does there. */
+export const WORK_DONE = "The work is done. Keep this window open until your kit has started here.";

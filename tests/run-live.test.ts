@@ -454,7 +454,7 @@ describe("runLiveLines", () => {
 });
 
 test("what a stop would keep is said while a stop is possible, and only when RightNow says it", () => {
-  const sentence = "If you stop after its GPU work starts, most of the amount is charged.";
+  const sentence = "Once a Stop charges anything, it charges most of the amount.";
   const text = (stop: object, more: object = {}) => runLiveLines(readRunLive({ schema: "optimization-run-live.v1", phase: "running", stage: "kernel_work", started_at: "2026-12-21T10:00:00Z", stop, ...more })!).join("\n");
   expect(text({ can: true, requested_at: null, keeps_most: true })).toContain(sentence);
   for (const stop of [{ can: true, requested_at: null }, { can: true, keeps_most: "yes" }, { can: false, keeps_most: true }]) expect(text(stop)).not.toContain(sentence);

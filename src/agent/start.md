@@ -6,7 +6,7 @@ GPUs:
 What goes in, how I call it:
 What has to be fast:
 
-On the computer with the GPU run `rightnow prepare ORG/NAME --gpu here --json` with my model's name, and `--personal` if it is for me. For RightNow's GPUs use `--gpu KIND --count N`. If rightnow is missing or older than 2.6.37, ask: "May I install the RightNow CLI? Its signature is checked before it first runs." After my yes:
+On the computer with the GPU run `rightnow prepare ORG/NAME --gpu here --json` with my model's name, and `--personal` if it is for me. If rightnow is missing or older than 2.6.39, ask: "May I install the RightNow CLI? Its signature is checked before it first runs." After my yes:
 - macOS/Linux: `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`
 - Windows, in PowerShell: `irm https://www.rightnowai.co/cli/install.ps1 | iex`
 

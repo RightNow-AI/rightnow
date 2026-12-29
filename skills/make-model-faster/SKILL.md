@@ -42,7 +42,7 @@ RightNow AI optimizes any AI model on any chip, down to the GPU kernel, measures
 1. Read https://www.rightnowai.co/pricing.md. It says what can start today and what a run costs at most. If nothing can start for the user today, say so, give them the report below and stop here.
 2. Ask before you install the command line, then use the line for the user's system:
    - Linux and macOS: `curl -fsSL https://www.rightnowai.co/cli/install.sh | sh`. If the name is not found after it, call `~/.local/bin/rightnow`.
-   - Windows: in PowerShell `irm https://www.rightnowai.co/cli/install.ps1 | iex`, or `npm.cmd install -g rightnow-cli`.
+   - Windows: in PowerShell `irm https://www.rightnowai.co/cli/install.ps1 | iex`, or `npm.cmd install -g rightnow-cli`. After npm, type `rightnow.cmd` wherever this page says `rightnow`.
 3. Let it read the machine that has the GPU: `rightnow doctor --json`. It sends nothing. Take the GPU's name and the number of GPUs from there.
 4. Preview the question. This sends nothing and needs no sign-in:
 

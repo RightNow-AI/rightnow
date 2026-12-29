@@ -115,9 +115,8 @@ describe("sign-in an agent can finish", () => {
   test("whoami while signed out starts login and leaves the wait to its pending reply", async () => {
     const r = await run("whoami", "--json");
     expect(r.code).toBe(4);
-    expect(r.doc.error?.hint).toContain("rightnow login --json");
-    expect(r.doc.error?.hint).toContain("with next, run it unchanged in the same turn. Without next, follow data.next_step");
-    expect(r.doc.error?.hint).not.toContain("--wait");
+    expect(r.doc.error?.hint).toBe("Say human.say, then run next.");
+    expect(r.doc.next?.map(n => n.argv.join(" "))).toEqual(["rightnow login --json"]);
   });
 
   test("login with no terminal returns the code at once, with the page's own words", async () => {

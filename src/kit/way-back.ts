@@ -13,5 +13,5 @@ export const BACK = {
   /** The kit's server was stopped, and theirs may have run on beside it. */
   stopped: "Back to the original: your own server. If it is off, start it as before the kit.",
   engine: "Back to the original: start your engine by your own line, as before the kit.",
-  call: "Back to the original: load your model as before, without the kit's lines.",
+  call: "Back to the original: set RIGHTNOW_KIT=off and restart your program.",
 } as const;

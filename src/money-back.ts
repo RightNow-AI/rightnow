@@ -39,5 +39,13 @@ export function moneyBack(body: Record<string, unknown>, money: { charged: numbe
   };
 }
 
+export const usableUntil = (day: string): string => `Usable until ${day}.`;
+
+/** Keep the date on its own line, after the approved money sentences. */
+export function moneyNote(said: ReturnType<typeof moneyBack>, day?: string): string {
+  const note = [...said.back, said.charged].filter(x => x !== null).join(" ");
+  return day && said.back.length ? `${note}\n${usableUntil(day)}` : note;
+}
+
 /** The part of that note that says what is back. A terminal has the charge on a row of its own. */
-export const backOnly = (note: string | undefined): string | undefined => note?.replace(/ ?(?:USD |\$)[\d,.]+ was charged for this run(?: up to the stop)?\.$/, "") || undefined;
+export const backOnly = (note: string | undefined): string | undefined => note?.split("\n")[0]?.replace(/ ?(?:USD |\$)[\d,.]+ was charged for this run(?: up to the stop)?\.$/, "") || undefined;

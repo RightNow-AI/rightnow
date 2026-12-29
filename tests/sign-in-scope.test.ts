@@ -6,7 +6,6 @@ import { COMMANDS, find } from "../src/commands.ts";
 import { REQUEST_COMMANDS } from "../src/core/human.ts";
 import { callTool } from "../src/mcp.ts";
 import { FAKE_CATALOG, fakeApi, type Fake } from "./fake-api.ts";
-import { callLine } from "./over-mcp.ts";
 
 /**
  * A direct order or a terminal withdrawal needs a sign-in made with `rightnow login --request`. Signed
@@ -84,17 +83,14 @@ async function tool(words: string[], args: Record<string, unknown>): Promise<Doc
   }
 }
 
-/** The answer of a call that orders, signed out: every place names the sign-in that may order, as a line or as a tool call. */
+/** The answer of a call that orders, signed out: it names the sign-in that may order once, in next, as a line or as a tool call. */
 function namesRequest(doc: Doc, workspace?: string, mcp = false): void {
-  // The hint's start and wait, the human block and next all name the same sign-in, in the same workspace.
   const args = { request: true, ...(workspace ? { workspace } : {}) };
-  const login = mcp ? callLine({ tool: "rightnow_login", arguments: args }) : `rightnow login --request${workspace ? ` --workspace ${workspace}` : ""} --json`;
   expect(doc.error?.code).toBe("signed_out");
-  expect(doc.error?.hint).toContain(mcp ? "Run " + login + "." : "Run `" + login + "`.");
-  expect(doc.error?.hint).toContain("with next, run it unchanged in the same turn. Without next, follow data.next_step");
-  expect(doc.error?.hint).not.toContain("--wait");
-  expect(doc.error?.hint).not.toContain("rightnow login --json");
-  expect(doc.human).toMatchObject({ action: "sign_in", wait_command: login });
+  expect(doc.error?.hint).toContain("Say human.say, then run next.");
+  expect(doc.error?.hint).not.toContain("rightnow login");
+  expect(doc.human).toMatchObject({ action: "sign_in" });
+  expect(doc.human).not.toHaveProperty("wait_command");
   expect(doc.next).toHaveLength(1);
   expect(doc.next![0]!.tool).toBe("rightnow_login");
   if (mcp) expect(doc.next![0]).not.toHaveProperty("argv");
@@ -209,7 +205,7 @@ describe("a command that orders, signed out", () => {
       for (const doc of [r.doc, mcp]) {
         expect(doc.error?.code).toBe("signed_out");
         const login = doc === mcp ? "un rightnow_login." : "un `rightnow login --json`.";
-        expect(doc.error?.hint).toContain(command === "catalog" ? `Only for the list of a workspace, ask the person, then r${login}` : `R${login}`);
+        expect(doc.error?.hint).toContain(command === "catalog" ? `Only for the list of a workspace, ask the person, then r${login}` : "Say human.say, then run next.");
         expect(JSON.stringify(doc)).not.toContain("--request");
         // The catalog names the public page first, so it begins no sign-in by itself.
         if (command === "catalog") {
@@ -217,7 +213,7 @@ describe("a command that orders, signed out", () => {
           expect(doc.human).toBeUndefined();
           expect(doc.next).toBeUndefined();
         } else {
-          expect(doc.human?.wait_command).toBe(doc === mcp ? "rightnow_login" : "rightnow login --json");
+          expect(doc.human).not.toHaveProperty("wait_command");
           // What to do is a step of its own too, never only a sentence.
           expect(doc.next).toMatchObject([{ tool: "rightnow_login", arguments: {} }]);
         }

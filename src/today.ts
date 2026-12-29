@@ -36,9 +36,9 @@ const WHO: Record<Extract<Who, string>, { word: (typeof SIGN_INS)[number]; line:
  */
 export function todayHere(who: Who, gpus: number | null): { text: string; data: { says: string; sign_in: (typeof SIGN_INS)[number]; workspace?: { name: string } } } {
   const can = who === "kit_key" ? "Today you can download kits here with the server key in RIGHTNOW_TOKEN"
-    : `Today you can check a model ${gpus === null ? "and order its run from here" : `for this computer's ${gpus === 1 ? "GPU" : "GPUs"} and order its run`}`;
+    : `You can check a model ${gpus === null ? "from here" : `for this computer's ${gpus === 1 ? "GPU" : "GPUs"}`}: the check says the price and whether its run can start now`;
   const { line, step } = typeof who === "object" ? { line: `Signed in to ${who.workspace}.`, step: undefined } : WHO[who];
-  const works = step || who === "kit_key" ? "" : gpus === null ? " You can check models and order runs from here." : ` You can check a model for this computer's ${gpus === 1 ? "GPU" : "GPUs"} and order its run.`;
+  const works = step || who === "kit_key" ? "" : ` ${can}.`;
   return {
     text: `${step ? marks().wait : marks().done} ${fitHint(line + works, 78).replaceAll("\n", "\n  ")}`,
     data: { says: `${can}.`, sign_in: typeof who === "object" ? "saved" : WHO[who].word, ...(typeof who === "object" && { workspace: { name: who.workspace } }) },

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { utcTime, type Answer } from "./api/client.ts";
+import { ownUpdate, utcTime, type Answer, type OwnUpdate } from "./api/client.ts";
+import { refusalFace, type No } from "./one-face.ts";
 import { whenHere } from "./core/clock.ts";
 import { resolvedRevision } from "./core/read-workspace.ts";
 import type { Result } from "./core/output.ts";
@@ -69,6 +70,7 @@ export function startAskDigest(o: PublicSelection, check: PublicCheck | null, sp
       tenths < 1 || tenths > 10_000 || !Number.isSafeInteger(target.at_load) ||
       target.at_load < 1 || target.at_load > 256)) return;
   return sha(JSON.stringify({
+    ...RECORD.approved(o.body),
     hardware: { gpu_count: only.gpu_count, gpu_kind: only.gpu_kind },
     hf_repo: check.model,
     ...(revision && { hf_revision: revision }),
@@ -135,7 +137,7 @@ export function pendingStart(value: unknown, now = Date.now(), opens = false): P
 
 export type StartRead = { state: "started"; id: string }
   | { state: "pending"; until: string; paying?: true; opening?: Opening; opened?: string; poll_after_s?: number }
-  | { state: "ended"; why?: EndedWhy; works_for?: string }
+  | { state: "ended"; why?: EndedWhy; works_for?: string; update?: OwnUpdate; no?: No }
   | { state: "unknown" };
 /** Their own computer is there and works for another run of this workspace. That it is not connected would be untrue. */
 export const WORKS_SAY = "Your computer is working on another run.";
@@ -153,7 +155,7 @@ export function endedSay(why: EndedWhy): string {
     case "price": return `The price changed, so check again to see the new total on the Start page. ${PAYMENT_PAGE}`;
     case "model": return `Check the model again before you start. ${PAYMENT_PAGE}`;
     case "run_open": return `Another run is open in this workspace, so check it with rightnow runs. ${PAYMENT_PAGE}`;
-    case "our_stop": return `RightNow stopped this Start, so press Start again on the page. ${PAYMENT_PAGE}`;
+    case "our_stop": return `RightNow stopped this Start. The Start page says why. ${PAYMENT_PAGE}`;
     case "machine": return `Your computer was unavailable or changed, so run ${ownLine() ?? "the lending command on the Start page"} again there, wait for its code, then press Start again on the page. ${PAYMENT_PAGE}`;
     case "refused": return `The Start page says why it refused this press and what to do next. ${PAYMENT_PAGE}`;
     case "another_press": return `A newer press of Start counts, so check it with rightnow runs. ${PAYMENT_PAGE}`;
@@ -170,6 +172,22 @@ export function readRegisteredStart({ status, body }: Answer<unknown>, now = Dat
     // Which run their computer works on is said beside the word for that computer alone. Anything but a run's ID is left out, and the word stands.
     const { works_for, ...rest } = (typeof body === "object" && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>, end: unknown = works_for === undefined ? body : rest;
     if (fields(end, ["state"]) && end.state === "ended") return { state: "ended" };
+    // A plain "shop" keeps its remedy. A release ends the wait, even without a usable time.
+    const { reopens_utc, places, because, ...press } = rest;
+    const no = refusalFace(rest);
+    if (no && rest.state === "ended" && Object.keys(rest).every(k => ["state", "ended_why", "because", "also", "refusal", "reopens_utc", "places"].includes(k))) {
+      const why = endedWhy(rest.ended_why);
+      if (why === "shop" || rest.ended_why === undefined) {
+        const update = ownUpdate((rest.refusal ?? rest) as Record<string, unknown>, true, now);
+        if (update) return { state: "ended", why: "shop", update };
+      }
+      if (why || rest.ended_why === undefined) return { state: "ended", why: why ?? "refused", no,
+        ...(why === "machine" && typeof works_for === "string" && ORDER_ID.test(works_for) && { works_for }) };
+    }
+    if (press.state === "ended" && (press.ended_why === undefined || press.ended_why === "shop") && Object.keys(press).every(key => key === "state" || key === "ended_why")) {
+      const update = ownUpdate({ reopens_utc, places, because }, true, now);
+      if (update) return { state: "ended", why: "shop", update };
+    }
     if (fields(end, ["state", "ended_why"]) && end.state === "ended") {
       const why = endedWhy(end.ended_why);
       if (why) return { state: "ended", why, ...(why === "machine" && typeof works_for === "string" && ORDER_ID.test(works_for) && { works_for }) };

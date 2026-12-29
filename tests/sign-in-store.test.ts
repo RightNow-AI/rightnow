@@ -170,6 +170,36 @@ describe("a device code a CLI stopped hard used before its save", () => {
 });
 
 describe("two logins at once on one machine", () => {
+  test("two that wait for one code are both signed in by one approval, and neither ends the sign-in of the other", async () => {
+    // RightNow answers a code that is collected twice with the same pair.
+    let pair: Promise<string> | null = null;
+    const once = async (): Promise<string> => {
+      await fetch(api.url + "/device/code", { method: "POST", body: "{}", headers: JSON_HEADERS });
+      api.approve();
+      return (await fetch(api.url + "/device/token", { method: "POST", body: JSON.stringify({ device_code: "x" }), headers: JSON_HEADERS })).text();
+    };
+    const f = front(async (path, _n, self) => {
+      if (path === "/device/code") return deviceCode(self);
+      if (path !== "/device/token") return null;
+      // Both can ask in the same moment, so the pair is one before the first answer is there.
+      pair ??= once();
+      return new Response(await pair, { headers: { "content-type": "application/json" } });
+    });
+    try {
+      const env = { RIGHTNOW_API_URL: f.url, RIGHTNOW_CONFIG_DIR: join(root, "one-code-two-waits"), RIGHTNOW_KEYCHAIN: "off" };
+      const s = await start(f.url, env, "testbox"), before = api.revoked.length;
+      const ends = await Promise.all([1, 2].map(() => poll(f.url, env, { ...s, fresh: false }, 30, quickClock()).then(r => r, e => e as Error)));
+      expect(ends.filter(e => e instanceof Error)).toEqual([]);
+      expect(api.revoked.slice(before)).toEqual([]);
+      expect((await store.read(env))?.refresh_token).toBe((JSON.parse(await pair!) as { refresh_token: string }).refresh_token);
+      // Another sign-in's pair is ended as ever, and the saved one stays.
+      const other = await issued(f.url);
+      expect(await saveIfOurs(f.url, other, env, "x", () => false, () => {}, null)).toEqual({ saved: false });
+      expect(api.revoked.slice(before)).toContain(other.refresh_token);
+      expect(await store.read(env)).not.toBeNull();
+    } finally { f.stop(); }
+  }, 30_000);
+
   test("the second one waits on the code the first one shows, and never writes its own over it", async () => {
     const env = { RIGHTNOW_API_URL: "", RIGHTNOW_CONFIG_DIR: join(root, "two-logins"), RIGHTNOW_KEYCHAIN: "off" };
     let theirs: DevicePending | null = null;

@@ -65,7 +65,7 @@ function came(x: TriedRow): string {
   if (x.why === "slower") return t !== undefined && t < 1 ? speed : "slower";
   if (x.why === "not_faster") return t === 1 ? speed : "not clearly faster" + (t !== undefined && t > 1 ? ` (${speed})` : "");
   if (x.why === "out_of_time") return "looked faster and was not checked in time";
-  return x.why === "answers_differed" ? "answers outside your rule" : x.why === "did_not_run" ? "did not run" : "settings alone give as much";
+  return x.why === "answers_differed" ? "answers did not pass" : x.why === "did_not_run" ? "did not run" : "settings alone give as much";
 }
 const moreSaid = (t: RunTried): string[] => (!t.more ? [] : [t.rows.length ? `And ${t.more} more.` : `${triesSaid(t.more)} in all.`]);
 
